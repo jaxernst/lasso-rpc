@@ -21,6 +21,8 @@ defmodule Lasso.Test.EngineSimulation do
       candidates: 0,
       now: 0,
       timer: deadline,
+      hedge_after: Keyword.get(options, :hedge_after),
+      in_flight: [],
       events:
         if(abort_at && not initially_gone, do: [{abort_at, {:abort, :caller_gone}}], else: []),
       sends: [],
@@ -40,17 +42,32 @@ defmodule Lasso.Test.EngineSimulation do
   defp drain(%{timer: nil, events: []} = sim), do: sim
 
   defp drain(%{timer: timer, events: events} = sim) do
+    hedge = hedge_point(sim)
+
     # The queue wins a tie. A wire report at the deadline is already qualified by the runner.
     case Enum.sort_by(events, &elem(&1, 0)) do
-      [{at, event} | rest] when timer == nil or at <= timer ->
+      [{at, event} | rest] when (timer == nil or at <= timer) and (hedge == nil or at <= hedge) ->
         drain(deliver(%{sim | now: at, events: rest}, event))
+
+      _ when hedge != nil and (timer == nil or hedge < timer) ->
+        [{id, _at}] = sim.in_flight
+        drain(deliver(%{sim | now: hedge, in_flight: [{id, :spent}]}, :timeout))
 
       _ ->
         drain(deliver(%{sim | now: timer, timer: nil}, :timeout))
     end
   end
 
-  defp deliver(sim, event) do
+  # Like the runner, a lone attempt in flight hedges once at its own hedge point.
+  defp hedge_point(%{in_flight: [{_id, at}]}) when is_integer(at), do: at
+  defp hedge_point(_sim), do: nil
+
+  defp deliver(sim, {:result, id, _} = event),
+    do: step(%{sim | in_flight: List.keydelete(sim.in_flight, id, 0)}, event)
+
+  defp deliver(sim, event), do: step(sim, event)
+
+  defp step(sim, event) do
     {engine, commands} = Engine.step(sim.engine, event, sim.now, div(sim.now, 1_000))
     Enum.reduce(commands, note(%{sim | engine: engine}, {:event, event}), &execute/2)
   end
@@ -60,7 +77,8 @@ defmodule Lasso.Test.EngineSimulation do
   defp apply_command({:finish, _}, sim), do: %{sim | timer: nil}
 
   # Keep the queued report so it can still race with cancellation. Hung attempts have no report.
-  defp apply_command({:cancel, _, _}, sim), do: sim
+  defp apply_command({:cancel, id, _}, sim),
+    do: %{sim | in_flight: List.keydelete(sim.in_flight, id, 0)}
 
   defp apply_command({:dispatch, id, _, binding, :request, deadline}, sim) do
     dispatch(move(sim, binding), id, binding, deadline)
@@ -209,7 +227,14 @@ defmodule Lasso.Test.EngineSimulation do
        do: enqueue(sim, sim.deadline, {:result, id, evidence(result, sim)})
 
   defp check_gate(sim, id, _binding, %{gate: :open} = upstream) do
-    sim = %{sim | sends: [{id, upstream.route} | sim.sends]}
+    hedge_at = if sim.hedge_after, do: sim.now + sim.hedge_after, else: :spent
+
+    sim = %{
+      sim
+      | sends: [{id, upstream.route} | sim.sends],
+        in_flight: sim.in_flight ++ [{id, hedge_at}]
+    }
+
     sim = note(sim, {:sent, id, upstream.route})
     report_at = sim.now + upstream.delay
     sent(sim, id, upstream, report_at)

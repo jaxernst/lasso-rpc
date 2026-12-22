@@ -7,7 +7,7 @@ defmodule Lasso.Test.LearningReviewScenarios do
   alias LassoCore.Rank
 
   @now 1_700_000_000_000
-  @policy %{settle: :first_accepted, max_sends: 3, hedge_after_us: :none}
+  @policy %{settle: :first_accepted, max_sends: 3, hedge: :none}
 
   def span(rows) do
     initial = SpanBracket.init({"primary", :client_logs, :logs})

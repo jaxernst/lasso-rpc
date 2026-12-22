@@ -47,13 +47,19 @@ defmodule LassoCore.Engine do
   eligibility. The finish's send count includes a reservation if cancellation wins the race with its report.
 
   The start policy is what the request runner sends: `settle: :first_accepted`,
-  a positive `max_sends`, `hedge_after_us: :none` and an optional
-  `dispatched_error`. The start event is `{:start, %{}, scope, beliefs}`, so every
-  request runs one attempt at a time and every dispatch is a `:request`. Any
-  other policy or start fails its clause. The `:timer` command and the
-  `:timeout` event stay in the vocabulary; the runner delivers its own deadline
-  as `:timeout`. A later budgeted hedge design widens the policy again with its
-  own transcripts.
+  a positive `max_sends`, `hedge: :none | :budgeted` and an optional
+  `dispatched_error`. The start event is `{:start, %{}, scope, beliefs}` and every
+  dispatch is a `:request`. Any other policy or start fails its clause. The
+  `:timer` command stays in the vocabulary; the runner delivers its own deadline
+  as `:timeout`.
+
+  A `:budgeted` policy lets two attempts race. The runner arms each sent
+  attempt's hedge point and delivers `:timeout` there; with one attempt pending,
+  no stop, a send left and time left, that dispatches a `:hedge`. A refused hedge
+  walks on to the next candidate as another hedge. A fallback failure while
+  another attempt is pending dispatches its `:retry` beside it, and any other
+  failure waits for the pending attempt. The first accepted result or
+  definitive error finishes and cancels the other attempt as `:winner`.
   """
 
   alias LassoCore.Budget
@@ -75,21 +81,22 @@ defmodule LassoCore.Engine do
   @type policy :: %{
           optional(:dispatched_error) => :replay_safe | :broadcast | :captured_broadcast,
           max_sends: pos_integer(),
-          hedge_after_us: :none,
+          hedge: :none | :budgeted,
           settle: :first_accepted
         }
 
   @spec new(policy(), %{deadline_us: integer()}) :: map()
   def new(
-        %{settle: :first_accepted, max_sends: max_sends, hedge_after_us: :none} = policy,
+        %{settle: :first_accepted, max_sends: max_sends, hedge: hedge} = policy,
         %{deadline_us: deadline_us}
       )
-      when is_integer(max_sends) and max_sends > 0 do
+      when is_integer(max_sends) and max_sends > 0 and hedge in [:none, :budgeted] do
     %{
       phase: :new,
       dispatched_error: Map.get(policy, :dispatched_error, :replay_safe),
       deadline_us: deadline_us,
       max_sends: max_sends,
+      hedge: hedge,
       pending: [],
       next_id: 1,
       sends: 0,
@@ -115,7 +122,23 @@ defmodule LassoCore.Engine do
   def step(%{pending: [id]} = state, {:result, id, result}, now_us, _now_ms),
     do: record(%{state | pending: []}, id, result, now_us)
 
-  # The runner delivers a timeout only at or after the deadline.
+  def step(%{pending: [id, other]} = state, {:result, id, result}, now_us, _now_ms),
+    do: record(%{state | pending: [other]}, id, result, now_us)
+
+  def step(%{pending: [other, id]} = state, {:result, id, result}, now_us, _now_ms),
+    do: record(%{state | pending: [other]}, id, result, now_us)
+
+  # Under a budgeted policy a timeout before the deadline is the pending attempt's hedge point.
+  def step(
+        %{phase: :running, hedge: :budgeted, deadline_us: deadline} = state,
+        :timeout,
+        now_us,
+        _
+      )
+      when now_us < deadline do
+    if second_send?(state, now_us), do: dispatch(state, :hedge), else: {state, []}
+  end
+
   def step(%{phase: :running} = state, :timeout, now_us, _now_ms),
     do: advance(state, now_us)
 
@@ -363,11 +386,40 @@ defmodule LassoCore.Engine do
 
   defp advance(%{pending: []} = state, _now_us), do: dispatch(state, :retry)
 
+  # Beside a pending attempt, a fallback failure retries, a refused hedge walks on and any
+  # other failure waits.
+  defp advance(%{hedge: :budgeted, binding: {:next, action}} = state, now_us) do
+    cond do
+      not second_send?(state, now_us) -> {state, []}
+      match?({:fallback, _}, action) -> dispatch(state, :retry)
+      true -> dispatch(state, :hedge)
+    end
+  end
+
+  defp advance(%{hedge: :budgeted, pending: [_]} = state, _now_us), do: {state, []}
+
+  defp second_send?(
+         %{
+           hedge: :budgeted,
+           pending: [_],
+           original: :none,
+           stop_dispatch: :none,
+           sends: sends,
+           max_sends: cap,
+           deadline_us: deadline
+         },
+         now_us
+       ),
+       do: sends < cap and now_us < deadline
+
+  defp second_send?(_state, _now_us), do: false
+
   defp dispatch(
-         %{next_id: id, sends: sends, binding: binding, deadline_us: deadline} = state,
+         %{next_id: id, pending: pending, sends: sends, binding: binding, deadline_us: deadline} =
+           state,
          role
        ) do
-    state = %{state | next_id: id + 1, pending: [id], sends: sends + 1, binding: :next}
+    state = %{state | next_id: id + 1, pending: pending ++ [id], sends: sends + 1, binding: :next}
     {state, [{:dispatch, id, role, binding, :request, deadline}]}
   end
 

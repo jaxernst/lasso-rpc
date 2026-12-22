@@ -228,7 +228,7 @@ defmodule Lasso.RPC.Strategies.EvidenceRankingTest do
       workload_key: :client,
       state: state,
       mean_latency_ms: mean,
-      successful_p95_latency_ms: p95,
+      success_latency_ms: p95,
       comparable_attempts: 100,
       usable_successes: 99,
       support_source: :direct_local,
@@ -280,7 +280,7 @@ defmodule Lasso.RPC.Strategies.EvidenceRankingTest do
              observed_at_us: observed_at_us,
              oldest_observed_at_us: observed_at_us,
              mean_latency_ms: summary.mean_latency_ms,
-             successful_p95_latency_ms: summary.successful_p95_latency_ms
+             success_latency_ms: summary.success_latency_ms
            })}
         )
     end)

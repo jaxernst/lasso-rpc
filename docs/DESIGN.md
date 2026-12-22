@@ -23,7 +23,9 @@ Every execution (unary, batched, cached, hedged, quorum, split logs, transaction
 
 1. **Authority and isolation.** No request or sub-request reaches an endpoint outside its authorized `(profile, audience, pin, declared_limits, live_revocation)` envelope. A strategy never widens routing config. Private-audience payloads (signed transactions, private simulations and confirmations) touch only private-relay endpoints, and credentials never cross between scopes.
 2. **Bounded execution, no leaks.** Every operation ends within its deadline, attempt cap and byte cap, cancels its losing work, and releases every lease, socket and worker exactly once, across disconnects, timeouts, crashes and config reloads.
-3. **Truthful execution and evidence.** Lasso never fabricates success, never strips upstream error or revert semantics, and never discards an accepted valid answer for a live authorized caller because of a late local timer. Every outcome emits accurate routing, latency and cost evidence, and cancelled hedge losers never skew rankings.
+3. **Truthful execution and evidence.** Lasso never fabricates success, never strips upstream error or revert semantics, and never discards an accepted valid answer for a live authorized caller because of a late local timer. Every outcome emits accurate routing, latency and cost evidence, and cancelled hedge losers never skew rankings: a hedge cancelled because an earlier attempt answered leaves no evidence, while an earlier attempt that a hedge overtook records the censored deadline it reached, as a cut-off attempt does.
+
+Why the third law names the overtaken attempt: once reads hedge, the attempt stuck on a stopped route is the one that loses the race. Treating it as a neutral loser would leave that route's ranking untouched, so every later read would keep choosing it first and pay the hedge delay. Its elapsed time without an answer is true latency evidence, the same a timeout records.
 
 ## 3. Feature contracts
 
@@ -63,7 +65,7 @@ Config flows `Source → ConfigDoc → Fleet.build → Publisher → Reconciler`
 | `SpanBracket` | Maximum `eth_getLogs` block range | Declared > fresh local > probe > peer; decays and revalidates |
 | `HistoricalDepth` | Historical retention cutoff | Same |
 | `MethodRefusal` | Unsupported methods | Same; declared refusals are final |
-| `OutcomeStatistics` | Latency and failure rate per endpoint, transport and workload | Local to the node and region only; ignores cancelled hedge losers |
+| `OutcomeStatistics` | Latency and failure rate per endpoint, transport and workload | Local to the node and region only; a superseded hedge leaves no evidence and an overtaken attempt records its censored deadline (law 3) |
 
 Declared limits always win and refuse locally before dispatch. No learned belief can remove the last candidate or widen an audience or budget. Live gates (breakers, rate limits, `Retry-After`, sync status, hedge budget, pool capacity) stay separate from capability beliefs, so a healthy node that is out of tokens is never marked incapable.
 
@@ -87,7 +89,7 @@ The request core is a pure stepper with four commands and four events.
 @spec step(t(), event(), now_us :: integer(), now_ms :: integer()) :: {t(), [cmd()]}
 ```
 
-`LassoCore.Engine` ships these commands and events with a serial first-accepted policy and narrower payloads, run inline by `Lasso.RPC.RequestRunner` behind live gates; [ARCHITECTURE.md](ARCHITECTURE.md#request-engine) records it. The payload types above are the target. Hedging, quorum and fan-out run an evented loop with monitored attempts and one coalesced timer.
+`LassoCore.Engine` ships these commands and events with a first-accepted policy that runs one attempt at a time or, for plain replay-safe reads, races at most one latency-triggered hedge within the request's send cap, with narrower payloads, run inline by `Lasso.RPC.RequestRunner` behind live gates; [ARCHITECTURE.md](ARCHITECTURE.md#request-engine) records it. The payload types above are the target. Hedging, quorum and fan-out run an evented loop with monitored attempts and one coalesced timer.
 
 **Routing config versus strategy.** Routing config says who exists and who is allowed (endpoints, routes, declared limits, audience). A strategy says how to order, cache, execute and settle. Built-in URL presets ship today ([ARCHITECTURE.md](ARCHITECTURE.md#provider-selection)). Strategies add three more levels: named strategies in config addressable by URL, typed route predicates validated at build time, and code-level rules, rankers and workflows for embedders. A strategy's cache clauses match on method, call target and commitment, each with its own TTL and finalized-only option, and are compiled into the strategy revision.
 

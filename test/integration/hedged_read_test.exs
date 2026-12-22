@@ -1,0 +1,153 @@
+defmodule Lasso.Integration.HedgedReadTest do
+  use Lasso.Test.LassoIntegrationCase
+
+  @moduletag timeout: 20_000
+
+  import Phoenix.ConnTest
+  import Plug.Conn
+
+  alias Lasso.Testing.MockProviderBehavior
+
+  @endpoint LassoWeb.Endpoint
+  @balance ["0x0000000000000000000000000000000000000001", "latest"]
+
+  test "a read stuck on its first provider is answered by a hedge to the next", %{chain: chain} do
+    setup_providers([
+      %{id: "stuck", priority: 10, behavior: answers_after("stuck", 3_000)},
+      %{id: "next", priority: 20, behavior: answers_after("next", 0)}
+    ])
+
+    {elapsed_ms, response} = timed(fn -> rpc(chain, "eth_getBalance", @balance) end)
+
+    assert %{"result" => "0x1"} = response
+    assert response["lasso_meta"]["selected_provider"]["id"] == "next"
+    assert elapsed_ms < 1_000
+    assert calls("stuck") == 1
+    assert calls("next") == 1
+  end
+
+  test "a first provider that starts hanging holds no read past its hedge point", %{chain: chain} do
+    hang = :counters.new(1, [])
+
+    setup_providers([
+      %{id: "hangs", priority: 10, behavior: hangs_when(hang)},
+      %{id: "answers", priority: 20, behavior: answers_after("answers", 0)}
+    ])
+
+    for _ <- 1..5, do: assert(%{"result" => "0x1"} = rpc(chain, "eth_getBalance", @balance))
+    :counters.put(hang, 1, 1)
+
+    for _ <- 1..8 do
+      {elapsed_ms, response} = timed(fn -> rpc(chain, "eth_getBalance", @balance) end)
+      assert %{"result" => "0x1"} = response
+      assert elapsed_ms < 500
+    end
+  end
+
+  test "a slow first answer that arrives before its hedge's answer is served", %{chain: chain} do
+    setup_providers([
+      %{id: "slow", priority: 10, behavior: answers_after("slow", 350)},
+      %{id: "slower", priority: 20, behavior: answers_after("slower", 1_000)}
+    ])
+
+    {elapsed_ms, response} = timed(fn -> rpc(chain, "eth_getBalance", @balance) end)
+
+    assert %{"result" => "0x1"} = response
+    assert response["lasso_meta"]["selected_provider"]["id"] == "slow"
+    assert elapsed_ms < 900
+    assert calls("slow") == 1
+    assert calls("slower") == 1
+  end
+
+  test "a sole provider keeps the whole deadline without a hedge", %{chain: chain} do
+    setup_providers([%{id: "only", priority: 10, behavior: answers_after("only", 500)}])
+
+    assert %{"result" => "0x1"} = rpc(chain, "eth_getBalance", @balance)
+    assert calls("only") == 1
+  end
+
+  test "a log read waits on its provider without a hedge", %{chain: chain} do
+    setup_providers([
+      %{id: "logs-slow", priority: 10, behavior: answers_after("logs-slow", 400, [])},
+      %{id: "logs-next", priority: 20, behavior: answers_after("logs-next", 0, [])}
+    ])
+
+    response = rpc(chain, "eth_getLogs", [%{"fromBlock" => "0x1", "toBlock" => "0x1"}])
+
+    assert %{"result" => []} = response
+    assert response["lasso_meta"]["selected_provider"]["id"] == "logs-slow"
+    assert calls("logs-slow") == 1
+    assert calls("logs-next") == 0
+  end
+
+  test "a raw transaction is sent once without a hedge", %{chain: chain} do
+    setup_providers([
+      %{id: "send-slow", priority: 10, behavior: answers_after("send-slow", 400, "0x12")},
+      %{id: "send-next", priority: 20, behavior: answers_after("send-next", 0, "0x12")}
+    ])
+
+    response = rpc(chain, "eth_sendRawTransaction", ["0x02"])
+
+    assert %{"result" => "0x12"} = response
+    assert calls("send-slow") == 1
+    assert calls("send-next") == 0
+  end
+
+  defp answers_after(provider_id, delay_ms, result \\ "0x1") do
+    observer = self()
+
+    {:conditional,
+     fn
+       "eth_chainId" = method, params, state ->
+         MockProviderBehavior.execute_behavior(:healthy, method, params, state)
+
+       "eth_blockNumber" = method, params, state ->
+         MockProviderBehavior.execute_behavior(:healthy, method, params, state)
+
+       _method, _params, _state ->
+         send(observer, {:upstream_call, provider_id})
+         Process.sleep(delay_ms)
+         {:ok, result}
+     end}
+  end
+
+  defp hangs_when(hang) do
+    {:conditional,
+     fn
+       method, params, state when method in ["eth_chainId", "eth_blockNumber"] ->
+         MockProviderBehavior.execute_behavior(:healthy, method, params, state)
+
+       _method, _params, _state ->
+         if :counters.get(hang, 1) == 1, do: Process.sleep(3_000)
+         {:ok, "0x1"}
+     end}
+  end
+
+  defp calls(provider_id) do
+    Stream.repeatedly(fn ->
+      receive do
+        {:upstream_call, ^provider_id} -> :call
+      after
+        50 -> nil
+      end
+    end)
+    |> Enum.take_while(& &1)
+    |> length()
+  end
+
+  defp timed(fun) do
+    started = System.monotonic_time(:millisecond)
+    result = fun.()
+    {System.monotonic_time(:millisecond) - started, result}
+  end
+
+  defp rpc(chain, method, params) do
+    build_conn()
+    |> put_req_header("content-type", "application/json")
+    |> post(
+      "/rpc/priority/#{chain}?include_meta=body",
+      Jason.encode!(%{"jsonrpc" => "2.0", "id" => 1, "method" => method, "params" => params})
+    )
+    |> json_response(200)
+  end
+end

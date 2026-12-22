@@ -1,0 +1,40 @@
+%% LassoCore.Budget hedge points: each term after the first is {Function, Args, Result}.
+%% A replay-safe attempt with a fallback and a send left hedges at four times its route's
+%% mean latency, no sooner than 200 ms, and only before its own timeout.
+{module,'Elixir.LassoCore.Budget'}.
+{hedge_after_ms,[#{deadline_us => 2000000,original_timeout_ms => 2000,execution_safety => replay_safe,classified_by => registry,execution_nonce => <<"n">>,dispatch_limit => 3,dispatch_count => 1,candidate_admission_limit => 16,candidate_admission_count => 0,dispatched_channels => []},
+                 1200,fallback_available,unmeasured],
+ {ok,{some,200}}}.
+{hedge_after_ms,[#{deadline_us => 2000000,original_timeout_ms => 2000,execution_safety => replay_safe,classified_by => registry,execution_nonce => <<"n">>,dispatch_limit => 3,dispatch_count => 1,candidate_admission_limit => 16,candidate_admission_count => 0,dispatched_channels => []},
+                 1200,fallback_available,{measured,15000}],
+ {ok,{some,200}}}.
+{hedge_after_ms,[#{deadline_us => 2000000,original_timeout_ms => 2000,execution_safety => replay_safe,classified_by => registry,execution_nonce => <<"n">>,dispatch_limit => 3,dispatch_count => 1,candidate_admission_limit => 16,candidate_admission_count => 0,dispatched_channels => []},
+                 1200,fallback_available,{measured,80200}],
+ {ok,{some,321}}}.
+{hedge_after_ms,[#{deadline_us => 2000000,original_timeout_ms => 2000,execution_safety => replay_safe,classified_by => registry,execution_nonce => <<"n">>,dispatch_limit => 3,dispatch_count => 1,candidate_admission_limit => 16,candidate_admission_count => 0,dispatched_channels => []},
+                 321,fallback_available,{measured,80200}],
+ {ok,none}}.
+{hedge_after_ms,[#{deadline_us => 2000000,original_timeout_ms => 2000,execution_safety => replay_safe,classified_by => registry,execution_nonce => <<"n">>,dispatch_limit => 3,dispatch_count => 1,candidate_admission_limit => 16,candidate_admission_count => 0,dispatched_channels => []},
+                 200,fallback_available,unmeasured],
+ {ok,none}}.
+{hedge_after_ms,[#{deadline_us => 2000000,original_timeout_ms => 2000,execution_safety => replay_safe,classified_by => registry,execution_nonce => <<"n">>,dispatch_limit => 3,dispatch_count => 1,candidate_admission_limit => 16,candidate_admission_count => 0,dispatched_channels => []},
+                 1200,fallback_available,unpredictable],
+ {ok,none}}.
+{hedge_after_ms,[#{deadline_us => 2000000,original_timeout_ms => 2000,execution_safety => replay_safe,classified_by => registry,execution_nonce => <<"n">>,dispatch_limit => 3,dispatch_count => 1,candidate_admission_limit => 16,candidate_admission_count => 0,dispatched_channels => []},
+                 1200,no_fallback,unmeasured],
+ {ok,none}}.
+{hedge_after_ms,[#{deadline_us => 2000000,original_timeout_ms => 2000,execution_safety => replay_safe,classified_by => registry,execution_nonce => <<"n">>,dispatch_limit => 3,dispatch_count => 3,candidate_admission_limit => 16,candidate_admission_count => 0,dispatched_channels => []},
+                 1200,fallback_available,unmeasured],
+ {ok,none}}.
+{hedge_after_ms,[#{deadline_us => 2000000,original_timeout_ms => 2000,execution_safety => replay_safe,classified_by => registry,execution_nonce => <<"n">>,dispatch_limit => 3,dispatch_count => 2,candidate_admission_limit => 16,candidate_admission_count => 0,dispatched_channels => []},
+                 1200,fallback_available,{measured,30000}],
+ {ok,{some,200}}}.
+{hedge_after_ms,[#{deadline_us => 2000000,original_timeout_ms => 2000,execution_safety => raw_transaction_broadcast,classified_by => registry,execution_nonce => <<"n">>,dispatch_limit => 3,dispatch_count => 1,candidate_admission_limit => 16,candidate_admission_count => 0,dispatched_channels => []},
+                 1200,fallback_available,unmeasured],
+ {ok,none}}.
+{hedge_after_ms,[#{deadline_us => 2000000,original_timeout_ms => 2000,execution_safety => unknown,classified_by => registry,execution_nonce => <<"n">>,dispatch_limit => 1,dispatch_count => 0,candidate_admission_limit => 16,candidate_admission_count => 0,dispatched_channels => []},
+                 1200,fallback_available,unmeasured],
+ {ok,none}}.
+{hedge_after_ms,[#{deadline_us => 2000000,original_timeout_ms => 2000,execution_safety => subscription,classified_by => registry,execution_nonce => <<"n">>,dispatch_limit => 1,dispatch_count => 0,candidate_admission_limit => 16,candidate_admission_count => 0,dispatched_channels => []},
+                 1200,fallback_available,unmeasured],
+ {ok,none}}.

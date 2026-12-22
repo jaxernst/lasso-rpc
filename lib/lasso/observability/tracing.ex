@@ -48,26 +48,68 @@ defmodule Lasso.Observability.Tracing do
 
   def attempt(channel, ctx, fun) do
     if enabled?() do
-      attributes = %{
-        "rpc.system" => "jsonrpc",
-        "rpc.method" => method_name(ctx.method),
-        "lasso.chain_id" => ctx.chain_id,
-        "lasso.profile" => identity(ctx.opts.profile),
-        "lasso.provider" => identity(channel.provider_id),
-        "lasso.transport" => to_string(channel.transport),
-        "lasso.origin" => to_string(ctx.opts.request_origin)
-      }
-
-      span("lasso.upstream", :client, attributes, fn ->
+      span("lasso.upstream", :client, attempt_attributes(channel, ctx), fn ->
         outcome = fun.()
-        diagnostic = Atom.to_string(outcome.projection.diagnostic)
-        Tracer.set_attribute("lasso.outcome", diagnostic)
-        if diagnostic != "upstream_success", do: Tracer.set_status(:error, diagnostic)
+        mark_attempt(Tracer.current_span_ctx(), outcome)
         outcome
       end)
     else
       fun.()
     end
+  end
+
+  @doc """
+  Opens an upstream attempt span, runs `fun` under it and returns the span still open, so an
+  attempt that outlives `fun` is closed with `end_attempt/2`.
+  """
+  def start_attempt(channel, ctx, fun) do
+    if enabled?() do
+      parent = Tracer.current_span_ctx()
+
+      span =
+        Tracer.start_span("lasso.upstream", %{
+          kind: :client,
+          attributes: attempt_attributes(channel, ctx)
+        })
+
+      Tracer.set_current_span(span)
+
+      try do
+        {span, fun.()}
+      after
+        Tracer.set_current_span(parent)
+      end
+    else
+      {nil, fun.()}
+    end
+  end
+
+  def end_attempt(nil, outcome), do: outcome
+
+  def end_attempt(span, outcome) do
+    mark_attempt(span, outcome)
+    Span.end_span(span)
+    outcome
+  end
+
+  defp attempt_attributes(channel, ctx) do
+    %{
+      "rpc.system" => "jsonrpc",
+      "rpc.method" => method_name(ctx.method),
+      "lasso.chain_id" => ctx.chain_id,
+      "lasso.profile" => identity(ctx.opts.profile),
+      "lasso.provider" => identity(channel.provider_id),
+      "lasso.transport" => to_string(channel.transport),
+      "lasso.origin" => to_string(ctx.opts.request_origin)
+    }
+  end
+
+  defp mark_attempt(span, outcome) do
+    diagnostic = Atom.to_string(outcome.projection.diagnostic)
+    Span.set_attribute(span, "lasso.outcome", diagnostic)
+
+    if diagnostic != "upstream_success",
+      do: Span.set_status(span, OpenTelemetry.status(:error, diagnostic))
   end
 
   @doc "Captures context before spawning; restores both context and log metadata afterward."

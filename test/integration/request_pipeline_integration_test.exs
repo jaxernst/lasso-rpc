@@ -2059,6 +2059,65 @@ defmodule Lasso.RPC.RequestPipelineIntegrationTest do
     Process.exit(connection, :kill)
   end
 
+  test "a handler shut down while a read races its hedge records caller abandonment and returns",
+       %{chain: chain} do
+    RequestTerminals.trace()
+    test_pid = self()
+
+    slow = fn id ->
+      %{
+        id: id,
+        profile: "public",
+        priority: if(id == "racing_first", do: 10, else: 20),
+        background_observations: false,
+        behavior:
+          {:conditional,
+           fn _method, _params, _state ->
+             send(test_pid, {:upstream_call, id})
+             Process.sleep(3_000)
+             {:ok, "0x1"}
+           end}
+      }
+    end
+
+    setup_providers([slow.("racing_first"), slow.("racing_second")])
+
+    connection =
+      spawn(fn ->
+        handler =
+          spawn_link(fn ->
+            result =
+              RequestPipeline.execute_via_channels(
+                chain,
+                "eth_getBalance",
+                ["0x0000000000000000000000000000000000000001", "latest"],
+                %RequestOptions{profile: "public", strategy: :priority, timeout_ms: 5_000}
+              )
+
+            send(test_pid, {:handler_result, result})
+          end)
+
+        send(test_pid, {:handler, handler})
+        Process.sleep(:infinity)
+      end)
+
+    assert_receive {:handler, handler}, 1_000
+    handler_monitor = Process.monitor(handler)
+    assert_receive {:upstream_call, "racing_first"}, 1_000
+    assert_receive {:upstream_call, "racing_second"}, 1_000
+    Process.exit(handler, :shutdown)
+
+    assert_receive {:handler_result, {:error, error, ctx}}, 2_000
+    assert error.category == :cancelled
+
+    assert [:owner_shutdown, :owner_shutdown] =
+             Enum.map(ctx.request.attempted_channels, & &1.outcome)
+
+    assert %Lasso.RPC.RequestTerminal.CallerAbandonment{} = RequestTerminals.recorded(ctx)
+    assert_receive {:DOWN, ^handler_monitor, :process, ^handler, :normal}, 1_000
+    Process.exit(connection, :kill)
+  end
+
   describe "request terminal" do
     setup do: RequestTerminals.trace()
 

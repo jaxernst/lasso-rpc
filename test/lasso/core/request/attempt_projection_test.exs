@@ -392,7 +392,7 @@ defmodule Lasso.RPC.AttemptProjectionTest do
     assert recovered.probation_remaining == 0
   end
 
-  test "success summaries track recent latency without mislabeling a p95" do
+  test "success latency follows answers and ignores a route's timeouts" do
     generation = publish_routes(["projection-instance"])
 
     assert :ok =
@@ -409,7 +409,39 @@ defmodule Lasso.RPC.AttemptProjectionTest do
     row = AttemptProjection.route_state(scope, "projection-instance", :http)
 
     assert row.mean_latency_ms == 133.75
-    assert row.successful_p95_latency_ms == nil
+    assert row.success_latency_ms == 133.75
+
+    deadline =
+      AttemptTerminal.Deadline.new(
+        identity("projection-instance", generation),
+        :dispatched,
+        2_000_000
+      )
+
+    assert :ok =
+             AttemptProjection.apply_control(%{
+               AttemptProjection.new(deadline, "provider", "eth_call")
+               | emitted_at_us: 102
+             })
+
+    row =
+      AttemptProjection.route_state(
+        AttemptProjection.scope_state(@profile, @chain_id),
+        "projection-instance",
+        :http
+      )
+
+    assert row.mean_latency_ms > 133.75
+    assert row.success_latency_ms == 133.75
+
+    assert {:measured, 133_750} =
+             AttemptProjection.success_latency(
+               @profile,
+               @chain_id,
+               "projection-instance",
+               :http,
+               :client
+             )
   end
 
   test "an older success delivered later cannot rewrite recent latency" do
