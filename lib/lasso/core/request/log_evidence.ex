@@ -472,13 +472,12 @@ defmodule Lasso.RPC.LogEvidence do
     end
   end
 
-  defp read_done(%{header: {_header, json}} = fetch, :receipts, {:ok, receipts}) do
-    evidence = LogProof.verify_block(json, receipts)
+  defp read_done(fetch, _kind, {:error, reason}), do: {:done, fetch, {:unverified, reason}}
+
+  defp read_done(fetch, :receipts, evidence) do
     Cache.put_block(fetch.chain_id, evidence, fetch.route.instance_id)
     {:done, fetch, evidence}
   end
-
-  defp read_done(fetch, _kind, {:error, reason}), do: {:done, fetch, {:unverified, reason}}
 
   # Receipts are read by the verified header's hash, so an upstream that has moved to another
   # block at that height lacks them instead of answering with the other block's.
@@ -492,13 +491,21 @@ defmodule Lasso.RPC.LogEvidence do
   # one whose read failed.
   defp start_read(fetch, kind, selector) do
     timeout_ms = 2 * @route_ms
-    {pid, ref} = spawn_read(fetch.route, fetch.chain_id, kind, selector, timeout_ms)
+    {pid, ref} = spawn_read(fetch.route, fetch.chain_id, kind, selector, timeout_ms, fetch.header)
     %{fetch | reads: Map.put(fetch.reads, ref, {kind, pid})}
   end
 
-  defp spawn_read(route, chain_id, kind, selector, timeout_ms) do
-    spawn_monitor(fn -> exit({:evidence, read(route, chain_id, kind, selector, timeout_ms)}) end)
+  # Receipts are proven in the process that read them, so only the proven block leaves it.
+  defp spawn_read(route, chain_id, kind, selector, timeout_ms, header \\ nil) do
+    spawn_monitor(fn ->
+      exit({:evidence, prove(read(route, chain_id, kind, selector, timeout_ms), kind, header)})
+    end)
   end
+
+  defp prove({:ok, receipts}, :receipts, {_header, json}),
+    do: LogProof.verify_block(json, receipts)
+
+  defp prove(result, _kind, _header), do: result
 
   defp stop_reads(%{reads: reads}) do
     for {ref, {_kind, pid}} <- reads do
