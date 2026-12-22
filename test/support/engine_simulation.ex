@@ -71,7 +71,7 @@ defmodule Lasso.Test.EngineSimulation do
 
   # Like the runner, a missing block's head window is read from the cursor as the report lands.
   defp deliver(sim, {:report, id, upstream}) do
-    sim = %{sim | in_flight: List.keydelete(sim.in_flight, id, 0)}
+    sim = unkeep(%{sim | in_flight: List.keydelete(sim.in_flight, id, 0)})
     result = evidence(upstream.result, upstream, sim)
     deliver(set_aside(sim, id, upstream, result), {:result, id, result})
   end
