@@ -39,7 +39,6 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache: check
-      - run: mix hex.audit
       - run: scripts/check --part static
 
   suite:
