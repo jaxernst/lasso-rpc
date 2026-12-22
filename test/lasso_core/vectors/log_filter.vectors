@@ -1,6 +1,6 @@
 %% LassoCore.LogFilter: each term after the first is {Function, Args, Result}, where Result is
 %% {ok, Value} or {raise, Class, Reason}. Filters read from sent criteria, the reading a reply
-%% keeps for each, and the verdict on a reply's row summary.
+%% summary keeps for each, how a row field folds into it, and the verdict on a summary.
 {module,'Elixir.LassoCore.LogFilter'}.
 {filter,[<<"eth_getLogs">>,[#{<<"address">> => <<"0x000000000000000000000000000000000000000a">>,
                               <<"topics">> => [<<"0x0000000000000000000000000000000000000000000000000000000000000001">>,nil,[<<"0x0000000000000000000000000000000000000000000000000000000000000002">>,<<"0x0000000000000000000000000000000000000000000000000000000000000003">>]],
@@ -52,79 +52,104 @@
 {alias_of,[<<"toblock">>],{ok,<<"toBlock">>}}.
 {alias_of,[<<"address1">>],{ok,nil}}.
 {alias_of,[<<"data">>],{ok,nil}}.
-{reading,[#{address => {only,#{<<10:160>> => true}},topics => [],block => {range,{unchecked,tag},{unchecked,tag}}}],
-         {ok,#{address => 1,topics => [nil,nil,nil,nil],lengths => false,numbers => false,hashes => false}}}.
-{reading,[#{address => any,topics => [any,{only,#{<<2:256>> => true,<<3:256>> => true}}],block => {range,16,{unchecked,tag}}}],
-         {ok,#{address => nil,topics => [nil,2,nil,nil],lengths => true,numbers => true,hashes => false}}}.
-{reading,[#{address => any,topics => [],block => {hash,<<9:256>>}}],
-         {ok,#{address => nil,topics => [nil,nil,nil,nil],lengths => false,numbers => false,hashes => true}}}.
-{reading,[#{address => any,topics => [],block => {range,{unchecked,tag},{unchecked,tag}}}],{ok,nil}}.
-{reading,[{unchecked,malformed}],{ok,nil}}.
-{summary,[#{address => 1,topics => [nil,2,nil,nil],lengths => true,numbers => false,hashes => true}],
-         {ok,#{address => {#{},1,true},topics => [skip,{#{},2,true},skip,skip],lengths => {nil,true},
-               numbers => skip,hashes => {#{},0,true}}}}.
-{judge,[#{address => any,topics => [{only,#{<<1:256>> => true}},any,{only,#{<<2:256>> => true,<<3:256>> => true}}],block => {range,16,32}},
-        #{address => skip,topics => [{#{<<1:256>> => <<1:256>>},0,true},skip,{#{<<3:256>> => <<3:256>>},1,true},skip],lengths => {3,true},numbers => {16,32,true},hashes => skip}],
+{alias_of,[<<"bloc",226,132,170,"number">>],{ok,<<"blockNumber">>}}.
+{alias_of,[<<"logIndex">>],{ok,nil}}.
+{summary,[#{address => {only,#{<<10:160>> => true}},topics => [],block => {range,{unchecked,tag},{unchecked,tag}}}],
+       {ok,#{rows => 0,seen => #{},address => {#{},1,true},topics => [skip,skip,skip,skip],lengths => skip,numbers => skip,hashes => skip}}}.
+{summary,[#{address => any,topics => [any,{only,#{<<2:256>> => true,<<3:256>> => true}}],block => {range,16,{unchecked,tag}}}],
+       {ok,#{rows => 0,seen => #{},address => skip,topics => [skip,{#{},2,true},skip,skip],lengths => {nil,true},numbers => {nil,nil,true},hashes => skip}}}.
+{summary,[#{address => any,topics => [],block => {hash,<<9:256>>}}],
+       {ok,#{rows => 0,seen => #{},address => skip,topics => [skip,skip,skip,skip],lengths => skip,numbers => skip,hashes => {#{},1,true}}}}.
+{summary,[#{address => any,topics => [],block => {range,{unchecked,tag},{unchecked,tag}}}],
+       {ok,nil}}.
+{summary,[{unchecked,malformed}],
+       {ok,nil}}.
+{field,[#{rows => 2,seen => #{address => {1,1}},address => {#{<<"AAAAAAAAAAAAAAAAAAAA">> => <<"AAAAAAAAAAAAAAAAAAAA">>,{spelling,<<"0x4141414141414141414141414141414141414141">>} => <<"AAAAAAAAAAAAAAAAAAAA">>},0,true},topics => [skip,skip,skip,skip],lengths => skip,numbers => skip,hashes => skip},<<"address">>,<<"0x4141414141414141414141414141414141414141">>],
+       {ok,#{rows => 2,seen => #{address => {2,2}},address => {#{<<"AAAAAAAAAAAAAAAAAAAA">> => <<"AAAAAAAAAAAAAAAAAAAA">>,{spelling,<<"0x4141414141414141414141414141414141414141">>} => <<"AAAAAAAAAAAAAAAAAAAA">>},0,true},topics => [skip,skip,skip,skip],lengths => skip,numbers => skip,hashes => skip}}}.
+{field,[#{rows => 2,seen => #{address => {1,1}},address => {#{<<"AAAAAAAAAAAAAAAAAAAA">> => <<"AAAAAAAAAAAAAAAAAAAA">>,{spelling,<<"0x4141414141414141414141414141414141414141">>} => <<"AAAAAAAAAAAAAAAAAAAA">>},0,true},topics => [skip,skip,skip,skip],lengths => skip,numbers => skip,hashes => skip},<<"address">>,<<"AAAAAAAAAAAAAAAAAAAA">>],
+       {ok,#{rows => 2,seen => #{address => {2,2}},address => {#{<<"AAAAAAAAAAAAAAAAAAAA">> => <<"AAAAAAAAAAAAAAAAAAAA">>,{spelling,<<"0x4141414141414141414141414141414141414141">>} => <<"AAAAAAAAAAAAAAAAAAAA">>},0,false},topics => [skip,skip,skip,skip],lengths => skip,numbers => skip,hashes => skip}}}.
+{field,[#{rows => 2,seen => #{hashes => {1,1}},address => skip,topics => [skip,skip,skip,skip],lengths => skip,numbers => skip,hashes => {#{<<"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">> => <<"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">>,{spelling,<<"0x4141414141414141414141414141414141414141414141414141414141414141">>} => <<"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">>},0,true}},<<"blockHash">>,<<"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">>],
+       {ok,#{rows => 2,seen => #{hashes => {2,2}},address => skip,topics => [skip,skip,skip,skip],lengths => skip,numbers => skip,hashes => {#{<<"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">> => <<"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">>,{spelling,<<"0x4141414141414141414141414141414141414141414141414141414141414141">>} => <<"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">>},0,false}}}}.
+{field,[#{rows => 1,seen => #{address => {1,1}},address => {#{<<"AAAAAAAAAAAAAAAAAAAA">> => <<"AAAAAAAAAAAAAAAAAAAA">>,{spelling,<<"0x4141414141414141414141414141414141414141">>} => <<"AAAAAAAAAAAAAAAAAAAA">>},0,true},topics => [skip,skip,skip,skip],lengths => skip,numbers => skip,hashes => skip},<<"address">>,<<"0x4141414141414141414141414141414141414141">>],
+       {ok,#{rows => 1,seen => #{address => {1,1}},address => {#{<<"AAAAAAAAAAAAAAAAAAAA">> => <<"AAAAAAAAAAAAAAAAAAAA">>,{spelling,<<"0x4141414141414141414141414141414141414141">>} => <<"AAAAAAAAAAAAAAAAAAAA">>},0,true},topics => [skip,skip,skip,skip],lengths => skip,numbers => skip,hashes => skip}}}.
+{field,[#{rows => 1,seen => #{address => {0,0}},address => {#{},1,true},topics => [skip,skip,skip,skip],lengths => skip,numbers => skip,hashes => skip},<<"ADDRESS">>,<<"0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb">>],
+       {ok,#{rows => 1,seen => #{address => {0,0}},address => {#{<<16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8>> => <<16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8>>,{spelling,<<"0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb">>} => <<16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8,16#bb:8>>},0,false},topics => [skip,skip,skip,skip],lengths => skip,numbers => skip,hashes => skip}}}.
+{judge,[#{address => {only,#{<<"AAAAAAAAAAAAAAAAAAAA">> => true}},topics => [],block => {range,{unchecked,tag},{unchecked,tag}}},#{rows => 2,seen => #{address => {2,2}},address => {#{<<"AAAAAAAAAAAAAAAAAAAA">> => <<"AAAAAAAAAAAAAAAAAAAA">>,{spelling,<<"0x4141414141414141414141414141414141414141">>} => <<"AAAAAAAAAAAAAAAAAAAA">>},0,false},topics => [skip,skip,skip,skip],lengths => skip,numbers => skip,hashes => skip}],
+       {ok,{unverified,true}}}.
+{judge,[#{address => any,topics => [],block => {hash,<<"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">>}},#{rows => 2,seen => #{hashes => {2,2}},address => skip,topics => [skip,skip,skip,skip],lengths => skip,numbers => skip,hashes => {#{<<"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">> => <<"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">>,{spelling,<<"0x4141414141414141414141414141414141414141414141414141414141414141">>} => <<"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">>},0,false}}],
+       {ok,{unverified,true}}}.
+{judge,[#{address => any,topics => [],block => {hash,<<"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">>}},#{rows => 2,seen => #{hashes => {2,2}},address => skip,topics => [skip,skip,skip,skip],lengths => skip,numbers => skip,hashes => {#{<<"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">> => <<"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">>,{spelling,<<"0x4141414141414141414141414141414141414141414141414141414141414141">>} => <<"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">>},0,true}}],
        {ok,{matched,false}}}.
-{judge,[#{address => any,topics => [{only,#{<<1:256>> => true}},any,{only,#{<<2:256>> => true,<<3:256>> => true}}],block => {range,16,32}},
-        #{address => skip,topics => [{#{<<1:256>> => <<1:256>>,<<9:256>> => <<9:256>>},-1,false},skip,{#{<<3:256>> => <<3:256>>},1,true},skip],lengths => {3,true},numbers => {16,32,true},hashes => skip}],
-       {ok,{mismatch,topics}}}.
-{judge,[#{address => any,topics => [{only,#{<<1:256>> => true}},any,{only,#{<<2:256>> => true,<<3:256>> => true}}],block => {range,16,32}},
-        #{address => skip,topics => [{#{<<1:256>> => <<1:256>>},0,true},skip,{#{<<3:256>> => <<3:256>>,<<2:256>> => <<2:256>>},0,true},skip],lengths => {3,true},numbers => {16,32,true},hashes => skip}],
-       {ok,{matched,false}}}.
-{judge,[#{address => any,topics => [{only,#{<<1:256>> => true}},any,{only,#{<<2:256>> => true,<<3:256>> => true}}],block => {range,16,32}},
-        #{address => skip,topics => [{#{<<1:256>> => <<1:256>>},0,true},skip,{#{<<3:256>> => <<3:256>>,<<2:256>> => <<2:256>>,<<4:256>> => <<4:256>>},-1,false},skip],lengths => {3,true},numbers => {16,32,true},hashes => skip}],
-       {ok,{mismatch,topics}}}.
-{judge,[#{address => any,topics => [{only,#{<<1:256>> => true}},any,{only,#{<<2:256>> => true,<<3:256>> => true}}],block => {range,16,32}},
-        #{address => skip,topics => [{#{<<1:256>> => <<1:256>>},0,true},skip,{#{<<3:256>> => <<3:256>>},1,true},skip],lengths => {2,true},numbers => {16,32,true},hashes => skip}],
-       {ok,{mismatch,topics}}}.
-{judge,[#{address => any,topics => [{only,#{<<1:256>> => true}},any,{only,#{<<2:256>> => true,<<3:256>> => true}}],block => {range,16,32}},
-        #{address => skip,topics => [{#{<<1:256>> => <<1:256>>},0,true},skip,{#{<<3:256>> => <<3:256>>},1,true},skip],lengths => {3,true},numbers => {15,32,true},hashes => skip}],
-       {ok,{mismatch,from_block}}}.
-{judge,[#{address => any,topics => [{only,#{<<1:256>> => true}},any,{only,#{<<2:256>> => true,<<3:256>> => true}}],block => {range,16,32}},
-        #{address => skip,topics => [{#{<<1:256>> => <<1:256>>},0,true},skip,{#{<<3:256>> => <<3:256>>},1,true},skip],lengths => {3,true},numbers => {16,33,true},hashes => skip}],
-       {ok,{mismatch,to_block}}}.
-{judge,[#{address => any,topics => [{only,#{<<1:256>> => true}},any,{only,#{<<2:256>> => true,<<3:256>> => true}}],block => {range,16,32}},
-        #{address => skip,topics => [{#{<<1:256>> => <<1:256>>},0,true},skip,{#{<<3:256>> => <<3:256>>},1,true},skip],lengths => {3,true},numbers => {16,32,false},hashes => skip}],
-       {ok,{partial,true}}}.
-{judge,[#{address => any,topics => [{only,#{<<1:256>> => true}},any,{only,#{<<2:256>> => true,<<3:256>> => true}}],block => {range,16,32}},
-        #{address => skip,topics => [{#{<<1:256>> => <<1:256>>},0,true},skip,{#{<<3:256>> => <<3:256>>},1,true},skip],lengths => {3,true},numbers => {15,32,false},hashes => skip}],
-       {ok,{mismatch,from_block}}}.
-{judge,[#{address => any,topics => [{only,#{<<1:256>> => true}},any,{only,#{<<2:256>> => true,<<3:256>> => true}}],block => {range,16,32}},
-        #{address => skip,topics => [{#{<<1:256>> => <<1:256>>},0,false},skip,{#{<<3:256>> => <<3:256>>},1,false},skip],lengths => {3,false},numbers => {16,32,false},hashes => skip}],
+{judge,[#{address => {only,#{<<"AAAAAAAAAAAAAAAAAAAA">> => true}},topics => [],block => {range,{unchecked,tag},{unchecked,tag}}},#{rows => 2,seen => #{address => {1,2}},address => {#{<<"AAAAAAAAAAAAAAAAAAAA">> => <<"AAAAAAAAAAAAAAAAAAAA">>,{spelling,<<"0x4141414141414141414141414141414141414141">>} => <<"AAAAAAAAAAAAAAAAAAAA">>},0,true},topics => [skip,skip,skip,skip],lengths => skip,numbers => skip,hashes => skip}],
        {ok,{unverified,true}}}.
 {judge,[#{address => any,topics => [{only,#{<<1:256>> => true}},any,{only,#{<<2:256>> => true,<<3:256>> => true}}],block => {range,16,32}},
-        #{address => skip,topics => [{#{},1,true},skip,{#{},2,true},skip],lengths => {nil,true},numbers => {nil,nil,true},hashes => skip}],
+        #{rows => 1,seen => #{address => {1,1},topics => {1,1},numbers => {1,1},hashes => {1,1}},address => skip,topics => [{#{<<1:256>> => <<1:256>>},0,true},skip,{#{<<3:256>> => <<3:256>>},1,true},skip],lengths => {3,true},numbers => {16,32,true},hashes => skip}],
+       {ok,{matched,false}}}.
+{judge,[#{address => any,topics => [{only,#{<<1:256>> => true}},any,{only,#{<<2:256>> => true,<<3:256>> => true}}],block => {range,16,32}},
+        #{rows => 1,seen => #{address => {1,1},topics => {1,1},numbers => {1,1},hashes => {1,1}},address => skip,topics => [{#{<<1:256>> => <<1:256>>,<<9:256>> => <<9:256>>},-1,false},skip,{#{<<3:256>> => <<3:256>>},1,true},skip],lengths => {3,true},numbers => {16,32,true},hashes => skip}],
+       {ok,{mismatch,topics}}}.
+{judge,[#{address => any,topics => [{only,#{<<1:256>> => true}},any,{only,#{<<2:256>> => true,<<3:256>> => true}}],block => {range,16,32}},
+        #{rows => 1,seen => #{address => {1,1},topics => {1,1},numbers => {1,1},hashes => {1,1}},address => skip,topics => [{#{<<1:256>> => <<1:256>>},0,true},skip,{#{<<3:256>> => <<3:256>>,<<2:256>> => <<2:256>>},0,true},skip],lengths => {3,true},numbers => {16,32,true},hashes => skip}],
+       {ok,{matched,false}}}.
+{judge,[#{address => any,topics => [{only,#{<<1:256>> => true}},any,{only,#{<<2:256>> => true,<<3:256>> => true}}],block => {range,16,32}},
+        #{rows => 1,seen => #{address => {1,1},topics => {1,1},numbers => {1,1},hashes => {1,1}},address => skip,topics => [{#{<<1:256>> => <<1:256>>},0,true},skip,{#{<<3:256>> => <<3:256>>,<<2:256>> => <<2:256>>,<<4:256>> => <<4:256>>},-1,false},skip],lengths => {3,true},numbers => {16,32,true},hashes => skip}],
+       {ok,{mismatch,topics}}}.
+{judge,[#{address => any,topics => [{only,#{<<1:256>> => true}},any,{only,#{<<2:256>> => true,<<3:256>> => true}}],block => {range,16,32}},
+        #{rows => 1,seen => #{address => {1,1},topics => {1,1},numbers => {1,1},hashes => {1,1}},address => skip,topics => [{#{<<1:256>> => <<1:256>>},0,true},skip,{#{<<3:256>> => <<3:256>>},1,true},skip],lengths => {2,true},numbers => {16,32,true},hashes => skip}],
+       {ok,{mismatch,topics}}}.
+{judge,[#{address => any,topics => [{only,#{<<1:256>> => true}},any,{only,#{<<2:256>> => true,<<3:256>> => true}}],block => {range,16,32}},
+        #{rows => 1,seen => #{address => {1,1},topics => {1,1},numbers => {1,1},hashes => {1,1}},address => skip,topics => [{#{<<1:256>> => <<1:256>>},0,true},skip,{#{<<3:256>> => <<3:256>>},1,true},skip],lengths => {3,true},numbers => {15,32,true},hashes => skip}],
+       {ok,{mismatch,from_block}}}.
+{judge,[#{address => any,topics => [{only,#{<<1:256>> => true}},any,{only,#{<<2:256>> => true,<<3:256>> => true}}],block => {range,16,32}},
+        #{rows => 1,seen => #{address => {1,1},topics => {1,1},numbers => {1,1},hashes => {1,1}},address => skip,topics => [{#{<<1:256>> => <<1:256>>},0,true},skip,{#{<<3:256>> => <<3:256>>},1,true},skip],lengths => {3,true},numbers => {16,33,true},hashes => skip}],
+       {ok,{mismatch,to_block}}}.
+{judge,[#{address => any,topics => [{only,#{<<1:256>> => true}},any,{only,#{<<2:256>> => true,<<3:256>> => true}}],block => {range,16,32}},
+        #{rows => 1,seen => #{address => {1,1},topics => {1,1},numbers => {1,1},hashes => {1,1}},address => skip,topics => [{#{<<1:256>> => <<1:256>>},0,true},skip,{#{<<3:256>> => <<3:256>>},1,true},skip],lengths => {3,true},numbers => {16,32,false},hashes => skip}],
+       {ok,{partial,true}}}.
+{judge,[#{address => any,topics => [{only,#{<<1:256>> => true}},any,{only,#{<<2:256>> => true,<<3:256>> => true}}],block => {range,16,32}},
+        #{rows => 2,seen => #{address => {2,2},topics => {2,2},numbers => {1,2},hashes => {2,2}},address => skip,topics => [{#{<<1:256>> => <<1:256>>},0,true},skip,{#{<<3:256>> => <<3:256>>},1,true},skip],lengths => {3,true},numbers => {16,32,true},hashes => skip}],
+       {ok,{partial,true}}}.
+{judge,[#{address => any,topics => [{only,#{<<1:256>> => true}},any,{only,#{<<2:256>> => true,<<3:256>> => true}}],block => {range,16,32}},
+        #{rows => 2,seen => #{address => {2,2},topics => {1,2},numbers => {2,2},hashes => {2,2}},address => skip,topics => [{#{<<1:256>> => <<1:256>>},0,true},skip,{#{<<3:256>> => <<3:256>>},1,true},skip],lengths => {3,true},numbers => {16,32,true},hashes => skip}],
+       {ok,{partial,true}}}.
+{judge,[#{address => any,topics => [{only,#{<<1:256>> => true}},any,{only,#{<<2:256>> => true,<<3:256>> => true}}],block => {range,16,32}},
+        #{rows => 1,seen => #{address => {1,1},topics => {1,1},numbers => {1,1},hashes => {1,1}},address => skip,topics => [{#{<<1:256>> => <<1:256>>},0,true},skip,{#{<<3:256>> => <<3:256>>},1,true},skip],lengths => {3,true},numbers => {15,32,false},hashes => skip}],
+       {ok,{mismatch,from_block}}}.
+{judge,[#{address => any,topics => [{only,#{<<1:256>> => true}},any,{only,#{<<2:256>> => true,<<3:256>> => true}}],block => {range,16,32}},
+        #{rows => 1,seen => #{address => {1,1},topics => {1,1},numbers => {1,1},hashes => {1,1}},address => skip,topics => [{#{<<1:256>> => <<1:256>>},0,false},skip,{#{<<3:256>> => <<3:256>>},1,false},skip],lengths => {3,false},numbers => {16,32,false},hashes => skip}],
+       {ok,{unverified,true}}}.
+{judge,[#{address => any,topics => [{only,#{<<1:256>> => true}},any,{only,#{<<2:256>> => true,<<3:256>> => true}}],block => {range,16,32}},
+        #{rows => 0,seen => #{},address => skip,topics => [{#{},1,true},skip,{#{},2,true},skip],lengths => {nil,true},numbers => {nil,nil,true},hashes => skip}],
        {ok,{matched,false}}}.
 {judge,[#{address => any,topics => [{only,#{<<1:256>> => true}},any,{only,#{<<2:256>> => true,<<3:256>> => true}}],block => {range,16,32}},
         unreadable],
        {ok,{unverified,true}}}.
 {judge,[#{address => any,topics => [{only,#{<<1:256>> => true}},any],block => {range,16,{unchecked,tag}}},
-        #{address => skip,topics => [{#{<<1:256>> => <<1:256>>},0,true},skip,skip,skip],lengths => {1,true},numbers => {16,90,true},hashes => skip}],
+        #{rows => 1,seen => #{address => {1,1},topics => {1,1},numbers => {1,1},hashes => {1,1}},address => skip,topics => [{#{<<1:256>> => <<1:256>>},0,true},skip,skip,skip],lengths => {1,true},numbers => {16,90,true},hashes => skip}],
        {ok,{partial,false}}}.
 {judge,[#{address => any,topics => [{only,#{<<1:256>> => true}},any],block => {range,16,{unchecked,tag}}},
-        #{address => skip,topics => [{#{<<1:256>> => <<1:256>>},0,true},skip,skip,skip],lengths => {0,true},numbers => {16,90,true},hashes => skip}],
+        #{rows => 1,seen => #{address => {1,1},topics => {1,1},numbers => {1,1},hashes => {1,1}},address => skip,topics => [{#{<<1:256>> => <<1:256>>},0,true},skip,skip,skip],lengths => {0,true},numbers => {16,90,true},hashes => skip}],
        {ok,{mismatch,topics}}}.
 {judge,[#{address => any,topics => [{only,#{<<1:256>> => true}},any],block => {range,16,{unchecked,tag}}},
-        #{address => skip,topics => [{#{<<1:256>> => <<1:256>>},0,true},skip,skip,skip],lengths => {2,true},numbers => {15,90,true},hashes => skip}],
+        #{rows => 1,seen => #{address => {1,1},topics => {1,1},numbers => {1,1},hashes => {1,1}},address => skip,topics => [{#{<<1:256>> => <<1:256>>},0,true},skip,skip,skip],lengths => {2,true},numbers => {15,90,true},hashes => skip}],
        {ok,{mismatch,from_block}}}.
 {judge,[#{address => {only,#{<<10:160>> => true}},topics => {unchecked,ambiguous},block => {range,{unchecked,tag},{unchecked,tag}}},
-        #{address => {#{<<10:160>> => <<10:160>>},0,true},topics => [skip,skip,skip,skip],lengths => skip,numbers => skip,hashes => skip}],
+        #{rows => 1,seen => #{address => {1,1},topics => {1,1},numbers => {1,1},hashes => {1,1}},address => {#{<<10:160>> => <<10:160>>},0,true},topics => [skip,skip,skip,skip],lengths => skip,numbers => skip,hashes => skip}],
        {ok,{partial,false}}}.
 {judge,[#{address => {only,#{<<10:160>> => true}},topics => {unchecked,ambiguous},block => {range,{unchecked,tag},{unchecked,tag}}},
-        #{address => {#{<<10:160>> => <<10:160>>,<<11:160>> => <<11:160>>},-1,false},topics => [skip,skip,skip,skip],lengths => skip,numbers => skip,hashes => skip}],
+        #{rows => 1,seen => #{address => {1,1},topics => {1,1},numbers => {1,1},hashes => {1,1}},address => {#{<<10:160>> => <<10:160>>,<<11:160>> => <<11:160>>},-1,false},topics => [skip,skip,skip,skip],lengths => skip,numbers => skip,hashes => skip}],
        {ok,{mismatch,address}}}.
 {judge,[#{address => {only,#{<<10:160>> => true}},topics => {unchecked,ambiguous},block => {range,{unchecked,tag},{unchecked,tag}}},
-        #{address => {#{<<10:160>> => <<10:160>>},0,false},topics => [skip,skip,skip,skip],lengths => skip,numbers => skip,hashes => skip}],
+        #{rows => 1,seen => #{address => {1,1},topics => {1,1},numbers => {1,1},hashes => {1,1}},address => {#{<<10:160>> => <<10:160>>},0,false},topics => [skip,skip,skip,skip],lengths => skip,numbers => skip,hashes => skip}],
        {ok,{unverified,true}}}.
 {judge,[#{address => any,topics => [],block => {hash,<<9:256>>}},
-        #{address => skip,topics => [skip,skip,skip,skip],lengths => skip,numbers => skip,hashes => {#{<<9:256>> => <<9:256>>},1,true}}],
+        #{rows => 1,seen => #{address => {1,1},topics => {1,1},numbers => {1,1},hashes => {1,1}},address => skip,topics => [skip,skip,skip,skip],lengths => skip,numbers => skip,hashes => {#{<<9:256>> => <<9:256>>},0,true}}],
        {ok,{matched,false}}}.
 {judge,[#{address => any,topics => [],block => {hash,<<9:256>>}},
-        #{address => skip,topics => [skip,skip,skip,skip],lengths => skip,numbers => skip,hashes => {#{<<9:256>> => <<9:256>>,<<8:256>> => <<8:256>>},2,true}}],
+        #{rows => 1,seen => #{address => {1,1},topics => {1,1},numbers => {1,1},hashes => {1,1}},address => skip,topics => [skip,skip,skip,skip],lengths => skip,numbers => skip,hashes => {#{<<9:256>> => <<9:256>>,<<8:256>> => <<8:256>>},-1,false}}],
        {ok,{mismatch,block_hash}}}.
 {judge,[#{address => any,topics => [],block => {hash,<<9:256>>}},
-        #{address => skip,topics => [skip,skip,skip,skip],lengths => skip,numbers => skip,hashes => {#{<<9:256>> => <<9:256>>},1,false}}],
+        #{rows => 1,seen => #{address => {1,1},topics => {1,1},numbers => {1,1},hashes => {1,1}},address => skip,topics => [skip,skip,skip,skip],lengths => skip,numbers => skip,hashes => {#{<<9:256>> => <<9:256>>},0,false}}],
        {ok,{unverified,true}}}.
 {judge,[#{address => any,topics => [],block => {range,{unchecked,tag},{unchecked,tag}}},
         unreadable],

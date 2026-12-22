@@ -90,6 +90,33 @@ defmodule Lasso.Core.Transport.LogFilterCheckTest do
         {"a wrong topic beside an unreadable block number", @full,
          quote(do: rows([row(%{"blockNumber" => 16}), row(%{"topics" => [t(9), t(7), t(2)]})])),
          {:mismatch, :topics}},
+        {"an address in raw bytes after its hex spelling",
+         %{
+           "address" => "0x" <> String.duplicate("41", 20),
+           "fromBlock" => "0x10",
+           "toBlock" => "0x20"
+         },
+         quote(
+           do:
+             rows([
+               row(%{"address" => "0x" <> String.duplicate("41", 20)}),
+               row(%{"address" => String.duplicate("A", 20)})
+             ])
+         ), {:partial, true}},
+        {"a block hash in raw bytes after its hex spelling",
+         %{"blockHash" => "0x" <> String.duplicate("41", 32)},
+         quote(
+           do:
+             rows([
+               row(%{"blockHash" => "0x" <> String.duplicate("41", 32)}),
+               row(%{"blockHash" => String.duplicate("A", 32)})
+             ])
+         ), {:unverified, true}},
+        {"a key repeated in one row beside a row lacking it", @full,
+         quote(
+           do:
+             ~s([{"address":"#{@wanted}","topics":["#{t(1)}","0x","#{t(2)}"],"blockNumber":"0x10","blockNumber":"0x11"},{"address":"#{@wanted}","topics":["#{t(1)}","0x","#{t(2)}"]}])
+         ), {:partial, true}},
         {"a null result", @full, "null", {:unverified, true}},
         {"a non-object element", @full, "[1]", {:unverified, true}},
         {"tag bounds around good rows",
@@ -133,7 +160,7 @@ defmodule Lasso.Core.Transport.LogFilterCheckTest do
           ~s({"jsonrpc":"2.0","id":"lasso-1","extra":[{"address":"#{@foreign}"}],) <>
             ~s("pad":"#{String.duplicate("0", padding)}", "result" : ) <> result <> " }"
 
-        assert {:ok, validated} = UpstreamResponse.parse_unary(body, LogFilter.reading(filter))
+        assert {:ok, validated} = UpstreamResponse.parse_unary(body, LogFilter.summary(filter))
         assert {:ok, success} = UpstreamResponse.finalize_unary(validated, body, "lasso-1", 1)
         assert is_integer(success.result_offset) == (padding == 0)
         assert LogFilter.judge(filter, validated.log_rows) == unquote(verdict)
@@ -148,8 +175,8 @@ defmodule Lasso.Core.Transport.LogFilterCheckTest do
     filter = PreparedRequest.log_filter("eth_getLogs", [%{"fromBlock" => "latest"}])
     body = ~s({"jsonrpc":"2.0","id":1,"result":#{rows([row()])}})
 
-    assert LogFilter.reading(filter) == nil
-    assert {:ok, validated} = UpstreamResponse.parse_unary(body, LogFilter.reading(filter))
+    assert LogFilter.summary(filter) == nil
+    assert {:ok, validated} = UpstreamResponse.parse_unary(body, LogFilter.summary(filter))
     assert validated.log_rows == :unreadable
     assert LogFilter.judge(filter, validated.log_rows) == {:unverified, false}
   end
@@ -209,7 +236,7 @@ defmodule Lasso.Core.Transport.LogFilterCheckTest do
     wanted = for i <- 1..4_096, do: address(i)
     filter = PreparedRequest.log_filter("eth_getLogs", [%{"address" => wanted}])
     body = logs_body(List.duplicate(List.last(wanted), 2_000))
-    {:ok, validated} = UpstreamResponse.parse_unary(body, LogFilter.reading(filter))
+    {:ok, validated} = UpstreamResponse.parse_unary(body, LogFilter.summary(filter))
 
     assert {set, 4_095, true} = validated.log_rows.address
 
@@ -224,7 +251,7 @@ defmodule Lasso.Core.Transport.LogFilterCheckTest do
     wanted = for i <- 1..3, do: address(i)
     filter = PreparedRequest.log_filter("eth_getLogs", [%{"address" => wanted}])
     body = logs_body(wanted ++ [address(4), address(5)] ++ wanted)
-    {:ok, validated} = UpstreamResponse.parse_unary(body, LogFilter.reading(filter))
+    {:ok, validated} = UpstreamResponse.parse_unary(body, LogFilter.summary(filter))
 
     assert {_set, -1, false} = validated.log_rows.address
     assert LogFilter.judge(filter, validated.log_rows) == {:mismatch, :address}
@@ -277,7 +304,7 @@ defmodule Lasso.Core.Transport.LogFilterCheckTest do
 
   defp validate(result, filter) do
     body = ~s({"jsonrpc":"2.0","id":1,"result":#{result}})
-    {:ok, validated} = UpstreamResponse.parse_unary(body, LogFilter.reading(filter))
+    {:ok, validated} = UpstreamResponse.parse_unary(body, LogFilter.summary(filter))
     {UpstreamResponse.finalize_unary(validated, body, 1, 1), validated.log_rows}
   end
 end

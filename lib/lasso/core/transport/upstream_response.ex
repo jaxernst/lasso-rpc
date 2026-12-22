@@ -60,33 +60,33 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
   @doc """
   Validates the envelope of one response in a single streaming decode.
 
-  The same pass folds each element of a top-level `result` array into a
-  `LassoCore.LogFilter` summary that keeps what `log_reading` asks for, as `log_rows`, the
-  input of `LassoCore.LogFilter.judge/2`. Rows are read as they are decoded and never
-  retained. The default reading of nil leaves the rows unread.
+  The same pass folds each element of a top-level `result` array into `log_summary`, a
+  `LassoCore.LogFilter` summary, and returns it as `log_rows`, the input of
+  `LassoCore.LogFilter.judge/2`. Rows are read as they are decoded and never retained. The
+  default of nil leaves the rows unread.
   """
-  @spec parse_unary(binary(), LassoCore.LogFilter.reading() | nil) :: parsed()
-  def parse_unary(raw_bytes, log_reading \\ nil)
+  @spec parse_unary(binary(), LassoCore.LogFilter.summary() | nil) :: parsed()
+  def parse_unary(raw_bytes, log_summary \\ nil)
 
-  def parse_unary(raw_bytes, log_reading) when is_binary(raw_bytes) do
+  def parse_unary(raw_bytes, log_summary) when is_binary(raw_bytes) do
     case response_mode(raw_bytes) do
       {:found, mode, id_span, result_offset} ->
         raw_bytes
-        |> decode_response(mode, log_reading)
+        |> decode_response(mode, log_summary)
         |> attach_known_id_span(id_span, result_offset)
 
       :unknown ->
         raw_bytes
-        |> decode_response(:discard, log_reading)
+        |> decode_response(:discard, log_summary)
         |> retain_error_data(raw_bytes)
         |> attach_id_span(raw_bytes)
     end
   end
 
-  def parse_unary(_raw_bytes, _log_reading), do: {:invalid, :invalid_json, nil}
+  def parse_unary(_raw_bytes, _log_summary), do: {:invalid, :invalid_json, nil}
 
-  defp decode_response(raw_bytes, mode, log_reading) do
-    case decode(raw_bytes, mode, log_reading) do
+  defp decode_response(raw_bytes, mode, log_summary) do
+    case decode(raw_bytes, mode, log_summary) do
       {{:container, :object}, {:root, fields}, rest} ->
         if only_json_whitespace?(rest) do
           classify_fields(fields)
@@ -137,7 +137,7 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
   def parse_ws_frame(raw_bytes) when is_binary(raw_bytes) do
     # A frame's parse cannot know which request it answers, so it keeps a bounded summary
     # that any filter can be judged against.
-    case parse_unary(raw_bytes, LassoCore.LogFilter.reading(:unknown)) do
+    case parse_unary(raw_bytes, LassoCore.LogFilter.summary(:unknown)) do
       {:ok, %Validated{id: transport_id} = validated} ->
         if transport_id?(transport_id) do
           case locate_id(validated, raw_bytes) do
@@ -285,17 +285,17 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
   defp float_decoder(:discard), do: fn _token -> :float end
   defp float_decoder(:retain_error), do: &:erlang.binary_to_float/1
 
-  defp decode(raw_bytes, mode, log_reading) do
-    :json.decode(raw_bytes, {:root, log_reading}, decoders(mode))
+  defp decode(raw_bytes, mode, log_summary) do
+    :json.decode(raw_bytes, {:root, log_summary}, decoders(mode))
   rescue
     _error -> :invalid_json
   catch
     _kind, _reason -> :invalid_json
   end
 
-  defp initial_fields(log_reading) do
+  defp initial_fields(log_summary) do
     %{
-      log_reading: log_reading,
+      log_summary: log_summary,
       jsonrpc: :missing,
       jsonrpc_count: 0,
       id: :missing,
@@ -313,7 +313,7 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
     %{code: :missing, code_count: 0, message: :missing, message_count: 0, data_seen?: false}
   end
 
-  defp object_start({:root, log_reading}, _mode), do: {:object, 0, initial_fields(log_reading)}
+  defp object_start({:root, log_summary}, _mode), do: {:object, 0, initial_fields(log_summary)}
 
   defp object_start({:results, _shape, summary}, :discard),
     do: {:log, LassoCore.LogFilter.row(summary)}
@@ -346,8 +346,8 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
     {:retained_object, depth, [{key, value} | pairs], fields}
   end
 
-  defp object_push(key, value, {:log, row}),
-    do: {:log, LassoCore.LogFilter.field(row, key, value)}
+  defp object_push(key, value, {:log, summary}),
+    do: {:log, LassoCore.LogFilter.field(summary, key, value)}
 
   defp object_push(_key, _value, accumulator), do: accumulator
 
@@ -363,8 +363,8 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
     {{:container, :object}, old_accumulator}
   end
 
-  defp object_finish({:log, row}, old_accumulator),
-    do: {{:row_read, LassoCore.LogFilter.row_end(row)}, old_accumulator}
+  defp object_finish({:log, summary}, old_accumulator),
+    do: {{:row_read, summary}, old_accumulator}
 
   defp object_finish({:retained_object, 1, pairs, fields}, old_accumulator) do
     value = pairs |> Enum.reverse() |> Map.new()
@@ -377,10 +377,10 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
 
   defp array_start({:root, _fields}, _mode), do: {:array, 0, nil}
 
-  defp array_start({:object, 0, %{log_reading: reading}}, :discard) when reading != nil,
-    do: {:results, :empty, LassoCore.LogFilter.summary(reading)}
+  defp array_start({:object, 0, %{log_summary: summary}}, :discard) when summary != nil,
+    do: {:results, :empty, summary}
 
-  defp array_start({:log, _row}, :discard), do: {:row_array, [], 0}
+  defp array_start({:log, _summary}, :discard), do: {:row_array, [], 0}
 
   defp array_start(old_accumulator, :discard),
     do: {:array, accumulator_depth(old_accumulator) + 1, :empty}
@@ -397,7 +397,7 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
     do: {:results, :nonempty, summary}
 
   defp array_push(_value, {:results, _shape, summary}),
-    do: {:results, :nonempty, LassoCore.LogFilter.row_end(LassoCore.LogFilter.row(summary))}
+    do: {:results, :nonempty, LassoCore.LogFilter.row(summary)}
 
   defp array_push(value, {:row_array, values, count}) when count < @row_array_values,
     do: {:row_array, [value | values], count + 1}
@@ -430,7 +430,7 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
   defp accumulator_depth({:retained_object, depth, _pairs, _fields}), do: depth
   defp accumulator_depth({:retained_array, depth, _values}), do: depth
   defp accumulator_depth({:results, _shape, _summary}), do: 1
-  defp accumulator_depth({:log, _row}), do: 2
+  defp accumulator_depth({:log, _summary}), do: 2
   defp accumulator_depth({:row_array, _values, _count}), do: 3
 
   defp capture_response_field(fields, "jsonrpc", value) do

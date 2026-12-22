@@ -1,47 +1,29 @@
 defmodule LassoCore.LogFilter do
   @moduledoc """
-  Whether an `eth_getLogs` answer contradicts the filter its request sent.
+  Whether an `eth_getLogs` answer contradicts the filter its request sent. The rules are in
+  "Log filter check" in `docs/ARCHITECTURE.md`.
 
-  `filter/3` reads the sent criteria into constraints: the address alternatives, each topic
-  position's alternatives, and either the block hash or each block bound. Criteria keys may be
-  strings or atoms, which encode alike. A constraint that mainstream clients may read
-  differently is `{:unchecked, reason}` and never convicts:
-
-    * `:ambiguous`: another key a case-insensitive reader could take for this one, string and
-      atom keys with different values, a null or empty list of topic alternatives, or a block
-      hash beside a block bound;
-    * `:malformed`: a value that is not hex of the right size, or criteria that are not an
-      object;
-    * `:tag`: a missing bound or a tag such as `latest`, never turned into a height;
-    * `:too_many_topics`: more than four topic positions.
-
-  No address, a null address or an empty address list admits every contract, and a null topic
-  position admits every topic. Bounds compare as numbers whatever their hex spelling. Every
-  other method has no filter, `:none`.
-
-  A reply folds its rows into a bounded summary as it is decoded: `summary/1` starts it from
-  the `reading/1` a filter needs, and `row/1`, `field/3` and `row_end/1` read one element of the
-  result array. It keeps distinct addresses and distinct topics at each position up to a limit
-  and one more, the fewest topics any row has, the lowest and highest block number and up to
-  two distinct block hashes. An answer with more distinct values than a filter of the limit
-  admits must hold one outside it. Every key a case-insensitive reader could take for a row
-  field counts, so a wrong value under any of them convicts, while the field is no longer
-  fully checked. A row marked `removed` is judged like any other: the flag says nothing about
-  which filter the row matches.
-
-  `judge/2` returns `{:mismatch, constraint}` when any row breaks a constraint: an address or
-  topic outside the alternatives, a row with fewer topics than a position that names values,
-  a block number outside a numeric bound or another block hash. A row short only of trailing
-  positions without values is unchecked, since clients differ there. Otherwise the answer is
-  `:matched` when every constraint was checked on every row, `:partial` when some were and
-  `:unverified` when none were, paired with whether a reply value left a checkable constraint
-  unchecked. An empty answer breaks nothing and shows nothing about completeness.
+  `filter/3` reads the sent criteria into constraints; one that mainstream clients could read
+  differently is `{:unchecked, reason}` and never convicts. A reply folds its rows into the
+  bounded `summary/1` as it is decoded: `row/1` starts each element of the result array and
+  `field/3` reads one of its members. A field is fully read when every row held one readable
+  value under its exact key, so a key repeated in one row cannot stand in for another row
+  lacking it. `judge/2` returns the verdict, paired with whether a reply value left a
+  checkable constraint unchecked.
   """
 
   @positions 4
   @unknown_addresses 1_024
   @unknown_topics 128
   @exact ["address", "topics", "fromBlock", "toBlock", "blockHash", "blockNumber"]
+  @folded %{
+    "address" => "address",
+    "topics" => "topics",
+    "fromblock" => "fromBlock",
+    "toblock" => "toBlock",
+    "blockhash" => "blockHash",
+    "blocknumber" => "blockNumber"
+  }
   @tags [nil, "latest", "pending", "safe", "finalized", "earliest"]
 
   @type set :: %{optional(binary()) => true}
@@ -53,24 +35,18 @@ defmodule LassoCore.LogFilter do
           :none
           | unchecked()
           | %{address: selection(), topics: [selection()] | unchecked(), block: block()}
-  @type reading :: %{
-          address: non_neg_integer() | nil,
-          topics: [non_neg_integer() | nil],
-          lengths: boolean(),
-          numbers: boolean(),
-          hashes: boolean()
-        }
-  @type kept :: {%{optional(binary()) => binary()}, integer(), boolean()} | :skip
+  @type kept :: {%{optional(term()) => binary()}, integer(), boolean()} | :skip
   @type summary ::
           %{
+            rows: non_neg_integer(),
+            seen: %{optional(atom()) => {non_neg_integer(), non_neg_integer()}},
             address: kept(),
             topics: [kept()],
             lengths: {non_neg_integer() | nil, boolean()} | :skip,
             numbers: {non_neg_integer() | nil, non_neg_integer() | nil, boolean()} | :skip,
-            hashes: {%{optional(binary()) => binary()}, non_neg_integer(), boolean()} | :skip
+            hashes: kept()
           }
           | :unreadable
-  @type row :: {summary(), boolean(), boolean(), boolean(), boolean()}
   @type constraint :: :address | :topics | :from_block | :to_block | :block_hash
   @type verdict :: {:mismatch, constraint()} | {:matched | :partial | :unverified, boolean()}
 
@@ -99,119 +75,97 @@ defmodule LassoCore.LogFilter do
   @spec alias_of(term()) :: binary() | nil
   def alias_of(key) when key in @exact, do: nil
 
+  # Every name starts with one of these bytes and, casefolded from any spelling, fits in 13.
   def alias_of(<<first, _::binary>> = key)
       when first in [?a, ?A, ?t, ?T, ?b, ?B, ?f, ?F] and byte_size(key) >= 6 and
-             byte_size(key) <= 13 do
-    cond do
-      Regex.match?(~r/\Aaddress\z/iu, key) -> "address"
-      Regex.match?(~r/\Atopics\z/iu, key) -> "topics"
-      Regex.match?(~r/\Ablockhash\z/iu, key) -> "blockHash"
-      Regex.match?(~r/\Ablocknumber\z/iu, key) -> "blockNumber"
-      Regex.match?(~r/\Afromblock\z/iu, key) -> "fromBlock"
-      Regex.match?(~r/\Atoblock\z/iu, key) -> "toBlock"
-      true -> nil
-    end
-  end
+             byte_size(key) <= 13,
+      do: Map.get(@folded, :string.casefold(key))
 
   def alias_of(_key), do: nil
 
   @doc """
-  What a reply must keep for `judge/2`, or nil when no constraint needs its rows. `:unknown`
-  is the reading for a reply decoded before its request is known.
+  An empty summary keeping what `filter` needs from a reply's rows, or nil when no constraint
+  needs them. `:unknown` is the summary for a reply decoded before its request is known.
   """
-  @spec reading(filter() | :unknown) :: reading() | nil
-  def reading(:unknown) do
-    %{
-      address: @unknown_addresses,
-      topics: [@unknown_topics, @unknown_topics, @unknown_topics, @unknown_topics],
-      lengths: true,
-      numbers: true,
-      hashes: true
-    }
+  @spec summary(filter() | :unknown) :: summary() | nil
+  def summary(:unknown) do
+    unknown = {%{}, @unknown_topics, true}
+    start({%{}, @unknown_addresses, true}, [unknown, unknown, unknown, unknown], true, true, true)
   end
 
-  def reading(%{address: address, topics: topics, block: block}) do
+  def summary(%{address: address, topics: topics, block: block}) do
     positions = if is_list(topics), do: topics, else: []
+    kept = pad(:lists.map(&kept/1, positions))
 
-    case %{
-      address: limit(address),
-      topics: pad(:lists.map(&limit/1, positions)),
-      lengths: positions != [],
-      numbers: numeric?(block),
-      hashes: match?({:hash, _hash}, block)
-    } do
-      %{address: nil, topics: [nil, nil, nil, nil], lengths: false, numbers: false, hashes: false} ->
+    case {kept(address), kept, positions, numeric?(block), match?({:hash, _hash}, block)} do
+      {:skip, [:skip, :skip, :skip, :skip], [], false, false} ->
         nil
 
-      reading ->
-        reading
+      {address, kept, positions, numbers, hashes} ->
+        start(address, kept, positions != [], numbers, hashes)
     end
   end
 
-  def reading(_filter), do: nil
+  def summary(_filter), do: nil
 
-  defp limit({:only, set}), do: length(Map.values(set))
-  defp limit(_selection), do: nil
+  defp start(address, topics, lengths, numbers, hashes) do
+    %{
+      rows: 0,
+      seen: %{},
+      address: address,
+      topics: topics,
+      lengths: if(lengths, do: {nil, true}, else: :skip),
+      numbers: if(numbers, do: {nil, nil, true}, else: :skip),
+      hashes: if(hashes, do: {%{}, 1, true}, else: :skip)
+    }
+  end
 
-  defp pad(limits),
-    do: limits ++ :lists.sublist([nil, nil, nil, nil], @positions - length(limits))
+  defp kept({:only, set}), do: {%{}, length(Map.values(set)), true}
+  defp kept(_selection), do: :skip
+
+  defp pad(kept),
+    do: kept ++ :lists.sublist([:skip, :skip, :skip, :skip], @positions - length(kept))
 
   defp numeric?({:range, {:unchecked, _from}, {:unchecked, _to}}), do: false
   defp numeric?({:range, _from, _to}), do: true
   defp numeric?(_block), do: false
 
-  @doc "An empty summary that keeps what `reading` asks for."
-  @spec summary(reading()) :: summary()
-  def summary(%{address: address, topics: topics, lengths: lengths, numbers: numbers} = reading) do
-    %{
-      address: kept(address),
-      topics: :lists.map(&kept/1, topics),
-      lengths: if(lengths, do: {nil, true}, else: :skip),
-      numbers: if(numbers, do: {nil, nil, true}, else: :skip),
-      hashes: if(Map.fetch!(reading, :hashes), do: {%{}, 0, true}, else: :skip)
-    }
-  end
-
-  defp kept(nil), do: :skip
-  defp kept(limit), do: {%{}, limit, true}
-
   @doc "Starts reading one element of the result array."
-  @spec row(summary()) :: row()
-  def row(summary), do: {summary, false, false, false, false}
+  @spec row(summary()) :: summary()
+  def row(%{rows: rows} = s), do: %{s | rows: rows + 1}
 
   @doc """
-  Reads one member of a row. An array arrives as `{:json_array, first_values, length}`, with at
-  most its first four values.
+  Reads one member of the current row. An array arrives as `{:json_array, first_values, length}`,
+  with at most its first four values.
   """
-  @spec field(row(), term(), term()) :: row()
-  def field({s, _a, t, n, h}, "address", value), do: {address(s, value, true), true, t, n, h}
-  def field({s, a, _t, n, h}, "topics", value), do: {topics_of(s, value, true), a, true, n, h}
-  def field({s, a, t, _n, h}, "blockNumber", value), do: {number(s, value, true), a, t, true, h}
-  def field({s, a, t, n, _h}, "blockHash", value), do: {hash(s, value, true), a, t, n, true}
+  @spec field(summary(), term(), term()) :: summary()
+  def field(s, "address", value), do: address(seen(s, :address), value, true)
+  def field(s, "topics", value), do: topics_of(seen(s, :topics), value, true)
+  def field(s, "blockNumber", value), do: number(seen(s, :numbers), value, true)
+  def field(s, "blockHash", value), do: hash(seen(s, :hashes), value, true)
 
-  def field({s, a, t, n, h} = row, key, value) do
+  def field(s, key, value) do
     case alias_of(key) do
-      "address" -> {address(s, value, false), a, t, n, h}
-      "topics" -> {topics_of(s, value, false), a, t, n, h}
-      "blockNumber" -> {number(s, value, false), a, t, n, h}
-      "blockHash" -> {hash(s, value, false), a, t, n, h}
-      _other -> row
+      "address" -> address(s, value, false)
+      "topics" -> topics_of(s, value, false)
+      "blockNumber" -> number(s, value, false)
+      "blockHash" -> hash(s, value, false)
+      _other -> s
     end
   end
 
-  @doc "Finishes a row. A field it lacked leaves that constraint unchecked."
-  @spec row_end(row()) :: summary()
-  def row_end({s, a, t, n, h}) do
-    s = if a, do: s, else: unread_address(s)
-    s = if t, do: s, else: unread_topics(s)
-    s = if n, do: s, else: unread_numbers(s)
-    if h, do: s, else: unread_hashes(s)
+  # Counts the rows that hold a field, once per row.
+  defp seen(%{rows: row, seen: seen} = s, name) do
+    case Map.get(seen, name, {0, 0}) do
+      {_count, ^row} -> s
+      {count, _row} -> %{s | seen: Map.put(seen, name, {count + 1, row})}
+    end
   end
-
-  defp address(%{address: :skip} = s, _value, _exact), do: s
 
   defp address(%{address: kept} = s, value, exact),
     do: %{s | address: keep(kept, value, 20, exact)}
+
+  defp hash(%{hashes: kept} = s, value, exact), do: %{s | hashes: keep(kept, value, 32, exact)}
 
   defp topics_of(%{topics: topics, lengths: lengths} = s, {:json_array, values, count}, exact)
        when is_list(values) do
@@ -230,6 +184,10 @@ defmodule LassoCore.LogFilter do
   defp shortest({nil, readable}, count), do: {count, readable}
   defp shortest({least, readable}, count), do: {min(least, count), readable}
 
+  defp unread_topics(%{topics: topics, lengths: lengths} = s) do
+    %{s | topics: readable(topics, false), lengths: readable(lengths, false)}
+  end
+
   defp number(%{numbers: :skip} = s, _value, _exact), do: s
 
   defp number(%{numbers: {low, high, readable}} = s, value, exact) do
@@ -244,19 +202,8 @@ defmodule LassoCore.LogFilter do
   defp higher(nil, n), do: n
   defp higher(high, n), do: max(high, n)
 
-  # Two distinct hashes already show a row from a block other than any one named.
-  defp hash(%{hashes: :skip} = s, _value, _exact), do: s
-
-  defp hash(%{hashes: {_set, count, _readable}} = s, _value, _exact) when count >= 2, do: s
-
-  defp hash(%{hashes: {set, count, readable}} = s, value, exact) do
-    case remember(set, value, 32) do
-      :error -> %{s | hashes: {set, count, false}}
-      {:known, set} -> %{s | hashes: {set, count, readable and exact}}
-      {:new, set} -> %{s | hashes: {set, count + 1, readable and exact}}
-    end
-  end
-
+  # Keeps `room` distinct values and one more, which already shows a value outside any
+  # selection of `room`.
   defp keep(:skip, _value, _size, _exact), do: :skip
   defp keep({_set, room, _readable} = kept, _value, _size, _exact) when room < 0, do: kept
 
@@ -268,11 +215,10 @@ defmodule LassoCore.LogFilter do
     end
   end
 
-  # A set maps each distinct value's bytes, and the spelling it first arrived in, to its
-  # bytes, so a value repeated in that spelling is not decoded again. The keys cannot collide:
-  # a spelling is two bytes longer than twice the bytes.
+  # A set maps each distinct value's bytes, and `{:spelling, text}` for the text it first
+  # arrived as, to the bytes, so a value repeated in that spelling is not decoded again.
   defp remember(set, value, size) do
-    if Map.has_key?(set, value) do
+    if Map.has_key?(set, {:spelling, value}) do
       {:known, set}
     else
       case bytes(value, size) do
@@ -282,50 +228,36 @@ defmodule LassoCore.LogFilter do
         found ->
           if Map.has_key?(set, found),
             do: {:known, set},
-            else: {:new, Map.put(Map.put(set, found, found), value, found)}
+            else: {:new, set |> Map.put(found, found) |> Map.put({:spelling, value}, found)}
       end
     end
   end
 
-  defp unread_address(%{address: {set, room, _readable}} = s),
-    do: %{s | address: {set, room, false}}
-
-  defp unread_address(s), do: s
-
-  defp unread_topics(%{topics: topics, lengths: lengths} = s) do
-    %{
-      s
-      | topics: :lists.map(&unread_kept/1, topics),
-        lengths: if(lengths == :skip, do: :skip, else: {elem(lengths, 0), false})
-    }
-  end
-
-  defp unread_kept({set, room, _readable}), do: {set, room, false}
-  defp unread_kept(:skip), do: :skip
-
-  defp unread_numbers(%{numbers: {low, high, _readable}} = s),
-    do: %{s | numbers: {low, high, false}}
-
-  defp unread_numbers(s), do: s
-
-  defp unread_hashes(%{hashes: {set, count, _readable}} = s),
-    do: %{s | hashes: {set, count, false}}
-
-  defp unread_hashes(s), do: s
-
-  @doc "The verdict on a reply's rows, or `:unreadable` for a result that is no array."
+  @doc "The verdict on a reply's rows, or on `:unreadable` for a result that is no array."
   @spec judge(filter(), summary()) :: verdict()
   def judge(%{address: address, topics: topics, block: block}, rows) do
     verdict([
-      status(address, part(rows, :address), :address)
+      status(address, part(rows, :address, :address), :address)
       | topic_statuses(topics, rows) ++ block_statuses(block, rows)
     ])
   end
 
   def judge(_filter, _rows), do: {:unverified, false}
 
-  defp part(%{} = rows, key), do: Map.fetch!(rows, key)
-  defp part(_rows, _key), do: :unread
+  # A field's kept values, readable only when every row held it.
+  defp part(%{rows: rows, seen: seen} = s, key, name) do
+    {count, _row} = Map.get(seen, name, {0, 0})
+    readable(Map.fetch!(s, key), count == rows)
+  end
+
+  defp part(_rows, _key, _name), do: :unread
+
+  defp readable(kept, complete) when is_list(kept),
+    do: :lists.map(fn one -> readable(one, complete) end, kept)
+
+  defp readable({low, high, readable}, complete), do: {low, high, readable and complete}
+  defp readable({least, readable}, complete), do: {least, readable and complete}
+  defp readable(:skip, _complete), do: :skip
 
   defp status(:any, _kept, _name), do: :skip
   defp status({:unchecked, _reason}, _kept, _name), do: :filter
@@ -349,9 +281,13 @@ defmodule LassoCore.LogFilter do
   defp topic_statuses([], _rows), do: []
 
   defp topic_statuses(positions, rows) do
-    kept = part(rows, :topics)
-    kept = if is_list(kept), do: kept, else: [:unread, :unread, :unread, :unread]
-    [length_status(positions, part(rows, :lengths)) | position_statuses(positions, kept)]
+    kept =
+      case part(rows, :topics, :topics) do
+        kept when is_list(kept) -> kept
+        _unread -> [:unread, :unread, :unread, :unread]
+      end
+
+    [length_status(positions, part(rows, :lengths, :topics)) | position_statuses(positions, kept)]
   end
 
   defp position_statuses([position | positions], [kept | rest]),
@@ -380,27 +316,11 @@ defmodule LassoCore.LogFilter do
 
   defp block_statuses({:unchecked, _reason}, _rows), do: [:filter]
 
-  defp block_statuses({:hash, wanted}, rows) do
-    case part(rows, :hashes) do
-      {set, _count, readable} ->
-        cond do
-          :lists.any(fn found -> found != wanted end, Map.values(set)) ->
-            [{:mismatch, :block_hash}]
-
-          readable ->
-            [:checked]
-
-          true ->
-            [:reply]
-        end
-
-      _unread ->
-        [:reply]
-    end
-  end
+  defp block_statuses({:hash, wanted}, rows),
+    do: [status({:only, %{wanted => true}}, part(rows, :hashes, :hashes), :block_hash)]
 
   defp block_statuses({:range, from, to}, rows) do
-    numbers = part(rows, :numbers)
+    numbers = part(rows, :numbers, :numbers)
     [bound_status(from, numbers, :from_block), bound_status(to, numbers, :to_block)]
   end
 
@@ -520,7 +440,7 @@ defmodule LassoCore.LogFilter do
 
   defp bytes(<<prefix::binary-size(2), hex::binary>>, size)
        when prefix in ["0x", "0X"] and byte_size(hex) == size * 2 do
-    case decode(hex) do
+    case Base.decode16(hex, case: :mixed) do
       {:ok, found} -> found
       :error -> :error
     end
@@ -532,19 +452,11 @@ defmodule LassoCore.LogFilter do
        when prefix in ["0x", "0X"] and byte_size(hex) > 0 and byte_size(hex) <= 64 do
     padded = if byte_size(hex) - div(byte_size(hex), 2) * 2 == 1, do: "0" <> hex, else: hex
 
-    case decode(padded) do
+    case Base.decode16(padded, case: :mixed) do
       {:ok, found} -> {:ok, :binary.decode_unsigned(found)}
       :error -> :error
     end
   end
 
   defp quantity(_value), do: :error
-
-  # Upstreams write lowercase hex, which decodes faster than mixed case.
-  defp decode(hex) do
-    case Base.decode16(hex, case: :lower) do
-      {:ok, found} -> {:ok, found}
-      :error -> Base.decode16(hex, case: :mixed)
-    end
-  end
 end

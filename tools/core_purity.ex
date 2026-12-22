@@ -133,6 +133,7 @@ defmodule LassoCore.Purity do
               {Regex, :run, 3},
               {Base, :decode16, 2},
               {:binary, :decode_unsigned, 1},
+              {:string, :casefold, 1},
               {Record, :defrecord, 2},
               {Record, :__access__, 4},
               {Record, :__access__, 5},
