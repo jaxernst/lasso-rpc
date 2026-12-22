@@ -3,7 +3,8 @@ defmodule LassoCore.EnginePinnedReadTest do
   A state read pinned to a block number, hedged, against the same read walked serially.
 
   Every fleet of one to four candidates is enumerated. Each candidate answers, reports the
-  block missing, fails, or hangs, landing before or after the hedge point, and the runner
+  block missing, fails, or hangs, landing before or after the hedge point, or returns a revert
+  or another definitive error before it. A revert counts as an answer. The runner
   knows its head as reached, below the block, or not at all. A missing block arrives as a
   `block_not_available` failure whose head window steers the next send. The hedged walk's
   first hedge adds one send, as the runner grants a pinned state read. Each fleet is walked
@@ -23,10 +24,10 @@ defmodule LassoCore.EnginePinnedReadTest do
   @within_cap Map.merge(@serial, %{hedge: :budgeted})
   @spare Map.merge(@within_cap, %{hedge_send: :spare})
 
-  # The largest delay the enumeration shows today for an error the hedged walk returns later than
-  # the serial walk: a regression pin taken from the model, not a latency promise. It comes from
-  # waiting on an attempt that could still answer.
-  @later_error_pin 560
+  # The model's maximum delay for an error the hedged walk returns later than the serial walk: a
+  # regression pin, not a latency promise. It comes from holding a definitive error while an
+  # attempt that could still answer is in flight.
+  @later_error_pin 580
 
   @behaviours [
     answer_fast: {:answer, 20},
@@ -35,7 +36,9 @@ defmodule LassoCore.EnginePinnedReadTest do
     missing_slow: {:missing, 400},
     fail_fast: {:fail, 20},
     fail_slow: {:fail, 400},
-    hang: :hang
+    hang: :hang,
+    revert_fast: {:revert, 20},
+    terminal_fast: {:terminal, 20}
   ]
   @heads [reached: @height, below: @height - 1, unknown: nil]
   @shown 12
@@ -89,6 +92,33 @@ defmodule LassoCore.EnginePinnedReadTest do
     end
   end
 
+  test "a revert from a hedge settles at once" do
+    fleet = [{:hang, :reached}, {:revert_fast, :reached}]
+
+    for policy <- [@spare, @within_cap] do
+      assert {%{reply: {:held, 2, :as_is}}, 220} = finish(run(policy, fleet))
+    end
+  end
+
+  test "a hedge's definitive error answers at the deadline while the first attempt hangs" do
+    fleet = [{:hang, :reached}, {:terminal_fast, :reached}]
+
+    for policy <- [@spare, @within_cap] do
+      assert {%{reply: {:held, 2, :as_is}, ending: :deadline}, @deadline} =
+               finish(run(policy, fleet))
+    end
+  end
+
+  test "a hedge's definitive error gives way to the walk when the first attempt fails" do
+    fleet = [{:fail_slow, :reached}, {:terminal_fast, :reached}, {:answer_fast, :reached}]
+
+    for policy <- [@spare, @within_cap] do
+      run = run(policy, fleet)
+      assert {%{reply: {:attempt, 3}}, 420} = finish(run)
+      assert [{1, 0}, {2, 1}, {3, 2}] = run.sends
+    end
+  end
+
   test "a missing block steers the retry past a candidate known to lag" do
     fleet = [{:missing_fast, :below}, {:hang, :below}, {:answer_fast, :reached}]
 
@@ -124,11 +154,11 @@ defmodule LassoCore.EnginePinnedReadTest do
   defp assert_hedging(policy, candidates) do
     {total, found} =
       Enum.reduce(fleets(candidates, 4), {0, %{}}, fn fleet, acc ->
-        serial = served(run(@serial, fleet))
+        serial = served(fleet, run(@serial, fleet))
 
         Enum.reduce([fleet | shared_instance(fleet)], acc, fn variant, {total, found} ->
           hedged = run(policy, variant)
-          comparison = {variant, serial, served(hedged), ending(hedged)}
+          comparison = {variant, serial, served(variant, hedged), ending(hedged)}
           {total + 1, Enum.reduce(violations(comparison, policy), found, &keep/2)}
         end)
       end)
@@ -238,6 +268,8 @@ defmodule LassoCore.EnginePinnedReadTest do
         {:answer, delay} -> {{:ok, route}, delay}
         {:missing, delay} -> {{:failure, route, :block_not_available, :fallback, %{}}, delay}
         {:fail, delay} -> {{:failure, route, :network_error, :fallback, %{}}, delay}
+        {:revert, delay} -> {{:failure, route, :execution_revert, :terminal, %{}}, delay}
+        {:terminal, delay} -> {{:failure, route, :invalid_params, :terminal, %{}}, delay}
         :hang -> {:hang, 0}
       end
 
@@ -255,15 +287,27 @@ defmodule LassoCore.EnginePinnedReadTest do
   defp behaviour(fleet, route),
     do: Keyword.fetch!(@behaviours, elem(Enum.at(fleet, route), 0))
 
-  defp served(run) do
+  defp served(fleet, run) do
     case finish(run) do
       {%{reply: {:attempt, id}}, at} ->
-        {^id, route} = List.keyfind(run.sends, id, 0)
-        {:answer, route, at}
+        {:answer, route(run, id), at}
+
+      {%{reply: {:held, id, _} = reply}, at} ->
+        route = route(run, id)
+
+        case behaviour(fleet, route) do
+          {:revert, _} -> {:answer, route, at}
+          _other -> {:error, reply, at}
+        end
 
       {%{reply: reply}, at} ->
         {:error, reply, at}
     end
+  end
+
+  defp route(run, id) do
+    {^id, route} = List.keyfind(run.sends, id, 0)
+    route
   end
 
   defp finish(run) do

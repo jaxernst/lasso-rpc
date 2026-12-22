@@ -58,7 +58,8 @@ _Avoid_: Dynamic method bucket, shared default workload
 **Hedge**:
 A second upstream attempt for the same client request, started beside one still in flight when
 that attempt reaches its hedge point. It goes to a different upstream instance than the attempt
-it races. The first usable success or definitive error settles the client request. A
+it races. The first usable success or revert settles the client request; another definitive
+error from the later of two racing attempts waits while the earlier one could still answer. A
 stale-route hedge is different: a system copy of a read that measures an upstream lacking latency
 evidence and never answers the client.
 _Avoid_: Retry, failover, speculative request
