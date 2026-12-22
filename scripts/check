@@ -3,8 +3,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 usage="Usage: scripts/check [--full | --part static | --part suite|tagged|harness [mix test args]]
-  Runs format, test compile, the lasso_core cycle check, credo, the feature map, the lasso_core
-  tests, the closed-loop learning gate and the request-cost check. --full runs every part:
+  Runs format, test compile, the lasso_core compile and cycle check, credo, the feature map,
+  the lasso_core tests, the closed-loop learning gate and the request-cost check. --full runs
+  every part:
     static   the checks above, the dev compile, Dialyzer, the downstream host and the
              distribution tests
     suite    the full suite
@@ -15,11 +16,11 @@ usage="Usage: scripts/check [--full | --part static | --part suite|tagged|harnes
 quick() {
   mix format --check-formatted
   MIX_ENV=test mix compile --force --warnings-as-errors
-  cycles="$(MIX_ENV=test mix xref graph --format cycles --label compile-connected)"
-  if [[ "$cycles" == *lib/lasso_core/* ]]; then
-    printf '%s\n' "$cycles" >&2
-    exit 1
-  fi
+  (
+    cd lasso_core
+    mix compile --force --warnings-as-errors
+    mix xref graph --format cycles --label compile-connected --fail-above 0
+  )
   mix credo --strict
   node scripts/feature-map.mjs
   mix test test/lasso_core test/lasso/core/provider_knowledge
