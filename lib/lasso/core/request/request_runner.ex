@@ -345,7 +345,7 @@ defmodule Lasso.RPC.RequestRunner do
     do: request(state, %{request | budget: Budget.return_candidate(request.budget)})
 
   defp keep?(state, role, %Channel{instance_id: instance, transport: transport}),
-    do: beside?(state, role) and {instance, transport} not in turned(state)
+    do: beside?(state, role) and ({instance, transport} not in turned(state) or role != :never)
 
   # The routes passed over beside attempts that have all ended: their turn has come.
   defp turned(%{passed: passed, runs: runs}) do

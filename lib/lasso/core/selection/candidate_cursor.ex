@@ -461,7 +461,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
     do: return(channel, %{cursor | effect_context: %{context | steer_preview: rest}})
 
   defp scan(%__MODULE__{descriptors: [descriptor | rest], keep_skipped: keep} = cursor) do
-    keep? = is_list(keep) and descriptor_route(descriptor) not in keep
+    keep? = is_list(keep)
     cursor = %{cursor | descriptors: rest}
 
     case materialize(cursor, descriptor) do
