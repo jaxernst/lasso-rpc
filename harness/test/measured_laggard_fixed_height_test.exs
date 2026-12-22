@@ -60,8 +60,6 @@ defmodule Lasso.Harness.MeasuredLaggardFixedHeightTest do
   # The laggard reports @reported to a pinned head read, level with the round's mark, and alone
   # produces @produced; the peers stop at @reported. Its newer head outdates the round's lag,
   # so credit for that head puts it first for the block only it has, as with no lag stored.
-  # Until then a peer goes first on credit and answers null, and its one retry goes to the
-  # other peer, which lacks the block too.
   test "a measured laggard that has since reached the mark answers the block only it has" do
     world(fn tenant, [laggard, peer, other] = fleets, _observed_by ->
       for fleet <- [peer, other],
@@ -78,7 +76,7 @@ defmodule Lasso.Harness.MeasuredLaggardFixedHeightTest do
 
         if credited?,
           do: assert(outcome == served),
-          else: assert(outcome in [served, {nil, [peer.name, other.name]}])
+          else: assert(outcome in [served | Enum.map(one_peer([peer, other]), &{nil, &1})])
       end)
     end)
   end

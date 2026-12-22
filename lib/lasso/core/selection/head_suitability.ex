@@ -418,6 +418,19 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
 
   defp behind_mark?(_unmeasured, _band), do: false
 
+  @doc """
+  Whether a route holds its place only on measured credit: the capture's cadence leaves it
+  within credit, while the configured rate `block_time_ms` alone would have judged it below the
+  height.
+  """
+  @spec measured_credit?(t(), pos_integer(), route()) :: boolean()
+  def measured_credit?(%__MODULE__{} = capture, block_time_ms, route) do
+    configured = HeadCadence.with_seed(nil, block_time_ms, capture.captured_at_ms)
+
+    assess(capture, route) == {:unknown, :within_credit} and
+      assess(%{capture | cadence: configured}, route) == {:against, :below_height}
+  end
+
   defp without_cadence({:request_height, _height}), do: {:against, :below_height}
   defp without_cadence({:recovery_height, _height}), do: {:unknown, :cadence_unknown}
 

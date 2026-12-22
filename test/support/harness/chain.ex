@@ -110,6 +110,9 @@ defmodule Lasso.Test.Harness.Chain do
     {height, names}
   end
 
+  @doc "When `read_next!/3` sends its read of block `height`, on the monotonic clock."
+  def sent_at(started, height), do: started + (height - @genesis) * @block_ms + div(@block_ms, 2)
+
   @doc """
   Reads the logs `address` emitted in block `height`, asserts the read succeeded, and returns
   the logs with the fleets the read reached, one entry per send.

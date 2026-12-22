@@ -46,19 +46,24 @@ allowance available.
 
 That recovery sends to another upstream whose fresh head reached the block, or,
 for empty logs, to a peer whose head shows the answering route missed it. When
-no route has that evidence and the answering route went first only on age
-credit, with its fresh head below the block, the one send goes to the next
+no route has that evidence, the answering route's fresh head is below the
+block, and selection put it there on credit from the measured cadence that
+the configured rate would not have given it, the one send goes to the next
 candidate from another upstream: nothing showed that the answering route had
-the block. A route whose fresh head reached the block, or that was not
-credited, keeps its answer without evidence. The retry's block or logs replace
-the original answer; a `null`, an error or an unavailable candidate leaves it.
-The rule cannot turn logs into an empty list, since it starts only from an
-empty one. Its cost is an extra send for an answer that was already correct,
-whenever the answering route's last observation trails the block and no
-observed route has reported it: a read of the newest block's logs from a
-contract that emitted none, or a poll for a block the chain has not made yet.
-A client that polls each second for the next block of a 12 s chain makes about
-eleven such polls a block, each now two sends.
+the block, and without the measurement it would not have gone first. Selection
+judges the route twice on its own capture, at the measured credit and at the
+configured rate's. A route the configured rate already credits keeps its
+answer with one send, as does one whose fresh head reached the block. The
+retry's block or logs replace the original answer; a `null`, an error or an
+unavailable candidate leaves it. The rule cannot turn logs into an empty list,
+since it starts only from an empty one. A correct `null` or empty answer pays
+the extra send only when the configured rate would have put the route behind
+the block. On a 12 s chain the measured rate lands within milliseconds of the
+configured one, so the two credits differ only for an observation whose age
+falls in that gap, once per 6 s of age, and a read two or more blocks above
+it. On a chain much faster than its configured rate the extra send follows a
+correct `null` for a block not yet made, or empty logs near the head, whenever
+the read is two or more blocks above the route's last observation.
 
 ## Declared capabilities
 
@@ -154,9 +159,10 @@ median in place; an upstream that misreports in most of its windows can make
 the credit large enough that a route is not deferred for a block it lacks,
 which a profile observing one upstream applies only to that upstream: the
 others have no observation to credit. The credit only orders routes and refuses
-no read. A route that goes first on credit alone and lacks the block answers
-`null` or empty logs, and the missing-block recovery above retries that once on
-the next candidate from another upstream. The read still gets that answer when
+no read. A route that goes first on measured credit the configured rate
+would not give, and lacks the block, answers `null` or empty logs, and the
+missing-block recovery above retries that once on the next candidate from
+another upstream. The read still gets that answer when
 the next candidate lacks the block too, or when the request has no send left.
 An upstream joining or leaving moves the median
 without a return to the configured rate. Upstreams are counted by instance, so

@@ -12,6 +12,9 @@ defmodule Lasso.RPC.MissingBlock do
 
   require LassoCore.Request.Recovery
 
+  @typedoc "The capture that ordered a selection phase, with the configured block time."
+  @type selection :: {HeadSuitability.t(), pos_integer()} | nil
+
   @doc "Whether a validated numeric answer needs head evidence for its missing-block decision."
   @spec candidate?(term(), term()) :: boolean()
   def candidate?(%{method: method} = ctx, outcome) do
@@ -23,10 +26,10 @@ defmodule Lasso.RPC.MissingBlock do
 
   @doc """
   Records the first ordinary answer and first missing answer independently of retries.
-  `selection` is the capture that ordered the answering route's selection phase.
+  `selection` is the capture that ordered the answering route's selection phase, with the
+  configured block time.
   """
-  @spec observe(map(), map(), map(), HeadSuitability.t() | nil, HeadSuitability.t() | nil) ::
-          map()
+  @spec observe(map(), map(), map(), HeadSuitability.t() | nil, selection()) :: map()
   def observe(ctx, channel, outcome, head, selection) do
     case height(ctx) do
       nil -> ctx
@@ -71,9 +74,15 @@ defmodule Lasso.RPC.MissingBlock do
 
   def height(_ctx), do: nil
 
-  @doc "The capture that ordered a candidate cursor's selection phase."
-  @spec selection(term()) :: HeadSuitability.t() | nil
-  def selection(%CandidateCursor{} = cursor), do: CandidateCursor.head_suitability(cursor)
+  @doc "A candidate cursor's selection capture, with the configured block time."
+  @spec selection(term()) :: selection()
+  def selection(%CandidateCursor{plan: plan} = cursor) do
+    case CandidateCursor.head_suitability(cursor) do
+      %HeadSuitability{} = capture -> {capture, plan.head_scope.policy.block_time_ms}
+      _none -> nil
+    end
+  end
+
   def selection(_source), do: nil
 
   @doc "Reads fresh evidence in the current phase's scope, including pinned-provider requests."
@@ -114,8 +123,7 @@ defmodule Lasso.RPC.MissingBlock do
     do: Recovery.missing(kind(answer), method, :none, checked?(method, answer), :none)
 
   @doc "Whether an answer reports a missing block, with the phase's head evidence."
-  @spec missing?(map(), term(), HeadSuitability.t() | nil, HeadSuitability.t() | nil, map()) ::
-          boolean()
+  @spec missing?(map(), term(), HeadSuitability.t() | nil, selection(), map()) :: boolean()
   def missing?(%{method: method} = ctx, answer, head, selection, channel) do
     Recovery.missing(
       kind(answer),
@@ -127,7 +135,7 @@ defmodule Lasso.RPC.MissingBlock do
   end
 
   @doc "The numeric selector and scoped evidence for the recovery decision."
-  @spec recovery_evidence(map(), HeadSuitability.t() | nil, HeadSuitability.t() | nil, map()) ::
+  @spec recovery_evidence(map(), HeadSuitability.t() | nil, selection(), map()) ::
           {{:some, non_neg_integer()} | :none,
            {:some, {Recovery.head(), LassoCore.Budget.endpoint_key()}} | :none}
   def recovery_evidence(ctx, head, selection, channel),
@@ -171,18 +179,19 @@ defmodule Lasso.RPC.MissingBlock do
       route: route,
       fresh?: Map.get(observed, :fresh?) == true,
       height: if(is_integer(height), do: {:some, height}, else: :none),
-      credited?: credited?(selection, route)
+      measured_credit?: measured_credit?(selection, route)
     )
   end
 
   defp observation(_selection, route, _unavailable),
     do: Recovery.observation(route: route, fresh?: false, height: :none)
 
-  # Selection ranked the route on age credit alone, never on evidence that it had the block.
-  defp credited?(%HeadSuitability{} = selection, route),
-    do: HeadSuitability.assess(selection, route) == {:unknown, :within_credit}
+  # Selection ranked the route on measured age credit alone, where the configured rate would
+  # have put it behind the block, never on evidence that it had the block.
+  defp measured_credit?({capture, block_time_ms}, route),
+    do: HeadSuitability.measured_credit?(capture, block_time_ms, route)
 
-  defp credited?(_selection, _route), do: false
+  defp measured_credit?(nil, _route), do: false
 
   defp empty_logs?("eth_getLogs", {:ok, %Success{} = result}),
     do: Success.empty_array_result?(result)

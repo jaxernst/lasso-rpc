@@ -301,6 +301,50 @@ defmodule Lasso.RPC.Selection.HeadSuitabilityTest do
     assert {head.cadence.source, head.cadence.credit_block_time_ms} == {:seed, 6_000}
   end
 
+  # Only a route whose measured credit reaches a height the configured rate's credit does not
+  # holds its place on measured credit. On the 200 ms chain, unset, the seed credits upstream
+  # a's second-old observation one block and the measurement ten. A configured 200 ms chain, a
+  # seed alone and a measured 12 s chain credit what the configured rate credits. A 12 s chain
+  # measured at 11.9 s credits 5950 ms a block against the seed's 6000, so an observation
+  # 5960 ms old gains two blocks rather than one.
+  @near for window <- 8..0//-1, do: {5_960 + 23_800 * window, 1_004 - 2 * window}
+
+  for {name, block_time_ms, histories, credits} <- [
+        {"a measured 200 ms chain", nil, %{"a" => @fast, "b" => @fast, "c" => @fast},
+         [{10_200, false}, {10_201, false}, {10_202, true}, {10_210, true}, {10_211, false}]},
+        {"a configured 200 ms chain", 200, %{"a" => @fast, "b" => @fast, "c" => @fast},
+         [{10_201, false}, {10_202, false}, {10_210, false}, {10_211, false}]},
+        {"an unmeasured chain", nil, %{"a" => Enum.take(@fast, -2)},
+         [{10_201, false}, {10_202, false}]},
+        {"a measured 12 s chain", nil, %{"a" => @slow, "b" => @slow, "c" => @slow},
+         [{1_005, false}, {1_006, false}, {1_007, false}]},
+        {"a 12 s chain measured at 11.9 s", nil, %{"a" => @near},
+         [{1_005, false}, {1_006, true}, {1_007, false}]}
+      ] do
+    test "measured credit alone after #{name}", %{chain: chain} do
+      now = System.system_time(:millisecond)
+      plan = head_plan(chain, unquote(block_time_ms))
+      on_exit(fn -> Registry.clear_chain(chain) end)
+
+      for {instance, history} <- unquote(Macro.escape(histories)), {ago, height} <- history do
+        Registry.put_observation(observation(chain, instance, height, now - ago))
+      end
+
+      {:ok, snapshot} = Registry.get_head_snapshot(plan.head_scope, plan.generation, now)
+      block_time_ms = plan.head_scope.policy.block_time_ms
+
+      for {height, credited?} <- unquote(credits) do
+        facts = %{block: {:number, height}}
+        head = HeadSuitability.capture(plan, "eth_getBlockByNumber", facts, nil, snapshot, now)
+
+        assert {height, HeadSuitability.measured_credit?(head, block_time_ms, {"a", :http})} ==
+                 {height, credited?}
+
+        refute HeadSuitability.measured_credit?(head, block_time_ms, {"d", :http})
+      end
+    end
+  end
+
   defp head_plan(chain, block_time_ms) do
     instances = ~w(a b c d)
 

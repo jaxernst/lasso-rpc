@@ -1,10 +1,10 @@
 # core-failover-9
 
-- `core-failover-9` A client that reads `eth_blockNumber` through Lasso and then reads that block gets the block, even when an upstream that lacks it answers first with null: the height Lasso served counts as that route's report, so the null fails over to it with one extra send. When that route has already failed the read, the null stands. When no observed route reported the block and the route that answered `null` or empty logs went first only on age credit, the one extra send goes to the next candidate from another upstream.
+- `core-failover-9` A client that reads `eth_blockNumber` through Lasso and then reads that block gets the block, even when an upstream that lacks it answers first with null: the height Lasso served counts as that route's report, so the null fails over to it with one extra send. When that route has already failed the read, the null stands. When no observed route reported the block and the route that answered `null` or empty logs went first on credit from the measured cadence that the configured rate would not have given it, the one extra send goes to the next candidate from another upstream.
 
 [Area and shared preconditions](README.md).
 
-Guard: `harness/test/missing_block_recovery_test.exs` uses real HTTP RPC and owned fixture upstreams whose heads advance between reads. `harness/test/cadence_catch_up_test.exs`, described in [core-routing-7](../routing/core-routing-7.md), covers the retry from a credited route.
+Guard: `harness/test/missing_block_recovery_test.exs` uses real HTTP RPC and owned fixture upstreams whose heads advance between reads. `harness/test/cadence_catch_up_test.exs`, described in [core-routing-7](../routing/core-routing-7.md), covers that retry.
 
 ## Driving it through surfaces
 

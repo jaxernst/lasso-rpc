@@ -4,9 +4,10 @@ defmodule LassoCore.Request.Recovery do
   ordinary failover. Both use fresh head evidence from the current phase.
 
   Head evidence arrives as a list of route observations and the head band, with the answering
-  route; a route is `{instance_id, transport}`. An observation is `credited?` when selection
-  placed its route only on the blocks the chain could have made since its fresh head, which was
-  below the request's height. Of an answer the rules see its kind
+  route; a route is `{instance_id, transport}`. An observation has `measured_credit?` when
+  selection placed its route on the blocks the measured cadence says the chain could have made
+  since its fresh head, which was below the request's height, and the configured rate alone
+  would have judged it short of that height. Of an answer the rules see its kind
   (`:success`, `:block_not_available` or `:other`) and whether it passed the one byte-level
   check `answer_check/1` names.
   """
@@ -18,7 +19,7 @@ defmodule LassoCore.Request.Recovery do
   @fixed_state_methods ~w(eth_getBalance eth_getCode eth_getStorageAt eth_getTransactionCount
     eth_getProof eth_call)
 
-  Record.defrecord(:observation, [:route, :fresh?, :height, credited?: false])
+  Record.defrecord(:observation, [:route, :fresh?, :height, measured_credit?: false])
   Record.defrecord(:head, [:observations, :band])
 
   @type observation ::
@@ -26,7 +27,7 @@ defmodule LassoCore.Request.Recovery do
             route: Budget.endpoint_key(),
             fresh?: boolean(),
             height: {:some, integer()} | :none,
-            credited?: boolean()
+            measured_credit?: boolean()
           )
   @type head :: record(:head, observations: [observation()], band: integer())
 
@@ -76,9 +77,9 @@ defmodule LassoCore.Request.Recovery do
   fresh evidence of a propagation gap: the answering route is fresh below the range's upper
   block while another instance has reached it, or the answering route has no fresh head and no
   observation at that block while a fresh peer reached it within the head band of the peer's
-  own head. Empty logs from a credited route whose head is still below the range's upper block
-  are missing too: nothing showed it had that block. An unobserved route's empty answer for a range that ended further back stands, so
-  history reads keep one send.
+  own head. Empty logs from a route with measured credit whose head is still below the range's
+  upper block are missing too: nothing showed it had that block. An unobserved route's empty
+  answer for a range that ended further back stands, so history reads keep one send.
 
   `height` is the request's numeric height as an option, and `head` the captured head evidence
   with the answering route, or `:none`.
@@ -94,7 +95,7 @@ defmodule LassoCore.Request.Recovery do
   def missing(:block_not_available, _method, _height, _checked?, _head), do: true
 
   def missing(:success, "eth_getLogs", {:some, height}, true, {:some, {head, route}}),
-    do: credited?(head, route, height) or gap_routes(head, route, height) != []
+    do: measured_credit?(head, route, height) or gap_routes(head, route, height) != []
 
   def missing(:success, method, _height, checked?, _head) when method in @null_methods,
     do: checked?
@@ -124,10 +125,11 @@ defmodule LassoCore.Request.Recovery do
   Recovery needs a client request with no head policy and no recovery already running, a
   numeric height and a missing answer; it may use another instance whose fresh head reached
   the height, or for empty logs only the peers that showed the gap. When no route has that
-  evidence and the answering route was credited and is still below the height, it may use the
-  next candidate of any other instance: a route ranked on credit alone never showed it had the block, so its missing answer
-  is no evidence that the block is missing. The answer and evidence are as `missing/5` reads
-  them.
+  evidence and the answering route has measured credit and is still below the height, it may
+  use the next candidate of any other instance: the configured rate would have ranked that route
+  behind the block, and a route ranked on credit alone never showed it had the block, so its
+  missing answer is no evidence that the block is missing. The answer and evidence are as
+  `missing/5` reads them.
   """
   @spec assess(
           :client | :system,
@@ -178,9 +180,9 @@ defmodule LassoCore.Request.Recovery do
   defp alternates(_kind, _method, :none, _height), do: []
 
   defp alternates(kind, method, {:some, {head, {instance_id, _} = route}}, height) do
-    case {evidenced(kind, method, head, route, height), credited?(head, route, height)} do
+    case {evidenced(kind, method, head, route, height), measured_credit?(head, route, height)} do
       {[], true} -> {:other_than, instance_id}
-      {routes, _credited?} -> routes
+      {routes, _measured_credit?} -> routes
     end
   end
 
@@ -189,12 +191,12 @@ defmodule LassoCore.Request.Recovery do
 
   defp evidenced(_kind, _method, head, route, height), do: fresh_peers(head, route, height)
 
-  # The answering route was credited and its head is still short of the height.
-  defp credited?(head(observations: observations), route, height),
+  # The answering route has measured credit and its head is still short of the height.
+  defp measured_credit?(head(observations: observations), route, height),
     do: :lists.any(&credited_below?(&1, route, height), observations)
 
   defp credited_below?(
-         observation(route: route, credited?: true, height: {:some, observed}),
+         observation(route: route, measured_credit?: true, height: {:some, observed}),
          route,
          height
        )

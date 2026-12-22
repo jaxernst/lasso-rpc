@@ -147,14 +147,15 @@
                {ok,{declined,no_fresh_evidence}}}.
 
 
-%% A credited route that answers null may retry once on the next candidate of another
-%% instance, with no route showing the block.
+%% A route that went first only on measured credit, which the configured rate would not have
+%% given it, and answers null may retry once on the next candidate of another instance, with
+%% no route showing the block.
 {assess_answer,[{success,null},{<<"eth_getBlockByNumber">>,client,false,{some,10},{some,{{head,[{observation,{<<"answering">>,http},true,{some,8},true}],2},{<<"answering">>,http}}}}],
     {ok,{recover,10,{other_than,<<"answering">>}}}}.
 {assess_answer,[{success,null},{<<"eth_getBlockReceipts">>,client,false,{some,10},{some,{{head,[{observation,{<<"answering">>,http},true,{some,8},true}],2},{<<"answering">>,http}}}}],
     {ok,{recover,10,{other_than,<<"answering">>}}}}.
 
-%% Empty logs from a credited route are missing, and retry the same way.
+%% Empty logs from a route with measured credit are missing, and retry the same way.
 {missing,[success,<<"eth_getLogs">>,{some,10},true,{some,{{head,[{observation,{<<"answering">>,http},true,{some,8},true}],2},{<<"answering">>,http}}}],
     {ok,true}}.
 {assess_answer,[{success,empty_array},{<<"eth_getLogs">>,client,false,{some,10},{some,{{head,[{observation,{<<"answering">>,http},true,{some,8},true}],2},{<<"answering">>,http}}}}],
@@ -166,8 +167,8 @@
 {assess_answer,[{success,empty_array},{<<"eth_getLogs">>,client,false,{some,10},{some,{{head,[{observation,{<<"answering">>,http},true,{some,8},true},{observation,{<<"peer">>,http},true,{some,10},false}],2},{<<"answering">>,http}}}}],
     {ok,{recover,10,[{<<"peer">>,http}]}}}.
 
-%% A route whose head reached the block, even one selection credited, or that selection did not
-%% credit, keeps its answer without evidence; logs with entries and a credited peer start nothing.
+%% A route whose head reached the block, even one with measured credit, or one without it, keeps
+%% its answer without evidence; logs with entries and a peer with measured credit start nothing.
 {assess_answer,[{success,null},{<<"eth_getBlockByNumber">>,client,false,{some,10},{some,{{head,[{observation,{<<"answering">>,http},true,{some,10},true}],2},{<<"answering">>,http}}}}],
     {ok,{declined,no_fresh_evidence}}}.
 {assess_answer,[{success,empty_array},{<<"eth_getLogs">>,client,false,{some,10},{some,{{head,[{observation,{<<"answering">>,http},true,{some,10},true}],2},{<<"answering">>,http}}}}],
@@ -187,7 +188,7 @@
 {assess_answer,[{success,empty_array},{<<"eth_getLogs">>,client,false,{some,10},{some,{{head,[{observation,{<<"answering">>,http},true,{some,8},false},{observation,{<<"peer">>,http},true,{some,9},true}],2},{<<"answering">>,http}}}}],
     {ok,ordinary}}.
 
-%% Head policy, a system request or a running recovery keeps a credited answer as it is.
+%% Head policy, a system request or a running recovery keeps such an answer as it is.
 {assess,[client,true,false,success,<<"eth_getBlockByNumber">>,{some,10},true,{some,{{head,[{observation,{<<"answering">>,http},true,{some,8},true}],2},{<<"answering">>,http}}}],
     {ok,ordinary}}.
 {assess,[system,false,false,success,<<"eth_getBlockByNumber">>,{some,10},true,{some,{{head,[{observation,{<<"answering">>,http},true,{some,8},true}],2},{<<"answering">>,http}}}],
