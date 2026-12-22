@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-usage="Usage: scripts/check [--full | --part static|suite|tagged|harness [mix test args]]
+usage="Usage: scripts/check [--full | --part static | --part suite|tagged|harness [mix test args]]
   Runs format, test compile, the lasso_core cycle check, credo, the feature map, the lasso_core
   tests, the closed-loop learning gate and the request-cost check. --full runs every part:
     static   the checks above, the dev compile, Dialyzer, the downstream host and the
