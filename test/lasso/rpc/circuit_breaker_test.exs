@@ -124,10 +124,7 @@ defmodule Lasso.RPC.CircuitBreakerTest do
     Process.sleep(20)
     assert CircuitBreaker.get_state(id).state == :open
 
-    # External health success cannot close recovery probation.
-    Process.sleep(60)
-    assert :ok = CircuitBreaker.signal_recovery(id)
-    Process.sleep(20)
+    Process.sleep(80)
     assert CircuitBreaker.get_state(id).state == :half_open
   end
 
@@ -275,6 +272,42 @@ defmodule Lasso.RPC.CircuitBreakerTest do
 
       Process.sleep(20)
       assert CircuitBreaker.get_state(id).state == :closed
+    end
+
+    test "shared mode reopens a half-open circuit whose trial times out" do
+      alias Lasso.JSONRPC.Error, as: JError
+
+      id = {"cb_shared_trial_timeout", :http}
+
+      {:ok, _pid} =
+        CircuitBreaker.start_link(
+          {id,
+           %{
+             shared_mode: true,
+             failure_threshold: 1,
+             recovery_timeout: 60,
+             success_threshold: 2,
+             category_thresholds: %{server_error: 1}
+           }}
+        )
+
+      server_error =
+        JError.new(-32_000, "Upstream server error", category: :server_error, retriable?: true)
+
+      timeout_error =
+        JError.new(-32_007, "Request timeout",
+          category: :timeout,
+          retriable?: true,
+          breaker_penalty?: true
+        )
+
+      assert {:executed, {:error, _}} = CircuitBreaker.call(id, fn -> {:error, server_error} end)
+      Process.sleep(100)
+      assert CircuitBreaker.get_state(id).state == :half_open
+
+      assert {:executed, {:error, _}} = CircuitBreaker.call(id, fn -> {:error, timeout_error} end)
+      assert CircuitBreaker.get_state(id).state == :open
+      assert {:rejected, :circuit_open} = CircuitBreaker.call(id, fn -> {:ok, :ok} end)
     end
 
     test "shared mode penalizes server errors" do
@@ -428,7 +461,7 @@ defmodule Lasso.RPC.CircuitBreakerTest do
       # (This is an implementation detail but ensures cleanup is working)
     end
 
-    test "failed half_open recovery reschedules proactive timer with backoff" do
+    test "failed half_open recovery reschedules proactive timer with the same cooldown" do
       id = {"cb_proactive_5", :http}
 
       {:ok, _pid} =
@@ -446,15 +479,14 @@ defmodule Lasso.RPC.CircuitBreakerTest do
       Process.sleep(120)
       assert CircuitBreaker.get_state(id).state == :half_open
 
-      # Fail during half_open - should reopen and reschedule timer with 2x backoff
       assert {:executed, {:exception, _}} =
                CircuitBreaker.call(id, fn -> raise "still failing" end)
 
       Process.sleep(20)
       assert CircuitBreaker.get_state(id).state == :open
 
-      # Second recovery uses 2x backoff (160ms + jitter), so wait longer
-      Process.sleep(200)
+      # The reopened circuit waits one 80ms cooldown plus at most 4ms of jitter again.
+      Process.sleep(100)
       assert CircuitBreaker.get_state(id).state == :half_open
     end
 
@@ -508,28 +540,6 @@ defmodule Lasso.RPC.CircuitBreakerTest do
       assert internal.consecutive_open_count == 0
     end
 
-    test "backoff caps at max_recovery_timeout" do
-      id = {"cb_backoff_cap", :http}
-
-      {:ok, pid} =
-        CircuitBreaker.start_link(
-          {id,
-           %{
-             failure_threshold: 1,
-             recovery_timeout: 100,
-             success_threshold: 1,
-             max_recovery_timeout: 300
-           }}
-        )
-
-      # Simulate high consecutive_open_count via :sys.replace_state
-      :sys.replace_state(pid, fn state -> %{state | consecutive_open_count: 10} end)
-
-      internal = :sys.get_state(pid)
-      # 2^min(10,4) = 16, 100 * 16 = 1600, capped at 300
-      assert internal.max_recovery_timeout == 300
-    end
-
     test "manual open schedules proactive recovery timer" do
       id = {"cb_proactive_6", :http}
 
@@ -551,7 +561,7 @@ defmodule Lasso.RPC.CircuitBreakerTest do
       assert CircuitBreaker.get_state(id).state == :half_open
     end
 
-    test "traffic respects backed-off deadline" do
+    test "traffic waits out the reopened cooldown" do
       id = {"cb_backoff_gate", :http}
 
       {:ok, _pid} =
@@ -568,17 +578,13 @@ defmodule Lasso.RPC.CircuitBreakerTest do
       Process.sleep(120)
       assert CircuitBreaker.get_state(id).state == :half_open
 
-      # Fail to reopen — backoff = 2x = ~160ms + jitter
       assert {:executed, {:exception, _}} = CircuitBreaker.call(id, fn -> raise "still bad" end)
       Process.sleep(20)
       assert CircuitBreaker.get_state(id).state == :open
-
-      # At ~80ms the base timeout would have passed, but backed-off deadline should block
-      Process.sleep(80)
       assert {:rejected, :circuit_open} = CircuitBreaker.call(id, fn -> :ok end)
 
-      # Wait until backed-off deadline passes (~180ms total from reopen, generous margin)
-      Process.sleep(120)
+      # One 80ms cooldown plus at most 4ms of jitter after the reopen.
+      Process.sleep(100)
       result = CircuitBreaker.call(id, fn -> {:ok, :ok} end)
       assert match?({:executed, {:ok, :ok}}, result)
     end
@@ -609,7 +615,7 @@ defmodule Lasso.RPC.CircuitBreakerTest do
       assert CircuitBreaker.get_state(id).state == :closed
     end
 
-    test "get_recovery_time_remaining returns accurate value under backoff" do
+    test "get_recovery_time_remaining after a reopen is one cooldown" do
       id = {"cb_remaining_backoff", :http}
 
       {:ok, _pid} =
@@ -626,16 +632,13 @@ defmodule Lasso.RPC.CircuitBreakerTest do
       Process.sleep(130)
       assert CircuitBreaker.get_state(id).state == :half_open
 
-      # Fail to reopen with backoff (2x = ~200ms + jitter)
       assert {:executed, {:exception, _}} = CircuitBreaker.call(id, fn -> raise "fail" end)
-      Process.sleep(20)
+      remaining = CircuitBreaker.get_recovery_time_remaining(id)
       assert CircuitBreaker.get_state(id).state == :open
 
-      # get_recovery_time_remaining should reflect the backed-off delay, not the base 100ms
-      remaining = CircuitBreaker.get_recovery_time_remaining(id)
+      # A reopen waits the same 100ms cooldown, plus at most 5ms of jitter, never a doubled one.
       assert is_integer(remaining)
-      # Should be > 100ms (the base timeout) since we just reopened with 2x backoff
-      assert remaining > 100, "Expected remaining #{remaining} > 100 (base timeout)"
+      assert remaining > 50 and remaining <= 105, "Expected one cooldown, got #{remaining}ms"
     end
   end
 

@@ -950,16 +950,29 @@ failures say the same thing about each of them.
 - **:closed** → **:open**: After `failure_threshold` consecutive failures
 - **:open** → **:half_open**: After `recovery_timeout`
 - **:half_open** → **:closed**: After `success_threshold` consecutive successes
-- **:half_open** → **:open**: On any failure
+- **:half_open** → **:open**: On any counted failure, including a trial that times out
+
+The cooldown is `recovery_timeout`, 1 second by default, plus up to 5% jitter. It
+is the same after every open and every failed trial. Half-open admits one leased
+attempt at a time, from a client request or a head poll, so a provider that stays
+down takes about one trial per cooldown from each breaker on each node, and one
+breaker serves every profile that shares the upstream. When every candidate's
+circuit is open, the request is refused with the shortest remaining cooldown; the
+next request after it expires becomes the trial, so Lasso serves again about one
+cooldown after the first provider recovers. A long cooldown protected nothing in
+that case: with no other provider to send traffic to, it only kept refusing after
+recovery. A trial that times out on a hanging provider costs its caller the
+attempt timeout and reopens the circuit.
 
 Proven pre-send HTTP connection failures open the circuit after three failures.
-Their cooldown starts at 1 second and doubles on failed probation up to 4 seconds,
-plus jitter. The existing single half-open lease limits probation traffic; one
-successful leased HTTP attempt closes a connection-class circuit. A free
+One successful leased HTTP attempt closes a connection-class circuit. A free
 connection probation lease keeps the route at its normal priority position so
 ordinary requests can recover it even with background observations disabled.
-Other failure classes retain their normal cooldown and success threshold.
-A request timeout is neutral to the circuit, because it shows only that a
+Other failure classes need `success_threshold` successes. Rate limits never open
+a shared circuit; routing holds a rate-limited provider back for its `Retry-After`.
+A WebSocket whose circuit is open reconnects on its ordinary backoff,
+`reconnect_interval` times the attempt count up to 30 seconds, plus jitter.
+A closed-state request timeout is neutral to the circuit, because it shows only that a
 provider was slower than that attempt's share of one request's budget. It asks
 the probe coordinator to probe the instance instead. The coordinator runs one
 probe of an instance at a time and counts consecutive probe timeouts; at two it
@@ -974,7 +987,7 @@ breaker. Routed request and head-poll outcomes drive circuit recovery.
 config :lasso, :circuit_breaker,
   failure_threshold: 5,
   success_threshold: 2,
-  recovery_timeout: 30_000
+  recovery_timeout: 1_000
 ```
 
 ### Integration
