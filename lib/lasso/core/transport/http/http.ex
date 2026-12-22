@@ -13,7 +13,7 @@ defmodule Lasso.RPC.Transports.HTTP do
 
   alias Lasso.Core.Transport.{
     AttemptProtocol,
-    LogAddressCheck,
+    LogFilterCheck,
     UpstreamAdmission,
     UpstreamResponse
   }
@@ -209,13 +209,13 @@ defmodule Lasso.RPC.Transports.HTTP do
     log_filter = Map.get(channel, :log_filter, :none)
 
     {validation, validated_at_us} =
-      case UpstreamResponse.parse_unary(raw_bytes, LogAddressCheck.limit(log_filter)) do
+      case UpstreamResponse.parse_unary(raw_bytes, LassoCore.LogFilter.reading(log_filter)) do
         {:ok, validated} ->
           reply = UpstreamResponse.finalize_unary(validated, raw_bytes, upstream_id, client_id)
           validated_at_us = System.monotonic_time(:microsecond)
 
           checked =
-            LogAddressCheck.check(reply, validated.log_addresses, log_filter, %{
+            LogFilterCheck.check(reply, validated.log_rows, log_filter, %{
               provider_id: channel.provider_id,
               chain_id: Map.get(channel, :chain_id),
               transport: :http

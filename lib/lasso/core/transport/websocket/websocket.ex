@@ -20,7 +20,7 @@ defmodule Lasso.RPC.Transports.WebSocket do
 
   alias Lasso.Core.Transport.{
     AttemptProtocol,
-    LogAddressCheck,
+    LogFilterCheck,
     UpstreamAdmission,
     UpstreamResponse
   }
@@ -476,7 +476,7 @@ defmodule Lasso.RPC.Transports.WebSocket do
         {:ok, validated} ->
           validated
           |> UpstreamResponse.finalize_unary(raw_bytes, transport_id, client_id)
-          |> LogAddressCheck.check(validated.log_addresses, log_filter, %{
+          |> LogFilterCheck.check(validated.log_rows, log_filter, %{
             provider_id: provider_id,
             chain_id: Map.get(classification_context, :chain_id),
             transport: :ws

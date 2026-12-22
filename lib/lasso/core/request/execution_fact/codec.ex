@@ -510,7 +510,7 @@ defmodule Lasso.RPC.ExecutionFact.Codec do
           :id_mismatch,
           :unexpected_notification,
           :unexpected_batch,
-          :log_address_mismatch
+          :log_filter_mismatch
         ],
         transport_reason: [
           :connection,

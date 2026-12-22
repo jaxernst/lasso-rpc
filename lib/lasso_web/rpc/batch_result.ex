@@ -22,7 +22,7 @@ defmodule LassoWeb.RPC.BatchResult do
       response: response,
       context: context,
       outcome: outcome,
-      meta_outcome: meta_outcome
+      meta_outcome: if(meta_outcome == outcome, do: nil, else: meta_outcome)
     }
   end
 

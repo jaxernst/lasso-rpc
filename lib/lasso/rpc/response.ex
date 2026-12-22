@@ -37,7 +37,7 @@ defmodule Lasso.RPC.Response.Success do
     :result_offset,
     :capacity_lease,
     :result_shape,
-    :log_address_check
+    :log_filter_check
   ]
 
   alias Lasso.Core.Transport.{UpstreamAdmission, UpstreamResponse}
@@ -50,7 +50,7 @@ defmodule Lasso.RPC.Response.Success do
           raw_bytes: binary(),
           result_offset: non_neg_integer() | nil,
           result_shape: :null | :empty_array | :other | nil,
-          log_address_check: :matched | :unrestricted | :unverified | nil,
+          log_filter_check: :matched | :partial | :unverified | nil,
           capacity_lease: Lasso.Core.Transport.UpstreamAdmission.Lease.t() | nil
         }
 

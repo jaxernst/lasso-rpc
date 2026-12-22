@@ -837,7 +837,7 @@ defmodule LassoWeb.RPCSocket do
   defp handle_forwarded_result({:ok, frame, %{batch_items: items}}, _item, state) do
     Enum.each(items, fn %{outcome: outcome, meta_outcome: projected, respond?: respond?} = item ->
       RequestOutcome.publish(outcome)
-      maybe_enqueue_metadata(if(respond?, do: item.meta), projected)
+      maybe_enqueue_metadata(if(respond?, do: item.meta), projected || outcome)
     end)
 
     if frame.raw_bytes, do: {:push, {:text, frame.raw_bytes}, state}, else: {:ok, state}

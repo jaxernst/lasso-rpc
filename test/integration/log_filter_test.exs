@@ -1,4 +1,4 @@
-defmodule Lasso.Integration.LogAddressFilterTest do
+defmodule Lasso.Integration.LogFilterTest do
   use ExUnit.Case, async: false
 
   alias Lasso.Providers
@@ -10,6 +10,9 @@ defmodule Lasso.Integration.LogAddressFilterTest do
   @wanted "0x" <> String.duplicate("aa", 20)
   @other_wanted "0x" <> String.duplicate("cc", 20)
   @foreign "0x" <> String.duplicate("bb", 20)
+  @topic "0x" <> String.duplicate("01", 32)
+  @wrong_topic "0x" <> String.duplicate("03", 32)
+  @block_hash "0x" <> String.duplicate("02", 32)
 
   defmodule Upstream do
     import Plug.Conn
@@ -64,7 +67,7 @@ defmodule Lasso.Integration.LogAddressFilterTest do
     end)
 
     :ok =
-      ChainHelper.put_chain("public", chain, %{display_name: "Log address filter", providers: []})
+      ChainHelper.put_chain("public", chain, %{display_name: "Log filter", providers: []})
 
     %{chain: chain}
   end
@@ -164,16 +167,106 @@ defmodule Lasso.Integration.LogAddressFilterTest do
     end
   end
 
+  for {label, filter, wrong} <- [
+        {"a wrong topic behind a good row", %{"topics" => [@topic]},
+         %{"topics" => [@wrong_topic]}},
+        {"a topic outside an OR list",
+         %{"topics" => [[@wrong_topic, @topic]], "address" => @wanted},
+         %{"topics" => ["0x" <> String.duplicate("04", 32)]}},
+        {"a row short of a named topic position", %{"topics" => [nil, @topic]},
+         %{"topics" => [@topic]}},
+        {"a row below fromBlock", %{}, %{"blockNumber" => "0x1f3"}},
+        {"a row above toBlock", %{"toBlock" => "0x01f4"}, %{"blockNumber" => "0x1f5"}},
+        {"a row from another block", %{"blockHash" => @block_hash},
+         %{"blockHash" => "0x" <> String.duplicate("05", 32)}}
+      ] do
+    test "#{label} is refused and the next provider answers", %{chain: chain} do
+      filter = unquote(Macro.escape(filter))
+      good = log(@wanted, 0, "11")
+      wrong = Map.merge(log(@wanted, 1, "12"), unquote(Macro.escape(wrong)))
+      backup = [good]
+      add_upstreams(chain, [{"a", 1, [good, wrong]}, {"b", 2, backup}])
+
+      {response, _} = get_logs_meta(chain, filter, "body")
+      assert response["result"] == backup
+      assert response["lasso_meta"]["selected_provider"]["id"] == "b"
+      assert_receive {:get_logs, "a", _}
+      assert_receive {:get_logs, "b", _}
+    end
+  end
+
+  test "a row injected into an empty answer is refused", %{chain: chain} do
+    add_upstreams(chain, [
+      {"a", 1, [log(@wanted, 0, "11", %{"topics" => [@wrong_topic]})]},
+      {"b", 2, []}
+    ])
+
+    assert %{"result" => []} = get_logs(chain, %{"address" => @wanted, "topics" => [@topic]})
+    assert_receive {:get_logs, "a", _}
+    assert_receive {:get_logs, "b", _}
+  end
+
+  test "wrong rows from every provider exhaust the request", %{chain: chain} do
+    add_upstreams(chain, [
+      {"a", 1, [log(@wanted, 0, "11", %{"topics" => [@wrong_topic]})]},
+      {"b", 2, [log(@wanted, 0, "11", %{"blockNumber" => "0x1f5"})]}
+    ])
+
+    response = get_logs(chain, %{"topics" => [@topic]})
+    refute Map.has_key?(response, "result")
+    assert %{"error" => %{"message" => "Invalid upstream response"}} = response
+    assert_receive {:get_logs, "a", _}
+    assert_receive {:get_logs, "b", _}
+  end
+
+  for {label, filter} <- [
+        {"an empty topic alternative list", %{"topics" => [[]]}},
+        {"a null among topic alternatives", %{"topics" => [[@wrong_topic, nil]]}},
+        {"a case variant of the topics key", %{"topics" => [@wrong_topic], "Topics" => [@topic]}},
+        {"a case variant of a bound", %{"fromBlock" => "0x1f5", "FromBlock" => "0x1"}},
+        {"tag bounds", %{"fromBlock" => "latest", "toBlock" => "pending"}}
+      ] do
+    test "#{label} cannot disqualify a provider", %{chain: chain} do
+      logs = [log(@wanted, 0, "11")]
+      add_upstreams(chain, [{"a", 1, logs}, {"b", 2, []}])
+
+      assert %{"result" => ^logs} = get_logs(chain, unquote(Macro.escape(filter)))
+      assert_receive {:get_logs, "a", _}
+      refute_received {:get_logs, "b", _}
+    end
+  end
+
+  test "rows in every accepted spelling pass after one send", %{chain: chain} do
+    logs = [
+      log(@wanted, 0, "11", %{
+        "topics" => [String.upcase(@topic) |> String.replace_prefix("0X", "0x"), @wrong_topic]
+      }),
+      log(@wanted, 1, "12", %{"blockNumber" => "0x01f4", "removed" => true})
+    ]
+
+    add_upstreams(chain, [{"a", 1, logs}, {"b", 2, []}])
+
+    filter = %{"address" => @wanted, "topics" => [[@wrong_topic, @topic]]}
+    assert %{"result" => ^logs} = get_logs(chain, filter)
+    assert_receive {:get_logs, "a", _}
+    refute_received {:get_logs, "b", _}
+  end
+
   describe "client metadata" do
-    for {label, filter, served, membership} <- [
-          {"logs inside the filter", %{"address" => @wanted}, [{:wanted, 0, "11"}], "matched"},
+    for {label, filter, served, match} <- [
+          {"logs inside the filter", %{"address" => @wanted, "topics" => [@topic]},
+           [{:wanted, 0, "11"}], "matched"},
           {"an empty result", %{"address" => [@wanted]}, [], "matched"},
-          {"a filter without addresses", %{}, [{:foreign, 0, "21"}], "unrestricted"},
-          {"a log without an address", %{"address" => @wanted}, :no_address, "unverified"},
+          {"a filter without addresses", %{}, [{:foreign, 0, "21"}], "matched"},
+          {"a tag bound", %{"address" => @wanted, "toBlock" => "latest"}, [{:wanted, 0, "11"}],
+           "partial"},
+          {"a log without an address", %{"address" => @wanted}, :no_address, "partial"},
           {"ambiguous address keys", %{"address" => @wanted, "ADDRESS" => @foreign},
+           [{:foreign, 0, "21"}], "partial"},
+          {"a filter with nothing checkable", %{"fromBlock" => "latest", "toBlock" => "latest"},
            [{:foreign, 0, "21"}], "unverified"}
         ] do
-      test "#{label} reports #{membership} address membership on headers and body", %{
+      test "#{label} reports #{match} filter match on headers and body", %{
         chain: chain
       } do
         add_upstreams(chain, [{"a", 1, served(unquote(Macro.escape(served)))}])
@@ -183,7 +276,7 @@ defmodule Lasso.Integration.LogAddressFilterTest do
           {response, header} = get_logs_meta(chain, filter, mode)
           meta = if mode == "body", do: response["lasso_meta"], else: header
 
-          assert meta["log_check"] == log_check(unquote(membership))
+          assert meta["log_check"] == log_check(unquote(match))
           assert response["result"] == served(unquote(Macro.escape(served)))
           refute_body_free(meta)
         end
@@ -199,7 +292,7 @@ defmodule Lasso.Integration.LogAddressFilterTest do
       {response, _} = get_logs_meta(chain, %{"address" => @wanted}, "body")
       assert response["result"] == served(:no_address)
       assert response["lasso_meta"]["selected_provider"]["id"] == "b"
-      assert response["lasso_meta"]["log_check"] == log_check("unverified")
+      assert response["lasso_meta"]["log_check"] == log_check("partial")
       refute_body_free(response["lasso_meta"])
     end
 
@@ -226,7 +319,7 @@ defmodule Lasso.Integration.LogAddressFilterTest do
         balance_request(4)
       ]
 
-      expected = [log_check("matched"), log_check("unrestricted"), log_check("unverified"), nil]
+      expected = [log_check("matched"), log_check("matched"), log_check("partial"), nil]
 
       {items, _} = rpc(chain, batch, "body")
       items = Enum.sort_by(items, & &1["id"])
@@ -246,14 +339,14 @@ defmodule Lasso.Integration.LogAddressFilterTest do
       url = "ws://127.0.0.1:#{port}/ws/rpc/priority/#{chain}"
       assert {:ok, socket} = Client.start_link(url, Socket, self())
 
-      for {id, filter, membership} <- [
+      for {id, filter, match} <- [
             {7, %{"address" => @wanted}, "matched"},
-            {8, %{"ADDRESS" => @wanted}, "unverified"}
+            {8, %{"ADDRESS" => @wanted}, "partial"}
           ] do
         Client.cast(socket, {:send, Map.put(logs_request(id, filter), "lasso_meta", "notify")})
         assert_receive {:frame, %{"id" => ^id, "result" => [_]}}, 5_000
         assert_receive {:frame, %{"method" => "lasso_meta", "params" => meta}}, 5_000
-        assert meta["log_check"] == log_check(membership)
+        assert meta["log_check"] == log_check(match)
         refute_body_free(meta)
       end
 
@@ -286,12 +379,12 @@ defmodule Lasso.Integration.LogAddressFilterTest do
 
       {_response, _} = rpc(chain, logs_request(1, %{"address" => @wanted}), nil)
       assert_receive {:outcome, %{method: "eth_getLogs"} = outcome}, 5_000
-      assert outcome.log_address_check == :matched
+      assert outcome.log_filter_check == :matched
       refute_body_free(inspect(outcome))
 
       {_response, _} = rpc(chain, balance_request(2), nil)
       assert_receive {:outcome, %{method: "eth_getBalance"} = outcome}, 5_000
-      refute Map.has_key?(outcome, :log_address_check)
+      refute Map.has_key?(outcome, :log_filter_check)
     end
 
     test "a host-rewritten answer is unverified and a host-built error has no check", %{
@@ -355,9 +448,9 @@ defmodule Lasso.Integration.LogAddressFilterTest do
     end
   end
 
-  defp log_check(membership) do
+  defp log_check(match) do
     %{
-      "address_membership" => membership,
+      "filter_match" => match,
       "completeness" => "unverified",
       "log_contents" => "unverified",
       "canonicality" => "unverified"
@@ -371,7 +464,9 @@ defmodule Lasso.Integration.LogAddressFilterTest do
       refute String.contains?(encoded, String.trim_leading(address, "0x"))
     end
 
-    refute String.contains?(encoded, "0x" <> String.duplicate("11", 32))
+    for value <- [@topic, @wrong_topic, @block_hash, "0x" <> String.duplicate("11", 32)] do
+      refute String.contains?(encoded, String.trim_leading(value, "0x"))
+    end
   end
 
   defp refute_body_free(meta), do: refute_body_free(Jason.encode!(meta))
@@ -380,9 +475,12 @@ defmodule Lasso.Integration.LogAddressFilterTest do
   defp served(reply), do: logs(reply)
 
   defp logs_request(id, filter) do
-    filter = Map.merge(%{"fromBlock" => "0x1f4", "toBlock" => "0x1f4"}, filter)
+    filter = with_bounds(filter)
     %{jsonrpc: "2.0", id: id, method: "eth_getLogs", params: [filter]}
   end
+
+  defp with_bounds(%{"blockHash" => _} = filter), do: filter
+  defp with_bounds(filter), do: Map.merge(%{"fromBlock" => "0x1f4", "toBlock" => "0x1f4"}, filter)
 
   defp balance_request(id) do
     params = ["0x" <> String.duplicate("0", 40), "latest"]
@@ -425,18 +523,19 @@ defmodule Lasso.Integration.LogAddressFilterTest do
     end)
   end
 
-  defp log(address, index, tx) do
+  defp log(address, index, tx, overrides \\ %{}) do
     %{
       "address" => address,
-      "topics" => ["0x" <> String.duplicate("01", 32)],
+      "topics" => [@topic, @topic],
       "data" => "0x",
       "blockNumber" => "0x1f4",
-      "blockHash" => "0x" <> String.duplicate("02", 32),
+      "blockHash" => @block_hash,
       "transactionHash" => "0x" <> String.duplicate(tx, 32),
       "transactionIndex" => "0x0",
       "logIndex" => "0x" <> Integer.to_string(index, 16),
       "removed" => false
     }
+    |> Map.merge(overrides)
   end
 
   defp add_upstreams(chain, upstreams) do
@@ -470,7 +569,7 @@ defmodule Lasso.Integration.LogAddressFilterTest do
   defp get_logs(chain, filter, path \\ nil) do
     port = LassoWeb.Endpoint.config(:http)[:port]
     path = path || "/rpc/priority/#{chain}"
-    filter = Map.merge(%{"fromBlock" => "0x1f4", "toBlock" => "0x1f4"}, filter)
+    filter = with_bounds(filter)
     request = %{jsonrpc: "2.0", id: 1, method: "eth_getLogs", params: [filter]}
 
     {:ok, response} =
