@@ -58,9 +58,10 @@ defmodule LassoCore.Engine do
   no stop, a send left and time left, that dispatches a `:hedge`. A fallback
   failure while another attempt is pending dispatches its `:retry` beside it,
   and any other failure waits for the pending attempt. A dispatch refused beside
-  a pending attempt walks on in its own role; one refused for a reason that
-  names no cursor action, such as `{:route, :instance_racing}`, waits for the
-  pending attempt. The first accepted result or definitive error finishes and
+  a pending attempt with a cursor action (`:demote`, `:pass_over` or `:walk_on`)
+  applies it and dispatches again in its own role; one refused for any other
+  reason, such as `{:route, :instance_racing}` or a declared params refusal
+  (`{:route, :declared}`), waits for the pending attempt. The first accepted result or definitive error finishes and
   cancels the other attempt as `:winner`, except a non-revert terminal error from
   an attempt dispatched beside another: it waits while the other attempt is
   pending and answers at the deadline if that attempt never ends. If that attempt

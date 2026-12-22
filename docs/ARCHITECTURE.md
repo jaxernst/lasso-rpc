@@ -584,7 +584,9 @@ flight drops a refused candidate, as the serial walk does. A chain-identity reje
 duplicate dispatch drop the candidate in either case: one is sticky, and the other means the
 request already reached that channel. So a hedge can pass over a candidate, but it takes no
 candidate out of the walk that the serial walk would still try.
-Any other dispatch refused at a gate walks on to the next candidate in its own role; a fallback
+Any other dispatch refused beside a pending attempt with a cursor action (`:demote`,
+`:pass_over` or `:walk_on`) moves to the next candidate in its own role; one refused for any
+other reason, such as a declared params refusal, waits for the pending attempt. A fallback
 failure while the other attempt is pending sends the next candidate beside it; any other
 failure waits for the pending attempt. The first accepted answer or revert finishes, so a
 hedge's revert settles the request even while the first attempt could still answer. Any other
