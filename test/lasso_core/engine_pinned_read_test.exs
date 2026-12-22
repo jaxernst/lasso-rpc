@@ -64,7 +64,7 @@ defmodule LassoCore.EnginePinnedReadTest do
   # walk is spent, so its answer can come later than the serial walk's. In
   # [missing_slow, catchup_slow] the serial walk answers at 800 ms and the hedged walk at 1000.
   @returned_wait 200
-  @heads [reached: @height, below: @height - 1, unknown: nil]
+  @heads [reached: @height, below: @height - 2, unknown: nil]
   @shown 12
 
   @tag timeout: 600_000
