@@ -14,6 +14,7 @@ import { aggregate3, encode, requestKey } from "./apps.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const LIVE = path.join(HERE, "../live.mjs");
+const REPO = path.resolve(HERE, "../../..");
 const RESCORE = path.join(HERE, "rescore.mjs");
 const scratchDirs = [];
 const scratch = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), "live-trial-")); scratchDirs.push(d); return d; };
@@ -542,6 +543,8 @@ test("a completed mock run exits 0 with a valid summary and never writes ROUTING
   const target = path.join(scratch(), "proof/summary.json");
   const r = run(["--mock", "--rounds", "2", "--gap-ms", "5", "--out", out], { ROUTING_PROOF_OUTPUT: target });
   assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /run directory <run>\n/, "a run directory outside the repository stays redacted");
+  assert.ok(!r.stdout.includes(out));
   assert.equal(fs.existsSync(target), false);
   const summary = JSON.parse(fs.readFileSync(path.join(out, "summary.json"), "utf8"));
   assert.deepEqual(validateSummary(summary), []);
@@ -569,9 +572,15 @@ test("a completed mock run exits 0 with a valid summary and never writes ROUTING
 });
 
 test("a pilot is marked and never writes to ROUTING_PROOF_OUTPUT", () => {
-  const out = path.join(scratch(), "run");
+  const results = path.join(REPO, "scripts/trial/results");
+  fs.mkdirSync(results, { recursive: true });
+  const dir = fs.mkdtempSync(path.join(results, "live-test-"));
+  scratchDirs.push(dir);
+  const out = path.join(dir, "run");
   const r = run(["--mock", "--pilot", "--rounds", "1", "--gap-ms", "5", "--out", out]);
   assert.equal(r.status, 0, r.stderr);
+  assert.ok(r.stdout.includes(`run directory ${path.relative(REPO, out)}\n`), "a run directory inside the repository is shown relative to its root");
+  assert.ok(r.stdout.includes(`summary ${path.relative(REPO, path.join(out, "summary.json"))}\n`), "the summary path inside the repository is shown relative to its root");
   const summary = JSON.parse(fs.readFileSync(path.join(out, "summary.json"), "utf8"));
   assert.equal(summary.scope, "pilot");
   assert.equal(summary.pilot, true);
@@ -663,6 +672,10 @@ test("execution failures exit nonzero and bad arguments exit 2", () => {
   const failed = run(["--mock", "--candidates", "lasso", "--rounds", "1", "--out", path.join(scratch(), "run")], { LASSO_ARCHIVE: missingArchive() });
   assert.equal(failed.status, 1);
   assert.match(failed.stderr, /Lasso archive not found/);
+  const all = run(["--mock", "--candidates", "all", "--rounds", "1", "--out", path.join(scratch(), "run")], { LASSO_ARCHIVE: missingArchive() });
+  assert.equal(all.status, 1, "--candidates all includes Lasso");
+  assert.match(all.stderr, /Lasso archive not found/);
+  assert.equal(run(["--mock", "--candidates", "all,lasso", "--out", scratch()]).status, 2);
   assert.equal(run(["--rounds", "0", "--out", scratch()]).status, 2);
   assert.equal(run(["--nope"]).status, 2);
   assert.equal(run(["--mock", "--upstreams", "mock-1,mock2", "--out", scratch()]).status, 2);
@@ -677,7 +690,7 @@ test("execution failures exit nonzero and bad arguments exit 2", () => {
 // (LASSO_ARCHIVE) and downloads eRPC and viem on first use, so it runs only with LIVE_FULL_MOCK=1.
 test("routers start on loopback against mock upstreams", { skip: process.env.LIVE_FULL_MOCK !== "1" }, () => {
   const out = path.join(scratch(), "run");
-  const r = run(["--mock", "--candidates", "lasso,erpc,viem,direct-mock1,direct-mock2", "--rounds", "1", "--gap-ms", "20", "--out", out]);
+  const r = run(["--mock", "--candidates", "all", "--rounds", "1", "--gap-ms", "20", "--out", out]);
   assert.equal(r.status, 0, r.stderr + r.stdout);
   const provenance = JSON.parse(fs.readFileSync(path.join(out, "provenance.json"), "utf8"));
   assert.ok(provenance.listeners.length >= 3 && provenance.listeners.every((l) => l.loopback), JSON.stringify(provenance.listeners));
