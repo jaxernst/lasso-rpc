@@ -1,0 +1,8 @@
+{
+  "name": "live-viem",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "viem": "2.58.13"
+  }
+}

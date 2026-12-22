@@ -1,27 +1,32 @@
 // Scoring for the live comparison: pure functions over recorded data, frozen into each run.
-// An action is one app screen. Its outcome is exactly one of useful, late, wrong or error, or it is
-// unverifiable (upstreams did not agree on the answer) and left out of the totals.
+// An action is one app screen, scheduled once per round for every candidate. Whether an action is
+// verifiable depends on the references alone, so an unverifiable action drops out for every
+// candidate. Each candidate's scheduled action is exactly one of useful, late, wrong, error, never
+// sent or unverifiable; the first four make up the verified total.
 
 export const SCORING = Object.freeze({
-  primary: "useful share: actions answered correctly within the workload deadline, counted from the scheduled send time",
-  z: 1.96,
-  minEffect: 0.02,
+  version: 2,
+  primary: "useful share: verified actions answered correctly within the workload deadline, counted from the scheduled send time",
+  test: "paired by action; per round, Lasso's useful actions the other candidate missed minus the reverse; exact two-sided sign test over rounds with a nonzero difference; Holm correction across Lasso's comparisons",
+  alpha: 0.05,
   minRounds: 5,
-  minActions: 30,
-  maxUnverifiableShare: 0.1,
+  maxExcludedShare: 0.1,
   clientGiveUpMs: 10_000,
 });
 
+export const VERIFIED = ["useful", "late", "wrong", "error"];
+
+export const slotId = (a) => `${a.round}|${a.workload}|${a.action}`;
+export const slotVerifiable = (keys, references) => keys.length > 0 && keys.every((k) => references[k]?.agreed === true);
+
 export function requestOutcome(answer, reference) {
   if (answer.error) return "error";
-  if (!reference?.agreed) return "unverifiable";
   return answer.sha === reference.sha ? "correct" : "wrong";
 }
 
 export function actionOutcome(requestOutcomes, latencyMs, deadlineMs) {
   if (requestOutcomes.includes("wrong")) return "wrong";
   if (requestOutcomes.includes("error")) return "error";
-  if (requestOutcomes.includes("unverifiable")) return "unverifiable";
   return latencyMs <= deadlineMs ? "useful" : "late";
 }
 
@@ -35,36 +40,68 @@ const mean = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length;
 const sd = (xs) => (xs.length < 2 ? 0 : Math.sqrt(xs.reduce((a, x) => a + (x - mean(xs)) ** 2, 0) / (xs.length - 1)));
 const round3 = (x) => Math.round(x * 1000) / 1000;
 
-// Totals for one candidate on one workload from its scored actions.
+// Totals for one candidate on one workload. Latency percentiles cover correct answers only
+// (useful and late) and are descriptive.
 export function tally(actions) {
   const count = (o) => actions.filter((a) => a.outcome === o).length;
-  const scored = actions.filter((a) => a.outcome !== "unverifiable");
-  const answered = scored.filter((a) => a.outcome !== "error").map((a) => a.latencyMs);
-  const rounds = [...new Set(scored.map((a) => a.round))].sort((a, b) => a - b);
+  const verified = actions.filter((a) => VERIFIED.includes(a.outcome));
+  const correct = verified.filter((a) => a.outcome === "useful" || a.outcome === "late").map((a) => a.latencyMs);
+  const rounds = [...new Set(verified.map((a) => a.round))].sort((a, b) => a - b);
   const perRound = rounds.map((r) => {
-    const inRound = scored.filter((a) => a.round === r);
+    const inRound = verified.filter((a) => a.round === r);
     return round3(inRound.filter((a) => a.outcome === "useful").length / inRound.length);
   });
   return {
-    total: scored.length, useful: count("useful"), late: count("late"), wrong: count("wrong"), errors: count("error"),
-    unverifiable: count("unverifiable"),
-    p50Ms: percentile(answered, 50), p95Ms: percentile(answered, 95),
+    scheduled: actions.length, total: verified.length,
+    useful: count("useful"), late: count("late"), wrong: count("wrong"), errors: count("error"),
+    neverSent: count("neverSent"), unverifiable: count("unverifiable"),
+    attempts: actions.reduce((s, a) => s + (a.attempts ?? 0), 0),
+    p50Ms: percentile(correct, 50), p95Ms: percentile(correct, 95),
     usefulByRound: perRound, usefulRoundSd: perRound.length ? round3(sd(perRound)) : null,
   };
 }
 
-// Two-proportion comparison of useful shares: 1 when a is ahead, -1 when behind, 0 when the
-// difference is within noise or below the minimum effect.
-export function compare(a, b, scoring = SCORING) {
-  if (!a.total || !b.total) return { sign: 0, z: null, diff: null };
-  const pa = a.useful / a.total, pb = b.useful / b.total;
-  const pooled = (a.useful + b.useful) / (a.total + b.total);
-  const se = Math.sqrt(pooled * (1 - pooled) * (1 / a.total + 1 / b.total));
-  const diff = pa - pb;
-  const z = se === 0 ? 0 : diff / se;
-  const sign = Math.abs(diff) >= scoring.minEffect && Math.abs(z) > scoring.z ? Math.sign(diff) : 0;
-  return { sign, z: round3(z), diff: round3(diff) };
+// Exact two-sided binomial sign test with p = 1/2.
+export function signTest(wins, losses) {
+  const n = wins + losses;
+  if (!n) return 1;
+  const k = Math.min(wins, losses);
+  let tail = 0, c = 1;
+  for (let i = 0; i <= k; i++) { tail += c; c = (c * (n - i)) / (i + 1); }
+  return Math.min(1, (2 * tail) / 2 ** n);
 }
+
+// Holm step-down adjusted p-values, in input order.
+export function holm(ps) {
+  const order = ps.map((p, i) => [p, i]).sort((a, b) => a[0] - b[0]);
+  const out = new Array(ps.length);
+  let running = 0;
+  order.forEach(([p, i], rank) => { running = Math.max(running, Math.min(1, (ps.length - rank) * p)); out[i] = running; });
+  return out;
+}
+
+// Pairs Lasso's actions with another candidate's on the same scheduled action, where both have a
+// verified outcome. Discordant pairs are counted per round; a round where Lasso has more useful
+// actions counts for Lasso, and the reverse against.
+export function pairedComparison(mine, theirs) {
+  const other = new Map(theirs.filter((a) => VERIFIED.includes(a.outcome)).map((a) => [slotId(a), a]));
+  const byRound = new Map();
+  let pairs = 0, lassoOnly = 0, otherOnly = 0;
+  for (const a of mine.filter((x) => VERIFIED.includes(x.outcome))) {
+    const b = other.get(slotId(a));
+    if (!b) continue;
+    pairs++;
+    const d = (a.outcome === "useful") - (b.outcome === "useful");
+    if (d > 0) lassoOnly++;
+    if (d < 0) otherOnly++;
+    byRound.set(a.round, (byRound.get(a.round) ?? 0) + d);
+  }
+  const roundsAhead = [...byRound.values()].filter((d) => d > 0).length;
+  const roundsBehind = [...byRound.values()].filter((d) => d < 0).length;
+  return { pairs, lassoOnly, otherOnly, roundsAhead, roundsBehind, p: signTest(roundsAhead, roundsBehind) };
+}
+
+const pct = (r) => (r.total ? `${r.useful}/${r.total} (${(100 * r.useful / r.total).toFixed(1)}%)` : "0/0");
 
 // Latency and call counts, reported with a verdict but never deciding it.
 function secondary(lasso, results) {
@@ -74,55 +111,61 @@ function secondary(lasso, results) {
   const parts = [];
   if (lasso.p95Ms !== null && fastest) parts.push(`p95 lasso ${lasso.p95Ms} ms, lowest ${fastest.candidate} ${fastest.p95Ms} ms`);
   if (typeof lasso.calls === "number" && leanest) parts.push(`calls lasso ${lasso.calls}, fewest ${leanest.candidate} ${leanest.calls}`);
-  return parts.length ? ` For information: ${parts.join("; ")}.` : "";
+  return parts.length ? ` Descriptive only: ${parts.join("; ")}.` : "";
 }
 
-const pct = (r) => (r.total ? `${r.useful}/${r.total} (${(100 * r.useful / r.total).toFixed(1)}%)` : "0/0");
-
-// Lasso's verdict on one workload. `gaps` are reasons the evidence is too weak to judge.
-export function verdict(results, gaps, scoring = SCORING) {
+// Lasso's verdict on one workload. `actionsByCandidate` holds each candidate's scored actions;
+// `gaps` are run-level reasons the evidence is too weak to judge.
+export function verdict(results, actionsByCandidate, gaps, scoring = SCORING) {
   const lasso = results.find((r) => r.candidate === "lasso");
   const others = results.filter((r) => r.candidate !== "lasso");
-  const top = [...results].sort((a, b) => b.useful / (b.total || 1) - a.useful / (a.total || 1))[0];
-  const winners = top ? results.filter((r) => r.total && compare(r, top, scoring).sign >= 0).map((r) => r.candidate) : [];
   const shares = results.map((r) => `${r.candidate} ${pct(r)}`).join(", ");
-  const why = [...(lasso ? [] : ["lasso did not run"]), ...gaps];
+  const why = [...(lasso ? [] : ["lasso did not run"]), ...(others.length ? [] : ["no other candidate ran"]), ...gaps];
   for (const r of results) {
-    if (r.total < scoring.minActions) why.push(`${r.candidate} has ${r.total} scored actions, under ${scoring.minActions}`);
-    const share = r.unverifiable / ((r.total + r.unverifiable) || 1);
-    if (share > scoring.maxUnverifiableShare) why.push(`${r.candidate} has ${(100 * share).toFixed(0)}% unverifiable actions`);
+    const excluded = (r.neverSent + r.unverifiable) / (r.scheduled || 1);
+    if (!r.scheduled) why.push(`${r.candidate} had no scheduled actions`);
+    else if (excluded > scoring.maxExcludedShare) why.push(`${r.candidate} has ${(100 * excluded).toFixed(0)}% of scheduled actions never sent or unverifiable`);
   }
-  if (why.length) return { verdict: "inconclusive", reason: `${why.join("; ")}. Useful: ${shares}`, winners };
-  const vs = others.map((o) => ({ o, c: compare(lasso, o, scoring) }));
-  const behind = vs.filter((x) => x.c.sign < 0).map((x) => `${x.o.candidate} (z=${x.c.z})`);
-  const ahead = vs.filter((x) => x.c.sign > 0).map((x) => x.o.candidate);
+  const inconclusive = (reason) => ({ verdict: "inconclusive", reason: `${reason}. Useful: ${shares}`, winners: [], comparisons: {} });
+  if (why.length) return inconclusive(why.join("; "));
+  const raw = others.map((o) => ({ o, c: pairedComparison(actionsByCandidate.lasso, actionsByCandidate[o.candidate]) }));
+  const adjusted = holm(raw.map((x) => x.c.p));
+  const comparisons = Object.fromEntries(raw.map((x, i) => [x.o.candidate, { ...x.c, pHolm: round3(adjusted[i]), p: round3(x.c.p) }]));
+  const significant = (x, i) => adjusted[i] < scoring.alpha;
+  const behind = raw.filter((x, i) => significant(x, i) && x.c.roundsBehind > x.c.roundsAhead).map((x) => x.o.candidate);
+  const ahead = raw.filter((x, i) => significant(x, i) && x.c.roundsAhead > x.c.roundsBehind).map((x) => x.o.candidate);
+  const identical = raw.filter((x) => x.c.lassoOnly === 0 && x.c.otherOnly === 0).map((x) => x.o.candidate);
   const extra = secondary(lasso, results);
-  if (behind.length) return { verdict: "loss", reason: `Lasso is behind ${behind.join(", ")} on useful share. Useful: ${shares}.${extra}`, winners };
-  if (ahead.length === others.length && others.length) return { verdict: "win", reason: `Lasso is ahead of every other candidate on useful share. Useful: ${shares}.${extra}`, winners };
-  const level = others.filter((o) => !ahead.includes(o.candidate)).map((o) => o.candidate);
-  return { verdict: "tie", reason: `Lasso is level with ${level.join(", ")} within noise. Useful: ${shares}.${extra}`, winners };
+  if (behind.length) return { verdict: "loss", reason: `Lasso is behind ${behind.join(", ")} on paired useful actions (Holm-adjusted sign test over rounds). Useful: ${shares}.${extra}`, winners: behind, comparisons };
+  if (ahead.length === others.length) return { verdict: "win", reason: `Lasso is ahead of every other candidate on paired useful actions (Holm-adjusted sign test over rounds). Useful: ${shares}.${extra}`, winners: ["lasso"], comparisons };
+  if (ahead.length + identical.length === others.length) {
+    return { verdict: "tie", reason: `Lasso has the same useful outcome as ${identical.join(", ")} on every paired verified action${ahead.length ? ` and is ahead of ${ahead.join(", ")}` : ""}. Useful: ${shares}.${extra}`, winners: ["lasso", ...identical], comparisons };
+  }
+  const noisy = others.map((o) => o.candidate).filter((c) => !ahead.includes(c) && !identical.includes(c));
+  return { ...inconclusive(`paired differences with ${noisy.join(", ")} are not distinguishable from noise`), comparisons };
 }
 
-// Splits a candidate's proxy-observed dispatches into setup, probe and, per workload, request,
-// retry and hedge. A dispatch whose request key the candidate sent during measurement belongs to
-// that request's workload: the first dispatches up to the number of client sends are requests, one
-// that starts while another for the same key is in flight is a hedge, and any other is a retry.
-// Everything else is setup (sent before measurement began) or a probe, and probes are shared
-// out across workloads in proportion to their own dispatches.
-export function callBreakdown(dispatches, { sends, measureStartMs, workloads }) {
+// Splits a candidate's proxy-observed dispatches into setup, teardown, probe and, per workload,
+// request, retry and hedge. Setup is anything sent before measurement began and teardown anything
+// after it ended. Within measurement, a dispatch whose request key the candidate sent belongs to
+// that request's workload: the first dispatches up to the number of client sends are requests,
+// one that starts while another for the same key is in flight is a hedge, and any other is a
+// retry. Everything else is a probe, shared out across workloads in proportion to their own
+// dispatches.
+export function callBreakdown(dispatches, { sends, measureStartMs, measureEndMs = Infinity, workloads }) {
   const sendCount = new Map(), workloadOf = new Map();
   for (const s of sends) {
     sendCount.set(s.key, (sendCount.get(s.key) ?? 0) + 1);
     workloadOf.set(s.key, s.workload);
   }
   const per = Object.fromEntries(workloads.map((w) => [w, { request: 0, retry: 0, hedge: 0, probe: 0 }]));
-  let setup = 0, probe = 0;
+  let setup = 0, teardown = 0, probe = 0;
   const seen = new Map(), inflight = new Map();
   const ordered = [...dispatches].sort((a, b) => a.t - b.t);
   for (const d of ordered) {
-    const keys = d.items.map((i) => i.key);
-    const key = keys.find((k) => k && workloadOf.has(k));
     if (d.t < measureStartMs) { setup++; continue; }
+    if (d.t > measureEndMs) { teardown++; continue; }
+    const key = d.items.map((i) => i.key).find((k) => k && workloadOf.has(k));
     if (!key) { probe++; continue; }
     const live = (inflight.get(key) ?? []).filter((end) => end > d.t);
     const n = seen.get(key) ?? 0;
@@ -134,7 +177,7 @@ export function callBreakdown(dispatches, { sends, measureStartMs, workloads }) 
   const own = workloads.map((w) => per[w].request + per[w].retry + per[w].hedge);
   const shares = apportion(probe, own.some((x) => x) ? own : own.map(() => 1));
   workloads.forEach((w, i) => { per[w].probe = shares[i]; });
-  return { setup, probe, perWorkload: per, total: ordered.length };
+  return { setup, teardown, probe, perWorkload: per, total: ordered.length };
 }
 
 // Largest-remainder split of `n` in proportion to `weights`.
@@ -151,7 +194,7 @@ export function apportion(n, weights) {
 const isInt = (v) => Number.isInteger(v) && v >= 0;
 const isNumOrNull = (v) => v === null || (typeof v === "number" && Number.isFinite(v));
 const isStr = (v) => typeof v === "string";
-const CANDIDATE_ID = /^(lasso|erpc|viem|direct-[a-z0-9]+)$/;
+export const CANDIDATE_ID = /^(lasso|erpc|viem|direct-[a-z0-9]+)$/;
 
 // Errors in a summary against the published shape; an empty list means it is valid.
 export function validateSummary(s) {
@@ -175,6 +218,7 @@ export function validateSummary(s) {
     need(typeof w?.deadlineMs === "number" && Number.isFinite(w.deadlineMs), `${at}.deadlineMs must be a number`);
     need(["win", "tie", "loss", "inconclusive"].includes(w?.verdict), `${at}.verdict must be win, tie, loss or inconclusive`);
     need(Array.isArray(w?.winners) && w.winners.every((x) => ids.has(x)), `${at}.winners must list candidate ids`);
+    need(w?.verdict !== "inconclusive" || w?.winners?.length === 0, `${at}.winners must be empty when the verdict is inconclusive`);
     need(w?.fixUrl === null || isStr(w?.fixUrl), `${at}.fixUrl must be a string or null`);
     need(Array.isArray(w?.results), `${at}.results must be an array`);
     for (const [j, r] of (w?.results ?? []).entries()) {

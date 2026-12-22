@@ -419,6 +419,25 @@ UPSTREAMS=https://rpc-a.example,https://rpc-b.example,https://rpc-c.example CHAI
 
 The URLs are written into the configuration files under `results/<run>/`. If they contain keys, remove those files before sharing anything but `results.json` and `tables.md`. The runner prints the same warning.
 
+## Live mainnet comparison
+
+```sh
+scripts/trial/live.sh --out scripts/trial/results/live-<name>
+```
+
+`live.sh` runs Lasso, the pinned baseline router and client in `live/pins.json`, and each upstream alone against Ethereum mainnet through a recording proxy, on three read-only app workloads defined in `live/apps.mjs`. Upstreams are the keyless public endpoints from `config/profiles/public.yml`. `--help` lists every option and environment variable. Bear in mind:
+
+- `--mock` runs everything against local mock upstreams, and `--pilot` marks a small exploratory run. Neither writes `ROUTING_PROOF_OUTPUT`.
+- `ROUTING_PROOF_DIR` overrides `--out`.
+- `--region` or `LIVE_REGION` sets the recorded region; without either it is `unspecified`.
+- Against real upstreams, the gap, dispatch and rate-limit caps have fixed bounds. The proxy forwards read-only methods only and holds every sender to an upstream that answers 429 for its `Retry-After` time.
+- The run refuses to start (exit 1) while any file in `LIVE_PAUSE_FILES` exists, and stops if one appears.
+- Lasso comes from the pinned release archive. The runner edits one line of the unpacked copy's `runtime.exs` so it binds loopback, records that diff in `provenance.json`, and refuses to run if anything listens beyond loopback.
+
+Each run directory keeps `summary.json`, `provenance.json`, `frozen/` (configs and scoring, hashed before the first request), `calls.ndjson` (every proxy dispatch), `requests.ndjson`, `references.ndjson`, `outcomes.ndjson`, `throttles.ndjson` and `logs/`, with absolute paths and non-loopback addresses stripped. `node scripts/trial/live/rescore.mjs <run directory>` scores a finished run again with the current scoring code and writes `summary.rescored-v<version>.json` beside the original. Results from different scoring versions are never pooled.
+
+`node --test scripts/trial/live/live.test.mjs` runs the scoring and mock tests. `LIVE_FULL_MOCK=1 LASSO_ARCHIVE=<archive>` adds one that starts every router against the mocks.
+
 ## Output
 
 Before a run starts, the kit checks that every port the candidate will use is free, including ports meant to stay closed, and that the mock answering its control port is the one it just started. A busy port fails the run.

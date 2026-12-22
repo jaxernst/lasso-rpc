@@ -9,14 +9,17 @@ import net from "node:net";
 import crypto from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { APPS, materialize, requestKey } from "./live/apps.mjs";
-import { Recorder } from "./live/proxy.mjs";
-import { SCORING, requestOutcome, actionOutcome, tally, verdict, callBreakdown, validateSummary } from "./live/score.mjs";
+import { Recorder, READ_ONLY_METHODS } from "./live/proxy.mjs";
+import { SCORING, validateSummary } from "./live/score.mjs";
+import { scoreRun } from "./live/evidence.mjs";
 import { startMockUpstream } from "./live/mock-upstream.mjs";
 
 const KIT = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(KIT, "../..");
 const PINS = JSON.parse(fs.readFileSync(path.join(KIT, "live/pins.json"), "utf8"));
 const CACHE = process.env.LIVE_CACHE || path.join(KIT, "results/.cache");
+const HOME = os.homedir();
+const PAUSE_FILES = (process.env.LIVE_PAUSE_FILES ?? path.join(HOME, ".claude/t3-orchestrator/verified-core/engine-first-burst/STAGE_RUNNING")).split(path.delimiter).filter(Boolean);
 
 const HELP = `Live routing comparison on Ethereum mainnet.
 
@@ -31,27 +34,36 @@ Options:
   --rounds N              Scored rounds (default 8; 3 with --pilot).
   --out DIR               Run directory. summary.json goes to DIR/summary.json.
   --candidates LIST       Comma list (default lasso,erpc,viem and direct-<slug> per upstream).
-  --upstreams LIST        Comma list of upstream slugs (default publicnode,blockpi; also drpc).
+  --upstreams LIST        Comma list of upstream slugs, lowercase letters and digits
+                          (default publicnode,blockpi; also drpc).
   --pilot                 Small exploratory run: marked "scope": "pilot" and never written to
                           ROUTING_PROOF_OUTPUT.
-  --gap-ms MS             Spacing between scheduled actions across all candidates (default 400).
-  --max-dispatches N      Hard cap on upstream dispatches for the whole run (default 6000).
-  --stop-after-rate-limits N  Stop the run once an upstream has asked to slow down N times (default 20).
+  --gap-ms MS             Spacing between scheduled actions across all candidates
+                          (default 400; 400 to 10000 against real upstreams).
+  --max-dispatches N      Hard cap on upstream dispatches for the whole run
+                          (default 6000; 100 to 6000 against real upstreams).
+  --stop-after-rate-limits N  Stop once an upstream has asked to slow down N times
+                          (default 20; 1 to 20 against real upstreams).
   --settle-s S            Idle seconds after all candidates are healthy, before warm-up (default 30).
-  --region TEXT           Host region recorded in the summary (default: host time zone).
-  --mock                  Use two local mock upstreams instead of mainnet (kind "mock").
+  --region TEXT           Host region recorded in the summary (default LIVE_REGION, else "unspecified").
+  --mock                  Use local mock upstreams instead of mainnet (kind "mock"). A mock run
+                          never writes ROUTING_PROOF_OUTPUT.
   -h, --help              Show this help.
 
 Environment:
-  ROUTING_PROOF_OUTPUT    When set, summary.json is written to this path instead of DIR/summary.json
-                          (a copy stays in the run directory). Ignored with --pilot.
-  ROUTING_PROOF_DIR       When set, the run directory is created under it as <UTC time>-<scope>,
-                          and --out is not needed.
+  ROUTING_PROOF_OUTPUT    When set, summary.json is also written to this path. Ignored with --pilot
+                          and --mock.
+  ROUTING_PROOF_DIR       When set, the run directory is created under it as <UTC time>-<scope>.
+                          It overrides --out.
+  LIVE_REGION             Host region recorded in the summary when --region is not given.
+  LIVE_PAUSE_FILES        Paths, separated by "${path.delimiter}", whose existence forbids real upstream traffic:
+                          the run refuses to start (exit 1) or stops early when one appears.
   LASSO_ARCHIVE           Path to a local Lasso ${PINS.lasso.version} archive; it must match the pinned sha256.
   LIVE_CACHE              Where downloads and the viem install are kept (default scripts/trial/results/.cache).
 
-Exit status: 0 when the run completes, whatever the verdicts; 1 when execution fails (a candidate
-does not start, the runner crashes, or the summary cannot be written); 2 for bad arguments.`;
+Exit status: 0 when the run completes, whatever the verdicts; 1 when execution fails or is refused
+(a pause file exists, a candidate does not start or listens beyond loopback, the runner crashes,
+or the summary cannot be written); 2 for bad arguments.`;
 
 // Public keyless upstreams from config/profiles/public.yml, with the Lasso provider settings that
 // profile ships for each.
@@ -105,6 +117,9 @@ const DEFAULT_UPSTREAMS = ["publicnode", "blockpi"];
 const LEFT_OUT = {
   drpc: "eth.drpc.org failed the TLS handshake from the run host with both Node and curl on 2026-12-21, so it is not a default upstream",
 };
+// Bounds that apply whenever real upstreams are used.
+const REAL_LIMITS = { gapMs: [400, 10_000], maxDispatches: [100, 6000], stopAfterRateLimits: [1, 20] };
+const BLOCK_WAIT_MS = 60_000;
 
 // ---------- arguments ----------
 function parseArgs(argv) {
@@ -129,7 +144,10 @@ function parseArgs(argv) {
   }
   if (o.chain !== "ethereum") usage("only --chain ethereum is supported");
   o.upstreams ??= o.mock ? ["mock1", "mock2"] : DEFAULT_UPSTREAMS;
-  for (const u of o.upstreams) if (!o.mock && !UPSTREAMS[u]) usage(`unknown upstream ${u}; known: ${Object.keys(UPSTREAMS).join(", ")}`);
+  for (const u of o.upstreams) {
+    if (!/^[a-z0-9]+$/.test(u)) usage(`upstream slug ${u} must be lowercase letters and digits`);
+    if (!o.mock && !UPSTREAMS[u]) usage(`unknown upstream ${u}; known: ${Object.keys(UPSTREAMS).join(", ")}`);
+  }
   o.candidates ??= [...(o.mock ? [] : ["lasso", "erpc", "viem"]), ...o.upstreams.map((u) => `direct-${u}`)];
   for (const c of o.candidates) {
     if (!["lasso", "erpc", "viem"].includes(c) && !(c.startsWith("direct-") && o.upstreams.includes(c.slice(7)))) usage(`unknown candidate ${c}`);
@@ -139,6 +157,11 @@ function parseArgs(argv) {
   o.maxDispatches ??= 6000;
   o.stopAfterRateLimits ??= 20;
   o.settleS ??= o.mock ? 0 : o.pilot ? 15 : 30;
+  if (!o.mock) {
+    for (const [k, [lo, hi]] of Object.entries(REAL_LIMITS)) {
+      if (o[k] < lo || o[k] > hi) usage(`--${k.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase())} must be between ${lo} and ${hi} against real upstreams`);
+    }
+  }
   if (!o.out && !process.env.ROUTING_PROOF_DIR) usage("give --out DIR or set ROUTING_PROOF_DIR");
   return o;
 }
@@ -152,11 +175,24 @@ const clock = () => Math.round((performance.now() - t0) * 10) / 10;
 const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms)));
 const sha256 = (data) => crypto.createHash("sha256").update(data).digest("hex");
 const fileSha = (f) => sha256(fs.readFileSync(f));
-const HOME = os.homedir();
-const sanitize = (text) => String(text)
-  .split(HOME).join("~")
+const readLines = (f) => fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+const pausedBy = () => PAUSE_FILES.find((f) => fs.existsSync(f));
+
+// Absolute paths kept out of evidence, longest first, each under its real path too.
+const redactions = [];
+function redact(dir, label) {
+  let real = dir;
+  try { real = fs.realpathSync(dir); } catch {}
+  for (const p of new Set([dir, real])) redactions.push([p, label]);
+  redactions.sort((a, b) => b[0].length - a[0].length);
+}
+redact(CACHE, "<cache>");
+redact(REPO, "<repo>");
+redact(HOME, "~");
+const sanitize = (text) => redactions.reduce((s, [p, label]) => s.split(p).join(label), String(text))
   .replace(/\b(?!127\.0\.0\.1\b)(\d{1,3}\.){3}\d{1,3}\b/g, "<ip>")
   .replace(/\b([0-9a-f]{1,4}:){4,7}[0-9a-f]{1,4}\b/gi, "<ip>");
+
 function freePort() {
   return new Promise((resolve, reject) => {
     const s = net.createServer();
@@ -175,6 +211,7 @@ const children = [];
 function start(cmd, args, opts, logFile) {
   const out = fs.openSync(logFile, "a");
   const child = spawn(cmd, args, { ...opts, detached: true, stdio: ["ignore", out, out] });
+  fs.closeSync(out);
   child.once("error", (e) => { child.spawnError = e; });
   children.push(child);
   return child;
@@ -186,9 +223,28 @@ async function stop(child, graceMs = 10_000) {
   for (const end = Date.now() + graceMs; groupAlive(child.pid) && Date.now() < end;) await sleep(100);
   try { process.kill(-child.pid, "SIGKILL"); } catch {}
 }
-for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143]]) {
-  process.once(signal, async () => { await Promise.all(children.map((c) => stop(c, 2000))); process.exit(code); });
+let teardown = async () => { await Promise.all(children.map((c) => stop(c, 2000))); };
+for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]]) {
+  process.once(signal, async () => {
+    console.error(`live run interrupted by ${signal}; cleaning up`);
+    try { await teardown(); } catch {}
+    process.exit(code);
+  });
 }
+
+// TCP listeners of the given process groups and pids, from lsof. Null when lsof is unavailable.
+function listeners(pids) {
+  let text;
+  try { text = execFileSync("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-a", "-p", pids.join(",")], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }); }
+  catch (e) { if (e.code === "ENOENT") return null; text = e.stdout ?? ""; }
+  return text.split("\n").slice(1).filter(Boolean).map((line) => {
+    const cols = line.trim().split(/\s+/);
+    return { command: cols[0], pid: Number(cols[1]), address: cols.at(-2) };
+  });
+}
+const groupPids = (pgid) => execFileSync("ps", ["-A", "-o", "pid=,pgid="], { encoding: "utf8" }).split("\n")
+  .map((l) => l.trim().split(/\s+/).map(Number)).filter(([pid, g]) => pid && g === pgid).map(([pid]) => pid);
+const isLoopback = (address) => /^(127\.\d+\.\d+\.\d+|\[::1\]|localhost):\d+$/.test(address);
 
 // ---------- pinned software ----------
 async function download(url, dest) {
@@ -201,7 +257,8 @@ async function download(url, dest) {
 const lassoPlatform = () => ({ "darwin-arm64": "macos-aarch64", "linux-x64": "linux-x86_64", "linux-arm64": "linux-aarch64" })[`${process.platform}-${process.arch}`];
 const erpcPlatform = () => ({ "darwin-arm64": "darwin_arm64", "darwin-x64": "darwin_x86_64", "linux-x64": "linux_x86_64", "linux-arm64": "linux_arm64" })[`${process.platform}-${process.arch}`];
 
-// The Lasso release, unpacked into the run directory from an archive whose sha256 matches the pin.
+// The Lasso release, unpacked into the run directory from an archive whose sha256 matches the pin,
+// with its HTTP endpoint bound to loopback.
 async function lassoRelease(runDir) {
   const platform = lassoPlatform();
   const want = PINS.lasso.sha256[platform];
@@ -218,7 +275,28 @@ async function lassoRelease(runDir) {
   const dest = path.join(runDir, "release");
   fs.mkdirSync(dest, { recursive: true });
   execFileSync("tar", ["-xzf", archive, "-C", dest]);
-  return { bin: path.join(dest, "lasso/bin/lasso"), dir: dest, version: PINS.lasso.version, sha256: got, archive: path.basename(archive), source: sanitize(source) };
+  return { bin: path.join(dest, "lasso/bin/lasso"), dir: dest, version: PINS.lasso.version, sha256: got, archive: path.basename(archive), source: sanitize(source), bind: bindLoopback(dest) };
+}
+
+// The release's runtime.exs binds HTTP to every interface. This edits that one line in the
+// unpacked copy to bind loopback, leaving the archive and everything else as released.
+function bindLoopback(releaseDir) {
+  const rel = path.join(releaseDir, "lasso/releases");
+  const files = fs.readdirSync(rel, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => path.join(rel, d.name, "runtime.exs")).filter((f) => fs.existsSync(f));
+  if (files.length !== 1) throw new Error(`expected one runtime.exs in the Lasso release, found ${files.length}`);
+  const [file] = files;
+  const from = "ip: {0, 0, 0, 0}", to = "ip: {127, 0, 0, 1}";
+  const before = fs.readFileSync(file, "utf8");
+  if (before.split(from).length !== 2) throw new Error(`expected exactly one "${from}" in the Lasso release runtime.exs`);
+  const after = before.replace(from, to);
+  fs.writeFileSync(file, after);
+  const at = before.indexOf(from);
+  const line = before.slice(0, at).split("\n").length;
+  const oldLine = before.split("\n")[line - 1];
+  return {
+    file: path.relative(path.join(releaseDir, "lasso"), file), sha256Before: sha256(before), sha256After: sha256(after),
+    diff: `@@ -${line} +${line} @@\n-${oldLine}\n+${oldLine.replace(from, to)}`,
+  };
 }
 
 async function erpcBinary() {
@@ -233,19 +311,25 @@ async function erpcBinary() {
   return { bin, version: PINS.erpc.version, sha256: got };
 }
 
+// viem from the committed lockfile, installed with `npm ci --ignore-scripts` and checked on every run.
 async function viemModule() {
+  const src = path.join(KIT, "live/viem");
   const dir = path.join(CACHE, `viem-${PINS.viem.version}`);
-  const lockFile = path.join(dir, "package-lock.json");
-  if (!fs.existsSync(lockFile)) {
+  const files = ["package.json", "package-lock.json"];
+  const same = (f) => fs.existsSync(path.join(dir, f)) && fileSha(path.join(dir, f)) === fileSha(path.join(src, f));
+  if (!files.every(same) || !fs.existsSync(path.join(dir, "node_modules/viem/package.json"))) {
+    fs.rmSync(dir, { recursive: true, force: true });
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "live-viem", private: true, type: "module" }));
-    execFileSync("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", `viem@${PINS.viem.version}`], { cwd: dir, stdio: "ignore" });
+    for (const f of files) fs.copyFileSync(path.join(src, f), path.join(dir, f));
+    execFileSync("npm", ["ci", "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: dir, stdio: "ignore" });
   }
-  const entry = JSON.parse(fs.readFileSync(lockFile, "utf8")).packages["node_modules/viem"];
-  if (entry?.version !== PINS.viem.version || entry?.integrity !== PINS.viem.integrity) throw new Error(`viem install in ${dir} does not match the pinned ${PINS.viem.version} integrity`);
+  const entry = JSON.parse(fs.readFileSync(path.join(src, "package-lock.json"), "utf8")).packages["node_modules/viem"];
+  if (entry?.version !== PINS.viem.version || entry?.integrity !== PINS.viem.integrity) throw new Error(`live/viem/package-lock.json does not pin viem ${PINS.viem.version} with the pinned integrity`);
+  const installed = JSON.parse(fs.readFileSync(path.join(dir, "node_modules/viem/package.json"), "utf8")).version;
+  if (installed !== PINS.viem.version) throw new Error(`installed viem is ${installed}, not the pinned ${PINS.viem.version}`);
   const viem = await import(pathToFileURL(path.join(dir, "node_modules/viem/_esm/index.js")));
   const chains = await import(pathToFileURL(path.join(dir, "node_modules/viem/_esm/chains/index.js")));
-  return { viem, mainnet: chains.mainnet, version: entry.version, integrity: entry.integrity };
+  return { viem, mainnet: chains.mainnet, version: installed, integrity: entry.integrity, lockSha256: fileSha(path.join(src, "package-lock.json")) };
 }
 
 // ---------- candidate configuration ----------
@@ -253,10 +337,10 @@ const LASSO_PUBLIC = `---
 name: Public RPC
 slug: public
 ---
-# Lasso requires a public profile at startup. This one points at a closed local port.
+# Lasso requires a public profile at startup. This one names an unused chain on a closed local port.
 chains:
-  ethereum:
-    chain_id: 1
+  placeholder:
+    chain_id: 999999999
     providers:
       - id: "unused_local"
         url: "http://127.0.0.1:{{closed}}"
@@ -371,19 +455,25 @@ async function waitFor(check, child, timeoutMs, what) {
 // ---------- the run ----------
 async function main() {
   const o = parseArgs(process.argv.slice(2));
+  const say = (msg) => console.log(`${new Date().toISOString().slice(11, 19)} ${msg}`);
+  if (!o.mock) {
+    const p = pausedBy();
+    if (p) throw new Error(`refusing to send traffic to real upstreams while ${sanitize(p)} exists; run again once it is gone`);
+  }
   const scope = o.pilot ? "pilot" : o.mock ? "mock" : "daily";
   const startedAt = new Date();
   const loadAtStart = os.loadavg().map((x) => Math.round(x * 10) / 10);
-  const runnerShas = Object.fromEntries(["live.mjs", "live/apps.mjs", "live/proxy.mjs", "live/score.mjs", "live/pins.json"].map((f) => [f, fileSha(path.join(KIT, f))]));
+  const runnerShas = Object.fromEntries(["live.mjs", "live/apps.mjs", "live/proxy.mjs", "live/score.mjs", "live/evidence.mjs", "live/pins.json", "live/viem/package-lock.json"].map((f) => [f, fileSha(path.join(KIT, f))]));
   const git = (...args) => { try { return execFileSync("git", ["-C", REPO, ...args], { encoding: "utf8" }).trim(); } catch { return null; } };
   const gitSha = git("rev-parse", "HEAD");
   const trialStatus = git("status", "--porcelain", "--", "scripts/trial");
   const gitDirty = trialStatus === null ? null : trialStatus !== "";
   const stamp = startedAt.toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
+  if (process.env.ROUTING_PROOF_DIR && o.out) console.warn(`ROUTING_PROOF_DIR is set, so --out ${o.out} is ignored`);
   const runDir = path.resolve(process.env.ROUTING_PROOF_DIR ? path.join(process.env.ROUTING_PROOF_DIR, `${stamp}-${scope}`) : o.out);
   if (fs.existsSync(runDir) && fs.readdirSync(runDir).length) throw new Error(`run directory is not empty: ${runDir}`);
   for (const d of ["frozen", "logs"]) fs.mkdirSync(path.join(runDir, d), { recursive: true });
-  const say = (msg) => console.log(`${new Date().toISOString().slice(11, 19)} ${msg}`);
+  redact(runDir, "<run>");
   const command = sanitize(["scripts/trial/live.sh", ...process.argv.slice(2)].join(" "));
   say(`run directory ${sanitize(runDir)}`);
 
@@ -394,26 +484,27 @@ async function main() {
   if (o.mock) {
     for (const [i, u] of o.upstreams.entries()) {
       if (u.startsWith("dead")) { upstreamUrl[u] = `http://127.0.0.1:${await freePort()}`; continue; }
-      const m = await startMockUpstream({ latencyMs: 5 + 15 * i, wrongEvery: i === 1 ? 7 : 0 });
+      const m = await startMockUpstream({ latencyMs: 5 + 15 * i, wrongEvery: i === 1 ? 7 : 0, blockMs: 1000 });
       mocks.push(m);
       upstreamUrl[u] = m.url;
     }
   } else for (const u of o.upstreams) upstreamUrl[u] = UPSTREAMS[u].url;
 
-  const recorder = new Recorder({ logFile: path.join(runDir, "calls.ndjson"), maxDispatches: o.maxDispatches, clock });
+  const recorder = new Recorder({ logFile: path.join(runDir, "calls.ndjson"), throttleFile: path.join(runDir, "throttles.ndjson"), maxDispatches: o.maxDispatches, clock, sanitize });
   const proxied = {};
   for (const tag of [...o.candidates, "eligibility", "reference"]) {
     proxied[tag] = {};
     for (const u of o.upstreams) proxied[tag][u] = await recorder.listen(tag, u, upstreamUrl[u]);
   }
 
-  let release = null, erpc = null, viemPkg = null;
+  let release = null, erpc = null, viemPkg = null, recorderOpen = true;
   const cleanup = async () => {
     await Promise.all(children.map((c) => stop(c)));
-    await recorder.close().catch(() => {});
-    await Promise.all(mocks.map((m) => m.close()));
-    if (release) fs.rmSync(release.dir, { recursive: true, force: true });
+    if (recorderOpen) { recorderOpen = false; await recorder.close().catch(() => {}); }
+    await Promise.all(mocks.splice(0).map((m) => m.close()));
+    if (release) { fs.rmSync(release.dir, { recursive: true, force: true }); release = null; }
   };
+  teardown = cleanup;
 
   try {
     // Pinned software, then frozen configs, before the first request to any upstream. Every
@@ -421,7 +512,8 @@ async function main() {
     if (o.candidates.includes("lasso")) release = await lassoRelease(runDir);
     if (o.candidates.includes("erpc")) erpc = await erpcBinary();
     if (o.candidates.includes("viem")) viemPkg = await viemModule();
-    const ports = { lasso: await freePort(), lassoDist: await freePort(), lassoClosed: await freePort(), erpc: await freePort() };
+    const releaseInfo = release && { version: release.version, archive: release.archive, sha256: release.sha256, source: release.source, bind: release.bind };
+    const ports = { lasso: await freePort(), lassoClosed: await freePort(), erpc: await freePort() };
     const frozen = {};
     const freeze = (name, text) => { fs.writeFileSync(path.join(runDir, "frozen", name), text); frozen[name] = sha256(text); };
     if (release) {
@@ -430,11 +522,11 @@ async function main() {
     }
     if (erpc) freeze("erpc.yaml", erpcConfig(ports.erpc, proxied.erpc, o.upstreams));
     if (viemPkg) freeze("viem.json", JSON.stringify({ transport: "fallback", order: o.upstreams, ...VIEM_CONFIG }, null, 2) + "\n");
-    freeze("scoring.json", JSON.stringify({ ...SCORING, deadlinesMs: Object.fromEntries(APPS.map((a) => [a.id, a.deadlineMs])), code: { "live/score.mjs": runnerShas["live/score.mjs"], "live/apps.mjs": runnerShas["live/apps.mjs"] } }, null, 2) + "\n");
+    freeze("scoring.json", JSON.stringify({ ...SCORING, deadlinesMs: Object.fromEntries(APPS.map((a) => [a.id, a.deadlineMs])), code: { "live/score.mjs": runnerShas["live/score.mjs"], "live/evidence.mjs": runnerShas["live/evidence.mjs"], "live/apps.mjs": runnerShas["live/apps.mjs"] } }, null, 2) + "\n");
     freeze("workloads.json", JSON.stringify(APPS.map((a) => ({ id: a.id, label: a.label, source: a.source, deadlineMs: a.deadlineMs, actions: a.actions.map((stages) => materialize(stages, "{block}")) })), null, 2) + "\n");
     const caps = {
       gapMs: o.gapMs, maxClientActionsPerSecond: Math.round(10_000 / o.gapMs) / 10, maxDispatches: o.maxDispatches,
-      stopAfterRateLimits: o.stopAfterRateLimits, rounds: o.rounds, methods: ["eth_call", "eth_getBalance", "eth_blockNumber", "eth_chainId"],
+      stopAfterRateLimits: o.stopAfterRateLimits, rounds: o.rounds, methodsAllowed: READ_ONLY_METHODS,
     };
     freeze("plan.json", JSON.stringify({ scope, chain: o.chain, candidates: o.candidates, upstreams: o.upstreams, caps, settleS: o.settleS, order: "per round: workloads rotate; within each action the candidate order rotates (Latin square)" }, null, 2) + "\n");
     const sums = Object.entries(frozen).map(([f, h]) => `${h}  ${f}`).join("\n") + "\n";
@@ -449,6 +541,7 @@ async function main() {
         const chainId = await rpc(proxied.eligibility[u], "eth_chainId");
         if (chainId !== "0x1") throw new Error(`chain id ${chainId}`);
         const head = Number(await rpc(proxied.eligibility[u], "eth_blockNumber"));
+        if (!Number.isSafeInteger(head) || head < 4) throw new Error("no usable head");
         const [probe] = materialize(APPS[0].actions[0], "0x" + (head - 3).toString(16))[0];
         await rpc(proxied.eligibility[u], probe.method, probe.params, 10_000);
         eligibility.push({ slug: u, eligible: true });
@@ -464,9 +557,9 @@ async function main() {
     const candidates = o.candidates.filter((c) => !c.startsWith("direct-") || eligible.includes(c.slice(7)));
     const runnable = eligible.length >= 2;
 
-    // Start the candidates.
+    // Start the candidates, then refuse to go on if anything listens beyond loopback.
     const clients = {};
-    let measureStartMs = Infinity;
+    let listening = null;
     if (runnable) {
       for (const c of candidates.filter((x) => x.startsWith("direct-"))) clients[c] = httpClient(proxied[c][c.slice(7)]);
       if (release) {
@@ -474,12 +567,8 @@ async function main() {
         fs.mkdirSync(path.join(data, "config/profiles"), { recursive: true });
         fs.copyFileSync(path.join(runDir, "frozen/lasso-public.yml"), path.join(data, "config/profiles/public.yml"));
         fs.copyFileSync(path.join(runDir, "frozen/lasso-trial.yml"), path.join(data, "config/profiles/trial.yml"));
-        const env = {
-          ...process.env, LASSO_DATA_DIR: data, SECRET_KEY_BASE: crypto.randomBytes(64).toString("base64"), PHX_HOST: "localhost",
-          LASSO_NODE_ID: "live-trial", PORT: String(ports.lasso),
-          RELEASE_NODE: `lasso_live_${process.pid}@127.0.0.1`, RELEASE_COOKIE: crypto.randomBytes(16).toString("hex"),
-          ERL_AFLAGS: `-kernel inet_dist_listen_min ${ports.lassoDist} inet_dist_listen_max ${ports.lassoDist}`,
-        };
+        const env = { ...process.env, LASSO_DATA_DIR: data, SECRET_KEY_BASE: crypto.randomBytes(64).toString("base64"), PHX_HOST: "localhost", LASSO_NODE_ID: "live-trial", PORT: String(ports.lasso), RELEASE_DISTRIBUTION: "none" };
+        for (const k of ["RELEASE_COOKIE", "RELEASE_NODE", "ERL_AFLAGS"]) delete env[k];
         const child = start(release.bin, ["start"], { env, cwd: runDir }, path.join(runDir, "logs/lasso.log"));
         const url = `http://127.0.0.1:${ports.lasso}/rpc/profile/trial/ethereum`;
         await waitFor(async () => (await rpc(url, "eth_chainId", [], 2000)) === "0x1", child, 120_000, "lasso");
@@ -503,6 +592,12 @@ async function main() {
         await client.request({ method: "eth_chainId", params: [] });
         say("viem ready");
       }
+      const pids = [process.pid, ...children.flatMap((c) => groupPids(c.pid))];
+      const found = listeners(pids);
+      if (found === null && !o.mock) throw new Error("lsof is not available, so the runner cannot check that every listener is on loopback");
+      listening = found?.map((l) => ({ ...l, loopback: isLoopback(l.address) })) ?? "not checked: lsof is not available";
+      const exposed = Array.isArray(listening) ? listening.filter((l) => !l.loopback) : [];
+      if (exposed.length) throw new Error(`refusing to run: listening beyond loopback: ${exposed.map((l) => `${l.command} ${l.address}`).join(", ")}`);
       if (o.settleS) { say(`settling ${o.settleS} s`); await sleep(o.settleS * 1000); }
     }
 
@@ -530,21 +625,39 @@ async function main() {
       return { answers, doneMs: clock() };
     };
 
-    // Picks the round's block: a few behind the lowest head the upstreams report.
-    const pickBlock = async () => {
-      const heads = await Promise.all(eligible.map((u) => rpc(proxied.reference[u], "eth_blockNumber").then(Number)));
-      return "0x" + (Math.min(...heads) - 3).toString(16);
-    };
     let stopReason = null;
     const checkStop = () => {
       if (stopReason) return true;
+      const p = !o.mock && pausedBy();
+      if (p) stopReason = `pause file ${sanitize(p)} appeared`;
       if (recorder.total >= o.maxDispatches) stopReason = `dispatch budget of ${o.maxDispatches} spent`;
       for (const [u, n] of Object.entries(recorder.rateLimits)) if (n >= o.stopAfterRateLimits) stopReason = `upstream ${u} asked to slow down ${n} times`;
       for (const [u, s] of Object.entries(recorder.retryAfterS)) if (s > 60) stopReason = `upstream ${u} asked for a ${s} s pause`;
       return Boolean(stopReason);
     };
+    // Waits out any pause an upstream asked for before the runner's own reads.
+    const untilUnpaused = async () => {
+      for (let left = Math.max(...eligible.map((u) => recorder.pauseLeftMs(u))); left > 0; left = Math.max(...eligible.map((u) => recorder.pauseLeftMs(u)))) await sleep(left);
+    };
 
-    // A round sends every action of every workload to every candidate on an open-loop schedule.
+    // The round's block: three behind the lowest head the upstreams report, and newer than the
+    // previous round's (the warm-up's included), so no round reuses another's answers.
+    let lastBlock = -1;
+    const pickBlock = async () => {
+      for (const end = clock() + BLOCK_WAIT_MS; ;) {
+        await untilUnpaused();
+        const heads = await Promise.all(eligible.map((u) => rpc(proxied.reference[u], "eth_blockNumber")));
+        const nums = heads.map((h) => (typeof h === "string" && /^0x[0-9a-f]+$/i.test(h) ? Number(h) : NaN));
+        if (nums.some((n) => !Number.isSafeInteger(n))) throw new Error(`an upstream returned no usable head (${heads.map((h) => JSON.stringify(h)).join(", ")})`);
+        const n = Math.min(...nums) - 3;
+        if (n > lastBlock) { lastBlock = n; return "0x" + n.toString(16); }
+        if (clock() > end) throw new Error(`no block newer than ${lastBlock} within ${BLOCK_WAIT_MS / 1000} s`);
+        await sleep(o.mock ? 50 : 3000);
+      }
+    };
+
+    // A round schedules every action of every workload for every candidate on an open-loop
+    // timetable. A scheduled action the run stopped before sending is recorded as not sent.
     const runRound = async (round, workloadActions) => {
       const block = await pickBlock();
       const order = APPS.map((_, i) => APPS[(i + round) % APPS.length]);
@@ -557,24 +670,32 @@ async function main() {
         }
       }
       const startMs = clock() + 200;
-      const pending = [];
+      const records = [], pending = [], requests = new Map();
+      let stopped = false;
       for (const [i, s] of slots.entries()) {
         const scheduledMs = startMs + i * o.gapMs;
-        await sleep(scheduledMs - clock());
-        if (checkStop()) break;
+        const record = { round, block, workload: s.app.id, action: s.a, candidate: s.cand, scheduledMs };
+        records.push(record);
+        if (!stopped) { await sleep(scheduledMs - clock()); stopped = checkStop(); }
+        if (stopped) { record.sent = false; continue; }
         const stages = materialize(s.app.actions[s.a], block);
-        pending.push(runAction(s.cand, stages).then((r) => ({ round, block, workload: s.app.id, action: s.a, candidate: s.cand, scheduledMs, stages, ...r })));
+        for (const r of stages.flat()) requests.set(requestKey(r.method, r.params), r);
+        pending.push(runAction(s.cand, stages).then((r) => Object.assign(record, {
+          sent: true, latencyMs: Math.round(r.doneMs - scheduledMs),
+          requests: r.answers.map((a) => ({ method: a.method, key: a.key, sentLagMs: Math.round(a.sentMs - scheduledMs), ms: Math.round(a.ms), bytes: a.bytes, sha: a.sha, error: a.error })),
+        })));
       }
-      const done = await Promise.all(pending);
-      return { block, startMs, done };
+      await Promise.all(pending);
+      return { block, records, requests };
     };
 
-    // Reference answers: every eligible upstream, through the reference tag, must return the same bytes.
-    const references = async (done) => {
-      const unique = new Map();
-      for (const d of done) for (const r of d.stages.flat()) unique.set(requestKey(r.method, r.params), r);
+    // Reference answers for every request of every sent action, all stages included: every
+    // eligible upstream, through the reference tag, must return the same bytes.
+    const references = async (requests) => {
       const out = {};
-      for (const [key, r] of unique) {
+      for (const [key, r] of requests) {
+        if (!o.mock && pausedBy()) break;
+        await untilUnpaused();
         const got = await Promise.all(eligible.map((u) => rpc(proxied.reference[u], r.method, r.params, 15_000).then((x) => sha256(JSON.stringify(x)), (e) => ({ error: sanitize(e.message).slice(0, 160) }))));
         const agreed = got.every((g) => typeof g === "string" && g === got[0]);
         out[key] = agreed ? { agreed, sha: got[0] } : { agreed, answers: got };
@@ -583,40 +704,27 @@ async function main() {
       return out;
     };
 
-    const actions = [], sends = Object.fromEntries(candidates.map((c) => [c, []]));
+    const records = [], refs = {};
     const refLog = fs.openSync(path.join(runDir, "references.ndjson"), "a");
     const reqLog = fs.openSync(path.join(runDir, "requests.ndjson"), "a");
-    let roundsDone = 0, rateLimitsSeen = 0, backoffs = 0;
+    let roundsDone = 0, measureStartMs = Infinity;
     if (runnable) {
       say("warm-up round (not scored)");
-      try { await runRound(0, 1); } catch (e) { stopReason = `could not read upstream heads: ${sanitize(e.message)}`; }
+      try {
+        const w = await runRound(0, 1);
+        fs.writeFileSync(path.join(runDir, "warmup.ndjson"), w.records.map((r) => JSON.stringify(r) + "\n").join(""));
+      } catch (e) { stopReason = `could not read upstream heads: ${sanitize(e.message)}`; }
       measureStartMs = clock();
       for (let round = 1; round <= o.rounds && !checkStop(); round++) {
-        let block, done;
-        try { ({ block, done } = await runRound(round, Infinity)); } catch (e) { stopReason = `could not read upstream heads: ${sanitize(e.message)}`; break; }
-        const refs = await references(done);
-        for (const [key, ref] of Object.entries(refs)) fs.writeSync(refLog, JSON.stringify({ round, block, key, ...ref }) + "\n");
-        for (const d of done) {
-          const deadlineMs = APPS.find((a) => a.id === d.workload).deadlineMs;
-          const outcomes = d.answers.map((a) => requestOutcome(a, refs[a.key]));
-          const latencyMs = Math.round(d.doneMs - d.scheduledMs);
-          const outcome = actionOutcome(outcomes, latencyMs, deadlineMs);
-          const record = { round, block, workload: d.workload, action: d.action, candidate: d.candidate, scheduledMs: d.scheduledMs, latencyMs, outcome,
-            requests: d.answers.map((a, i) => ({ method: a.method, key: a.key, sentLagMs: Math.round(a.sentMs - d.scheduledMs), ms: Math.round(a.ms), bytes: a.bytes, sha: a.sha, error: a.error, outcome: outcomes[i] })) };
-          actions.push(record);
-          fs.writeSync(reqLog, JSON.stringify(record) + "\n");
-          for (const a of d.answers) sends[d.candidate].push({ key: a.key, workload: d.workload });
-        }
+        let r;
+        try { r = await runRound(round, Infinity); } catch (e) { stopReason = `could not read upstream heads: ${sanitize(e.message)}`; break; }
+        const got = await references(r.requests);
+        for (const [key, ref] of Object.entries(got)) fs.writeSync(refLog, JSON.stringify({ round, block: r.block, key, ...ref }) + "\n");
+        Object.assign(refs, got);
+        for (const rec of r.records) fs.writeSync(reqLog, JSON.stringify(rec) + "\n");
+        records.push(...r.records);
         roundsDone = round;
-        const tallyNow = Object.values(recorder.rateLimits).reduce((x, y) => x + y, 0);
-        const useful = done.length ? actions.filter((x) => x.round === round && x.outcome === "useful").length : 0;
-        say(`round ${round}/${o.rounds} block ${Number(block)}: ${done.length} actions, ${useful} useful, ${recorder.total} dispatches so far`);
-        if (tallyNow > rateLimitsSeen && round < o.rounds) {
-          const wait = Math.min(60, 5 * 2 ** backoffs++);
-          say(`upstreams asked to slow down ${tallyNow - rateLimitsSeen} times; backing off ${wait} s`);
-          await sleep(wait * 1000);
-        }
-        rateLimitsSeen = tallyNow;
+        say(`round ${round}/${o.rounds} block ${Number(r.block)}: ${r.records.filter((x) => x.sent).length}/${r.records.length} actions sent, ${recorder.total} dispatches so far`);
       }
     }
     fs.closeSync(refLog);
@@ -625,35 +733,21 @@ async function main() {
 
     // Stop the candidates before reading the log, so every dispatch is in it.
     await Promise.all(children.map((c) => stop(c)));
-    const liveCounts = { ...recorder.counts };
-    const refused = recorder.refused;
+    const counters = Object.fromEntries(candidates.map((c) => [c, recorder.counts[c] ?? 0]));
+    const { refused, blocked, held, rateLimits } = recorder;
+    recorderOpen = false;
     await recorder.close();
-    const dispatches = fs.readFileSync(path.join(runDir, "calls.ndjson"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((d) => !d.refused);
+    const dispatches = readLines(path.join(runDir, "calls.ndjson")).filter((d) => !d.refused && !d.held && !d.blocked);
 
     // Score.
-    const workloadIds = APPS.map((a) => a.id);
-    const breakdown = {}, crossCheck = {};
-    for (const c of candidates) {
-      const mine = dispatches.filter((d) => d.tag === c);
-      breakdown[c] = callBreakdown(mine, { sends: sends[c], measureStartMs, workloads: workloadIds });
-      const categorized = breakdown[c].setup + Object.values(breakdown[c].perWorkload).reduce((s, w) => s + w.request + w.retry + w.hedge + w.probe, 0);
-      crossCheck[c] = { proxyCounter: liveCounts[c] ?? 0, logLines: mine.length, categorized, ok: (liveCounts[c] ?? 0) === mine.length && mine.length === categorized };
-    }
-    const callGaps = candidates.filter((c) => !crossCheck[c].ok).map((c) => `${c} call counts disagree (counter ${crossCheck[c].proxyCounter}, log ${crossCheck[c].logLines}, categorized ${crossCheck[c].categorized})`);
-    const runGaps = [...gaps, ...callGaps];
+    const runGaps = [...gaps];
     if (stopReason) runGaps.push(`run stopped early: ${stopReason}`);
-    if (roundsDone < SCORING.minRounds) runGaps.push(`${roundsDone} scored rounds, under ${SCORING.minRounds}`);
+    for (const [u, n] of Object.entries(held)) runGaps.push(`${n} requests to ${u} were held after it asked to slow down`);
+    if (Object.keys(blocked).length) runGaps.push(`a candidate sent methods outside the read-only list: ${Object.keys(blocked).join(", ")}`);
     if (o.pilot) runGaps.push("pilot run");
-    const workloads = APPS.map((app) => {
-      const results = candidates.map((c) => {
-        const t = tally(actions.filter((x) => x.workload === app.id && x.candidate === c));
-        const b = breakdown[c].perWorkload[app.id];
-        return { candidate: c, total: t.total, useful: t.useful, late: t.late, wrong: t.wrong, errors: t.errors, p50Ms: t.p50Ms, p95Ms: t.p95Ms,
-          calls: b.request + b.retry + b.hedge + b.probe, unverifiable: t.unverifiable, usefulByRound: t.usefulByRound, usefulRoundSd: t.usefulRoundSd, callsBreakdown: b };
-      });
-      const v = verdict(results, runGaps);
-      return { id: app.id, label: app.label, source: app.source, deadlineMs: app.deadlineMs, verdict: v.verdict, reason: v.reason, winners: v.winners, fixUrl: null, results };
-    });
+    const workloadDefs = JSON.parse(fs.readFileSync(path.join(runDir, "frozen/workloads.json"), "utf8"));
+    const scored = scoreRun({ workloads: workloadDefs, candidates, records, references: refs, dispatches, measureStartMs, measureEndMs, plannedRounds: o.rounds, counters, gaps: runGaps });
+    fs.writeFileSync(path.join(runDir, "outcomes.ndjson"), scored.actions.map((a) => JSON.stringify({ round: a.round, workload: a.workload, action: a.action, candidate: a.candidate, outcome: a.outcome, latencyMs: a.latencyMs ?? null, attempts: a.attempts }) + "\n").join(""));
 
     const cand = (id) => {
       if (id === "lasso") return { id, label: "Lasso, default route", version: PINS.lasso.version, config: `frozen/lasso-trial.yml sha256:${frozen["lasso-trial.yml"]}` };
@@ -662,48 +756,53 @@ async function main() {
       const slug = id.slice(7);
       return { id, label: `${UPSTREAMS[slug]?.label ?? slug} alone`, version: o.mock ? "local mock" : "public endpoint", config: o.mock ? "local mock upstream" : `client posts straight to ${UPSTREAMS[slug].url}` };
     };
-    const candidateRows = candidates.map((id) => ({ ...cand(id), setupCalls: breakdown[id].setup, totalCalls: breakdown[id].total }));
-    const region = o.region ?? process.env.LIVE_REGION ?? `${Intl.DateTimeFormat().resolvedOptions().timeZone} (host time zone)`;
+    const candidateRows = candidates.map((id) => ({ ...cand(id), setupCalls: scored.breakdown[id].setup, teardownCalls: scored.breakdown[id].teardown, totalCalls: scored.breakdown[id].total, bypass: scored.bypass[id] }));
+    const region = o.region ?? process.env.LIVE_REGION ?? "unspecified";
     const methodology = [
-      `${roundsDone} scored rounds after one unscored warm-up round. Each round pins every request to one block, three below the lowest head the upstreams report, shared by all candidates.`,
+      `${roundsDone} scored rounds after one unscored warm-up round. Each round pins every request to one block, three below the lowest head the upstreams report and newer than the previous round's block, shared by all candidates.`,
       `Actions are scheduled open-loop every ${o.gapMs} ms across all candidates; workloads rotate each round and the candidate order rotates for every action. Latency and deadlines run from the scheduled send time; stages within an action run one after another as the app does.`,
-      `An action is useful when every answer matches the bytes all upstreams agree on at that block and it finishes within the workload deadline; late when correct but slower; wrong when any answer differs; an error when any request fails or takes over ${SCORING.clientGiveUpMs / 1000} s. Actions whose answers the upstreams did not agree on are unverifiable and left out of totals.`,
-      `calls counts every dispatch the recording proxy forwarded for a candidate during measurement, including probes (shared out across workloads), retries and hedges; setup and warm-up dispatches are reported per candidate as setupCalls.`,
-      `Verdicts compare useful shares with a two-proportion test (|z| > ${SCORING.z} and at least ${SCORING.minEffect * 100} points); fewer than ${SCORING.minRounds} rounds or ${SCORING.minActions} actions per candidate, more than ${SCORING.maxUnverifiableShare * 100}% unverifiable, an early stop, an ineligible upstream or a call-count mismatch make the verdict inconclusive.`,
-      `Configs and scoring are frozen with sha256 before the first request. Read-only methods, at most ${caps.maxClientActionsPerSecond} client actions per second, at most ${o.maxDispatches} upstream dispatches, stop after ${o.stopAfterRateLimits} rate-limit answers from one upstream.`,
+      `An action is verifiable when every request in all of its stages has bytes all eligible upstreams agree on at that block. That is decided from the reference reads alone, before any candidate's answer is looked at, and an unverifiable action is dropped for every candidate. A verifiable action is useful when every answer matches and it finishes within the workload deadline; late when correct but slower; wrong when any answer differs; an error when any request fails or takes over ${SCORING.clientGiveUpMs / 1000} s. Each result reports its scheduled actions, the verified total, never-sent and unverifiable counts, and attempts (client requests).`,
+      `calls counts every dispatch the recording proxy forwarded for the candidate during measurement, including probes (shared out across workloads), retries and hedges, cancelled ones too. Dispatches before measurement (startup, settling and the warm-up round) are setupCalls and those after it teardownCalls; eligibility and reference reads are counted separately. An answer with no matching dispatch on the candidate's own proxy port fails the run for every candidate except eRPC, whose cache may answer without one; eRPC's count is reported.`,
+      `Verdicts compare useful actions paired by scheduled action: per round, the actions Lasso answered usefully and the other candidate did not, minus the reverse; an exact two-sided sign test over rounds with a nonzero difference, Holm-corrected across Lasso's comparisons at alpha ${SCORING.alpha}. Loss when any candidate is significantly ahead of Lasso; win when Lasso is significantly ahead of all; tie when each other candidate is significantly behind or has no discordant action; otherwise inconclusive. p50 and p95 cover correct answers only and are descriptive. Fewer than ${SCORING.minRounds} scored rounds, more than ${SCORING.maxExcludedShare * 100}% of a candidate's scheduled actions never sent or unverifiable, an early stop, an ineligible upstream, a held request, a call-count mismatch or a bypassed proxy make every verdict inconclusive. Scoring version ${SCORING.version}; results from other scoring versions are not pooled.`,
+      `Lasso serves HTTP only, without WebSocket newHeads subscriptions (the proxy is HTTP only), so it learns heads from its probes. The released Lasso binds HTTP to every interface; the runner changes that one line of the unpacked release's runtime.exs to bind loopback (bind address changed to loopback; routing code untouched; sha256 before and after and the diff are in provenance), runs it without Erlang distribution, and refuses to run if any candidate or the proxy listens on a non-loopback TCP address.`,
+      `Configs and scoring are frozen with sha256 before the first request. The proxy forwards only ${READ_ONLY_METHODS.join(", ")}; at most ${caps.maxClientActionsPerSecond} client actions per second and ${o.maxDispatches} upstream dispatches. When an upstream answers 429 or a rate-limit error, the proxy holds every candidate's requests to it for its Retry-After time (5 s doubling to 60 s without one); the run stops after ${o.stopAfterRateLimits} such answers from one upstream or a requested pause over 60 s.`,
     ].join(" ");
+    const throttles = readLines(path.join(runDir, "throttles.ndjson")).length;
     const provenance = {
       command, gitSha, gitDirty, node: process.version, os: `${process.platform} ${process.arch} ${os.release()}`, cpus: os.cpus().length, region, scope,
       loadAverage: { start: loadAtStart, end: os.loadavg().map((x) => Math.round(x * 10) / 10) },
-      runner: runnerShas,
-      lasso: release && { version: release.version, archive: release.archive, sha256: release.sha256, source: release.source },
-      erpc: erpc && { version: erpc.version, binary: path.basename(erpc.bin), sha256: erpc.sha256 },
-      viem: viemPkg && { version: viemPkg.version, integrity: viemPkg.integrity },
+      runner: runnerShas, scoringVersion: SCORING.version,
+      lasso: releaseInfo, erpc: erpc && { version: erpc.version, binary: path.basename(erpc.bin), sha256: erpc.sha256 },
+      viem: viemPkg && { version: viemPkg.version, integrity: viemPkg.integrity, lockSha256: viemPkg.lockSha256 },
+      listeners: listening, pauseFiles: o.mock ? "not checked for mock upstreams" : PAUSE_FILES.map(sanitize),
       upstreams: eligibility.map((e) => ({ ...e, url: o.mock ? "local mock" : UPSTREAMS[e.slug].url })),
       leftOut: o.mock ? [] : Object.entries(LEFT_OUT).filter(([u]) => !o.upstreams.includes(u)).map(([slug, reason]) => ({ slug, url: UPSTREAMS[slug].url, reason })),
-      frozen, frozenSha256, caps, refusedDispatches: refused, rateLimits: recorder.rateLimits, stopReason, crossCheck,
+      frozen, frozenSha256, caps, refusedDispatches: refused, blockedMethods: blocked, heldRequests: held, rateLimits, throttles, stopReason,
+      crossCheck: scored.crossCheck, bypass: scored.bypass,
+      measureStartMs: Number.isFinite(measureStartMs) ? measureStartMs : null, measureEndMs,
       measureWindowMs: Number.isFinite(measureStartMs) ? Math.round(measureEndMs - measureStartMs) : 0,
     };
     fs.writeFileSync(path.join(runDir, "provenance.json"), JSON.stringify(provenance, null, 2) + "\n");
 
     const summary = {
-      schema: 1, kind: o.mock ? "mock" : "live", scope, pilot: o.pilot,
+      schema: 1, kind: o.mock ? "mock" : "live", scope, pilot: o.pilot, scoringVersion: SCORING.version, scoringSha256: frozen["scoring.json"],
       startedAt: startedAt.toISOString(), finishedAt: new Date().toISOString(),
       chain: o.chain, region, command, methodology,
-      candidates: candidateRows, workloads,
+      candidates: candidateRows, workloads: scored.workloads,
       rounds: { planned: o.rounds, completed: roundsDone }, stopReason, caps, frozenSha256, gitSha,
+      methodsObserved: scored.methodsObserved, blockedMethods: blocked, heldRequests: held,
+      eligibilityCalls: scored.eligibilityCalls, referenceCalls: scored.referenceCalls,
       upstreams: provenance.upstreams, leftOut: provenance.leftOut,
     };
     const errors = validateSummary(summary);
     if (errors.length) throw new Error(`summary does not match the schema: ${errors.join("; ")}`);
     const text = JSON.stringify(summary, null, 2) + "\n";
     fs.writeFileSync(path.join(runDir, "summary.json"), text);
-    const target = !o.pilot && process.env.ROUTING_PROOF_OUTPUT ? path.resolve(process.env.ROUTING_PROOF_OUTPUT) : null;
+    const target = !o.pilot && !o.mock && process.env.ROUTING_PROOF_OUTPUT ? path.resolve(process.env.ROUTING_PROOF_OUTPUT) : null;
     if (target) { fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, text); }
     await cleanup();
-    release = null;
     sanitizeTree(runDir);
-    for (const w of workloads) say(`${w.id}: ${w.verdict}. ${w.reason}`);
+    for (const w of scored.workloads) say(`${w.id}: ${w.verdict}. ${w.reason}`);
     say(`summary ${sanitize(target ?? path.join(runDir, "summary.json"))}`);
   } catch (e) {
     await cleanup();
@@ -711,7 +810,7 @@ async function main() {
   }
 }
 
-// Strips the home directory and any non-loopback address from every text file the run kept. The
+// Strips absolute paths and any non-loopback address from every text file the run kept. The
 // frozen configs are left as hashed; they hold only loopback URLs.
 function sanitizeTree(dir) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
