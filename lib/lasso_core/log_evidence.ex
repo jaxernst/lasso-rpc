@@ -22,7 +22,7 @@ defmodule LassoCore.LogEvidence do
   alias LassoCore.LogProof
 
   @max_span 2
-  @quick_ms 150
+  @quick_ms 300
   @speed_ttl_us 300_000_000
 
   @type selector :: {:hash, <<_::256>>} | {:number, non_neg_integer()}
@@ -79,7 +79,7 @@ defmodule LassoCore.LogEvidence do
   @doc """
   The order a fetch reads evidence routes in. Each route comes as its instance with its last
   evidence time and when it was taken, `{ms, at_us}`, or `nil`; a time older than five minutes
-  counts as unknown. Routes other than the answering one that are unknown or took at most 150 ms
+  counts as unknown. Routes other than the answering one that are unknown or took at most 300 ms
   come first, in the given order; then the rest, fastest first, an unknown answering route
   before any known slow one.
   """
@@ -99,13 +99,14 @@ defmodule LassoCore.LogEvidence do
   defp faster?({_id, ms}, {_other, other_ms}), do: (ms || 0) <= (other_ms || 0)
 
   @doc """
-  The time worth keeping for a route's evidence read: a whole block's, or a header's only when
-  it already shows the route slow, since receipts are the slow part.
+  The time worth keeping for a route's evidence read: a whole block's, or, for a header alone or
+  a read that failed, only one that already shows the route slow, since receipts are the slow
+  part.
   """
-  @spec speed(:block | :header, non_neg_integer()) :: non_neg_integer() | nil
+  @spec speed(:block | :partial, non_neg_integer()) :: non_neg_integer() | nil
   def speed(:block, ms), do: ms
-  def speed(:header, ms) when ms > @quick_ms, do: ms
-  def speed(:header, _ms), do: nil
+  def speed(:partial, ms) when ms > @quick_ms, do: ms
+  def speed(:partial, _ms), do: nil
 
   @doc "Whether every requested block has evidence or a reason it has none."
   @spec settled?([selector()], %{optional(selector()) => evidence()}) :: boolean()

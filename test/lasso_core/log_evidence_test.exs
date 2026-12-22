@@ -251,7 +251,7 @@ defmodule LassoCore.LogEvidenceTest do
            [{"b", {900, @now}}, {"c", {400, @now}}, {"a", {600, @now}}], ~w(c a b)},
           {"a time older than five minutes as unknown", [{"b", {700, @stale}}, {"a", nil}],
            ~w(b a)},
-          {"a route at 150 ms as quick", [{"b", {150, @now}}, {"a", nil}], ~w(b a)}
+          {"a route at 300 ms as quick", [{"b", {300, @now}}, {"a", nil}], ~w(b a)}
         ] do
       test "puts #{label}" do
         assert LogEvidence.source_order(unquote(Macro.escape(routes)), "a", @now) ==
@@ -260,11 +260,11 @@ defmodule LassoCore.LogEvidenceTest do
     end
   end
 
-  test "speed/2 keeps a block's time, and a header's only when it is slow" do
+  test "speed/2 keeps a block's time, and a partial read's only when it is slow" do
     assert LogEvidence.speed(:block, 20) == 20
     assert LogEvidence.speed(:block, 700) == 700
-    assert LogEvidence.speed(:header, 20) == nil
-    assert LogEvidence.speed(:header, 700) == 700
+    assert LogEvidence.speed(:partial, 20) == nil
+    assert LogEvidence.speed(:partial, 700) == 700
   end
 
   test "settled?/2 waits for every requested block", ctx do

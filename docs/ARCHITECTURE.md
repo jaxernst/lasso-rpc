@@ -709,13 +709,16 @@ taken over by the next request that finds it. The fetch takes the request's next
 candidates and the attempt's own route, one route per upstream instance, opening a channel no
 request has used yet for at most 500 ms, and orders them by how long each instance's last
 evidence took in the profile (`LassoCore.LogEvidence.source_order/3`). Other instances that took
-at most 150 ms, or have no time younger than five minutes, come first in the request's order;
+at most 300 ms, or have no time younger than five minutes, come first in the request's order;
 then the rest, fastest first, with an untimed answering route before any route known to be
 slow. A completed header and receipts read records its time; a header alone, a block the node
-already held, or a route out of time records its time only when it is over 150 ms, since
-receipts are the slow part; a failure records nothing. A slow independent source therefore costs
-the full wait once, and later blocks read the answering route's own evidence, which judges its
-answer `same_source` and a later candidate's answer independently. It skips a route that refuses
+already held, a failure, or a route out of time records its time only when it is over 300 ms,
+since receipts are the slow part. A slow independent source therefore costs the full wait about
+once in five minutes. Until its time expires, blocks that need only a header are read elsewhere
+too, and when no other instance is quick they read the answering route's own evidence, which
+judges its answer `same_source` and a later candidate's answer independently.
+
+The fetch skips a route that refuses
 `eth_getBlockByNumber`, `eth_getBlockByHash` or `eth_getBlockReceipts`, by declaration or as
 learned for system reads, and any provider with a declared `request_budget` in every role, the
 answering one included, by the same rule (`UpstreamAdmission.declared?/1`) that keeps stale

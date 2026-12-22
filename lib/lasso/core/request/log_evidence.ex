@@ -385,20 +385,20 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   # How long the route took orders later fetches in the scope. A header alone, a block the node
-  # already held or a route out of time can only show it slow; a failure says nothing of speed.
+  # already held, a failure or a route out of time can only show it slow.
   defp time_route(%{receipts: receipts} = fetch, evidence) do
     ms = div(now_us() - fetch.until_us, 1_000) + @route_ms
 
     speed =
       case evidence do
         {:verified, _block} when receipts -> LogEvidence.speed(:block, ms)
-        {kind, _value} when kind in [:verified, :header] -> LogEvidence.speed(:header, ms)
-        {:unverified, :evidence_late} -> LogEvidence.speed(:header, ms)
-        _failure -> nil
+        _partial -> LogEvidence.speed(:partial, ms)
       end
 
     key = {fetch.scope, :speed, fetch.route.instance_id}
     if speed, do: :ets.insert(@table, {key, speed, now_us()})
+  rescue
+    ArgumentError -> false
   end
 
   # Independent routes recently quick or not yet timed come first, as `LogEvidence.source_order/3`
@@ -416,6 +416,8 @@ defmodule Lasso.RPC.LogEvidence do
 
     order = LogEvidence.source_order(timed, answering.instance_id, now_us())
     for id <- order, route <- routes, route.instance_id == id, do: route
+  rescue
+    ArgumentError -> routes
   end
 
   # A block the node already holds under the verified header's hash needs no receipts read; it
@@ -688,8 +690,8 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   # The usable routes among the request's next candidates, one per upstream instance, opening a
-  # channel no request has used yet by `until_us`. Other instances come before the attempt's own
-  # route, which may also appear in the candidates on another transport. Candidates all come from
+  # channel no request has used yet by `until_us`. Other instances are listed before the attempt's own
+  # route, until `by_speed/3` orders them, and that route may also appear in the candidates on another transport. Candidates all come from
   # the request's one routing profile.
   defp routes(channel, rest, until_us) do
     rest
