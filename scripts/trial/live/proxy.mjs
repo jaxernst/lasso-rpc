@@ -4,6 +4,12 @@
 // read-only methods, keeps every upstream under its requests-per-second ceiling, forwards nothing while a hold file
 // exists, refuses to forward once the run's dispatch budget is spent, and pauses every sender to an
 // upstream that asks it to slow down.
+//
+// In an injected run a fault injector decides each request's fault when it arrives, before the rate
+// limiter, so a request the limiter delays still meets its scheduled fault. A fault's hold runs
+// before the request enters the limiter and is logged in its `fault`, never as limiter delay. A
+// request a fault answers locally, drops, or loses to a client that gave up during its hold is
+// `absorbed`: it never reaches the limiter or the upstream, and is counted apart from forwards.
 import http from "node:http";
 import fs from "node:fs";
 import { requestKey } from "./apps.mjs";
@@ -35,7 +41,17 @@ export function retryAfterSeconds(header, nowMs = Date.now()) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms)));
 
 // Whether a calls.ndjson line is a request the proxy forwarded upstream.
-export const forwarded = (d) => !d.refused && !d.held && !d.blocked && !d.halted && !d.abandoned && !d.closed;
+export const forwarded = (d) => !d.refused && !d.held && !d.blocked && !d.halted && !d.abandoned && !d.closed && !d.absorbed;
+
+// Holds a request for `ms`. Resolves false if the client closed the connection first.
+function holdFor(ms, res) {
+  return new Promise((resolve) => {
+    if (res.destroyed) return resolve(false);
+    const onClose = () => { clearTimeout(timer); resolve(false); };
+    const timer = setTimeout(() => { res.off("close", onClose); resolve(true); }, ms);
+    res.once("close", onClose);
+  });
+}
 
 // The most requests in any one-second window, from events of { at, n } in milliseconds.
 export function peakPerSecond(events) {
@@ -139,7 +155,7 @@ export class WindowLimiter {
 const reply = (res, status, id, message) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32603, message } }));
 
 export class Recorder {
-  constructor({ logFile, throttleFile, maxDispatches, clock, ceilings, sanitize = (s) => s, heldBy = () => null }) {
+  constructor({ logFile, throttleFile, maxDispatches, clock, ceilings, sanitize = (s) => s, heldBy = () => null, faults = null }) {
     this.log = fs.openSync(logFile, "a");
     this.throttleLog = fs.openSync(throttleFile, "a");
     this.maxDispatches = maxDispatches;
@@ -155,6 +171,8 @@ export class Recorder {
     this.paced = {};
     this.maxQueuedMs = {};
     this.counts = {};
+    this.faults = faults;
+    this.absorbed = {};
     this.total = 0;
     this.refused = 0;
     this.blocked = {};
@@ -207,36 +225,57 @@ export class Recorder {
     }
     let gone = false;
     res.on("close", () => { if (!res.writableFinished) gone = true; });
+    const decision = this.faults?.decide({ tag, slug, parsed, items, t: startMs }) ?? null;
+    const tags = { ...(decision?.at ? { at: decision.at } : {}), ...(decision?.unattributed ? { unattributed: decision.unattributed } : {}), ...(decision?.log ? { fault: decision.log } : {}) };
+    if (decision?.holdMs > 0 || decision?.respond || decision?.then === "drop") {
+      const kept = decision.holdMs > 0 ? await holdFor(decision.holdMs, res) : true;
+      const absorb = (more) => {
+        this.absorbed[tag] = (this.absorbed[tag] ?? 0) + 1;
+        this.#write({ t: startMs, tag, up: slug, items, ...tags, absorbed: true, ms: this.clock() - startMs, ...more });
+      };
+      if (!kept) return absorb({ cancelled: true, error: "client cancelled" });
+      if (decision.respond) {
+        absorb({ status: decision.respond.status });
+        if (!res.destroyed) res.writeHead(decision.respond.status, { "content-type": "application/json", ...decision.respond.headers }).end(decision.respond.body);
+        return;
+      }
+      if (decision.then === "drop") {
+        absorb({ error: "stalled, connection dropped" });
+        res.socket?.destroy();
+        return;
+      }
+    }
+    const enterMs = this.clock();
     const { at: sentAt, waited, dropped } = await this.limiters[slug].take(items.length, () => gone);
-    const queuedMs = Math.round((sentAt - startMs) * 10) / 10;
+    const queuedMs = Math.round((sentAt - enterMs) * 10) / 10;
     const pacing = waited ? { queuedMs, paced: true } : {};
     if (waited) {
       this.paced[slug] = (this.paced[slug] ?? 0) + 1;
       this.maxQueuedMs[slug] = Math.max(this.maxQueuedMs[slug] ?? 0, queuedMs);
     }
     if (gone) {
-      this.#write({ t: startMs, sentAt, tag, up: slug, items, ...pacing, abandoned: true });
+      this.#write({ t: startMs, sentAt, tag, up: slug, items, ...tags, ...pacing, abandoned: true });
       return;
     }
     if (dropped) {
-      this.#write({ t: startMs, sentAt, tag, up: slug, items, ...pacing, closed: true });
+      this.#write({ t: startMs, sentAt, tag, up: slug, items, ...tags, ...pacing, closed: true });
       return reply(res, 503, id, "live trial proxy is closing");
     }
     const hold = this.heldBy();
     if (hold) {
       this.holdFile ??= hold;
       this.holdSeenMs ??= sentAt;
-      this.#write({ t: startMs, sentAt, tag, up: slug, items, ...pacing, halted: true });
+      this.#write({ t: startMs, sentAt, tag, up: slug, items, ...tags, ...pacing, halted: true });
       return reply(res, 503, id, "live trial stopped sending: a hold file exists");
     }
     if (this.pauseLeftMs(slug) > 0) {
       this.held[slug] = (this.held[slug] ?? 0) + 1;
-      this.#write({ t: startMs, sentAt, tag, up: slug, items, ...pacing, held: true });
+      this.#write({ t: startMs, sentAt, tag, up: slug, items, ...tags, ...pacing, held: true });
       return reply(res, 503, id, `live trial is holding requests to ${slug} after it asked to slow down`);
     }
     if (this.total >= this.maxDispatches) {
       this.refused++;
-      this.#write({ t: startMs, sentAt, tag, up: slug, items, ...pacing, refused: true });
+      this.#write({ t: startMs, sentAt, tag, up: slug, items, ...tags, ...pacing, refused: true });
       return reply(res, 503, id, "live trial dispatch budget spent");
     }
     this.total++;
@@ -245,7 +284,7 @@ export class Recorder {
     const abort = new AbortController();
     let cancelled = false;
     res.on("close", () => { if (!res.writableFinished) { cancelled = true; abort.abort(); } });
-    const entry = { t: startMs, sentAt, ...pacing, tag, up: slug, items, batch: Array.isArray(parsed) };
+    const entry = { t: startMs, sentAt, ...pacing, tag, up: slug, items, batch: Array.isArray(parsed), ...tags };
     try {
       const r = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body, signal: abort.signal });
       const text = await r.text();
@@ -255,6 +294,8 @@ export class Recorder {
       entry.ms = this.clock() - startMs;
       entry.bytes = text.length;
       if (json && !Array.isArray(json) && json.error) entry.rpcError = { code: json.error.code, message: String(json.error.message).slice(0, 160) };
+      const head = this.faults?.observe({ slug, parsed, json, t: this.clock() });
+      if (head !== undefined) entry.head = head;
       if (isRateLimited(r.status, json)) {
         entry.rateLimited = true;
         this.#throttled(tag, slug, r, text);
@@ -282,7 +323,7 @@ export class Recorder {
     } else this.retryAfterS[slug] = Math.max(this.retryAfterS[slug] ?? 0, asked);
     this.pausedUntil[slug] = Math.max(this.pausedUntil[slug] ?? 0, this.clock() + pauseS * 1000);
     const headers = Object.fromEntries([...r.headers].filter(([k]) => /^(retry-after|x?-?ratelimit|content-type)/i.test(k)));
-    if (!this.closed) fs.writeSync(this.throttleLog, JSON.stringify({ t: this.clock(), tag, up: slug, status: r.status, headers, body: this.sanitize(text.slice(0, 500)), retryAfterS: asked, pauseS }) + "\n");
+    if (!this.closed) fs.writeSync(this.throttleLog, JSON.stringify({ t: this.clock(), real: true, tag, up: slug, status: r.status, headers, body: this.sanitize(text.slice(0, 500)), retryAfterS: asked, pauseS }) + "\n");
   }
 
   #write(entry) { if (!this.closed) fs.writeSync(this.log, JSON.stringify(entry) + "\n"); }

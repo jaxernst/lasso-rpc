@@ -215,7 +215,7 @@ export function validateSummary(s) {
   const errors = [];
   const need = (ok, msg) => { if (!ok) errors.push(msg); };
   need(s?.schema === 1, "schema must be 1");
-  need(s?.kind === "live" || s?.kind === "mock", "kind must be live or mock");
+  need(["live", "mock", "injected"].includes(s?.kind), "kind must be live, mock or injected");
   for (const f of ["startedAt", "finishedAt"]) need(isStr(s?.[f]) && !Number.isNaN(Date.parse(s[f])) && new Date(s[f]).toISOString() === s[f], `${f} must be an ISO time`);
   for (const f of ["chain", "region", "command", "methodology"]) need(isStr(s?.[f]), `${f} must be a string`);
   need(Array.isArray(s?.candidates), "candidates must be an array");
@@ -241,7 +241,32 @@ export function validateSummary(s) {
       for (const f of ["total", "useful", "late", "wrong", "errors", "calls"]) need(isInt(r?.[f]), `${rt}.${f} must be a non-negative integer`);
       need(isNumOrNull(r?.p50Ms) && isNumOrNull(r?.p95Ms), `${rt}.p50Ms and p95Ms must be numbers or null`);
       need(r?.useful + r?.late + r?.wrong + r?.errors === r?.total, `${rt}: useful + late + wrong + errors must equal total`);
+      if (r?.scheduled !== undefined) need(isInt(r.scheduled) && r.scheduled === r.total + r.unverifiable + r.neverSent, `${rt}: scheduled must equal total + unverifiable + neverSent`);
     }
   }
+  if (s?.kind === "injected") errors.push(...validateScenario(s));
+  return errors;
+}
+
+const VOLATILE = [[/127\.0\.0\.1|localhost/, "a local address"], [/(^|[\s"'])(\/(Users|home|tmp|var|private)\/|~\/)/, "an absolute path"], [/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/, "a timestamp"]];
+const DETERMINISTIC_CONFIG = /^([a-z0-9][a-z0-9._-]* sha256:[0-9a-f]{64})(, [a-z0-9][a-z0-9._-]* sha256:[0-9a-f]{64})*$/;
+
+// An injected run is one scenario: what was held fixed, and which candidates are the controls, so
+// runs of different Lasso versions pair on identical conditions, controls and config strings.
+export function validateScenario(s) {
+  const errors = [];
+  const need = (ok, msg) => { if (!ok) errors.push(msg); };
+  const sc = s?.scenario;
+  need(sc !== null && typeof sc === "object" && !Array.isArray(sc), "scenario must be an object");
+  for (const f of ["id", "label", "description"]) need(isStr(sc?.[f]) && sc[f].length > 0, `scenario.${f} must be a non-empty string`);
+  need(sc?.conditions !== null && typeof sc?.conditions === "object" && !Array.isArray(sc?.conditions), "scenario.conditions must be an object");
+  const text = JSON.stringify(sc?.conditions ?? {});
+  for (const [re, what] of VOLATILE) need(!re.test(text), `scenario.conditions must not hold ${what}`);
+  const ids = (s?.candidates ?? []).map((c) => c?.id);
+  need(Array.isArray(sc?.controls) && sc.controls.length > 0 && sc.controls.every((c) => c !== "lasso" && ids.includes(c)), "scenario.controls must list the non-Lasso candidates that ran");
+  for (const [i, c] of (s?.candidates ?? []).entries()) {
+    if (["lasso", "erpc", "viem"].includes(c?.id)) need(DETERMINISTIC_CONFIG.test(c?.config ?? ""), `candidates[${i}].config must be "<file> sha256:<hex>", with no path or port`);
+  }
+  need(s?.faults !== null && typeof s?.faults === "object" && isStr(s?.faults?.scheduleSha256), "faults must describe the schedule with its sha256");
   return errors;
 }

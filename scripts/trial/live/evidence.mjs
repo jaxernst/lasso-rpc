@@ -129,27 +129,29 @@ export function scoreRun({ workloads, candidates, records, references, lines, me
   }
   const load = facts.host?.loadAverage;
   const hostNote = load ? `host load average (1, 5, 15 min) ${load.start.join(", ")} at start and ${load.end.join(", ")} at end on ${facts.host.cpus} cores` : "";
-
-  const results = workloads.map((w) => {
-    const actionsByCandidate = Object.fromEntries(candidates.map((c) => [c, scored.filter((a) => a.workload === w.id && a.candidate === c)]));
-    const limiter = Object.fromEntries(candidates.map((c) => [c, limiterDelayCounts(actionsByCandidate[c])]));
-    const rows = candidates.map((c) => {
-      const t = tally(actionsByCandidate[c]);
-      const b = breakdown[c].perWorkload[w.id];
-      return {
-        candidate: c, total: t.total, useful: t.useful, late: t.late, wrong: t.wrong, errors: t.errors, p50Ms: t.p50Ms, p95Ms: t.p95Ms,
-        calls: b.request + b.retry + b.hedge + b.probe,
-        scheduled: t.scheduled, verified: t.total, neverSent: t.neverSent, unverifiable: t.unverifiable, attempts: t.attempts,
-        usefulByRound: t.usefulByRound, usefulRoundSd: t.usefulRoundSd, ...limiter[c], callsBreakdown: b,
-      };
-    });
-    const v = verdict(rows, actionsByCandidate, [...gaps, ...limiterGaps(limiter)], SCORING, hostNote);
-    return { id: w.id, label: w.label, source: w.source, deadlineMs: w.deadlineMs, verdict: v.verdict, reason: v.reason, winners: v.winners, fixUrl: null, comparisons: v.comparisons, results: rows };
-  });
+  const results = workloads.map((w) => workloadResult(w, { candidates, actions: scored, breakdown, gaps, hostNote }));
 
   const tagged = (tag) => dispatches.filter((d) => d.tag === tag).length;
   const methodsObserved = [...new Set(dispatches.flatMap((d) => d.items.map((i) => i.method)))].sort();
-  return { workloads: results, actions: scored, breakdown, crossCheck, bypass, referenceCalls: tagged("reference"), eligibilityCalls: tagged("eligibility"), methodsObserved, completedRounds, gaps };
+  return { workloads: results, actions: scored, breakdown, crossCheck, bypass, referenceCalls: tagged("reference"), eligibilityCalls: tagged("eligibility"), methodsObserved, completedRounds, gaps, hostNote };
+}
+
+// One workload's rows and verdict from its scored actions.
+export function workloadResult(w, { candidates, actions, breakdown, gaps, hostNote }) {
+  const actionsByCandidate = Object.fromEntries(candidates.map((c) => [c, actions.filter((a) => a.workload === w.id && a.candidate === c)]));
+  const limiter = Object.fromEntries(candidates.map((c) => [c, limiterDelayCounts(actionsByCandidate[c])]));
+  const rows = candidates.map((c) => {
+    const t = tally(actionsByCandidate[c]);
+    const b = breakdown[c].perWorkload[w.id];
+    return {
+      candidate: c, total: t.total, useful: t.useful, late: t.late, wrong: t.wrong, errors: t.errors, p50Ms: t.p50Ms, p95Ms: t.p95Ms,
+      calls: b.request + b.retry + b.hedge + b.probe,
+      scheduled: t.scheduled, verified: t.total, neverSent: t.neverSent, unverifiable: t.unverifiable, attempts: t.attempts,
+      usefulByRound: t.usefulByRound, usefulRoundSd: t.usefulRoundSd, ...limiter[c], callsBreakdown: b,
+    };
+  });
+  const v = verdict(rows, actionsByCandidate, [...gaps, ...limiterGaps(limiter)], SCORING, hostNote);
+  return { id: w.id, label: w.label, source: w.source, deadlineMs: w.deadlineMs, verdict: v.verdict, reason: v.reason, winners: v.winners, fixUrl: null, comparisons: v.comparisons, results: rows };
 }
 
 // Loads a run directory for scoring. Runs recorded before measureStartMs and measureEndMs were kept
