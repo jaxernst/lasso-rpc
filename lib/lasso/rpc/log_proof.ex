@@ -22,7 +22,7 @@ defmodule Lasso.RPC.LogProof do
   def verify_block(header, receipts) do
     with {:verified, bound} <- verify_header(header),
          {:ok, plan, logs} <- LogProof.receipts(receipts),
-         do: LogProof.bind_receipts(bound, root(plan), logs)
+         do: LogProof.bind_receipts(bound, root(plan), logs, length(receipts))
   end
 
   @doc "The root that decoded receipts rebuild, whatever header they claim to belong to."

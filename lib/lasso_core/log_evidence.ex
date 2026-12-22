@@ -9,13 +9,16 @@ defmodule LassoCore.LogEvidence do
   Evidence for a requested block is a block `LassoCore.LogProof` verified, a verified header
   whose bloom rules the filter out, or the reason there is none. A verified header only proves
   the block with its own hash, so evidence counts only when its hash or number is the one the
-  request names. The answer is then compared with every requested block at once. Rows naming
-  another hash at a requested height are a possible honest fork and leave the answer
-  unverified; `fork/4` names the settled block whose evidence such rows dispute, so a second
-  source can decide it. Logs missing from a numbered block the answer returned no rows for
-  convict it only once that block sits `settle_depth/0` blocks below the known head, since
-  nearer the head the answering upstream may hold another block at that height. Only a
-  contradiction rejects the answer.
+  request names. The answer is then compared with every requested block at once. A bloom only
+  confirms an empty answer: rows in a block whose only evidence is its header leave the answer
+  unverified, as do rows past the block's last receipt, which its receipts root does not
+  commit. Rows naming another hash at a requested height are a possible honest fork and leave
+  the answer unverified; `fork/4` names the settled block whose evidence such rows dispute, so
+  a second source can decide it. Logs missing from a numbered block the answer returned no
+  rows for are unverified until that block sits `settle_depth/0` blocks below the known head,
+  since nearer the head the answering upstream may hold another block at that height; below it,
+  `vacant/4` names the blocks whose hash a second source must confirm before they convict.
+  Only a contradiction rejects the answer.
   """
 
   alias LassoCore.LogProof
@@ -91,16 +94,96 @@ defmodule LassoCore.LogEvidence do
           verdict()
   def judge(selectors, evidence, filter, rows, head) do
     case blocks(selectors, evidence, []) do
-      {:ok, blocks} -> verdict(LogProof.compare(blocks, filter, rows), selectors, rows, head)
-      {:unverified, _reason} = unverified -> unverified
+      {:ok, blocks} ->
+        {committed, reason} = committed(rows, evidence)
+
+        case verdict(LogProof.compare(blocks, filter, committed), selectors, rows, head) do
+          :matched when reason != nil -> {:unverified, reason}
+          verdict -> verdict
+        end
+
+      {:unverified, _reason} = unverified ->
+        unverified
     end
   end
+
+  @doc """
+  The numbered blocks, with their evidence's hash, that hold a log the filter selects while the
+  answer has no row at their height. The answer names no block there, so its missing logs
+  convict only once a source other than the evidence's reports the same hash.
+  """
+  @spec vacant([selector()], %{optional(selector()) => evidence()}, map(), term()) ::
+          [{selector(), <<_::256>>}]
+  def vacant(selectors, evidence, filter, rows) when is_list(rows) do
+    :lists.flatmap(
+      fn selector ->
+        case {selector, Map.get(evidence, selector)} do
+          {{:number, number}, {:verified, %{hash: hash} = block}} ->
+            if LogProof.selects?(block, filter) and not row_at?(rows, number),
+              do: [{selector, hash}],
+              else: []
+
+          _other ->
+            []
+        end
+      end,
+      selectors
+    )
+  end
+
+  def vacant(_selectors, _evidence, _filter, _rows), do: []
+
+  # The rows the evidence commits, and why any other row leaves the answer unverified: a block
+  # proven only by its header's bloom commits no row, and verified receipts commit none past
+  # their count.
+  defp committed(rows, evidence) when is_list(rows) do
+    index = :lists.foldl(&index/2, %{}, Map.values(evidence))
+
+    {kept, reason} =
+      :lists.foldl(
+        fn row, {kept, reason} ->
+          case uncommitted(row, index) do
+            nil -> {[row | kept], reason}
+            found -> {kept, reason || found}
+          end
+        end,
+        {[], nil},
+        rows
+      )
+
+    {:lists.reverse(kept, []), reason}
+  end
+
+  defp committed(rows, _evidence), do: {rows, nil}
+
+  defp index({:verified, %{hash: hash, receipts: count}}, acc), do: Map.put(acc, hash, count)
+  defp index({:ruled_out, %{hash: hash}}, acc), do: Map.put(acc, hash, :bloom)
+  defp index(_evidence, acc), do: acc
+
+  defp uncommitted(row, index) do
+    case row_hash(row) do
+      {:ok, hash} -> beyond(Map.get(index, hash), row)
+      :error -> nil
+    end
+  end
+
+  defp beyond(:bloom, _row), do: :bloom_only
+
+  defp beyond(count, %{"transactionIndex" => position}) when is_integer(count) do
+    case quantity(position) do
+      {:ok, position} when position >= count -> :beyond_receipts
+      _within -> nil
+    end
+  end
+
+  defp beyond(_count, _row), do: nil
 
   @doc """
   The finding on a verdict: whose evidence it rests on, given the instance credited with each
   block's evidence and the answering instance, and the hashes of the blocks it was judged
   against. The basis is `:same_source` when the answering instance supplied any block's
-  evidence, `:independent` when others supplied all of it, and `:none` without evidence.
+  evidence, `:independent` when other upstream instances, which may share an operator, supplied
+  all of it, and `:none` without evidence.
   """
   @spec finding(verdict(), [selector()], %{optional(selector()) => evidence()}, map(), term()) ::
           finding()
@@ -216,15 +299,15 @@ defmodule LassoCore.LogEvidence do
   defp verdict({:contradicted, reason, _counts}, _selectors, _rows, _head),
     do: {:contradicted, reason}
 
-  defp unsettled_empty?({:number, number}, rows, head) do
-    not settled_height?(number, head) and
-      not :lists.any(fn row -> row_number(row) == {:ok, number} end, rows)
-  end
+  defp unsettled_empty?({:number, number}, rows, head),
+    do: not settled_height?(number, head) and not row_at?(rows, number)
 
   defp unsettled_empty?({:hash, _hash}, _rows, _head), do: false
 
   defp settled_height?(number, {:some, height}), do: number + @settle_depth <= height
   defp settled_height?(_number, _head), do: false
+
+  defp row_at?(rows, number), do: :lists.any(fn row -> row_number(row) == {:ok, number} end, rows)
 
   defp row_number(%{"blockNumber" => number}), do: quantity(number)
   defp row_number(_row), do: :error

@@ -176,14 +176,30 @@ defmodule LassoCore.LogEvidenceTest do
                LogEvidence.judge([selector], evidence, ctx.filter, ctx.logs ++ [stray], :none)
     end
 
-    test "a header whose bloom rules the filter out settles its block", ctx do
+    test "a header whose bloom rules the filter out settles only an empty answer", ctx do
       selector = {:number, ctx.number}
       evidence = %{selector => {:ruled_out, ctx.header}}
 
       assert :matched = LogEvidence.judge([selector], evidence, ctx.filter, [], :none)
 
-      assert {:contradicted, :extra} =
+      assert {:unverified, :bloom_only} =
                LogEvidence.judge([selector], evidence, ctx.filter, ctx.logs, :none)
+    end
+
+    test "rows past the block's receipts are unverified, an extra row within them convicts",
+         ctx do
+      selector = {:number, ctx.number}
+      evidence = %{selector => {:verified, ctx.block}}
+      last = List.last(ctx.logs)
+      within = Map.put(last, "logIndex", hex(10_000))
+      past = Map.put(within, "transactionIndex", hex(ctx.block.receipts))
+      data = "0x" <> String.duplicate("ff", 32)
+      altered = List.update_at(ctx.logs, 0, &Map.put(&1, "data", data))
+      judge = &LogEvidence.judge([selector], evidence, ctx.filter, &1, :none)
+
+      assert {:unverified, :beyond_receipts} = judge.(ctx.logs ++ [past])
+      assert {:contradicted, :extra} = judge.(ctx.logs ++ [within])
+      assert {:contradicted, :altered} = judge.(altered ++ [past])
     end
 
     test "missing or failed evidence leaves the answer unverified", ctx do
@@ -219,6 +235,25 @@ defmodule LassoCore.LogEvidenceTest do
 
     assert :none =
              LogEvidence.fork([by_hash], %{by_hash => {:verified, ctx.block}}, forked, settled)
+  end
+
+  test "vacant/4 names a numbered block the answer left empty where the evidence selects a log",
+       ctx do
+    selector = {:number, ctx.number}
+    evidence = %{selector => {:verified, ctx.block}}
+    hash = ctx.block.hash
+    absent = %{ctx.filter | "address" => "0x" <> String.duplicate("cc", 20)}
+
+    assert [{^selector, ^hash}] = LogEvidence.vacant([selector], evidence, ctx.filter, [])
+    assert [] = LogEvidence.vacant([selector], evidence, ctx.filter, Enum.drop(ctx.logs, 1))
+    assert [] = LogEvidence.vacant([selector], evidence, absent, [])
+
+    ruled_out = %{selector => {:ruled_out, ctx.header}}
+    assert [] = LogEvidence.vacant([selector], ruled_out, ctx.filter, [])
+
+    by_hash = {:hash, hash}
+    by_hash_evidence = %{by_hash => {:verified, ctx.block}}
+    assert [] = LogEvidence.vacant([by_hash], by_hash_evidence, ctx.filter, [])
   end
 
   test "settled?/2 waits for every requested block", ctx do

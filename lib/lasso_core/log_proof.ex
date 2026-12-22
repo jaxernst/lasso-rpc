@@ -5,9 +5,10 @@ defmodule LassoCore.LogProof do
 
   A header proves itself when its fields hash to its own `hash`. Its receipts prove themselves
   when they rebuild its `receiptsRoot`. The block they leave behind carries the hash, the
-  number and, in receipt order, each log's address, topics and data with its transaction and
-  log index derived from position. A receipt's `transactionHash` rides along as an unproven
-  label: the receipts root does not commit to it, so a disagreeing label never convicts.
+  number, the count of receipts and, in receipt order, each log's address, topics and data
+  with its transaction and log index derived from position. A receipt's `transactionHash`
+  rides along as an unproven label: the receipts root does not commit to it, so a disagreeing
+  label never convicts.
 
   The core never hashes. `header/1` returns the RLP encoding to hash and `receipts/1` returns
   the receipts trie as a plan of nodes in post-order, each a list of binaries and `:hash`
@@ -51,7 +52,12 @@ defmodule LassoCore.LogProof do
           receipts_root: binary(),
           bloom: binary()
         }
-  @type block :: %{hash: <<_::256>>, number: non_neg_integer(), logs: [log()]}
+  @type block :: %{
+          hash: <<_::256>>,
+          number: non_neg_integer(),
+          receipts: non_neg_integer(),
+          logs: [log()]
+        }
   @type claim :: %{
           hash: <<_::256>> | nil,
           unknown_fields: boolean(),
@@ -165,13 +171,26 @@ defmodule LassoCore.LogProof do
 
   def receipts(_receipts), do: {:unverified, :malformed_receipts}
 
-  @doc "The block a bound header and its receipts prove when the receipts rebuild `root`."
-  @spec bind_receipts(header(), binary(), [log()]) ::
+  @doc """
+  The block a bound header and its `count` receipts prove when the receipts rebuild `root`.
+  """
+  @spec bind_receipts(header(), binary(), [log()], non_neg_integer()) ::
           {:verified, block()} | {:unverified, reason()}
-  def bind_receipts(%{receipts_root: root, hash: hash, number: number}, root, logs),
-    do: {:verified, %{hash: hash, number: number, logs: logs}}
+  def bind_receipts(%{receipts_root: root, hash: hash, number: number}, root, logs, count),
+    do: {:verified, %{hash: hash, number: number, receipts: count, logs: logs}}
 
-  def bind_receipts(_header, _root, _logs), do: {:unverified, :receipts_root_mismatch}
+  def bind_receipts(_header, _root, _logs, _count), do: {:unverified, :receipts_root_mismatch}
+
+  @doc "Whether a bound block holds a log the filter selects."
+  @spec selects?(block(), term()) :: boolean()
+  def selects?(%{logs: logs}, criteria) do
+    with {:ok, filter} <- read_filter(criteria),
+         {:ok, addresses, topics} <- selection(filter) do
+      :lists.any(fn found -> matches?(found, addresses, topics) end, logs)
+    else
+      _unread -> false
+    end
+  end
 
   @doc """
   The verdict on an `eth_getLogs` answer's decoded rows under its filter, given bound blocks
