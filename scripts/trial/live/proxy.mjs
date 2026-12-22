@@ -99,10 +99,12 @@ export class WindowLimiter {
   // Resolves to { at, waited, dropped } once n requests may go out at `at`. `waited` is true only
   // when the limiter held this request: the window was full, or earlier requests were already
   // waiting. A queued request whose sender is `gone` before its grant, or that is still queued at
-  // close, is dropped without a place in the window.
+  // close, is dropped without a place in the window; one that arrives after close is dropped
+  // without waiting.
   take(n, gone = () => false) {
     const now = this.clock();
-    if (this.waiting === 0 && !this.closed && this.waitMs(n, now) === 0) {
+    if (this.closed) return Promise.resolve({ at: now, waited: false, dropped: true });
+    if (this.waiting === 0 && this.waitMs(n, now) === 0) {
       this.sent.push({ at: now, n });
       return Promise.resolve({ at: now, waited: false, dropped: false });
     }
@@ -147,7 +149,7 @@ export class Recorder {
     this.holdFile = null;
     this.holdSeenMs = null;
     this.ceilings = ceilings;
-    this.closed = false;
+    this.handling = new Set();
     this.limiters = {};
     this.sent = {};
     this.paced = {};
@@ -167,8 +169,8 @@ export class Recorder {
   // Milliseconds until `slug` may be sent to again.
   pauseLeftMs(slug) { return Math.max(0, (this.pausedUntil[slug] ?? 0) - this.clock()); }
 
-  // Requests forwarded to each upstream against its ceiling: the busiest one-second window, how
-  // many the limiter held and the longest wait.
+  // Each upstream against its ceiling: the busiest one-second window of forwarded requests, and
+  // how many requests the limiter held, whatever became of them after, with the longest wait.
   rateReport() {
     return Object.fromEntries(Object.keys(this.limiters).map((slug) => [slug, {
       perSecond: this.ceilings[slug].perSecond, maxObservedPerSecond: peakPerSecond(this.sent[slug]), pacedRequests: this.paced[slug] ?? 0, maxQueuedMs: this.maxQueuedMs[slug] ?? 0,
@@ -181,7 +183,11 @@ export class Recorder {
     if (!(ceiling?.perSecond >= 1)) throw new Error(`upstream ${slug} has no rate ceiling`);
     this.limiters[slug] ??= new WindowLimiter(ceiling.perSecond, this.clock);
     this.sent[slug] ??= [];
-    const server = http.createServer((req, res) => this.#handle(tag, slug, url, req, res));
+    const server = http.createServer((req, res) => {
+      const handling = this.#handle(tag, slug, url, req, res);
+      this.handling.add(handling);
+      handling.finally(() => this.handling.delete(handling));
+    });
     server.keepAliveTimeout = 30_000;
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
     this.servers.push(server);
@@ -190,7 +196,8 @@ export class Recorder {
 
   async #handle(tag, slug, url, req, res) {
     const chunks = [];
-    for await (const c of req) chunks.push(c);
+    // A client that disconnects before its body arrives sent nothing that could go upstream.
+    try { for await (const c of req) chunks.push(c); } catch { return; }
     const body = Buffer.concat(chunks);
     let parsed = null;
     try { parsed = JSON.parse(body.toString("utf8")); } catch {}
@@ -280,18 +287,17 @@ export class Recorder {
     } else this.retryAfterS[slug] = Math.max(this.retryAfterS[slug] ?? 0, asked);
     this.pausedUntil[slug] = Math.max(this.pausedUntil[slug] ?? 0, this.clock() + pauseS * 1000);
     const headers = Object.fromEntries([...r.headers].filter(([k]) => /^(retry-after|x?-?ratelimit|content-type)/i.test(k)));
-    if (!this.closed) fs.writeSync(this.throttleLog, JSON.stringify({ t: this.clock(), tag, up: slug, status: r.status, headers, body: this.sanitize(text.slice(0, 500)), retryAfterS: asked, pauseS }) + "\n");
+    fs.writeSync(this.throttleLog, JSON.stringify({ t: this.clock(), tag, up: slug, status: r.status, headers, body: this.sanitize(text.slice(0, 500)), retryAfterS: asked, pauseS }) + "\n");
   }
 
-  #write(entry) { if (!this.closed) fs.writeSync(this.log, JSON.stringify(entry) + "\n"); }
+  #write(entry) { fs.writeSync(this.log, JSON.stringify(entry) + "\n"); }
 
-  // Drops queued requests (each logged as closed), stops the listeners, then closes the logs; a
-  // handler that finishes later writes nothing.
+  // Drops queued requests (each logged as closed), stops the listeners, which cancels requests
+  // still in flight upstream, and waits for every handler to write its line before closing the logs.
   async close() {
     await Promise.all(Object.values(this.limiters).map((l) => l.close()));
-    await new Promise((resolve) => setImmediate(resolve));
     await Promise.all(this.servers.map((s) => new Promise((resolve) => { s.closeAllConnections?.(); s.close(resolve); })));
-    this.closed = true;
+    await Promise.allSettled([...this.handling]);
     fs.closeSync(this.log);
     fs.closeSync(this.throttleLog);
   }
