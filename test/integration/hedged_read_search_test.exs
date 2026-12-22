@@ -4,10 +4,12 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
   the runner, the candidate cursor, the request budget and the dispatch capacity gate, over the
   fleets `Lasso.Test.HedgeFleet` draws for the Engine search, with each breaker cooldown.
 
-  Each candidate becomes a mock provider that replies after the candidate's delay, with its head
-  planted in the block registry and given to its head probe, or with a head probe that fails
-  when its head is unknown. A block reaches a provider at one moment: the registry moves its
-  head, and from then on its probe and its calls see the block. An open circuit becomes a
+  Each candidate becomes a mock provider that replies after the candidate's delay, with errors
+  as the HTTP transport makes them of a JSON-RPC error body. Its head is planted in the block
+  registry as observed 100 ms before the read and given to its head probe, or its head probe
+  fails when its head is unknown. A head that moves during the read moves at one moment: the
+  registry takes the new head, and from then on its probe and its calls see it. Each read starts
+  with every provider's HTTP channel open, as on a running node. An open circuit becomes a
   breaker opened before the read, with the time it clears as the breaker's recovery, so it
   half-opens during the read. Breakers share one recovery, so a read opens either the first
   circuit that clears or every one that stays open, and any other refusal becomes dispatch
@@ -37,6 +39,7 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
 
   alias Lasso.BlockSync.Registry
   alias Lasso.Core.Support.CircuitBreaker
+  alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.Providers.Catalog
   alias Lasso.RPC.{AttemptIdentity, AttemptProjection, AttemptTerminal}
   alias Lasso.RPC.RoutingEvidence.Workload
@@ -154,6 +157,10 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
     runs = inspect(%{serial: serial, hedged: hedged, simulated: simulated}, limit: :infinity)
 
     assert serial.answered == 3, runs
+    assert Enum.map(serial.calls, &elem(&1, 0)) == [0, 3], runs
+    assert Enum.map(serial.denied, &elem(&1, 0)) == [2], runs
+    assert [0, 1 | _later] = Enum.map(hedged.calls, &elem(&1, 0)), runs
+    assert Enum.any?(hedged.denied, &match?({2, _at}, &1)), runs
     assert hedged.answered == serial.answered, runs
   end
 
@@ -274,13 +281,16 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
     if arm == :serial, do: Enum.each(Enum.zip(fleet, instances), &measure(chain, tag, &1))
 
     for {upstream, instance} <- Enum.zip(fleet, instances) do
-      if upstream.head, do: :ok = Registry.put_height(chain, instance, upstream.head, :http, %{})
+      if upstream.head, do: :ok = plant(chain, instance, upstream.head)
 
       if upstream.route in circuits do
         CircuitBreaker.open({instance, :http})
         assert CircuitBreaker.get_state({instance, :http}).state == :open
       end
     end
+
+    for {upstream, instance} <- Enum.zip(fleet, instances),
+        do: assert_warm(chain, "#{tag}-#{upstream.route}", instance)
 
     now = System.monotonic_time(:millisecond)
 
@@ -317,6 +327,12 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
       do: assert(beside(run) == [], "the serial read sent beside a live attempt: #{inspect(run)}")
 
     %{calls: run.calls, denied: run.denied, answered: answered(result, run.calls)}
+  end
+
+  # A head observed 100 ms before the read, so the runner credits it with one block throughout.
+  defp plant(chain, instance, head) do
+    observed_at = System.system_time(:millisecond) - 100
+    Registry.put_height_at(chain, instance, head, observed_at, :http, %{})
   end
 
   defp measure(chain, tag, {upstream, instance}) do
@@ -369,6 +385,14 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
 
   defp cutoff(0, started), do: started + div((@deadline - started) * @first_share, 100)
   defp cutoff(_n, _started), do: @deadline
+
+  # A running node has every provider's HTTP channel open before a read, and the steer looks
+  # ahead only through open channels.
+  defp assert_warm(chain, provider_id, instance) do
+    assert [{_key, %{instance_id: ^instance}}] =
+             :ets.lookup(:transport_channel_cache, {"public", chain, provider_id, :http}),
+           "#{provider_id} starts the read without an open HTTP channel"
+  end
 
   defp instance(chain, tag, upstream),
     do: Catalog.lookup_instance_id("public", chain, "#{tag}-#{upstream.route}")
@@ -496,19 +520,25 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
   end
 
   defp reply({:ok, _route}), do: {:ok, {:ok, "0x1"}}
-  defp reply(:hang), do: {:hang, {:error, %{code: -32_000, message: "internal error"}}}
+  defp reply(:hang), do: {:hang, wire_error(-32_000, "internal error")}
 
   defp reply({:failure, _route, :block_not_available, _, _}),
-    do: {:missing, {:error, %{code: -32_000, message: "header not found"}}}
+    do: {:missing, wire_error(-32_000, "header not found")}
 
   defp reply({:failure, _route, :network_error, _, _}),
-    do: {:fail, {:error, %{code: -32_000, message: "internal error"}}}
+    do: {:fail, wire_error(-32_000, "internal error")}
 
   defp reply({:failure, _route, :execution_revert, _, _}),
-    do: {:revert, {:error, %{code: 3, message: "execution reverted", data: "0x"}}}
+    do: {:revert, wire_error(3, "execution reverted", "0x")}
 
   defp reply({:failure, _route, :invalid_params, _, _}),
-    do: {:terminal, {:error, %{code: -32_602, message: "invalid params"}}}
+    do: {:terminal, wire_error(-32_602, "invalid params")}
+
+  # The error the HTTP transport makes of a JSON-RPC error body, which the mock passes through.
+  defp wire_error(code, message, data \\ nil) do
+    body = %{"error" => %{"code" => code, "message" => message, "data" => data}}
+    {:error, JError.from(body, transport: :http)}
+  end
 
   defp env_integer(name, default) do
     case System.get_env(name) do

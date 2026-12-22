@@ -81,10 +81,13 @@ defmodule LassoCore.EngineHedgeSearchTest do
     serial = EngineSimulation.run(@serial, @deadline, fleet, HedgeFleet.walk())
     assert HedgeFleet.served(fleet, serial) == {:answer, 3}, inspect(serial.log, limit: :infinity)
     assert Enum.map(serial.sends, &elem(&1, 1)) == [0, 3]
+    assert {769, {:refused, 2}} in serial.log
 
     for policy <- [@within_cap, @spare] do
       hedged = EngineSimulation.run(policy, @deadline, fleet, HedgeFleet.walk(hedge_after: 200))
       log = inspect(hedged.log, limit: :infinity)
+      assert [{_primary, 0}, {_hedge, 1} | _] = hedged.sends
+      assert {769, {:refused, 2}} in hedged.log, log
       assert HedgeFleet.served(fleet, hedged) == {:answer, 3}, log
     end
   end
