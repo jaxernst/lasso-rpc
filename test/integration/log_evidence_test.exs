@@ -1206,8 +1206,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
   test "a held false empty gives way to an answer with a row past the last receipt", %{
     chain: chain
   } do
-    past = %{"transactionIndex" => hex(length(block()["receipts"])), "logIndex" => hex(10_000)}
-    longer = expected() ++ [Map.merge(List.last(expected()), past)]
+    longer = bad(:past)
     add_upstreams(chain, [{"a", [], :null}, {"b", longer, block()}])
 
     assert %{"result" => ^longer} = get_logs(chain, %{"address" => @wanted})
@@ -1217,6 +1216,93 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
              {"a", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getBlockReceipts"} => 1
+           }
+  end
+
+  test "a row past the last receipt gives way to an alternate that matches the block", %{
+    chain: chain
+  } do
+    add_upstreams(chain, [{"a", bad(:past), block()}, {"b", expected(), block()}])
+
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == expected()
+    assert_verdict({:unverified, :beyond_receipts}, :independent)
+    assert_verdict(:matched, :same_source)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getBlockReceipts"} => 1
+           }
+  end
+
+  test "an alternate matching the block the answering liar supplied replaces its answer", %{
+    chain: chain
+  } do
+    add_upstreams(chain, [{"a", bad(:past), block()}, {"b", expected(), :error}])
+
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == expected()
+    assert_verdict({:unverified, :beyond_receipts}, :same_source)
+    assert_verdict(:matched, :independent)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"a", "eth_getBlockByNumber"} => 1,
+             {"a", "eth_getBlockReceipts"} => 1,
+             {"b", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1
+           }
+  end
+
+  test "a second answer with a row past the last receipt ends the search", %{chain: chain} do
+    add_upstreams(chain, [
+      {"a", bad(:past), block()},
+      {"b", bad(:past), block()},
+      {"c", expected(), block()}
+    ])
+
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == bad(:past)
+    assert_verdict({:unverified, :beyond_receipts}, :independent)
+    assert_verdict({:unverified, :beyond_receipts}, :same_source)
+
+    # c is never asked for logs: one extra logs call, not a walk over every upstream.
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getBlockReceipts"} => 1
+           }
+  end
+
+  test "a lone answer with a row past the last receipt is served unverified", %{chain: chain} do
+    add_upstreams(chain, [{"a", bad(:past), block()}])
+
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == bad(:past)
+    assert_verdict({:unverified, :beyond_receipts}, :same_source)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"a", "eth_getBlockByNumber"} => 1,
+             {"a", "eth_getBlockReceipts"} => 1
+           }
+  end
+
+  test "a row past the last receipt is served when the alternate fails", %{chain: chain} do
+    add_upstreams(chain, [{"a", bad(:past), block()}, {"b", :server_error, block()}])
+
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == bad(:past)
+    assert_verdict({:unverified, :beyond_receipts}, :independent)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
              {"b", "eth_getLogs"} => 1,
              {"b", "eth_getBlockByNumber"} => 1,
              {"b", "eth_getBlockReceipts"} => 1
@@ -1780,6 +1866,11 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
   defp bad(:altered),
     do: List.update_at(expected(), -1, &Map.put(&1, "data", "0x" <> String.duplicate("ff", 32)))
+
+  defp bad(:past) do
+    past = %{"transactionIndex" => hex(length(block()["receipts"])), "logIndex" => hex(10_000)}
+    expected() ++ [Map.merge(List.last(expected()), past)]
+  end
 
   defp bad(:extra) do
     last = List.last(expected())

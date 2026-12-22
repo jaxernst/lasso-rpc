@@ -825,8 +825,14 @@ block whose logs each one left out. When the request has no head policy and no n
 `unconfirmed`, `sources_disagree` or `transaction_hash_mismatch` answer is held, unreleased, and the request's other
 candidates are tried within its pins, deadline and send budget. So is a `malformed_answer`: its
 blocks are proven, but a row the proof cannot read cannot be shown to match them. An answer with
-rows past the last receipt (`beyond_receipts`) is not held, since on chains whose nodes return
-logs the receipts do not commit to, an alternate without them would replace a complete answer. The first alternate that
+rows past the last receipt (`beyond_receipts`) is held too, since one provider can add such a
+row. It gives way only to an alternate that matches the same blocks' evidence, whoever supplied
+that evidence: the rows name the block's hash and the evidence is bound to it, so a matched
+alternate holds exactly the logs that block commits to, and on a chain whose honest nodes return
+logs outside the receipts the alternate returns them too. An alternate with such rows as well
+ends the walk and the held answer is served, so such a chain pays one extra logs call for such
+an answer rather than a walk over every candidate. Any other alternate is released and the walk
+goes on. For an answer held for another reason, the first alternate that
 matches the evidence is served, as is one that holds every log the evidence has
 (`beyond_receipts`, `bloom_only`) or that no check judged (`disabled`); any other is released
 and the walk goes on. A checked alternate replaces a `sources_disagree` or `transaction_hash_mismatch` hold only when another
