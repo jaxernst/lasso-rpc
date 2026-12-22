@@ -1,0 +1,25 @@
+{
+  "lasso": {
+    "version": "0.14.0",
+    "url": "https://github.com/jaxernst/lasso-rpc/releases/download/v0.14.0/lasso-0.14.0-{platform}.tar.gz",
+    "sha256": {
+      "macos-aarch64": "c9d4eacdbec8f3d8d6b2987f1e850c850da655265685da1a39f4faf09e120cc2",
+      "linux-x86_64": "be58d63076e5de0d42330a590a42b2131983e439e48b193d3eb6bc3f9645a0b0",
+      "linux-aarch64": "9440f884d99d1d284e79ee5d8bdbac50eb29743a9d51fe667016bacb99f2edc6"
+    }
+  },
+  "erpc": {
+    "version": "0.7.0",
+    "url": "https://github.com/erpc/erpc/releases/download/0.7.0/erpc_{platform}",
+    "sha256": {
+      "darwin_arm64": "993ae07679e45563c753dbba8e9b8113f75560850a7837605739640ab9dbfd02",
+      "darwin_x86_64": "891a8e3ab02c4840baac84a29c15661b133869d00b80d5e5492725ff3cefe3ca",
+      "linux_arm64": "21023377753b843868a348224d862ef4f95910966ce1ddfa6369db9d65baed50",
+      "linux_x86_64": "65c50ec9d3aa8568cb0d267dd943f2126c27b6d17f7c7198c4c2cf64c37f4dbf"
+    }
+  },
+  "viem": {
+    "version": "2.58.13",
+    "integrity": "sha512-EyAq2yJNBdXH7pi3kmpzwEq0cAScNbAj65YqAfF9/8YvckDroqVAaYJQw411mYIiMq37Eo6YMIE2PEW2M4iqHA=="
+  }
+}
