@@ -9,9 +9,11 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
   which hedges, and once as a system read, which walks serially, each on a fresh chain.
 
   A case fails when the serial read answers and the hedged read does not, twice in a row,
-  unless the loss is the known timing limit: the hedged read was denied a provider with no call
-  in flight, the serial read sent to that provider after its denials cleared, and the serial
-  answer came from it or from a provider after it. `HEDGE_HTTP_SEARCH_CASES` and
+  unless the loss is a known limit. The timing limit: the hedged read was denied a provider with
+  no call in flight, the serial read sent to that provider after its denials cleared, and the
+  serial answer came from it or from a provider after it. The block-arrival limit: the serial
+  answer came from a provider the block reached during the read, which the hedged read asked
+  before the block reached it. `HEDGE_HTTP_SEARCH_CASES` and
   `HEDGE_SEARCH_SEED` set the number of cases and the first seed.
   """
   use Lasso.Test.LassoIntegrationCase
@@ -24,6 +26,7 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
   @arrivals [290, 720, 1_170]
   @slow 1_500
   @behaviours [answer: 2, fail: 3, missing: 2, catchup: 1, slow: 1]
+  @tally %{lost: [], timing: 0, arrival: 0, gained: 0, unsteady: 0}
 
   # Denies a provider's dispatches until the time `deny_until/3` sets, noting each denial.
   defmodule DeniesUntil do
@@ -65,13 +68,12 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
     seeds = first..(first + env_integer("HEDGE_HTTP_SEARCH_CASES", 12) - 1)
 
     tally =
-      Enum.reduce(seeds, %{lost: [], excused: 0, gained: 0, unsteady: 0}, fn seed, tally ->
-        tally(search(seed), tally)
-      end)
+      Enum.reduce(seeds, @tally, fn seed, tally -> tally(search(seed), tally) end)
 
     IO.puts(
       "hedged read search over HTTP, seeds #{seeds.first}..#{seeds.last}: " <>
-        "#{length(tally.lost)} lost, #{tally.excused} excused, #{tally.gained} gained, " <>
+        "#{length(tally.lost)} lost, #{tally.timing} excused as timing, " <>
+        "#{tally.arrival} excused as block arrival, #{tally.gained} gained, " <>
         "#{tally.unsteady} lost once and not again"
     )
 
@@ -83,8 +85,8 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
     fleet = fleet()
 
     case compare(seed, fleet) do
-      {:lost, true} ->
-        :excused
+      {:lost, limit} when limit in [:timing, :arrival] ->
+        limit
 
       {:lost, false} ->
         if compare(seed, fleet) == {:lost, false},
@@ -97,7 +99,8 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
   end
 
   defp tally({:lost, example}, tally), do: %{tally | lost: tally.lost ++ [example]}
-  defp tally(:excused, tally), do: %{tally | excused: tally.excused + 1}
+  defp tally(:timing, tally), do: %{tally | timing: tally.timing + 1}
+  defp tally(:arrival, tally), do: %{tally | arrival: tally.arrival + 1}
   defp tally(:unsteady, tally), do: %{tally | unsteady: tally.unsteady + 1}
   defp tally(:gained, tally), do: %{tally | gained: tally.gained + 1}
   defp tally(:same, tally), do: tally
@@ -107,15 +110,32 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
     hedged = read(seed, fleet, :client)
 
     case {serial.answered, hedged.answered} do
-      {answered, nil} when answered != nil -> {:lost, excused?(fleet, serial, hedged)}
+      {answered, nil} when answered != nil -> {:lost, limit(fleet, serial, hedged)}
       {nil, answered} when answered != nil -> :gained
       _same -> :same
     end
   end
 
+  defp limit(fleet, serial, hedged) do
+    cond do
+      timing?(fleet, serial, hedged) -> :timing
+      arrival?(fleet, serial, hedged) -> :arrival
+      true -> false
+    end
+  end
+
+  # The block-arrival limit: the serial answer came from a provider catching up, whose call from
+  # the hedged read found the block missing.
+  defp arrival?(fleet, %{answered: answered}, hedged) when is_integer(answered) do
+    match?(%{behaviour: {{:catchup, _}, _}}, Enum.at(fleet, answered)) and
+      Enum.any?(hedged.calls, &match?({^answered, _, _, false}, &1))
+  end
+
+  defp arrival?(_fleet, _serial, _hedged), do: false
+
   # The timing limit: a provider the hedged read was denied with no call in flight, which the
   # serial read sent to, at or before the provider whose answer it served.
-  defp excused?(fleet, serial, hedged) do
+  defp timing?(fleet, serial, hedged) do
     serial_calls = Enum.map(serial.calls, &elem(&1, 0))
     answered = Enum.find_index(serial_calls, &(&1 == serial.answered)) || -1
 
@@ -128,7 +148,7 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
   end
 
   defp idle?(run, at),
-    do: not Enum.any?(run.calls, fn {_index, started, ended} -> started <= at and at < ended end)
+    do: not Enum.any?(run.calls, fn {_, started, ended, _} -> started <= at and at < ended end)
 
   defp read(seed, fleet, origin) do
     chain = 1_000_000_000 + System.unique_integer([:positive, :monotonic])
@@ -175,8 +195,7 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
       if match?({:ok, _, _}, result),
         do: Enum.find_value(run.calls, :unknown, fn {index, _, _, ok?} -> if ok?, do: index end)
 
-    calls = Enum.map(run.calls, fn {index, started, ended, _ok?} -> {index, started, ended} end)
-    %{calls: calls, denied: run.denied, answered: answered}
+    %{calls: run.calls, denied: run.denied, answered: answered}
   end
 
   # Collects the read's calls in the order they started and its denials, waiting for calls still

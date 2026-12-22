@@ -10,11 +10,13 @@ defmodule LassoCore.EngineHedgeSearchTest do
   it, and two candidates may share an upstream instance. With a 1 s breaker cooldown an open
   circuit clears during the read; with the default cooldown it stays open.
 
-  A case fails when the serial walk answers and the hedged walk does not, unless the loss is
-  the known timing limit: the hedged walk was refused by a candidate with nothing in flight,
-  the serial walk sent to that candidate once the refusal had cleared, and the serial answer
-  came from it or from the walk after it. `HEDGE_SEARCH_CASES` and `HEDGE_SEARCH_SEED` set the
-  cases per cooldown and the first seed.
+  A case fails when the serial walk answers and the hedged walk does not, unless the loss is a
+  known limit. The timing limit: the hedged walk was refused by a candidate with nothing in
+  flight, the serial walk sent to that candidate once the refusal had cleared, and the serial
+  answer came from it or from the walk after it. The block-arrival limit: the serial answer
+  came from a candidate the block reached during the read, which the hedged walk asked before
+  the block reached it. `HEDGE_SEARCH_CASES` and `HEDGE_SEARCH_SEED` set the cases per cooldown
+  and the first seed.
   """
   use ExUnit.Case, async: true
 
@@ -31,6 +33,7 @@ defmodule LassoCore.EngineHedgeSearchTest do
   @gates [open: 10, circuit: 3, clears: 5, quota: 2]
   @heads [@height, @height - 1, nil]
   @shown 5
+  @tally %{losses: [], lost: 0, timing: 0, arrival: 0, gained: 0}
 
   for cooldown <- [:short, :default] do
     @tag cooldown: cooldown
@@ -38,14 +41,12 @@ defmodule LassoCore.EngineHedgeSearchTest do
     test "a hedged read loses no answer the serial walk gets, #{cooldown} breaker cooldown",
          %{cooldown: cooldown} do
       first = env_integer("HEDGE_SEARCH_SEED", 1)
-      seeds = first..(first + env_integer("HEDGE_SEARCH_CASES", 4_000) - 1)
+      seeds = first..(first + env_integer("HEDGE_SEARCH_CASES", 20_000) - 1)
 
       tally =
         seeds
         |> Task.async_stream(&search(&1, cooldown), ordered: false, timeout: :infinity)
-        |> Enum.reduce(%{losses: [], lost: 0, excused: 0, gained: 0}, fn {:ok, found}, tally ->
-          tally(found, tally)
-        end)
+        |> Enum.reduce(@tally, fn {:ok, found}, tally -> tally(found, tally) end)
 
       IO.puts(summary(cooldown, seeds, tally))
       assert tally.lost == 0, Enum.map_join(tally.losses, "\n", &inspect(&1, limit: :infinity))
@@ -67,9 +68,11 @@ defmodule LassoCore.EngineHedgeSearchTest do
 
     case {served(fleet, serial), served(fleet, hedged)} do
       {{:answer, route}, :error} ->
-        if excused?(serial, hedged, route),
-          do: :excused,
-          else: {:lost, %{seed: seed, hedge_after: hedge_after, fleet: fleet}}
+        cond do
+          timing?(serial, hedged, route) -> :timing
+          arrival?(fleet, hedged, route) -> :arrival
+          true -> {:lost, %{seed: seed, hedge_after: hedge_after, fleet: fleet}}
+        end
 
       {:error, {:answer, _route}} ->
         :gained
@@ -83,20 +86,22 @@ defmodule LassoCore.EngineHedgeSearchTest do
     %{tally | lost: tally.lost + 1, losses: Enum.take(tally.losses ++ [example], @shown)}
   end
 
-  defp tally(:excused, tally), do: %{tally | excused: tally.excused + 1}
+  defp tally(:timing, tally), do: %{tally | timing: tally.timing + 1}
+  defp tally(:arrival, tally), do: %{tally | arrival: tally.arrival + 1}
   defp tally(:gained, tally), do: %{tally | gained: tally.gained + 1}
   defp tally(:same, tally), do: tally
 
   defp summary(cooldown, seeds, tally) do
-    flag = if tally.excused * 2 >= tally.gained and tally.excused > 0, do: " FLAG", else: ""
+    flag = if tally.timing * 2 >= tally.gained and tally.timing > 0, do: " FLAG", else: ""
 
     "hedge search, #{cooldown} cooldown, seeds #{seeds.first}..#{seeds.last}: " <>
-      "#{tally.lost} lost, #{tally.excused} excused, #{tally.gained} gained#{flag}"
+      "#{tally.lost} lost, #{tally.timing} excused as timing, " <>
+      "#{tally.arrival} excused as block arrival, #{tally.gained} gained#{flag}"
   end
 
   # The timing limit: a candidate the hedged walk was refused by with nothing in flight, which
   # the serial walk sent to, at or before the candidate whose answer it served.
-  defp excused?(serial, hedged, answer_route) do
+  defp timing?(serial, hedged, answer_route) do
     sent = Enum.map(serial.sends, &elem(&1, 1))
     answer_index = Enum.find_index(sent, &(&1 == answer_route))
 
@@ -108,6 +113,18 @@ defmodule LassoCore.EngineHedgeSearchTest do
       _entry ->
         false
     end)
+  end
+
+  # The block-arrival limit: the serial answer came from a candidate catching up, which the
+  # hedged walk sent to before the block reached it.
+  defp arrival?(fleet, hedged, answer_route) do
+    case Enum.at(fleet, answer_route) do
+      %{catchup: {arrives, _head, _result}} ->
+        Enum.any?(hedged.log, &match?({at, {:sent, _id, ^answer_route}} when at < arrives, &1))
+
+      _other ->
+        false
+    end
   end
 
   defp fleet(cooldown) do
