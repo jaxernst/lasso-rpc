@@ -334,12 +334,12 @@ defmodule Lasso.Integration.WebSocketReconnectionTest do
       dropped_at = System.monotonic_time(:millisecond)
       TestSupport.MockWSClient.disconnect(:sys.get_state(pid).connection, :connection_lost)
 
-      {:ok, _, _} = TelemetrySync.await_event(skipped_collector, timeout: 2_000)
-      {:ok, _, _} = TelemetrySync.await_event(conn_collector, timeout: 5_000)
+      {:ok, _, _} = TelemetrySync.await_event(conn_collector, timeout: 20_000)
 
-      # The 200 ms cooldown and a few short backoffs; holding the reconnect for 10 to 15 s
-      # because the circuit was open at the drop would miss this by far.
+      # The 200 ms cooldown and a few short backoffs. The await outlasts a 10 to 15 s hold, so a
+      # reconnect held because the circuit was open at the drop fails here.
       assert System.monotonic_time(:millisecond) - dropped_at < 3_000
+      {:ok, _, _} = TelemetrySync.await_event(skipped_collector, timeout: 1_000)
 
       cleanup_connection(endpoint)
     end
