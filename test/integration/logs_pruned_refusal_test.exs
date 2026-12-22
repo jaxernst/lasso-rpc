@@ -330,8 +330,11 @@ defmodule Lasso.LogsPrunedRefusalTest do
 
     response = rpc(chain, "eth_getLogs", @old_logs)
 
-    assert %{"error" => %{"data" => %{"reason" => "deadline_exhausted"}}} = response,
+    assert %{"error" => %{"code" => -32_007, "message" => "Request timeout"}} = response,
            inspect(response)
+
+    assert %{"category" => "deadline_expired"} =
+             List.last(response["lasso_meta"]["attempted_channels"])
 
     assert drain_calls() == [refusing, archive]
   end

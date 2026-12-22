@@ -571,7 +571,7 @@ configured under that provider id is skipped. With the head reference lapsed,
 `before_reference?` is false, nothing is excluded and the read stops at three sends.
 Learned historical depth defers refusing providers without removing them, so an old read no
 provider can serve costs one send per refusing provider on every read, not three. A read whose
-refusals are slow can run out its deadline before its candidates and answer `deadline_exhausted`
+refusals are slow can run out its deadline before its candidates and answer a deadline error
 rather than the last refusal.
 
 **Error choice and settlement.** Settlement is first-accepted: the first success finishes
