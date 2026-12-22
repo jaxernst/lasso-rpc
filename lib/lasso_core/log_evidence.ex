@@ -25,6 +25,22 @@ defmodule LassoCore.LogEvidence do
   @quick_ms 300
   @speed_ttl_us 300_000_000
 
+  # The upstream's own doing: an error answer, an unreadable one, a header for another block,
+  # or evidence that does not hash to what it claims. A format Lasso cannot read fails on every
+  # source and is not one source's fault.
+  @source_faults [
+    :evidence_error,
+    :unreadable_evidence,
+    :evidence_mismatch,
+    :malformed_header,
+    :header_hash_missing,
+    :header_hash_mismatch,
+    :malformed_receipts,
+    :receipts_root_mismatch
+  ]
+  # Lasso's own refusal of the read, or a crash of the process reading it.
+  @local [:evidence_busy, :evidence_failed]
+
   @type selector :: {:hash, <<_::256>>} | {:number, non_neg_integer()}
   @type evidence ::
           {:verified, LogProof.block()}
@@ -97,6 +113,16 @@ defmodule LassoCore.LogEvidence do
     :lists.map(fn {id, _ms} -> id end, quick ++ unknown ++ rest)
   end
 
+  @doc """
+  Whether a fetch over these routes, timed as for `source_order/3`, may read a second one: not
+  when every route's last read failed within five minutes, as on a chain whose evidence no
+  source can prove, where a second route would cost two more reads for the same failure.
+  """
+  @spec spare?([{term(), {non_neg_integer() | :failed, integer()} | nil}], integer()) ::
+          boolean()
+  def spare?(routes, now_us),
+    do: :lists.any(fn {_id, last} -> recent(last, now_us) != :failed end, routes)
+
   defp in_tier(routes, answering, tier),
     do: :lists.filter(fn route -> tier(route, answering) == tier end, routes)
 
@@ -114,16 +140,19 @@ defmodule LassoCore.LogEvidence do
   defp rank(ms), do: {0, ms || 0}
 
   @doc """
-  The time worth keeping for a route's evidence read: a whole block's, or, for a header alone or
-  a read that ran out of time or did not verify, only one that already shows the route slow,
-  since receipts are the slow part. A read the upstream refused or could not answer is kept as
-  `:failed`.
+  What a route's evidence read leaves on record, given how it ended, whether the route read
+  receipts, and the time it took: a whole block's time; `:failed` when the upstream answered
+  with an error, something unreadable, or evidence that does not verify; nothing when Lasso
+  itself refused or lost the read; otherwise, for a header alone or a route out of time, only a
+  time that already shows the route slow, since receipts are the slow part.
   """
-  @spec speed(:block | :partial | :failed, non_neg_integer()) :: non_neg_integer() | :failed | nil
-  def speed(:failed, _ms), do: :failed
-  def speed(:block, ms), do: ms
-  def speed(:partial, ms) when ms > @quick_ms, do: ms
-  def speed(:partial, _ms), do: nil
+  @spec speed(evidence() | {:header, term()}, boolean(), non_neg_integer()) ::
+          non_neg_integer() | :failed | nil
+  def speed({:verified, _block}, true, ms), do: ms
+  def speed({:unverified, reason}, _receipts, _ms) when reason in @source_faults, do: :failed
+  def speed({:unverified, reason}, _receipts, _ms) when reason in @local, do: nil
+  def speed(_partial, _receipts, ms) when ms > @quick_ms, do: ms
+  def speed(_partial, _receipts, _ms), do: nil
 
   @doc "Whether every requested block has evidence or a reason it has none."
   @spec settled?([selector()], %{optional(selector()) => evidence()}) :: boolean()

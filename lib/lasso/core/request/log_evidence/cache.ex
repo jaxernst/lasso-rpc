@@ -84,11 +84,14 @@ defmodule Lasso.RPC.LogEvidence.Cache do
 
   def put_block(_chain_id, _evidence, _source), do: :ok
 
+  # The header is decoded only when the block is missing.
   defp by_hash(chain_id, hash) do
-    case {lookup({chain_id, :block, hash}), lookup({chain_id, :header, hash})} do
-      {{:ok, {source, block}}, _header} -> {:verified, block, source}
-      {:none, {:ok, {source, header}}} -> {:header, header, source}
-      {:none, :none} -> nil
+    with :none <- lookup({chain_id, :block, hash}),
+         {:ok, {source, header}} <- lookup({chain_id, :header, hash}) do
+      {:header, header, source}
+    else
+      {:ok, {source, block}} -> {:verified, block, source}
+      :none -> nil
     end
   end
 

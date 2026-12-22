@@ -7,12 +7,14 @@ defmodule Lasso.RPC.LogEvidence do
   When the request sends its first logs attempt, each covered block not cached gets one fetch,
   joined by other requests while younger than `wait_ms/0`. It reads the header, then the
   receipts when a waiting filter's bloom admits the block, unless the node holds the block under
-  that hash. Reads are system reads outside the send budget, on routes a system selection of the
-  profile's routes for `eth_getBlockReceipts` returns under the request's transport and
-  exclusions, or, for a request pinned to a provider, its own next candidates; never on a route
-  with a declared request budget or a refusal of an evidence method. Other upstream instances
+  that hash. Reads are system reads outside the send budget, on routes a system selection
+  returns from the profile's routes for all three evidence methods, in the request's admitted
+  scope and under its exclusions, over HTTP unless the request pins a transport, or, for a
+  request pinned to a provider, its own next candidates; never on a route with a declared
+  request budget or a refusal of an evidence method. Other upstream instances
   that were recently quick go first, then those not yet timed, then the rest by their last time,
-  and last a route whose read failed, as `LassoCore.LogEvidence.source_order/3` decides. One
+  and last a route whose upstream failed the read, as `LassoCore.LogEvidence.source_order/3`
+  decides; when every route's last read failed, no second route is read. One
   route's reads get at most 2 s in total, and the time they took is kept per profile and
   instance. When they fail or their evidence does not verify, the fetch reads one more route,
   except for a numbered block above the known head, so a poll for a block that does not exist
@@ -33,11 +35,12 @@ defmodule Lasso.RPC.LogEvidence do
 
   require Logger
 
+  alias Lasso.Config.ConfigStore
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.RPC.{ChainState, Channel, LogProof, RequestContext, RequestOptions}
   alias Lasso.RPC.LogEvidence.Cache
-  alias Lasso.RPC.ProviderKnowledge.Effects
+  alias Lasso.RPC.ProviderKnowledge.{Effects, Evidence}
   alias Lasso.RPC.Providers.AdapterFilter
   alias Lasso.RPC.RequestPipeline
   alias Lasso.RPC.Response.{Capacity, Success}
@@ -49,7 +52,6 @@ defmodule Lasso.RPC.LogEvidence do
   @table :lasso_log_evidence
   @wait_ms 500
   @route_ms 2_000
-  @failed [:evidence_error, :evidence_failed, :unreadable_evidence]
   @delivery_reserve_us 50_000
   @max_fetches 32
   @lookahead 3
@@ -112,14 +114,19 @@ defmodule Lasso.RPC.LogEvidence do
 
   def start(plan, _walk), do: plan
 
-  # Evidence comes from the profile's own routes for receipts, under the request's transport and
-  # exclusions, so an upstream that serves no logs can still check them. A pinned request keeps
-  # its own candidates, so it reads only what its pin allows.
+  # Evidence comes from the profile's own routes for every evidence method, in the scope the
+  # request was admitted with and under its exclusions, so an upstream that serves no logs can
+  # still check them. Reads go over HTTP unless the request pins a transport, and a ranked
+  # strategy orders them as load balancing does, since source speed decides the order. A pinned
+  # request keeps its own candidates, so it reads only what its pin allows.
   defp evidence_routes(%{opts: %RequestOptions{provider_override: nil} = opts} = ctx, _rest) do
-    {:select, ctx.routing_profile || opts.profile,
+    profile = ctx.routing_profile || opts.profile
+    admission = opts.profile_admission || ConfigStore.profile_admission(profile)
+
+    {:select, profile, admission,
      [
-       strategy: opts.strategy,
-       transport: opts.transport || :both,
+       strategy: if(opts.strategy == :priority, do: :priority, else: :load_balanced),
+       transport: opts.transport || :http,
        exclude: opts.exclude_providers
      ]}
   end
@@ -351,7 +358,8 @@ defmodule Lasso.RPC.LogEvidence do
     }
 
     until_us = now_us() + @wait_ms * 1_000
-    routes = by_speed(scope, routes(channel, rest, scope, selector, until_us), channel)
+    {routes, spare?} = by_speed(scope, routes(channel, rest, scope, selector, until_us), channel)
+    spares = if spare?, do: spares, else: 0
 
     case routes do
       [route | spare] -> collect(use_route(%{fetch | spare: Enum.take(spare, spares)}, route))
@@ -405,19 +413,11 @@ defmodule Lasso.RPC.LogEvidence do
     finish(fetch, evidence)
   end
 
-  # How long the route took orders later fetches in the scope. A header alone, a block the node
-  # already held, a proof that failed or a route out of time can only show it slow; an error
-  # answer puts the route after every other until its entry expires.
+  # How the route's reads ended orders later fetches in the scope, as
+  # `LassoCore.LogEvidence.speed/3` decides.
   defp time_route(%{receipts: receipts} = fetch, evidence) do
     ms = div(now_us() - fetch.until_us, 1_000) + @route_ms
-
-    speed =
-      case evidence do
-        {:verified, _block} when receipts -> LogEvidence.speed(:block, ms)
-        {:unverified, reason} when reason in @failed -> LogEvidence.speed(:failed, ms)
-        _partial -> LogEvidence.speed(:partial, ms)
-      end
-
+    speed = LogEvidence.speed(evidence, receipts, ms)
     key = {fetch.scope, :speed, fetch.route.instance_id}
     if speed, do: :ets.insert(@table, {key, speed, now_us()})
   rescue
@@ -425,7 +425,7 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   # Independent routes recently quick or not yet timed come first, as `LogEvidence.source_order/3`
-  # decides from each route's last time in the scope.
+  # decides from each route's last time in the scope, with whether a spare is worth reading.
   defp by_speed(scope, routes, answering) do
     timed =
       for route <- routes do
@@ -437,10 +437,13 @@ defmodule Lasso.RPC.LogEvidence do
         end
       end
 
-    order = LogEvidence.source_order(timed, answering.instance_id, now_us())
-    for id <- order, route <- routes, route.instance_id == id, do: route
+    now_us = now_us()
+    order = LogEvidence.source_order(timed, answering.instance_id, now_us)
+
+    {for(id <- order, route <- routes, route.instance_id == id, do: route),
+     LogEvidence.spare?(timed, now_us)}
   rescue
-    ArgumentError -> routes
+    ArgumentError -> {routes, true}
   end
 
   # A block the node already holds under the verified header's hash needs no receipts read; it
@@ -560,14 +563,24 @@ defmodule Lasso.RPC.LogEvidence do
           _unreadable -> {:error, :unreadable_evidence}
         end
 
-      {:error, error, _ctx} ->
+      {:error, error, ctx} ->
         Capacity.release(error, :log_evidence)
-        {:error, :evidence_error}
+        {:error, error_reason(error, ctx)}
 
       _other ->
         {:error, :evidence_error}
     end
   end
+
+  # Only a read the upstream received and answered or failed counts against it: Lasso's own
+  # capacity or byte budget, or a read that never left the node, does not.
+  defp error_reason(%{category: :local_capacity_rejection}, _ctx), do: :evidence_busy
+
+  defp error_reason(_error, %{terminal_attempt_fact: fact}) when not is_nil(fact) do
+    if Evidence.dispatched?(fact), do: :evidence_error, else: :evidence_busy
+  end
+
+  defp error_reason(_error, _ctx), do: :evidence_busy
 
   defp evidence_call(:header, {:hash, hash}), do: {"eth_getBlockByHash", [hex(hash), false]}
   defp evidence_call(:header, {:number, n}), do: {"eth_getBlockByNumber", [hex(n), false]}
@@ -718,26 +731,47 @@ defmodule Lasso.RPC.LogEvidence do
   # request's next candidates. The attempt's own route comes last here, and may also appear on
   # another transport; `by_speed/3` decides the order they are read in.
   defp routes(channel, rest, scope, selector, until_us) do
-    rest
-    |> candidates(scope, selector, until_us)
+    {others, answering} = candidates(rest, channel, scope, selector, until_us)
+
+    others
     |> Enum.reject(&(&1.instance_id == channel.instance_id))
-    |> Kernel.++([channel])
+    |> Kernel.++(answering)
     |> Enum.filter(&usable?/1)
     |> Enum.uniq_by(& &1.instance_id)
   end
 
-  defp candidates({:select, profile, opts}, {chain_id, _profile}, selector, until_us) do
+  # One capture narrowed to the providers every evidence method's route allows; the answering
+  # route is read only when that capture still holds its instance.
+  defp candidates({:select, profile, admission, opts}, channel, {chain_id, _}, selector, until_us) do
     {method, params} = evidence_call(:receipts, selector)
+    capture = profile |> Selection.capture(chain_id, admission) |> Selection.route_all(@methods)
 
-    Selection.select_channels(
-      profile,
-      chain_id,
-      method,
-      opts ++ [request_origin: :system, params: params, deadline_us: until_us]
-    )
+    selected =
+      Selection.select_channels(
+        profile,
+        chain_id,
+        method,
+        opts ++
+          [
+            captured_selection: capture,
+            request_origin: :system,
+            params: params,
+            deadline_us: until_us
+          ]
+      )
+
+    {selected, routed(capture, channel)}
   end
 
-  defp candidates(rest, _scope, _selector, until_us), do: peek(rest, until_us, @lookahead, [])
+  defp candidates(rest, channel, _scope, _selector, until_us),
+    do: {peek(rest, until_us, @lookahead, []), [channel]}
+
+  defp routed(capture, %Channel{provider_id: id, instance_id: instance} = channel) do
+    case Selection.provider(capture, id) do
+      {:ok, _snapshot, %{instance_id: ^instance}, _config} -> [channel]
+      _other -> []
+    end
+  end
 
   defp peek(_source, _until_us, 0, acc), do: Enum.reverse(acc)
 

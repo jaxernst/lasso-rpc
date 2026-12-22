@@ -513,28 +513,29 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     add_upstreams(
       chain,
-      [{"a", pair_logs(), evidence}, {"b", pair_logs(), refusing}, {"c", pair_logs(), evidence}],
+      [{"a", pair_logs(), evidence}, {"b", pair_logs(), refusing}],
       pair_head()
     )
 
     assert get_block_logs(chain, first)["result"] == first["logs"]
-    assert_verdict(:matched, :independent)
+    assert_verdict(:matched, :same_source)
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
              {"b", "eth_getBlockByNumber"} => 1,
              {"b", "eth_getBlockReceipts"} => 1,
-             {"c", "eth_getBlockByNumber"} => 1,
-             {"c", "eth_getBlockReceipts"} => 1
+             {"a", "eth_getBlockByNumber"} => 1,
+             {"a", "eth_getBlockReceipts"} => 1
            }
 
+    # Untimed, b would come first again; its failure puts it after the answering route.
     assert get_block_logs(chain, second)["result"] == second["logs"]
-    assert_verdict(:matched, :independent)
+    assert_verdict(:matched, :same_source)
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
-             {"c", "eth_getBlockByNumber"} => 1,
-             {"c", "eth_getBlockReceipts"} => 1
+             {"a", "eth_getBlockByNumber"} => 1,
+             {"a", "eth_getBlockReceipts"} => 1
            }
   end
 
@@ -550,6 +551,48 @@ defmodule Lasso.Integration.LogEvidenceTest do
              {"a", "eth_getLogs"} => 1,
              {"b", "eth_getBlockByNumber"} => 1,
              {"b", "eth_getBlockReceipts"} => 1
+           }
+  end
+
+  test "a provider the request excludes is never read for evidence", %{chain: chain} do
+    no_logs = %{capabilities: %{unsupported_methods: ["eth_getLogs"]}}
+    add_upstreams(chain, [{"a", expected(), block()}, {"b", expected(), block(), no_logs}])
+    number = block()["header"]["number"]
+    filter = %{"address" => @wanted, "fromBlock" => number, "toBlock" => number}
+
+    opts = %Lasso.RPC.RequestOptions{
+      timeout_ms: 5_000,
+      strategy: :priority,
+      exclude_providers: ["b"]
+    }
+
+    assert {:ok, _response, _ctx} =
+             Lasso.RPC.RequestPipeline.execute_via_channels(chain, "eth_getLogs", [filter], opts)
+
+    assert_verdict(:matched, :same_source)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"a", "eth_getBlockByNumber"} => 1,
+             {"a", "eth_getBlockReceipts"} => 1
+           }
+  end
+
+  test "a provider the profile does not route header reads to is never read for evidence", %{
+    chain: chain
+  } do
+    no_logs = %{capabilities: %{unsupported_methods: ["eth_getLogs"]}}
+    add_upstreams(chain, [{"a", expected(), block()}, {"b", expected(), block(), no_logs}])
+    route(chain, %{"eth_getBlockByNumber" => %{"only" => ["a"]}})
+
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == expected()
+    assert_verdict(:matched, :same_source)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"a", "eth_getBlockByNumber"} => 1,
+             {"a", "eth_getBlockReceipts"} => 1
            }
   end
 
@@ -661,10 +704,11 @@ defmodule Lasso.Integration.LogEvidenceTest do
       assert %{"result" => []} = get_logs(chain, %{"address" => @absent})
     end
 
+    # Once both routes have failed, a fetch reads one route and no spare.
     assert calls() == %{
              {"a", "eth_getLogs"} => 8,
              {"b", "eth_getBlockByNumber"} => 8,
-             {"a", "eth_getBlockByNumber"} => 8
+             {"a", "eth_getBlockByNumber"} => 1
            }
   end
 
@@ -1413,6 +1457,22 @@ defmodule Lasso.Integration.LogEvidenceTest do
                  validate: false
                )
     end
+  end
+
+  defp route(chain, routes) do
+    {:ok, config} = Lasso.Config.ConfigStore.get_chain("public", chain)
+
+    :ok =
+      ChainHelper.put_chain(
+        "public",
+        chain,
+        Map.merge(Map.from_struct(config), %{
+          providers: Enum.map(config.providers, &Map.from_struct/1),
+          routes: routes
+        })
+      )
+
+    Providers.Catalog.build_from_config()
   end
 
   defp get_logs(chain, filter, path \\ nil, range? \\ true) do

@@ -268,12 +268,48 @@ defmodule LassoCore.LogEvidenceTest do
     end
   end
 
-  test "speed/2 keeps a block's time, a partial read's only when it is slow, and a failure" do
-    assert LogEvidence.speed(:block, 20) == 20
-    assert LogEvidence.speed(:block, 700) == 700
-    assert LogEvidence.speed(:partial, 20) == nil
-    assert LogEvidence.speed(:partial, 700) == 700
-    assert LogEvidence.speed(:failed, 20) == :failed
+  describe "speed/3" do
+    for {label, evidence, receipts, ms, expected} <- [
+          {"a whole block's time", {:verified, %{}}, true, 20, 20},
+          {"a slow whole block's time", {:verified, %{}}, true, 700, 700},
+          {"no time for a quick header alone", {:header, %{}}, false, 20, nil},
+          {"a slow header's time", {:header, %{}}, false, 700, 700},
+          {"no time for a held block read quickly", {:verified, %{}}, false, 20, nil},
+          {"no time for a quick route out of time", {:unverified, :evidence_late}, false, 20,
+           nil},
+          {"no time for a quick null", {:unverified, :evidence_unavailable}, false, 20, nil},
+          {"a failure for an error answer", {:unverified, :evidence_error}, true, 20, :failed},
+          {"a failure for an unreadable answer", {:unverified, :unreadable_evidence}, false, 20,
+           :failed},
+          {"a failure for a header of another block", {:unverified, :evidence_mismatch}, false,
+           20, :failed},
+          {"a failure for a header that does not hash to itself",
+           {:unverified, :header_hash_mismatch}, false, 20, :failed},
+          {"a failure for receipts that do not rebuild the root",
+           {:unverified, :receipts_root_mismatch}, true, 20, :failed},
+          {"nothing for a local refusal, however slow", {:unverified, :evidence_busy}, true,
+           1_900, nil},
+          {"nothing for a crashed read", {:unverified, :evidence_failed}, true, 1_900, nil},
+          {"no failure for a format Lasso cannot read", {:unverified, :unknown_receipt_type},
+           true, 20, nil}
+        ] do
+      test "keeps #{label}" do
+        assert LogEvidence.speed(
+                 unquote(Macro.escape(evidence)),
+                 unquote(receipts),
+                 unquote(ms)
+               ) == unquote(expected)
+      end
+    end
+  end
+
+  test "spare?/2 reads a second route unless every route's last read failed" do
+    now = 1_000_000_000
+    stale = now - 300_000_001
+    assert LogEvidence.spare?([{"b", {:failed, now}}, {"a", nil}], now)
+    assert LogEvidence.spare?([{"b", {:failed, now}}, {"a", {:failed, stale}}], now)
+    assert LogEvidence.spare?([{"b", {:failed, now}}, {"a", {700, now}}], now)
+    refute LogEvidence.spare?([{"b", {:failed, now}}, {"a", {:failed, now}}], now)
   end
 
   test "settled?/2 waits for every requested block", ctx do
