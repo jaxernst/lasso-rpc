@@ -146,6 +146,7 @@ defmodule LassoCore.LogEvidence do
 
   defp dispute({:unverified, :different_block}, evidence, number, {_filter, rows, head}) do
     hash = evidence_hash(evidence)
+
     if hash != nil and settled_height?(number, head) and names_other?(rows, number, hash),
       do: hash
   end

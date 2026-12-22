@@ -293,7 +293,7 @@ defmodule Lasso.RPC.LogEvidence do
 
     if :ets.insert_new(@table, claim) do
       try do
-        run(scope, selector, subscriber, candidates, spares)
+        run(claim, subscriber, candidates, spares)
       after
         :ets.delete_object(@table, claim)
       end
@@ -311,8 +311,11 @@ defmodule Lasso.RPC.LogEvidence do
     release_fetch()
   end
 
-  defp run(scope, selector, subscriber, {channel, rest}, spares) do
+  defp run({{scope, :claim, selector}, _pid, _started_us} = claim, subscriber, candidates, spares) do
+    {channel, rest} = candidates
+
     fetch = %{
+      claim: claim,
       scope: scope,
       chain_id: elem(scope, 0),
       selector: selector,
@@ -378,7 +381,6 @@ defmodule Lasso.RPC.LogEvidence do
     with {:verified, header} <- LogProof.verify_header(json),
          true <- LogEvidence.names?(fetch.selector, header) do
       Cache.put_header(fetch.scope, fetch.selector, header, fetch.route.instance_id)
-      deliver(fetch.subscribers, fetch.selector, {:header, header}, fetch.route.instance_id)
       fetch = %{fetch | header: {header, json}}
 
       case Cache.get(fetch.scope, {:hash, header.hash}) do
@@ -387,7 +389,13 @@ defmodule Lasso.RPC.LogEvidence do
 
         _header ->
           fetch = maybe_receipts(fetch, fetch.subscribers, header)
-          if fetch.receipts, do: {:continue, fetch}, else: {:done, fetch, nil}
+
+          if fetch.receipts do
+            deliver(fetch.subscribers, fetch.selector, {:header, header}, fetch.route.instance_id)
+            {:continue, fetch}
+          else
+            {:done, fetch, {:header, header}}
+          end
       end
     else
       false -> {:done, fetch, {:unverified, :evidence_mismatch}}
@@ -428,29 +436,21 @@ defmodule Lasso.RPC.LogEvidence do
     :ok
   end
 
-  # The final evidence reaches every subscriber, including one whose join is still queued. A
-  # fetch that ended on a header alone gives a late joiner that header.
+  # The claim goes before the evidence does, so a request that needs more than a bare header
+  # starts its own fetch instead of joining one that is ending. The evidence reaches every
+  # subscriber, including one whose join is still queued.
   defp finish(fetch, evidence) do
     stop_reads(fetch)
+    :ets.delete_object(@table, fetch.claim)
     source = fetch.route && fetch.route.instance_id
-    if evidence, do: deliver(fetch.subscribers, fetch.selector, evidence, source)
-
-    late =
-      case {evidence, fetch.header} do
-        {nil, {header, _json}} -> {:header, header}
-        _final -> evidence
-      end
-
-    late_joins(fetch.selector, late, source)
+    deliver(queued_joins(fetch.subscribers), fetch.selector, evidence, source)
   end
 
-  defp late_joins(selector, evidence, source) do
+  defp queued_joins(subscribers) do
     receive do
-      {:join, subscriber} ->
-        if evidence, do: deliver([subscriber], selector, evidence, source)
-        late_joins(selector, evidence, source)
+      {:join, subscriber} -> queued_joins([subscriber | subscribers])
     after
-      0 -> :ok
+      0 -> subscribers
     end
   end
 
@@ -515,7 +515,9 @@ defmodule Lasso.RPC.LogEvidence do
       plan
     else
       receive do
-        {^alias, _, _, _} = message -> await(take(plan, message), until_us)
+        {^alias, _, _, _} = message ->
+          await(take(plan, message), until_us)
+
         {:DOWN, ref, _, _, _} = ended when is_map_key(owners, ref) ->
           await(take(plan, ended), until_us)
       after

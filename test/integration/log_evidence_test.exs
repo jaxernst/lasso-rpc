@@ -252,6 +252,24 @@ defmodule Lasso.Integration.LogEvidenceTest do
            }
   end
 
+  test "a row invented in an uncached block whose bloom excludes the filter is refused", %{
+    chain: chain
+  } do
+    invented = [Map.put(hd(expected()), "address", @absent)]
+    add_upstreams(chain, [{"a", invented, block()}, {"b", [], block()}])
+
+    assert %{"result" => []} = get_logs(chain, %{"address" => @absent})
+    assert_verdict({:contradicted, :extra}, :independent)
+    assert_verdict(:matched, :same_source)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 2,
+             {"b", "eth_getBlockReceipts"} => 1
+           }
+  end
+
   test "one evidence source on another fork never convicts an honest empty answer", %{
     chain: chain
   } do
