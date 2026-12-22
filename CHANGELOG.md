@@ -56,6 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- When a connected provider stops sending `newHeads`, the subscription moves to another eligible provider and replays the missed heads. Before, Lasso resubscribed on the provider that had stopped, so clients stayed behind until it recovered. With no other eligible provider it still resubscribes on the same one. Set `new_heads_timeout_ms` low on fast chains, because heads missed during the timeout count against the replay allowance.
 - Lasso keeps an idle client connection open for 65 seconds instead of 5. Node's `http` agent, axios and ethers hold idle sockets for 5 seconds too, so a request could land as Lasso closed the connection and fail with `socket hang up`. On shutdown Lasso now drains connections for up to 20 seconds instead of 30, so it can stop cleanly inside a 30-second container grace period.
 - A WebSocket batch whose owner exits after the batch settles but before the socket adopts its reply bytes still answers each item with the bounded `-32000` owner error, but each item's Outcome now keeps `served_provider`, `attempts` and `upstream_kind`, and the reply callback is no longer called a second time for each item.
 - `GET /api/metrics/:chain` lists every configured provider in `providers`, including one with no retained call, with its current circuit states, `head_lag` and `blocks_behind`. A removed provider is no longer listed there, though the chain totals still count its retained calls.

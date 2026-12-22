@@ -1556,7 +1556,8 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
          pool_key,
          :subscription_stale
        ) do
-    dispatch_failover(state, pool_key, provider_id, provider_id)
+    replacement = pick_next_provider(state, pool_key, provider_id) || provider_id
+    dispatch_failover(state, pool_key, provider_id, replacement)
   end
 
   defp handle_subscription_invalidation(state, provider_id, _instance_id, pool_key, reason) do
