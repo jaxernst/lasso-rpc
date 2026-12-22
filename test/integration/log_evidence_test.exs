@@ -1066,10 +1066,10 @@ defmodule Lasso.Integration.LogEvidenceTest do
              {"a", "eth_getBlockReceipts"} => 1
            }
 
-    # b's last read failed, so its header is not asked for a's own block.
+    # a's own block stands once b's header names it too.
     assert %{"result" => ^result} = get_logs(chain, %{"address" => @wanted})
     assert_verdict(:matched, :same_source)
-    assert calls() == %{{"a", "eth_getLogs"} => 1}
+    assert calls() == %{{"a", "eth_getLogs"} => 1, {"b", "eth_getBlockByNumber"} => 1}
   end
 
   test "a remembered block another route's header named is not asked about again soon", %{
@@ -1092,11 +1092,17 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert calls() == %{{"a", "eth_getLogs"} => 1}
   end
 
-  for {label, slow?} <- [{"fails", false}, {"is slow", true}] do
-    test "a second route whose header read #{label} is not asked on the next request", %{
+  for label <- ["answers null", "fails", "is slow"] do
+    test "a second route whose header #{label} is asked once over three requests", %{
       chain: chain
     } do
-      evidence = if unquote(slow?), do: {:slow, 1_500, block()}, else: :error
+      evidence =
+        case unquote(label) do
+          "answers null" -> :null
+          "fails" -> :error
+          "is slow" -> {:slow, 1_500, block()}
+        end
+
       add_upstreams(chain, [{"a", expected(), block()}, {"b", expected(), evidence}])
       read = &get_logs(chain, %{"address" => @wanted}, &1)
 
@@ -1104,7 +1110,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
       assert_verdict(:matched, :same_source)
       calls()
 
-      # b's header errs or misses the wait, so the match stands and b counts as failed.
+      # b gives no header within the wait, so the match stands and the height remembers it.
       {elapsed_us, response} = :timer.tc(fn -> read.(nil) end)
       assert %{"result" => ^result} = response
       assert_verdict(:matched, :same_source)
@@ -1117,6 +1123,35 @@ defmodule Lasso.Integration.LogEvidenceTest do
       assert elapsed_us < div(Lasso.RPC.LogEvidence.wait_ms(), 2) * 1_000
       assert calls() == %{{"a", "eth_getLogs"} => 1}
     end
+  end
+
+  test "a liar's planted block is held again without another header read", %{chain: chain} do
+    add_upstreams(chain, [
+      {"x", forged_rows(), invented(:absent_log)},
+      {"a", :server_error, block()}
+    ])
+
+    read = &get_logs(chain, %{"address" => @absent}, &1)
+
+    assert %{"result" => forged} = read.("/rpc/provider/x/#{chain}")
+    assert forged == forged_rows()
+    assert_verdict(:matched, :same_source)
+    calls()
+
+    # x answers on the block it planted, a's header names another, and a cannot answer the logs,
+    # so x's answer is held and served unverified; the next request takes the remembered dispute.
+    assert %{"result" => ^forged} = read.(nil)
+    assert_verdict({:unverified, :sources_disagree}, :same_source)
+
+    assert calls() == %{
+             {"x", "eth_getLogs"} => 1,
+             {"a", "eth_getBlockByNumber"} => 1,
+             {"a", "eth_getLogs"} => 1
+           }
+
+    assert %{"result" => ^forged} = read.(nil)
+    assert_verdict({:unverified, :sources_disagree}, :same_source)
+    assert calls() == %{{"x", "eth_getLogs"} => 1, {"a", "eth_getLogs"} => 1}
   end
 
   test "evidence the first source cannot give is read from a second", %{chain: chain} do

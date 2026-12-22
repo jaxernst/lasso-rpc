@@ -875,36 +875,24 @@ defmodule Lasso.RPC.LogEvidence do
           Map.get(plan.sources, selector) == channel.instance_id,
           {kind, %{hash: hash}} when kind in [:verified, :ruled_out] <-
             [Map.get(plan.results, selector)],
-          not LogEvidence.vouched?(Cache.vouched(plan.scope, selector), hash, now_us()),
           do: {selector, hash}
 
-    disputed? = fn block -> vouch(plan, block, channel, until_us) == :other end
-
+    disputed? = &(vouch(plan, &1, channel, until_us) == :other)
     if Enum.any?(own, disputed?), do: {:unverified, :sources_disagree}, else: :matched
   end
 
   defp vouched(verdict, _plan, _channel, _until_us), do: verdict
 
-  # The header comes from the quickest other route whose last read did not fail, in a free fetch
-  # slot. An error counts as the route's failed read, as does a late header when the read had at
-  # least half the wait, so that a short remaining wait never marks a route failed.
+  # One header per profile, height and hash every five seconds: the request that asks records
+  # `:none` before it reads and the outcome after, and every other request takes what is recorded.
+  # A request with no wait left asks nothing and records nothing.
   defp vouch(plan, {selector, hash} = block, channel, until_us) do
-    with %Channel{} = route <- other_route(plan, block, channel, until_us),
-         true <- until_us > now_us(),
-         key = {plan.scope, :speed, route.instance_id},
-         true <- LogEvidence.spare?([{route.instance_id, last(key)}], now_us()),
-         true <- claim_fetch() do
-      full? = until_us - now_us() >= @wait_ms * 500
-      read = try(do: header_at(route, plan, selector, until_us), after: release_fetch())
-      outcome = named(read, block)
-      if outcome == :same, do: Cache.put_vouched(plan.scope, selector, hash, now_us())
-
-      if outcome == :failed and (full? or read != {:error, :evidence_late}),
-        do: :ets.insert(@table, {key, :failed, now_us()})
-
+    with true <- until_us > now_us(),
+         nil <- LogEvidence.vouched(Cache.vouched(plan.scope, selector), hash, now_us()) do
+      Cache.put_vouched(plan.scope, selector, {hash, :none, now_us()})
+      outcome = compare(plan, block, other_route(plan, block, channel, until_us), until_us)
+      Cache.put_vouched(plan.scope, selector, {hash, outcome, now_us()})
       outcome
-    else
-      _skipped -> :none
     end
   end
 
@@ -918,34 +906,17 @@ defmodule Lasso.RPC.LogEvidence do
     end
   end
 
-  defp compare(plan, {selector, _hash} = block, route, until_us) do
+  defp compare(plan, {selector, hash}, route, until_us) do
     with true <- until_us > now_us(),
          %Channel{} <- route,
-         outcome when outcome in [:same, :other] <-
-           named(header_at(route, plan, selector, until_us), block) do
-      outcome
+         {:ok, json} <- header_at(route, plan, selector, until_us),
+         {:verified, header} <- LogProof.verify_header(json),
+         true <- LogEvidence.names?(selector, header) do
+      if header.hash == hash, do: :same, else: :other
     else
       _no_header -> :none
     end
   end
-
-  # Whether a header read names the block or another at its height, or failed: an error from the
-  # upstream, a header that does not verify or names another height, or none in time. A null, as
-  # from a provider behind, or Lasso's own refusal, is neither.
-  defp named({:ok, json}, {selector, hash}) do
-    with {:verified, header} <- LogProof.verify_header(json),
-         true <- LogEvidence.names?(selector, header) do
-      if header.hash == hash, do: :same, else: :other
-    else
-      _wrong -> :failed
-    end
-  end
-
-  defp named({:error, :evidence_late}, _block), do: :failed
-
-  defp named({:error, reason}, _block),
-    do:
-      if(LogEvidence.speed({:unverified, reason}, false, 0) == :failed, do: :failed, else: :none)
 
   defp confirming_route(plan, block, channel, until_us) do
     if usable?(channel, ["eth_getBlockByNumber"]) do

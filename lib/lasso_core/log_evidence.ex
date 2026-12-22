@@ -26,8 +26,8 @@ defmodule LassoCore.LogEvidence do
   @alike_ms 50
   @quick_ttl_us 3_600_000_000
   @retry_ttl_us 300_000_000
-  # A confirmed hash stands this long, so a hot block costs one header per interval and a reorg
-  # leaves a match on the replaced block standing no longer.
+  # What another route's header said of a block stands this long, so a block costs about one
+  # header per interval and a reorg leaves a match on the replaced block standing no longer.
   @vouch_ttl_us 5_000_000
 
   # The upstream's own doing: an error answer, an unreadable one, a header for another block,
@@ -53,6 +53,7 @@ defmodule LassoCore.LogEvidence do
           | {:unverified, atom()}
   @type verdict :: :matched | {:contradicted, atom()} | {:unverified, atom()}
   @type basis :: :independent | :same_source | :none
+  @type vouched :: {binary(), :same | :other | :none, integer()}
   @type finding :: %{verdict: verdict(), basis: basis(), blocks: [<<_::256>>]}
   @type facts :: %{
           completeness: :verified | :unverified,
@@ -192,12 +193,14 @@ defmodule LassoCore.LogEvidence do
   def kept_time(_last, :failed, _now_us), do: :failed
 
   @doc """
-  Whether another route's header, remembered as `{hash, at_us}`, still confirms the block with
-  this hash: for five seconds after it named that hash.
+  What another route's header said of the block with this hash, `:same`, `:other` or `:none`, as
+  recorded with when, for five seconds; `nil` once the record is older or names another hash.
   """
-  @spec vouched?({binary(), integer()} | nil, binary(), integer()) :: boolean()
-  def vouched?({hash, at_us}, hash, now_us), do: now_us - at_us <= @vouch_ttl_us
-  def vouched?(_vouched, _hash, _now_us), do: false
+  @spec vouched(vouched() | nil, binary(), integer()) :: :same | :other | :none | nil
+  def vouched({hash, outcome, at_us}, hash, now_us) when now_us - at_us <= @vouch_ttl_us,
+    do: outcome
+
+  def vouched(_vouched, _hash, _now_us), do: nil
 
   @doc "Whether every requested block has evidence or a reason it has none."
   @spec settled?([selector()], %{optional(selector()) => evidence()}) :: boolean()
