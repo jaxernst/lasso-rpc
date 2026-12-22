@@ -9,6 +9,9 @@ import { SCORING, slotId, slotVerifiable, requestOutcome, actionOutcome, tally, 
 // eRPC request without a dispatch, so eRPC's count is reported, not enforced.
 const MUST_DISPATCH = (c) => c !== "erpc";
 
+// A proxy log line that reached the upstream: not refused, held, blocked or dropped before sending.
+export const forwarded = (d) => !d.refused && !d.held && !d.blocked && !d.hostHeld && !d.notForwarded;
+
 const readLines = (f) => (fs.existsSync(f) ? fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
 
 // The request keys of one scheduled action at a block, from the frozen workload definitions.
@@ -17,13 +20,15 @@ export function actionKeys(workload, action, block) {
 }
 
 // Scores every scheduled action. `records` has one entry per round, workload, action and
-// candidate; a record with `sent: false` was never sent. `references` maps request keys to
-// { agreed, sha }.
-export function scoreRun({ workloads, candidates, records, references, dispatches, measureStartMs, measureEndMs, plannedRounds, counters, gaps }) {
+// candidate; a record with `sent: false` was never sent, and a record's `keys`, when present, are
+// the request keys its round materialized. `references` maps request keys to { agreed, sha }.
+// `detail(actions)`, when given, adds fields to each result row from that row's scored actions.
+export function scoreRun({ workloads, candidates, records, references, dispatches, measureStartMs, measureEndMs, plannedRounds, counters, gaps, detail = null }) {
   const verifiable = new Map();
-  for (const r of records.filter((x) => x.sent !== false)) {
+  for (const r of records) {
     const id = slotId(r);
-    if (!verifiable.has(id)) verifiable.set(id, slotVerifiable(actionKeys(workloads.find((w) => w.id === r.workload), r.action, r.block), references));
+    if (verifiable.has(id) || (r.sent === false && !r.keys)) continue;
+    verifiable.set(id, slotVerifiable(r.keys ?? actionKeys(workloads.find((w) => w.id === r.workload), r.action, r.block), references));
   }
   const scored = records.map((r) => {
     const w = workloads.find((x) => x.id === r.workload);
@@ -72,6 +77,7 @@ export function scoreRun({ workloads, candidates, records, references, dispatche
         calls: b.request + b.retry + b.hedge + b.probe,
         scheduled: t.scheduled, verified: t.total, neverSent: t.neverSent, unverifiable: t.unverifiable, attempts: t.attempts,
         usefulByRound: t.usefulByRound, usefulRoundSd: t.usefulRoundSd, callsBreakdown: b,
+        ...(detail ? detail(actionsByCandidate[c], w) : {}),
       };
     });
     const v = verdict(rows, actionsByCandidate, runGaps);
@@ -90,7 +96,7 @@ export function loadRun(runDir) {
   const provenance = JSON.parse(fs.readFileSync(path.join(runDir, "provenance.json"), "utf8"));
   const summary = JSON.parse(fs.readFileSync(path.join(runDir, "summary.json"), "utf8"));
   const workloads = JSON.parse(fs.readFileSync(path.join(runDir, "frozen/workloads.json"), "utf8"));
-  const dispatches = readLines(path.join(runDir, "calls.ndjson")).filter((d) => !d.refused && !d.held && !d.blocked);
+  const dispatches = readLines(path.join(runDir, "calls.ndjson")).filter(forwarded);
   const references = Object.fromEntries(readLines(path.join(runDir, "references.ndjson")).map((r) => [r.key, r]));
   const records = readLines(path.join(runDir, "requests.ndjson")).filter((r) => r.round >= 1);
   let { measureStartMs, measureEndMs } = provenance;

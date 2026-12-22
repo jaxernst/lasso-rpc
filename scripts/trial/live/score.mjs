@@ -209,8 +209,10 @@ export function validateSummary(s) {
   for (const [i, c] of (s?.candidates ?? []).entries()) {
     need(isStr(c?.id) && CANDIDATE_ID.test(c.id), `candidates[${i}].id must be lasso, erpc, viem or direct-<slug>`);
     for (const f of ["label", "version", "config"]) need(isStr(c?.[f]), `candidates[${i}].${f} must be a string`);
+    need(!VOLATILE.test(String(c?.config)), `candidates[${i}].config must not name a local port, path or time`);
     ids.add(c?.id);
   }
+  if (s?.scenario !== undefined) errors.push(...validateScenario(s.scenario));
   need(Array.isArray(s?.workloads), "workloads must be an array");
   for (const [i, w] of (s?.workloads ?? []).entries()) {
     const at = `workloads[${i}]`;
@@ -229,5 +231,30 @@ export function validateSummary(s) {
       need(r?.useful + r?.late + r?.wrong + r?.errors === r?.total, `${rt}: useful + late + wrong + errors must equal total`);
     }
   }
+  return errors;
+}
+
+const VOLATILE = /(127\.0\.0\.1|localhost):\d+|(^|[\s"'])(\/Users\/|\/home\/|\/tmp\/|\/private\/|\/var\/|~\/)|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/;
+export const SCENARIO_ID = /^[a-z0-9]+(-[a-z0-9]+)*$/;
+
+// Errors in a summary's scenario: what pairs runs of the same scenario across versions. Its id is a
+// lowercase slug, its conditions hold no volatile value (a local port, an absolute path or a
+// timestamp), and its controls are the non-Lasso candidate ids.
+export function validateScenario(sc) {
+  const errors = [];
+  const need = (ok, msg) => { if (!ok) errors.push(msg); };
+  need(isStr(sc?.id) && SCENARIO_ID.test(sc.id), "scenario.id must be a lowercase slug of letters, digits and single hyphens");
+  for (const f of ["label", "description"]) need(isStr(sc?.[f]) && sc[f].length > 0, `scenario.${f} must be a non-empty string`);
+  need(sc?.conditions !== null && typeof sc?.conditions === "object" && !Array.isArray(sc?.conditions), "scenario.conditions must be an object");
+  const volatile = [];
+  const walk = (v, at) => {
+    if (typeof v === "string") { if (VOLATILE.test(v)) volatile.push(at); }
+    else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) walk(x, `${at}.${k}`);
+  };
+  walk(sc?.conditions, "scenario.conditions");
+  need(!volatile.length, `${volatile.join(", ")} must not hold a local port, path or timestamp`);
+  need(Array.isArray(sc?.controls) && sc.controls.length > 0, "scenario.controls must be a non-empty array");
+  for (const c of sc?.controls ?? []) need(isStr(c) && CANDIDATE_ID.test(c) && c !== "lasso", `scenario.controls must list non-Lasso candidate ids, not ${c}`);
+  need(new Set(sc?.controls ?? []).size === (sc?.controls ?? []).length, "scenario.controls must not repeat an id");
   return errors;
 }

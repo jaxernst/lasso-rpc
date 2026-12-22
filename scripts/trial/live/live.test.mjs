@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { actionOutcome, apportion, callBreakdown, holm, requestOutcome, signTest, tally, validateSummary, verdict } from "./score.mjs";
 import { scoreRun } from "./evidence.mjs";
@@ -12,7 +12,7 @@ import { aggregate3, encode, requestKey } from "./apps.mjs";
 
 const LIVE = path.join(path.dirname(fileURLToPath(import.meta.url)), "../live.mjs");
 const scratch = () => fs.mkdtempSync(path.join(os.tmpdir(), "live-trial-"));
-const run = (args, env = {}) => spawnSync(process.execPath, [LIVE, ...args], { encoding: "utf8", env: { ...process.env, LIVE_PAUSE_FILES: "", ...env }, timeout: 120_000 });
+const run = (args, env = {}) => spawnSync(process.execPath, [LIVE, ...args], { encoding: "utf8", env: { ...process.env, LIVE_HOLD_FILE: "", ...env }, timeout: 120_000 });
 
 test("encodes calldata the way the ABI does", () => {
   assert.equal(encode("balanceOf(address)", "0".repeat(64)), "0x70a08231" + "0".repeat(64));
@@ -206,14 +206,35 @@ test("an unreachable upstream completes the run as inconclusive", () => {
   assert.ok(summary.workloads.every((w) => w.verdict === "inconclusive" && w.reason.includes("dead1 was not eligible")));
 });
 
-test("real-upstream runs refuse to start while a pause file exists", () => {
+test("runs refuse to start while a hold file exists, with exit 3", () => {
   const dir = scratch();
-  const pause = path.join(dir, "STAGE_RUNNING");
-  fs.writeFileSync(pause, "");
-  const r = run(["--out", path.join(dir, "run")], { LIVE_PAUSE_FILES: pause });
-  assert.equal(r.status, 1);
-  assert.match(r.stderr, /refusing to send traffic to real upstreams/);
+  const hold = path.join(dir, "STAGE_RUNNING");
+  fs.writeFileSync(hold, "");
+  for (const extra of [[], ["--mock"]]) {
+    const r = run([...extra, "--out", path.join(dir, "run")], { LIVE_HOLD_FILE: `${path.join(dir, "absent")}${path.delimiter}${hold}` });
+    assert.equal(r.status, 3, r.stderr);
+    assert.match(r.stderr, /no real traffic until it is gone/);
+  }
   assert.equal(fs.existsSync(path.join(dir, "run")), false);
+});
+
+test("a hold file that appears mid-run stops it with exit 3 and an early-stop summary", async () => {
+  const dir = scratch();
+  const hold = path.join(dir, "STAGE_RUNNING");
+  const out = path.join(dir, "run");
+  const child = spawn(process.execPath, [LIVE, "--mock", "--rounds", "6", "--gap-ms", "60", "--out", out], { env: { ...process.env, LIVE_HOLD_FILE: hold } });
+  let stdout = "";
+  child.stdout.on("data", (d) => { stdout += d; if (/round 1\//.test(stdout) && !fs.existsSync(hold)) fs.writeFileSync(hold, ""); });
+  const code = await new Promise((resolve) => child.once("exit", resolve));
+  assert.equal(code, 3, stdout);
+  const summary = JSON.parse(fs.readFileSync(path.join(out, "summary.json"), "utf8"));
+  assert.deepEqual(validateSummary(summary), []);
+  assert.match(summary.stopReason, /hold file/);
+  assert.ok(summary.rounds.completed < 6);
+  assert.ok(summary.workloads.every((w) => w.verdict === "inconclusive"));
+  const calls = fs.readFileSync(path.join(out, "calls.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const appeared = calls.findIndex((c) => c.hostHeld);
+  assert.ok(appeared === -1 || calls.slice(appeared).every((c) => c.hostHeld || c.t <= calls[appeared].t + 1), "nothing is forwarded after the proxy sees the hold");
 });
 
 test("execution failures exit nonzero and bad arguments exit 2", () => {
