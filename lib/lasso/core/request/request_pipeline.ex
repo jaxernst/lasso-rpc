@@ -1732,17 +1732,15 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  @doc """
-  The candidates a failed attempt leaves, without its provider after a method rejection or a
-  history refusal, so an old read asks each provider once.
-  """
-  def fallback_source(%{attempt: %{channel: channel}, rest: rest}, true),
-    do: exclude_provider(rest, channel)
-
-  def fallback_source(%{attempt: %{outcome: outcome, channel: channel}, rest: rest}, false) do
+  @doc "The candidates a failed attempt leaves, without its provider after a method rejection."
+  def fallback_source(%{attempt: %{outcome: outcome, channel: channel}, rest: rest}) do
     {reason, _latency_ms} = owner_error(outcome)
     maybe_exclude_provider_for_method_not_found(rest, channel, reason)
   end
+
+  @doc "The candidates a history refusal leaves: none of its provider's, so a read asks it once."
+  def history_fallback_source(%{attempt: %{channel: channel}, rest: rest}),
+    do: exclude_provider(rest, channel)
 
   defp owner_error(%{result: result, fact: fact}),
     do: Attempt.owner_error(result, fact_latency_ms(fact))

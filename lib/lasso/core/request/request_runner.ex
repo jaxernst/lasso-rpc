@@ -138,7 +138,7 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp action(%{walk: walk} = state, {:next, {:fallback, {:steered, order, decision}}}) do
     walk = Shell.effect({:steer_missing, order, decision}, walk)
-    %{state | walk: %{walk | source: Shell.fallback_source(walk, false)}}
+    %{state | walk: %{walk | source: Shell.fallback_source(walk)}}
   end
 
   defp action(state, _binding), do: state
@@ -375,7 +375,7 @@ defmodule Lasso.RPC.RequestRunner do
           state
           | attempts: Map.put(state.attempts, id, attempt),
             fallback: if(attempt.kind == :fallback, do: id),
-            walk: %{walk | source: Shell.fallback_source(ordered, refused?), passed_over: []}
+            walk: %{walk | source: fallback_source(ordered, refused?), passed_over: []}
         }
 
         state = alternate_failed(state, attempt)
@@ -457,8 +457,12 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp history_refusal?(_ctx, _observed, _details), do: false
 
+  defp fallback_source(walk, true), do: Shell.history_fallback_source(walk)
+  defp fallback_source(walk, false), do: Shell.fallback_source(walk)
+
   # Keeps the last history refusal while every failure is one, so a read the deadline ends
-  # answers with it. An attempt the request deadline cut off is not another failure.
+  # answers with it. An attempt given all the request's remaining time and cut off by the
+  # deadline is not another failure.
   defp note_history(%{walk: %{ctx: ctx} = walk} = state, refused?, error, observed) do
     marker =
       cond do
@@ -471,8 +475,9 @@ defmodule Lasso.RPC.RequestRunner do
     %{state | walk: %{walk | ctx: %{ctx | history_refusal: marker}}}
   end
 
-  defp deadline_cut?(walk, %{ending: Ending.deadline()}),
-    do: Shell.caller_and_deadline(walk.ctx, walk.guard) == :deadline_exhausted
+  defp deadline_cut?(%{attempt_deadline_us: cutoff} = walk, %{ending: Ending.deadline()})
+       when is_integer(cutoff),
+       do: cutoff >= RequestContext.deadline_us(walk.ctx)
 
   defp deadline_cut?(_walk, _observed), do: false
 
