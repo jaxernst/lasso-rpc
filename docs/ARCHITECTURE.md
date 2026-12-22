@@ -616,6 +616,26 @@ finds such fleets only among those of four or more candidates. Steering the hedg
 window loses more answers once slow failures are enumerated, and not hedging these reads would
 give up the hedge for every pinned read a hanging provider holds.
 
+A hedge can reach a provider before a block just produced does, where the serial walk, sending
+later, would find the block there. So a hedge that reports the block missing goes back to the
+walk once: the runner sets its candidate aside with the attempts it raced, and when the rest of
+the walk is spent and those attempts have ended, sends it again within the cap. Until then a
+walk with nothing else to send is refused as `{:route, :hedge_returning}` and waits rather than
+end. Only the runner holds this; the Engine sees an ordinary dispatch. The candidate goes back
+at the end rather than in its serial place because a repeat send there takes the cap from a
+later candidate that answers, which loses answers even when no new block arrives. With two
+candidates the returned hedge loses no answer, though one can come up to 200 ms after the serial
+walk's: in `[missing_slow, catchup_slow]` the serial walk answers at 800 ms and the hedged walk
+at 1000. With three or more candidates it is a known limit. Modelling fleets of up to three with
+a block that reaches some candidates 300 ms into the request, the hedged walk returns "block not
+found" for 1,305 of the 44,355 walks the serial walk answers (93,195 in all), and 351 answer
+later, by at most 200 ms. In `[missing_fast, missing_slow, catchup_slow]` the serial walk sends
+to the third candidate at 420 ms, after the block reached it, and is answered at 820. The hedge
+reached that candidate at 220 ms, before the block, and reports it missing at 620; asked again
+then, it would answer at 1020, past the 1000 ms deadline, and within the cap no send is left for
+it. Answering at 820 would take a second attempt to the instance while the hedge is still in
+flight there, which the rule above that a hedge goes to another instance forbids.
+
 Hedging exists because a read whose fast route stops answering otherwise waits out its attempt
 timeout (60% of the method deadline when a fallback exists) before trying the next route, so
 every read already sent there in the first moments of a hang misses a client deadline of a few
@@ -1526,7 +1546,9 @@ refuses it.
   a missing method before it, with its head known as reached, below the block or unknown, and
   every such fleet again with each pair as the two transports of one instance. Fleets of up to
   three candidates add a first attempt cut off at 600 ms, a slow revert, a breaker refusal, a
-  request budget refusal, a refusal that clears at 300 ms and a refusal that raises the cap. It runs each fleet serially and hedged with
+  request budget refusal, a refusal that clears at 300 ms and a refusal that raises the cap.
+  Fleets of up to two add a candidate the block reaches at 300 ms, where the hedged walk may
+  answer up to 200 ms after the serial walk. It runs each fleet serially and hedged with
   the spare send, and the fleets that never steer serially and hedged within the cap, and fails
   on any answer the hedged walk loses or serves later than the serial walk (a revert counts as
   an answer), an error returned more than 580 ms after the serial walk's (the model's maximum,

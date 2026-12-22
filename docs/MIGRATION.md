@@ -105,7 +105,10 @@ provider's recent latency over successful answers, and at least 200 ms) also sta
 next provider beside it, and the first answer wins. `eth_getLogs`, trace and debug reads, block
 and receipt reads at a block number, reads under a head policy and system reads never hedge. A
 definitive error such as invalid params can now arrive later than before, up to the deadline,
-while a hedged read waits on the attempt it races or moves on past that error.
+while a hedged read waits on the attempt it races or moves on past that error. A hedged state
+read at a block just produced can return "block not found" where a serial read would have
+answered later, when its hedge reached a provider before the block and three or more providers
+are configured.
 Filter creation and consumption,
 subscriptions, and unknown methods receive one dispatch. A registered
 transaction send may send the same signed bytes up to three times, one provider

@@ -24,6 +24,9 @@ defmodule Lasso.Test.EngineSimulation do
       hedge_after: Keyword.get(options, :hedge_after),
       in_flight: [],
       instances: %{},
+      roles: %{},
+      set_aside: [],
+      returned: [],
       events:
         if(abort_at && not initially_gone, do: [{abort_at, {:abort, :caller_gone}}], else: []),
       sends: [],
@@ -66,7 +69,8 @@ defmodule Lasso.Test.EngineSimulation do
   # Like the runner, a missing block's head window is read from the cursor as the report lands.
   defp deliver(sim, {:report, id, upstream}) do
     sim = %{sim | in_flight: List.keydelete(sim.in_flight, id, 0)}
-    deliver(sim, {:result, id, evidence(upstream.result, upstream, sim)})
+    result = evidence(upstream.result, upstream, sim)
+    deliver(set_aside(sim, id, upstream, result), {:result, id, result})
   end
 
   defp deliver(sim, {:result, id, _} = event),
@@ -88,6 +92,7 @@ defmodule Lasso.Test.EngineSimulation do
     do: %{sim | in_flight: List.keydelete(sim.in_flight, id, 0)}
 
   defp apply_command({:dispatch, id, role, binding, :request, deadline}, sim) do
+    sim = %{sim | roles: Map.put(sim.roles, id, role)}
     dispatch(move(sim, binding), id, role, binding, deadline)
   end
 
@@ -122,9 +127,19 @@ defmodule Lasso.Test.EngineSimulation do
 
   defp move(sim, _binding), do: sim
 
-  defp dispatch(%{cursor: []} = sim, id, _role, binding, _deadline) do
-    passed_over = if sim.passed_over == [], do: nil, else: :passed_over
-    enqueue(sim, sim.now, {:result, id, {:predispatch, binding, :no_candidate, passed_over}})
+  defp dispatch(%{cursor: []} = sim, id, role, binding, deadline) do
+    case returning(sim) do
+      {:ready, upstream, set_aside} ->
+        dispatch(%{sim | cursor: [upstream], set_aside: set_aside}, id, role, binding, deadline)
+
+      :waiting ->
+        refusal = {:predispatch, binding, {:route, :hedge_returning}, nil}
+        enqueue(sim, sim.now, {:result, id, refusal})
+
+      :none ->
+        passed_over = if sim.passed_over == [], do: nil, else: :passed_over
+        enqueue(sim, sim.now, {:result, id, {:predispatch, binding, :no_candidate, passed_over}})
+    end
   end
 
   # Like the runner, a hedge waits rather than take a candidate on an instance an attempt is
@@ -157,6 +172,36 @@ defmodule Lasso.Test.EngineSimulation do
 
   defp gate(_sim, %{gate: {:blocked_until, _, _}}), do: :open
   defp gate(_sim, upstream), do: upstream.gate
+
+  # Like the runner, a hedge that finds the block missing goes back once, after the rest of the
+  # walk, when every attempt it raced has ended.
+  defp set_aside(sim, id, upstream, {:failure, _, :block_not_available, _, %{head_window: _}}) do
+    if sim.roles[id] == :hedge and upstream.route not in sim.returned do
+      raced = Enum.map(sim.in_flight, &elem(&1, 0))
+      set_aside = sim.set_aside ++ [{upstream, raced}]
+      %{sim | returned: [upstream.route | sim.returned], set_aside: set_aside}
+    else
+      sim
+    end
+  end
+
+  defp set_aside(sim, _id, _upstream, _result), do: sim
+
+  defp returning(%{set_aside: set_aside, in_flight: in_flight} = sim) do
+    flying = Enum.map(in_flight, &elem(&1, 0))
+    raced? = fn {_upstream, raced} -> Enum.any?(raced, &(&1 in flying)) end
+
+    case Enum.split_while(set_aside, raced?) do
+      {waiting, [{upstream, _raced} | rest]} -> {:ready, upstream, waiting ++ rest}
+      {[_ | _], []} -> :waiting
+      {[], []} -> if Enum.any?(flying, &returnable?(sim, &1)), do: :waiting, else: :none
+    end
+  end
+
+  defp returnable?(sim, id) do
+    {^id, route} = List.keyfind(sim.sends, id, 0)
+    sim.roles[id] == :hedge and route not in sim.returned
+  end
 
   defp racing?(sim, upstream),
     do: Enum.any?(sim.in_flight, fn {id, _} -> sim.instances[id] == instance(upstream) end)
@@ -273,6 +318,7 @@ defmodule Lasso.Test.EngineSimulation do
        do: enqueue(sim, sim.deadline, {:result, id, evidence(result, sim.current, sim)})
 
   defp check_gate(sim, id, _binding, %{gate: :open} = upstream) do
+    upstream = arrived(sim, upstream)
     hedge_at = if sim.hedge_after, do: sim.now + sim.hedge_after, else: :spent
 
     sim = %{
@@ -308,7 +354,7 @@ defmodule Lasso.Test.EngineSimulation do
       |> Enum.take(8)
       |> Enum.with_index(fn upstream, index ->
         status =
-          case upstream.head do
+          case arrived(sim, upstream).head do
             nil -> :unknown
             observed when observed < height -> :below_height
             _ -> :reached_height
@@ -321,6 +367,12 @@ defmodule Lasso.Test.EngineSimulation do
   end
 
   defp evidence(result, _upstream, _sim), do: result
+
+  # An upstream catching up answers, and reports the block, once the block reaches it.
+  defp arrived(%{now: now}, %{catchup: {at, head, result}} = upstream) when now >= at,
+    do: %{upstream | head: head, result: result}
+
+  defp arrived(_sim, upstream), do: upstream
 
   defp enqueue(sim, at, event), do: %{sim | events: sim.events ++ [{at, event}]}
   defp note(sim, entry), do: %{sim | log: [{sim.now, entry} | sim.log]}
