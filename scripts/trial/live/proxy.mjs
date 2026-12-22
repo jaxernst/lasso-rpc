@@ -99,10 +99,12 @@ export class WindowLimiter {
   // Resolves to { at, waited, dropped } once n requests may go out at `at`. `waited` is true only
   // when the limiter held this request: the window was full, or earlier requests were already
   // waiting. A queued request whose sender is `gone` before its grant, or that is still queued at
-  // close, is dropped without a place in the window.
+  // close, is dropped without a place in the window; one that arrives after close is dropped
+  // without waiting.
   take(n, gone = () => false) {
     const now = this.clock();
-    if (this.waiting === 0 && !this.closed && this.waitMs(n, now) === 0) {
+    if (this.closed) return Promise.resolve({ at: now, waited: false, dropped: true });
+    if (this.waiting === 0 && this.waitMs(n, now) === 0) {
       this.sent.push({ at: now, n });
       return Promise.resolve({ at: now, waited: false, dropped: false });
     }
@@ -167,8 +169,8 @@ export class Recorder {
   // Milliseconds until `slug` may be sent to again.
   pauseLeftMs(slug) { return Math.max(0, (this.pausedUntil[slug] ?? 0) - this.clock()); }
 
-  // Requests forwarded to each upstream against its ceiling: the busiest one-second window, how
-  // many the limiter held and the longest wait.
+  // Each upstream against its ceiling: the busiest one-second window of forwarded requests, and
+  // how many requests the limiter held, whatever became of them after, with the longest wait.
   rateReport() {
     return Object.fromEntries(Object.keys(this.limiters).map((slug) => [slug, {
       perSecond: this.ceilings[slug].perSecond, maxObservedPerSecond: peakPerSecond(this.sent[slug]), pacedRequests: this.paced[slug] ?? 0, maxQueuedMs: this.maxQueuedMs[slug] ?? 0,

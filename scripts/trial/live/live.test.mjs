@@ -238,6 +238,9 @@ test("the window limiter lets a run-3-like series through untouched and delays o
   assert.equal(peakPerSecond(over.map((e, i) => ({ at: e.at + waits[i], n: e.n }))), 10);
   // A batch counts per element.
   assert.deepEqual(replayWindow([{ at: 0, n: 6 }, { at: 1, n: 5 }, { at: 2, n: 4 }], 10), [0, 999, 998]);
+  // A batch larger than the cap goes out alone into an empty window, and the next request waits it out.
+  assert.deepEqual(replayWindow([{ at: 0, n: 5 }, { at: 10, n: 1 }], 2), [0, 990]);
+  assert.deepEqual(replayWindow([{ at: 0, n: 1 }, { at: 10, n: 5 }, { at: 20, n: 1 }], 2), [0, 990, 1980]);
 });
 
 test("paced comes from the limiter's decision, never from elapsed time", async () => {
@@ -249,6 +252,26 @@ test("paced comes from the limiter's decision, never from elapsed time", async (
   const takes = await Promise.all([tight.take(1), tight.take(1), tight.take(1)]);
   assert.deepEqual(takes.map((t) => t.waited), [false, false, true]);
   assert.ok(takes[2].at - takes[0].at >= 999);
+  await tight.close();
+  const afterClose = await tight.take(1);
+  assert.deepEqual([afterClose.waited, afterClose.dropped], [false, true], "a request after close is dropped, not paced");
+});
+
+test("the proxy marks paced from the limiter's decision, not from the time a request took", async () => {
+  const dir = scratch();
+  // A busy host: every clock read is 5 ms after the last, so each request spends time in the proxy.
+  let now = 0;
+  const mock = await startMockUpstream({ latencyMs: 1 });
+  const recorder = new Recorder({ logFile: path.join(dir, "calls.ndjson"), throttleFile: path.join(dir, "throttles.ndjson"), maxDispatches: 100, clock: () => (now += 5), ceilings: { up: { perSecond: 1000 } } });
+  const url = await recorder.listen("lasso", "up", mock.url);
+  for (let id = 0; id < 5; id++) await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id, method: "eth_chainId", params: [] }) }).then((r) => r.json());
+  await recorder.close();
+  await mock.close();
+  const calls = fs.readFileSync(path.join(dir, "calls.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(calls.length, 5);
+  assert.ok(calls.every((c) => c.sentAt - c.t >= 1), "each request took at least 1 ms to be granted");
+  assert.ok(calls.every((c) => c.paced === undefined && c.queuedMs === undefined), JSON.stringify(calls));
+  assert.equal(recorder.rateReport().up.pacedRequests, 0);
 });
 
 test("the proxy limits every kind of call to an upstream under its ceiling and drops none", async () => {
@@ -320,7 +343,7 @@ test("a request its client abandons in the limiter queue gives up its place in t
   assert.ok(peakPerSecond(sent.map((c) => ({ at: c.sentAt, n: c.items.length }))) <= 1);
 });
 
-test("closing the recorder drops queued requests and writes nothing afterwards", async () => {
+test("closing the recorder drops queued requests without waiting out the window", async () => {
   const dir = scratch();
   const t0 = performance.now();
   const clock = () => performance.now() - t0;
@@ -347,6 +370,29 @@ test("closing the recorder drops queued requests and writes nothing afterwards",
   assert.ok(clock() < 3000, "close does not wait out the window");
 });
 
+test("closing the recorder with a request in flight upstream throws nothing in today's ordering", async () => {
+  const dir = scratch();
+  const t0 = performance.now();
+  const unhandled = [];
+  const onUnhandled = (e) => unhandled.push(e);
+  process.on("unhandledRejection", onUnhandled);
+  const mock = await startMockUpstream({ latencyMs: 400 });
+  const recorder = new Recorder({ logFile: path.join(dir, "calls.ndjson"), throttleFile: path.join(dir, "throttles.ndjson"), maxDispatches: 100, clock: () => performance.now() - t0, ceilings: { up: { perSecond: 10 } } });
+  const url = await recorder.listen("lasso", "up", mock.url);
+  const answer = fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_chainId", params: [] }) }).then((r) => r.json(), () => "closed");
+  await new Promise((r) => setTimeout(r, 100));
+  // The handler is waiting on the upstream when close begins. Close cancels it, and in today's
+  // ordering its line is written before the log closes, so this does not reach the write guards.
+  await recorder.close();
+  assert.equal(await answer, "closed");
+  await new Promise((r) => setTimeout(r, 500));
+  process.off("unhandledRejection", onUnhandled);
+  await mock.close();
+  assert.deepEqual(unhandled, [], "closing with a request in flight throws nothing");
+  const calls = fs.readFileSync(path.join(dir, "calls.ndjson"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  assert.ok(calls.length <= 1 && calls.every((c) => forwarded(c) && c.cancelled === true), JSON.stringify(calls));
+});
+
 test("a limiter delay on an action that was late, wrong or an error voids its workload, live and on rescore", () => {
   const holder = "0x" + "11".repeat(20);
   const workloads = [{ id: "w", label: "w", source: "s", deadlineMs: 1000, actions: [[[{ method: "eth_getBalance", params: [holder, "{block}"] }]]] }];
@@ -355,7 +401,8 @@ test("a limiter delay on an action that was late, wrong or an error voids its wo
   // useful. abandoned: erpc gives up on every request while it waits in the limiter, so its actions
   // error and the proxy forwards none of them. unverifiable: erpc waits in round 8, whose upstreams disagree.
   // outside: erpc is late in round 8 and a paced retry of the same key arrives after that action ended.
-  const pacedIn = { late: "erpc", useful: "lasso", unverifiable: "erpc" };
+  // wrong: erpc answers wrongly in round 8 after a limiter wait.
+  const pacedIn = { late: "erpc", useful: "lasso", unverifiable: "erpc", wrong: "erpc" };
   const build = (scenario) => {
     const records = [], references = {}, lines = [];
     for (let round = 1; round <= 8; round++) {
@@ -367,7 +414,8 @@ test("a limiter delay on an action that was late, wrong or an error voids its wo
         const abandoned = scenario === "abandoned" && candidate === "erpc";
         const late = (scenario === "late" || scenario === "outside") && candidate === "erpc" && round === 8;
         const doneAt = schedAt + (abandoned ? 2000 : late ? 1500 : 100);
-        const answer = abandoned ? { sha: null, error: "router timed out" } : { sha: "a", error: null };
+        const wrong = scenario === "wrong" && candidate === "erpc" && round === 8;
+        const answer = abandoned ? { sha: null, error: "router timed out" } : { sha: wrong ? "b" : "a", error: null };
         records.push({ round, block, workload: "w", action: 0, candidate, sent: true, scheduledMs: schedAt, schedAt, doneAt, latencyMs: Math.round(doneAt - schedAt), requests: [{ method: "eth_getBalance", key, ...answer, sentAt: schedAt, doneAt }] });
         const paced = abandoned ? { paced: true, queuedMs: 1900 } : round === 8 && pacedIn[scenario] === candidate ? { paced: true, queuedMs: 640.5 } : {};
         const fate = abandoned ? { abandoned: true } : { batch: false, status: 200 };
@@ -401,6 +449,11 @@ test("a limiter delay on an action that was late, wrong or an error voids its wo
     assert.deepEqual(counts(late, "erpc"), [1, 1, 640.5]);
     assert.deepEqual(counts(late, "lasso"), [0, 0, 0]);
 
+    const wrong = score("wrong");
+    assert.equal(wrong.actions.find((a) => a.candidate === "erpc" && a.round === 8).outcome, "wrong");
+    assert.match(wrong.workloads[0].reason, /rate limiter delayed actions that were not useful \(erpc 1, longest wait on those 640.5 ms\)/);
+    assert.deepEqual(counts(wrong, "erpc"), [1, 1, 640.5]);
+
     const useful = score("useful");
     assert.doesNotMatch(useful.workloads[0].reason, /rate limiter/);
     assert.deepEqual(counts(useful, "lasso"), [1, 0, 640.5]);
@@ -422,7 +475,7 @@ test("a limiter delay on an action that was late, wrong or an error voids its wo
     assert.doesNotMatch(unverifiable.workloads[0].reason, /rate limiter/);
     assert.deepEqual(counts(unverifiable, "erpc"), [1, 0, 640.5]);
   }
-  for (const scenario of ["late", "useful", "abandoned", "outside", "unverifiable"]) assert.deepEqual(rescore(scenario).workloads, live(scenario).workloads, scenario);
+  for (const scenario of ["late", "wrong", "useful", "abandoned", "outside", "unverifiable"]) assert.deepEqual(rescore(scenario).workloads, live(scenario).workloads, scenario);
 });
 
 test("schema validation rejects outcomes that do not add up", () => {
