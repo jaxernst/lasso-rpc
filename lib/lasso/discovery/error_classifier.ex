@@ -51,7 +51,7 @@ defmodule Lasso.Discovery.ErrorClassifier do
       ] ->
         map_core_category(core_category, code)
 
-      code == -32_601 ->
+      core_category == :method_not_found and code == -32_601 ->
         {:method_not_found, %{code: code}}
 
       core_category == :invalid_params and
@@ -73,7 +73,7 @@ defmodule Lasso.Discovery.ErrorClassifier do
       log_volume_error?(msg) ->
         {:log_volume, %{code: code}}
 
-      state_unavailable?(message) ->
+      state_unavailable?(message) or LassoCore.Classify.history_window?(error["data"]) ->
         {:state_unavailable, %{code: code}}
 
       true ->

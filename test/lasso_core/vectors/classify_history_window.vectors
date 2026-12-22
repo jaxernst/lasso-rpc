@@ -1,0 +1,37 @@
+%% LassoCore.Classify: refusals of blocks older than an upstream's served window. Each term after
+%% the first is {Function, Args, Result}. A recent-blocks window with older, historical or archive
+%% access, or historical state that is not served, is a history limit: a capability violation
+%% without penalty that fails over and names archival depth. Credential, method and argument
+%% refusals without that meaning keep their category.
+{module,'Elixir.LassoCore.Classify'}.
+{'history_window?',[<<"keyless requests are served for the most recent 10000 blocks only; block 123 is older than that; use an API key for older blocks">>],{ok,true}}.
+{'history_window?',[<<"public endpoint only serves recent blocks (last 1024). Register at https://example.com for historical / archive access.">>],{ok,true}}.
+{'history_window?',[<<"historical state read beyond the state window is not served by this endpoint">>],{ok,true}}.
+{'history_window?',[<<"invalid api key">>],{ok,false}}.
+{'history_window?',[<<"the method foo does not exist/is not available">>],{ok,false}}.
+{'history_window?',[<<"method not available">>],{ok,false}}.
+{'history_window?',[<<"Unknown state. First available state is 100">>],{ok,false}}.
+{'history_window?',[<<"recent blocks are still syncing">>],{ok,false}}.
+{'history_window?',[nil],{ok,false}}.
+{categorize,[-32002,<<"keyless requests are served for the most recent 10000 blocks only; block 123 is older than that; use an API key for older blocks">>],{ok,capability_violation}}.
+{categorize,[-32601,<<"public endpoint only serves recent blocks (last 1024). Register at https://example.com for historical / archive access.">>],{ok,capability_violation}}.
+{categorize,[-32602,<<"request declined: this endpoint will not serve this request">>,<<"historical state read beyond the state window is not served by this endpoint">>],{ok,capability_violation}}.
+{categorize,[-32002,<<"invalid api key">>],{ok,auth_error}}.
+{categorize,[-32002,<<"API key is missing; use an API key for this request">>],{ok,auth_error}}.
+{categorize,[-32601,<<"the method foo does not exist/is not available">>],{ok,method_not_found}}.
+{categorize,[-32601,<<"method not available">>],{ok,method_not_found}}.
+{categorize,[-32602,<<"invalid argument 1: hex string has odd length">>,nil],{ok,invalid_params}}.
+{categorize,[-32602,<<"invalid params">>,<<"block tag is not supported">>],{ok,invalid_params}}.
+{categorize,[-32600,<<"invalid request">>,<<"historical state read beyond the state window is not served by this endpoint">>],{ok,invalid_request}}.
+{'retriable?',[-32602,<<"request declined: this endpoint will not serve this request">>,<<"historical state read beyond the state window is not served by this endpoint">>],{ok,true}}.
+{'retriable?',[-32602,<<"invalid argument 1: hex string has odd length">>,nil],{ok,false}}.
+{baseline,[-32002,<<"keyless requests are served for the most recent 10000 blocks only; block 123 is older than that; use an API key for older blocks">>,<<"keyless requests are served for the most recent 10000 blocks only; block 123 is older than that; use an API key for older blocks">>,nil,nil],{ok,{capability_violation,message_pattern,unknown}}}.
+{baseline,[-32601,<<"public endpoint only serves recent blocks (last 1024). Register at https://example.com for historical / archive access.">>,<<"public endpoint only serves recent blocks (last 1024). Register at https://example.com for historical / archive access.">>,nil,nil],{ok,{capability_violation,message_pattern,unknown}}}.
+{baseline,[-32601,<<"the method foo does not exist/is not available">>,<<"the method foo does not exist/is not available">>,nil,nil],{ok,{method_not_found,definitive_code,unknown}}}.
+{baseline,[-32602,<<"request declined: this endpoint will not serve this request">>,<<"request declined: this endpoint will not serve this request">>,<<"historical state read beyond the state window is not served by this endpoint">>,400],{ok,{capability_violation,message_pattern,unknown}}}.
+{baseline,[-32602,<<"invalid params">>,<<"invalid params">>,nil,400],{ok,{invalid_params,code_based,unknown}}}.
+{constraint_kind,[#{category => capability_violation,http_status => nil,resolution => nil,data => nil,message => <<"keyless requests are served for the most recent 10000 blocks only; block 123 is older than that; use an API key for older blocks">>}],{ok,archival}}.
+{constraint_kind,[#{category => capability_violation,http_status => nil,resolution => nil,data => nil,message => <<"public endpoint only serves recent blocks (last 1024). Register at https://example.com for historical / archive access.">>}],{ok,archival}}.
+{constraint_kind,[#{category => capability_violation,http_status => 400,resolution => nil,data => <<"historical state read beyond the state window is not served by this endpoint">>,message => <<"request declined: this endpoint will not serve this request">>}],{ok,archival}}.
+{constraint_kind,[#{category => auth_error,http_status => nil,resolution => nil,data => nil,message => <<"invalid api key">>}],{ok,nil}}.
+{constraint_kind,[#{category => method_not_found,http_status => nil,resolution => nil,data => nil,message => <<"the method foo does not exist/is not available">>}],{ok,nil}}.
