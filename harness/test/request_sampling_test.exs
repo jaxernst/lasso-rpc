@@ -347,7 +347,7 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
       1 = :trace.function(session, {RequestPipeline, :completion_guard, 2}, true, [:local])
 
       1 =
-        :trace.function(session, {RequestPipeline, :effect, 2}, [{[:order_rest, :_], [], []}], [
+        :trace.function(session, {RequestPipeline, :effect, 2}, [{[:order_source, :_], [], []}], [
           :local
         ])
 
