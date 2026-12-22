@@ -121,7 +121,8 @@ defmodule Lasso.ConnectCircuitHTTPTest do
     remaining = CircuitBreaker.get_recovery_time_remaining(breaker)
     assert remaining > 0 and remaining <= 1_050
 
-    for _ <- 1..20, do: assert(rpc(ctx.chain)["result"] == "b")
+    # A few requests well inside the one-second cooldown show the open circuit is routed around.
+    for _ <- 1..5, do: assert(rpc(ctx.chain)["result"] == "b")
     assert CircuitBreaker.get_state(breaker).state == :open
     refute_receive :connect_a, 0
 

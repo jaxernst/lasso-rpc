@@ -1681,7 +1681,6 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   end
 
   # Connection has been stable for the grace period - now safe to reset reconnect_attempts
-  # and signal WS circuit breaker recovery
   def handle_info({:connection_stable}, %{connected: true} = state) do
     Logger.debug(
       "Connection stable, resetting reconnect attempts (provider: #{state.endpoint.id})"
