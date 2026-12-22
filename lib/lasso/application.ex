@@ -6,6 +6,8 @@ defmodule Lasso.Application do
 
   @impl true
   def start(_type, _args) do
+    warn_ignored_breaker_keys()
+
     children = [
       Lasso.Supervisor,
       LassoWeb.Endpoint,
@@ -17,6 +19,17 @@ defmodule Lasso.Application do
     ]
 
     Supervisor.start_link(children, strategy: :rest_for_one)
+  end
+
+  defp warn_ignored_breaker_keys do
+    breaker_config = Map.new(Application.get_env(:lasso, :circuit_breaker, []))
+
+    for key <- [:category_recovery_timeouts, :max_recovery_timeout],
+        Map.has_key?(breaker_config, key) do
+      Logger.warning("circuit_breaker #{key} is ignored; recovery_timeout is the only cooldown")
+    end
+
+    :ok
   end
 
   @impl true

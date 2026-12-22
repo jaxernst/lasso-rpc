@@ -289,59 +289,98 @@ defmodule Lasso.Integration.WebSocketReconnectionTest do
       cleanup_connection(endpoint)
     end
 
-    test "caps delay at 10 seconds and waits half to all of it", %{chain: chain} do
+    test "caps delay at 10 seconds and spreads waits from half to all of it", %{chain: chain} do
       {:ok, _} = start_supervised(TestSupport.FailureInjector)
 
       # A 15 s interval puts the second reconnect past the 10 s cap. The LassoCore.Reconnect
-      # vectors pin both ends of the draw; here the scheduled wait must land between them.
+      # vectors pin both ends of the draw; here five sockets each draw their wait, and a draw
+      # that stopped varying would give all five the same one.
+      waits =
+        for n <- 1..5 do
+          measurements = capped_second_reconnect(chain, "cap#{n}")
+          assert measurements.delay_ms in 5_000..10_000
+          assert measurements.jitter_ms == 10_000 - measurements.delay_ms
+          measurements.delay_ms
+        end
+
+      assert length(Enum.uniq(waits)) > 1
+    end
+
+    test "a drop while the circuit is open reconnects once the cooldown ends", %{chain: chain} do
       endpoint =
-        build_endpoint(chain, "cap", reconnect_interval: 15_000, max_reconnect_attempts: 5)
+        build_endpoint(chain, "open_circuit", reconnect_interval: 20, max_reconnect_attempts: 20)
 
       {:ok, conn_collector} =
         TelemetrySync.attach_collector(
           [:lasso, :websocket, :connected],
-          match: [provider_id: endpoint.id]
-        )
-
-      {:ok, failed_collector} =
-        TelemetrySync.attach_collector(
-          [:lasso, :websocket, :connection_failed],
-          match: [provider_id: endpoint.id]
-        )
-
-      {:ok, sched_collector} =
-        TelemetrySync.attach_collector(
-          [:lasso, :websocket, :reconnect_scheduled],
           match: [provider_id: endpoint.id],
           count: 2
+        )
+
+      {:ok, skipped_collector} =
+        TelemetrySync.attach_collector(
+          [:lasso, :websocket, :connection_failed],
+          match: [provider_id: endpoint.id, error_message: "Circuit open"]
         )
 
       {pid, endpoint} = start_connection_with_cb(endpoint)
       {:ok, _, _} = TelemetrySync.await_event(conn_collector, timeout: 2_000)
 
-      TestSupport.FailureInjector.configure(endpoint.id, fn _attempt ->
-        {:error, :connection_refused}
-      end)
+      breaker = {resolve_instance_id(endpoint), :ws}
+      CircuitBreaker.open(breaker)
+      # The call queues behind the open, so the circuit is open before the drop.
+      CircuitBreaker.get_state(breaker)
 
-      ws_state = :sys.get_state(pid)
-      TestSupport.MockWSClient.disconnect(ws_state.connection, :connection_lost)
+      dropped_at = System.monotonic_time(:millisecond)
+      TestSupport.MockWSClient.disconnect(:sys.get_state(pid).connection, :connection_lost)
 
-      {:ok, measurements1, metadata1} =
-        TelemetrySync.await_event(sched_collector, timeout: 2_000)
+      {:ok, _, _} = TelemetrySync.await_event(skipped_collector, timeout: 2_000)
+      {:ok, _, _} = TelemetrySync.await_event(conn_collector, timeout: 5_000)
 
-      assert metadata1.attempt == 1
-      assert measurements1.delay_ms == 0
-      {:ok, _, _} = TelemetrySync.await_event(failed_collector, timeout: 2_000)
-
-      {:ok, measurements2, metadata2} =
-        TelemetrySync.await_event(sched_collector, timeout: 2_000)
-
-      assert metadata2.attempt == 2
-      assert measurements2.delay_ms in 5_000..10_000
-      assert measurements2.jitter_ms == 10_000 - measurements2.delay_ms
+      # The 200 ms cooldown and a few short backoffs; holding the reconnect for 10 to 15 s
+      # because the circuit was open at the drop would miss this by far.
+      assert System.monotonic_time(:millisecond) - dropped_at < 3_000
 
       cleanup_connection(endpoint)
     end
+  end
+
+  defp capped_second_reconnect(chain, suffix) do
+    endpoint =
+      build_endpoint(chain, suffix, reconnect_interval: 15_000, max_reconnect_attempts: 5)
+
+    {:ok, conn_collector} =
+      TelemetrySync.attach_collector(
+        [:lasso, :websocket, :connected],
+        match: [provider_id: endpoint.id]
+      )
+
+    {:ok, sched_collector} =
+      TelemetrySync.attach_collector(
+        [:lasso, :websocket, :reconnect_scheduled],
+        match: [provider_id: endpoint.id],
+        count: 2
+      )
+
+    {pid, endpoint} = start_connection_with_cb(endpoint)
+    {:ok, _, _} = TelemetrySync.await_event(conn_collector, timeout: 2_000)
+
+    TestSupport.FailureInjector.configure(endpoint.id, fn _attempt ->
+      {:error, :connection_refused}
+    end)
+
+    ws_state = :sys.get_state(pid)
+    TestSupport.MockWSClient.disconnect(ws_state.connection, :connection_lost)
+
+    {:ok, first, first_meta} = TelemetrySync.await_event(sched_collector, timeout: 2_000)
+    assert first_meta.attempt == 1
+    assert first.delay_ms == 0
+
+    {:ok, second, second_meta} = TelemetrySync.await_event(sched_collector, timeout: 2_000)
+    assert second_meta.attempt == 2
+
+    cleanup_connection(endpoint)
+    second
   end
 
   describe "max attempts" do

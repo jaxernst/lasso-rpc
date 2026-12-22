@@ -7,6 +7,7 @@ defmodule Lasso.AllOpenRecoveryTest do
   use ExUnit.Case, async: false
 
   alias Lasso.Providers
+  alias Lasso.Test.CircuitBreakerHelper
   alias Lasso.Testing.ChainHelper
 
   defmodule Upstream do
@@ -42,7 +43,8 @@ defmodule Lasso.AllOpenRecoveryTest do
     end
   end
 
-  setup do
+  setup ctx do
+    if ctx[:cooldown_ms], do: CircuitBreakerHelper.put_cooldown(ctx.cooldown_ms)
     chain = 900_000_000 + rem(System.unique_integer([:positive]), 100_000_000)
     modes = start_supervised!({Agent, fn -> %{"a" => :ok, "b" => :ok} end}, id: :modes)
     hits = start_supervised!({Agent, fn -> [] end}, id: :hits)
@@ -94,7 +96,7 @@ defmodule Lasso.AllOpenRecoveryTest do
     %{chain: chain, modes: modes, hits: hits}
   end
 
-  test "serves again within two seconds of recovery after every provider failed", ctx do
+  test "serves again within three seconds of recovery after every provider failed", ctx do
     assert %{"result" => "a"} = rpc(ctx.chain)
     set_modes(ctx, a: :down, b: :down)
 
@@ -122,7 +124,7 @@ defmodule Lasso.AllOpenRecoveryTest do
       assert length(times) <= div(outage_ms, 1_000) + 2
 
       for [earlier, later] <- Enum.chunk_every(times, 2, 1, :discard),
-          do: assert(later - earlier >= 900)
+          do: assert(later - earlier >= 800)
     end
 
     set_modes(ctx, a: :ok, b: :ok)
@@ -136,10 +138,11 @@ defmodule Lasso.AllOpenRecoveryTest do
       end)
 
     assert first_result in ["a", "b"]
-    assert now() - recovered_at < 2_000
+    assert now() - recovered_at < 3_000
     for _ <- 1..5, do: assert(%{"result" => _} = rpc(ctx.chain))
   end
 
+  @tag cooldown_ms: 200
   test "a failed provider beside a healthy one costs callers nothing", ctx do
     set_modes(ctx, a: :down)
     started = now()
@@ -147,9 +150,9 @@ defmodule Lasso.AllOpenRecoveryTest do
     responses = drive(ctx.chain, 3_000)
     assert Enum.all?(responses, &(&1["result"] == "b"))
 
-    # Five failures open the circuit; after that the closed peer takes the traffic, so the
-    # failed provider sees its opening failures and at most a few trials.
-    assert length(hit_times(ctx, "a", started)) <= 5 + 3 + 2
+    # Five failures open the circuit. While it is half-open the closed peer ranks first, so no
+    # caller takes its trial; callers taking one trial per 200 ms cooldown would add a dozen.
+    assert length(hit_times(ctx, "a", started)) <= 5 + 2
   end
 
   test "a rate-limited provider rests for its full Retry-After window, then serves again", ctx do

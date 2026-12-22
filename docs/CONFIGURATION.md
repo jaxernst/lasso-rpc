@@ -581,7 +581,7 @@ config :lasso, :circuit_breaker,
   recovery_timeout: 1_000  # Cooldown in ms before an open circuit admits one trial
 ```
 
-`recovery_timeout` is one flat cooldown, plus up to 5% jitter. It applies after the circuit opens and again after every failed trial; it does not grow with repeated failures. A provider that stays down therefore takes about one trial request per cooldown from each breaker on each Lasso node. A rate limit never opens the circuit: routing holds the provider back for its full `Retry-After`. Connection-class circuits close after one successful trial; others need `success_threshold`. `category_recovery_timeouts` and `max_recovery_timeout` are no longer read.
+`recovery_timeout` is one flat cooldown, plus up to 5% jitter. It applies after the circuit opens and again after every failed trial; it does not grow with repeated failures. A provider that stays down therefore takes about one trial request per cooldown from each breaker on each Lasso node. A rate limit never opens the circuit: until its `Retry-After` expires, the provider ranks after every provider that is not rate-limited, and it still serves when no other route remains. Connection-class circuits close after one successful trial; others need `success_threshold`. Lasso ignores `category_recovery_timeouts` and `max_recovery_timeout`, and logs a warning at startup when either is set.
 
 Circuit settings take effect when provider instances start; restart Lasso after changing application configuration. YAML reload does not restart existing circuit breakers.
 
