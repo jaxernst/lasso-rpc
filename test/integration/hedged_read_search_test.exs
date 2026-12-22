@@ -26,7 +26,10 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
   the serial read's path: denials that clear or a block that arrives at a provider the serial
   read reached. Each such change is replayed removed, one at a time, both ways: the change
   never happening, or the provider fine from the start. The loss is excused, and printed with
-  the replay, only when one replay leaves the serial read without an answer.
+  the replay, only when one replay leaves the serial read without an answer. A change on the
+  provider the serial read answers from excuses only when the hedged read was denied by that
+  provider, or called it and found the block missing, before the change; breaker refusals
+  leave no record here, so they never excuse such a loss.
   `HEDGE_HTTP_SEARCH_CASES` and `HEDGE_SEARCH_SEED` set the number of cases per cooldown and
   the first seed.
   """
@@ -269,7 +272,8 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
     {outcome, disagreement}
   end
 
-  defp excused(seed, {route, name}), do: {:excused, %{seed: seed, route: route, replay: name}}
+  defp excused(seed, {route, name, why}),
+    do: {:excused, %{seed: seed, route: route, replay: name, why: why}}
 
   defp tally({:lost, example}, tally), do: %{tally | lost: tally.lost ++ [example]}
   defp tally({:excused, excuse}, tally), do: %{tally | excused: tally.excused ++ [excuse]}
@@ -283,7 +287,7 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
 
     outcome =
       case {serial.answered, hedged.answered} do
-        {answered, nil} when answered != nil -> {:lost, excuse(seed, fleet, serial)}
+        {answered, nil} when answered != nil -> {:lost, excuse(seed, fleet, serial, hedged)}
         {nil, answered} when answered != nil -> :gained
         _same -> :same
       end
@@ -302,22 +306,35 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
   defp answer({:answer, route}), do: route
   defp answer(:error), do: nil
 
-  # The first replay, as the provider and the replay's name, of a change on the serial read's
-  # path that leaves the serial read without an answer.
-  defp excuse(seed, fleet, serial) when length(fleet) >= 3 do
+  # The first replay, as the provider, the replay's name and why it counts, of a change on the
+  # serial read's path that leaves the serial read without an answer.
+  defp excuse(seed, fleet, serial, hedged) when length(fleet) >= 3 do
     path = Enum.map(serial.calls ++ serial.denied, &elem(&1, 0))
 
     Enum.find_value(fleet, fn upstream ->
       if upstream.route in path do
         Enum.find_value(HedgeFleet.replays(upstream, @deadline), fn {name, unchanged} ->
           fleet = List.replace_at(fleet, upstream.route, unchanged)
-          if read(seed, fleet, :serial).answered == nil, do: {upstream.route, name}
+
+          cond do
+            read(seed, fleet, :serial).answered != nil -> nil
+            upstream.route != serial.answered -> {upstream.route, name, :another_provider}
+            tried_before?(hedged, upstream, name) -> {upstream.route, name, :own_tried_before}
+            true -> nil
+          end
         end)
       end
     end)
   end
 
-  defp excuse(_seed, _fleet, _serial), do: nil
+  defp excuse(_seed, _fleet, _serial, _hedged), do: nil
+
+  defp tried_before?(hedged, %{route: route} = upstream, name) do
+    at = HedgeFleet.changed_at(upstream, name)
+
+    Enum.any?(hedged.denied, &match?({^route, denied_at} when denied_at < at, &1)) or
+      Enum.any?(hedged.calls, &match?({^route, started, _, :missing} when started < at, &1))
+  end
 
   defp read(seed, fleet, arm) do
     chain = 1_000_000_000 + System.unique_integer([:positive, :monotonic])

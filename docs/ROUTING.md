@@ -418,7 +418,7 @@ Circuit breakers track provider health per transport (HTTP/WS independently):
 
 - **Closed**: Healthy. Provider is tried normally.
 - **Half-open**: Recovering. Provider is deprioritized but periodically probed for recovery.
-- **Open**: Failing. Provider is excluded from selection entirely until timeout expires.
+- **Open**: Failing. Provider is excluded from selection until its cooldown expires (one second by default); then one request at a time may try it.
 
 Circuit breakers trip based on consecutive failures and success rate thresholds. See [OBSERVABILITY.md](OBSERVABILITY.md#circuit-breaker-metrics) for metrics and configuration.
 
@@ -454,7 +454,7 @@ shares or account for provider capacity.
 
 All strategies are subject to health tiering. The strategy determines the order within each tier, but tier ordering takes precedence.
 
-Exception: a connection-class HTTP circuit in half-open with a free probation lease and no rate limit keeps its ordinary strategy ranking instead of being deferred behind closed circuits.
+Exception: a connection-class HTTP circuit in half-open with its lease free and no rate limit keeps its ordinary strategy ranking instead of being deferred behind closed circuits.
 
 | Strategy | Within-Tier Behavior | Cross-Tier Impact |
 |----------|---------------------|-------------------|

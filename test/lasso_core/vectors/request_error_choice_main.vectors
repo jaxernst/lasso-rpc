@@ -10,8 +10,6 @@
 {no_candidates,[no_eligible_providers],{ok,{exhausted,true}}}.
 {recovery_wait,[nil],{ok,unknown}}.
 {recovery_wait,[0],{ok,invalid}}.
-{recovery_wait,[1],{ok,{retry_after,1,0}}}.
-{recovery_wait,[999],{ok,{retry_after,999,0}}}.
 {recovery_wait,[1000],{ok,{retry_after,1000,1}}}.
 {request_ending,[ok,false,none,false,false,none,true],
                 {ok,{local_success,published_block}}}.

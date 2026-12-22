@@ -51,9 +51,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
     breaker_id = {instance_id, :ws}
 
     {:ok, breaker_pid} =
-      CircuitBreaker.start_link(
-        {breaker_id, %{failure_threshold: 5, recovery_timeout: 200, success_threshold: 1}}
-      )
+      CircuitBreaker.start_link({breaker_id, %{failure_threshold: 5, recovery_timeout: 200}})
 
     {:ok, connection_pid} = Connection.start_link(endpoint)
 

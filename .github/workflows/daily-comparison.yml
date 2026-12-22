@@ -28,7 +28,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RUNNER_SHA: 612adc34abcf87dfef2230163491169eb6a728c3
+  RUNNER_SHA: 9d5ac5e9cc6e73e495ede03048b9057a0c6fa51e
   DATA_BRANCH: daily-comparison-data
 
 jobs:

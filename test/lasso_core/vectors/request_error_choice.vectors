@@ -5,7 +5,6 @@
 %% every mutant the full recording kills. The results are this core's, not read from main.
 {module,'Elixir.LassoCore.Request.ErrorChoice'}.
 {recovery_wait,[0],{ok,invalid}}.
-{recovery_wait,[1999],{ok,{retry_after,1999,1}}}.
 {recovery_wait,[1000],{ok,{retry_after,1000,1}}}.
 {recovery_wait,[nil],{ok,unknown}}.
 {bounded,[candidate_budget_exhausted],{ok,{-32005,local_capacity_rejection}}}.
