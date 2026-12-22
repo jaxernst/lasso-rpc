@@ -451,7 +451,15 @@ Each run directory keeps `summary.json`, `provenance.json`, `frozen/` (configs a
 
 `node --test scripts/trial/live/live.test.mjs` runs the scoring and mock tests. `LIVE_FULL_MOCK=1 LASSO_ARCHIVE=<archive>` adds one that starts every router against the mocks.
 
-A healthy `--mock` run takes about 15 seconds and exits 0. It prints the run directory, both mocks as `eligible`, the warm-up round, 8 round lines with every action sent (`24/24 actions sent` for the two default candidates), one verdict line per workload and the summary path. Every verdict is `inconclusive`, and that is expected. Lasso runs only when `--candidates` names it, and the second mock answers every 7th state read wrongly, so the reference reads often disagree and more than 10% of each candidate's actions are unverifiable. A run with fewer `--rounds` can also fall below the verdict floor.
+To check before a real run that every candidate starts on your machine, run them all against the mocks:
+
+```sh
+scripts/trial/live.sh --mock --candidates lasso,erpc,viem,direct-mock1,direct-mock2 --out scripts/trial/results/mock-all
+```
+
+It downloads what a real run needs, so the first time takes longer; after that it takes about a minute. It prints `viem ready`, then the same round and verdict lines as below, with `60/60 actions sent` per round, and exits 0. Its verdicts are `inconclusive` for the same reason.
+
+A healthy default `--mock` run takes about 15 seconds and exits 0. It prints the run directory, both mocks as `eligible`, the warm-up round, 8 round lines with every action sent (`24/24 actions sent` for the two default candidates), one verdict line per workload and the summary path. Every verdict is `inconclusive`, and that is expected. Lasso runs only when `--candidates` names it, and the second mock answers every 7th state read wrongly, so the reference reads often disagree and more than 10% of each candidate's actions are unverifiable. A run with fewer `--rounds` can also fall below the verdict floor.
 
 `<candidate> call counts disagree (counter N, log N, categorized N)` means the run counted that candidate's upstream dispatches three ways and got different numbers: the proxy's counter, the forwarded lines in `calls.ndjson`, and the lines scoring sorted into setup, teardown, requests, retries, hedges and probes. The proxy logs every dispatch it counts, including those still in flight when it closes, so the three should match. When they do not, the call evidence is incomplete and every workload in the run is inconclusive. Check that `calls.ndjson` is complete and is the file the run wrote; a rescore takes the counter from `provenance.json` and the log from `calls.ndjson`. If `log` and `categorized` differ, the scoring code dropped or double-counted a dispatch, and rescoring the run directory reproduces it.
 
