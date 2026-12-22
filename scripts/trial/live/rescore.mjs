@@ -7,6 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { SCORING, validateSummary } from "./score.mjs";
 import { loadRun, scoreRun } from "./evidence.mjs";
+import { fieldDetail } from "./field.mjs";
 
 const runDir = process.argv[2];
 if (!runDir || !fs.existsSync(path.join(runDir, "summary.json"))) {
@@ -14,7 +15,8 @@ if (!runDir || !fs.existsSync(path.join(runDir, "summary.json"))) {
   process.exit(2);
 }
 const run = loadRun(runDir);
-const scored = scoreRun(run);
+const field = fs.existsSync(path.join(runDir, "frozen/field-plan.json"));
+const scored = scoreRun({ ...run, detail: field ? fieldDetail(run.references) : null });
 const out = {
   ...run.summary,
   scoringVersion: SCORING.version,

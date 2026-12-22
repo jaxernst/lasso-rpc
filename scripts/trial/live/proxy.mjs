@@ -12,6 +12,11 @@ export const READ_ONLY_METHODS = Object.freeze([
   "eth_chainId", "eth_blockNumber", "eth_call", "eth_getBalance", "eth_getBlockByNumber", "eth_syncing", "net_listening", "net_version",
 ]);
 
+// What a field plan's workloads and its reference reads may send, on top of the read-only list.
+export const FIELD_METHODS = Object.freeze([
+  ...READ_ONLY_METHODS, "eth_getLogs", "eth_getStorageAt", "eth_getTransactionReceipt", "eth_getBlockReceipts", "eth_getProof",
+]);
+
 const RATE_LIMIT_CODES = new Set([-32005, 429]);
 const RATE_LIMIT_TEXT = /rate.?limit|too many requests|throttl|request limit|quota/i;
 const BACKOFF_FIRST_S = 5;
@@ -139,13 +144,16 @@ export class WindowLimiter {
 const reply = (res, status, id, message) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32603, message } }));
 
 export class Recorder {
-  constructor({ logFile, throttleFile, maxDispatches, clock, ceilings, sanitize = (s) => s, heldBy = () => null }) {
+  constructor({ logFile, throttleFile, maxDispatches, clock, ceilings, sanitize = (s) => s, heldBy = () => null, methods = READ_ONLY_METHODS, holds = null, chain = null }) {
     this.log = fs.openSync(logFile, "a");
     this.throttleLog = fs.openSync(throttleFile, "a");
     this.maxDispatches = maxDispatches;
     this.clock = clock;
     this.sanitize = sanitize;
     this.heldBy = heldBy;
+    this.methods = methods;
+    this.holds = holds;
+    this.chain = chain;
     this.holdFile = null;
     this.holdSeenMs = null;
     this.ceilings = ceilings;
@@ -166,8 +174,9 @@ export class Recorder {
     this.servers = [];
   }
 
-  // Milliseconds until `slug` may be sent to again.
-  pauseLeftMs(slug) { return Math.max(0, (this.pausedUntil[slug] ?? 0) - this.clock()); }
+  // Milliseconds until `slug` may be sent to again, by this run's pause or a Retry-After hold
+  // another run on the host recorded in the shared holds file.
+  pauseLeftMs(slug) { return Math.max(0, (this.pausedUntil[slug] ?? 0) - this.clock(), this.holds?.remainingMs(slug) ?? 0); }
 
   // Each upstream against its ceiling: the busiest one-second window of forwarded requests, and
   // how many requests the limiter held, whatever became of them after, with the longest wait.
@@ -177,20 +186,21 @@ export class Recorder {
     }]));
   }
 
-  // Starts a listener that forwards to `url` and tags dispatches with `tag`.
-  async listen(tag, slug, url) {
+  // Starts a listener that forwards to `url` and tags dispatches with `tag`. `methods` overrides the
+  // allowlist for the runner's own tags, which may read more than any candidate is allowed to.
+  async listen(tag, slug, url, methods = this.methods) {
     const ceiling = this.ceilings[slug];
     if (!(ceiling?.perSecond >= 1)) throw new Error(`upstream ${slug} has no rate ceiling`);
     this.limiters[slug] ??= new WindowLimiter(ceiling.perSecond, this.clock);
     this.sent[slug] ??= [];
-    const server = http.createServer((req, res) => this.#handle(tag, slug, url, req, res));
+    const server = http.createServer((req, res) => this.#handle(tag, slug, url, methods, req, res));
     server.keepAliveTimeout = 30_000;
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
     this.servers.push(server);
     return `http://127.0.0.1:${server.address().port}`;
   }
 
-  async #handle(tag, slug, url, req, res) {
+  async #handle(tag, slug, url, methods, req, res) {
     const chunks = [];
     for await (const c of req) chunks.push(c);
     const body = Buffer.concat(chunks);
@@ -199,7 +209,7 @@ export class Recorder {
     const id = Array.isArray(parsed) ? null : parsed?.id ?? null;
     const items = (Array.isArray(parsed) ? parsed : [parsed]).filter(Boolean).map((p) => ({ method: p.method, key: requestKey(p.method, p.params) }));
     const startMs = this.clock();
-    const notAllowed = items.length ? items.filter((i) => !READ_ONLY_METHODS.includes(i.method)).map((i) => String(i.method)) : ["unparseable body"];
+    const notAllowed = items.length ? items.filter((i) => !methods.includes(i.method)).map((i) => String(i.method)) : ["unparseable body"];
     if (notAllowed.length) {
       for (const m of notAllowed) this.blocked[m] = (this.blocked[m] ?? 0) + 1;
       this.#write({ t: startMs, tag, up: slug, items, blocked: true });
@@ -279,10 +289,13 @@ export class Recorder {
     if (asked === null) {
       pauseS = Math.min(BACKOFF_MAX_S, BACKOFF_FIRST_S * 2 ** (this.backoffs[slug] ?? 0));
       this.backoffs[slug] = (this.backoffs[slug] ?? 0) + 1;
-    } else this.retryAfterS[slug] = Math.max(this.retryAfterS[slug] ?? 0, asked);
+    } else {
+      this.retryAfterS[slug] = Math.max(this.retryAfterS[slug] ?? 0, asked);
+      this.holds?.hold(slug, asked);
+    }
     this.pausedUntil[slug] = Math.max(this.pausedUntil[slug] ?? 0, this.clock() + pauseS * 1000);
     const headers = Object.fromEntries([...r.headers].filter(([k]) => /^(retry-after|x?-?ratelimit|content-type)/i.test(k)));
-    if (!this.closed) fs.writeSync(this.throttleLog, JSON.stringify({ t: this.clock(), tag, up: slug, status: r.status, headers, body: this.sanitize(text.slice(0, 500)), retryAfterS: asked, pauseS }) + "\n");
+    if (!this.closed) fs.writeSync(this.throttleLog, JSON.stringify({ t: this.clock(), at: new Date().toISOString(), chain: this.chain, tag, up: slug, status: r.status, headers, body: this.sanitize(text.slice(0, 500)), retryAfterS: asked, pauseS }) + "\n");
   }
 
   #write(entry) { if (!this.closed) fs.writeSync(this.log, JSON.stringify(entry) + "\n"); }

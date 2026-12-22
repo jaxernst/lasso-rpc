@@ -1,0 +1,499 @@
+{
+  "id": "field-example",
+  "status": "example",
+  "label": "Example field plan",
+  "protocol": {
+    "name": "field-v1.md, section A and the common rules",
+    "sha256": "6d2c66aa847878e718f08da930f7f2f3532117d0842cb9d3c16812b8706c661e"
+  },
+  "kind": "live",
+  "candidates": [
+    "lasso",
+    "erpc",
+    "viem",
+    "direct-<upstream>"
+  ],
+  "caps": {
+    "gapMs": 600,
+    "maxClientActionsPerSecond": 1.7,
+    "maxDispatches": 6000,
+    "stopAfterRateLimits": 20,
+    "stopAfterRetryAfterS": 60,
+    "referenceGapMs": 250,
+    "settleS": 30
+  },
+  "deadlinesMs": {
+    "wallet-portfolio": 2000,
+    "dex-quote": 1500,
+    "lending-market": 2500,
+    "recent-logs": 2000,
+    "historical-state": 3000,
+    "historical-item": 3000
+  },
+  "chains": {
+    "ethereum": {
+      "rounds": 6,
+      "maxDispatches": 3000,
+      "upstreams": {
+        "use": [
+          "publicnode",
+          "blockpi"
+        ],
+        "witnesses": [],
+        "selection": {
+          "order": [
+            "publicnode",
+            "blockpi"
+          ],
+          "required": 2,
+          "count": 2
+        },
+        "exclusions": []
+      },
+      "workloads": [
+        "wallet-portfolio",
+        "dex-quote",
+        "lending-market",
+        "recent-logs",
+        "historical-state-recent",
+        "historical-state-intermediate",
+        "historical-state-older",
+        "historical-item-recent",
+        "historical-item-intermediate",
+        "historical-item-older"
+      ],
+      "recentLogs": {
+        "rangeBlocks": 5,
+        "filters": [
+          {
+            "label": "USDC Transfer",
+            "address": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+            ]
+          },
+          {
+            "label": "WETH Transfer",
+            "address": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+            ]
+          }
+        ]
+      },
+      "historical": {
+        "depths": {
+          "recent": 25,
+          "intermediate": 7200,
+          "older": 2628000
+        },
+        "native": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+        "token": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "tokenSupplySlot": "0xb"
+      },
+      "rateCeilings": {
+        "publicnode": {
+          "perSecond": 20,
+          "source": null,
+          "reason": "PublicNode publishes no per-client limit for its keyless endpoints. 20 per second is a conservative default above the busiest second recorded in earlier runs, 16 requests with no 429."
+        },
+        "blockpi": {
+          "perSecond": 10,
+          "source": "https://blockpi.io/blog/important-update-request-rate-changes-for-blockpi-services-dc0bc993c73e",
+          "reason": "BlockPI's published public-tier limit is 10 requests per second."
+        }
+      },
+      "expectedLimiterDelay": {
+        "method": "Plan arithmetic at gapMs 600 with the planned workloads and five candidates (Lasso, eRPC, viem and one direct candidate per used upstream). Action starts are 600 ms apart, so at most two start in any one-second window, and the candidate order rotates so those two are the same action for two candidates. The candidate-phase bound per upstream assumes every request of both actions, plus one later stage of the action before them, goes to that one upstream; average load assumes the three routers send everything to it, beside its own direct candidate. Reference reads ask each reference upstream at most once per referenceGapMs (250 ms), so at most 4 per second. Router health probes are assumed to add at most one request per second per upstream; mock runs have no routers, so the first window's rateCeilings report checks that. Retries and hedges can double a busy second; the limiter delays a request only then. Every run reports the paced count and busiest second per upstream (rateCeilings.pacedRequests, maxObservedPerSecond), and the mock dry run with --plan-ceilings checks the direct-candidate and reference share.",
+        "gapMs": 600,
+        "roundsPerWindow": 6,
+        "actionsPerRoundPerCandidate": 20,
+        "requestsPerRoundPerCandidate": 49,
+        "scheduleSecondsPerRound": 60,
+        "upstreams": {
+          "publicnode": {
+            "role": "candidate and reference",
+            "perSecond": 20,
+            "averagePerSecondAtMost": 3.3,
+            "peakPerSecondAtMost": 10,
+            "expectedDelayedRequestsPerWindow": 0,
+            "expected": "none: the bound of 10 per second is under the cap of 20; a delay needs retries or hedges to double a busy second"
+          },
+          "blockpi": {
+            "role": "candidate and reference",
+            "perSecond": 10,
+            "averagePerSecondAtMost": 3.3,
+            "peakPerSecondAtMost": 10,
+            "expectedDelayedRequestsPerWindow": 0,
+            "expected": "rare: the bound of 10 per second equals the cap of 10, which the limiter still allows; a delay needs a retry, a hedge or an extra probe in a second whose two actions and carried stage all went to this upstream"
+          }
+        }
+      }
+    },
+    "base": {
+      "rounds": 5,
+      "maxDispatches": 1500,
+      "upstreams": {
+        "use": [
+          "publicnode",
+          "sentio"
+        ],
+        "witnesses": [
+          "pocket"
+        ],
+        "selection": {
+          "order": [
+            "publicnode",
+            "bloxroute",
+            "tenderly",
+            "sentio",
+            "pocket",
+            "drpc",
+            "blockreq",
+            "thirdweb"
+          ],
+          "required": 1,
+          "count": 2
+        },
+        "exclusions": []
+      },
+      "workloads": [
+        "recent-logs",
+        "historical-state-recent",
+        "historical-state-intermediate",
+        "historical-state-older",
+        "historical-item-recent",
+        "historical-item-intermediate",
+        "historical-item-older"
+      ],
+      "recentLogs": {
+        "rangeBlocks": 15,
+        "filters": [
+          {
+            "label": "USDC Transfer",
+            "address": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+            ]
+          },
+          {
+            "label": "WETH Transfer",
+            "address": "0x4200000000000000000000000000000000000006",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+            ]
+          }
+        ]
+      },
+      "historical": {
+        "depths": {
+          "recent": 150,
+          "intermediate": 43200,
+          "older": 15768000
+        },
+        "native": "0x4200000000000000000000000000000000000006",
+        "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+        "tokenSupplySlot": "0xb"
+      },
+      "rateCeilings": {
+        "publicnode": {
+          "perSecond": 20,
+          "source": null,
+          "reason": "PublicNode publishes no per-client limit for its keyless endpoints. 20 per second is the default live/pins.json sets from Ethereum runs, whose busiest second was 16 requests with no 429; this chain's endpoint has no recorded history, and the expected peak below stays well under it."
+        },
+        "bloxroute": {
+          "perSecond": 10,
+          "source": null,
+          "reason": "No published keyless limit is recorded for this endpoint. 10 per second is the conservative default live/pins.json gives dRPC."
+        },
+        "tenderly": {
+          "perSecond": 10,
+          "source": null,
+          "reason": "No published keyless limit is recorded for this endpoint. 10 per second is the conservative default live/pins.json gives dRPC."
+        },
+        "sentio": {
+          "perSecond": 10,
+          "source": null,
+          "reason": "No published keyless limit is recorded for this endpoint. 10 per second is the conservative default live/pins.json gives dRPC."
+        },
+        "pocket": {
+          "perSecond": 5,
+          "source": "config/profiles/public.yml base_pocket",
+          "reason": "The rate limit Lasso's public profile ships for this keyless endpoint."
+        },
+        "drpc": {
+          "perSecond": 5,
+          "source": "config/profiles/public.yml base_drpc",
+          "reason": "The rate limit Lasso's public profile ships for this keyless endpoint."
+        },
+        "blockreq": {
+          "perSecond": 5,
+          "source": "config/profiles/public.yml base_blockreq",
+          "reason": "The rate limit Lasso's public profile ships for this keyless endpoint."
+        },
+        "thirdweb": {
+          "perSecond": 2,
+          "source": "config/profiles/public.yml base_thirdweb",
+          "reason": "The rate limit Lasso's public profile ships for this keyless endpoint."
+        }
+      },
+      "expectedLimiterDelay": {
+        "method": "Plan arithmetic at gapMs 600 with the planned workloads and five candidates (Lasso, eRPC, viem and one direct candidate per used upstream). Action starts are 600 ms apart, so at most two start in any one-second window, and the candidate order rotates so those two are the same action for two candidates. The candidate-phase bound per upstream assumes every request of both actions, plus one later stage of the action before them, goes to that one upstream; average load assumes the three routers send everything to it, beside its own direct candidate. Reference reads ask each reference upstream at most once per referenceGapMs (250 ms), so at most 4 per second. Router health probes are assumed to add at most one request per second per upstream; mock runs have no routers, so the first window's rateCeilings report checks that. Retries and hedges can double a busy second; the limiter delays a request only then. Every run reports the paced count and busiest second per upstream (rateCeilings.pacedRequests, maxObservedPerSecond), and the mock dry run with --plan-ceilings checks the direct-candidate and reference share.",
+        "gapMs": 600,
+        "roundsPerWindow": 5,
+        "actionsPerRoundPerCandidate": 8,
+        "requestsPerRoundPerCandidate": 17,
+        "scheduleSecondsPerRound": 24,
+        "upstreams": {
+          "publicnode": {
+            "role": "candidate and reference",
+            "perSecond": 20,
+            "averagePerSecondAtMost": 2.8,
+            "peakPerSecondAtMost": 8,
+            "expectedDelayedRequestsPerWindow": 0,
+            "expected": "none: the bound of 8 per second is under the cap of 20; a delay needs retries or hedges to double a busy second"
+          },
+          "sentio": {
+            "role": "candidate and reference",
+            "perSecond": 10,
+            "averagePerSecondAtMost": 2.8,
+            "peakPerSecondAtMost": 8,
+            "expectedDelayedRequestsPerWindow": 0,
+            "expected": "none: the bound of 8 per second is under the cap of 10; a delay needs retries or hedges to double a busy second"
+          },
+          "pocket": {
+            "role": "reference only",
+            "perSecond": 5,
+            "peakPerSecondAtMost": 4,
+            "expectedDelayedRequestsPerWindow": 0,
+            "expected": "none: reference reads reach it at most 4 per second, under the cap of 5"
+          }
+        }
+      }
+    },
+    "arbitrum": {
+      "rounds": 5,
+      "maxDispatches": 1500,
+      "upstreams": {
+        "use": [
+          "publicnode",
+          "thirdweb"
+        ],
+        "witnesses": [
+          "nodies"
+        ],
+        "selection": {
+          "order": [
+            "publicnode",
+            "thirdweb",
+            "blast",
+            "tenderly",
+            "nodies",
+            "drpc"
+          ],
+          "required": 1,
+          "count": 2
+        },
+        "exclusions": []
+      },
+      "workloads": [
+        "recent-logs",
+        "historical-state-recent",
+        "historical-state-intermediate",
+        "historical-state-older",
+        "historical-item-recent",
+        "historical-item-intermediate",
+        "historical-item-older"
+      ],
+      "recentLogs": {
+        "rangeBlocks": 20,
+        "filters": [
+          {
+            "label": "USDC Transfer",
+            "address": "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+            ]
+          },
+          {
+            "label": "WETH Transfer",
+            "address": "0x82af49447d8a07e3bd95bd0d56f35241523fbab1",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+            ]
+          }
+        ]
+      },
+      "historical": {
+        "depths": {
+          "recent": 60,
+          "intermediate": 345600,
+          "older": 126144000
+        },
+        "native": "0x82af49447d8a07e3bd95bd0d56f35241523fbab1",
+        "token": "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+        "tokenSupplySlot": "0xb"
+      },
+      "rateCeilings": {
+        "publicnode": {
+          "perSecond": 20,
+          "source": null,
+          "reason": "PublicNode publishes no per-client limit for its keyless endpoints. 20 per second is the default live/pins.json sets from Ethereum runs, whose busiest second was 16 requests with no 429; this chain's endpoint has no recorded history, and the expected peak below stays well under it."
+        },
+        "thirdweb": {
+          "perSecond": 10,
+          "source": null,
+          "reason": "No published keyless limit is recorded for this endpoint. 10 per second is the conservative default live/pins.json gives dRPC."
+        },
+        "blast": {
+          "perSecond": 10,
+          "source": null,
+          "reason": "No published keyless limit is recorded for this endpoint. 10 per second is the conservative default live/pins.json gives dRPC."
+        },
+        "tenderly": {
+          "perSecond": 10,
+          "source": null,
+          "reason": "No published keyless limit is recorded for this endpoint. 10 per second is the conservative default live/pins.json gives dRPC."
+        },
+        "nodies": {
+          "perSecond": 10,
+          "source": null,
+          "reason": "No published keyless limit is recorded for this endpoint. 10 per second is the conservative default live/pins.json gives dRPC."
+        },
+        "drpc": {
+          "perSecond": 10,
+          "source": "https://docs.drpc.org/howitworks/ratelimiting",
+          "reason": "dRPC publishes its free-tier limit in compute units per minute per IP, not requests; 10 per second is a conservative default that is not converted from those units."
+        }
+      },
+      "expectedLimiterDelay": {
+        "method": "Plan arithmetic at gapMs 600 with the planned workloads and five candidates (Lasso, eRPC, viem and one direct candidate per used upstream). Action starts are 600 ms apart, so at most two start in any one-second window, and the candidate order rotates so those two are the same action for two candidates. The candidate-phase bound per upstream assumes every request of both actions, plus one later stage of the action before them, goes to that one upstream; average load assumes the three routers send everything to it, beside its own direct candidate. Reference reads ask each reference upstream at most once per referenceGapMs (250 ms), so at most 4 per second. Router health probes are assumed to add at most one request per second per upstream; mock runs have no routers, so the first window's rateCeilings report checks that. Retries and hedges can double a busy second; the limiter delays a request only then. Every run reports the paced count and busiest second per upstream (rateCeilings.pacedRequests, maxObservedPerSecond), and the mock dry run with --plan-ceilings checks the direct-candidate and reference share.",
+        "gapMs": 600,
+        "roundsPerWindow": 5,
+        "actionsPerRoundPerCandidate": 8,
+        "requestsPerRoundPerCandidate": 17,
+        "scheduleSecondsPerRound": 24,
+        "upstreams": {
+          "publicnode": {
+            "role": "candidate and reference",
+            "perSecond": 20,
+            "averagePerSecondAtMost": 2.8,
+            "peakPerSecondAtMost": 8,
+            "expectedDelayedRequestsPerWindow": 0,
+            "expected": "none: the bound of 8 per second is under the cap of 20; a delay needs retries or hedges to double a busy second"
+          },
+          "thirdweb": {
+            "role": "candidate and reference",
+            "perSecond": 10,
+            "averagePerSecondAtMost": 2.8,
+            "peakPerSecondAtMost": 8,
+            "expectedDelayedRequestsPerWindow": 0,
+            "expected": "none: the bound of 8 per second is under the cap of 10; a delay needs retries or hedges to double a busy second"
+          },
+          "nodies": {
+            "role": "reference only",
+            "perSecond": 10,
+            "peakPerSecondAtMost": 4,
+            "expectedDelayedRequestsPerWindow": 0,
+            "expected": "none: reference reads reach it at most 4 per second, under the cap of 10"
+          }
+        }
+      }
+    }
+  },
+  "schedule": {
+    "status": "unfrozen until approval",
+    "rule": "28 windows over 14 UTC days, two a day 12 hours apart. Day d uses offsetsHours[d mod 4] after its UTC midnight: 03:00 and 15:00, 06:00 and 18:00, 09:00 and 21:00, 12:00 and 00:00 the next day, so the series covers 8 hours of the UTC day. Each window is 90 minutes and sending stops when it closes. Chain order cycles through all 6 orders. No window comes within the guard of the daily run's slot.",
+    "pattern": {
+      "days": 14,
+      "offsetsHours": [
+        [
+          3,
+          15
+        ],
+        [
+          6,
+          18
+        ],
+        [
+          9,
+          21
+        ],
+        [
+          12,
+          24
+        ]
+      ],
+      "windowMinutes": 90,
+      "chainOrders": [
+        [
+          "ethereum",
+          "base",
+          "arbitrum"
+        ],
+        [
+          "base",
+          "arbitrum",
+          "ethereum"
+        ],
+        [
+          "arbitrum",
+          "ethereum",
+          "base"
+        ],
+        [
+          "ethereum",
+          "arbitrum",
+          "base"
+        ],
+        [
+          "arbitrum",
+          "base",
+          "ethereum"
+        ],
+        [
+          "base",
+          "ethereum",
+          "arbitrum"
+        ]
+      ]
+    },
+    "dailyRun": {
+      "startUtc": "02:20",
+      "minutes": 6,
+      "guardMinutes": 30,
+      "what": "the scheduled daily Ethereum comparison, 19:20 Mountain"
+    },
+    "earliestStartAfterApprovalH": 24,
+    "approvedAt": null,
+    "start": null,
+    "windows": [],
+    "windowsSha256": null,
+    "freeze": "at approval the owner sets start (a UTC date) with the first window at least 24 h after approval; node scripts/trial/live/freeze-schedule.mjs writes the exact windows, approvedAt and windowsSha256, and the plan is hashed again before any traffic",
+    "layout": "each window runs as live.sh --plan PLAN --window N --out SERIES/window-N"
+  },
+  "operations": {
+    "serialization": "Real-provider runs never overlap on a host, in any mode: daily, field or injected. Each process has its own rate limiter, so two runs at once could together exceed a provider's cap. Runs are serialized; the shared holds file in the cache only coordinates Retry-After holds, not rates.",
+    "host": {
+      "requirement": "an always-on host that can start every window inside its slot",
+      "status": "open dependency, not approved; several slots fall overnight in Mountain time, when a sleeping laptop would miss them",
+      "startCondition": "the series does not start until the owner approves a host"
+    },
+    "missedWindows": "A window not started inside its slot stays missing and visible in the analysis. There are no make-up runs."
+  },
+  "analysis": {
+    "script": "scripts/trial/live/field-analysis.mjs",
+    "when": "once, after the last scheduled window closes; never extend a window, add rounds or add calls after seeing results",
+    "window": "descriptive only, scored by the shared per-window scorer; its rounds are below the floor for a directional verdict (rivals x 2^(1-rounds) is not under alpha)",
+    "unit": "one matched window per chain, workload and rival, with the configuration held fixed (scenario, candidate versions and frozen configs equal to the chain's first recorded window)",
+    "statistic": "sign of the paired difference in useful actions, Lasso minus the rival, over scheduled actions both verified in the window",
+    "test": "exact two-sided sign test over matched windows with a nonzero sign; actions and serial rounds are never treated as independent windows",
+    "multiplicity": "Holm step-down over the chain's four rivals; significant when the adjusted p is strictly under alpha, compared before rounding",
+    "alpha": 0.05,
+    "verdicts": "loss when any rival is significantly ahead; win when Lasso is significantly ahead of all four; tie when each rival is significantly behind or matched Lasso's useful outcome on every paired action; otherwise inconclusive. A zero net difference alone is inconclusive",
+    "gaps": "every planned action is counted; missing windows, partial windows (stopped early or short of planned rounds), planned-short windows and windows excluded for a configuration change or a failed proxy integrity check are listed apart",
+    "limiter": "the rate-limiter gap carries over from the per-window scorer: if, in any matched window, the limiter delayed a late, wrong or error action of any candidate in a workload, that chain and workload's series verdict is inconclusive, with the comparisons still reported and the windows listed",
+    "sensitivity": "the same test over windows clustered by UTC day; a comparison whose day-clustered direction differs from the window-level one is flagged unstable",
+    "losses": "every window in which a rival had more useful actions than Lasso is listed, whatever the verdict"
+  }
+}

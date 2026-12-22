@@ -77,16 +77,17 @@ export function limiterGaps(countsByCandidate) {
 }
 
 // Scores every scheduled action. `records` has one entry per round, workload, action and
-// candidate; a record with `sent: false` was never sent. `references` maps request keys to
-// { agreed, sha }. `lines` are every calls.ndjson line: call counts and the bypass check use the
-// forwarded ones, limiter waits use all of them. `facts` are the run-level facts runGaps reads,
-// plus the host load.
-export function scoreRun({ workloads, candidates, records, references, lines, measureStartMs, measureEndMs, plannedRounds, counters, facts }) {
+// candidate; a record with `sent: false` was never sent, and a record's `keys`, when present, are
+// the request keys its round materialized. `references` maps request keys to { agreed, sha }.
+// `lines` are every calls.ndjson line: call counts and the bypass check use the forwarded ones,
+// limiter waits use all of them. `facts` are the run-level facts runGaps reads, plus the host load.
+// `detail(actions, workload)`, when given, adds fields to each result row from its scored actions.
+export function scoreRun({ workloads, candidates, records, references, lines, measureStartMs, measureEndMs, plannedRounds, counters, facts, detail = null }) {
   const dispatches = lines.filter(forwarded);
   const verifiable = new Map();
   for (const r of records.filter((x) => x.sent !== false)) {
     const id = slotId(r);
-    if (!verifiable.has(id)) verifiable.set(id, slotVerifiable(actionKeys(workloads.find((w) => w.id === r.workload), r.action, r.block), references));
+    if (!verifiable.has(id)) verifiable.set(id, slotVerifiable(r.keys ?? actionKeys(workloads.find((w) => w.id === r.workload), r.action, r.block), references));
   }
   const scored = records.map((r) => {
     const w = workloads.find((x) => x.id === r.workload);
@@ -141,6 +142,7 @@ export function scoreRun({ workloads, candidates, records, references, lines, me
         calls: b.request + b.retry + b.hedge + b.probe,
         scheduled: t.scheduled, verified: t.total, neverSent: t.neverSent, unverifiable: t.unverifiable, attempts: t.attempts,
         usefulByRound: t.usefulByRound, usefulRoundSd: t.usefulRoundSd, ...limiter[c], callsBreakdown: b,
+        ...(detail ? detail(actionsByCandidate[c], w) : {}),
       };
     });
     const v = verdict(rows, actionsByCandidate, [...gaps, ...limiterGaps(limiter)], SCORING, hostNote);
