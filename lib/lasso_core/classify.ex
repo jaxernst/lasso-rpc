@@ -155,7 +155,8 @@ defmodule LassoCore.Classify do
   # Erigon rpc/jsonrpc/eth_api.go.
   @pruned_old_data_window Regex.compile!(
                             "\\Aold data not available due to pruning: requested block \\d+, " <>
-                              "(?:blocks are|history is) available from block \\d+\\z"
+                              "(?:blocks are|history is) available from block \\d+\\z",
+                            ""
                           )
   # Erigon rpc/jsonrpc/eth_receipts.go, v3.1 to v3.3.
   @pruned_old_data ~r/\Aold data not available due to pruning\z/
