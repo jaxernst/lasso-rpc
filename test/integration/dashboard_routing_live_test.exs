@@ -190,16 +190,21 @@ defmodule LassoWeb.DashboardRoutingLiveTest do
     end
   end
 
-  defp await_exact_traffic(view, count, attempts \\ 60)
+  # The headline shows the count only once every cluster node has answered without
+  # drops, so wait for the rendered count rather than the assign alone.
+  defp await_exact_traffic(view, count, attempts \\ 100)
 
-  defp await_exact_traffic(_view, count, 0),
-    do: flunk("LiveView did not receive exact traffic count #{count}")
+  defp await_exact_traffic(view, count, 0) do
+    traffic = :sys.get_state(view.pid).socket.assigns.traffic_metrics
+    flunk("LiveView did not show exact traffic count #{count}: #{inspect(traffic)}")
+  end
 
   defp await_exact_traffic(view, count, attempts) do
-    _html = render(view)
+    html = render(view)
     state = :sys.get_state(view.pid)
 
-    if get_in(state.socket.assigns, [:traffic_metrics, :count]) == count do
+    if get_in(state.socket.assigns, [:traffic_metrics, :count]) == count and
+         html =~ "Success (#{count})" do
       state
     else
       Process.sleep(50)
