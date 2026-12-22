@@ -77,18 +77,19 @@ record() {
 
   # The day a summary claims, and every reason it may not have one.
   local summaries=("$attempt"/evidence/*/summary.json)
-  local summary=null run="" bytes=0
+  local summary=/dev/null run="" bytes=0
   if ((${#summaries[@]} == 1)) && [[ -f "${summaries[0]}" ]] && jq -e 'type == "object"' "${summaries[0]}" > /dev/null 2>&1; then
-    summary=$(cat "${summaries[0]}")
+    summary=${summaries[0]}
     run=$(basename "$(dirname "${summaries[0]}")")
     bytes=$(wc -c < "${summaries[0]}" | tr -d ' ')
   fi
-  local checks=null
-  [[ -f "$attempt/checks.json" ]] && checks=$(cat "$attempt/checks.json")
+  local checks=/dev/null
+  [[ -f "$attempt/checks.json" ]] && checks=$attempt/checks.json
   local verdict
-  verdict=$(jq -n --argjson s "$summary" --argjson c "$checks" --arg sha "$sha" --arg started "$started" --arg finished "$finished" \
+  verdict=$(jq -n --slurpfile summary "$summary" --slurpfile checks "$checks" --arg sha "$sha" --arg started "$started" --arg finished "$finished" \
     --arg run "$run" --argjson bytes "$bytes" '
     def secs: sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601;
+    $summary[0] as $s | $checks[0] as $c |
     [
       (if $c == null then "the runner did not run" else empty end),
       (if $c != null and $c.runnerExit != 0 then "the runner exited \($c.runnerExit)" else empty end),

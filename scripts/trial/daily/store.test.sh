@@ -55,7 +55,7 @@ big=$(attempt 6 live daily)
 summary=$(echo "$big"/evidence/*/summary.json)
 jq '.pad = ("x" * 530000)' "$summary" > "$work/big.json"
 mv "$work/big.json" "$summary"
-[[ $(record 6 "$big") == 3 ]] || fail "a summary over 512 KiB was accepted"
+[[ $(record 6 "$big") == 3 ]] || fail "a summary over 512 KiB was not refused: $(cat "$work/out")"
 grep -q "over 512 KiB" "$work/out" || fail "the oversized summary's reason is missing"
 ok "a summary over 512 KiB is kept as a refused attempt"
 
