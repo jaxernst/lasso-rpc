@@ -22,7 +22,11 @@ defmodule Lasso.RPC.RequestRunner do
   alias LassoCore.{Budget, Classify, Ending, Engine, Request}
 
   # Log evidence verdicts that hold an answer while the request's other candidates are tried.
-  @held [:unsettled_block, :unconfirmed]
+  @held [:unsettled_block, :unconfirmed, :sources_disagree]
+
+  # Unverified verdicts on an answer that holds every log the evidence has, or that no check
+  # judged, so a held answer gives way to it.
+  @complete [:beyond_receipts, :bloom_only, :disabled]
 
   def run(walk) do
     case Shell.prepare(walk) do
@@ -400,12 +404,13 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   # A logs answer is judged against its block evidence before the request accepts it. A matched
-  # answer needs no missing-block recovery; a contradicted one fails over. An answer the
-  # evidence shows missing logs at a block near the head, or at a block whose hash no second
-  # source confirmed, is held while the request's other candidates are tried, and only one that
-  # matches the evidence replaces it. During a
-  # missing-block recovery, an alternate that contradicts the evidence, or is missing the same
-  # logs, gives way to the held original.
+  # answer needs no missing-block recovery; a contradicted one fails over. When the request has
+  # no head policy and no null recovery, an answer the evidence shows missing logs at a block
+  # near the head, or at a block whose hash a fresh header did not confirm, is held while the
+  # request's other candidates are tried. It gives way to an alternate that matches the
+  # evidence, holds every log the evidence has, or was not checked. During a missing-block
+  # recovery, an alternate that contradicts the evidence, or is missing the same logs, gives way
+  # to the held original.
   defp verify_logs(
          %{evidence: plan, walk: %{ctx: %{method: "eth_getLogs"}} = walk} = state,
          report
@@ -416,6 +421,7 @@ defmodule Lasso.RPC.RequestRunner do
 
     case {state.held_logs, state.recovery, finding.verdict} do
       {%{}, _recovery, :matched} -> {state, %{report | recovery: nil}}
+      {%{}, _recovery, {:unverified, r}} when r in @complete -> {state, %{report | recovery: nil}}
       {%{}, _recovery, {_tag, reason}} -> {:contradicted, reason, state}
       {nil, {_, _}, {:contradicted, _reason}} -> {:unproven, state}
       {nil, {_, _}, {:unverified, reason}} when reason in @held -> {:unproven, state}

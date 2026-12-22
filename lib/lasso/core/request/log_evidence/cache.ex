@@ -68,6 +68,15 @@ defmodule Lasso.RPC.LogEvidence.Cache do
     end
   end
 
+  @doc "Forgets the scope's hint at a height, so the next read there fetches its header again."
+  @spec drop_hint(scope(), non_neg_integer()) :: :ok
+  def drop_hint(scope, number) do
+    :ets.delete(@table, {scope, :number, number})
+    :ok
+  rescue
+    ArgumentError -> :ok
+  end
+
   @doc "Keeps a verified block; any other evidence is ignored."
   @spec put_block(pos_integer(), term(), term()) :: :ok
   def put_block(chain_id, {:verified, %{hash: hash} = block}, source),
