@@ -7,10 +7,14 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
   Each candidate becomes a mock provider that replies after the candidate's delay, with its head
   planted in the block registry and moved when the block reaches it. A refusal becomes dispatch
   capacity denied until it clears, or throughout, and shared instances become separate ones.
-  The read is `eth_getBalance` at block 100 with a 2 s timeout, once as a client read, which
-  hedges after 200 ms with the spare send, and once as a system read, which walks serially,
-  each on a fresh chain. The same fleet also runs through the simulated walk with that hedge,
-  and every seed where the two layers' outcomes differ is printed and counted.
+  The read is a client `eth_getBalance` at block 100 with a 2 s timeout under the priority
+  strategy, run twice, each on a fresh chain. The hedged read meets unmeasured routes and hedges
+  after 200 ms with the spare send. Before the serial read, every route records three 500 ms
+  answers, which put its hedge point at 2 s, past every attempt's timeout, so it walks serially,
+  and it fails if a call or a denial starts beside an attempt still live. Under the priority
+  strategy that evidence reaches nothing but the hedge point, so the two reads differ only by
+  the hedge. The same fleet also runs through the simulated walk with that hedge, and every
+  seed where the two layers' outcomes differ is printed and counted.
 
   A case fails when the serial read answers and the hedged read does not. With three or more
   providers a loss must repeat to fail, and the one excuse needs a change during the read on
@@ -26,6 +30,8 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
   alias Lasso.BlockSync.Registry
   alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Providers.Catalog
+  alias Lasso.RPC.{AttemptIdentity, AttemptProjection, AttemptTerminal}
+  alias Lasso.RPC.RoutingEvidence.Workload
   alias Lasso.Test.{EngineSimulation, HedgeFleet}
   alias Lasso.Testing.{ChainHelper, MockProviderBehavior}
 
@@ -33,6 +39,9 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
   @deadline 2_000
   @hedge_after 200
   @hang @deadline + 200
+  @measured_us 500_000
+  @first_share 60
+  @slack 25
   @serial %{settle: :first_accepted, max_sends: 3, hedge: :none}
   @spare Map.merge(@serial, %{hedge: :budgeted, hedge_send: :spare})
   @tally %{cases: 0, lost: [], excused: [], gained: 0, unsteady: 0, disagree: []}
@@ -127,8 +136,8 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
       HedgeFleet.turn(2, {:failure, 2, :network_error, :fallback, %{}}, 700, :open)
     ]
 
-    serial = read(0, fleet, :system)
-    hedged = read(0, fleet, :client)
+    serial = read(0, fleet, :serial)
+    hedged = read(0, fleet, :hedged)
 
     assert serial.answered == nil
     assert hedged.answered == serial.answered
@@ -177,8 +186,8 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
   defp tally(:same, tally), do: tally
 
   defp compare(seed, fleet) do
-    serial = read(seed, fleet, :system)
-    hedged = read(seed, fleet, :client)
+    serial = read(seed, fleet, :serial)
+    hedged = read(seed, fleet, :hedged)
 
     outcome =
       case {serial.answered, hedged.answered} do
@@ -209,7 +218,7 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
       if upstream.route in path do
         Enum.find_value(HedgeFleet.replays(upstream, @deadline), fn {name, unchanged} ->
           fleet = List.replace_at(fleet, upstream.route, unchanged)
-          if read(seed, fleet, :system).answered == nil, do: {upstream.route, name}
+          if read(seed, fleet, :serial).answered == nil, do: {upstream.route, name}
         end)
       end
     end)
@@ -217,9 +226,9 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
 
   defp excuse(_seed, _fleet, _serial), do: nil
 
-  defp read(seed, fleet, origin) do
+  defp read(seed, fleet, arm) do
     chain = 1_000_000_000 + System.unique_integer([:positive, :monotonic])
-    tag = "search-#{seed}-#{origin}-#{System.unique_integer([:positive])}"
+    tag = "search-#{seed}-#{arm}-#{System.unique_integer([:positive])}"
     started = :atomics.new(1, signed: true)
     observer = self()
 
@@ -234,6 +243,7 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
 
     setup_providers(specs, chain: chain)
     instances = for upstream <- fleet, do: instance(chain, tag, upstream)
+    if arm == :serial, do: Enum.each(Enum.zip(fleet, instances), &measure(chain, tag, &1))
 
     for {upstream, instance} <- Enum.zip(fleet, instances) do
       if upstream.head, do: :ok = Registry.put_height(chain, instance, upstream.head, :http, %{})
@@ -263,7 +273,7 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
       profile: "public",
       strategy: :priority,
       timeout_ms: @deadline,
-      request_origin: origin
+      request_origin: :client
     }
 
     result = RequestPipeline.execute_via_channels(chain, "eth_getBalance", @balance, options)
@@ -272,8 +282,63 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
     Enum.each(arrivals, &Process.exit(&1, :kill))
     for upstream <- fleet, do: :persistent_term.erase({DeniesUntil, "#{tag}-#{upstream.route}"})
     ChainHelper.remove_chain("public", chain)
+
+    if arm == :serial,
+      do: assert(beside(run) == [], "the serial read sent beside a live attempt: #{inspect(run)}")
+
     %{calls: run.calls, denied: run.denied, answered: answered(result, run.calls)}
   end
+
+  defp measure(chain, tag, {upstream, instance}) do
+    provider_id = "#{tag}-#{upstream.route}"
+    now = System.monotonic_time(:microsecond)
+
+    for offset <- 0..2 do
+      event = measured(chain, provider_id, instance, now + offset)
+      assert :ok = AttemptProjection.apply_control(event)
+    end
+  end
+
+  defp measured(chain, provider_id, instance, at) do
+    identity =
+      AttemptIdentity.new(
+        request_id: "measured-#{provider_id}",
+        attempt_id: "measured-#{provider_id}-#{at}",
+        profile: "public",
+        chain_id: chain,
+        upstream_instance_id: instance,
+        transport: :http,
+        route_generation: Catalog.active_generation(),
+        circuit_scope: :broad,
+        circuit_epoch: 1,
+        execution_safety: :replay_safe,
+        routing_intent: "priority",
+        workload_key: Workload.encode(Workload.for_request(:client, "eth_getBalance")),
+        request_budget_ms: @deadline,
+        candidate_admission_count: 1,
+        dispatch_count: 1
+      )
+
+    fact = AttemptTerminal.Response.new(identity, :success, @measured_us)
+    %{AttemptProjection.new(fact, provider_id, "eth_getBalance") | emitted_at_us: at}
+  end
+
+  # The start of each call or denial that falls while an earlier call is still live for the
+  # runner: before it ends and before its cutoff. A first send that has a fallback, the only kind
+  # that can hedge, is cut at a share of the time left; later sends run to the deadline.
+  defp beside(run) do
+    calls = Enum.sort_by(run.calls, &elem(&1, 1))
+
+    live =
+      for {{_index, started, ended, _reply}, n} <- Enum.with_index(calls),
+          do: {started, min(ended || @deadline, cutoff(n, started))}
+
+    starts = Enum.map(calls ++ run.denied, &elem(&1, 1))
+    for at <- starts, {started, until} <- live, at > started + @slack, at < until - @slack, do: at
+  end
+
+  defp cutoff(0, started), do: started + div((@deadline - started) * @first_share, 100)
+  defp cutoff(_n, _started), do: @deadline
 
   defp instance(chain, tag, upstream),
     do: Catalog.lookup_instance_id("public", chain, "#{tag}-#{upstream.route}")
