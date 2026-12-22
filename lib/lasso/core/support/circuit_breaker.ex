@@ -62,12 +62,10 @@ defmodule Lasso.Core.Support.CircuitBreaker do
     :transport,
     :failure_threshold,
     :recovery_timeout,
-    :success_threshold,
     :category_thresholds,
     :state,
     :failure_count,
     :last_failure_time,
-    :success_count,
     :config,
     inflight_count: 0,
     half_open_max_inflight: 1,
@@ -96,11 +94,9 @@ defmodule Lasso.Core.Support.CircuitBreaker do
           transport: transport(),
           failure_threshold: non_neg_integer(),
           recovery_timeout: non_neg_integer(),
-          success_threshold: non_neg_integer(),
           state: breaker_state(),
           failure_count: non_neg_integer(),
           last_failure_time: integer() | nil,
-          success_count: non_neg_integer(),
           config: map(),
           recovery_deadline_ms: integer() | nil,
           recovery_timer_gen: non_neg_integer(),
@@ -412,7 +408,6 @@ defmodule Lasso.Core.Support.CircuitBreaker do
             transport: transport(),
             state: breaker_state(),
             failure_count: non_neg_integer(),
-            success_count: non_neg_integer(),
             last_failure_time: integer() | nil
           }
           | {:error, term()}
@@ -592,14 +587,12 @@ defmodule Lasso.Core.Support.CircuitBreaker do
       transport: transport,
       failure_threshold: Map.get(config, :failure_threshold, 5),
       recovery_timeout: Map.get(config, :recovery_timeout, 1_000),
-      success_threshold: Map.get(config, :success_threshold, 2),
       category_thresholds: category_thresholds,
       half_open_max_inflight: half_open_max_inflight,
       inflight_count: 0,
       state: initial_state,
       failure_count: 0,
       last_failure_time: nil,
-      success_count: 0,
       config: config,
       transition_generation: transition_generation,
       process_epoch: System.unique_integer([:positive, :monotonic]),
@@ -678,7 +671,6 @@ defmodule Lasso.Core.Support.CircuitBreaker do
       transport: state.transport,
       state: state.state,
       failure_count: state.failure_count,
-      success_count: state.success_count,
       last_failure_time: state.last_failure_time,
       last_open_error: state.last_open_error
     }
@@ -797,7 +789,6 @@ defmodule Lasso.Core.Support.CircuitBreaker do
       state
       | state: :closed,
         failure_count: 0,
-        success_count: 0,
         inflight_count: 0,
         last_failure_time: nil,
         opened_by_category: nil,
@@ -862,7 +853,6 @@ defmodule Lasso.Core.Support.CircuitBreaker do
         new_state = %{
           state
           | state: :half_open,
-            success_count: 0,
             inflight_count: 0,
             recovery_timer_ref: nil,
             transition_generation: state.transition_generation + 1
@@ -949,7 +939,6 @@ defmodule Lasso.Core.Support.CircuitBreaker do
     %{
       state
       | state: :half_open,
-        success_count: 0,
         inflight_count: 0,
         recovery_timer_ref: nil,
         recovery_timer_gen: state.recovery_timer_gen + 1,
@@ -1413,7 +1402,6 @@ defmodule Lasso.Core.Support.CircuitBreaker do
         probation = %{
           state
           | state: :half_open,
-            success_count: 0,
             inflight_count: 0,
             transition_generation: state.transition_generation + 1,
             control_health: :healthy
@@ -1512,14 +1500,9 @@ defmodule Lasso.Core.Support.CircuitBreaker do
   end
 
   defp handle_success(state) do
-    threshold = Breaker.success_threshold(state.opened_by_category, state.success_threshold)
-
-    case Breaker.success(state.state, state.success_count, threshold) do
+    case Breaker.success(state.state) do
       :clear_failures ->
         %{state | failure_count: 0}
-
-      {:count, successes} ->
-        %{state | success_count: successes}
 
       :close when state.state == :half_open ->
         reset_to_closed(state, :half_open)
@@ -1527,23 +1510,6 @@ defmodule Lasso.Core.Support.CircuitBreaker do
       :close ->
         announce_recovery_attempt(state)
         reset_to_closed(%{state | recovery_timer_ref: nil}, :open)
-
-      :probe ->
-        announce_recovery_attempt(state)
-
-        new_state = %{
-          state
-          | state: :half_open,
-            success_count: 1,
-            failure_count: 0,
-            inflight_count: 0,
-            recovery_timer_ref: nil,
-            transition_generation: state.transition_generation + 1
-        }
-
-        publish_circuit_event(new_state, :open, :half_open, :recovery_attempt)
-        write_ets_state(new_state)
-        new_state
     end
   end
 
@@ -1567,7 +1533,6 @@ defmodule Lasso.Core.Support.CircuitBreaker do
       state
       | state: :closed,
         failure_count: 0,
-        success_count: 0,
         inflight_count: 0,
         last_failure_time: nil,
         opened_by_category: nil,
@@ -1655,7 +1620,6 @@ defmodule Lasso.Core.Support.CircuitBreaker do
           | state: :open,
             failure_count: new_failure_count,
             last_failure_time: current_time,
-            success_count: 0,
             inflight_count: 0,
             recovery_timer_ref: timer_ref,
             recovery_timer_gen: new_gen,
@@ -1922,13 +1886,10 @@ defmodule Lasso.Core.Support.CircuitBreaker do
   def owner({instance_id, :ws}), do: {Catalog.ws_socket_id(instance_id), :ws}
   def owner({_instance_id, :http} = id), do: id
 
-  @doc "Breaker configuration for a transport, with the application's overrides applied."
-  @spec transport_config(transport()) :: map()
-  def transport_config(transport) do
-    base = %{failure_threshold: 5, recovery_timeout: 1_000, success_threshold: 2}
-    base = if transport == :ws, do: %{base | success_threshold: 1}, else: base
-
-    base
+  @doc "Breaker configuration, the same for every transport, with the application's overrides."
+  @spec config() :: map()
+  def config do
+    %{failure_threshold: 5, recovery_timeout: 1_000}
     |> Map.merge(Map.new(Application.get_env(:lasso, :circuit_breaker, [])))
     |> Map.put(:shared_mode, true)
   end

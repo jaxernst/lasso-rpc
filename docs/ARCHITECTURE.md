@@ -935,7 +935,7 @@ failures say the same thing about each of them.
 
 - **:closed** → **:open**: After `failure_threshold` consecutive failures
 - **:open** → **:half_open**: After `recovery_timeout`
-- **:half_open** → **:closed**: After `success_threshold` consecutive successes
+- **:half_open** → **:closed**: On one successful half-open attempt
 - **:half_open** → **:open**: On any counted failure of a half-open attempt, including a
   timeout
 
@@ -951,10 +951,9 @@ An open that interrupts a half-open attempt, such as a probe timeout, drops that
 attempt's report as stale, and its lease gives way to the next half-open attempt.
 
 Proven pre-send HTTP connection failures open the circuit after three failures.
-One successful HTTP attempt closes a connection-class circuit. While such a
-circuit is half-open with its lease free, the route keeps its normal priority
-position, so ordinary requests can recover it even with background observations
-disabled. Other failure classes need `success_threshold` successes. Rate limits
+While a connection-class circuit is half-open with its lease free, the route keeps
+its normal priority position, so ordinary requests can recover it even with
+background observations disabled. Rate limits
 never open a circuit. Until its `Retry-After` expires, a rate-limited
 provider ranks after every provider that is not rate-limited, and it still serves
 when no other route remains.
@@ -975,6 +974,15 @@ another. Counting it holds a hanging provider to one waiting caller per cooldown
 and every other caller gets the fast refusal. Timeouts reported outside a
 half-open attempt, such as a WebSocket connection's own, stay neutral.
 
+One successful half-open attempt closes the circuit, whatever opened it. The lease
+admits one attempt at a time for every profile that shares the breaker, and
+attempts come from callers with different budgets. Requiring two successes in a
+row let any attempt whose budget could not fit a recovered but slow provider
+reopen the circuit and start the count again, so that provider could stay out of
+service for as long as short-budget callers kept arriving. One success cannot be
+undone that way. A probe success still never closes a circuit: an `eth_chainId`
+answer says little about whether the provider can serve reads.
+
 A WebSocket reconnects on the same backoff whether or not its circuit is open:
 none for the first reconnect after a drop, then `reconnect_interval` times the
 reconnects already tried, at most 10 seconds, with each wait drawn between three
@@ -992,7 +1000,6 @@ upstream across two fifths of the delay. A rate-limited reconnect waits at least
 ```elixir
 config :lasso, :circuit_breaker,
   failure_threshold: 5,
-  success_threshold: 2,
   recovery_timeout: 1_000
 ```
 
