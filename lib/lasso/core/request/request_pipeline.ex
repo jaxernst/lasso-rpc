@@ -1181,6 +1181,16 @@ defmodule Lasso.RPC.RequestPipeline do
   defp prepare_candidates({:unavailable, _} = source, ctx, _guard),
     do: {nil, source, [], ctx}
 
+  @doc "Marks whether the walk's next pop is beside an attempt in flight."
+  def beside(%CandidateCursor{} = cursor, beside?),
+    do: CandidateCursor.keep_skipped(cursor, beside?)
+
+  def beside(source, _beside?), do: source
+
+  @doc "Whether a walk that found no candidate still holds ones a send beside skipped."
+  def kept_skipped?(%CandidateCursor{} = cursor), do: CandidateCursor.kept_skipped?(cursor)
+  def kept_skipped?(_source), do: false
+
   @doc "Pops the next candidate and retains any admissions held for last resort."
   def take_candidate({channel, rest}, ctx, _guard, held),
     do: {channel, rest, track_materialized_candidate(ctx, channel), held}
@@ -1237,6 +1247,7 @@ defmodule Lasso.RPC.RequestPipeline do
         case validate_capture(ctx) do
           :ok ->
             {source, ctx} = selection_source(ctx)
+            source = beside(source, previous.keep_skipped)
             pop_refreshed(source, ctx, guard, held, previous.excluded_provider_ids)
 
           {:capture_refused, {:scope, _} = refusal, ctx} ->

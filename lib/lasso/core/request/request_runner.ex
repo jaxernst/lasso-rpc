@@ -217,8 +217,11 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp action(state, _binding), do: state
 
-  defp candidate(%{walk: walk} = state, id, role, binding) do
-    case Shell.take_candidate(walk.source, walk.ctx, walk.guard, walk.passed_over) do
+  defp candidate(%{walk: walk, runs: runs} = state, id, role, binding) do
+    beside? = role == :hedge or map_size(runs) > 0
+    source = Shell.beside(walk.source, beside?)
+
+    case Shell.take_candidate(source, walk.ctx, walk.guard, walk.passed_over) do
       {%Channel{} = channel, rest, ctx, held} ->
         if role == :hedge and racing?(state, channel) do
           walk = %{walk | ctx: ctx, source: rest, rest: rest, passed_over: held}
@@ -261,23 +264,32 @@ defmodule Lasso.RPC.RequestRunner do
       {nil, {:capture_closed, reason}, ctx, _held} ->
         refuse(%{state | walk: %{walk | ctx: ctx}}, id, binding, {:request, reason})
 
+      # A send beside an attempt in flight keeps the candidates the cursor skips, such as one
+      # whose circuit is open, because the circuit may close before the serial walk reaches it.
+      # With only those left, the send waits for the attempt in flight.
       {nil, rest, ctx, held} ->
-        walk = %{walk | ctx: ctx, source: rest, passed_over: held}
+        state = %{state | walk: %{walk | ctx: ctx, source: rest, passed_over: held}}
 
-        case returning(state) do
-          {:ready, channel, set_aside} ->
-            walk = %{walk | source: {channel, rest}}
-            return = {channel.instance_id, channel.transport}
-            state = %{state | walk: walk, set_aside: set_aside, return: return}
-            candidate(state, id, role, binding)
+        if beside? and Shell.kept_skipped?(rest),
+          do: refuse(state, id, binding, {:route, :refused_beside}),
+          else: no_candidate(state, id, role, binding)
+    end
+  end
 
-          :waiting ->
-            refuse(%{state | walk: walk}, id, binding, {:route, :hedge_returning})
+  defp no_candidate(%{walk: walk} = state, id, role, binding) do
+    case returning(state) do
+      {:ready, channel, set_aside} ->
+        walk = %{walk | source: {channel, walk.source}}
+        return = {channel.instance_id, channel.transport}
+        state = %{state | walk: walk, set_aside: set_aside, return: return}
+        candidate(state, id, role, binding)
 
-          :none ->
-            retry = if held == [], do: nil, else: :passed_over
-            refuse(%{state | walk: walk}, id, binding, :no_candidate, retry)
-        end
+      :waiting ->
+        refuse(state, id, binding, {:route, :hedge_returning})
+
+      :none ->
+        retry = if walk.passed_over == [], do: nil, else: :passed_over
+        refuse(state, id, binding, :no_candidate, retry)
     end
   end
 

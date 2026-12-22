@@ -571,10 +571,15 @@ upstream in flight has both transports and hangs, its read gets no hedge until t
 ends. A hedge, or any send beside an attempt in flight, that the candidate's breaker or upstream
 request budget refuses also waits and leaves the candidate next, since the refusal may clear
 before the serial walk's send reaches it; a send with nothing else in flight walks past the
-refusal as the serial walk does. So no hedge goes past a refused candidate. A candidate whose
-circuit is open is not one: the cursor drops it, so with the first provider hanging and the
-second's circuit open, the hedge goes to the third. At send time a breaker refuses only while
-its one probe is taken or its owner is unavailable, and for those the read waits.
+refusal as the serial walk does. So no hedge goes past a refused candidate. The cursor checks
+each candidate's circuit as it pops it. A send with nothing else in flight drops one whose
+circuit is open, as the serial walk does. A send beside an attempt in flight
+(`RequestPipeline.beside/2`) passes over it but keeps it in the cursor, so with the first
+provider hanging and the second's circuit open, the hedge goes to the third, and the walk's
+next pop checks the second again. When the cursor holds only such kept candidates, the send
+waits for the attempt in flight, since a circuit that goes half-open before then admits the
+serial walk's send. At send time a breaker refuses only while its one probe is taken or its
+owner is unavailable, and for those the read waits too.
 Any other dispatch refused at a gate walks on to the next candidate in its own role; a fallback
 failure while the other attempt is pending sends the next candidate beside it; any other
 failure waits for the pending attempt. The first accepted answer or revert finishes, so a
