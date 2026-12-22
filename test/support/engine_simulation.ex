@@ -29,6 +29,7 @@ defmodule Lasso.Test.EngineSimulation do
       returned: [],
       return: nil,
       kept: [],
+      passed: %{},
       events:
         if(abort_at && not initially_gone, do: [{abort_at, {:abort, :caller_gone}}], else: []),
       sends: [],
@@ -161,7 +162,8 @@ defmodule Lasso.Test.EngineSimulation do
 
   # Like the runner, a hedge waits rather than take a candidate on an instance an attempt is
   # racing on, and any send beside an attempt in flight passes over and keeps a candidate its
-  # breaker or quota refuses. A returned hedge goes back among the set-aside candidates.
+  # breaker or quota refuses, until the attempts then in flight end and its turn comes. A
+  # returned hedge goes back among the set-aside candidates.
   defp dispatch(%{cursor: [upstream | rest]} = sim, id, role, binding, deadline) do
     beside? = role == :hedge or sim.in_flight != []
 
@@ -170,19 +172,27 @@ defmodule Lasso.Test.EngineSimulation do
         refusal = {:predispatch, binding, {:route, :instance_racing}, nil}
         enqueue(sim, sim.now, {:result, id, refusal})
 
-      beside? and sim.now < deadline and refused?(sim, upstream) ->
-        entry = {upstream, Enum.map(sim.in_flight, &elem(&1, 0))}
+      beside? and sim.now < deadline and upstream.route not in turned(sim) and
+          refused?(sim, upstream) ->
+        raced = Map.get(sim.passed, upstream.route, Enum.map(sim.in_flight, &elem(&1, 0)))
+        entry = {upstream, raced}
+        sim = %{sim | cursor: rest, passed: Map.put(sim.passed, upstream.route, raced)}
 
         sim =
           if sim.return == upstream.route,
-            do: %{sim | cursor: rest, set_aside: sim.set_aside ++ [entry]},
-            else: %{sim | cursor: rest, kept: sim.kept ++ [entry]}
+            do: %{sim | set_aside: sim.set_aside ++ [entry]},
+            else: %{sim | kept: sim.kept ++ [entry]}
 
         enqueue(sim, sim.now, {:result, id, {:predispatch, binding, {:route, :walk_on}, nil}})
 
       true ->
         take(sim, id, binding, deadline)
     end
+  end
+
+  defp turned(%{passed: passed, in_flight: in_flight}) do
+    flying = Enum.map(in_flight, &elem(&1, 0))
+    for {route, raced} <- passed, raced -- flying == raced, do: route
   end
 
   defp refused?(sim, upstream) do

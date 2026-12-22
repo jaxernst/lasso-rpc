@@ -12,15 +12,15 @@ defmodule Lasso.Integration.HedgedReadTest do
   @endpoint LassoWeb.Endpoint
   @balance ["0x0000000000000000000000000000000000000001", "latest"]
 
-  # Denies a provider's first dispatch, then admits every later one.
-  defmodule DeniesOnce do
+  # Denies a provider's first dispatches, as many as `deny_dispatch/1` sets, then admits.
+  defmodule Denies do
     def acquire(:dispatch, %{provider_id: provider_id}) do
       case :persistent_term.get({__MODULE__, provider_id}, nil) do
         nil ->
           {:ok, nil}
 
-        denied ->
-          if :atomics.add_get(denied, 1, 1) == 1,
+        {denied, times} ->
+          if :atomics.add_get(denied, 1, 1) <= times,
             do: {:deny, 100, :test_capacity},
             else: {:ok, nil}
       end
@@ -204,15 +204,16 @@ defmodule Lasso.Integration.HedgedReadTest do
   end
 
   # The hedge finds the block missing on its provider, which gets the block soon after, and the
-  # retry beside the first attempt passes over a provider whose circuit is open. When the first
-  # attempt fails, the hedge's provider is asked again rather than wait behind the open circuit.
+  # retry beside the first attempt sends to a provider that hangs. When the first attempt fails,
+  # the next provider's circuit is open and is kept beside the hanging attempt; the hedge's
+  # provider is asked again rather than wait behind the open circuit.
   test "a hedge ready to be asked again goes before a provider kept for its open circuit",
        %{chain: chain} do
     setup_providers([
       %{id: "kept-first", priority: 10, behavior: lacks_block_after("kept-first", 400)},
       %{id: "kept-return", priority: 20, behavior: lacks_block_once("kept-return")},
-      %{id: "kept-open", priority: 30, behavior: answers_after("kept-open", 0)},
-      %{id: "kept-hangs", priority: 40, behavior: answers_after("kept-hangs", 3_000)}
+      %{id: "kept-hangs", priority: 30, behavior: answers_after("kept-hangs", 3_000)},
+      %{id: "kept-open", priority: 40, behavior: answers_after("kept-open", 0)}
     ])
 
     instance = Lasso.Providers.Catalog.lookup_instance_id("public", chain, "kept-open")
@@ -236,18 +237,7 @@ defmodule Lasso.Integration.HedgedReadTest do
   # The hedge's provider has no dispatch capacity at the hedge point and has it again when the
   # first attempt fails, where the serial walk sends to it.
   test "a hedge keeps a provider whose dispatch capacity denies it", %{chain: chain} do
-    denied = :atomics.new(1, [])
-    :persistent_term.put({DeniesOnce, "capacity-next"}, denied)
-    original = Application.get_env(:lasso, :provider_capacity)
-    Application.put_env(:lasso, :provider_capacity, DeniesOnce)
-
-    on_exit(fn ->
-      :persistent_term.erase({DeniesOnce, "capacity-next"})
-
-      if original,
-        do: Application.put_env(:lasso, :provider_capacity, original),
-        else: Application.delete_env(:lasso, :provider_capacity)
-    end)
+    %{"capacity-next" => denied} = deny_dispatch(%{"capacity-next" => 1})
 
     setup_providers([
       %{id: "capacity-first", priority: 10, behavior: lacks_block_after("capacity-first", 400)},
@@ -262,6 +252,90 @@ defmodule Lasso.Integration.HedgedReadTest do
     assert :atomics.get(denied, 1) == 2
     assert calls("capacity-first") == 1
     assert calls("capacity-next") == 1
+  end
+
+  # The hedge passes over a provider whose circuit is open. At its turn, when the first attempt
+  # fails, the circuit is still open, so the walk drops it, as the serial walk would, and it is
+  # not asked once the circuit half-opens and the hedge fails.
+  test "a provider whose circuit is open at a hedge and at its turn is dropped",
+       %{chain: chain} do
+    original = Application.get_env(:lasso, :circuit_breaker)
+    Application.put_env(:lasso, :circuit_breaker, recovery_timeout: 500)
+
+    on_exit(fn ->
+      if original,
+        do: Application.put_env(:lasso, :circuit_breaker, original),
+        else: Application.delete_env(:lasso, :circuit_breaker)
+    end)
+
+    setup_providers([
+      %{id: "turn-first", priority: 10, behavior: fails_after("turn-first", 400)},
+      %{id: "turn-open", priority: 20, behavior: answers_after("turn-open", 0)},
+      %{id: "turn-hedge", priority: 30, behavior: fails_after("turn-hedge", 700)}
+    ])
+
+    instance = Lasso.Providers.Catalog.lookup_instance_id("public", chain, "turn-open")
+    Lasso.Core.Support.CircuitBreaker.open({instance, :http})
+    assert Lasso.Core.Support.CircuitBreaker.get_state({instance, :http}).state == :open
+
+    response = rpc(chain, "eth_getBalance", @balance)
+
+    assert %{"error" => _} = response
+    assert calls("turn-first") == 1
+    assert calls("turn-open") == 0
+    assert calls("turn-hedge") == 1
+  end
+
+  # Each provider the hedge passes over for its dispatch capacity gives back its admission. The
+  # seven refused at the hedge and again at their turn count once each toward the read's 16, so
+  # the walk reaches its tenth and last provider as the serial walk would.
+  test "a long list with several providers kept beside a hedge reaches its last provider",
+       %{chain: chain} do
+    kept = for n <- 1..7, do: "long-denied-#{n}"
+    denied = deny_dispatch(Map.new(kept, &{&1, 2}))
+
+    first = %{id: "long-first", priority: 10, behavior: fails_after("long-first", 400)}
+    hangs = %{id: "long-hangs", priority: 30, behavior: answers_after("long-hangs", 3_000)}
+    last = %{id: "long-last", priority: 40, behavior: answers_after("long-last", 0)}
+
+    refused =
+      for {provider_id, n} <- Enum.with_index(kept, 1),
+          do: %{id: provider_id, priority: 10 + n, behavior: answers_after(provider_id, 0)}
+
+    setup_providers([first | refused] ++ [hangs, last])
+
+    {elapsed_ms, response} = timed(fn -> rpc(chain, "eth_getBalance", @balance) end)
+
+    assert %{"result" => "0x1"} = response
+    assert response["lasso_meta"]["selected_provider"]["id"] == "long-last"
+    assert elapsed_ms < 1_500
+    assert Enum.map(kept, &:atomics.get(Map.fetch!(denied, &1), 1)) == List.duplicate(2, 7)
+    assert calls("long-first") == 1
+    assert Enum.map(kept, &calls/1) == List.duplicate(0, 7)
+    assert calls("long-hangs") == 1
+    assert calls("long-last") == 1
+  end
+
+  # The hedge passes over a provider out of capacity. At its turn, when the first attempt
+  # fails, it is still out of capacity, so the walk drops it, as the serial walk would, and it
+  # is not asked again when the hedge fails.
+  test "a provider kept beside a hedge and refused again at its turn is dropped",
+       %{chain: chain} do
+    %{"again-denied" => denied} = deny_dispatch(%{"again-denied" => 3})
+
+    setup_providers([
+      %{id: "again-first", priority: 10, behavior: fails_after("again-first", 400)},
+      %{id: "again-denied", priority: 20, behavior: answers_after("again-denied", 0)},
+      %{id: "again-hedge", priority: 30, behavior: fails_after("again-hedge", 700)}
+    ])
+
+    response = rpc(chain, "eth_getBalance", @balance)
+
+    assert %{"error" => _} = response
+    assert :atomics.get(denied, 1) == 2
+    assert calls("again-first") == 1
+    assert calls("again-denied") == 0
+    assert calls("again-hedge") == 1
   end
 
   test "a hedge's error waits while the first attempt can still answer", %{chain: chain} do
@@ -373,6 +447,21 @@ defmodule Lasso.Integration.HedgedReadTest do
      end}
   end
 
+  defp fails_after(provider_id, delay_ms) do
+    observer = self()
+
+    {:conditional,
+     fn
+       method, params, state when method in ["eth_chainId", "eth_blockNumber"] ->
+         MockProviderBehavior.execute_behavior(:healthy, method, params, state)
+
+       _method, _params, _state ->
+         send(observer, {:upstream_call, provider_id})
+         Process.sleep(delay_ms)
+         {:error, %{code: -32_000, message: "internal error"}}
+     end}
+  end
+
   defp lacks_block_after(provider_id, delay_ms) do
     observer = self()
 
@@ -431,6 +520,25 @@ defmodule Lasso.Integration.HedgedReadTest do
          if :counters.get(hang, 1) == 1, do: Process.sleep(3_000)
          {:ok, "0x1"}
      end}
+  end
+
+  defp deny_dispatch(times) do
+    original = Application.get_env(:lasso, :provider_capacity)
+    Application.put_env(:lasso, :provider_capacity, Denies)
+
+    on_exit(fn ->
+      for provider_id <- Map.keys(times), do: :persistent_term.erase({Denies, provider_id})
+
+      if original,
+        do: Application.put_env(:lasso, :provider_capacity, original),
+        else: Application.delete_env(:lasso, :provider_capacity)
+    end)
+
+    Map.new(times, fn {provider_id, count} ->
+      denied = :atomics.new(1, [])
+      :persistent_term.put({Denies, provider_id}, {denied, count})
+      {provider_id, denied}
+    end)
   end
 
   defp calls(provider_id) do

@@ -1181,15 +1181,20 @@ defmodule Lasso.RPC.RequestPipeline do
   defp prepare_candidates({:unavailable, _} = source, ctx, _guard),
     do: {nil, source, [], ctx}
 
-  @doc "Marks whether the walk's next pop is beside an attempt in flight."
-  def beside(%CandidateCursor{} = cursor, beside?),
-    do: CandidateCursor.keep_skipped(cursor, beside?)
-
-  def beside(source, _beside?), do: source
+  @doc """
+  Marks whether the walk's next pop is beside an attempt in flight: `false`, or the routes
+  whose turn has come, which it no longer keeps when their gates skip them.
+  """
+  def beside(%CandidateCursor{} = cursor, keep), do: CandidateCursor.keep_skipped(cursor, keep)
+  def beside(source, _keep), do: source
 
   @doc "Whether a walk that found no candidate still holds ones a send beside skipped."
   def kept_skipped?(%CandidateCursor{} = cursor), do: CandidateCursor.kept_skipped?(cursor)
   def kept_skipped?(_source), do: false
+
+  @doc "The routes a send beside skipped and kept in the walk."
+  def kept_routes(%CandidateCursor{} = cursor), do: CandidateCursor.kept_routes(cursor)
+  def kept_routes(_source), do: []
 
   @doc "Pops the next candidate and retains any admissions held for last resort."
   def take_candidate({channel, rest}, ctx, _guard, held),
