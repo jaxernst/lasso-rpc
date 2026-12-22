@@ -451,13 +451,32 @@ defmodule Lasso.RPC.RequestRunner do
          %{ending: Ending.response(kind: :application_error)},
          %{} = details
        ) do
-    if Classify.constraint_kind(details) == :archival and Shell.historical_state_read?(ctx),
-      do: excluded(state),
-      else: {state, %{}}
+    archival? = Classify.constraint_kind(details) == :archival
+    historical? = Shell.historical_state_read?(ctx)
+    diagnose_refusal(ctx, archival?, historical?)
+    if archival? and historical?, do: excluded(state), else: {state, %{}}
   end
 
   defp failure_evidence(%{walk: %{ctx: ctx}} = state, %{ending: ending}, _details) do
     if SignedSend.refused?(ctx, ending), do: excluded(state), else: {state, %{}}
+  end
+
+  # Diagnostic only, not for merge: reports the facts each replay-safe refusal was judged by.
+  defp diagnose_refusal(ctx, archival?, historical?) do
+    :telemetry.execute(
+      [:lasso, :diagnostic, :replay_safe_refusal],
+      %{now_ms: System.system_time(:millisecond)},
+      %{
+        chain_id: ctx.chain_id,
+        method: ctx.method,
+        archival: archival?,
+        historical: historical?,
+        request_facts: ctx.request_facts,
+        head_policy: ctx.head_policy != nil,
+        dispatch_limit: ctx.request.budget.dispatch_limit,
+        dispatch_count: ctx.request.budget.dispatch_count
+      }
+    )
   end
 
   defp excluded(%{walk: %{ctx: %{request: request}}} = state),

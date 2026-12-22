@@ -89,7 +89,7 @@ defmodule Lasso.RPC.RequestFacts do
         head_snapshot,
         now_ms \\ System.system_time(:millisecond)
       ) do
-    %__MODULE__{
+    facts = %__MODULE__{
       profile: plan.profile,
       chain_id: plan.chain_id,
       scope_id: plan.head_scope.scope_id,
@@ -98,6 +98,35 @@ defmodule Lasso.RPC.RequestFacts do
       reference: reference(head_snapshot, plan, now_ms),
       captured_at_ms: now_ms
     }
+
+    diagnose_capture(facts, head_snapshot)
+    facts
+  end
+
+  # Diagnostic only, not for merge: reports each capture with the snapshot it read.
+  defp diagnose_capture(facts, head_snapshot) do
+    snapshot =
+      case head_snapshot do
+        %HeadSnapshot{} = s ->
+          %{
+            computed_at_ms: s.computed_at_ms,
+            valid_through_ms: s.valid_through_ms,
+            qualification: s.qualification,
+            reference_height: s.reference_height,
+            reference_observed_at_ms: s.reference_observed_at_ms,
+            revision: s.revision,
+            scope_match: s.scope_id == facts.scope_id
+          }
+
+        other ->
+          other
+      end
+
+    :telemetry.execute(
+      [:lasso, :diagnostic, :request_facts_captured],
+      %{now_ms: facts.captured_at_ms},
+      %{chain_id: facts.chain_id, method: facts.method, facts: facts, snapshot: snapshot}
+    )
   end
 
   @doc """

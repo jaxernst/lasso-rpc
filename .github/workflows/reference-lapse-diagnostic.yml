@@ -1,0 +1,53 @@
+# Diagnostic only, not for merge: records the head reference behind old state reads.
+name: Reference lapse diagnostic
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+
+jobs:
+  diagnose:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.head_ref == 't3/diag-reference-lapse'
+    name: Reference lapse (${{ matrix.cadence }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cadence: slow
+            spacing_ms: 60000
+            jitter_ms: 12000
+          - cadence: fast
+            spacing_ms: 13000
+            jitter_ms: 1000
+    env:
+      MIX_ENV: test
+      LASSO_DIAG_READS: "200"
+      LASSO_DIAG_SPACING_MS: ${{ matrix.spacing_ms }}
+      LASSO_DIAG_JITTER_MS: ${{ matrix.jitter_ms }}
+      LASSO_DIAG_SEED: "20261222"
+      LASSO_DIAG_OUT: ${{ github.workspace }}/diag/rows-${{ matrix.cadence }}.jsonl
+      LASSO_DIAG_SUMMARY: ${{ github.workspace }}/diag/summary-${{ matrix.cadence }}.md
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          cache: test
+      - name: Run the diagnostic
+        timeout-minutes: 320
+        run: >-
+          mix test test/integration/reference_lapse_diagnostic_test.exs
+          --only reference_lapse_diagnostic
+      - name: Summary
+        if: always()
+        run: cat "$LASSO_DIAG_SUMMARY" >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reference-lapse-${{ matrix.cadence }}
+          path: diag/
+          if-no-files-found: warn
