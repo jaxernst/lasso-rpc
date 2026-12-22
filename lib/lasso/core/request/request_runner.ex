@@ -452,7 +452,7 @@ defmodule Lasso.RPC.RequestRunner do
          %{ending: Ending.response(kind: :application_error)},
          %{} = details
        ) do
-    exact? = Classify.logs_history_refusal?(details)
+    exact? = Classify.exact_history_refusal?(details)
     (exact? or broad_history?(ctx.method, details)) and Shell.prunable_history_read?(ctx, exact?)
   end
 
