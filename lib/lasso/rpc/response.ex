@@ -165,8 +165,19 @@ defmodule Lasso.RPC.Response.Success do
 
   - Forwarding responses to clients (use raw_bytes)
   - Building batch responses (use raw_bytes)
+
+  A validated response's result is decoded on its own from where the envelope check found it.
   """
   @spec decode_result(t()) :: {:ok, term()} | {:error, term()}
+  def decode_result(%__MODULE__{raw_bytes: bytes, result_offset: offset})
+      when is_integer(offset) and offset >= 0 and offset < byte_size(bytes) do
+    value = binary_part(bytes, offset, byte_size(bytes) - offset)
+    {result, :ok, _envelope_rest} = :json.decode(value, :ok, %{null: nil})
+    {:ok, result}
+  rescue
+    error -> {:error, {:decode_failed, error}}
+  end
+
   def decode_result(%__MODULE__{raw_bytes: raw_bytes}) do
     case Jason.decode(raw_bytes) do
       {:ok, %{"result" => result}} -> {:ok, result}
