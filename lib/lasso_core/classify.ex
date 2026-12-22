@@ -133,7 +133,20 @@ defmodule LassoCore.Classify do
     "request units"
   ]
 
+  # Wording that asserts a failed credential or exhausted capacity, which outranks any
+  # history window the same text describes.
+  @asserted_failure ~r/\b(?:invalid|expired|revoked|unauthori[sz]ed|forbidden|exceed
+                       |access\ denied|rate.?limit|too\ many\ requests)/x
+
   @provider_billing_pattern ~r/\b(?:credits|quota|billing|plan)\b/i
+
+  @method_absent_patterns [
+    "does not exist",
+    "method not found",
+    "not supported",
+    "unsupported method",
+    "the method"
+  ]
 
   @definitive_rate_limit_patterns [
     "chain is not available on free plan"
@@ -408,16 +421,9 @@ defmodule LassoCore.Classify do
   @spec categorize_with_claim(integer(), String.t() | nil, term()) ::
           {atom(), atom(), constraint_claim()}
   defp categorize_with_claim(code, message, data) when is_binary(data) do
-    cond do
-      revert_data?(data) ->
-        {:execution_revert, :data_selector, :unknown}
-
-      code not in @definitive_error_codes and history_window?(data) ->
-        {:capability_violation, :message_pattern, :unknown}
-
-      true ->
-        do_categorize(code, message)
-    end
+    if revert_data?(data),
+      do: {:execution_revert, :data_selector, :unknown},
+      else: code |> do_categorize(message) |> data_history_window(data)
   end
 
   defp categorize_with_claim(code, message, %{"data" => inner}) when is_binary(inner) do
@@ -427,6 +433,15 @@ defmodule LassoCore.Classify do
   end
 
   defp categorize_with_claim(code, message, _data), do: do_categorize(code, message)
+
+  # Data names a history window only when the message carries no evidence of its own.
+  defp data_history_window({_category, :code_based, _claim} = classified, data) do
+    if history_window?(data),
+      do: {:capability_violation, :message_pattern, :unknown},
+      else: classified
+  end
+
+  defp data_history_window(classified, _data), do: classified
 
   defp do_categorize(@invalid_request, message) when is_binary(message) do
     {message, complete?} = claim_message(message)
@@ -446,11 +461,12 @@ defmodule LassoCore.Classify do
     end
   end
 
-  # A -32601 that names a recent-blocks window refuses old blocks, not the method.
+  # A -32601 that names a recent-blocks window refuses old blocks, unless it also says
+  # the method itself is absent.
   defp do_categorize(@method_not_found, message) when is_binary(message) do
     {message, _complete?} = claim_message(message)
 
-    if history_window?(message),
+    if history_window?(message) and not contains_any?(message, @method_absent_patterns),
       do: {:capability_violation, :message_pattern, :unknown},
       else: {:method_not_found, :definitive_code, :unknown}
   end
@@ -1021,7 +1037,7 @@ defmodule LassoCore.Classify do
     msg = message |> String.slice(0, 4_096) |> String.downcase()
 
     if (not String.contains?(msg, "header not found") and state_unavailable?(msg)) or
-         history_window?(Map.get(error, :data)),
+         (classify_message(msg) == {nil, :unknown} and history_window?(Map.get(error, :data))),
        do: :archival
   end
 
@@ -1057,18 +1073,21 @@ defmodule LassoCore.Classify do
   @doc """
   Whether wording says an upstream serves only a recent window of blocks or state, so an
   older block is refused. It needs both a recent-blocks window and older, historical or
-  archive access, or historical state that is not served. A credential, plan or method
-  phrase alone never matches: a false match hides a real refusal, while a miss only
-  leaves depth unlearned.
+  archive access, or historical state that is not served, and no assertion of a failed
+  credential or exhausted capacity. Credential or upgrade advice alone never matches: a
+  false match hides a real refusal, while a miss only leaves depth unlearned.
   """
   @spec history_window?(term()) :: boolean()
   def history_window?(text) when is_binary(text) do
     text = text |> bounded_message() |> String.downcase()
 
-    (Regex.match?(~r/\brecent (?:[0-9,_]+ )?blocks\b/, text) and
-       contains_any?(text, ["older", "historical", "archive"])) or
-      (String.contains?(text, "historical state") and
-         contains_any?(text, ["not served", "not available", "unavailable"]))
+    window? =
+      (Regex.match?(~r/\brecent (?:[0-9,_]+ )?blocks\b/, text) and
+         Regex.match?(~r/\b(?:older|historical|archive|archival)\b/, text)) or
+        (String.contains?(text, "historical state") and
+           contains_any?(text, ["not served", "not available", "unavailable"]))
+
+    window? and not Regex.match?(@asserted_failure, text)
   end
 
   def history_window?(_text), do: false

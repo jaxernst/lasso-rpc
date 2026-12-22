@@ -183,8 +183,19 @@ defmodule Lasso.OldBlockRefusalTest do
     end
   end
 
-  test "an invalid params refusal stops without trying another route", %{chain: chain} do
-    refusal = {400, %{code: -32_602, message: "invalid argument 1: hex string has odd length"}}
+  test "an invalid params refusal stops without trying another route despite window data", %{
+    chain: chain
+  } do
+    refusal =
+      {400,
+       %{
+         code: -32_602,
+         message: "invalid argument 1: hex string has odd length",
+         data:
+           "Public endpoint: serves the most recent 128 blocks only; " <>
+             "use an API key for older blocks"
+       }}
+
     refusing = add_upstream(chain, "refusing", 1, refusal)
     deep = add_upstream(chain, "deep", 2, nil)
 
