@@ -165,6 +165,8 @@ defmodule Lasso.Test.EngineSimulation do
   end
 
   defp wait(sim, id, binding, upstream, rest) do
+    sim = refused(sim, upstream)
+
     sim =
       if sim.return == upstream.route,
         do: %{sim | cursor: rest, set_aside: sim.set_aside ++ [{upstream, flying(sim)}]},
@@ -413,8 +415,8 @@ defmodule Lasso.Test.EngineSimulation do
 
   defp arrived(_sim, upstream), do: upstream
 
-  # Notes a candidate's breaker or quota refusing a send, and whether an attempt was in flight.
-  defp refused(sim, upstream), do: note(sim, {:refused, upstream.route, sim.in_flight != []})
+  # Notes a candidate's breaker or quota refusing a send.
+  defp refused(sim, upstream), do: note(sim, {:refused, upstream.route})
 
   defp enqueue(sim, at, event), do: %{sim | events: sim.events ++ [{at, event}]}
   defp note(sim, entry), do: %{sim | log: [{sim.now, entry} | sim.log]}
