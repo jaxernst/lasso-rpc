@@ -740,16 +740,17 @@ instance, opening a channel no request has used yet for at most 500 ms, and the 
 them by each instance's kept evidence time in the profile
 (`LassoCore.LogEvidence.source_order/3`). Other instances that took at most 200 ms come first:
 those within twice the quickest one's time, or 50 ms, in the selection's order, so instances
-about as quick share the reads, then the others, fastest first. Those with no time younger than an
-hour, or failure younger than five minutes, follow in the selection's order, so an untimed
+about as quick share the reads, then the others, fastest first. A time of at most 200 ms counts
+for an hour; a slower one or a failure counts for five minutes. Instances with no time that
+counts follow in the selection's order, so an untimed
 instance is tried only while no quick one is known; then the rest, fastest first, with an
 untimed answering route before any route known to be slow. A completed header and receipts read
 records its time; a header alone, a block the node already held, evidence that does not verify,
 or a route out of time records its time only when it is over 200 ms, since receipts are the slow
-part. No single read decides an instance's kept time: a slower read at most doubles it and a
-quicker one moves it halfway, so one slow read does not shelve a quick source for the hour and one
-lucky read does not promote a slow one; a first time, or one after a failure or once the kept time
-has expired, is kept as read (`LassoCore.LogEvidence.kept_time/3`). A read the upstream answers with an error (an HTTP error, a 429 or a method refusal among
+part. No single read decides an instance's kept time: a slower read at most doubles it, or
+raises it to 50 ms, and a quicker one moves it halfway, so one slow read does not shelve a quick
+source and one lucky read does not promote a slow one; a first read, or one after a failure or
+once the kept time has expired, is kept as read (`LassoCore.LogEvidence.kept_time/3`). A read the upstream answers with an error (an HTTP error, a 429 or a method refusal among
 them), with something unreadable, with a header for another block, or with evidence that does
 not hash to what it claims records a failure, which puts the instance after every other until it
 is five minutes old (`LassoCore.LogEvidence.speed/3`). A method refusal learned from client
@@ -759,11 +760,12 @@ node answers a number with its block at that number. Lasso's own refusal of a re
 or response byte budget), a read that never left the node, a crash of the read's process and
 evidence in a format Lasso cannot read record nothing. When every route's last read failed, as
 on a chain whose receipts never verify, a fetch reads one route and no second, so a cold block
-costs one header and one receipts read and the answer is served unverified. A time stays an hour, so a
-slow independent source costs the full wait at most about once an hour, while a failure stays
-five minutes, since a rate limit clears; a quick source refreshes its time whenever it is read.
-In a profile whose only independent sources are slow, answers are judged `same_source` against
-the answering route's own evidence for that hour, unless the answering route is itself slower. Until its time expires, blocks
+costs one header and one receipts read and the answer is served unverified. A slow time or a
+failure stays five minutes, since a cold connection or a rate limit passes, so a slow independent
+source costs the full wait at most about once every five minutes; a quick source refreshes its
+time whenever it is read. In a profile whose only independent sources are slow, answers are
+judged `same_source` against the answering route's own evidence for those five minutes, unless
+the answering route is itself slower. Until its time expires, blocks
 that need only a header are read elsewhere too, and when no other instance is quick they read
 the answering route's own evidence, which judges its answer `same_source` and a later
 candidate's answer independently.

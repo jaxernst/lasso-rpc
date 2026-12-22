@@ -282,9 +282,12 @@ defmodule LassoCore.LogEvidenceTest do
            [{"b", {700, @now}}, {"c", {40, @now}}, {"a", nil}], ~w(c a b)},
           {"the fastest known route when no independent one is quick",
            [{"b", {900, @now}}, {"c", {400, @now}}, {"a", {600, @now}}], ~w(c a b)},
-          {"a slow time older than five minutes as still slow",
-           [{"b", {700, @stale}}, {"a", nil}], ~w(a b)},
-          {"a time older than an hour as unknown", [{"b", {700, @old}}, {"a", nil}], ~w(b a)},
+          {"a slow time older than five minutes as unknown", [{"b", {700, @stale}}, {"a", nil}],
+           ~w(b a)},
+          {"a quick time older than five minutes as still quick",
+           [{"b", nil}, {"c", {60, @stale}}, {"a", nil}], ~w(c b a)},
+          {"a quick time older than an hour as unknown",
+           [{"b", nil}, {"c", {60, @old}}, {"a", nil}], ~w(b c a)},
           {"a route at 200 ms as quick", [{"b", {200, @now}}, {"a", nil}], ~w(b a)},
           {"a quicker answering route before one at 250 ms",
            [{"b", {250, @now}}, {"a", {50, @now}}], ~w(a b)},
@@ -353,9 +356,10 @@ defmodule LassoCore.LogEvidenceTest do
 
     for {label, reads, expected} <- [
           {"a first slow time as it is", [700], 700},
-          {"a quick route quick after one slow read", [20, 847], 40},
+          {"a quick route quick after one slow read", [20, 847], 50},
           {"a slow route slow after one lucky read", [300, 19], 159},
-          {"a really slow route slow after a few reads", [20, 900, 900, 900, 900], 320},
+          {"a really slow route slow after a few reads", [20, 900, 900, 900, 900], 400},
+          {"a route kept at 0 ms slow after a few slow reads", [0, 900, 900, 900, 900], 400},
           {"a route quicker after a run of quick reads", [700, 20, 20, 20], 105},
           {"a failure as it is", [20, :failed], :failed},
           {"a time after a failure as it is", [:failed, 700], 700}
@@ -370,8 +374,11 @@ defmodule LassoCore.LogEvidenceTest do
       end
     end
 
-    test "keeps a read as it is once the kept time no longer counts" do
+    test "keeps a read as it is once a quick time is an hour old or a slow one five minutes" do
+      stale = @now - 300_000_001
+      assert LogEvidence.kept_time({20, stale}, 847, @now) == 50
       assert LogEvidence.kept_time({20, @old}, 847, @now) == 847
+      assert LogEvidence.kept_time({700, stale}, 20, @now) == 20
     end
   end
 

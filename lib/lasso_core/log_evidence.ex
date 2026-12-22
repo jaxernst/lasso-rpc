@@ -24,8 +24,8 @@ defmodule LassoCore.LogEvidence do
   @max_span 2
   @quick_ms 200
   @alike_ms 50
-  @time_ttl_us 3_600_000_000
-  @failure_ttl_us 300_000_000
+  @quick_ttl_us 3_600_000_000
+  @retry_ttl_us 300_000_000
 
   # The upstream's own doing: an error answer, an unreadable one, a header for another block,
   # or evidence that does not hash to what it claims. A format Lasso cannot read fails on every
@@ -95,15 +95,14 @@ defmodule LassoCore.LogEvidence do
   def names?(_selector, _header), do: false
 
   @doc """
-  The order a fetch reads evidence routes in. Each route comes as its instance with its kept
-  evidence time, as `kept_time/3` gives it, or `:failed`, and when it was taken, `{ms, at_us}`, or
-  `nil`. A time counts for an hour, so no request waits to test a slow route again more than
-  hourly; a failure counts for five minutes, since a rate limit clears; older entries count as
-  unknown. Routes other than the answering one that took at most 200 ms come first: those within
-  twice the quickest one's time, or 50 ms, in the given order, so routes about as quick share the
-  reads, then the others, fastest first. The unknown ones follow in the given order, so an unknown
-  route is tried only while no quick one is known; then the rest, fastest first, an unknown
-  answering route before any known slow one, and a route whose last read failed after all.
+  The order a fetch reads evidence routes in. Each route comes as its instance with its kept time
+  from `kept_time/3`, or `:failed`, and when it was taken, `{ms, at_us}`, or `nil`. A time of at
+  most 200 ms counts for an hour; a slower one or a failure counts for five minutes, since a cold
+  connection or a rate limit passes; older entries count as unknown. Quick routes other than the
+  answering one come first: those within twice the quickest one's time, or 50 ms, in the given
+  order, so routes about as quick share the reads, then the others, fastest first. Unknown routes
+  follow in the given order, so one is tried only while no quick one is known; then the rest,
+  fastest first, an unknown answering route before any known slow one, and failed routes last.
   """
   @spec source_order(
           [{term(), {non_neg_integer() | :failed, integer()} | nil}],
@@ -136,8 +135,11 @@ defmodule LassoCore.LogEvidence do
   defp in_tier(routes, answering, tier),
     do: :lists.filter(fn route -> tier(route, answering) == tier end, routes)
 
-  defp recent({:failed, at_us}, now_us) when now_us - at_us <= @failure_ttl_us, do: :failed
-  defp recent({ms, at_us}, now_us) when is_integer(ms) and now_us - at_us <= @time_ttl_us, do: ms
+  defp recent({ms, at_us}, now_us)
+       when is_integer(ms) and ms <= @quick_ms and now_us - at_us <= @quick_ttl_us,
+       do: ms
+
+  defp recent({ms, at_us}, now_us) when now_us - at_us <= @retry_ttl_us, do: ms
   defp recent(_last, _now_us), do: nil
 
   defp tier({answering, _ms}, answering), do: :rest
@@ -166,10 +168,10 @@ defmodule LassoCore.LogEvidence do
   def speed(_partial, _receipts, _ms), do: nil
 
   @doc """
-  The time a route keeps after a read left `speed/3`'s time on record, given its entry before,
-  as `source_order/3` takes it, so that no single read decides its place: a slower read at most
-  doubles the kept time and a quicker one moves it halfway. A first time, one after a failure or
-  once the kept time no longer counts, is kept as it is, as is a failure.
+  The time a route keeps after a read `speed/3` timed, given its entry as `source_order/3` takes
+  it, so that no single read decides its place: a slower read at most doubles the kept time, or
+  raises it to 50 ms, and a quicker one moves it halfway. A first read, or one after a failure or
+  once the kept time has expired, is kept as read, as is a failure.
   """
   @spec kept_time(
           {non_neg_integer() | :failed, integer()} | nil,
@@ -178,7 +180,7 @@ defmodule LassoCore.LogEvidence do
         ) :: non_neg_integer() | :failed
   def kept_time(last, ms, now_us) when is_integer(ms) do
     case recent(last, now_us) do
-      kept when is_integer(kept) and ms > kept -> min(ms, 2 * kept)
+      kept when is_integer(kept) and ms > kept -> min(ms, max(2 * kept, @alike_ms))
       kept when is_integer(kept) -> div(kept + ms, 2)
       _first -> ms
     end
