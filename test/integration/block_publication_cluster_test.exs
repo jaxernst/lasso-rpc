@@ -3,6 +3,7 @@ defmodule Lasso.BlockPublication.ClusterTest do
   use Lasso.Test.PublicationDBCase
   import Ecto.Query
   alias Lasso.Test.BlockPublicationPeer, as: Peer
+  alias Lasso.BlockPublication.Operator
   alias Lasso.BlockPublication.Postgres, as: BlockPublicationJournal
   alias Lasso.Test.LocalPeers
 
@@ -80,9 +81,11 @@ defmodule Lasso.BlockPublication.ClusterTest do
 
     Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
       assert {:ok, _} =
-               BlockPublicationJournal.command(
+               Operator.record_external_fence(
                  key,
-                 {:fence, "b", unfenced_boot, "Previous application was stopped by this test"}
+                 "b",
+                 unfenced_boot,
+                 "Previous application was stopped by this test"
                )
     end)
 
@@ -90,7 +93,7 @@ defmodule Lasso.BlockPublication.ClusterTest do
     assert :ok == :erpc.call(b, Lasso.BlockPublication.Runtime, :quiesce, [])
 
     Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
-      assert {:ok, _} = BlockPublicationJournal.command(key, {:remove_fenced_member, "b"})
+      assert {:ok, _} = Operator.remove_fenced_member(key, "b")
     end)
 
     for node <- [a, c], do: :erpc.call(node, Peer, :set_height, [key, 105])
@@ -99,7 +102,7 @@ defmodule Lasso.BlockPublication.ClusterTest do
     previous =
       Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
         previous = BlockPublicationJournal.get(key)
-        assert {:ok, _} = BlockPublicationJournal.command(key, :disable)
+        assert {:ok, _} = Operator.disable(key)
         previous
       end)
 
@@ -114,14 +117,14 @@ defmodule Lasso.BlockPublication.ClusterTest do
     end
 
     Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
-      assert {:ok, _} = BlockPublicationJournal.command(key, :enable)
+      assert {:ok, _} = Operator.enable(key)
     end)
 
     eventually(fn -> reads([a, c], key) == [ok: 106, ok: 106] end)
 
     Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
-      assert {:ok, _} = BlockPublicationJournal.command(key, {:add_member, "never-joined"})
-      assert {:ok, _} = BlockPublicationJournal.command(key, :disable)
+      assert {:ok, _} = Operator.add_member(key, "never-joined")
+      assert {:ok, _} = Operator.disable(key)
     end)
 
     eventually(fn -> reads([a, c], key) == [:unmanaged, :unmanaged] end)
@@ -130,9 +133,9 @@ defmodule Lasso.BlockPublication.ClusterTest do
       assert BlockPublicationJournal.get(key)["minimum_height"] == 106
 
       assert {:ok, %{"phase" => "disabled"}} =
-               BlockPublicationJournal.command(key, {:remove_fenced_member, "never-joined"})
+               Operator.remove_fenced_member(key, "never-joined")
 
-      assert {:ok, %{"phase" => "active"}} = BlockPublicationJournal.command(key, :enable)
+      assert {:ok, %{"phase" => "active"}} = Operator.enable(key)
     end)
 
     for node <- [a, c], do: :erpc.call(node, Peer, :set_height, [key, 107])
@@ -215,7 +218,7 @@ defmodule Lasso.BlockPublication.ClusterTest do
     :erpc.call(c, Peer, :notifications_available, [false])
 
     Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
-      assert {:ok, _} = BlockPublicationJournal.command(key, :disable)
+      assert {:ok, _} = Operator.disable(key)
     end)
 
     eventually(fn ->
@@ -236,10 +239,11 @@ defmodule Lasso.BlockPublication.ClusterTest do
       state = BlockPublicationJournal.get(key)
 
       assert {:ok, %{"phase" => "disabled", "minimum_height" => 107}} =
-               BlockPublicationJournal.command(
+               Operator.record_external_fence(
                  key,
-                 {:fence, "c", state["members"]["c"],
-                  "Runtime quiescence permanently closed its serving gate"}
+                 "c",
+                 state["members"]["c"],
+                 "Runtime quiescence permanently closed its serving gate"
                )
     end)
 

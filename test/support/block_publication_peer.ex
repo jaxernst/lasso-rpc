@@ -145,7 +145,8 @@ defmodule Lasso.Test.BlockPublicationPeer do
       members: members,
       journal: Journal,
       probe: __MODULE__,
-      interval_ms: 100
+      interval_ms: 100,
+      reconcile_interval_ms: 60_000
     )
 
     {:ok, _} = Supervisor.restart_child(Lasso.Supervisor, Lasso.BlockPublication.Supervisor)

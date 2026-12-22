@@ -2,7 +2,9 @@ defmodule Lasso.BlockPublication.Runtime do
   @moduledoc """
   Background journal reconciliation and regional preparation. PubSub carries
   committed journal results; only the durable journal authorizes serving grants.
-  Reconciliation recovers missed notifications.
+  Commits announce themselves, and reconciliation recovers missed
+  announcements: every progress tick while any scope is managed, and every
+  `reconcile_interval_ms` (by default the same tick) while none is.
   """
   use GenServer
   require Logger
@@ -13,12 +15,21 @@ defmodule Lasso.BlockPublication.Runtime do
   @commit_topic "block_publication_commits"
   @invalidation_topic "block_publications"
 
+  @doc "PubSub topic and message that wake reconciliation after a journal commit."
+  @spec wake() :: {String.t(), :publication_changed}
+  def wake, do: {@commit_topic, :publication_changed}
+
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ []), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
   @spec configured?() :: boolean()
   def configured?,
     do: Application.get_env(:lasso, :block_publication, [])[:members] not in [nil, []]
+
+  @doc "Announces a journal commit made outside this runtime to every node."
+  @spec announce({String.t(), pos_integer()}, term()) :: term()
+  def announce(key, {:ok, %{} = _publication} = result), do: notify_commit(key, result)
+  def announce(_key, result), do: result
 
   @spec quiesce(pos_integer()) :: :ok | {:error, term()}
   def quiesce(timeout \\ 30_000) when is_integer(timeout) and timeout > 0 do
@@ -31,13 +42,15 @@ defmodule Lasso.BlockPublication.Runtime do
   def init(opts) do
     config = Keyword.merge(Application.get_env(:lasso, :block_publication, []), opts)
     members = Keyword.get(config, :members, [])
+    interval = Keyword.get(config, :interval_ms, 1_000)
 
     state = %{
       members: members,
       member: Lasso.Cluster.Topology.self_node_id(),
       journal: Keyword.get(config, :journal),
       probe: Keyword.get(config, :probe, Probe),
-      interval: Keyword.get(config, :interval_ms, 1_000),
+      interval: interval,
+      reconcile_interval: Keyword.get(config, :reconcile_interval_ms, interval),
       tasks: %{},
       closure_tasks: %{},
       reconciliation: nil,
@@ -56,7 +69,9 @@ defmodule Lasso.BlockPublication.Runtime do
         do: raise(ArgumentError, "block publication requires a durable journal adapter")
 
       Phoenix.PubSub.subscribe(Lasso.PubSub, @commit_topic)
+      Phoenix.PubSub.subscribe(Lasso.PubSub, Lasso.Topics.config_profile_changes())
       send(self(), :reconcile)
+      Process.send_after(self(), :progress, state.interval)
       {:ok, state}
     end
   end
@@ -125,19 +140,38 @@ defmodule Lasso.BlockPublication.Runtime do
   end
 
   defp fence_boot(state, key) do
-    state.journal.command(
+    notify_commit(
       key,
-      {:fence, state.member, Gate.boot(), "Runtime permanently closed its serving gate"}
+      state.journal.command(
+        key,
+        {:fence, state.member, Gate.boot(), "Runtime permanently closed its serving gate"}
+      )
     )
   end
 
+  # An inventory already in flight may predate the change that asked for this
+  # reconciliation; its completion schedules the next one and keeps urgency.
   @impl true
+  def handle_info(:reconcile, %{reconciliation: ref} = state) when is_reference(ref) do
+    if state.timer, do: Process.cancel_timer(state.timer)
+    {:noreply, %{state | timer: nil}}
+  end
+
   def handle_info(:reconcile, state) do
     if state.timer, do: Process.cancel_timer(state.timer)
     state = state |> reconcile() |> progress_snapshots()
 
     {:noreply,
-     %{state | timer: Process.send_after(self(), :reconcile, state.interval), urgent: false}}
+     %{
+       state
+       | timer: Process.send_after(self(), :reconcile, reconcile_delay(state)),
+         urgent: false
+     }}
+  end
+
+  def handle_info(:progress, state) do
+    Process.send_after(self(), :progress, state.interval)
+    {:noreply, progress_snapshots(state)}
   end
 
   def handle_info(:publication_changed, state) do
@@ -149,6 +183,11 @@ defmodule Lasso.BlockPublication.Runtime do
       {:noreply, %{state | timer: Process.send_after(self(), :reconcile, 10), urgent: true}}
     end
   end
+
+  # Profile edits commit journal changes inside their own transactions and
+  # broadcast only after commit, so reconcile reads committed state.
+  def handle_info({:profile_change, _change}, state),
+    do: handle_info(:publication_changed, state)
 
   def handle_info({:publication_committed, key, publication}, state) do
     {:noreply, state |> install(key, publication) |> advance(key)}
@@ -168,10 +207,10 @@ defmodule Lasso.BlockPublication.Runtime do
             end)
 
           Gate.bootstrapped()
-          state
+          schedule_reconcile(state, reconcile_delay(state))
 
         {:error, _} ->
-          state
+          schedule_reconcile(state, state.interval)
       end
 
     {:noreply, progress_snapshots(state)}
@@ -211,11 +250,26 @@ defmodule Lasso.BlockPublication.Runtime do
     if reason != :normal,
       do: Logger.warning("Block publication background task failed: #{inspect(reason)}")
 
-    {:noreply, finish_task(state, ref)}
+    if ref == state.reconciliation,
+      do: {:noreply, state |> finish_task(ref) |> schedule_reconcile(state.interval)},
+      else: {:noreply, finish_task(state, ref)}
+  end
+
+  defp reconcile_delay(%{snapshots: snapshots} = state) when map_size(snapshots) == 0,
+    do: state.reconcile_interval
+
+  defp reconcile_delay(state), do: state.interval
+
+  # The next reconciliation is chosen once an inventory finishes, when the
+  # managed scopes are known; a failed inventory retries on the progress
+  # cadence. A change announced during the inventory reruns it at once.
+  defp schedule_reconcile(state, delay) do
+    if state.timer, do: Process.cancel_timer(state.timer)
+    delay = if state.urgent, do: 10, else: delay
+    %{state | timer: Process.send_after(self(), :reconcile, delay)}
   end
 
   defp reconcile(%{retired: true} = state), do: state
-  defp reconcile(%{reconciliation: ref} = state) when is_reference(ref), do: state
 
   defp reconcile(state) do
     revisions =

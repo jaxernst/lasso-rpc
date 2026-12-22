@@ -4,6 +4,7 @@ defmodule Lasso.BlockPublication.Operator do
   operator tools, never user-facing RPC methods or automatic failure detectors.
   """
   alias Lasso.BlockPublication.Postgres, as: Journal
+  alias Lasso.BlockPublication.Runtime
 
   @doc "Reports durable fleet-wide scope, byte and background servicing reservations."
   @spec capacity() :: {:ok, map()} | {:error, atom()}
@@ -41,16 +42,18 @@ defmodule Lasso.BlockPublication.Operator do
           {:ok, map()} | {:error, term()}
   def record_external_fence(key, member, expected_boot, evidence)
       when is_binary(expected_boot) and is_binary(evidence),
-      do: Journal.command(key, {:fence, member, expected_boot, evidence})
+      do: command(key, {:fence, member, expected_boot, evidence})
 
   @spec add_member({String.t(), pos_integer()}, String.t()) :: {:ok, map()} | {:error, term()}
-  def add_member(key, member), do: Journal.command(key, {:add_member, member})
+  def add_member(key, member), do: command(key, {:add_member, member})
 
   @spec remove_fenced_member({String.t(), pos_integer()}, String.t()) ::
           {:ok, map()} | {:error, term()}
-  def remove_fenced_member(key, member), do: Journal.command(key, {:remove_fenced_member, member})
+  def remove_fenced_member(key, member), do: command(key, {:remove_fenced_member, member})
   @spec disable({String.t(), pos_integer()}) :: {:ok, map()} | {:error, term()}
-  def disable(key), do: Journal.command(key, :disable)
+  def disable(key), do: command(key, :disable)
   @spec enable({String.t(), pos_integer()}) :: {:ok, map()} | {:error, term()}
-  def enable(key), do: Journal.command(key, :enable)
+  def enable(key), do: command(key, :enable)
+
+  defp command(key, command), do: Runtime.announce(key, Journal.command(key, command))
 end

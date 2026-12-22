@@ -31,7 +31,7 @@ member configuration so old durable history continues to be reconciled.
 ## Strict fleet coordination
 
 `global` mode stores the monotonic floor, selected block and admitted instance
-boots in PostgreSQL. Serving requests read local ETS grants. Runtime publication writes transport committed journal snapshots over PubSub; background reconciliation recovers missed messages.
+boots in PostgreSQL. Serving requests read local ETS grants. Runtime publication writes, operator commands and profile changes announce committed journal snapshots over PubSub; background reconciliation recovers missed messages, on every progress tick while the node manages a scope and every `reconcile_interval_ms` (by default the same tick) while it manages none.
 PostgreSQL is required when enabling global continuity. Ordinary Core routing
 requires no database.
 
