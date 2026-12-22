@@ -44,7 +44,7 @@ defmodule Lasso.Config.EffectiveRuntimePolicyTest do
 
     assert state.failure_threshold == 9
     assert state.success_threshold == 4
-    assert state.base_recovery_timeout == 1234
+    assert state.recovery_timeout == 1234
   end
 
   test "an existing stream captures active profile backfill policy when recovery begins" do

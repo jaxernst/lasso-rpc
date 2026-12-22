@@ -370,9 +370,12 @@ defmodule LassoWeb.RPCControllerWireContractTest do
       # The default cooldown is one second plus at most a twentieth of it in jitter.
       assert is_integer(retry_after_ms) and retry_after_ms > 0 and retry_after_ms <= 1_050
 
+      # The stated wait rounds up to whole seconds.
+      stated_wait = if retry_after_ms <= 1_000, do: "1s", else: "2s"
+
       assert message ==
                "No available channels for method: eth_blockNumber. All circuits open, " <>
-                 "retry after #{div(retry_after_ms + 999, 1_000)}s"
+                 "retry after " <> stated_wait
     end
   end
 

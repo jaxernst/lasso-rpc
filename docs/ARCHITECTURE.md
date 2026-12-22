@@ -936,43 +936,54 @@ failures say the same thing about each of them.
 - **:closed** → **:open**: After `failure_threshold` consecutive failures
 - **:open** → **:half_open**: After `recovery_timeout`
 - **:half_open** → **:closed**: After `success_threshold` consecutive successes
-- **:half_open** → **:open**: On any counted failure, including a trial that times out
+- **:half_open** → **:open**: On any counted failure of a half-open attempt, including a
+  timeout
 
 The cooldown is `recovery_timeout`, 1 second by default, plus up to 5% jitter. It
-is the same after every open and every failed trial. Half-open admits one leased
-attempt at a time, from a client request or a head poll, so a provider that stays
-down takes about one trial per cooldown from each breaker on each node, and one
-breaker serves every profile that shares the upstream. When every candidate's
-circuit is open, the request is refused with the shortest remaining cooldown; the
-next request after it expires becomes the trial, so Lasso serves again about one
-cooldown after the first provider recovers. A trial that times out on a hanging provider costs its caller the
-attempt timeout and reopens the circuit.
+is the same after every open and every failed half-open attempt. Half-open admits
+one attempt at a time under its lease, from a client request or a head poll, so a
+provider that stays down takes about one attempt per cooldown from each breaker on
+each node, and one breaker serves every profile that shares the upstream. When
+every candidate's circuit is open, the request is refused with the shortest
+remaining cooldown; the next request after it expires makes the half-open attempt,
+so Lasso serves again about one cooldown after the first provider recovers.
 
 Proven pre-send HTTP connection failures open the circuit after three failures.
-One successful leased HTTP attempt closes a connection-class circuit. A free
-connection probation lease keeps the route at its normal priority position so
-ordinary requests can recover it even with background observations disabled.
-Other failure classes need `success_threshold` successes. Rate limits never open
-a shared circuit. Until its `Retry-After` expires, a rate-limited provider ranks after
-every provider that is not rate-limited, and it still serves when no other route remains.
-A WebSocket reconnects on the same backoff whether or not its circuit is open:
-none for the first reconnect after a drop, then `reconnect_interval` times the
-reconnects already tried, at most 10 seconds, with each wait drawn between half
-that delay and the full delay (`LassoCore.Reconnect`). An attempt that comes due
-while the circuit is open is skipped and the next one scheduled. At the cap a
-socket whose upstream stays down waits 5 to 10 seconds between attempts, so it
-resubscribes at most about 10 seconds after the upstream recovers. The cap applies to any
-`reconnect_interval`, so an interval above 10 seconds waits at most 10. The draw
-spreads sockets that lost the same upstream across half the delay. A rate-limited
-reconnect waits at least 30 seconds.
-A closed-state request timeout is neutral to the circuit, because it shows only that a
-provider was slower than that attempt's share of one request's budget. It asks
-the probe coordinator to probe the instance instead. The coordinator runs one
+One successful HTTP attempt closes a connection-class circuit. While such a
+circuit is half-open with its lease free, the route keeps its normal priority
+position, so ordinary requests can recover it even with background observations
+disabled. Other failure classes need `success_threshold` successes. Rate limits
+never open a circuit. Until its `Retry-After` expires, a rate-limited
+provider ranks after every provider that is not rate-limited, and it still serves
+when no other route remains.
+
+A closed-state request timeout is neutral to the circuit, because it shows only
+that a provider was slower than that attempt's share of one request's budget. It
+asks the probe coordinator to probe the instance instead. The coordinator runs one
 probe of an instance at a time and counts consecutive probe timeouts; at two it
 opens the HTTP circuit, so an upstream that accepts requests and never answers
 leaves the route. A probe success resets only that count. Probes never close a
-circuit or count toward its probation, and no other probe outcome reaches the
+circuit or count toward its recovery, and no other probe outcome reaches the
 breaker. Routed request and head-poll outcomes drive circuit recovery.
+
+A half-open attempt's timeout counts, and reopens the circuit. The lease admits
+one attempt at a time, so a neutral timeout would hand the lease straight to the
+next caller, and callers would wait on the same hanging upstream one after
+another. Counting it holds a hanging provider to one waiting caller per cooldown,
+and every other caller gets the fast refusal. Timeouts reported outside a
+half-open attempt, such as a WebSocket connection's own, stay neutral.
+
+A WebSocket reconnects on the same backoff whether or not its circuit is open:
+none for the first reconnect after a drop, then `reconnect_interval` times the
+reconnects already tried, at most 10 seconds, with each wait drawn between three
+fifths of that delay and the full delay (`LassoCore.Reconnect`). An attempt that
+comes due while the circuit is open is skipped and the next one scheduled. At the
+cap a socket whose upstream stays down waits 6 to 10 seconds between attempts,
+at most 10 a minute, so it resubscribes at most about 10 seconds after the
+upstream recovers. The cap applies to any `reconnect_interval`, so an interval
+above 10 seconds waits at most 10. The draw spreads sockets that lost the same
+upstream across two fifths of the delay. A rate-limited reconnect waits at least
+30 seconds.
 
 ### Configuration
 

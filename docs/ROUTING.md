@@ -436,7 +436,7 @@ shares or account for provider capacity.
 
 All strategies are subject to health tiering. The strategy determines the order within each tier, but tier ordering takes precedence.
 
-Exception: a connection-class HTTP circuit in half-open with a free probation lease and no rate limit keeps its ordinary strategy ranking instead of being deferred behind closed circuits.
+Exception: a connection-class HTTP circuit in half-open with its lease free and no rate limit keeps its ordinary strategy ranking instead of being deferred behind closed circuits.
 
 | Strategy | Within-Tier Behavior | Cross-Tier Impact |
 |----------|---------------------|-------------------|

@@ -35,6 +35,10 @@ defmodule Lasso.AllOpenRecoveryTest do
         :down ->
           send_resp(conn, 503, "unavailable")
 
+        :hang ->
+          Process.sleep(2_000)
+          send_resp(conn, 503, "unavailable")
+
         {:rate_limited, seconds} ->
           conn
           |> put_resp_header("retry-after", Integer.to_string(seconds))
@@ -142,6 +146,40 @@ defmodule Lasso.AllOpenRecoveryTest do
     for _ <- 1..5, do: assert(%{"result" => _} = rpc(ctx.chain))
   end
 
+  test "with every provider hanging, about one caller per cooldown waits on each", ctx do
+    put_method_timeout("web3_clientVersion", 400)
+    assert %{"result" => "a"} = rpc(ctx.chain)
+    set_modes(ctx, a: :down, b: :down)
+
+    assert Enum.find_value(1..30, fn _ ->
+             response = rpc(ctx.chain)
+             Process.sleep(50)
+             refused?(response)
+           end)
+
+    set_modes(ctx, a: :hang, b: :hang)
+    window_ms = 4_000
+
+    tasks =
+      for _ <- 1..div(window_ms, 50) do
+        task = Task.async(fn -> timed_rpc(ctx.chain) end)
+        Process.sleep(50)
+        task
+      end
+
+    calls = Task.await_many(tasks, 5_000)
+
+    refute Enum.any?(calls, fn {_ms, response} -> Map.has_key?(response, "result") end)
+
+    # A half-open attempt that times out reopens its circuit, so each provider holds at most
+    # one caller for its 240 ms attempt per one-second cooldown and every other caller is
+    # answered at once. Leaving those timeouts neutral would hold a caller on each provider
+    # for nearly the whole window, one after another.
+    {waited, answered} = Enum.split_with(calls, fn {ms, _response} -> ms >= 150 end)
+    assert length(waited) <= 2 * (div(window_ms, 1_000) + 1)
+    assert Enum.all?(answered, fn {_ms, response} -> Map.has_key?(response, "error") end)
+  end
+
   @tag cooldown_ms: 200
   test "a failed provider beside a healthy one costs callers nothing", ctx do
     set_modes(ctx, a: :down)
@@ -206,6 +244,23 @@ defmodule Lasso.AllOpenRecoveryTest do
   end
 
   defp now, do: System.monotonic_time(:millisecond)
+
+  defp timed_rpc(chain) do
+    started = now()
+    response = rpc(chain)
+    {now() - started, response}
+  end
+
+  defp put_method_timeout(method, timeout_ms) do
+    previous = Application.get_env(:lasso, :method_timeouts)
+    Application.put_env(:lasso, :method_timeouts, Map.put(previous || %{}, method, timeout_ms))
+
+    on_exit(fn ->
+      if previous,
+        do: Application.put_env(:lasso, :method_timeouts, previous),
+        else: Application.delete_env(:lasso, :method_timeouts)
+    end)
+  end
 
   defp rpc(chain) do
     port = LassoWeb.Endpoint.config(:http)[:port]
