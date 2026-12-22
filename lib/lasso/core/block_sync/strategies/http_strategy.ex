@@ -16,6 +16,17 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   writes nothing and counts as no failure. This key is exclusively owned by HttpStrategy;
   ProbeCoordinator writes to `{:health_probe, instance_id}` separately.
 
+  ## Poll Telemetry
+
+  The poller emits `[:lasso, :block_sync, :poll, :completed]` once for each
+  poll with a confirmed dispatch to the planned route: a response, or a
+  deadline or transport failure after a certain dispatch. A poll refused
+  locally or cancelled emits nothing. Measurements carry `duration_ms`.
+  Metadata carries `chain_id`, `instance_id`, `transport`, `method`, `profile`,
+  `provider_id`, `observed_at_ms`, `outcome` (`:success` or `:error`), a
+  bounded `error_category` (`nil` on success) and the decoded `height` on
+  success.
+
   ## Circuit Breaker Integration
 
   Goes through the shared HTTP circuit breaker keyed by `{instance_id, :http}`.
@@ -32,6 +43,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   alias Lasso.JSONRPC.Quantity
   alias Lasso.Observations.{HeadObservation, HeadReference, HeadSnapshot}
   alias Lasso.Providers.{Catalog, HeadEvidence, InstanceState}
+  alias Lasso.RPC.AttemptTerminal
   alias Lasso.RPC.AttemptTerminal.PredispatchFailure
   alias Lasso.RPC.{RequestOptions, RequestPipeline, Response}
 
@@ -74,12 +86,13 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
     @moduledoc false
 
     @enforce_keys [:result, :completed_at_us, :observed_at_ms]
-    defstruct @enforce_keys
+    defstruct @enforce_keys ++ [dispatched: false]
 
     @type t :: %__MODULE__{
             result: {:ok, non_neg_integer()} | {:error, term()},
             completed_at_us: integer(),
-            observed_at_ms: integer()
+            observed_at_ms: integer(),
+            dispatched: boolean()
           }
   end
 
@@ -245,13 +258,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
 
         {owner_pid, owner_ref} =
           spawn_monitor(fn ->
-            result = safely_run_poll(runner, plan)
-
-            outcome = %PollOutcome{
-              result: result,
-              completed_at_us: System.monotonic_time(:microsecond),
-              observed_at_ms: System.system_time(:millisecond)
-            }
+            outcome = normalize_poll_outcome(safely_run_poll(runner, plan))
 
             send(parent, {:http_strategy, :poll_result, instance_id, owner_id, self(), outcome})
           end)
@@ -356,6 +363,8 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
           0
       end
 
+    emit_poll_completed(outcome, plan, latency_ms)
+
     case outcome.result do
       {:ok, height} ->
         {:ok, observation} =
@@ -403,6 +412,72 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   end
 
   defp answer_round(_state, _plan, _result), do: :ok
+
+  # Keep this vocabulary bounded. Unknown categories are reported as :other.
+  @reported_error_categories [
+    :block_not_available,
+    :rate_limit,
+    :quota_exhausted,
+    :network_error,
+    :server_error,
+    :capability_violation,
+    :method_not_found,
+    :method_error,
+    :auth_error,
+    :internal_error,
+    :chain_error,
+    :invalid_request,
+    :timeout,
+    :unknown_error,
+    :unclassified_server_error
+  ]
+
+  defp emit_poll_completed(%PollOutcome{dispatched: true} = outcome, %PollPlan{} = plan, ms) do
+    {result, error_category, height} =
+      case outcome.result do
+        {:ok, height} -> {:success, nil, height}
+        {:error, reason} -> {:error, poll_error_category(reason), nil}
+      end
+
+    :telemetry.execute(
+      [:lasso, :block_sync, :poll, :completed],
+      %{duration_ms: ms},
+      %{
+        chain_id: plan.chain_id,
+        instance_id: plan.instance_id,
+        transport: :http,
+        method: "eth_blockNumber",
+        profile: plan.profile,
+        provider_id: plan.provider_id,
+        observed_at_ms: outcome.observed_at_ms,
+        outcome: result,
+        error_category: error_category,
+        height: height
+      }
+    )
+  end
+
+  defp emit_poll_completed(_outcome, _plan, _ms), do: :ok
+
+  defp poll_error_category(%JError{category: category})
+       when category in @reported_error_categories,
+       do: category
+
+  defp poll_error_category({:unexpected_result, _result}), do: :invalid_result
+  defp poll_error_category(_reason), do: :other
+
+  defp dispatched_to_plan?(%{terminal_attempt_fact: %{identity: id} = fact}, plan) do
+    id.upstream_instance_id == plan.instance_id and id.transport == :http and
+      id.profile == plan.profile and id.chain_id == plan.chain_id and dispatched?(fact)
+  end
+
+  defp dispatched_to_plan?(_ctx, _plan), do: false
+
+  defp dispatched?(%AttemptTerminal.Response{}), do: true
+  defp dispatched?(%AttemptTerminal.InvalidResponse{}), do: true
+  defp dispatched?(%AttemptTerminal.TransportFailure{dispatch_certainty: :dispatched}), do: true
+  defp dispatched?(%AttemptTerminal.Deadline{dispatch_certainty: :dispatched}), do: true
+  defp dispatched?(_fact), do: false
 
   defp normalize_poll_outcome(%PollOutcome{} = outcome), do: outcome
 
@@ -526,8 +601,11 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
       }
 
       case RequestPipeline.execute_owned(scope, plan.chain_id, "eth_blockNumber", [], opts) do
-        {:ok, response, _ctx} ->
-          decode_poll_response(response)
+        {:ok, response, ctx} ->
+          %{
+            normalize_poll_outcome(decode_poll_response(response))
+            | dispatched: dispatched_to_plan?(ctx, plan)
+          }
 
         # A poll whose dial the resolver refused sent nothing and says nothing about the upstream.
         {:error, reason,
@@ -535,8 +613,11 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
           consume_poll_error(reason)
           {:error, :local_refusal}
 
-        {:error, reason, _ctx} ->
-          {:error, consume_poll_error(reason)}
+        {:error, reason, ctx} ->
+          %{
+            normalize_poll_outcome({:error, consume_poll_error(reason)})
+            | dispatched: dispatched_to_plan?(ctx, plan)
+          }
       end
     end
   end
