@@ -82,8 +82,8 @@ defmodule Lasso.RPC.Selection.HeadSuitabilityTest do
   # and back, or jumps a million blocks. None of them raises the two blocks credited to a's
   # seven-second-old observation.
   for {name, block_time_ms, histories, source, credit_ms, verdicts} <- [
-        {"a measured 200 ms chain", nil, %{"a" => @fast, "b" => @fast, "c" => @fast},
-         :measured, 100,
+        {"a measured 200 ms chain", nil, %{"a" => @fast, "b" => @fast, "c" => @fast}, :measured,
+         100,
          [
            {10_210, {0, :unknown, :within_credit}},
            {10_211, {2, :against, :below_height}}
@@ -100,8 +100,8 @@ defmodule Lasso.RPC.Selection.HeadSuitabilityTest do
            {10_201, {0, :unknown, :within_credit}},
            {10_202, {2, :against, :below_height}}
          ]},
-        {"a lagging upstream on a configured 200 ms chain", 200,
-         %{"a" => @fast, "b" => @lagging}, :measured, 100,
+        {"a lagging upstream on a configured 200 ms chain", 200, %{"a" => @fast, "b" => @lagging},
+         :measured, 100,
          [
            {10_210, {0, :unknown, :within_credit}},
            {10_211, {2, :against, :below_height}}
