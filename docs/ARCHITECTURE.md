@@ -623,9 +623,12 @@ give up the hedge for every pinned read a hanging provider holds.
 A hedge can reach a provider before a block just produced does, where the serial walk, sending
 later, would find the block there. So a hedge that reports the block missing goes back to the
 walk once: the runner sets its candidate aside with the attempts it raced, and when the rest of
-the walk is spent and those attempts have ended, sends it again within the cap. Until then a
-walk with nothing else to send is refused as `{:route, :hedge_returning}` and waits rather than
-end. Only the runner holds this; the Engine sees an ordinary dispatch. The candidate goes back
+the walk is spent, those attempts have ended and none is in flight on its instance, sends it
+again within the cap. Until then a walk with nothing else to send is refused as
+`{:route, :hedge_returning}` and waits rather than end. Only the runner holds this; the Engine
+sees an ordinary dispatch. The send reservation refuses a second send to a channel as a
+duplicate dispatch, except this one: `LassoCore.Budget.reserve_return/5` admits one repeat send
+per request, to a channel a replay-safe read sent to once, counted against the same cap. The candidate goes back
 at the end rather than in its serial place because a repeat send there takes the cap from a
 later candidate that answers, which loses answers even when no new block arrives. With two
 candidates the returned hedge loses no answer, though one can come up to 200 ms after the serial
@@ -666,11 +669,13 @@ Before each send the runner checks the live gates in order: the caller and deadl
 (`RequestPipeline.caller_and_deadline/2`), a learned method refusal (which demotes the
 candidate while another remains), the candidate budget (`LassoCore.Budget.admit_candidate/2`),
 admission and the circuit breaker (`RequestPipeline.admit/2`), and the send reservation
-(`LassoCore.Budget.reserve_dispatch/5`). A closed gate comes back as
+(`LassoCore.Budget.reserve_dispatch/5`, or `reserve_return/5` for a returned hedge). A closed
+gate comes back as
 `{:result, id, {:predispatch, binding, reason, retry_after_ms}}`, and the Engine returns the
 send it reserved. A route or quota refusal moves to the next candidate without spending an
 attempt or recording an upstream failure; a request refusal (caller gone, deadline or budget)
-ends the request. An empty cursor reports `:no_candidate`. A sent
+ends the request. An empty cursor reports `:no_candidate`, unless a hedge set aside to go
+back is still waiting on an attempt in flight. A sent
 attempt whose refusal should not use up a send carries `budget_effect: :exclude` and raises
 the send cap by one, up to 16: an upstream history refusal on a historical state read, a quota answer
 to a registered transaction send, or a `-32601` answer to `eth_sendRawTransaction`. A hedged

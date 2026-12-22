@@ -27,6 +27,7 @@ defmodule Lasso.Test.EngineSimulation do
       roles: %{},
       set_aside: [],
       returned: [],
+      return: nil,
       events:
         if(abort_at && not initially_gone, do: [{abort_at, {:abort, :caller_gone}}], else: []),
       sends: [],
@@ -130,7 +131,8 @@ defmodule Lasso.Test.EngineSimulation do
   defp dispatch(%{cursor: []} = sim, id, role, binding, deadline) do
     case returning(sim) do
       {:ready, upstream, set_aside} ->
-        dispatch(%{sim | cursor: [upstream], set_aside: set_aside}, id, role, binding, deadline)
+        sim = %{sim | cursor: [upstream], set_aside: set_aside, return: upstream.route}
+        dispatch(sim, id, role, binding, deadline)
 
       :waiting ->
         refusal = {:predispatch, binding, {:route, :hedge_returning}, nil}
@@ -191,7 +193,7 @@ defmodule Lasso.Test.EngineSimulation do
   defp gate(_sim, upstream), do: upstream.gate
 
   # Like the runner, a hedge that finds the block missing goes back once, after the rest of the
-  # walk, when every attempt it raced has ended.
+  # walk, when every attempt it raced has ended and none is in flight on its instance.
   defp set_aside(sim, id, upstream, {:failure, _, :block_not_available, _, %{head_window: _}}) do
     if sim.roles[id] == :hedge and upstream.route not in sim.returned do
       raced = Enum.map(sim.in_flight, &elem(&1, 0))
@@ -206,7 +208,10 @@ defmodule Lasso.Test.EngineSimulation do
 
   defp returning(%{set_aside: set_aside, in_flight: in_flight} = sim) do
     flying = Enum.map(in_flight, &elem(&1, 0))
-    raced? = fn {_upstream, raced} -> Enum.any?(raced, &(&1 in flying)) end
+
+    raced? = fn {upstream, raced} ->
+      Enum.any?(raced, &(&1 in flying)) or racing?(sim, upstream)
+    end
 
     case Enum.split_while(set_aside, raced?) do
       {waiting, [{upstream, _raced} | rest]} -> {:ready, upstream, waiting ++ rest}
@@ -334,8 +339,19 @@ defmodule Lasso.Test.EngineSimulation do
        }),
        do: enqueue(sim, sim.deadline, {:result, id, evidence(result, sim.current, sim)})
 
-  defp check_gate(sim, id, _binding, %{gate: :open} = upstream) do
-    upstream = arrived(sim, upstream)
+  # Like the budget, a channel takes one send, and a returned hedge's channel one more.
+  defp check_gate(sim, id, binding, %{gate: :open, route: route} = upstream) do
+    if duplicate?(sim, route),
+      do: enqueue(sim, sim.now, {:result, id, {:predispatch, binding, {:route, :walk_on}, nil}}),
+      else: send_upstream(sim, id, arrived(sim, upstream))
+  end
+
+  defp duplicate?(sim, route) do
+    sent = Enum.map(sim.sends, &elem(&1, 1))
+    route in sent and not (sim.return == route and Enum.uniq(sent) == sent)
+  end
+
+  defp send_upstream(sim, id, upstream) do
     hedge_at = if sim.hedge_after, do: sim.now + sim.hedge_after, else: :spent
 
     sim = %{
