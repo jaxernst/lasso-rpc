@@ -14,9 +14,7 @@ defmodule Lasso.RPC.CircuitBreakerTest do
     id = {"cb_provider", :http}
 
     {:ok, _pid} =
-      CircuitBreaker.start_link(
-        {id, %{failure_threshold: 2, recovery_timeout: 100, success_threshold: 2}}
-      )
+      CircuitBreaker.start_link({id, %{failure_threshold: 2, recovery_timeout: 100}})
 
     # Exceptions are wrapped as {:executed, {:exception, {kind, error, stacktrace}}}
     assert {:executed, {:exception, _}} = CircuitBreaker.call(id, fn -> raise "boom" end)
@@ -36,13 +34,11 @@ defmodule Lasso.RPC.CircuitBreakerTest do
     assert match?({:executed, :ok}, result)
   end
 
-  test "half-open requires success_threshold successes to close; failure re-opens" do
+  test "a failure in half-open reopens; one success in half-open closes" do
     id = {"cb_provider2", :http}
 
     {:ok, _pid} =
-      CircuitBreaker.start_link(
-        {id, %{failure_threshold: 1, recovery_timeout: 50, success_threshold: 2}}
-      )
+      CircuitBreaker.start_link({id, %{failure_threshold: 1, recovery_timeout: 50}})
 
     observe_open(id)
     assert {:executed, {:exception, _}} = CircuitBreaker.call(id, fn -> raise "boom" end)
@@ -51,22 +47,20 @@ defmodule Lasso.RPC.CircuitBreakerTest do
     assert_received {:circuit_open, ^id}
 
     Eventually.assert_eventually(fn -> CircuitBreaker.get_state(id).state == :half_open end)
-    # First success in half-open
-    assert {:executed, :ok} = CircuitBreaker.call(id, fn -> :ok end)
-    # Failure should re-open (caller receives wrapped exception)
     assert {:executed, {:exception, _}} = CircuitBreaker.call(id, fn -> raise "oops" end)
-    # Flush the caller's failure report before inspecting its transition event.
     _ = CircuitBreaker.get_state(id)
     assert_received {:circuit_open, ^id}
+
+    Eventually.assert_eventually(fn -> CircuitBreaker.get_state(id).state == :half_open end)
+    assert {:executed, :ok} = CircuitBreaker.call(id, fn -> :ok end)
+    assert CircuitBreaker.get_state(id).state == :closed
   end
 
   test "opens after failure_threshold typed errors and rejects until recovery" do
     id = {"cb_provider_typed", :http}
 
     {:ok, _pid} =
-      CircuitBreaker.start_link(
-        {id, %{failure_threshold: 2, recovery_timeout: 100, success_threshold: 2}}
-      )
+      CircuitBreaker.start_link({id, %{failure_threshold: 2, recovery_timeout: 100}})
 
     # Use network_error which has threshold of 3 in category thresholds
     # But since we set failure_threshold to 2, it should use 2
@@ -98,9 +92,9 @@ defmodule Lasso.RPC.CircuitBreakerTest do
     assert {:rejected, :circuit_open} = CircuitBreaker.call(id, fn -> {:ok, :ok} end)
 
     Process.sleep(120)
-    # Half-open success path: need two successes to close
+    # One success in half-open closes the circuit.
     assert {:executed, {:ok, :ok}} = CircuitBreaker.call(id, fn -> {:ok, :ok} end)
-    assert CircuitBreaker.get_state(id).state in [:half_open, :closed]
+    assert CircuitBreaker.get_state(id).state == :closed
   end
 
   test "registry lookup returns unavailable instead of raising when the registry is absent" do
@@ -112,9 +106,7 @@ defmodule Lasso.RPC.CircuitBreakerTest do
     id = {"cb_provider_record", :http}
 
     {:ok, _pid} =
-      CircuitBreaker.start_link(
-        {id, %{failure_threshold: 2, recovery_timeout: 50, success_threshold: 1}}
-      )
+      CircuitBreaker.start_link({id, %{failure_threshold: 2, recovery_timeout: 50}})
 
     assert :ok = CircuitBreaker.record_failure(id)
     Process.sleep(20)
@@ -133,9 +125,7 @@ defmodule Lasso.RPC.CircuitBreakerTest do
     id = {"cb_rate_limit", :http}
 
     {:ok, _pid} =
-      CircuitBreaker.start_link(
-        {id, %{failure_threshold: 5, recovery_timeout: 100, success_threshold: 2}}
-      )
+      CircuitBreaker.start_link({id, %{failure_threshold: 5, recovery_timeout: 100}})
 
     rate_limit_error = JError.new(-32_005, "Rate limited", category: :rate_limit)
 
@@ -155,9 +145,7 @@ defmodule Lasso.RPC.CircuitBreakerTest do
     id = {"cb_server_error", :http}
 
     {:ok, _pid} =
-      CircuitBreaker.start_link(
-        {id, %{failure_threshold: 5, recovery_timeout: 100, success_threshold: 2}}
-      )
+      CircuitBreaker.start_link({id, %{failure_threshold: 5, recovery_timeout: 100}})
 
     server_error = JError.new(-32_000, "Server error", category: :server_error)
 
@@ -175,9 +163,7 @@ defmodule Lasso.RPC.CircuitBreakerTest do
     id = {"cb_retry_after", :http}
 
     {:ok, _pid} =
-      CircuitBreaker.start_link(
-        {id, %{failure_threshold: 2, recovery_timeout: 60_000, success_threshold: 2}}
-      )
+      CircuitBreaker.start_link({id, %{failure_threshold: 2, recovery_timeout: 60_000}})
 
     rate_limit_error =
       JError.new(-32_005, "Rate limited",
@@ -207,7 +193,6 @@ defmodule Lasso.RPC.CircuitBreakerTest do
          %{
            failure_threshold: 5,
            recovery_timeout: 100,
-           success_threshold: 2,
            category_thresholds: %{auth_error: 3}
          }}
       )
@@ -252,7 +237,6 @@ defmodule Lasso.RPC.CircuitBreakerTest do
              shared_mode: true,
              failure_threshold: 1,
              recovery_timeout: 100,
-             success_threshold: 1,
              category_thresholds: %{timeout: 1}
            }}
         )
@@ -286,7 +270,6 @@ defmodule Lasso.RPC.CircuitBreakerTest do
              shared_mode: true,
              failure_threshold: 1,
              recovery_timeout: 60,
-             success_threshold: 2,
              category_thresholds: %{server_error: 1}
            }}
         )
@@ -322,7 +305,6 @@ defmodule Lasso.RPC.CircuitBreakerTest do
              shared_mode: true,
              failure_threshold: 1,
              recovery_timeout: 60,
-             success_threshold: 2,
              category_thresholds: %{server_error: 1}
            }}
         )
@@ -352,7 +334,6 @@ defmodule Lasso.RPC.CircuitBreakerTest do
              shared_mode: true,
              failure_threshold: 1,
              recovery_timeout: 60,
-             success_threshold: 2,
              category_thresholds: %{server_error: 1, network_error: 1}
            }}
         )
@@ -399,7 +380,6 @@ defmodule Lasso.RPC.CircuitBreakerTest do
              shared_mode: true,
              failure_threshold: 5,
              recovery_timeout: 100,
-             success_threshold: 1,
              category_thresholds: %{server_error: 1}
            }}
         )
@@ -430,7 +410,6 @@ defmodule Lasso.RPC.CircuitBreakerTest do
              shared_mode: true,
              failure_threshold: 5,
              recovery_timeout: 100,
-             success_threshold: 1,
              category_thresholds: %{network_error: 1}
            }}
         )
@@ -455,9 +434,7 @@ defmodule Lasso.RPC.CircuitBreakerTest do
       id = {"cb_proactive_1", :http}
 
       {:ok, _pid} =
-        CircuitBreaker.start_link(
-          {id, %{failure_threshold: 2, recovery_timeout: 100, success_threshold: 1}}
-        )
+        CircuitBreaker.start_link({id, %{failure_threshold: 2, recovery_timeout: 100}})
 
       # Open the circuit
       assert {:executed, {:exception, _}} = CircuitBreaker.call(id, fn -> raise "boom" end)
@@ -470,9 +447,7 @@ defmodule Lasso.RPC.CircuitBreakerTest do
       id = {"cb_proactive_2", :http}
 
       {:ok, _pid} =
-        CircuitBreaker.start_link(
-          {id, %{failure_threshold: 2, recovery_timeout: 80, success_threshold: 1}}
-        )
+        CircuitBreaker.start_link({id, %{failure_threshold: 2, recovery_timeout: 80}})
 
       # Open the circuit
       assert {:executed, {:exception, _}} = CircuitBreaker.call(id, fn -> raise "boom" end)
@@ -489,9 +464,7 @@ defmodule Lasso.RPC.CircuitBreakerTest do
       id = {"cb_proactive_3", :http}
 
       {:ok, _pid} =
-        CircuitBreaker.start_link(
-          {id, %{failure_threshold: 2, recovery_timeout: 200, success_threshold: 1}}
-        )
+        CircuitBreaker.start_link({id, %{failure_threshold: 2, recovery_timeout: 200}})
 
       # Open the circuit
       assert {:executed, {:exception, _}} = CircuitBreaker.call(id, fn -> raise "boom" end)
@@ -515,9 +488,7 @@ defmodule Lasso.RPC.CircuitBreakerTest do
       id = {"cb_proactive_4", :http}
 
       {:ok, _pid} =
-        CircuitBreaker.start_link(
-          {id, %{failure_threshold: 2, recovery_timeout: 50, success_threshold: 1}}
-        )
+        CircuitBreaker.start_link({id, %{failure_threshold: 2, recovery_timeout: 50}})
 
       # Open the circuit
       assert {:executed, {:exception, _}} = CircuitBreaker.call(id, fn -> raise "boom" end)
@@ -542,9 +513,7 @@ defmodule Lasso.RPC.CircuitBreakerTest do
       id = {"cb_proactive_5", :http}
 
       {:ok, _pid} =
-        CircuitBreaker.start_link(
-          {id, %{failure_threshold: 2, recovery_timeout: 80, success_threshold: 1}}
-        )
+        CircuitBreaker.start_link({id, %{failure_threshold: 2, recovery_timeout: 80}})
 
       # Open the circuit
       assert {:executed, {:exception, _}} = CircuitBreaker.call(id, fn -> raise "boom" end)
@@ -571,9 +540,7 @@ defmodule Lasso.RPC.CircuitBreakerTest do
       id = {"cb_open_count", :http}
 
       {:ok, pid} =
-        CircuitBreaker.start_link(
-          {id, %{failure_threshold: 1, recovery_timeout: 60_000, success_threshold: 1}}
-        )
+        CircuitBreaker.start_link({id, %{failure_threshold: 1, recovery_timeout: 60_000}})
 
       assert_state = fn expected ->
         Eventually.assert_eventually(
@@ -621,9 +588,7 @@ defmodule Lasso.RPC.CircuitBreakerTest do
       id = {"cb_proactive_6", :http}
 
       {:ok, _pid} =
-        CircuitBreaker.start_link(
-          {id, %{failure_threshold: 5, recovery_timeout: 80, success_threshold: 1}}
-        )
+        CircuitBreaker.start_link({id, %{failure_threshold: 5, recovery_timeout: 80}})
 
       # Start in closed state
       assert CircuitBreaker.get_state(id).state == :closed
@@ -642,9 +607,7 @@ defmodule Lasso.RPC.CircuitBreakerTest do
       id = {"cb_backoff_gate", :http}
 
       {:ok, _pid} =
-        CircuitBreaker.start_link(
-          {id, %{failure_threshold: 1, recovery_timeout: 80, success_threshold: 1}}
-        )
+        CircuitBreaker.start_link({id, %{failure_threshold: 1, recovery_timeout: 80}})
 
       # Open the circuit
       assert {:executed, {:exception, _}} = CircuitBreaker.call(id, fn -> raise "boom" end)
@@ -670,9 +633,7 @@ defmodule Lasso.RPC.CircuitBreakerTest do
       id = {"cb_stale_timer", :http}
 
       {:ok, pid} =
-        CircuitBreaker.start_link(
-          {id, %{failure_threshold: 1, recovery_timeout: 200, success_threshold: 1}}
-        )
+        CircuitBreaker.start_link({id, %{failure_threshold: 1, recovery_timeout: 200}})
 
       # Open the circuit (gen becomes 1)
       assert {:executed, {:exception, _}} = CircuitBreaker.call(id, fn -> raise "boom" end)
@@ -696,9 +657,7 @@ defmodule Lasso.RPC.CircuitBreakerTest do
       id = {"cb_remaining_backoff", :http}
 
       {:ok, _pid} =
-        CircuitBreaker.start_link(
-          {id, %{failure_threshold: 1, recovery_timeout: 100, success_threshold: 1}}
-        )
+        CircuitBreaker.start_link({id, %{failure_threshold: 1, recovery_timeout: 100}})
 
       # Open the circuit
       assert {:executed, {:exception, _}} = CircuitBreaker.call(id, fn -> raise "boom" end)

@@ -81,8 +81,8 @@ defmodule Lasso.Providers.InstanceSupervisorTest do
 
       http_breaker = GenServer.whereis(CircuitBreaker.via_name({instance_id, :http}))
       ws_breaker = GenServer.whereis(CircuitBreaker.via_name({socket, :ws}))
-      assert :sys.get_state(http_breaker).success_threshold == 2
-      assert :sys.get_state(ws_breaker).success_threshold == 1
+      assert :sys.get_state(http_breaker).transport == :http
+      assert :sys.get_state(ws_breaker).transport == :ws
     end
   end
 

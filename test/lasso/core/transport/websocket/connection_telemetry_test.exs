@@ -31,7 +31,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection.TelemetryTest do
     }
 
     # Start circuit breaker for the endpoint (keyed by instance_id)
-    circuit_breaker_config = %{failure_threshold: 3, recovery_timeout: 200, success_threshold: 1}
+    circuit_breaker_config = %{failure_threshold: 3, recovery_timeout: 200}
     instance_id = "#{endpoint.chain_id}:#{endpoint.id}"
 
     start_supervised!({CircuitBreaker, {{instance_id, :ws}, circuit_breaker_config}})

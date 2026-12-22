@@ -29,28 +29,15 @@ defmodule LassoCore.Breaker do
   def counts?(_mode, _admission, _category, marked), do: marked
 
   @doc """
-  How many successes close the breaker: one after an opening by a rate limit or a failed
-  connect, otherwise the configured count.
+  What a success does: a closed breaker forgets its failures, and an open or half-open one
+  closes. One success is enough because the half-open lease admits one attempt at a time for
+  every profile sharing the breaker: requiring a second success in a row lets any caller whose
+  attempt cannot fit the provider's latency reset the count, so a recovered but slow provider
+  could stay out of service for as long as short-budget callers keep arriving.
   """
-  @spec success_threshold(atom() | nil, pos_integer()) :: pos_integer()
-  def success_threshold(opened_by, _configured) when opened_by in [:rate_limit, :connect_failure],
-    do: 1
-
-  def success_threshold(_opened_by, configured), do: configured
-
-  @doc """
-  What a success does: a closed breaker forgets its failures; an open one starts probing, or
-  closes at once when one success is enough; a probing one counts toward the threshold and
-  closes on reaching it.
-  """
-  @spec success(phase(), non_neg_integer(), pos_integer()) ::
-          :clear_failures | :probe | {:count, pos_integer()} | :close
-  def success(:closed, _successes, _threshold), do: :clear_failures
-  def success(:open, _successes, threshold) when 1 >= threshold, do: :close
-  def success(:open, _successes, _threshold), do: :probe
-
-  def success(:half_open, successes, threshold) when successes + 1 >= threshold, do: :close
-  def success(:half_open, successes, _threshold), do: {:count, successes + 1}
+  @spec success(phase()) :: :clear_failures | :close
+  def success(:closed), do: :clear_failures
+  def success(_phase), do: :close
 
   @doc "How many counted failures open a closed breaker: the category's own count, or the default."
   @spec failure_threshold(%{optional(atom()) => pos_integer()}, atom(), pos_integer()) ::

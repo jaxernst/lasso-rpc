@@ -577,11 +577,10 @@ Upstream HTTP responses are streamed under these limits. The byte budget initial
 ```elixir
 config :lasso, :circuit_breaker,
   failure_threshold: 5,    # Aggregate failure threshold; category thresholds also apply
-  success_threshold: 2,    # Consecutive successes to close
   recovery_timeout: 1_000  # Cooldown in ms before an open circuit admits one attempt
 ```
 
-`recovery_timeout` is one flat cooldown, plus up to 5% jitter. It applies after the circuit opens and again after every failed half-open attempt; it does not grow with repeated failures. A provider that stays down therefore takes about one attempt per cooldown from each breaker on each Lasso node. A rate limit never opens the circuit: until its `Retry-After` expires, the provider ranks after every provider that is not rate-limited, and it still serves when no other route remains. Connection-class circuits close after one successful half-open attempt; others need `success_threshold`. `category_recovery_timeouts` and `max_recovery_timeout` have no effect, and Lasso does not warn when they are set.
+`recovery_timeout` is one flat cooldown, plus up to 5% jitter. It applies after the circuit opens and again after every failed half-open attempt; it does not grow with repeated failures. A provider that stays down therefore takes about one attempt per cooldown from each breaker on each Lasso node. A rate limit never opens the circuit: until its `Retry-After` expires, the provider ranks after every provider that is not rate-limited, and it still serves when no other route remains. One successful half-open attempt closes the circuit. `success_threshold`, `category_recovery_timeouts` and `max_recovery_timeout` have no effect, and Lasso does not warn when they are set.
 
 Circuit settings take effect when provider instances start; restart Lasso after changing application configuration. YAML reload does not restart existing circuit breakers.
 

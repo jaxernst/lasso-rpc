@@ -1,8 +1,8 @@
 %% LassoCore.Breaker recovery rules: each term after the first is {Function, Args, Result}, where
 %% Result is {ok, Value} or {raise, Class, Reason}. A shared breaker counts a timeout only for an
 %% attempt admitted under its half-open lease, never for a closed-state attempt or a failure
-%% reported without a lease, and never counts an authentication refusal or a rate limit. Two
-%% successes close a probing breaker unless a failed connect or a rate limit opened it.
+%% reported without a lease, and never counts an authentication refusal or a rate limit. One
+%% success closes a probing breaker, whatever opened it.
 {module,'Elixir.LassoCore.Breaker'}.
 {'counts?',[shared,half_open,timeout,false],{ok,true}}.
 {'counts?',[shared,unleased,network_error,false],{ok,true}}.
@@ -20,10 +20,5 @@
 {'counts?',[dedicated,half_open,rate_limit,false],{ok,false}}.
 {failure,[half_open,0,5],{ok,{reopen,1}}}.
 {failure,[half_open,4,5],{ok,{reopen,5}}}.
-{success_threshold,[server_error,2],{ok,2}}.
-{success_threshold,[timeout,2],{ok,2}}.
-{success_threshold,[connect_failure,2],{ok,1}}.
-{success,[open,0,2],{ok,probe}}.
-{success,[half_open,0,2],{ok,{count,1}}}.
-{success,[half_open,1,2],{ok,close}}.
+{success,[half_open],{ok,close}}.
 {jitter_bound,[1000],{ok,50}}.
