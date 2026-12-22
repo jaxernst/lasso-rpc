@@ -1,35 +1,42 @@
 defmodule Lasso.Integration.HedgedReadSearchTest do
   @moduledoc """
-  A seeded random search of hedged reads against the same reads sent serially, through the
-  runner, the candidate cursor, the request budget and the dispatch capacity gate.
+  A seeded random search of hedged reads against the same reads sent serially, through HTTP,
+  the runner, the candidate cursor, the request budget and the dispatch capacity gate, over the
+  fleets `Lasso.Test.HedgeFleet` draws for the Engine search with the short breaker cooldown.
 
-  Each case draws a fleet of two to four mock providers. Each answers, fails, finds the block
-  missing, gets the block during the read, or answers slowly, and its dispatch capacity may
-  deny sends until a time in the read or throughout it. The read goes out once as a client read,
-  which hedges, and once as a system read, which walks serially, each on a fresh chain.
+  Each candidate becomes a mock provider that replies after the candidate's delay, with its head
+  planted in the block registry and moved when the block reaches it. A refusal becomes dispatch
+  capacity denied until it clears, or throughout, and shared instances become separate ones.
+  The read is `eth_getBalance` at block 100 with a 2 s timeout, once as a client read, which
+  hedges after 200 ms with the spare send, and once as a system read, which walks serially,
+  each on a fresh chain. The same fleet also runs through the simulated walk with that hedge,
+  and every seed where the two layers' outcomes differ is printed and counted.
 
-  A case fails when the serial read answers and the hedged read does not, twice in a row,
-  unless the fleet has three or more providers and the loss is a known limit. The timing limit:
-  the hedged read was denied a provider with no call in flight, the serial read sent to that
-  provider after its denials cleared, and the serial answer came from it or from a provider
-  after it. The block-arrival limit: the serial answer came from a provider the hedged read
-  asked, which reported the block missing, and the block reached it after that call. With two
-  providers a single loss fails. `HEDGE_HTTP_SEARCH_CASES` and `HEDGE_SEARCH_SEED` set the
-  number of cases and the first seed.
+  A case fails when the serial read answers and the hedged read does not. With three or more
+  providers a loss must repeat to fail, and the one excuse needs a serial answer that depended
+  on something changing during the read: the answering provider's denials cleared or the block
+  reached it, the hedged read reached it while it was still denied or missing the block, and
+  replaying the case with that change removed makes the serial read lose its answer or gives
+  the hedged read one. `HEDGE_HTTP_SEARCH_CASES` and `HEDGE_SEARCH_SEED` set the number of
+  cases and the first seed.
   """
   use Lasso.Test.LassoIntegrationCase
 
+  alias Lasso.BlockSync.Registry
+  alias Lasso.Core.Support.CircuitBreaker
+  alias Lasso.Providers.Catalog
+  alias Lasso.Test.{EngineSimulation, HedgeFleet}
   alias Lasso.Testing.{ChainHelper, MockProviderBehavior}
 
-  @balance ["0x0000000000000000000000000000000000000001", "latest"]
-  @delays [60, 430, 870]
-  @clears [310, 680, 1_130, 1_590, :always]
-  @arrivals [290, 720, 1_170]
-  @slow 1_500
-  @behaviours [answer: 2, fail: 3, missing: 2, catchup: 1, slow: 1]
-  @tally %{lost: [], timing: 0, arrival: 0, gained: 0, unsteady: 0}
+  @balance ["0x0000000000000000000000000000000000000001", "0x64"]
+  @deadline 2_000
+  @hedge_after 200
+  @hang @deadline + 200
+  @serial %{settle: :first_accepted, max_sends: 3, hedge: :none}
+  @spare Map.merge(@serial, %{hedge: :budgeted, hedge_send: :spare})
+  @tally %{cases: 0, lost: [], excused: 0, gained: 0, unsteady: 0, disagree: []}
 
-  # Denies a provider's dispatches until the time `deny_until/3` sets, noting each denial.
+  # Denies a provider's dispatches until the time `read/3` sets, noting each denial.
   defmodule DeniesUntil do
     def acquire(:dispatch, %{provider_id: provider_id}) do
       case :persistent_term.get({__MODULE__, provider_id}, nil) do
@@ -66,45 +73,94 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
   @tag timeout: :infinity
   test "a hedged read loses no answer the serial read gets" do
     first = env_integer("HEDGE_SEARCH_SEED", 1)
-    seeds = first..(first + env_integer("HEDGE_HTTP_SEARCH_CASES", 150) - 1)
+    cases = env_integer("HEDGE_HTTP_SEARCH_CASES", 150)
+    assert cases > 0, "HEDGE_HTTP_SEARCH_CASES must be positive, got #{cases}"
+    seeds = first..(first + cases - 1)//1
 
     tally =
-      Enum.reduce(seeds, @tally, fn seed, tally -> tally(search(seed), tally) end)
+      Enum.reduce(seeds, @tally, fn seed, tally ->
+        {outcome, disagreement} = search(seed)
+        disagree = tally.disagree ++ List.wrap(disagreement)
+        tally(outcome, %{tally | cases: tally.cases + 1, disagree: disagree})
+      end)
+
+    for disagreement <- tally.disagree,
+        do: IO.puts("layers disagree: #{inspect(disagreement, limit: :infinity)}")
 
     IO.puts(
       "hedged read search over HTTP, seeds #{seeds.first}..#{seeds.last}: " <>
-        "#{length(tally.lost)} lost, #{tally.timing} excused as timing, " <>
-        "#{tally.arrival} excused as block arrival, #{tally.gained} gained, " <>
-        "#{tally.unsteady} lost once and not again"
+        "#{length(tally.lost)} lost, #{tally.excused} excused, #{tally.gained} gained, " <>
+        "#{tally.unsteady} lost once and not again, #{tally.cases} cases, " <>
+        "#{length(tally.disagree)} where the simulated walk disagrees"
     )
 
+    assert tally.cases == cases, "ran #{tally.cases} of #{cases} cases"
     assert tally.lost == [], Enum.map_join(tally.lost, "\n", &inspect(&1, limit: :infinity))
   end
 
+  # The first provider fails at 400 ms, the second answers at once but its circuit is open with
+  # a 500 ms recovery, and the third fails at 700 ms. The hedge waits at the open circuit; when
+  # the first attempt fails, nothing is in flight and the circuit is still open, so the walk
+  # drops it and is never sent to it, as the serial read is.
+  test "a hedged read gives the serial read's outcome when a circuit opens before the hedge" do
+    original = Application.get_env(:lasso, :circuit_breaker)
+    Application.put_env(:lasso, :circuit_breaker, recovery_timeout: 500)
+
+    on_exit(fn ->
+      if original,
+        do: Application.put_env(:lasso, :circuit_breaker, original),
+        else: Application.delete_env(:lasso, :circuit_breaker)
+    end)
+
+    fleet = [
+      HedgeFleet.turn(0, {:failure, 0, :network_error, :fallback, %{}}, 400, :open),
+      Map.put(HedgeFleet.turn(1, {:ok, 1}, 0, :open), :open, true),
+      HedgeFleet.turn(2, {:failure, 2, :network_error, :fallback, %{}}, 700, :open)
+    ]
+
+    serial = read(0, fleet, :system)
+    hedged = read(0, fleet, :client)
+
+    assert serial.answered == nil
+    assert hedged.answered == serial.answered
+    assert Enum.map(serial.calls, &elem(&1, 0)) == [0, 2]
+    assert Enum.map(hedged.calls, &elem(&1, 0)) == [0, 2]
+  end
+
   defp search(seed) do
-    :rand.seed(:exsss, {seed, 13, 17})
-    fleet = fleet()
+    %{fleet: fleet} = HedgeFleet.draw(seed, :short)
+    fleet = Enum.map(fleet, &%{&1 | instance: &1.route})
+    {outcome, answers} = compare(seed, fleet)
+    simulated = simulate(fleet)
 
-    case compare(seed, fleet) do
-      {:lost, limit} when limit in [:timing, :arrival] ->
-        limit
+    disagreement =
+      if simulated != answers,
+        do: %{seed: seed, simulated: simulated, http: answers, fleet: fleet}
 
-      {:lost, false} when length(fleet) < 3 ->
-        {:lost, %{seed: seed, fleet: fleet}}
+    outcome =
+      case outcome do
+        {:lost, true} ->
+          :excused
 
-      {:lost, false} ->
-        if compare(seed, fleet) == {:lost, false},
-          do: {:lost, %{seed: seed, fleet: fleet}},
-          else: :unsteady
+        {:lost, false} when length(fleet) < 3 ->
+          {:lost, %{seed: seed, fleet: fleet}}
 
-      outcome ->
-        outcome
-    end
+        {:lost, false} ->
+          case compare(seed, fleet) do
+            {{:lost, false}, _answers} -> {:lost, %{seed: seed, fleet: fleet}}
+            {{:lost, true}, _answers} -> :excused
+            _outcome -> :unsteady
+          end
+
+        outcome ->
+          outcome
+      end
+
+    {outcome, disagreement}
   end
 
   defp tally({:lost, example}, tally), do: %{tally | lost: tally.lost ++ [example]}
-  defp tally(:timing, tally), do: %{tally | timing: tally.timing + 1}
-  defp tally(:arrival, tally), do: %{tally | arrival: tally.arrival + 1}
+  defp tally(:excused, tally), do: %{tally | excused: tally.excused + 1}
   defp tally(:unsteady, tally), do: %{tally | unsteady: tally.unsteady + 1}
   defp tally(:gained, tally), do: %{tally | gained: tally.gained + 1}
   defp tally(:same, tally), do: tally
@@ -113,47 +169,45 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
     serial = read(seed, fleet, :system)
     hedged = read(seed, fleet, :client)
 
-    case {serial.answered, hedged.answered} do
-      {answered, nil} when answered != nil -> {:lost, limit(fleet, serial, hedged)}
-      {nil, answered} when answered != nil -> :gained
-      _same -> :same
-    end
+    outcome =
+      case {serial.answered, hedged.answered} do
+        {answered, nil} when answered != nil -> {:lost, excused?(seed, fleet, serial, hedged)}
+        {nil, answered} when answered != nil -> :gained
+        _same -> :same
+      end
+
+    {outcome, {serial.answered, hedged.answered}}
   end
 
-  defp limit(fleet, serial, hedged) do
-    cond do
-      length(fleet) < 3 -> false
-      timing?(fleet, serial, hedged) -> :timing
-      arrival?(fleet, serial, hedged) -> :arrival
-      true -> false
-    end
+  # The provider each simulated walk served its answer from, or nil.
+  defp simulate(fleet) do
+    serial = EngineSimulation.run(@serial, @deadline, fleet)
+    hedged = EngineSimulation.run(@spare, @deadline, fleet, hedge_after: @hedge_after)
+    {answer(HedgeFleet.served(fleet, serial)), answer(HedgeFleet.served(fleet, hedged))}
   end
 
-  # The block-arrival limit: the serial answer came from a provider catching up, which reported
-  # the block missing to a call from the hedged read because the block reached it after that.
-  defp arrival?(fleet, %{answered: answered}, hedged) when is_integer(answered) do
-    match?(%{behaviour: {{:catchup, _}, _}}, Enum.at(fleet, answered)) and
-      Enum.any?(hedged.calls, &match?({^answered, _, _, false}, &1))
+  defp answer({:answer, route}), do: route
+  defp answer(:error), do: nil
+
+  # Each change to the answering provider is replayed removed, and the excuse holds only if
+  # every replay leaves the serial read without an answer or gives the hedged read one.
+  defp excused?(seed, fleet, %{answered: answered}, hedged)
+       when length(fleet) >= 3 and is_integer(answered) do
+    upstream = Enum.at(fleet, answered)
+    denied? = List.keymember?(hedged.denied, answered, 0)
+    missing? = Enum.any?(hedged.calls, &match?({^answered, _, _, :missing}, &1))
+    refusals = if denied?, do: HedgeFleet.held(upstream, :refusal, @deadline), else: []
+    arrivals = if missing?, do: HedgeFleet.held(upstream, :arrival, @deadline), else: []
+    changes = refusals ++ arrivals
+
+    changes != [] and
+      Enum.all?(changes, fn unchanged ->
+        fleet = List.replace_at(fleet, answered, unchanged)
+        read(seed, fleet, :system).answered == nil or read(seed, fleet, :client).answered != nil
+      end)
   end
 
-  defp arrival?(_fleet, _serial, _hedged), do: false
-
-  # The timing limit: a provider the hedged read was denied with no call in flight, which the
-  # serial read sent to, at or before the provider whose answer it served.
-  defp timing?(fleet, serial, hedged) do
-    serial_calls = Enum.map(serial.calls, &elem(&1, 0))
-    answered = Enum.find_index(serial_calls, &(&1 == serial.answered)) || -1
-
-    Enum.any?(0..(length(fleet) - 1), fn index ->
-      called = Enum.find_index(serial_calls, &(&1 == index))
-
-      called != nil and called <= answered and
-        Enum.any?(hedged.denied, fn {denied, at} -> denied == index and idle?(hedged, at) end)
-    end)
-  end
-
-  defp idle?(run, at),
-    do: not Enum.any?(run.calls, fn {_, started, ended, _} -> started <= at and at < ended end)
+  defp excused?(_seed, _fleet, _serial, _hedged), do: false
 
   defp read(seed, fleet, origin) do
     chain = 1_000_000_000 + System.unique_integer([:positive, :monotonic])
@@ -162,62 +216,92 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
     observer = self()
 
     specs =
-      fleet
-      |> Enum.with_index()
-      |> Enum.map(fn {provider, index} ->
+      for upstream <- fleet do
         %{
-          id: "#{tag}-#{index}",
-          priority: 10 * (index + 1),
-          behavior: behaviour(provider, {tag, index}, started, observer)
+          id: "#{tag}-#{upstream.route}",
+          priority: 10 * (upstream.route + 1),
+          behavior: behaviour(upstream, {tag, upstream.route}, started, observer)
         }
-      end)
+      end
 
     setup_providers(specs, chain: chain)
+    instances = for upstream <- fleet, do: instance(chain, tag, upstream)
+
+    for {upstream, instance} <- Enum.zip(fleet, instances) do
+      if upstream.head, do: :ok = Registry.put_height(chain, instance, upstream.head, :http, %{})
+
+      if Map.get(upstream, :open) do
+        CircuitBreaker.open({instance, :http})
+        assert CircuitBreaker.get_state({instance, :http}).state == :open
+      end
+    end
+
     now = System.monotonic_time(:millisecond)
     :atomics.put(started, 1, now)
 
-    for {%{denied_until: until}, index} <- Enum.with_index(fleet), until != nil do
-      until = if until == :always, do: now + 60_000, else: now + until
-      :persistent_term.put({DeniesUntil, "#{tag}-#{index}"}, {until, observer})
+    for {route, until} <- Enum.map(fleet, &{&1.route, denied_until(&1)}), until != nil do
+      :persistent_term.put({DeniesUntil, "#{tag}-#{route}"}, {now + until, observer})
     end
+
+    arrivals =
+      for {%{catchup: {at, head, _result}}, instance} <- Enum.zip(fleet, instances) do
+        spawn(fn ->
+          Process.sleep(at)
+          Registry.put_height(chain, instance, head, :http, %{})
+        end)
+      end
 
     options = %RequestOptions{
       profile: "public",
       strategy: :priority,
-      timeout_ms: 8_000,
+      timeout_ms: @deadline,
       request_origin: origin
     }
 
     result = RequestPipeline.execute_via_channels(chain, "eth_getBalance", @balance, options)
     run = observe(tag, now, %{calls: [], denied: []})
 
-    for index <- 0..(length(fleet) - 1),
-        do: :persistent_term.erase({DeniesUntil, "#{tag}-#{index}"})
-
+    Enum.each(arrivals, &Process.exit(&1, :kill))
+    for upstream <- fleet, do: :persistent_term.erase({DeniesUntil, "#{tag}-#{upstream.route}"})
     ChainHelper.remove_chain("public", chain)
+    %{calls: run.calls, denied: run.denied, answered: answered(result, run.calls)}
+  end
 
-    answered =
-      if match?({:ok, _, _}, result),
-        do: Enum.find_value(run.calls, :unknown, fn {index, _, _, ok?} -> if ok?, do: index end)
+  defp instance(chain, tag, upstream),
+    do: Catalog.lookup_instance_id("public", chain, "#{tag}-#{upstream.route}")
 
-    %{calls: run.calls, denied: run.denied, answered: answered}
+  defp denied_until(%{gate: {:blocked_until, at, _reason}}), do: at
+  defp denied_until(%{gate: {:blocked, _reason}}), do: 60_000
+  defp denied_until(%{refusal: {:budget, _retry}}), do: 60_000
+  defp denied_until(_upstream), do: nil
+
+  # The provider whose reply the read returned, counting a revert as an answer.
+  defp answered({:ok, _result, _ctx}, calls), do: first_ended(calls, :ok)
+  defp answered({:error, %{code: 3}, _ctx}, calls), do: first_ended(calls, :revert)
+  defp answered(_result, _calls), do: nil
+
+  defp first_ended(calls, reply) do
+    case Enum.sort(for {index, _started, ended, ^reply} <- calls, do: {ended, index}) do
+      [{_ended, index} | _rest] -> index
+      [] -> :unknown
+    end
   end
 
   # Collects the read's calls in the order they started and its denials, waiting for calls still
   # running to end.
   defp observe(tag, now, run) do
-    pending? = Enum.any?(run.calls, &match?({_index, _started, nil, _ok?}, &1))
+    pending? = Enum.any?(run.calls, &match?({_index, _started, nil, nil}, &1))
 
     receive do
       {:call_started, ^tag, index, at} ->
-        observe(tag, now, %{run | calls: run.calls ++ [{index, at - now, nil, false}]})
+        observe(tag, now, %{run | calls: run.calls ++ [{index, at - now, nil, nil}]})
 
-      {:call_ended, ^tag, index, at, ok?} ->
-        open = Enum.find_index(run.calls, &match?({^index, _started, nil, _ok?}, &1))
+      {:call_ended, ^tag, index, at, reply} ->
+        open = Enum.find_index(run.calls, &match?({^index, _started, nil, nil}, &1))
 
         calls =
-          List.update_at(run.calls, open, fn {^index, started, nil, false} ->
-            {index, started, at - now, ok?}
+          List.update_at(run.calls, open, fn {^index, started, nil, nil} ->
+            {index, started, at - now, reply}
           end)
 
         observe(tag, now, %{run | calls: calls})
@@ -225,7 +309,7 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
       {:call_started, _earlier, _index, _at} ->
         observe(tag, now, run)
 
-      {:call_ended, _earlier, _index, _at, _ok?} ->
+      {:call_ended, _earlier, _index, _at, _reply} ->
         observe(tag, now, run)
 
       {:denied, provider_id, at} ->
@@ -236,65 +320,61 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
           observe(tag, now, run)
         end
     after
-      if(pending?, do: @slow + 500, else: 100) -> run
+      if(pending?, do: @hang + 500, else: 100) -> run
     end
   end
 
-  defp behaviour(provider, call, started, observer) do
+  defp behaviour(upstream, call, started, observer) do
     {:conditional,
      fn
-       method, params, state when method in ["eth_chainId", "eth_blockNumber"] ->
+       "eth_blockNumber" = method, params, state ->
+         if upstream.head,
+           do: {:ok, "0x" <> Integer.to_string(head(upstream, elapsed(started)), 16)},
+           else: MockProviderBehavior.execute_behavior(:healthy, method, params, state)
+
+       "eth_chainId" = method, params, state ->
          MockProviderBehavior.execute_behavior(:healthy, method, params, state)
 
        _method, _params, _state ->
-         call(provider, call, started, observer)
+         call(upstream, call, started, observer)
      end}
   end
 
-  defp call(provider, {tag, index}, started, observer) do
-    send(observer, {:call_started, tag, index, System.monotonic_time(:millisecond)})
-    {kind, delay} = provider.behaviour
-    Process.sleep(delay)
-    elapsed = System.monotonic_time(:millisecond) - :atomics.get(started, 1)
+  defp elapsed(started), do: System.monotonic_time(:millisecond) - :atomics.get(started, 1)
 
-    reply =
-      case kind do
-        :answer -> {:ok, "0x1"}
-        :slow -> {:ok, "0x1"}
-        :fail -> {:error, %{code: -32_000, message: "internal error"}}
-        :missing -> {:error, %{code: -32_000, message: "header not found"}}
-        {:catchup, at} when elapsed >= at -> {:ok, "0x1"}
-        {:catchup, _at} -> {:error, %{code: -32_000, message: "header not found"}}
+  defp head(%{catchup: {at, head, _result}}, elapsed) when elapsed >= at, do: head
+  defp head(upstream, _elapsed), do: upstream.head
+
+  # Like the simulated walk, a provider the block reaches answers a call that starts after it.
+  defp call(upstream, {tag, index}, started, observer) do
+    send(observer, {:call_started, tag, index, System.monotonic_time(:millisecond)})
+    elapsed = elapsed(started)
+
+    {label, reply} =
+      case upstream do
+        %{catchup: {at, _head, result}} when elapsed >= at -> reply(result)
+        upstream -> reply(upstream.result)
       end
 
-    ended = System.monotonic_time(:millisecond)
-    send(observer, {:call_ended, tag, index, ended, match?({:ok, _}, reply)})
+    Process.sleep(if label == :hang, do: @hang, else: upstream.delay)
+    send(observer, {:call_ended, tag, index, System.monotonic_time(:millisecond), label})
     reply
   end
 
-  defp fleet do
-    size = 1 + :rand.uniform(3)
+  defp reply({:ok, _route}), do: {:ok, {:ok, "0x1"}}
+  defp reply(:hang), do: {:hang, {:error, %{code: -32_000, message: "internal error"}}}
 
-    for _index <- 1..size do
-      behaviour =
-        case pick(@behaviours) do
-          :slow -> {:slow, @slow}
-          :catchup -> {{:catchup, Enum.random(@arrivals)}, Enum.random(@delays)}
-          kind -> {kind, Enum.random(@delays)}
-        end
+  defp reply({:failure, _route, :block_not_available, _, _}),
+    do: {:missing, {:error, %{code: -32_000, message: "header not found"}}}
 
-      until = if :rand.uniform(100) <= 35, do: Enum.random(@clears)
-      %{behaviour: behaviour, denied_until: until}
-    end
-  end
+  defp reply({:failure, _route, :network_error, _, _}),
+    do: {:fail, {:error, %{code: -32_000, message: "internal error"}}}
 
-  defp pick(weighted) do
-    roll = :rand.uniform(Enum.sum(Keyword.values(weighted)))
+  defp reply({:failure, _route, :execution_revert, _, _}),
+    do: {:revert, {:error, %{code: 3, message: "execution reverted", data: "0x"}}}
 
-    Enum.reduce_while(weighted, roll, fn {choice, weight}, left ->
-      if left <= weight, do: {:halt, choice}, else: {:cont, left - weight}
-    end)
-  end
+  defp reply({:failure, _route, :invalid_params, _, _}),
+    do: {:terminal, {:error, %{code: -32_602, message: "invalid params"}}}
 
   defp env_integer(name, default) do
     case System.get_env(name) do
