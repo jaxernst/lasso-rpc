@@ -18,15 +18,16 @@ ok() { echo "ok: $1"; }
 
 # An attempt as run.sh leaves it, with a summary of the given kind and scope started now.
 attempt() {
-  local dir=$work/attempt-$1 kind=$2 scope=$3 exit=${4:-0} now
+  local dir=$work/attempt-$1 kind=$2 scope=$3 exit=${4:-0} now run
   now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  mkdir -p "$dir/evidence/run"
+  run="$(tr -d ':-' <<< "$now")-$scope"
+  mkdir -p "$dir/evidence/$run"
   echo "$now" > "$dir/started-at"
   echo "$now" > "$dir/finished-at"
   echo "runner output" > "$dir/runner.log"
   jq -n --argjson exit "$exit" '{runnerExit: $exit, loopbackOnly: true, listeners: []}' > "$dir/checks.json"
   jq -n --arg kind "$kind" --arg scope "$scope" --arg sha "$sha" --arg at "${now%Z}.123Z" \
-    '{schema: 1, kind: $kind, scope: $scope, gitSha: $sha, startedAt: $at, finishedAt: $at}' > "$dir/evidence/run/summary.json"
+    '{schema: 1, kind: $kind, scope: $scope, gitSha: $sha, startedAt: $at, finishedAt: $at}' > "$dir/evidence/$run/summary.json"
   echo "$dir"
 }
 record() {
@@ -42,7 +43,7 @@ ok "a missing branch leaves the day free"
 
 [[ $(record 1 "$(attempt 1 mock mock)") == 3 ]] || fail "a mock attempt was not refused: $(cat "$work/out")"
 tree | grep -qx README.md || fail "the new branch has no README"
-tree | grep -q '^attempts/.*-run1-0/evidence/run/summary.json$' || fail "the refused attempt kept no evidence"
+tree | grep -q '^attempts/[^/]*-run1-0/evidence/[^/]*-mock/summary.json$' || fail "the refused attempt kept no evidence"
 tree | grep -q '^days/' && fail "a mock attempt became a day"
 ok "the first attempt creates the branch and a refused attempt is kept"
 
@@ -50,22 +51,32 @@ ok "the first attempt creates the branch and a refused attempt is kept"
 grep -q "the runner exited 1" "$work/out" || fail "the failed runner's reason is missing"
 ok "a failed runner is kept as a refused attempt"
 
-[[ $(record 3 "$(attempt 3 live daily)") == 0 ]] || fail "a live daily attempt was refused: $(cat "$work/out")"
-tree | grep -qx "days/$day/summary.json" || fail "the accepted day has no summary"
-tree | grep -qx "days/$day/evidence/run/summary.json" || fail "the accepted day has no evidence"
-[[ $(git --git-dir="$work/data.git" show "$branch:days/$day/run.json" | jq -r .outcome) == accepted ]] || fail "run.json does not say accepted"
-"$store" taken "$remote" "$branch" "$day" || fail "the stored day is reported free"
-ok "the first live daily attempt becomes its day"
+big=$(attempt 6 live daily)
+summary=$(echo "$big"/evidence/*/summary.json)
+jq --arg pad "$(head -c 530000 /dev/zero | tr '\0' x)" '.pad = $pad' "$summary" > "$work/big.json" && mv "$work/big.json" "$summary"
+[[ $(record 6 "$big") == 3 ]] || fail "a summary over 512 KiB was accepted"
+grep -q "over 512 KiB" "$work/out" || fail "the oversized summary's reason is missing"
+ok "a summary over 512 KiB is kept as a refused attempt"
 
-before=$(git --git-dir="$work/data.git" rev-parse "$branch:days/$day")
+[[ $(record 3 "$(attempt 3 live daily)") == 0 ]] || fail "a live daily attempt was refused: $(cat "$work/out")"
+tree | grep -qx "days/$day.json" || fail "the accepted day has no summary"
+run=$(tree | sed -n 's#^days/evidence/\([^/]*\)/summary.json$#\1#p')
+[[ $run == "$(git --git-dir="$work/data.git" show "$branch:days/$day.json" | jq -r '.startedAt | gsub("[-:]"; "") | sub("\\.[0-9]+Z$"; "Z")')-daily" ]] || fail "the evidence is not named after the summary's startedAt"
+[[ $(git --git-dir="$work/data.git" rev-parse "$branch:days/$day.json") == $(git --git-dir="$work/data.git" rev-parse "$branch:days/evidence/$run/summary.json") ]] || fail "the day's summary differs from its evidence"
+for f in run.json runner.log checks.json; do tree | grep -qx "days/evidence/$run/$f" || fail "the day's evidence has no $f"; done
+[[ $(git --git-dir="$work/data.git" show "$branch:days/evidence/$run/run.json" | jq -r .outcome) == accepted ]] || fail "run.json does not say accepted"
+"$store" taken "$remote" "$branch" "$day" || fail "the stored day is reported free"
+ok "the first live daily attempt becomes days/<day>.json with its evidence at days/evidence/<run>/"
+
+before=$(git --git-dir="$work/data.git" rev-parse "$branch:days")
 [[ $(record 4 "$(attempt 4 live daily)") == 3 ]] || fail "a second attempt for the day was accepted"
 grep -q "was already stored" "$work/out" || fail "the second attempt does not say the day was stored"
-[[ $(git --git-dir="$work/data.git" rev-parse "$branch:days/$day") == "$before" ]] || fail "the stored day changed"
+[[ $(git --git-dir="$work/data.git" rev-parse "$branch:days") == "$before" ]] || fail "the stored day changed"
 tree | grep -q '^attempts/.*-run4-0/run.json$' || fail "the second attempt was not kept"
 ok "a later attempt for a stored day is kept apart and the day is unchanged"
 
 [[ -z $(git --git-dir="$work/data.git" log --format= --name-status --no-renames "$branch" | grep -v '^A') ]] || fail "a commit changed or removed a file"
-[[ $(git --git-dir="$work/data.git" rev-list --count "$branch") == 4 ]] || fail "expected four commits"
+[[ $(git --git-dir="$work/data.git" rev-list --count "$branch") == 5 ]] || fail "expected five commits"
 ok "every commit only adds files"
 
 # Someone else moves the branch between store.sh's clone and its push: a post-checkout hook in

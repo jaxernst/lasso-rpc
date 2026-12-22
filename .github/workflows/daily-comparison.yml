@@ -49,7 +49,7 @@ jobs:
         run: |
           day=$(date -u +%F)
           if ci/scripts/trial/daily/store.sh taken "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$DATA_BRANCH" "$day"; then
-            echo "::notice::days/$day is already stored on $DATA_BRANCH; nothing ran"
+            echo "::notice::days/$day.json is already stored on $DATA_BRANCH; nothing ran"
             echo "free=false" >> "$GITHUB_OUTPUT"
           else
             echo "free=true" >> "$GITHUB_OUTPUT"
