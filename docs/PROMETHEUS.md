@@ -171,10 +171,10 @@ lagging provider can receive little or no traffic while it lags. That is
 containment, not recovery: recovery is its lag returning to 0.
 
 Alert on these two rules together. Either one alone misses half the failures: the
-lag rule never fires for a provider that stops answering while it is in sync, and
-it resolves once a lagging provider stops answering, because the sample
-disappears; the `head_observed` rule never fires for a provider that keeps
-answering with a frozen head.
+lag rule never fires for a provider that stops answering over HTTP, or whose
+WebSocket closes, while it is in sync, and it resolves once a lagging provider
+stops answering, because the sample disappears; the `head_observed` rule never
+fires for a provider that keeps answering with a frozen head.
 
 ```yaml
 - alert: LassoProviderHeadLag
@@ -195,8 +195,9 @@ polled upstream that is the head poll interval, twice the block time and at leas
 5 s by default; for one that newHeads feeds, it is the backup interval, three
 times the head poll interval. On a 2 s chain the lag passes 2 within two rounds
 of a freeze, so the lag rule fires about 20 s after it when any of the chain's
-upstreams is polled, and about 25 to 31 s after it when newHeads feeds every
-upstream and rounds run every 15 s. A round that misses an answer keeps the last
+upstreams is polled, and about 16 to 31 s after it when newHeads feeds every
+upstream and rounds run every 15 s, depending on where the freeze falls between
+rounds. A round that misses an answer keeps the last
 lag, which delays the rule by one round. The lag returns to 0 at the first round
 after the provider catches up.
 
@@ -204,13 +205,16 @@ A provider that stops answering keeps its last lag until that measurement is
 older than its observation's freshness window: over HTTP, the longer of
 `monitoring.evidence_freshness_ms` (at least 30 s by default) and three head poll
 intervals; over WebSocket, the longer of that and `websocket.new_heads_timeout_ms`
-(42 s by default). Then it has no
-sample and `head_observed` drops to 0 in the same scrape, so the two expressions
-leave no gap, and the `head_observed` alert fires after its own `for:`, about
-10 s after the lag alert resolves. A provider that stops answering while in sync
-reads 0 until its window passes, so on a polled 2 s chain it alerts about 40 s
-after it stops. On a two-upstream profile its live peer loses its lag sample at
-the same moment, because a round needs two answers, but keeps `head_observed` at 1.
+(42 s by default). Then it has no sample and `head_observed` drops to 0 in the
+same scrape, so the two expressions leave no gap, and the `head_observed` alert
+fires after its own `for:`, about 10 s after the lag alert resolves. A provider
+that stops answering over HTTP, or whose WebSocket closes, while in sync reads 0
+until its window passes, so on a polled 2 s chain it alerts about 40 s after it
+stops. On a two-upstream profile its live peer then loses its lag sample at the
+same moment, because a round needs two answers, but keeps `head_observed` at 1.
+A WebSocket that stays open but sends no heads is measured differently: until
+`websocket.new_heads_timeout_ms` passes, rounds keep reading its last head, so its
+lag grows, the lag rule fires and its peer keeps its lag sample.
 
 ### Latency climbs under load
 
