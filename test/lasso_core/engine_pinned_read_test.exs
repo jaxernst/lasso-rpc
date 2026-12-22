@@ -6,9 +6,10 @@ defmodule LassoCore.EnginePinnedReadTest do
   block missing, fails, or hangs, landing before or after the hedge point, and the runner
   knows its head as reached, below the block, or not at all. A missing block arrives as a
   `block_not_available` failure whose head window steers the next send. The hedged walk's
-  first hedge adds one send, as the runner grants a pinned state read. Fleets of two or three
-  candidates are enumerated again with each pair of them as the two transports of one upstream
-  instance, which a hedge passes over while the other is in flight.
+  first hedge adds one send, as the runner grants a pinned state read. Each fleet is walked
+  again with each pair of its candidates as the two transports of one upstream instance, where
+  a hedge waits rather than race the instance in flight. Fleets that never steer are also
+  hedged within the cap, as every other hedged read is.
   """
   use ExUnit.Case, async: true
 
@@ -19,7 +20,8 @@ defmodule LassoCore.EnginePinnedReadTest do
   @height 100
   @max_sends 3
   @serial %{settle: :first_accepted, max_sends: @max_sends, hedge: :none}
-  @hedged Map.merge(@serial, %{hedge: :budgeted, hedge_send: :spare})
+  @within_cap Map.merge(@serial, %{hedge: :budgeted})
+  @spare Map.merge(@within_cap, %{hedge_send: :spare})
 
   # The largest delay the enumeration shows today for an error the hedged walk returns later than
   # the serial walk: a regression pin taken from the model, not a latency promise. It comes from
@@ -38,49 +40,18 @@ defmodule LassoCore.EnginePinnedReadTest do
   @heads [reached: @height, below: @height - 1, unknown: nil]
   @shown 12
 
+  @tag timeout: 600_000
   test "hedging a pinned read loses no answer, serves none later and bounds a later error" do
-    comparisons = for fleet <- fleets(4) ++ shared_instance_fleets(3), do: compare(fleet)
+    assert_hedging(@spare, candidates(@behaviours, @heads))
+  end
 
-    lost =
-      for {fleet, {:answer, _, _} = serial, {:error, _, _} = hedged, _} <- comparisons,
-          do: {fleet, serial, hedged}
-
-    later =
-      for {fleet, {:answer, _, serial_at} = serial, {:answer, _, hedged_at} = hedged, _} <-
-            comparisons,
-          hedged_at > serial_at,
-          do: {fleet, serial, hedged, hedged_at - serial_at}
-
-    late_errors =
-      for {fleet, {:error, _, serial_at} = serial, {:error, _, hedged_at} = hedged, _} <-
-            comparisons,
-          hedged_at - serial_at > @later_error_pin,
-          do: {fleet, serial, hedged, hedged_at - serial_at}
-
-    idle_errors =
-      for {fleet, _serial, {:error, _, hedged_at} = hedged, ending} <- comparisons,
-          hedged_at > @deadline or ending.idle?,
-          do: {fleet, hedged}
-
-    over_cap =
-      for {fleet, _serial, hedged, ending} <- comparisons,
-          ending.sends > @max_sends + if(ending.hedged?, do: 1, else: 0),
-          do: {fleet, hedged, ending}
-
-    assert lost == [], report("answers lost", lost, comparisons)
-    assert later == [], report("answers later than serial", later, comparisons)
-
-    assert late_errors == [],
-           report("errors later than serial past the pin", late_errors, comparisons)
-
-    assert idle_errors == [],
-           report("errors held idle or past the deadline", idle_errors, comparisons)
-
-    assert over_cap == [], report("sends past the cap", over_cap, comparisons)
+  test "hedging a read within its cap loses no answer and serves none later" do
+    unsteered = Keyword.drop(@behaviours, [:missing_fast, :missing_slow])
+    assert_hedging(@within_cap, candidates(unsteered, Keyword.take(@heads, [:reached])))
   end
 
   test "a hedged pinned read serves only a candidate that answered" do
-    for fleet <- fleets(3), {_policy, run} <- runs(fleet) do
+    for fleet <- fleets(candidates(@behaviours, @heads), 3), {_policy, run} <- runs(fleet) do
       case finish(run) do
         {%{reply: {:attempt, id}}, _at} ->
           {^id, route} = List.keyfind(run.sends, id, 0)
@@ -92,12 +63,17 @@ defmodule LassoCore.EnginePinnedReadTest do
     end
   end
 
-  test "a hedge passes over the other transport of the instance in flight, left for the retry" do
-    fleet = [{:missing_slow, :reached, :shared}, {:answer_fast, :reached, :shared}]
+  test "a hedge waits on the instance in flight, whose other transport the retry then takes" do
+    fleet = [
+      {:fail_fast, :reached},
+      {:fail_slow, :reached, :shared},
+      {:answer_fast, :reached, :shared},
+      {:fail_fast, :reached}
+    ]
 
-    for {_policy, run} <- runs(fleet) do
-      assert {%{reply: {:attempt, _}}, 420} = finish(run)
-      assert [{1, 0}, {_, 1}] = run.sends
+    for {_policy, run} <- runs(fleet, @within_cap) do
+      assert {%{reply: {:attempt, _}}, 440} = finish(run)
+      assert [{1, 0}, {2, 1}, {_, 2}] = run.sends
     end
   end
 
@@ -110,9 +86,10 @@ defmodule LassoCore.EnginePinnedReadTest do
     end
   end
 
-  defp fleets(size) do
-    candidates = for {behaviour, _} <- @behaviours, {head, _} <- @heads, do: {behaviour, head}
+  defp candidates(behaviours, heads),
+    do: for({behaviour, _} <- behaviours, {head, _} <- heads, do: {behaviour, head})
 
+  defp fleets(candidates, size) do
     Enum.flat_map(1..size, fn count ->
       Enum.reduce(1..count, [[]], fn _, fleets ->
         for fleet <- fleets, candidate <- candidates, do: fleet ++ [candidate]
@@ -120,19 +97,59 @@ defmodule LassoCore.EnginePinnedReadTest do
     end)
   end
 
-  defp shared_instance_fleets(size) do
-    for fleet <- fleets(size),
-        first <- 0..(length(fleet) - 2)//1,
-        second <- (first + 1)..(length(fleet) - 1)//1 do
+  defp shared_instance(fleet) do
+    last = length(fleet) - 1
+
+    for first <- 0..(last - 1)//1, second <- (first + 1)..last//1 do
       fleet |> List.update_at(first, &shared/1) |> List.update_at(second, &shared/1)
     end
   end
 
   defp shared({behaviour, head}), do: {behaviour, head, :shared}
 
-  defp compare(fleet) do
-    [serial: serial, hedged: hedged] = runs(fleet)
-    {fleet, served(serial), served(hedged), ending(hedged)}
+  # The serial walk never hedges, so one serial run serves a fleet and its shared-instance
+  # variants. Only the first few violations of each kind are kept.
+  defp assert_hedging(policy, candidates) do
+    {total, found} =
+      Enum.reduce(fleets(candidates, 4), {0, %{}}, fn fleet, acc ->
+        serial = served(run(@serial, fleet))
+
+        Enum.reduce([fleet | shared_instance(fleet)], acc, fn variant, {total, found} ->
+          hedged = run(policy, variant)
+          comparison = {variant, serial, served(hedged), ending(hedged)}
+          {total + 1, Enum.reduce(violations(comparison, policy), found, &keep/2)}
+        end)
+      end)
+
+    assert found == %{}, report(found, total)
+  end
+
+  defp violations({fleet, serial, hedged, ending}, policy) do
+    spare = if Map.get(policy, :hedge_send) == :spare and ending.hedged?, do: 1, else: 0
+
+    checks = [
+      {"answers lost", match?({{:answer, _, _}, {:error, _, _}}, {serial, hedged})},
+      {"answers later than serial", later?(serial, hedged, :answer, 0)},
+      {"errors later than serial past the pin", later?(serial, hedged, :error, @later_error_pin)},
+      {"errors held idle or past the deadline", held?(hedged, ending)},
+      {"sends past the cap", ending.sends > @max_sends + spare}
+    ]
+
+    for {label, true} <- checks, do: {label, {fleet, serial, hedged, ending}}
+  end
+
+  defp later?({kind, _, serial_at}, {kind, _, hedged_at}, kind, slack),
+    do: hedged_at - serial_at > slack
+
+  defp later?(_serial, _hedged, _kind, _slack), do: false
+
+  defp held?({:error, _, at}, ending), do: at > @deadline or ending.idle?
+  defp held?(_hedged, _ending), do: false
+
+  defp keep({label, example}, found) do
+    Map.update(found, label, {1, [example]}, fn {count, shown} ->
+      {count + 1, Enum.take(shown ++ [example], @shown)}
+    end)
   end
 
   # Whether the walk finished at the deadline with nothing left in flight, how many attempts it
@@ -152,14 +169,16 @@ defmodule LassoCore.EnginePinnedReadTest do
     }
   end
 
-  defp runs(fleet) do
-    upstreams = fleet |> Enum.with_index() |> Enum.map(&upstream/1)
+  defp runs(fleet, hedged \\ @spare),
+    do: [serial: run(@serial, fleet), hedged: run(hedged, fleet)]
 
-    [
-      serial: EngineSimulation.run(@serial, @deadline, upstreams),
-      hedged: EngineSimulation.run(@hedged, @deadline, upstreams, hedge_after: @hedge_after)
-    ]
-  end
+  defp run(%{hedge: :none} = policy, fleet),
+    do: EngineSimulation.run(policy, @deadline, upstreams(fleet))
+
+  defp run(policy, fleet),
+    do: EngineSimulation.run(policy, @deadline, upstreams(fleet), hedge_after: @hedge_after)
+
+  defp upstreams(fleet), do: fleet |> Enum.with_index() |> Enum.map(&upstream/1)
 
   defp upstream({{behaviour, head, :shared}, route}),
     do: %{upstream({{behaviour, head}, route}) | instance: :shared}
@@ -203,8 +222,9 @@ defmodule LassoCore.EnginePinnedReadTest do
     finish
   end
 
-  defp report(label, cases, comparisons) do
-    shown = cases |> Enum.take(@shown) |> Enum.map_join("\n", &inspect/1)
-    "#{length(cases)} of #{length(comparisons)} fleets: #{label}\n#{shown}"
+  defp report(found, total) do
+    Enum.map_join(found, "\n", fn {label, {count, shown}} ->
+      "#{count} of #{total} fleets: #{label}\n" <> Enum.map_join(shown, "\n", &inspect/1)
+    end)
   end
 end

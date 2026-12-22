@@ -669,11 +669,9 @@ defmodule Lasso.RPC.RequestPipeline do
       else: %{walk | rest: prepend(tail, ordered)}
   end
 
-  def effect({:restore, []}, walk), do: walk
-
-  # Candidates a hedge passed over return to the front of the walk once an attempt ends.
-  def effect({:restore, channels}, %{source: source, rest: rest} = walk),
-    do: %{walk | source: prepend(source, channels), rest: prepend(rest, channels)}
+  # A candidate a hedge may not take stays next in the walk.
+  def effect({:restore, channel}, %{source: source, rest: rest} = walk),
+    do: %{walk | source: prepend(source, [channel]), rest: prepend(rest, [channel])}
 
   def effect(:order_rest, %{rest: rest, ctx: ctx} = walk),
     do: %{walk | rest: order_siblings(rest, ctx)}
