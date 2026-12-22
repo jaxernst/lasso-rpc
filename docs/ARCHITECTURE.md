@@ -860,8 +860,9 @@ blocks are proven, but a row the proof cannot read cannot be shown to match them
 rows past the last receipt (`beyond_receipts`) is held too, since one provider can add such a
 row. It gives way only to an alternate that matches the same blocks' evidence, whoever supplied
 that evidence: the rows name the block's hash and the evidence is bound to it, so a matched
-alternate holds exactly the logs that block commits to, and on a chain whose honest nodes return
-logs outside the receipts the alternate returns them too. An alternate with such rows as well
+alternate holds exactly the logs that block commits to. A verified answer covers only what the
+block's header commits to, so on a chain whose nodes return logs outside the receipts, an answer
+without those logs still counts as complete. An alternate with such rows as well
 ends the walk and the held answer is served, so such a chain pays one extra logs call for such
 an answer rather than a walk over every candidate. Any other alternate is released and the walk
 goes on. For an answer held for another reason, the first alternate that
