@@ -399,6 +399,10 @@ defmodule Lasso.RPC.RequestRunner do
         walk = Shell.effect(:log_identity_rejection, Shell.effect(:abandon_receipt, walk))
         refuse(skipped(%{state | walk: walk}, reason), id, binding, {:route, :walk_on})
 
+      {:deny, _retry, _reason} when role == :hedge or map_size(state.runs) > 0 ->
+        walk = Shell.effect({:restore, walk.channel}, Shell.effect(:abandon_receipt, walk))
+        refuse(%{state | walk: walk}, id, binding, {:route, :refused_beside})
+
       {:deny, _retry, _reason} ->
         walk = Shell.effect(:abandon_receipt, walk)
 

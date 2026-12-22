@@ -156,8 +156,15 @@ defmodule Lasso.Test.EngineSimulation do
         enqueue(sim, sim.now, {:result, id, refusal})
 
       beside? and sim.now < deadline and refused?(sim, upstream) ->
-        refusal = {:predispatch, binding, {:route, :refused_beside}, nil}
-        enqueue(sim, sim.now, {:result, id, refusal})
+        case returning(sim) do
+          {:ready, ready, set_aside} ->
+            sim = %{sim | cursor: [ready | sim.cursor], set_aside: set_aside, return: ready.route}
+            enqueue(sim, sim.now, {:result, id, {:predispatch, binding, {:route, :walk_on}, nil}})
+
+          _not_ready ->
+            refusal = {:predispatch, binding, {:route, :refused_beside}, nil}
+            enqueue(sim, sim.now, {:result, id, refusal})
+        end
 
       true ->
         take(sim, id, binding, deadline)
