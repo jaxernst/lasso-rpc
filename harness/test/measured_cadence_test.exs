@@ -40,7 +40,8 @@ defmodule Lasso.Harness.MeasuredCadenceTest do
         )
 
       try do
-        Settle.identified(fleets)
+        # The identity probe is background work, so the reserve never receives one.
+        Settle.identified(fleets -- [reserve])
         measured!(tenant, head)
 
         for _read <- 1..@reads do
