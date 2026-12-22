@@ -963,6 +963,8 @@ remaining cooldown; the next request after it expires makes the half-open attemp
 so Lasso serves again about one cooldown after the first provider recovers.
 An open that interrupts a half-open attempt, such as a probe timeout, drops that
 attempt's report as stale, and its lease gives way to the next half-open attempt.
+The interrupted attempt still runs to its own deadline, so the upstream can see
+two concurrent attempts for that long, and only the newer one's report counts.
 
 Proven pre-send HTTP connection failures open the circuit after three failures.
 While a connection-class circuit is half-open with its lease free, the route keeps
@@ -979,7 +981,8 @@ probe of an instance at a time and counts consecutive probe timeouts; at two it
 opens the HTTP circuit, so an upstream that accepts requests and never answers
 leaves the route. A probe success resets only that count. Probes never close a
 circuit or count toward its recovery, and no other probe outcome reaches the
-breaker. Routed request and head-poll outcomes drive circuit recovery.
+breaker. Routed request outcomes drive circuit recovery, and those include head
+polls and the other system requests sent through the request pipeline.
 
 A half-open attempt's timeout counts, and reopens the circuit. The lease admits
 one attempt at a time, so a neutral timeout would hand the lease straight to the
@@ -998,8 +1001,41 @@ success cannot be undone that way. The cost falls on callers whose budget is
 shorter than that provider's latency: once the circuit is closed, such a caller
 spends its attempt's share of the budget there and fails unless another provider
 answers in time, where an open circuit would have refused it at once.
-Closed-state timeouts are neutral, so those callers do not reopen the circuit. A probe success still never closes a circuit: an
-`eth_chainId` answer says little about whether the provider can serve reads.
+Closed-state timeouts are neutral, so those callers do not reopen the circuit. The
+probe coordinator's `eth_chainId` success still never closes a circuit, because
+that answer says little about whether the provider can serve reads.
+
+System requests must still close a circuit. While a peer's circuit is closed and
+not rate-limited, a half-open HTTP route ranks behind it
+(`Lasso.RPC.Selection.CandidateCursor`, `LassoCore.Rank`), so client requests
+reach the half-open route only when that peer fails; the exception is a
+connection-class route with its lease free. Without head-poll closes, a recovered
+provider would stay out of service for as long as its peer stayed healthy, and on
+`/priority` the operator's first choice would not come back.
+
+One success is a thin signal, and a provider that answers it and then misbehaves
+makes the circuit flap:
+
+- **Fails after one success.** The circuit closes, the next callers send it their
+  attempts until the failure threshold (5 server errors, 3 connection failures)
+  reopens it, and a cooldown later another attempt closes it again: about 3 to 5
+  failed attempts per cycle of about one second.
+- **Fails reads while head polls succeed.** A head poll that finds the circuit
+  half-open closes it, reads fail 5 times and reopen it, and client requests skip
+  the half-open route until the next poll: at most 5 failed attempts per poll
+  interval whatever the traffic, about 25 a minute at the 12-second default for
+  an unknown block time and 60 a minute at the 5-second floor.
+- **Hangs after one success.** Closed-state timeouts are neutral, so callers wait
+  out their budgets on it until two consecutive probe timeouts reopen the circuit.
+  An upstream that keeps answering `eth_chainId` while it hangs on reads is never
+  reopened that way.
+
+A failed read on a failover route goes on to the next provider, so its caller sees
+extra latency rather than the failure. A request pinned to one provider gets the
+failure, and so does a method Lasso cannot replay once sent: `eth_subscribe`,
+`eth_unsubscribe`, and methods outside its registry whose params carry no signed
+bytes (`LassoCore.MethodKind.classify/2`). `eth_sendRawTransaction` is replayed
+like a read.
 
 A WebSocket reconnects on the same backoff whether or not its circuit is open:
 none for the first reconnect after a drop, then `reconnect_interval` times the
@@ -1007,8 +1043,10 @@ reconnects already tried, at most 10 seconds, with each wait drawn between three
 fifths of that delay and the full delay (`LassoCore.Reconnect`). An attempt that
 comes due while the circuit is open is skipped and the next one scheduled. At the
 cap a socket whose upstream stays down waits 6 to 10 seconds between attempts,
-at most 10 a minute, so it resubscribes at most about 10 seconds after the
-upstream recovers. The cap applies to any `reconnect_interval`, so an interval
+at most 10 a minute. With a `recovery_timeout` under 6 seconds the circuit is no
+longer open when the next attempt comes due, so the socket resubscribes at most
+about 10 seconds after the upstream recovers; a longer cooldown can skip attempts
+and add waits. The cap applies to any `reconnect_interval`, so an interval
 above 10 seconds waits at most 10. The draw spreads sockets that lost the same
 upstream across two fifths of the delay. A rate-limited reconnect waits at least
 30 seconds.

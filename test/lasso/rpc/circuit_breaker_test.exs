@@ -657,7 +657,7 @@ defmodule Lasso.RPC.CircuitBreakerTest do
       id = {"cb_remaining_backoff", :http}
 
       {:ok, _pid} =
-        CircuitBreaker.start_link({id, %{failure_threshold: 1, recovery_timeout: 100}})
+        CircuitBreaker.start_link({id, %{failure_threshold: 1, recovery_timeout: 1_000}})
 
       # Open the circuit
       assert {:executed, {:exception, _}} = CircuitBreaker.call(id, fn -> raise "boom" end)
@@ -665,16 +665,16 @@ defmodule Lasso.RPC.CircuitBreakerTest do
       assert CircuitBreaker.get_state(id).state == :open
 
       # Wait for recovery, transition to half_open
-      Process.sleep(130)
+      Process.sleep(1_080)
       assert CircuitBreaker.get_state(id).state == :half_open
 
       assert {:executed, {:exception, _}} = CircuitBreaker.call(id, fn -> raise "fail" end)
       remaining = CircuitBreaker.get_recovery_time_remaining(id)
       assert CircuitBreaker.get_state(id).state == :open
 
-      # A reopen waits the same 100ms cooldown, plus at most 5ms of jitter, never a doubled one.
+      # A reopen waits the same 1s cooldown, plus at most 50ms of jitter, never a doubled one.
       assert is_integer(remaining)
-      assert remaining > 50 and remaining <= 105, "Expected one cooldown, got #{remaining}ms"
+      assert remaining > 700 and remaining <= 1_050, "Expected one cooldown, got #{remaining}ms"
     end
   end
 
