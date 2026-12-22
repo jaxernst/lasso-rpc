@@ -705,8 +705,8 @@ costs no evidence call. A request wanting a block joins its fetch while the fetc
 than 500 ms; an older fetch is left to fill the cache and the request reports `evidence_late`
 without waiting on it. A claim whose process died is taken over by the next request that finds
 it. The fetch orders the request's next three candidates and the attempt's own route,
-one route per upstream instance, other instances first, without opening a channel. It skips a
-route that refuses `eth_getBlockByNumber`, `eth_getBlockByHash` or `eth_getBlockReceipts`, by
+one route per upstream instance, other instances first, opening a channel no request has used
+yet for at most 500 ms. It skips a route that refuses `eth_getBlockByNumber`, `eth_getBlockByHash` or `eth_getBlockReceipts`, by
 declaration or as learned for system reads, and any provider with a declared `request_budget`
 in every role, the answering one included, by the same rule (`UpstreamAdmission.declared?/1`)
 that keeps stale hedges off it. With no route left the answer is served unverified with
