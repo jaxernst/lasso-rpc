@@ -666,7 +666,6 @@ chains:
           limits:
             max_block_range: 98
 
-      # Served every log span we measured, so no range limit is declared.
       - id: "world_quicknode"
         name: "QuickNode World Chain"
         priority: 3
