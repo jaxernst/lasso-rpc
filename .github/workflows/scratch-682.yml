@@ -1,0 +1,36 @@
+# Throwaway: measures which failing-read shapes keep an upstream first on the default route.
+name: Scratch 682 measure
+
+on:
+  push:
+    branches: [scratch/682-default-route]
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    env:
+      LASSO_TEST_PUBLICATION_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/lasso_publication_test
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: lasso_publication_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          cache: test
+      - run: mix test --only integration test/integration/failing_reads_default_route_measure_test.exs 2>&1 | tee out.txt
+      - run: grep FAILING_READS out.txt
