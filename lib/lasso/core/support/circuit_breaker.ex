@@ -27,7 +27,10 @@ defmodule Lasso.Core.Support.CircuitBreaker do
   failure of a half-open attempt reopens the circuit for the same cooldown, so a
   provider that stays down takes at most one half-open attempt per cooldown from
   this breaker. A half-open attempt that times out is neutral and gives the lease
-  back.
+  back. It also drops a connection-failure open's mark, as does an open requested by
+  the probe coordinator: a refused connection says nothing about how the provider
+  behaves once connected, so the circuit stops keeping its normal priority while
+  half-open.
 
   ## Snapshot Write-Through
 
@@ -761,6 +764,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
       | state: :open,
         last_failure_time: now,
         inflight_count: 0,
+        opened_by_category: nil,
         recovery_timer_ref: timer_ref,
         recovery_timer_gen: new_gen,
         transition_generation: state.transition_generation + 1,
@@ -1458,7 +1462,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
       {:error, %JError{retriable?: true} = reason} ->
         if counts_against_breaker?(reason, state),
           do: handle_failure(reason, state),
-          else: state
+          else: handle_neutral(reason, state)
 
       {:error, %JError{retriable?: false}} ->
         state
@@ -1472,7 +1476,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
 
         if jerr.retriable? and counts_against_breaker?(jerr, state),
           do: handle_failure(jerr, state),
-          else: state
+          else: handle_neutral(jerr, state)
 
       other ->
         Logger.error("Circuit breaker received unexpected result shape after normalization",
@@ -1490,6 +1494,19 @@ defmodule Lasso.Core.Support.CircuitBreaker do
         handle_failure(jerr, state)
     end
   end
+
+  # A half-open trial that connected and timed out shows the provider no longer refuses
+  # connections, so the circuit loses the connection-failure priority it opened with.
+  defp handle_neutral(
+         %JError{category: :timeout},
+         %{state: :half_open, opened_by_category: :connect_failure} = state
+       ) do
+    new_state = %{state | opened_by_category: nil}
+    write_ets_state(new_state)
+    new_state
+  end
+
+  defp handle_neutral(_reason, state), do: state
 
   defp counts_against_breaker?(%JError{category: category, breaker_penalty?: marked}, state) do
     mode = if state.shared_mode == true, do: :shared, else: :dedicated

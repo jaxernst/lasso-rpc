@@ -1005,11 +1005,15 @@ The interrupted attempt still runs to its own deadline, so the upstream can see
 more than one attempt in flight for that long, and only the newest one's report
 counts.
 
-Proven pre-send HTTP connection failures open the circuit after three failures.
-While a connection-class circuit is half-open with its lease free, the route keeps
-its normal priority position, so ordinary requests can recover it even with
-background observations disabled. Rate limits
-never open a circuit. Until its `Retry-After` expires, a rate-limited
+Proven pre-send HTTP connection failures, a connect timeout included, open the
+circuit after three failures. While a connection-class circuit is half-open with
+its lease free, the route keeps its normal priority position, so ordinary requests
+can recover it even with background observations disabled. A refused connection
+says nothing about how the provider behaves once connected, so a half-open trial
+that connects and times out ends that priority, and so does an open the probe
+coordinator requests. The route then ranks like any other half-open route, behind
+closed peers, until a success closes the circuit. Rate limits never open a
+circuit. Until its `Retry-After` expires, a rate-limited
 provider ranks after every provider that is not rate-limited, and it still serves
 when no other route remains.
 
@@ -1018,7 +1022,7 @@ that a provider was slower than that attempt's share of one request's budget. It
 asks the probe coordinator to probe the instance instead. The coordinator runs one
 probe of an instance at a time and counts consecutive probe timeouts; at two it
 opens the HTTP circuit, so an upstream that accepts requests and never answers
-leaves the route. A probe success resets only that count. Probes never close a
+still has its circuit opened. A probe success resets only that count. Probes never close a
 circuit or count toward its recovery, and no other probe outcome reaches the
 breaker. Routed request outcomes drive circuit recovery, and those include head
 polls and the other system requests sent through the request pipeline.
@@ -1029,23 +1033,45 @@ any caller to close. When a request tries a closed peer first, it can reach the
 half-open route with too little time left for a working provider to answer.
 Counting that timeout let callers whose budget was too short win trial after
 trial, each reopening the circuit for another cooldown, while the head poll that
-would have closed it lost the race for the lease every time. A hung provider
-leaves the route through its own failures instead: a half-open timeout asks for
-a probe like any other request timeout, and two probe timeouts in a row open the
+would have closed it kept losing the race for the lease. A hung provider's
+circuit opens through its own probes instead: a half-open timeout asks for a
+probe like any other request timeout, and two probe timeouts in a row open the
 circuit.
 
 The known cost falls on a provider that hangs on reads and on its own probes and
-polls. It is half-open most of the time, and between probe timeouts the lease
-admits one caller after another, so on each node and circuit about one request
-is nearly always waiting out its whole attempt budget there. A longer cooldown
-would refuse that request at once. Counting half-open timeouts would cut the
-cost only by the cooldown between waits, one second by default.
+polls, on a route with no closed peer. It is half-open most of the time, and
+between probe timeouts the lease admits one caller after another, so on each
+node and circuit about one request is nearly always waiting out its whole attempt
+budget B there, up to 60,000 / B callers a minute. Counting half-open timeouts
+admitted at most one per budget and cooldown, 60,000 / (B + 1,000) a minute with
+the default cooldown: at a 3 second budget that is about 15 against up to 20, and
+at 150 ms about 52 against up to 400. A longer cooldown would refuse those
+requests at once. Beside a closed peer the half-open route ranks behind it, and
+neither rule makes callers wait there.
 
-The probe path has two limits. The coordinator probes only an instance that an
+A provider whose probes answer while its reads hang pays the same cost for
+longer. Once counted failures open its circuit, nothing reopens it, so it stays
+half-open and admits one waiting caller after another, where counting half-open
+timeouts kept it open most of the time: with no peer, about 30% more waiting
+callers at a 3 second budget and 7 times as many at 150 ms. If its circuit is
+closed when its reads start to hang, it stays closed under either rule, because
+read timeouts are neutral and the answered probes end each probe-timeout streak.
+
+The probe path has limits. The coordinator probes only an instance that an
 observation policy references and that is not rate-limited, so a hung instance
-outside those stays half-open until a counted failure reopens it. Each probe
-waits out its own 5 second timeout, so a provider that hangs completely, probes
-included, takes about 10 to 12 seconds to leave the route the first time.
+outside those stays half-open until a counted failure reopens it. Probes open
+only HTTP circuits: a half-open WebSocket circuit whose live socket hangs is not
+reopened, and on a profile with no other route one caller at a time waits on it
+until the socket closes. Each probe waits out its own 5 second timeout, so at
+best, under steady traffic, a provider that hangs completely, probes included,
+opens about 10 to 12 seconds after its first request timeout. That first timeout
+itself comes up to one attempt budget after the hang starts. Backoff from earlier
+probe failures that were not timeouts can hold the first probe back by up to
+36 seconds, and a due probe waits up to 60 seconds after a recent successful
+one. The open does not take the provider out for long: the circuit is half-open
+again about a second later, and later probes back off until they are 24 to 36
+seconds apart, so it reopens on each probe timeout and in between admits callers
+as above.
 
 One successful half-open attempt closes the circuit, whatever opened it. The lease
 admits one attempt at a time for every profile that shares the breaker, and
