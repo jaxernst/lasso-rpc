@@ -44,6 +44,19 @@ defmodule Lasso.RefusalRestTest do
     defp answer(conn, request, _name, :busy_in_200),
       do: reply(conn, 200, request, %{error: %{code: -32_005, message: "Too many requests"}})
 
+    defp answer(conn, request, name, {:slow, delay_ms, mode}) do
+      Process.sleep(delay_ms)
+      answer(conn, request, name, mode)
+    end
+
+    defp answer(conn, request, _name, {:spent_wait, seconds}) do
+      conn
+      |> put_resp_header("retry-after", seconds)
+      |> reply(429, request, %{
+        error: %{code: 429, message: "Monthly capacity limit exceeded. Upgrade your plan."}
+      })
+    end
+
     defp answer(conn, request, _name, {:header_wait, seconds}) do
       conn
       |> put_resp_header("retry-after", seconds)
@@ -203,6 +216,40 @@ defmodule Lasso.RefusalRestTest do
     end
   end
 
+  describe "a refusal that keeps stating a one-second wait" do
+    test "for a used-up month rests 1, 1, 1, 2 and 4 seconds, and one answer resets it", ctx do
+      assert_stated_wait_doubles(ctx, {:spent_wait, "1"})
+    end
+
+    test "for a busy second rests a bit longer each time, and one answer resets it", ctx do
+      assert_stated_wait_doubles(ctx, {:header_wait, "1"})
+    end
+  end
+
+  describe "reads in flight when a refusal lands" do
+    test "leave the rest as it is and double the next one only once", ctx do
+      chain = chain(ctx.base, ["first", "second"])
+      set(ctx.modes, "first", {:slow, 200, :busy})
+
+      answers =
+        1..10
+        |> Task.async_stream(fn _ -> answered_by(chain) end, max_concurrency: 10)
+        |> Enum.map(fn {:ok, answer} -> answer end)
+
+      assert answers == List.duplicate("second", 10)
+      assert [_, _ | _] = drain(chain, "first")
+
+      Process.sleep(300)
+      set(ctx.modes, "first", :busy)
+      assert answered_by(chain) == "second"
+      assert [_] = drain(chain, "first")
+
+      set(ctx.modes, "first", :ok)
+      Process.sleep(700)
+      assert answered_by(chain) == "first"
+    end
+  end
+
   describe "a head check" do
     test "waits out a stated wait before it checks again", ctx do
       set(ctx.modes, {"first", :head}, {:header_wait, "9"})
@@ -330,6 +377,26 @@ defmodule Lasso.RefusalRestTest do
     |> Stream.run()
 
     drain(chain, "first")
+  end
+
+  defp assert_stated_wait_doubles(ctx, mode) do
+    chain = chain(ctx.base, ["first", "second"])
+    set(ctx.modes, "first", mode)
+    asks = asks_while_reading(chain, 11_000)
+    gaps = asks |> Enum.chunk_every(2, 1, :discard) |> Enum.map(fn [a, b] -> b - a end)
+    assert length(gaps) == 5, "gaps #{inspect(gaps)}"
+
+    for {gap, rest} <- Enum.zip(gaps, [1_000, 1_000, 1_000, 2_000, 4_000]),
+        do: assert(gap >= rest - 20 and gap < rest + 600, "gaps #{inspect(gaps)}")
+
+    set(ctx.modes, "first", :ok)
+    assert eventually_answered_by(chain, "first", 9_000)
+
+    set(ctx.modes, "first", mode)
+    assert answered_by(chain) == "second"
+    set(ctx.modes, "first", :ok)
+    Process.sleep(1_200)
+    assert answered_by(chain) == "first"
   end
 
   defp eventually_answered_by(chain, name, within_ms) do

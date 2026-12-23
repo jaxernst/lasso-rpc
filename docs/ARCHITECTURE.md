@@ -1331,14 +1331,15 @@ other half-open route, behind closed peers, until a success closes the circuit o
 refused connections reopen it. An open the probe coordinator requests keeps the
 mark, so gap filling still retries that provider for a backfill it refused. Rate
 limits never open a circuit, and they leave the success score alone. A refused
-transport rests for an hour when the reply says a daily, monthly or credit allowance
-is spent, whatever wait it states; otherwise for the wait the reply states, from a
-header, a body field or the message, whatever its status; otherwise for 250 ms,
-doubling with each refusal after a rest has ended, up to 10 minutes. An answer to a client read sent after the rest
-began ends it. While it rests, the provider ranks after every provider that is not
-resting, and it still serves when no other route remains. The rest covers that
-transport of that instance only, so the provider's other transport and its other
-chains keep serving.
+transport rests for 250 ms, doubling with each refusal after a rest has ended, up to
+10 minutes, and never for less than the wait the reply states, from a header, a body
+field or the message, whatever its status. A reply that says a daily, monthly or credit
+allowance is spent and states no wait rests it for an hour. A refusal that lands while
+a rest runs may lengthen it to its stated wait but does not double it. An answer to a
+client read sent after the rest began ends the rest and the doubling. While it
+rests, the provider ranks after every provider that is not resting, and it still
+serves when no other route remains. The rest covers that transport of that instance
+only, so the provider's other transport and its other chains keep serving.
 
 A closed-state request timeout is neutral to the circuit, because it shows only
 that a provider was slower than that attempt's share of one request's budget. It

@@ -2,7 +2,6 @@
 {module,'Elixir.LassoCore.Classify.RetryAfter'}.
 {refusal_rest,[nil,429,<<"Too many requests">>],{ok,nil}}.
 {refusal_rest,[3000,429,<<"Too many requests">>],{ok,3000}}.
-{refusal_rest,[60000,402,<<"Payment Required">>],{ok,3600000}}.
-{refusal_rest,[1000,429,<<"Monthly capacity limit exceeded">>],{ok,3600000}}.
+{refusal_rest,[60000,402,<<"Payment Required">>],{ok,60000}}.
 {refusal_rest,[nil,402,<<"Payment Required">>],{ok,3600000}}.
 {refusal_rest,[nil,403,<<"Monthly request quota exceeded">>],{ok,3600000}}.
