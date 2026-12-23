@@ -554,8 +554,11 @@ attempt or recording an upstream failure; a request refusal (caller gone, deadli
 ends the request. An empty cursor reports `:no_candidate`. A sent
 attempt whose refusal should not use up a send carries `budget_effect: :exclude` and raises
 the send cap by one, up to 16: a qualifying history refusal on a state, proof, trace or logs
-read, a quota answer to a registered transaction send, or a `-32601` answer to
-`eth_sendRawTransaction`. Logs are included because an old logs read behind three shallow
+read, a replay-safe read that got no JSON-RPC answer (an error page, a broken connection or an
+unreadable body), a quota answer to a registered transaction send, or a `-32601` answer to
+`eth_sendRawTransaction`. A read with no answer learned nothing about the call, and the
+provider's circuit counts the failure, so a failing provider gets no more sends in all than its
+circuit's threshold, whatever the cap; the cursor's 10 channels and the deadline bound the read. Logs are included because an old logs read behind three shallow
 upstreams used to fail at the send cap even when an archive upstream could answer. Block and
 receipt reads stay out until a case shows they need it. For `eth_getLogs`, only a recognized
 execution-client pruned-history error or an exact old-block-window refusal earns an extra send
