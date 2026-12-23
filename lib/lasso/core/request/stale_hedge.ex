@@ -44,7 +44,6 @@ defmodule Lasso.RPC.StaleHedge do
 
   alias Lasso.Config.MethodPolicy
   alias Lasso.Core.Request.ExecutionScope
-  alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.RPC.Providers.{AdapterFilter, AdapterHelpers}
   alias Lasso.RPC.Response.{Capacity, Success}
   alias Lasso.RPC.RoutingEvidence.Workload
@@ -166,7 +165,8 @@ defmodule Lasso.RPC.StaleHedge do
   defp span(_method, _target, _params), do: :any
 
   # A declared request budget marks a provider whose sends are scarce, so it takes no hedges.
-  defp small_budget?(config), do: UpstreamAdmission.declared?(config)
+  # This is the one place that decides which budgets are small enough to skip.
+  defp small_budget?(config), do: Map.get(config, :request_budget) != nil
 
   # The ends of a logs read's range from its params alone, so the reply never waits on a head
   # lookup; the task resolves `latest` against the head.

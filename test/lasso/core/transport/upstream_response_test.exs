@@ -104,18 +104,6 @@ defmodule Lasso.Core.Transport.UpstreamResponseTest do
     end
   end
 
-  test "a decoded result keeps the last value of a repeated key, as clients read it" do
-    raw =
-      ~s({"jsonrpc":"2.0","id":"internal","result":[{"data":"0x01","x":{"a":1,"a":2},"data":"0x02"}]})
-
-    assert {:ok, %Response.Success{} = response} =
-             UpstreamResponse.validate_unary(raw, "internal", 7)
-
-    decoded = {:ok, [%{"data" => "0x02", "x" => %{"a" => 2}}]}
-    assert Response.Success.decode_result(response) == decoded
-    assert Response.Success.decode_result(%{response | result_offset: nil}) == decoded
-  end
-
   test "strictly validates the unary JSON-RPC grammar without retaining result values" do
     valid_nested =
       ~s({"jsonrpc":"2.0","result":{"id":"nested","items":[1,{"deep":true}]},"id":"internal"})

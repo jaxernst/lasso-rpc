@@ -23,9 +23,6 @@ defmodule LassoCore.LogEvidence do
 
   @max_span 2
   @failed_ttl_us 300_000_000
-  # What another route's header said of a block stands this long, so a block costs about one
-  # header per interval and a reorg leaves a match on the replaced block standing no longer.
-  @vouch_ttl_us 5_000_000
 
   # The route's own doing: an error answer, an unreadable one, a header for another block,
   # evidence that does not hash to what it claims, or reads that outlast the route's time. A
@@ -49,7 +46,6 @@ defmodule LassoCore.LogEvidence do
           | {:unverified, atom()}
   @type verdict :: :matched | {:contradicted, atom()} | {:unverified, atom()}
   @type basis :: :independent | :same_source | :none
-  @type vouched :: {binary(), :same | :other | :none, integer()}
   @type finding :: %{verdict: verdict(), basis: basis(), blocks: [<<_::256>>]}
   @type facts :: %{
           completeness: :verified | :unverified,
@@ -136,16 +132,6 @@ defmodule LassoCore.LogEvidence do
   def failed?({:unverified, reason}, _in_time) when reason in @route_faults, do: true
   def failed?({:unverified, _reason}, _in_time), do: nil
   def failed?(_evidence, in_time), do: not in_time
-
-  @doc """
-  What another route's header said of the block with this hash, `:same`, `:other` or `:none`, as
-  recorded with when, for five seconds; `nil` once the record is older or names another hash.
-  """
-  @spec vouched(vouched() | nil, binary(), integer()) :: :same | :other | :none | nil
-  def vouched({hash, outcome, at_us}, hash, now_us) when now_us - at_us <= @vouch_ttl_us,
-    do: outcome
-
-  def vouched(_vouched, _hash, _now_us), do: nil
 
   @doc "Whether every requested block has evidence or a reason it has none."
   @spec settled?([selector()], %{optional(selector()) => evidence()}) :: boolean()
