@@ -173,6 +173,12 @@ defmodule LassoCore.Classify do
     "chain is not available on free plan"
   ]
 
+  # JSON-RPC code 429 carries HTTP 429 in the error envelope.
+  @too_many_requests 429
+
+  # Matched only as the whole message: the same words also end block-range and gas-limit wording.
+  @request_limit_reached ~r/^\s*request limit reached\.?\s*$/
+
   # Patterns indicating transient/retriable server errors
   # These are provider-specific errors that should trigger failover
   @transient_error_patterns [
@@ -299,6 +305,13 @@ defmodule LassoCore.Classify do
     # PublicNode
     "this range of parameters is not supported",
     {"exceeds maximum block range", :block_span},
+    # geth with --rpc.rangelimit: "exceed maximum block range: 10000"
+    {:exceed_maximum_block_range, :block_span},
+    # "eth_getLogs is limited to 5,000 block range" (BlockPI),
+    # or "eth_getLogs is limited to a 5,000 range"
+    {:getlogs_limited_block_range, :block_span},
+    # "block range greater than 1000 max"
+    {:block_range_greater_than_max, :block_span},
     "invalid block range",
     {"max is 1k blocks", :block_span},
     {"eth_getlogs requests with up to", :block_span},
@@ -421,6 +434,11 @@ defmodule LassoCore.Classify do
     classify_by_code(code)
   end
 
+  defp categorize_evidence(@too_many_requests, message) do
+    {category, _path, _claim} = do_categorize(@too_many_requests, message)
+    category
+  end
+
   defp categorize_evidence(code, message) when is_binary(message) do
     message
     |> bounded_message()
@@ -505,6 +523,21 @@ defmodule LassoCore.Classify do
   defp do_categorize(code, _message)
        when code in @definitive_error_codes,
        do: {classify_by_code(code), :definitive_code, :unknown}
+
+  # Explicit execution and argument evidence outranks the code, as it outranks provider phrases.
+  defp do_categorize(@too_many_requests, message) when is_binary(message) do
+    {message, _complete?} = claim_message(message)
+
+    case classify_message(message) do
+      {category, _claim} when category in [:execution_revert, :invalid_params] ->
+        {category, :message_pattern, :unknown}
+
+      _capacity ->
+        if definitive_rate_limit_message?(message),
+          do: {:rate_limit, :definitive_capacity_message, :unknown},
+          else: {:rate_limit, :code_based, :unknown}
+    end
+  end
 
   defp do_categorize(code, message) when is_binary(message) do
     {message, complete?} = claim_message(message)
@@ -889,7 +922,8 @@ defmodule LassoCore.Classify do
         {:invalid_params, :unknown}
 
       # Provider capacity signals
-      contains_any?(message_lower, @rate_limit_patterns) ->
+      Regex.match?(@request_limit_reached, message_lower) or
+          contains_any?(message_lower, @rate_limit_patterns) ->
         {:rate_limit, :unknown}
 
       contains_any?(message_lower, ["unsupported subscription", "timeout on the free tier"]) ->
@@ -953,6 +987,19 @@ defmodule LassoCore.Classify do
 
   defp pattern_matches?(message, :ranges_over),
     do: Regex.match?(~r/\branges over [0-9]+ blocks are not supported\b/, message)
+
+  defp pattern_matches?(message, :exceed_maximum_block_range),
+    do: Regex.match?(~r/\bexceed maximum block range[: =]+\d[\d,]*\b/, message)
+
+  defp pattern_matches?(message, :getlogs_limited_block_range),
+    do:
+      Regex.match?(
+        ~r/\beth_getlogs is limited to\s+(?:an?\s+)?\d[\d,]*\s+(?:block\s+)?range\b/,
+        message
+      )
+
+  defp pattern_matches?(message, :block_range_greater_than_max),
+    do: Regex.match?(~r/\bblock range greater than\s+\d[\d,]*\s+max\b/, message)
 
   defp pattern_matches?(message, :method_not_allowed),
     do: Regex.match?(~r/\bmethod [a-z][a-z0-9]*_\w+ not allowed\b/, message)

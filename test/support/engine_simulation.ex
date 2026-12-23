@@ -21,6 +21,9 @@ defmodule Lasso.Test.EngineSimulation do
       candidates: 0,
       now: 0,
       timer: deadline,
+      alarm: nil,
+      peer: Keyword.get(options, :peer),
+      proof: Keyword.get(options, :proof, :hang),
       events:
         if(abort_at && not initially_gone, do: [{abort_at, {:abort, :caller_gone}}], else: []),
       sends: [],
@@ -30,14 +33,26 @@ defmodule Lasso.Test.EngineSimulation do
     event =
       if initially_gone,
         do: {:abort, :caller_gone},
-        else: {:start, %{}, %{}, %{}}
+        else: Keyword.get(options, :start, {:start, %{}, %{}, %{}})
 
     sim = sim |> deliver(event) |> drain()
 
     %{sim | log: Enum.reverse(sim.log), sends: Enum.reverse(sim.sends)}
   end
 
-  defp drain(%{timer: nil, events: []} = sim), do: sim
+  defp drain(%{timer: nil, alarm: nil, events: []} = sim), do: sim
+
+  # The Engine's timer fires before the deadline's when it is earlier.
+  defp drain(%{alarm: alarm, timer: timer} = sim)
+       when alarm != nil and (timer == nil or alarm < timer) do
+    case Enum.sort_by(sim.events, &elem(&1, 0)) do
+      [{at, event} | rest] when at <= alarm ->
+        drain(deliver(%{sim | now: at, events: rest}, event))
+
+      _ ->
+        drain(deliver(%{sim | now: alarm, alarm: nil}, :timeout))
+    end
+  end
 
   defp drain(%{timer: timer, events: events} = sim) do
     # The queue wins a tie. A wire report at the deadline is already qualified by the runner.
@@ -57,10 +72,19 @@ defmodule Lasso.Test.EngineSimulation do
 
   defp execute(command, sim), do: apply_command(command, note(sim, command))
 
-  defp apply_command({:finish, _}, sim), do: %{sim | timer: nil}
+  defp apply_command({:finish, _}, sim), do: %{sim | timer: nil, alarm: nil}
+
+  # One timer: each replaces the last.
+  defp apply_command({:timer, at}, sim), do: %{sim | alarm: at}
 
   # Keep the queued report so it can still race with cancellation. Hung attempts have no report.
   defp apply_command({:cancel, _, _}, sim), do: sim
+
+  defp apply_command({:dispatch, id, :quorum, :peer, :request, _deadline}, sim),
+    do: send_peer(sim, id, sim.peer)
+
+  defp apply_command({:dispatch, id, :evidence, :none, {:log_proof, blocks}, _until}, sim),
+    do: prove(sim, id, blocks, sim.proof)
 
   defp apply_command({:dispatch, id, _, binding, :request, deadline}, sim) do
     dispatch(move(sim, binding), id, binding, deadline)
@@ -215,14 +239,39 @@ defmodule Lasso.Test.EngineSimulation do
     sent(sim, id, upstream, report_at)
   end
 
+  defp send_peer(sim, id, %{gate: {:blocked, reason}}),
+    do: enqueue(sim, sim.now, {:result, id, {:predispatch, :peer, reason, nil}})
+
+  defp send_peer(sim, id, %{result: {:failure, _, _, _, %{budget_effect: :release}}} = peer),
+    do: enqueue(sim, sim.now + peer.delay, {:result, id, peer.result})
+
+  defp send_peer(sim, id, peer) do
+    sim = note(%{sim | sends: [{id, peer.route} | sim.sends]}, {:sent, id, peer.route})
+    sent(sim, id, peer, sim.now + peer.delay)
+  end
+
+  defp prove(sim, _id, _blocks, :hang), do: sim
+
+  defp prove(sim, id, blocks, proof) do
+    verdicts = fn values ->
+      Enum.map(0..(length(blocks) - 1), &Enum.at(values, rem(&1, length(values))))
+    end
+
+    result = {:log_proof, %{lane: verdicts.(proof.lane), peer: verdicts.(proof.peer)}}
+    enqueue(sim, sim.now + proof.delay, {:result, id, result})
+  end
+
   defp sent(sim, _id, %{result: :hang}, _at), do: sim
 
   defp sent(sim, id, upstream, at) do
     sim =
       if length(sim.sends) == sim.gone_at, do: enqueue(sim, at, {:abort, :caller_gone}), else: sim
 
-    enqueue(sim, at, {:result, id, evidence(upstream.result, sim)})
+    enqueue(sim, at, {:result, id, evidence(answer(upstream), sim)})
   end
+
+  defp answer(%{result: {:ok, route}, facts: facts}), do: {:ok, route, facts}
+  defp answer(upstream), do: upstream.result
 
   defp evidence(
          {:failure, route, :block_not_available, :fallback, _},

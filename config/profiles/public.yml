@@ -418,6 +418,9 @@ chains:
         priority: 4
         url: "https://arbitrum-one.public.blastapi.io"
         subscribe_new_heads: false
+        capabilities:
+          limits:
+            max_block_range: 9
 
       - id: "arbitrum_publicnode"
         name: "PublicNode Arbitrum"
@@ -462,8 +465,8 @@ chains:
         capabilities:
           unsupported_methods: ["eth_protocolVersion"]
           limits:
-            history_from: {logs: {age: 1000000}}
-            max_block_range: 9999
+            history_from: {logs: {age: 100000000}}
+            max_block_range: 2999
 
   # ──────────────────────────────────────────────────────────────────────────
   # OPTIMISM (L2)

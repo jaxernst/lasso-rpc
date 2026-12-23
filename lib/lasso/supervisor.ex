@@ -64,6 +64,7 @@ defmodule Lasso.Supervisor do
     ])
 
     Lasso.RPC.StaleHedge.create_table!()
+    Lasso.RPC.LogEvidence.create_table!()
     CircuitBreakerStorage.create_tables!()
     Lasso.RPC.HeadPolicy.create_table!()
     Lasso.RPC.HeadRecovery.create_table!()
@@ -179,7 +180,8 @@ defmodule Lasso.Supervisor do
       # Supervised bootstrap loads profiles and starts shared infrastructure.
       Lasso.Boot.InfrastructureStarter,
       Lasso.BlockPublication.Supervisor,
-      Lasso.RPC.HeadRecovery
+      {Lasso.RPC.HeadRecovery,
+       Keyword.validate!(Application.get_env(:lasso, Lasso.RPC.HeadRecovery, []), [:scan])}
     ]
   end
 
