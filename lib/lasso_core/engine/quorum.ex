@@ -70,24 +70,35 @@ defmodule LassoCore.Engine.Quorum do
       peer: {:unavailable, :not_sent},
       wait_until_us: :none,
       compared: :none,
-      proof: :none
+      proof: :none,
+      ending: :winner
     }
   end
 
   @spec start(map(), {non_neg_integer(), non_neg_integer()}) :: map()
   def start(quorum, range), do: %{quorum | range: range}
 
-  @doc "The lane's accepted answer or its chosen error. A held answer starts the peer's wait."
-  @spec lane(map(), answer() | failed(), integer(), integer()) :: map()
+  @doc """
+  The lane's accepted answer, with the ending serving it would have alone, or its chosen error.
+  A held answer starts the peer's wait.
+  """
+  @spec lane(map(), answer() | failed(), term(), integer(), integer()) :: map()
   def lane(
         %{settings: %{wait_us: wait}} = quorum,
         {:answer, _, _, _} = answer,
+        ending,
         now_us,
         deadline_us
       ),
-      do: %{quorum | lane: answer, wait_until_us: min(now_us + wait, deadline_us - @margin_us)}
+      do: %{
+        quorum
+        | lane: answer,
+          ending: ending,
+          wait_until_us: min(now_us + wait, deadline_us - @margin_us)
+      }
 
-  def lane(quorum, {:failed, _} = failed, _now_us, _deadline_us), do: %{quorum | lane: failed}
+  def lane(quorum, {:failed, _} = failed, _ending, _now_us, _deadline_us),
+    do: %{quorum | lane: failed}
 
   @spec peer(map(), peer()) :: map()
   def peer(quorum, peer), do: %{quorum | peer: peer}
@@ -273,8 +284,8 @@ defmodule LassoCore.Engine.Quorum do
     do: {:finish, reply, cancel, ending, verdict}
 
   # The lane's own reply: its accepted answer, or the error its walk chose.
-  defp own(%{lane: {:answer, id, _, _}}, cancel, verdict),
-    do: {:finish, {:attempt, id}, cancel, :winner, verdict}
+  defp own(%{lane: {:answer, id, _, _}, ending: ending}, cancel, verdict),
+    do: {:finish, {:attempt, id}, cancel, ending, verdict}
 
   defp own(%{lane: {:failed, %{reply: reply, ending: ending}}}, cancel, verdict),
     do: {:finish, reply, cancel, ending, verdict}
