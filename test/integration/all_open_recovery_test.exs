@@ -19,14 +19,19 @@ defmodule Lasso.AllOpenRecoveryTest do
       {:ok, bytes, conn} = read_body(conn)
       body = Jason.decode!(bytes)
       name = opts[:name]
+      method = body["method"]
       now = System.monotonic_time(:millisecond)
-      Agent.update(opts[:hits], &[{name, body["method"], now} | &1])
+      Agent.update(opts[:hits], &[{name, method, now} | &1])
 
       case Agent.get(opts[:modes], &Map.fetch!(&1, name)) do
         :ok ->
           answer(conn, body, opts)
 
-        {:slow, ms} ->
+        {:slow_reads, _ms} when method in ["eth_chainId", "eth_blockNumber"] ->
+          Process.sleep(5_000)
+          send_resp(conn, 503, "unavailable")
+
+        {:slow_reads, ms} ->
           Process.sleep(ms)
           answer(conn, body, opts)
 
@@ -223,7 +228,7 @@ defmodule Lasso.AllOpenRecoveryTest do
     assert served_by_a - started < 3_500
   end
 
-  test "each short-budget half-open timeout costs one cooldown, then they stay neutral", ctx do
+  test "half-open short-budget timeouts leave the circuit for the next success", ctx do
     put_method_timeout("web3_clientVersion", 150)
     id = "recovery-#{ctx.chain}-a"
     assert %{"result" => "a"} = rpc(ctx.chain, "net_version", id)
@@ -240,41 +245,26 @@ defmodule Lasso.AllOpenRecoveryTest do
              end
            end)
 
-    # The provider recovers but answers in 400 ms: too slow for a 150 ms budget, in time for
-    # a 1 s one. The short budget is a per-method timeout on a provider-pinned route, standing
-    # in for the leftover budget a request has after trying closed peers; both end the attempt
-    # at its deadline. Two short-budget callers in a row take the half-open trial, and each
-    # timeout reopens the circuit for one more flat cooldown.
-    set_modes(ctx, a: {:slow, 400})
+    # The provider recovers but answers reads in 400 ms, too slow for a 150 ms budget and in
+    # time for a 1 s one. It holds identity and head requests, so no probe or poll answers
+    # during the window. Short-budget reads arrive without pause, and each takes the half-open
+    # trial as soon as the last one gives it back.
+    set_modes(ctx, a: {:slow_reads, 400})
     assert_receive {:circuit, :proactive_recovery, _}, 1_500
+    drain_circuit_events()
+    window_start = now()
 
-    for _ <- 1..2 do
-      assert timeout?(rpc(ctx.chain, "web3_clientVersion", id))
+    responses =
+      Stream.repeatedly(fn -> rpc(ctx.chain, "web3_clientVersion", id) end)
+      |> Enum.take_while(fn _ -> now() - window_start < 1_500 end)
 
-      assert_receive {:circuit, :open,
-                      %{
-                        from_state: :half_open,
-                        reason: :reopen_due_to_failure,
-                        error_category: :timeout
-                      }},
-                     1_000
+    assert Enum.count(responses, &timeout?/1) >= 5
+    assert length(hit_times(ctx, "a", window_start, "web3_clientVersion")) >= 5
+    refute_receive {:circuit, _event, _metadata}, 200
 
-      reopened_at = now()
-      assert_receive {:circuit, :proactive_recovery, _}, 1_500
-      assert now() - reopened_at <= 1_300
-    end
-
-    # The next success from any caller closes the circuit.
+    # The first success from any caller closes the circuit.
     assert %{"result" => "a"} = rpc(ctx.chain, "net_version", id)
     assert_receive {:circuit, :close, %{from_state: :half_open, reason: :recovered}}, 1_000
-
-    # On a closed circuit the same short-budget timeouts reach the provider and stay neutral.
-    drain_circuit_events()
-    closed_at = now()
-    for _ <- 1..3, do: assert(timeout?(rpc(ctx.chain, "web3_clientVersion", id)))
-    assert length(hit_times(ctx, "a", closed_at, "web3_clientVersion")) == 3
-    refute_receive {:circuit, _event, _metadata}, 500
-    assert %{"result" => "a"} = rpc(ctx.chain, "net_version", id)
   end
 
   defp watch_circuit(instance_id) do
