@@ -188,8 +188,12 @@ defmodule Lasso.ConnectCircuitHTTPTest do
       match?({:ok, %{state: :half_open, opened_by_category: nil}}, Snapshot.lookup(breaker))
     end)
 
-    for _ <- 1..5, do: assert(rpc(ctx.chain)["result"] == "b")
-    refute_receive {:hung_read, "a"}, 100
+    # The hung read is replayed to the route as its probe, so only timing shows each read went
+    # to its peer first.
+    for _ <- 1..5 do
+      {ms, answer} = :timer.tc(fn -> rpc(ctx.chain) end, :millisecond)
+      assert answer["result"] == "b" and ms < 300
+    end
   end
 
   test "backfill retains an admission refusal when a head poll closes the circuit before reread",
