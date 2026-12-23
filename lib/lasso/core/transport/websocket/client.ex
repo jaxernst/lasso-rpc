@@ -4,7 +4,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Client do
   use GenServer
 
   alias Lasso.Core.Transport.{OriginResolver, TrustedRoots}
-  alias Lasso.Providers.ProviderHeaders
+  alias Lasso.Providers.{HeaderValue, ProviderHeaders}
 
   @default_connect_timeout 10_000
   @default_attempt_timeout 2_000
@@ -557,7 +557,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Client do
   end
 
   defp safe_headers(headers) do
-    Enum.flat_map(headers, fn
+    Enum.flat_map(HeaderValue.reveal(headers), fn
       {name, value} when (is_binary(name) or is_atom(name)) and not is_nil(value) ->
         name = name |> to_string() |> String.downcase()
 

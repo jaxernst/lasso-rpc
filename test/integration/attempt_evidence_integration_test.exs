@@ -5,6 +5,7 @@ defmodule Lasso.RPC.AttemptEvidenceIntegrationTest do
   @moduletag timeout: 10_000
 
   alias Lasso.JSONRPC.Error, as: JError
+  alias Lasso.Providers.HeaderValue
   alias Lasso.RPC.{AttemptProjection, RequestOptions, RequestPipeline}
   alias Lasso.Test.CircuitBreakerHelper
   alias Lasso.Testing.MockProviderBehavior
@@ -210,7 +211,7 @@ defmodule Lasso.RPC.AttemptEvidenceIntegrationTest do
     assert recreated.instance_id == expected
     assert recreated.route_generation == snapshot.generation
 
-    headers = Map.new(recreated.raw_channel.config.headers)
+    headers = Map.new(HeaderValue.reveal(recreated.raw_channel.config.headers))
 
     assert Map.take(headers, ["authorization", "x-tenant"]) == %{
              "authorization" => "Bearer secret-scope",
@@ -229,7 +230,7 @@ defmodule Lasso.RPC.AttemptEvidenceIntegrationTest do
              )
 
     assert rebound.instance_id == expected
-    assert Map.new(rebound.raw_channel.config.headers) == headers
+    assert Map.new(HeaderValue.reveal(rebound.raw_channel.config.headers)) == headers
 
     assert {:ok, websocket} =
              Lasso.RPC.TransportRegistry.get_channel(
@@ -245,7 +246,7 @@ defmodule Lasso.RPC.AttemptEvidenceIntegrationTest do
     assert websocket.instance_id == expected
     assert websocket.raw_channel.instance_id == expected
     assert websocket.raw_channel.connection_pid == ws_pid
-    assert Map.new(websocket.raw_channel.config.headers) == headers
+    assert Map.new(HeaderValue.reveal(websocket.raw_channel.config.headers)) == headers
   end
 
   test "recovered failover attributes failure and success to their own upstreams", %{chain: chain} do

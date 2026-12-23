@@ -4,7 +4,7 @@ defmodule Lasso.Providers.CatalogTest do
   @moduletag capture_log: true
 
   alias Lasso.Testing.ChainHelper
-  alias Lasso.Providers.Catalog
+  alias Lasso.Providers.{Catalog, HeaderValue}
   alias Lasso.RPC.{AttemptProjection, BoundedIdentifier}
 
   @profile_a "catalog_test_a"
@@ -285,7 +285,7 @@ defmodule Lasso.Providers.CatalogTest do
       assert provider.priority == 3
       assert provider.transports == [:http]
       assert provider.config.capabilities.methods == ["eth_blockNumber"]
-      assert {"authorization", "Bearer secret"} in provider.config.headers
+      assert {"authorization", "Bearer secret"} in HeaderValue.reveal(provider.config.headers)
     end
 
     test "reads a captured routing plan without copying it through ETS" do

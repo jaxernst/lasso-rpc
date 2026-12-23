@@ -207,20 +207,13 @@ defmodule Lasso.Fleet do
     end)
   end
 
+  # The row is a plain map that state, messages and crash reports print, so it carries
+  # credentials only as wrapped header values and inside the provider struct, whose
+  # Inspect omits them.
   defp instance_config(profile, chain_id, chain_config, provider) do
-    identity_config =
-      Map.take(provider, [
-        :url,
-        :ws_url,
-        :api_key,
-        :credentials,
-        :headers,
-        :auth_headers,
-        :authorization
-      ])
-
     provider
     |> Map.from_struct()
+    |> Map.drop([:api_key, :credentials, :auth_headers])
     |> Map.merge(%{
       chain_id: chain_id,
       block_time_ms: chain_config.block_time_ms,
@@ -229,7 +222,7 @@ defmodule Lasso.Fleet do
           Map.take(Map.from_struct(provider), [:headers, :auth_headers, :api_key])
         ),
       mock?: provider.__mock__ == true,
-      identity_config: identity_config,
+      identity_config: provider,
       request_budget_identity: InstanceId.derive(chain_id, provider),
       ws_socket_id: ws_socket_id(profile, chain_id, provider),
       canonical_config: %{

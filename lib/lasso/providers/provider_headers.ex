@@ -1,6 +1,8 @@
 defmodule Lasso.Providers.ProviderHeaders do
   @moduledoc false
 
+  alias Lasso.Providers.HeaderValue
+
   @forbidden_headers ~w[
     connection content-length host keep-alive proxy-connection te trailer
     transfer-encoding upgrade
@@ -44,7 +46,8 @@ defmodule Lasso.Providers.ProviderHeaders do
     if authorization? and userinfo?, do: {:error, :conflicting_url_authorization}, else: :ok
   end
 
-  @spec build(map()) :: [{String.t(), String.t()}]
+  @doc "Request headers to carry for a provider, configured values wrapped in `HeaderValue`."
+  @spec build(map()) :: [{String.t(), String.t() | HeaderValue.t()}]
   def build(provider) when is_map(provider) do
     defaults = [
       {"content-type", "application/json"},
@@ -52,7 +55,10 @@ defmodule Lasso.Providers.ProviderHeaders do
     ]
 
     {_url, auth} = split_url(fetch(provider, :url))
-    defaults |> merge(auth) |> merge(identity_headers(provider))
+
+    defaults
+    |> merge(HeaderValue.redact(auth))
+    |> merge(HeaderValue.redact(identity_headers(provider)))
   end
 
   @doc "Canonical configured headers defining the upstream learning identity."
@@ -125,7 +131,7 @@ defmodule Lasso.Providers.ProviderHeaders do
   defp normalize(headers) when is_map(headers), do: normalize(Map.to_list(headers))
 
   defp normalize(headers) when is_list(headers) do
-    Enum.flat_map(headers, fn
+    Enum.flat_map(HeaderValue.reveal(headers), fn
       {key, value} when (is_binary(key) or is_atom(key)) and is_binary(value) ->
         key = key |> to_string() |> String.downcase()
         if valid_header_name?(key) and valid_header_value?(value), do: [{key, value}], else: []
@@ -154,7 +160,7 @@ defmodule Lasso.Providers.ProviderHeaders do
   defp valid_headers?(headers) when is_map(headers), do: valid_headers?(Map.to_list(headers))
 
   defp valid_headers?(headers) when is_list(headers) do
-    Enum.all?(headers, fn
+    Enum.all?(HeaderValue.reveal(headers), fn
       {key, value} when (is_binary(key) or is_atom(key)) and is_binary(value) ->
         key = key |> to_string() |> String.downcase()
         valid_header_name?(key) and valid_header_value?(value)

@@ -9,7 +9,7 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
   alias Lasso.RPC.RateLimitState
   alias Lasso.Core.Transport.{AttemptProtocol, UpstreamAdmission, UpstreamResponse}
   alias Lasso.Core.Transport.HTTP.{Dial, DispatchTracker}
-  alias Lasso.Providers.ProviderHeaders
+  alias Lasso.Providers.{HeaderValue, ProviderHeaders}
   alias Lasso.RPC.{ExecutionEnvelope, PreparedRequest}
   alias LassoCore.Attempt.{Http, Reply}
 
@@ -25,7 +25,8 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
     timeout_ms = Keyword.get(opts, :timeout, Keyword.get(opts, :receive_timeout, 30_000))
     deadline_us = Keyword.get(opts, :deadline_us) || deadline_from_timeout(timeout_ms)
     finch_name = Keyword.get(opts, :finch_name, Lasso.Finch)
-    request = mark_literal(%{request | headers: put_identity_encoding(request.headers)})
+    headers = request.headers |> HeaderValue.reveal() |> put_identity_encoding()
+    request = mark_literal(%{request | headers: headers})
 
     with {:ok, request_options} <- request_options(deadline_us, nil, opts),
          {:ok, lease} <- acquire_admission(request, nil, opts) do
@@ -296,6 +297,8 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
          context,
          tracker_token
        ) do
+    request = %{request | headers: HeaderValue.reveal(request.headers)}
+
     case Keyword.get(opts, :request_fun) do
       nil ->
         stream_request(
