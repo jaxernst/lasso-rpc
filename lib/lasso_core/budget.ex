@@ -3,9 +3,13 @@ defmodule LassoCore.Budget do
   Immutable bounds and safety policy for one logical JSON-RPC item.
 
   Callers replace the budget with the value returned by admission and dispatch accounting
-  functions. The deadline is never extended. Every time is an integer count of microseconds
-  since the request started, read by the caller; callers keep times within 2^53 of zero, a
-  range every target represents exactly.
+  functions. Every time is an integer count of microseconds since the request started, read by
+  the caller; callers keep times within 2^53 of zero, a range every target represents exactly.
+
+  Between Engine steps, the runner may call `Engine.book/4` for a reserved send. It adds the
+  same amount to both deadlines, up to the scheduled wait or the remaining room under the
+  caller's ceiling, whichever is smaller. An earlier ceiling adds no time. Missing-block
+  recovery may shorten the deadlines.
 
   `new/4` builds the full budget. `exclude_refused_dispatch/1` also accepts a map
   containing only the dispatch limit.

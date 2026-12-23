@@ -551,7 +551,17 @@ admission and the circuit breaker (`RequestPipeline.admit/2`), and the send rese
 `{:result, id, {:predispatch, binding, reason, retry_after_ms}}`, and the Engine returns the
 send it reserved. A route or quota refusal moves to the next candidate without spending an
 attempt or recording an upstream failure; a request refusal (caller gone, deadline or budget)
-ends the request. An empty cursor reports `:no_candidate`. A sent
+ends the request. When the cursor empties without a held answer, an HTTP client's replay-safe read or registered
+`eth_sendRawTransaction` may wait for a provider budget. The transaction qualifies only before
+its first dispatch. Among HTTP routes that previously refused the request for budget and whose
+circuit is closed with zero recorded failures, the runner tries to book the earliest slot.
+Scheduled waits total at most 2 s for a read and 2.5 s for a transaction. If the caller supplied
+a deadline, at least half the method timeout must remain when the slot is due. Before waiting,
+the runner calls `Engine.book/4` to extend both deadlines by as much of the scheduled wait as the
+caller's ceiling allows. At dispatch the ordinary gates still apply. `UpstreamAdmission` accepts
+bookings on budgets with a burst above one and a rate of at least one request per second. One
+token from that burst is reserved for requests that cannot wait. If the booked send is abandoned,
+its slot goes unused. A sent
 attempt whose refusal should not use up a send carries `budget_effect: :exclude` and raises
 the send cap by one, up to 16: a qualifying history refusal on a state, proof, trace or logs
 read, a quota answer to a registered transaction send, or a `-32601` answer to

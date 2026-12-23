@@ -262,6 +262,38 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
     end)
   end
 
+  # The first trailing route and the peer have spent their budgets when the block read starts,
+  # so the read passes the first over, takes the second's null and asks the peer, which told
+  # the client the block, to recover it. The peer's budget refuses too, and the held null ends
+  # the read without booking a send from either budget.
+  test "a read holding a null books no send from a budget that refused its recovery" do
+    budget = %{"request_budget" => %{"requests_per_second" => 10, "burst" => 20}}
+
+    world(
+      [:witness, :trailing, :trailing, :peer],
+      fn tenant, [witness, spent, null, peer] = fleets, head ->
+        deferred!(tenant, fleets, witness)
+        observed_by = System.monotonic_time(:millisecond)
+        credited!(tenant, fleets, spent, @start, @start + 2, observed_by)
+        height = advance(tenant, peer, head, 2)
+        params = [hex(height), false]
+        buckets = for fleet <- [spent, peer], do: spent_budget!(tenant, fleet)
+        admitted = Enum.map(buckets, &UpstreamAdmission.budget_stats(&1).admitted)
+
+        {response, sent} =
+          Settle.closed(fn -> block_read(tenant, params, :batch) end, fleets, %{
+            method: "eth_getBlockByNumber",
+            params: params
+          })
+
+        assert %{"result" => nil} = response.body
+        assert Enum.map(sent, & &1.fleet) == [null.name]
+        assert Enum.map(buckets, &UpstreamAdmission.budget_stats(&1).admitted) == admitted
+      end,
+      [nil, budget, nil, budget]
+    )
+  end
+
   test "a missing-block decline serves the held null after its writer crosses the deadline" do
     with_declined_null(fn tenant, _fleet ->
       with_decline_writer(tenant, :slow, fn ->
@@ -803,7 +835,17 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
     end)
   end
 
-  defp world(roles, action) do
+  defp spent_budget!(tenant, fleet) do
+    instance = Catalog.lookup_instance_id(tenant.profile, tenant.chain_id, fleet.name)
+    {:ok, %{request_budget_handle: bucket}} = Catalog.get_instance(instance)
+
+    Stream.repeatedly(fn -> UpstreamAdmission.admit_budget(bucket, :http) end)
+    |> Enum.find(&(&1 != :ok))
+
+    bucket
+  end
+
+  defp world(roles, action, options \\ []) do
     head = :atomics.new(1, signed: false)
     :atomics.put(head, 1, @start)
 
@@ -824,7 +866,11 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
               "http_heads_interval_ms" => 600_000
             }
           },
-          providers: Map.new(fleets, &{&1.name, %{"background_observations" => true}})
+          providers:
+            Map.new(Enum.with_index(fleets), fn {fleet, i} ->
+              {fleet.name,
+               Map.merge(%{"background_observations" => true}, Enum.at(options, i) || %{})}
+            end)
         )
 
       try do

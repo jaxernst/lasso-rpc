@@ -8,8 +8,11 @@ LassoCore.Engine.step(state, event, now_us, now_ms) :: {state, commands}
 ```
 
 The runner carries out each command against the request's candidates and feeds the outcome
-back as the next event, until the Engine finishes. The state is plain data, and the runner
-never edits it between steps. The Engine and the rules the shell calls live in
+back as the next event, until the Engine finishes. The state is plain data. Between Engine
+steps, the runner may call `Engine.book/4` for a reserved send. It adds the same amount to both
+deadlines, up to the scheduled wait or the remaining room under the caller's ceiling, whichever
+is smaller. An earlier ceiling adds no time. Missing-block recovery may shorten the deadlines.
+The Engine and the rules the shell calls live in
 `lib/lasso_core/`: request preparation, analysis and method kinds, eligibility and ranking,
 budgets and the breaker's transitions, an attempt's reply and report, error classification,
 missing-block recovery, the stale hedge and its claim, transaction confirmation and the ending.
@@ -36,8 +39,8 @@ results came from:
   calls the shell made into this core on generated inputs, kept only from cases whose outcome
   at Lasso's surfaces equals main's. Their results are this core's own, so they pin the core
   against regressions but are not results from main.
-- `classify_bounded_rule` is written from a documented rule where main has no equivalent, and
-  its header says which.
+- `classify_bounded_rule` and `engine_book` are written from a documented rule where main has
+  no equivalent, and their headers say which.
 
 `test/lasso_core/vectors_test.exs` calls each function on each input and compares the result
 exactly. It runs with the ordinary suite:

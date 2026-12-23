@@ -31,7 +31,7 @@ defmodule Lasso.Integration.RuntimeProviderSchemaTest do
       url: upstream.url,
       background_observations: false,
       block_poll_interval_ms: 1_000,
-      request_budget: %{requests_per_second: 1, burst: 2},
+      request_budget: %{requests_per_second: 0.5, burst: 2},
       capabilities: %{limits: %{history_from: %{state: %{age: 100}}}}
     }
 
@@ -69,12 +69,12 @@ defmodule Lasso.Integration.RuntimeProviderSchemaTest do
 
     assert :ok =
              Providers.update_provider(chain_id, "metered", %{
-               "request_budget" => %{"requests_per_second" => 1, "burst" => 3},
+               "request_budget" => %{"requests_per_second" => 0.5, "burst" => 3},
                "observation_overrides" => %{"background_observations" => false}
              })
 
     assert {:ok, updated} = Providers.get_provider(chain_id, "metered")
-    assert updated.request_budget == %{requests_per_second: 1, burst: 3}
+    assert updated.request_budget == %{requests_per_second: 0.5, burst: 3}
     assert updated.background_observations == false
     assert updated.capabilities == provider.capabilities
     Process.sleep(1_200)

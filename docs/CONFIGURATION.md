@@ -420,7 +420,37 @@ fresh bucket. Removing all declarations disables enforcement.
 A spent budget skips dispatch and tries another eligible provider within the
 ordinary routing and transaction-provider boundaries. Background work skips
 that tick. Refusals do not open circuits, create learned cooldowns, or count as
-provider failures. If every eligible route is budget-refused, JSON-RPC returns
+provider failures.
+
+Some requests wait for a spent budget instead of moving on or failing:
+
+- **What waits.** A request from an HTTP client, alone or in a batch: a
+  replay-safe read for up to 2 s, and an `eth_sendRawTransaction` that has not
+  been sent anywhere yet for up to 2.5 s.
+- **For which providers.** Only providers that refused the request for their own
+  budget, whose budget allows at least one request a second with a `burst` above
+  1, whose circuit is closed and that have had no failure since their last
+  success. The request books the one whose next send is due soonest and is sent
+  when it falls due.
+- **For how long.** The total wait is capped as above. With a caller deadline, the
+  send must still have half the method's timeout before that deadline. The
+  method's timeout starts when the send goes out, so the wait does not use it up.
+  If no send falls due in time, the request fails as it would without waiting.
+- **What doesn't wait.** WebSocket client requests, Lasso's own head polls and
+  checks, other write methods, unclassified methods, missing-block recovery, and
+  every request on a budget with `burst: 1` or under one request a second. Those
+  budgets behave as if nothing waited.
+
+A budget that waiting requests may book keeps its last token spare for requests
+that cannot wait, so a WebSocket request or a check still goes out while HTTP
+reads queue. Once taken, the token is spare again when a send booked at that
+moment would fall due. Waiting never lets a provider take more than `burst +
+requests_per_second * elapsed_seconds`. A booked request whose client disconnects,
+or whose provider's circuit opens, is not sent, and its booked token stays spent.
+If a reload replaces the budget during the wait, the request books again on the
+new budget within the time it has left.
+
+If every eligible route is budget-refused and nothing waits, JSON-RPC returns
 `-32005` with `data.reason: "upstream_request_budget_exhausted"` and
 `data.retry_after_ms` for the earliest refill. Mixed failures retain the ordinary
 error rules, including log-range advice. Opt-in `lasso_meta.budget_refusals`

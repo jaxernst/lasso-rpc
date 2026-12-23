@@ -2,6 +2,8 @@ defmodule Lasso.Core.Transport.UpstreamAdmission do
   @moduledoc false
 
   @default_shards 32
+  @longest_booking_us 2_500_000
+  @any_wait 0x7FFFFFFFFFFFFFFF
   @default_node_limit 512
   @default_upstream_limit 192
   @default_response_byte_limit 128 * 1_024 * 1_024
@@ -112,8 +114,9 @@ defmodule Lasso.Core.Transport.UpstreamAdmission do
 
   @spec new_budget(budget_config(), String.t()) :: budget()
   def new_budget(config, identity) do
-    counters = :atomics.new(3, signed: true)
-    :atomics.put(counters, 1, System.monotonic_time(:microsecond))
+    counters = :atomics.new(4, signed: true)
+    now = System.monotonic_time(:microsecond)
+    for slot <- [1, 4], do: :atomics.put(counters, slot, now)
     %{config: config, identity: identity, counters: counters}
   end
 
@@ -123,7 +126,12 @@ defmodule Lasso.Core.Transport.UpstreamAdmission do
   def admit_budget(nil, _transport), do: :ok
 
   def admit_budget(bucket, transport) do
-    result = debit_budget(bucket)
+    result =
+      case debit_budget(bucket, 0) do
+        {:ok, 0} -> :ok
+        refused -> take_spare(bucket, refused)
+      end
+
     event = if result == :ok, do: :accepted, else: :rejected
     :atomics.add(bucket.counters, if(result == :ok, do: 2, else: 3), 1)
 
@@ -134,6 +142,30 @@ defmodule Lasso.Core.Transport.UpstreamAdmission do
     })
 
     result
+  end
+
+  # A budget of at least one request a second with a burst above 1 keeps its last token spare
+  # for sends that cannot wait, and only such a budget books sends that wait.
+  defguardp keeps_spare(config)
+            when :erlang.map_get(:burst, config) > 1 and
+                   :erlang.map_get(:requests_per_second, config) >= 1
+
+  # Books the next free send due within `max_wait_us`.
+  @spec book_budget(budget(), integer()) :: {:ok, non_neg_integer()} | :none | {:error, term()}
+  def book_budget(%{config: config} = bucket, max_wait_us)
+      when keeps_spare(config) and max_wait_us >= 0 do
+    with {:ok, _wait_us} = booked <- debit_budget(bucket, min(max_wait_us, @longest_booking_us)) do
+      :atomics.add(bucket.counters, 2, 1)
+      booked
+    end
+  end
+
+  def book_budget(_bucket, _max_wait_us), do: :none
+
+  @spec budget_due_us(budget()) :: non_neg_integer()
+  def budget_due_us(bucket) do
+    now = System.monotonic_time(:microsecond)
+    max(due(bucket, now, :atomics.get(bucket.counters, 1)) - now, 0)
   end
 
   @spec budget_stats(budget() | nil) :: map() | nil
@@ -149,23 +181,51 @@ defmodule Lasso.Core.Transport.UpstreamAdmission do
   # The bucket is a virtual schedule: it holds when the next token is due, which is continuous
   # refill capped at `burst` with a send admitted once a whole token has accrued. A send moves
   # the schedule one interval later and is refused when that would run more than `burst`
-  # intervals ahead.
-  defp debit_budget(bucket) do
+  # intervals ahead, less a spare token, plus `allowance_us` for a send that waits.
+  defp debit_budget(bucket, allowance_us) do
     now = System.monotonic_time(:microsecond)
     previous = :atomics.get(bucket.counters, 1)
-    interval = ceil(1_000_000 / bucket.config.requests_per_second)
-    next = max(previous, now) + interval
-    excess = next - now - bucket.config.burst * interval
+    next = max(previous, now) + interval(bucket)
+    excess = due(bucket, now, previous) - now
 
-    if excess > 0 do
+    if excess > allowance_us do
       {:error, {:upstream_request_budget_exhausted, div(excess + 999, 1_000)}}
     else
       case :atomics.compare_exchange(bucket.counters, 1, previous, next) do
-        :ok -> :ok
-        _changed -> debit_budget(bucket)
+        :ok -> {:ok, max(excess, 0)}
+        _changed -> debit_budget(bucket, allowance_us)
       end
     end
   end
+
+  # Taking the spare moves the schedule one interval later, and it is spare again when a send
+  # booked at that moment falls due. Since no booking runs more than the longest booking ahead,
+  # that is at most one interval and the longest booking away, which slot 4 holds while the
+  # spare is being taken, so a taker that dies in between leaves it taken no longer than that.
+  defp take_spare(%{config: config, counters: counters} = bucket, refused)
+       when keeps_spare(config) and not is_map_key(bucket, :waits) do
+    spare = :atomics.get(counters, 4)
+    now = System.monotonic_time(:microsecond)
+
+    latest = now + interval(bucket) + @longest_booking_us
+
+    if spare <= now and :atomics.compare_exchange(counters, 4, spare, latest) == :ok do
+      {:ok, wait_us} = debit_budget(bucket, @any_wait)
+      :atomics.put(counters, 4, System.monotonic_time(:microsecond) + wait_us)
+      :ok
+    else
+      refused
+    end
+  end
+
+  defp take_spare(_bucket, refused), do: refused
+
+  defp due(%{config: config} = bucket, now, previous) do
+    depth = if keeps_spare(config), do: config.burst - 1, else: config.burst
+    max(previous, now) + interval(bucket) - depth * interval(bucket)
+  end
+
+  defp interval(bucket), do: ceil(1_000_000 / bucket.config.requests_per_second)
 
   @spec child_spec(keyword()) :: Supervisor.child_spec()
   def child_spec(opts) do

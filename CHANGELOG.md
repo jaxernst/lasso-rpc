@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **HTTP requests wait for a provider's request budget.** When every provider that could take an HTTP client's request has spent its `request_budget`, a replay-safe read now waits up to 2 s, and an `eth_sendRawTransaction` up to 2.5 s, for the soonest free send instead of failing at once with `-32005`. Only budgets with a `burst` above 1 and at least one request a second are waited for, and only at providers whose circuit is closed with no failure since their last success. Such a budget keeps its last token for requests that cannot wait, so WebSocket requests and Lasso's own checks still go out while reads queue, and no provider is sent more than `burst + requests_per_second * elapsed_seconds`. WebSocket client requests, other write methods, unclassified methods, and budgets with `burst: 1` or under one request a second behave as before. There is no setting. See [Outbound request budget](docs/CONFIGURATION.md#outbound-request-budget).
+
 ### Added
 
 - **Log verification.** A chain in a profile can set `verify_logs: full`. Lasso then checks each `eth_getLogs` answer for one block hash, or a range of one or two numbered blocks, against that block's header and receipts before returning it. It is off by default and in every bundled profile. See [Log verification](docs/CONFIGURATION.md#log-verification).

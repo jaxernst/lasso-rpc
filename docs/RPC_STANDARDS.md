@@ -41,7 +41,10 @@ An operator can configure a per-upstream, per-node outbound
 [`request_budget`](CONFIGURATION.md#outbound-request-budget). A refusal sends
 nothing, leaves upstream health/circuits/cooldowns unchanged, and permits another
 eligible route even for methods that cannot replay after dispatch. Transaction
-provider restrictions still apply. If every eligible route is budget-refused,
+provider restrictions still apply. An HTTP client's replay-safe read may wait up
+to 2 s, and its `eth_sendRawTransaction` up to 2.5 s, for a budget's next free send
+([outbound request budget](CONFIGURATION.md#outbound-request-budget)). If every
+eligible route is budget-refused and nothing waits,
 return `-32005` with `data.reason: "upstream_request_budget_exhausted"` and
 `data.retry_after_ms` for the earliest refill. Mixed failures follow ordinary
 exhaustion rules; existing `eth_getLogs` range advice retains precedence.

@@ -104,6 +104,23 @@ defmodule LassoCore.Engine do
     }
   end
 
+  @doc """
+  Starts the pending send's time when its booked slot is due, `wait_us` from now. Both
+  deadlines move later by the wait, capped so the Engine's stays at or before `ceiling` on its
+  own clock (`:none` for no cap); a deadline already past the ceiling stays where it is.
+  """
+  @spec book(map(), Budget.t(), non_neg_integer(), integer() | :none) :: {map(), Budget.t()}
+  def book(
+        %{phase: :running, pending: [_], original: :none, deadline_us: deadline} = state,
+        %{deadline_us: budget_deadline} = budget,
+        wait_us,
+        ceiling
+      )
+      when is_integer(wait_us) and wait_us >= 0 do
+    shift = if ceiling == :none, do: wait_us, else: min(wait_us, max(ceiling - deadline, 0))
+    {%{state | deadline_us: deadline + shift}, %{budget | deadline_us: budget_deadline + shift}}
+  end
+
   @doc "Processes one event using the runner's clocks and returns commands in execution order."
   @spec step(map(), term(), integer(), integer()) :: {map(), list()}
   def step(%{phase: :done} = state, _event, _now_us, _now_ms), do: {state, []}

@@ -197,6 +197,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
     ctx = HeadPolicy.initialize(ctx)
     walk = new_walk(ctx, caller_guard)
+    walk = Map.put(walk, :scope_deadline_us, ExecutionScope.deadline_us(execution_scope))
 
     walk
     |> Lasso.RPC.RequestRunner.run()

@@ -1,0 +1,26 @@
+%% LassoCore.Engine: each term after the first is {Function, Args, Result}, where Result is
+%% {ok, Value} or {raise, Class, Reason}. book/4 written from its documented rule: a pending
+%% send's time starts when its booked slot is due, so both deadlines move later by the wait,
+%% capped so the Engine's stays at or before the ceiling, and never earlier; a held original
+%% answer refuses the booking. Main has no equivalent: there a deadline is never extended.
+{module,'Elixir.LassoCore.Engine'}.
+{book,[#{phase => running,pending => [1],original => none,deadline_us => 100},#{deadline_us => 70},40,none],
+      {ok,{#{phase => running,pending => [1],original => none,deadline_us => 140},#{deadline_us => 110}}}}.
+{book,[#{phase => running,pending => [1],original => none,deadline_us => 100},#{deadline_us => 70},40,200],
+      {ok,{#{phase => running,pending => [1],original => none,deadline_us => 140},#{deadline_us => 110}}}}.
+{book,[#{phase => running,pending => [1],original => none,deadline_us => 100},#{deadline_us => 70},40,140],
+      {ok,{#{phase => running,pending => [1],original => none,deadline_us => 140},#{deadline_us => 110}}}}.
+{book,[#{phase => running,pending => [1],original => none,deadline_us => 100},#{deadline_us => 70},40,120],
+      {ok,{#{phase => running,pending => [1],original => none,deadline_us => 120},#{deadline_us => 90}}}}.
+{book,[#{phase => running,pending => [1],original => none,deadline_us => 100},#{deadline_us => 70},40,90],
+      {ok,{#{phase => running,pending => [1],original => none,deadline_us => 100},#{deadline_us => 70}}}}.
+{book,[#{phase => running,pending => [1],original => none,deadline_us => 100},#{deadline_us => 70},0,none],
+      {ok,{#{phase => running,pending => [1],original => none,deadline_us => 100},#{deadline_us => 70}}}}.
+{book,[#{phase => running,pending => [1],original => none,deadline_us => 100},#{deadline_us => 70},-1,none],
+      {raise,error,function_clause}}.
+{book,[#{phase => running,pending => [],original => none,deadline_us => 100},#{deadline_us => 70},40,none],
+      {raise,error,function_clause}}.
+{book,[#{phase => done,pending => [1],original => none,deadline_us => 100},#{deadline_us => 70},40,none],
+      {raise,error,function_clause}}.
+{book,[#{phase => running,pending => [1],original => {attempt,1},deadline_us => 100},#{deadline_us => 70},40,none],
+      {raise,error,function_clause}}.

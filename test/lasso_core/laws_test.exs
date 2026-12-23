@@ -5,7 +5,7 @@ defmodule LassoCore.LawsTest do
   """
   use ExUnit.Case, async: true
 
-  alias LassoCore.{Attempt, Budget}
+  alias LassoCore.{Attempt, Budget, Engine}
 
   @runs 500
   @deadline_us 100
@@ -55,6 +55,42 @@ defmodule LassoCore.LawsTest do
       assert Enum.sort(budget.dispatched_channels) == Enum.sort(held), "seed #{seed}"
     end
   end
+
+  test "a booked wait moves both deadlines by the same amount, never earlier or past the ceiling" do
+    for seed <- 1..@runs do
+      {engine, []} = started_engine()
+      budget = budget(seed)
+      offset = engine.deadline_us - budget.deadline_us
+
+      Enum.reduce(1..10, {engine, budget, draws(seed)}, fn _step, {engine, budget, draw} ->
+        {wait_us, draw} = int(draw, 0..2_000)
+        {ceiling, draw} = pick(draw, [:none, :below, :above])
+        {gap, draw} = int(draw, 0..3_000)
+        limit = ceiling(ceiling, engine.deadline_us, gap)
+        {booked, moved} = Engine.book(engine, budget, wait_us, limit)
+
+        assert booked.deadline_us - moved.deadline_us == offset, "seed #{seed}"
+        assert booked.deadline_us >= engine.deadline_us, "seed #{seed}"
+        assert booked.deadline_us <= engine.deadline_us + wait_us, "seed #{seed}"
+
+        if limit != :none,
+          do: assert(booked.deadline_us <= max(limit, engine.deadline_us), "seed #{seed}")
+
+        {booked, moved, draw}
+      end)
+    end
+  end
+
+  defp started_engine do
+    policy = %{settle: :first_accepted, max_sends: 3, hedge_after_us: :none}
+    engine = Engine.new(policy, %{deadline_us: 1_000_000})
+    {engine, [{:dispatch, 1, _, _, _, _}]} = Engine.step(engine, {:start, %{}, [], %{}}, 0, 0)
+    {engine, []}
+  end
+
+  defp ceiling(:none, _deadline, _gap), do: :none
+  defp ceiling(:below, deadline, gap), do: deadline - gap
+  defp ceiling(:above, deadline, gap), do: deadline + gap
 
   defp dispatch_step(:reserve, {instance, transport} = channel, budget, held, draw) do
     case Budget.reserve_dispatch(budget, instance, transport, 0, :no_fallback) do
