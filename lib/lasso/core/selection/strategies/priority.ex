@@ -13,11 +13,12 @@ defmodule Lasso.RPC.Strategies.Priority do
   Lower numeric priority wins; HTTP preferred over WS for equal priority.
   """
   @impl true
-  def rank_channels(channels, _method, ctx, _profile, _chain_id) do
+  def rank_channels(channels, method, ctx, _profile, _chain_id) do
     priority_by_id = ctx.provider_priorities || %{}
 
     channels
     |> Enum.map(&{&1, Map.get(priority_by_id, &1.provider_id, 1_000_000), &1.transport})
     |> LassoCore.Rank.by_priority()
+    |> Lasso.RPC.ReadStepBack.order(method)
   end
 end
