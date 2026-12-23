@@ -5,6 +5,8 @@ defmodule LassoCore.Classify.RetryAfter do
   so callers keep their default cooldown.
   """
 
+  alias LassoCore.Classify
+
   @spec from_body(term()) :: non_neg_integer() | nil
   def from_body(%{error_data: data, error_message: message}) do
     milliseconds = if is_map(data), do: Map.get(data, "retry_after_ms")
@@ -25,6 +27,16 @@ defmodule LassoCore.Classify.RetryAfter do
   end
 
   defp body_retry_after_seconds(_value), do: nil
+
+  @spent_rest_ms 3_600_000
+
+  @doc "A refusal's stated wait, else an hour when it says the allowance is spent, else nil."
+  @spec refusal_rest(non_neg_integer() | nil, term(), term()) :: non_neg_integer() | nil
+  def refusal_rest(stated, status, message) do
+    if stated || not (Classify.quota_exhausted?(status) or Classify.quota_exhausted?(message)),
+      do: stated,
+      else: @spent_rest_ms
+  end
 
   @spec bounded(term()) :: non_neg_integer() | nil
   def bounded(delay) when is_integer(delay) and delay >= 0,
