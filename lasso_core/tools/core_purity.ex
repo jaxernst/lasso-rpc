@@ -2,9 +2,9 @@ defmodule LassoCore.Purity do
   @moduledoc """
   Compile tracer that keeps the request core free of effects.
 
-  A module under `LassoCore.` lives in `lib/lasso_core/`, and every module defined there is
-  under `LassoCore.`. A core module may call other core modules and the functions listed
-  below, each by name and arity. It may not name any other module, define a struct or a
+  A module under `LassoCore.` lives in `lasso_core/lib/lasso_core/`, and every module defined
+  there is under `LassoCore.`. A core module may call other core modules and the functions
+  listed below, each by name and arity. It may not name any other module, define a struct or a
   protocol, call a function value, call a module only known at runtime (including field
   access on a value that might be a module), catch or throw, receive a message, or declare a
   load or compilation hook. A violation fails the build.
@@ -23,17 +23,18 @@ defmodule LassoCore.Purity do
 
   The tracer sees only what the compiler traces, so `Mix.Tasks.Compile.CorePurity` checks the
   compiled modules too: every module named under `LassoCore.` was compiled from
-  `lib/lasso_core/`, every module compiled from there is named under it, and a core module's
-  compiled code calls only the functions allowed here and the Erlang functions they compile
-  to. A module created at compile time from a shell file, or a comprehension's enumeration
-  that expansion leaves for later passes, reaches only this check. The same task requires each
-  file in `lib/lasso_core/` to hold one `defmodule` and nothing beside it, since code at file
-  scope runs outside any module the tracer checks.
+  `lasso_core/lib/lasso_core/`, every module compiled from there is named under it, and a core
+  module's compiled code calls only the functions allowed here and the Erlang functions they
+  compile to. A module created at compile time from a shell file, or a comprehension's
+  enumeration that expansion leaves for later passes, reaches only this check. The same task
+  requires each file in `lasso_core/lib/lasso_core/` to hold one `defmodule` and nothing beside
+  it, since code at file scope runs outside any module the tracer checks.
   """
 
   @namespace "Elixir.LassoCore."
   @project Path.expand("..", __DIR__)
   @folders ["lib/lasso_core/"]
+  @shown Enum.map_join(@folders, ", ", &("lasso_core/" <> &1))
 
   @language [
     {Kernel, :@, 1},
@@ -211,11 +212,7 @@ defmodule LassoCore.Purity do
         check(event, env)
 
       match?({:on_module, _, _}, event) and core_file?(env.file) ->
-        violation(
-          "is defined in #{Enum.join(@folders, ", ")} outside the core namespace",
-          [],
-          env
-        )
+        violation("is defined in #{@shown} outside the core namespace", [], env)
 
       true ->
         :ok
@@ -234,12 +231,10 @@ defmodule LassoCore.Purity do
         Enum.map(forbidden_imports(beam), &"#{inspect(module)} #{&1}")
 
       {true, false} ->
-        ["#{inspect(module)} is compiled from #{source}, outside #{Enum.join(@folders, ", ")}"]
+        ["#{inspect(module)} is compiled from #{source}, outside #{@shown}"]
 
       {false, true} ->
-        [
-          "#{inspect(module)} is compiled from #{Enum.join(@folders, ", ")} outside the core namespace"
-        ]
+        ["#{inspect(module)} is compiled from #{@shown} outside the core namespace"]
 
       {false, false} ->
         []
@@ -271,7 +266,7 @@ defmodule LassoCore.Purity do
 
   @doc false
   def source_files do
-    Enum.flat_map(@folders, &Path.wildcard(Path.join(&1, "**/*.ex")))
+    Enum.flat_map(@folders, &Path.wildcard(Path.join([@project, &1, "**/*.ex"])))
   end
 
   defp check({kind, meta, module, name, arity}, env)
@@ -293,7 +288,7 @@ defmodule LassoCore.Purity do
 
   defp check({:on_module, bytecode, _ignore}, env) do
     unless core_file?(env.file),
-      do: violation("is defined outside #{Enum.join(@folders, ", ")}", [], env)
+      do: violation("is defined outside #{@shown}", [], env)
 
     for description <- forbidden_imports(bytecode), do: violation(description, [], env)
 
@@ -407,7 +402,7 @@ defmodule Mix.Tasks.Compile.CorePurity do
     sources =
       for source <- LassoCore.Purity.source_files(),
           message <- LassoCore.Purity.source_violations(File.read!(source)),
-          do: {source, "#{source} #{message}"}
+          do: {source, "#{Path.relative_to_cwd(source)} #{message}"}
 
     diagnostics =
       for {file, message} <- compiled ++ sources do

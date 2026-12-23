@@ -17,8 +17,9 @@ cycles() {
   mix xref graph --format cycles "$@" |
     sed -n 's/^\([0-9]*\) cycles found.*/\1/p;s/^No cycles found.*/0/p'
 }
-echo "xref-cycles all $(cycles)" >>"$out"
-echo "xref-cycles compile-connected $(cycles --label compile-connected)" >>"$out"
+core_cycles() { (cd lasso_core && cycles "$@"); }
+echo "xref-cycles all $(($(cycles) + $(core_cycles)))" >>"$out"
+echo "xref-cycles compile-connected $(($(cycles --label compile-connected) + $(core_cycles --label compile-connected)))" >>"$out"
 
 python3 - <<'PY'
 import os

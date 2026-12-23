@@ -114,6 +114,11 @@ defmodule LassoCore.PurityTest do
 
     assert LassoCore.Purity in config[:elixirc_options][:tracers]
     assert :core_purity in config[:compilers]
+    assert config[:version] == Mix.Project.config()[:version]
+  end
+
+  test "the shell's build runs the purity tracer" do
+    assert LassoCore.Purity in Mix.Project.config()[:elixirc_options][:tracers]
   end
 
   test "a pure core module compiles" do
@@ -191,13 +196,13 @@ defmodule LassoCore.PurityTest do
 
     assert [[], [effect], [outside], [inside]] = compiled
     assert effect =~ "Process.sleep/1"
-    assert outside =~ "outside lib/lasso_core"
+    assert outside =~ "outside lasso_core/lib/lasso_core/"
     assert inside =~ "outside the core namespace"
   end
 
   test "a core module outside the core project's folder fails to compile" do
     for {file, index} <- Enum.with_index(["lib/x.ex", "lib/lasso_core/misplaced.ex"]) do
-      assert_raise CompileError, ~r/is defined outside lib\/lasso_core/, fn ->
+      assert_raise CompileError, ~r/is defined outside lasso_core\/lib\/lasso_core\//, fn ->
         Code.compile_string("defmodule LassoCore.Misplaced#{index} do\ndef f, do: 1\nend", file)
       end
     end
