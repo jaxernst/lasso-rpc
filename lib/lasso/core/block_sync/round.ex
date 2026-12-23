@@ -208,7 +208,9 @@ defmodule Lasso.BlockSync.Round do
     end
   end
 
-  defp lags(answers, policy, round) do
+  @doc false
+  @spec lags(map(), HeadComparison.Policy.t(), map()) :: map()
+  def lags(answers, policy, round) do
     ceiling = answers |> Map.values() |> Enum.map(&elem(&1, 0)) |> Enum.sort() |> ceiling(policy)
 
     {mark, mark_at} =

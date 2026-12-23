@@ -102,6 +102,14 @@ defmodule Lasso.Providers.ProbeCoordinator do
   def probe_soon(chain_id, instance_id),
     do: GenServer.cast(via_name(chain_id), {:probe_soon, instance_id})
 
+  @doc """
+  As `probe_soon/2`, without the spacing after a due probe's success. A far-ahead head asks
+  again only until a verdict, so its probes need no spacing of their own.
+  """
+  @spec probe_identity_soon(pos_integer(), String.t()) :: :ok
+  def probe_identity_soon(chain_id, instance_id),
+    do: GenServer.cast(via_name(chain_id), {:probe_identity_soon, instance_id})
+
   @impl true
   def init(chain_id) do
     state = %__MODULE__{chain_id: chain_id, last_reload_at: System.monotonic_time(:millisecond)}
@@ -125,6 +133,11 @@ defmodule Lasso.Providers.ProbeCoordinator do
   def handle_cast({:probe_soon, instance_id}, state) do
     due = if instance_id in state.due, do: state.due, else: state.due ++ [instance_id]
     {:noreply, %{state | due: due}}
+  end
+
+  def handle_cast({:probe_identity_soon, instance_id}, state) do
+    instances = Map.replace_lazy(state.instances, instance_id, &%{&1 | due_sent_monotonic: nil})
+    handle_cast({:probe_soon, instance_id}, %{state | instances: instances})
   end
 
   @impl true
@@ -378,7 +391,9 @@ defmodule Lasso.Providers.ProbeCoordinator do
 
   # A cached interval can outlive the references it was computed from.
   defp should_probe?(inst, now, state) do
-    case {effective_probe_interval_ms(state, inst.instance_id), inst.last_probe_monotonic} do
+    effective = effective_probe_interval_ms(state, inst.instance_id)
+
+    case {recheck_interval(effective, inst.instance_id), inst.last_probe_monotonic} do
       {nil, _last} ->
         {false, nil}
 
@@ -387,8 +402,15 @@ defmodule Lasso.Providers.ProbeCoordinator do
 
       {interval, last} ->
         {elapsed?(last, max(inst.current_backoff_ms, interval), now) and
-           referenced?(inst.instance_id, state), interval}
+           referenced?(inst.instance_id, state), effective}
     end
+  end
+
+  # A rejected identity is rechecked even with periodic probes off, so a refusal can end.
+  defp recheck_interval(interval, instance_id) do
+    recheck_ms = Application.get_env(:lasso, :identity_recheck_ms, 300_000)
+    rejected? = ChainIdentity.check(instance_id, :http) != :ok
+    if rejected? and interval not in 1..recheck_ms//1, do: recheck_ms, else: interval
   end
 
   defp referenced?(instance_id, state),
