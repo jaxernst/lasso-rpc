@@ -1,0 +1,16 @@
+%% LassoCore.Classify: log range refusals that state the node's block span limit as a number.
+%% Each term after the first is {Function, Args, Result}. geth with --rpc.rangelimit, BlockPI and
+%% Unichain each name a number after their wording, and the rule requires it, so the refusal
+%% claims a block span and teaches a span limit. Without the number, or with other words where
+%% it goes, the wording keeps the category its code gives.
+{module,'Elixir.LassoCore.Classify'}.
+{baseline,[-32000,<<"exceed maximum block range: 10000">>,<<"exceed maximum block range: 10000">>,nil,nil],{ok,{capability_violation,message_pattern,block_span}}}.
+{baseline,[-32701,<<"exceed maximum block range: 50000">>,<<"exceed maximum block range: 50000">>,nil,nil],{ok,{capability_violation,message_pattern,block_span}}}.
+{baseline,[-32602,<<"eth_getLogs is limited to 5,000 block range. Please check the parameter requirements">>,<<"eth_getLogs is limited to 5,000 block range. Please check the parameter requirements">>,nil,nil],{ok,{capability_violation,message_pattern,block_span}}}.
+{baseline,[-32602,<<"block range greater than 1000 max">>,<<"block range greater than 1000 max">>,nil,nil],{ok,{capability_violation,message_pattern,block_span}}}.
+{'retriable?',[-32000,<<"exceed maximum block range: 10000">>],{ok,true}}.
+{constraint_kind,[#{code => -32000,data => nil,message => <<"exceed maximum block range: 10000">>,category => capability_violation,http_status => 200,resolution => #{constraint_claim => block_span}}],{ok,block_range}}.
+{baseline,[-32000,<<"exceed maximum block range">>,<<"exceed maximum block range">>,nil,nil],{ok,{unclassified_server_error,code_based,unknown}}}.
+{baseline,[-32000,<<"exceed maximum block range: abc">>,<<"exceed maximum block range: abc">>,nil,nil],{ok,{unclassified_server_error,code_based,unknown}}}.
+{baseline,[-32602,<<"block range greater than current head">>,<<"block range greater than current head">>,nil,nil],{ok,{invalid_params,code_based,unknown}}}.
+{baseline,[-32602,<<"block range greater than 1000 maxes">>,<<"block range greater than 1000 maxes">>,nil,nil],{ok,{invalid_params,code_based,unknown}}}.

@@ -299,6 +299,12 @@ defmodule LassoCore.Classify do
     # PublicNode
     "this range of parameters is not supported",
     {"exceeds maximum block range", :block_span},
+    # geth with --rpc.rangelimit: "exceed maximum block range: 10000"
+    {:exceed_maximum_block_range, :block_span},
+    # BlockPI: "eth_getLogs is limited to 5,000 block range"
+    {:getlogs_limited_block_range, :block_span},
+    # Unichain: "block range greater than 1000 max"
+    {:block_range_greater_than_max, :block_span},
     "invalid block range",
     {"max is 1k blocks", :block_span},
     {"eth_getlogs requests with up to", :block_span},
@@ -953,6 +959,15 @@ defmodule LassoCore.Classify do
 
   defp pattern_matches?(message, :ranges_over),
     do: Regex.match?(~r/\branges over [0-9]+ blocks are not supported\b/, message)
+
+  defp pattern_matches?(message, :exceed_maximum_block_range),
+    do: Regex.match?(~r/\bexceed maximum block range[: =]+[\d,]+\b/, message)
+
+  defp pattern_matches?(message, :getlogs_limited_block_range),
+    do: Regex.match?(~r/\beth_getlogs is limited to\s+[\d,]+\s+block range\b/, message)
+
+  defp pattern_matches?(message, :block_range_greater_than_max),
+    do: Regex.match?(~r/\bblock range greater than\s+[\d,]+\s+max\b/, message)
 
   defp pattern_matches?(message, :method_not_allowed),
     do: Regex.match?(~r/\bmethod [a-z][a-z0-9]*_\w+ not allowed\b/, message)
