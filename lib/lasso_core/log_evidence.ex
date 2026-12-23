@@ -103,12 +103,24 @@ defmodule LassoCore.LogEvidence do
   """
   @spec source_order([{term(), integer() | nil}], term(), integer()) :: [term()]
   def source_order(routes, answering, now_us) do
-    {failed, usable} =
-      :lists.partition(fn {_id, at_us} -> failed_since?(at_us, now_us) end, routes)
-
-    {own, others} = :lists.partition(fn {id, _at_us} -> id == answering end, usable)
-    :lists.map(fn {id, _at_us} -> id end, others ++ own ++ failed)
+    :lists.flatmap(
+      fn place -> placed(place, routes, answering, now_us) end,
+      [:other, :answering, :failed]
+    )
   end
+
+  defp placed(place, routes, answering, now_us) do
+    :lists.flatmap(
+      fn {id, at_us} ->
+        if place(id == answering, failed_since?(at_us, now_us)) == place, do: [id], else: []
+      end,
+      routes
+    )
+  end
+
+  defp place(_answering?, true), do: :failed
+  defp place(true, false), do: :answering
+  defp place(false, false), do: :other
 
   defp failed_since?(at_us, now_us), do: is_integer(at_us) and now_us - at_us <= @failed_ttl_us
 
