@@ -12,14 +12,6 @@ defmodule Lasso.Harness.GatewayErrorCircuitTest do
 
   @unavailable {:status, 503, [], %{error: %{code: -32_000, message: "Service unavailable"}}}
 
-  # Breakers read their recovery timeout when an upstream's instance starts. Three seconds
-  # keeps the circuit open across the reads that check it is avoided.
-  setup do
-    previous = Application.get_env(:lasso, :circuit_breaker, [])
-    Application.put_env(:lasso, :circuit_breaker, Keyword.put(previous, :recovery_timeout, 3_000))
-    on_exit(fn -> Application.put_env(:lasso, :circuit_breaker, previous) end)
-  end
-
   test "a 503 with a JSON-RPC error body opens the circuit until the provider answers again" do
     unique = Lasso.Test.Harness.Unique.integer()
 
@@ -31,6 +23,9 @@ defmodule Lasso.Harness.GatewayErrorCircuitTest do
     try do
       instance = Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, 31_337, down.name)
       opened = Settle.listen([:lasso, :circuit_breaker, :open])
+      half_open = Settle.listen([:lasso, :circuit_breaker, :proactive_recovery])
+      closed = Settle.listen([:lasso, :circuit_breaker, :close])
+      this_upstream = &(&1.instance_id == instance and &1.transport == :http)
       Fleet.script(down, "eth_getBalance", [], @unavailable)
       Fleet.script(healthy, "eth_getBalance", [], {:answer, "0x20"})
 
@@ -43,24 +38,20 @@ defmodule Lasso.Harness.GatewayErrorCircuitTest do
 
       assert opened_after, "30 reads answered 503 without opening the circuit"
 
+      # An open circuit takes no send, and once half-open it ranks behind a closed peer, so
+      # these reads cannot reach the failing provider however long they take.
       for n <- 31..33, do: assert({"0x20", [healthy.name]} == read(tenant, fleets, n))
 
       Fleet.script(down, "eth_getBalance", [], {:answer, "0x30"})
+      Settle.event(half_open, this_upstream, 10_000)
 
-      Settle.await(
-        "the recovered provider serves reads again",
-        fn ->
-          case read(tenant, fleets, 34) do
-            {"0x30", [name]} when name == down.name ->
-              {:ok, :served}
+      # A half-open provider gets a read only when the closed peer refuses it.
+      Fleet.script(healthy, "eth_getBalance", [], {:status, 429, [], "Too Many Requests"})
+      assert {"0x30", sends} = read(tenant, fleets, 34)
+      assert down.name in sends
+      Settle.event(closed, this_upstream)
 
-            other ->
-              Process.sleep(100)
-              other
-          end
-        end,
-        20_000
-      )
+      assert {"0x30", [down.name]} == read(tenant, fleets, 35)
     after
       Tenant.close!(tenant)
       Enum.each(fleets, &Fleet.stop/1)

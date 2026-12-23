@@ -418,7 +418,7 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp failure(%{attempt: attempt} = walk, observed, details) do
-    indeterminate? = SignedSend.indeterminate?(walk.ctx, observed)
+    indeterminate? = SignedSend.indeterminate?(walk.ctx, observed, details)
 
     {attempt, error, kind, evidence} =
       case Shell.translate_failure(walk, indeterminate?, details) do

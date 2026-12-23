@@ -23,9 +23,9 @@ defmodule Lasso.RPC.SignedSend do
   @doc """
   A send that may not run again ends indeterminate once its attempt may have reached the
   upstream: a sync send that timed out, or an ambiguous failure of a send known only by its
-  signed bytes.
+  signed bytes, including a gateway status over an error body no provider rule classified.
   """
-  def indeterminate?(ctx, %{ending: ending, timed_out: timed_out}) do
+  def indeterminate?(ctx, %{ending: ending, timed_out: timed_out}, details) do
     sync? = ctx.method == "eth_sendRawTransactionSync"
     bytes? = RequestContext.classified_by(ctx) == :signed_bytes
 
@@ -41,6 +41,9 @@ defmodule Lasso.RPC.SignedSend do
 
       Ending.response(kind: :application_error, error_category: {:some, :ambiguous}) ->
         bytes?
+
+      Ending.response(kind: :application_error, error_category: {:some, :provider_failure}) ->
+        bytes? and match?(%{resolution: %{classification_path: :gateway_status}}, details)
 
       _ending ->
         false

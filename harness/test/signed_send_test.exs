@@ -71,6 +71,18 @@ defmodule Lasso.Test.Harness.SignedSendTest do
   test "a signed send whose connection closes is sent once and ends indeterminate over a client WebSocket",
     do: connection_closed(:ws)
 
+  test "a signed send answered 503 with a JSON-RPC error body is sent once and ends indeterminate over HTTP" do
+    journey(2, fn tenant, [first, second] = fleets ->
+      unavailable = %{error: %{code: -32_000, message: "Service unavailable"}}
+      Fleet.script(first, @signed_only, [], {:status, 503, [], unavailable})
+      Fleet.script(second, @signed_only, [], {:answer, hash()})
+
+      {body, sends} = send_through(tenant, fleets, @signed_only, :http)
+      assert body["error"]["message"] == @indeterminate, inspect(body)
+      assert sends == [{first.name, @signed_only}]
+    end)
+  end
+
   test "a captured send route keeps its last dispatched error over HTTP", do: captured(:http)
 
   test "a captured send route keeps its last dispatched error over a batch item",
