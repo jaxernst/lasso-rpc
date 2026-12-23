@@ -697,11 +697,13 @@ defmodule LassoCore.LogProof do
   defp read_row(_row), do: :error
 
   # A key a case-insensitive client takes for a field the proof reads, beside or instead of its
-  # exact spelling, leaves the row unreadable.
+  # exact spelling, leaves the row unreadable, as does a key no JSON text spells, which marks a
+  # key the row repeats.
   defp exact_keys(row),
-    do: if(:lists.any(&aliased?/1, Map.keys(row)), do: :error, else: :ok)
+    do: if(:lists.any(&inexact?/1, Map.keys(row)), do: :error, else: :ok)
 
-  defp aliased?(key), do: LogFilter.alias_of(key) != nil
+  defp inexact?(key) when is_binary(key), do: LogFilter.alias_of(key) != nil
+  defp inexact?(_key), do: true
 
   defp row_topics([topic | rest], acc) do
     case sized(topic, 32) do

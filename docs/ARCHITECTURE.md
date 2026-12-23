@@ -732,8 +732,9 @@ so an answer may return it or leave it out, each such log on its own; returned, 
 the block's log in its place like any other. `selects?/2` says whether a bound block holds a
 log the filter selects that every answer must return.
 
-The proof judges the answer as clients read it. The decoded answer keeps the last value of a
-repeated key, as JavaScript, Go and Python decoders do. Response validation has already refused,
+The proof judges the answer as clients read it. Decoders differ on a repeated key: JavaScript,
+Go and Python keep its last value, Jason and OTP's `:json` its first, so a row that repeats a key
+leaves the answer unverified as `malformed_answer`, held like any other. Response validation has already refused,
 for every method and whatever `verify_logs` says, a reply whose envelope has another
 spelling of `jsonrpc`, `id`, `result`, `error` or `method`, which Go's case-insensitive decoder
 would read as that member. It is an invalid upstream response, like a repeated member. A row with
@@ -805,7 +806,7 @@ of two routes still applies.
 The fetch skips a route that refuses `eth_getBlockByNumber`, `eth_getBlockByHash` or
 `eth_getBlockReceipts`, by declaration or as
 learned for system reads, and any provider with a declared `request_budget` in every role, the
-answering one included, as stale hedges skip it. With no route left the answer is served unverified with `no_evidence_route`. It
+answering one included, whether its spec spells the key as an atom or a string. With no route left the answer is served unverified with `no_evidence_route`. It
 reads from the first route, and from the second only when the first lacks the block, fails,
 runs out of time or returns evidence that does not verify. A numbered block above the chain's
 consensus height gets no second route, so polling for a block that does not exist yet costs one
@@ -813,16 +814,17 @@ header read. One route's reads get at most 2 s together, so a fetch holds its sl
 4 s at worst, and reads still out on the first route are stopped when the fetch moves on. The
 fetch reads the header first, as a system request pinned to its route, outside the request's
 send budget, with the `:log_evidence` observation activity, which reports to the route's breaker
-as neutral and asks for no probe. Every evidence read is admitted only through a closed, healthy
-circuit, so none takes a recovering provider's half-open attempt from a request that could settle
-it. A verified header counts only for the block the request names,
+as neutral and asks for no probe. The fetch's routes come from a selection that leaves out
+half-open circuits, so a recovering provider's half-open attempt is left to a request that can
+settle it. A verified header counts only for the block the request names,
 by hash or number, and only then is its bloom read. Receipts are read, by the header's hash so
 that they are that block's even if the upstream moves to another at its height, once the header
 shows that any waiting filter's bloom admits the block, unless the node already holds a verified block
 under the header's hash, which is then used and credited to the route that named the hash.
 Evidence is credited to the route that supplied it when it arrives. A node runs at most 32
 fetches. Verified headers and blocks are cached by hash, shared by the chain's profiles, and
-evicted oldest first past 64 MB for the node. An entry is found only by hash, since a header
+evicted oldest first past 64 MB for the node. A header is kept only when nothing is cached
+under its hash, so polls of one block neither rewrite nor recount it. An entry is found only by hash, since a header
 proves only its own hash: a numbered block always reads its header from a route, and a verified
 block already held under that hash is then used and credited to the route that named it. A read
 by hash is credited to the instance whose bytes the cache holds, since the caller, not an
@@ -830,7 +832,10 @@ upstream, chose the hash. The cache lives in
 `Lasso.RPC.LogEvidence.Cache`, which stores each entry encoded with `term_to_binary` and counts
 its size, so the bound covers the memory held; decoded, a response's strings can be slices of
 the whole response. A match on a block the answering upstream supplied, for this request or an
-earlier attempt of it, stands as `same_source`. The basis records which instance the evidence is
+earlier attempt of it, stands as `same_source`. When that block was named by number, one header
+at that number is read, within the same wait, from a route that is neither the answering one
+nor the block's source; another hash there makes the answer `sources_disagree`, held as above,
+and no header in time leaves the match standing. The basis records which instance the evidence is
 credited to, not every one that agreed with it. Pins and exclusions scope only the fetches a
 request starts: a pinned request can join a fetch that another of its profile's routes started.
 
@@ -856,7 +861,7 @@ A contradiction (an omitted, altered, extra or
 reordered row) releases the answer and fails over like a typed head-policy rejection, within the
 request's pins, deadline and send budget, and exhaustion answers
 `-32000 Upstream logs contradict block evidence`, also when every upstream's own header names a
-block whose logs each one left out. When the request has no head policy and no null recovery, an
+block whose logs each one left out. An
 `unconfirmed`, `sources_disagree` or `transaction_hash_mismatch` answer is held, unreleased, and the request's other
 candidates are tried within its pins, deadline and send budget. So is a `malformed_answer`: its
 blocks are proven, but a row the proof cannot read cannot be shown to match them. While an

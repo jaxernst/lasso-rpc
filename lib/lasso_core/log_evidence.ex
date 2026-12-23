@@ -3,7 +3,7 @@ defmodule LassoCore.LogEvidence do
   Which `eth_getLogs` answers are checked against block evidence, and the verdict on one.
 
   A request is covered when its filter names one block by hash, or a numeric range of at most
-  `max_span/0` blocks, and `LassoCore.LogProof` can read its criteria. Every other request is
+  two blocks, and `LassoCore.LogProof` can read its criteria. Every other request is
   served as before with an unverified reason.
 
   Evidence for a requested block is a block `LassoCore.LogProof` verified, a verified header
@@ -53,10 +53,6 @@ defmodule LassoCore.LogEvidence do
           basis: basis(),
           blocks: [<<_::256>>]
         }
-
-  @doc "The most blocks a numeric range may span and still be checked."
-  @spec max_span() :: pos_integer()
-  def max_span, do: @max_span
 
   @doc """
   The blocks a logs request's params name, or why it is not checked. `LogProof.span/1` reads
