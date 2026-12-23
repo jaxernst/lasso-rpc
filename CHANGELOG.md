@@ -31,8 +31,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An upstream reply to a request that spells `jsonrpc`, `id`, `result`, `error` or `method` in another case beside the exact name, such as `Result` beside `result`, is refused as an invalid envelope over HTTP and WebSocket, and the request fails over to another provider. Before, some JSON clients read a different answer than the one Lasso checked.
 - `block N is beyond the latest block M of this node, retry later`, with N higher than M, is now classified as a block the provider hasn't reached instead of an unknown server error. For a state read at a numbered block, failover then puts providers known to be behind that block last.
 - A provider that answers HTTP 502, 503 or 504 with a JSON-RPC error body carrying a server-range error code (-32099 to -32000) and wording Lasso does not recognize now counts as a server error and opens its circuit like one answering an HTML 5xx. Recognized wording, such as a rate limit or a revert, keeps its class, and a matching provider error rule still decides the class. On a provider shared by several profiles, a matching rule changes only the category the client sees; the breaker penalty and failover follow the server-error class. A method outside the send list that carries no signed bytes and is not replay-safe now returns Lasso's indeterminate error for such a reply instead of the upstream's JSON-RPC error. HTTP 500 is unchanged, because some nodes use it for ordinary call errors.
-- **Wide log reads on Base work again.** In 0.15.0 no endpoint in the shipped public profile accepted an `eth_getLogs` range over 976 blocks on Base, about three minutes, so Lasso refused it with `log_range_too_large`. PublicNode now serves them, and so does Tenderly up to 10,000 blocks.
-- **Free endpoints' log limits.** Several shipped endpoints now accept much narrower `eth_getLogs` ranges than their settings said, so a wide read spent a call on a refusal before moving on. dRPC goes to 100 blocks on Ethereum, Arbitrum and three testnets (was 10,000), Nodies to 50 (was 500, or unset on Arbitrum) and Sentio to 100 (was 256). PublicNode now serves `eth_getLogs` on Ethereum, Base, Optimism and Unichain, and Flashbots on Ethereum, where the shipped profile had logs switched off. The Chainstack example follows for dRPC and PublicNode.
+
+## [0.15.1] - 2026-12-23
+
+### Fixed
+
+- **Wide log reads on Base work again.** In 0.15.0 no endpoint in the shipped public profile accepted an `eth_getLogs` range over 976 blocks on Base, about three minutes, so Lasso refused it with `log_range_too_large`. PublicNode now serves them, and so does Tenderly up to 10,000 blocks. Ranges over 42,496 blocks are still refused.
+- **Free endpoints' log limits.** Several shipped endpoints now accept much narrower `eth_getLogs` ranges than their settings said, so a wide read spent a call on a refusal before moving on. dRPC goes to 100 blocks on Ethereum, Arbitrum and three testnets (was 10,000), Nodies to 50 (was 500, or unset on Arbitrum) and Sentio to 100 (was 256). PublicNode now serves `eth_getLogs` on Ethereum, Base, Optimism and Unichain, and Flashbots on Ethereum, where the shipped profile had logs switched off. The Chainstack example follows for dRPC and PublicNode, and its Base list gains PublicNode and Tenderly with the same settings as the public profile.
 
 ## [0.15.0] - 2026-12-23
 
@@ -1007,7 +1012,8 @@ With no host hook configured, routing, replies and wire bytes are unchanged.
 - Credo and Dialyzer static analysis
 - Comprehensive test suite (unit + integration)
 
-[Unreleased]: https://github.com/jaxernst/lasso-rpc/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/jaxernst/lasso-rpc/compare/v0.15.1...HEAD
+[0.15.1]: https://github.com/jaxernst/lasso-rpc/compare/v0.15.0...v0.15.1
 [0.15.0]: https://github.com/jaxernst/lasso-rpc/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/jaxernst/lasso-rpc/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/jaxernst/lasso-rpc/compare/v0.12.0...v0.13.0
