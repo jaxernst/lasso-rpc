@@ -311,7 +311,7 @@ defmodule LassoCore.LogEvidenceTest do
           {"a format Lasso cannot read says nothing", {:unverified, :unknown_receipt_type}, true,
            nil}
         ] do
-      test unquote(label) do
+      test "finds #{label}" do
         assert LogEvidence.failed?(unquote(Macro.escape(evidence)), unquote(in_time)) ==
                  unquote(expected)
       end
