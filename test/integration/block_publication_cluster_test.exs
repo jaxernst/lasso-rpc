@@ -486,6 +486,92 @@ defmodule Lasso.BlockPublication.ClusterTest do
     )
   end
 
+  test "a slow inventory delays a missed commit by at most one tick plus its duration" do
+    [a, b] = nodes = LocalPeers.start(2, "slow", peer_env())
+    key = {"slow-" <> Ecto.UUID.generate(), 1}
+    {profile, _} = key
+
+    Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
+      assert {:ok, _} = BlockPublicationJournal.ensure(key, ["a", "b"], 60_000)
+    end)
+
+    on_exit(fn ->
+      Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
+        Repo.delete_all(from(p in BlockPublicationJournal, where: p.profile == ^profile))
+      end)
+    end)
+
+    for {node, member} <- Enum.zip(nodes, ["a", "b"]),
+        do: assert(:ok == :erpc.call(node, Peer, :configure, [member, ["a", "b"], key]))
+
+    eventually(fn -> reads(nodes, key) == [ok: 100, ok: 100] end)
+
+    # b reads a's commit only through its inventory, which takes 1.5 s.
+    :ok = :erpc.call(b, Peer, :notifications_available, [false])
+    :erpc.call(b, Peer, :delay_changes, [1_500])
+    :erpc.call(b, Peer, :observe_commands, [self()])
+    assert_receive {:journal_changes, ^b, _}, 2_000
+    first = System.monotonic_time(:millisecond)
+    assert_receive {:journal_changes, ^b, _}, 2_500
+    second = System.monotonic_time(:millisecond)
+    assert (second - first) in 1_500..1_900
+
+    :erpc.call(a, Peer, :set_height, [key, 101])
+    eventually(fn -> :erpc.call(a, Peer, :read, [key]) == {:ok, 101} end, 50)
+    committed = System.monotonic_time(:millisecond)
+    served = await_height(b, key, 101, [])
+    assert served.at - committed <= 1_500 + 100 + 300
+    assert Enum.all?(served.reads, &(&1 in [ok: 100, ok: 101]))
+  end
+
+  test "every node serves again within one tick of an operator enable" do
+    [a, _] = nodes = LocalPeers.start(2, "enable", peer_env())
+    key = {"enable-" <> Ecto.UUID.generate(), 1}
+    {profile, _} = key
+
+    Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
+      assert {:ok, _} = BlockPublicationJournal.ensure(key, ["a", "b"], 60_000)
+    end)
+
+    on_exit(fn ->
+      Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
+        Repo.delete_all(from(p in BlockPublicationJournal, where: p.profile == ^profile))
+      end)
+    end)
+
+    for {node, member} <- Enum.zip(nodes, ["a", "b"]),
+        do:
+          assert(
+            :ok ==
+              :erpc.call(node, Peer, :configure, [member, ["a", "b"], key, [interval_ms: 1_000]])
+          )
+
+    eventually(fn -> reads(nodes, key) == [ok: 100, ok: 100] end)
+
+    windows =
+      for _ <- 1..3 do
+        assert {:ok, _} = :erpc.call(a, Operator, :disable, [key])
+        eventually(fn -> Enum.all?(reads(nodes, key), &(not match?({:ok, _}, &1))) end)
+        started = System.monotonic_time(:millisecond)
+        assert {:ok, _} = :erpc.call(a, Operator, :enable, [key])
+        eventually(fn -> reads(nodes, key) == [ok: 100, ok: 100] end, 500, 10)
+        System.monotonic_time(:millisecond) - started
+      end
+
+    assert Enum.max(windows) < 1_000, "enable-to-serve windows #{inspect(windows)} ms"
+  end
+
+  defp await_height(node, key, height, reads) do
+    case :erpc.call(node, Peer, :read, [key]) do
+      {:ok, ^height} = read ->
+        %{at: System.monotonic_time(:millisecond), reads: [read | reads]}
+
+      read when length(reads) < 400 ->
+        Process.sleep(10)
+        await_height(node, key, height, [read | reads])
+    end
+  end
+
   defp flush_commands(key) do
     receive do
       {:journal_command, _, ^key, _} -> flush_commands(key)
@@ -506,13 +592,13 @@ defmodule Lasso.BlockPublication.ClusterTest do
   end
 
   defp reads(nodes, key), do: Enum.map(nodes, &:erpc.call(&1, Peer, :read, [key]))
-  defp eventually(fun, attempts \\ 150)
-  defp eventually(fun, 0), do: assert(fun.())
+  defp eventually(fun, attempts \\ 150, pause_ms \\ 100)
+  defp eventually(fun, 0, _pause_ms), do: assert(fun.())
 
-  defp eventually(fun, attempts) do
+  defp eventually(fun, attempts, pause_ms) do
     unless fun.() do
-      Process.sleep(100)
-      eventually(fun, attempts - 1)
+      Process.sleep(pause_ms)
+      eventually(fun, attempts - 1, pause_ms)
     end
   end
 end
