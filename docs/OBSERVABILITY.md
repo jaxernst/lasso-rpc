@@ -127,6 +127,13 @@ upstream answers still counts each earlier refusal. The measurement is
 still guards a chain whose policy is off. The event is not exported on
 `/metrics`; attach a handler to count it.
 
+HTTP head polling emits `[:lasso, :block_sync, :poll, :completed]` once for
+each poll confirmed dispatched to its planned route, with `duration_ms` and the
+route's `chain_id`, `instance_id`, `profile`, `provider_id`, `outcome`, the
+error's category as `error_category` and the decoded `height`. A poll refused locally or
+cancelled emits nothing, so a handler can record what each node saw of each
+upstream's head.
+
 The [pipeline observability module](../lib/lasso/core/request/request_pipeline/observability.ex)
 and [circuit breaker](../lib/lasso/core/support/circuit_breaker.ex) define
 additional failure, exhaustion, slow-request, and state-transition events.
