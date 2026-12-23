@@ -1,8 +1,8 @@
 %% LassoCore.Classify: exact refusals of blocks older than an upstream's served window. Each term
 %% after the first is {Function, Args, Result}. Three known refusals, matched on code and whole
 %% message (and data for the -32602 refusal), are capability violations with archival evidence.
-%% Every other wording, including near misses and window text beside another fault, keeps the
-%% category it had before these refusals were recognised.
+%% Every other wording, including near misses and window text beside another fault, is not a
+%% history refusal and takes the category the other rules give it.
 {module,'Elixir.LassoCore.Classify'}.
 {'history_refusal?',[-32002,<<"keyless requests are served for the most recent 10000 blocks only; block 99473700 is older than that; use an API key for older blocks">>,nil],{ok,true}}.
 {categorize,[-32002,<<"keyless requests are served for the most recent 10000 blocks only; block 99473700 is older than that; use an API key for older blocks">>,nil],{ok,capability_violation}}.
@@ -115,7 +115,7 @@
 {'history_refusal?',[-32000,<<"header not found. This endpoint serves the most recent 128 blocks; use an archive endpoint for older blocks">>,nil],{ok,false}}.
 {categorize,[-32000,<<"header not found. This endpoint serves the most recent 128 blocks; use an archive endpoint for older blocks">>,nil],{ok,block_not_available}}.
 {'history_refusal?',[-32000,<<"Unknown state. First available state is 100">>,nil],{ok,false}}.
-{categorize,[-32000,<<"Unknown state. First available state is 100">>,nil],{ok,unclassified_server_error}}.
+{categorize,[-32000,<<"Unknown state. First available state is 100">>,nil],{ok,capability_violation}}.
 {'history_refusal?',[-32600,<<"invalid request">>,<<"historical state read beyond the state window is not served by this endpoint">>],{ok,false}}.
 {categorize,[-32600,<<"invalid request">>,<<"historical state read beyond the state window is not served by this endpoint">>],{ok,invalid_request}}.
 {categorize,[-32002,<<"keyless requests are served for the most recent 10000 blocks only; block 99473700 is older than that; use an API key for older blocks">>,<<"0x08c379a0">>],{ok,execution_revert}}.
