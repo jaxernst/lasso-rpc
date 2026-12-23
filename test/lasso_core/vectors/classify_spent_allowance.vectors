@@ -1,0 +1,14 @@
+%% LassoCore.Classify: a reply that says an allowance is spent is a rate limit, even when its
+%% wording also names a plan tier. Plan-tier wording alone stays a capability limit.
+{module,'Elixir.LassoCore.Classify'}.
+{baseline,[35,<<"You have reached the free tier monthly limit, please upgrade your plan">>,
+           <<"You have reached the free tier monthly limit, please upgrade your plan">>,nil,200],
+          {ok,{rate_limit,message_pattern,unknown}}}.
+{baseline,[-32000,<<"daily request limit exceeded">>,<<"daily request limit exceeded">>,nil,503],
+          {ok,{rate_limit,message_pattern,unknown}}}.
+{baseline,[-32000,<<"eth_getLogs is not available on the free tier">>,
+           <<"eth_getLogs is not available on the free tier">>,nil,200],
+          {ok,{capability_violation,message_pattern,unknown}}}.
+{baseline,[-32000,<<"execution reverted: daily quota exceeded">>,
+           <<"execution reverted: daily quota exceeded">>,nil,200],
+          {ok,{execution_revert,message_pattern,unknown}}}.

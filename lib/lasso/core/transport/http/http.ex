@@ -23,6 +23,7 @@ defmodule Lasso.RPC.Transports.HTTP do
   alias Lasso.RPC.Response.Capacity
   alias Lasso.RPC.Transport.HTTP.Client, as: HttpClient
   alias LassoCore.Attempt.{Http, Reply}
+  alias LassoCore.Classify.RetryAfter
 
   @response_heap_tuning_key {__MODULE__, :response_heap_tuning_enabled}
   @response_validation_min_heap_size 4_185
@@ -265,6 +266,12 @@ defmodule Lasso.RPC.Transports.HTTP do
     )
   end
 
+  defp refusal_rest(jerr) do
+    %{error_data: jerr.data, error_message: jerr.message}
+    |> RetryAfter.from_body()
+    |> RetryAfter.refusal_rest(jerr.http_status, jerr.message)
+  end
+
   defp retry_after(%JError{} = error) do
     case TransactionOutcome.retry_after(error) do
       delay when is_integer(delay) and delay >= 0 -> {:some, delay}
@@ -413,7 +420,8 @@ defmodule Lasso.RPC.Transports.HTTP do
         report_at(
           input.dispatch_context,
           Reply.retained_report(
-            {:error, jerr.code, resolution.control_category},
+            {:error, jerr.code, resolution.control_category,
+             if(resolution.control_category == :rate_limit, do: refusal_rest(jerr))},
             input.io_duration_us
           ),
           input.validated_at_us
