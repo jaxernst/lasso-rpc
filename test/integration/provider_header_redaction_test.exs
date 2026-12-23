@@ -130,8 +130,11 @@ defmodule Lasso.ProviderHeaderRedactionTest do
     view = await_view(provider_id)
 
     port = LassoWeb.Endpoint.config(:http)[:port]
-    rpc_url = "http://127.0.0.1:#{port}/rpc/profile/public/priority/#{chain}"
-    assert Rpc.call(%{rpc_url: rpc_url}, "eth_chainId").body["result"] == chain_hex
+    rpc_url = "http://127.0.0.1:#{port}/rpc/profile/public/priority/#{chain}?transport=http"
+    balance_params = ["0x0000000000000000000000000000000000000001", "latest"]
+
+    assert Rpc.call(%{rpc_url: rpc_url}, "eth_getBalance", balance_params).body["result"] ==
+             "0x64"
 
     wire = Rpc.wire!("ws://127.0.0.1:#{port}/ws/rpc/profile/public/priority/#{chain}")
     Rpc.send!(wire, "eth_subscribe", ["newHeads"])
