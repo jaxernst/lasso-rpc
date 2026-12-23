@@ -208,6 +208,7 @@ defmodule Lasso.RPC.RequestPipeline do
       &transaction_route_channel/2
     )
     |> finalize_request_terminal()
+    |> Lasso.RPC.SideRequest.settle()
   end
 
   defp transaction_route_channel(ctx, route) do

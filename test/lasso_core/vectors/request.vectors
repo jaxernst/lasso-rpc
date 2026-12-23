@@ -27,3 +27,10 @@
 {owner_terminal,[false,{invalid_response,replay_safe,10}],
                 {ok,invalid_response}}.
 {owner_terminal,[false,{admission,quota}],{ok,from_reason}}.
+{side_after_ms,[client,replay_safe,state,12],{ok,{some,200}}}.
+{side_after_ms,[client,replay_safe,basic,80],{ok,{some,320}}}.
+{side_after_ms,[client,replay_safe,state,1300],{ok,{some,5200}}}.
+{side_after_ms,[client,replay_safe,state,nil],{ok,none}}.
+{side_after_ms,[client,replay_safe,logs,12],{ok,none}}.
+{side_after_ms,[client,broadcast,transaction,12],{ok,none}}.
+{side_after_ms,[system,replay_safe,state,12],{ok,none}}.

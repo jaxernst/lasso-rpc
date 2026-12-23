@@ -164,6 +164,20 @@ defmodule LassoCore.Request do
   def hedge_claim?(_origin, _safety, _family, _attempted, _small_budget, _range), do: false
 
   @doc """
+  How long a client read's first attempt waits before one side request goes to the next
+  upstream: four times the first route's mean latency for the read's family, and at least
+  200 ms. Reads that are not replay safe, routes with no mean, and families other than basic,
+  state and transaction reads send none.
+  """
+  @spec side_after_ms(:client | :system, atom(), atom(), non_neg_integer() | nil) ::
+          {:some, pos_integer()} | :none
+  def side_after_ms(:client, :replay_safe, family, mean_ms)
+      when family in [:basic, :state, :transaction] and is_integer(mean_ms),
+      do: {:some, max(200, mean_ms * 4)}
+
+  def side_after_ms(_origin, _safety, _family, _mean_ms), do: :none
+
+  @doc """
   Whether a detached logs hedge's range runs forward within its route's known span; other
   reads have no span to check. A hedge that is not sent, or whose send never reaches an
   upstream, hands the window back.

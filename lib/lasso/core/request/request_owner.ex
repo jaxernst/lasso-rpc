@@ -44,6 +44,21 @@ defmodule Lasso.Core.Request.RequestOwner do
   @spec shutdown_requested?() :: boolean()
   def shutdown_requested?, do: Process.get(@shutdown_requested, false)
 
+  @superseding {__MODULE__, :superseding}
+
+  @doc """
+  Takes the answer that superseded this process's request, and with it the request's
+  abandonment, or nil. A `{:request_owner_superseded, ref, answer}` message that arrives during
+  an attempt cancels that attempt as superseded and abandons the rest of the request.
+  """
+  @spec take_superseding() :: {reference(), term()} | nil
+  def take_superseding do
+    with {_ref, _answer} = superseding <- Process.delete(@superseding) do
+      Process.delete(@shutdown_requested)
+      superseding
+    end
+  end
+
   @spec execute(AttemptIdentity.t(), integer(), (-> term()), [option()]) :: Outcome.t()
   def execute(%AttemptIdentity{} = identity, deadline_us, fun, opts \\ [])
       when is_integer(deadline_us) and is_function(fun, 0) do
@@ -159,6 +174,11 @@ defmodule Lasso.Core.Request.RequestOwner do
       {:DOWN, caller_ref, :process, caller_pid, _reason}
       when caller_ref == state.caller_monitor and caller_pid == state.caller_pid ->
         cancel(state, :caller_abandoned)
+
+      {:request_owner_superseded, ref, answer} ->
+        Process.put(@superseding, {ref, answer})
+        Process.put(@shutdown_requested, true)
+        cancel(state, :superseded)
 
       {:EXIT, _pid, :normal} when state.previous_trap_exit == false ->
         await_terminal(state)

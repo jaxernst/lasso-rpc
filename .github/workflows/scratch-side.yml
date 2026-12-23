@@ -1,0 +1,56 @@
+# Throwaway: checks the side-request prototype. Not for merging.
+name: Scratch side request check
+
+on:
+  push:
+    branches: [proto/priority-side-request]
+
+permissions:
+  contents: read
+
+jobs:
+  static:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          cache: check
+      - run: scripts/check --part static
+  suite:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          cache: test
+      - run: scripts/check --part suite
+  harness:
+    name: harness (${{ matrix.partition }}/6)
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: [1, 2, 3, 4, 5, 6]
+    env:
+      MIX_TEST_PARTITION: ${{ matrix.partition }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          cache: test-harness
+      - run: scripts/check --part harness --partitions 6 --slowest-modules 10
+  side:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          cache: test-harness
+      - run: set -o pipefail; scripts/check --part harness harness/test/side_request_test.exs | tee side.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: side
+          path: side.txt

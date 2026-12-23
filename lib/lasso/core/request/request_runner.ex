@@ -12,6 +12,7 @@ defmodule Lasso.RPC.RequestRunner do
     NullRecovery,
     ProviderCapacity,
     RequestContext,
+    SideRequest,
     SignedSend,
     StaleHedge
   }
@@ -286,6 +287,7 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp send_attempt(%{walk: walk} = state, id, binding, lease) do
+    :ok = SideRequest.maybe_start(walk)
     {observed, report, walk} = dispatch(walk, lease)
     ctx = RequestContext.runner_report(walk.ctx, observed.certainty, report.refused_vendor_groups)
 
