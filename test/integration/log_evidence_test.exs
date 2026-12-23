@@ -625,22 +625,16 @@ defmodule Lasso.Integration.LogEvidenceTest do
   end
 
   test "the dispute's other instance never confirms an alternate's own evidence", %{chain: chain} do
-    [first, second] = pair()
-    [n1, n2] = for b <- pair(), do: b["header"]["number"]
-    forks = %{n1 => first, n2 => moved(second)}
-    logs = first["logs"] ++ second["logs"]
+    fork = moved(block())
+    number = block()["header"]["number"]
 
-    add_upstreams(
-      chain,
-      [
-        {"l", lies(logs, forks), {:blocks, forks}},
-        {"a", logs, {:blocks, %{n1 => first, n2 => :error}}},
-        {"b", :server_error, {:blocks, %{n1 => :error, n2 => second}}}
-      ],
-      pair_head()
-    )
+    add_upstreams(chain, [
+      {"a", lies(expected(), %{number => fork}), {:then, :counters.new(1, []), fork, block()}},
+      {"b", expected(), block()}
+    ])
 
-    assert_dispute(get_logs(chain, pair_filter(), nil, false))
+    assert_dispute(get_logs(chain, %{"address" => @wanted}))
+    assert calls()[{"a", "eth_getBlockByNumber"}] == 1
   end
 
   test "a two-block alternate matching each side at one height is not served", %{chain: chain} do

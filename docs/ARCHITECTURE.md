@@ -923,8 +923,8 @@ height is served unverified (`sources_disagree`) when, for each height whose evi
 alternate supplied, a verified header from a third instance names the same hash. The third
 instance is neither the alternate nor the dispute's other side, is a route the profile allows
 whose reads have not failed lately, and is read within the request's 500 ms, both heights at
-once. Another hash, or no header in time, refuses the match. A match on evidence another instance
-supplied needs no such read and stays `verified`. `LassoCore.LogEvidence.on_dispute/0` holds the choice of the error;
+once. Another hash, or no header in time, refuses the match. A full match on original evidence
+supplied entirely by other instances needs no third header and stays `verified`. `LassoCore.LogEvidence.on_dispute/0` holds the choice of the error;
 `:serve_marked` serves the answer unverified as for any other hold. A check that could not
 finish never becomes this error. The check has these limits. Two upstreams that name the same
 wrong block outweigh one honest one. With no dispute, an empty answer from an upstream that is
