@@ -105,8 +105,7 @@ HTTP head it polls from a provider with the provider's last polled head, credite
 with the blocks the chain made (from `block_time_ms`) since that head was first
 seen, and with every other provider's fresh head on the chain (observed within
 `monitoring.evidence_freshness_ms`) whose identity is not rejected. A head more
-than an hour of blocks above the first while above every fresh peer head, or
-more than an hour above all of the second, asks for an identity probe at once,
+than an hour of blocks above the first, or above all of the second, asks for an identity probe at once,
 without the spacing that follows a due probe. Heads that client reads report
 never stand in for the provider's last polled head. Nothing else changes: the
 head counts and the provider keeps its place until the probe answers.
@@ -127,8 +126,7 @@ about its peers again until one of its heads is no higher than a peer's; a
 further jump of more than an hour above its own last head asks again. A probe
 without a verdict (a rate limit, an error or a timeout) is asked again at the
 provider's next far head, paced by the probe backoff. A provider back from an
-outage is credited with the blocks made meanwhile, and a head at or below a
-fresh peer's asks nothing for its own jump. A switch to a shorter chain needs no
+outage is credited with the blocks made meanwhile. A switch to a shorter chain needs no
 probe: the provider reads as lagging and its peers serve the head. With
 `chain_identity_interval_ms: 0` scheduled probes stop, but a far head still asks.
 
@@ -138,12 +136,8 @@ Limits:
   rejection stops only the provider's HTTP route and HTTP head polls, so a
   provider known to be on the wrong chain keeps serving reads over its WebSocket
   route, and its `newHeads` head keeps feeding head rounds (#799).
-- Two providers that switch to the same taller chain together hide each other's
-  own jump. The first to poll asks; once it is rejected, the other asks only if
-  another provider's fresh head is more than an hour below it, so with no such
-  provider it waits for its scheduled probe.
 - A right chain can be checked again and again: a provider catching up over
-  several polls with no fresh peer at or above it asks at each far step; a chain
+  several polls asks at each far step; a chain
   much faster than its `block_time_ms`, polled every minute while `newHeads` is
   fresh, asks every other poll; and a provider whose head flaps to `0x0` and back
   is compared with its peers again at each return.

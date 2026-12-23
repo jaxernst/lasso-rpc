@@ -1,10 +1,10 @@
 defmodule Lasso.Harness.FarAheadHeadTest do
   @moduledoc """
-  A polled head more than an hour of blocks above the upstream's own last polled head while above
-  every fresh peer, or more than an hour above every fresh peer head, asks for a chain identity
-  check and counts as usual. A wrong chain stops answering within one head poll plus the check, a
-  right one is checked once while it stays ahead, and a check without a verdict is asked again at
-  the probe backoff's pace. The vectors pin how blocks made since a head are credited.
+  A polled head more than an hour of blocks above the upstream's own last polled head, or above
+  every fresh peer head, asks for a chain identity check and counts as usual. A wrong chain stops
+  answering within one head poll plus the check, a right one is checked once while it stays
+  ahead, and a check without a verdict is asked again at the probe backoff's pace. The vectors pin
+  how blocks made since a head are credited.
   """
   use ExUnit.Case, async: false
 
@@ -48,14 +48,12 @@ defmodule Lasso.Harness.FarAheadHeadTest do
     end)
   end
 
-  # The first to poll after the switch asks; once it is rejected, the other is far above the
-  # upstream that stayed and asks at its next poll.
-  test "two upstreams that switch together beside one that stays are both stopped" do
-    world(3, %{}, fn tenant, [switcher, peer, _stays] ->
+  test "two upstreams that switch together are both stopped" do
+    world(2, %{}, fn tenant, fleets ->
       started = now()
-      Enum.each([switcher, peer], &switch/1)
+      Enum.each(fleets, &switch/1)
       wrong_ms = last_ms(reads(started, fn -> balance(tenant) end), @wrong)
-      report("2 of 3 upstreams switching together: wrong balances", wrong_ms)
+      report("2 upstreams switching together: wrong balances", wrong_ms)
 
       assert wrong_ms < @check_ms
     end)
@@ -144,10 +142,10 @@ defmodule Lasso.Harness.FarAheadHeadTest do
   # so the switcher has a head of its own to be compared with.
   defp world(count, chain, opts \\ [], test) do
     unique = Unique.integer()
-    names = Enum.take(["switcher", "peer", "stays"], count)
+    names = Enum.take(["switcher", "peer"], count)
     fleets = for name <- names, do: Fleet.start!(self(), "#{name}-#{unique}")
 
-    for {fleet, balance} <- Enum.zip(fleets, ["0x1", "0x2", "0x3"]),
+    for {fleet, balance} <- Enum.zip(fleets, ["0x1", "0x2"]),
         do: Fleet.script(fleet, "eth_getBalance", [], {:answer, balance})
 
     providers = Map.new(fleets, &{&1.name, %{"background_observations" => true}})
