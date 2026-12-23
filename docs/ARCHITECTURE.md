@@ -906,17 +906,18 @@ block (`different_block`), the alternate is judged on the other side: every bloc
 request read afresh from that instance, once per request, within the request's 500 ms, by
 fetches of the request's own that read no other instance, use no cached block another instance
 supplied, and leave a cached block credited to the instance that supplied it. A full match there
-is served unverified as `sources_disagree`, never verified. When that instance
-also supplied the alternate's answer, it is served only if it matched the original evidence too,
-since the answer is then the same on both blocks. Each side is used whole: for each numbered height, the hash
+is served unverified as `sources_disagree`, never verified. When the alternate
+supplied the second side's evidence, Lasso serves it unverified only if its returned logs also
+matched the original evidence at every height and other instances supplied all of that evidence. Each side is used whole: for each numbered height, the hash
 identified by the alternate's rows or its own header must match the corresponding block on the
 same side used to check all returned logs, so an alternate naming a third block, or one block of
 each side, is not served. When any of its headers is missing,
 late, failed, or its upstream cannot serve headers, the alternate is refused, so an empty answer
 from an upstream that is behind matches neither side. With no such instance, one no longer
 eligible in the request's scope, or that side's reads failed or late, the dispute stands. Once
-any header in a request has named another block, a match on evidence the alternate supplied
-itself no longer replaces a held answer for the rest of that request, even one held only as
+any header in a request has named another block, a match on the
+alternate's own evidence alone cannot replace a held answer for the rest of that request, even one
+held only as
 `unconfirmed`. `LassoCore.LogEvidence.on_dispute/0` holds the choice of the error;
 `:serve_marked` serves the answer unverified as for any other hold. A check that could not
 finish never becomes this error. The check has these limits. Two upstreams that name the same
