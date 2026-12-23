@@ -99,9 +99,10 @@ block, Lasso can check the whole requested range against the instance whose head
 For each numbered height, the hash identified by the alternate's rows or its own header must
 match the corresponding block on the same side used to check all returned logs. A full match on
 evidence from an instance other than the alternate is served unverified, and so is an answer that
-matches both sides when only one is its own evidence. A match on evidence the alternate supplied
-itself is served unverified only when a header from a third instance, neither the alternate nor
-the one whose header conflicted, names the same block at each such height.
+matches both sides when only one is its own evidence. On the original
+side, if the alternate supplied evidence at any height, Lasso serves its full match unverified only
+when a third instance confirms the hash at each such height. That instance must differ from both
+the alternate and the instance whose header conflicted.
 
 Evidence reads count against your provider plans. To check a block named by number, Lasso reads
 its header to learn the hash. Concurrent requests in the same profile, with the same provider
