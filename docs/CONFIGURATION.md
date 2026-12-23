@@ -78,40 +78,146 @@ chains:
 | `chain_id` | integer | Yes | EIP-155 chain ID |
 | `name` | string | No | Display name (defaults to chain key) |
 | `head_policy` | string | No | `off` (default), `local` (one running instance), or `global` ([durable fleet setup](BLOCK_CONTINUITY_OPERATIONS.md)). Covers block choice, not automatic pinning of state reads. |
+| `verify_logs` | string | No | `off` (default) or `full`. See [Log verification](#log-verification). |
 | `block_time_ms` | integer | No | Average block time in milliseconds. Head comparison uses it to credit observations and size the head band and reference window, and with `head_policy` on it sets the floor lifetime (2 s plus one block time). Without it, all of these use the value for the chain ID in the copy of `config/profiles/public.yml` that Lasso was built with (a `public.yml` edited or mounted later does not change it), or 12000 for a chain Lasso does not ship. In that last case a chain with at least two upstreams gets a warning, logged when the node first publishes the chain and again after its configuration changes or the node restarts. An explicit value always wins. Head-poll intervals and observation freshness read only this field, never the shipped value. See [Head freshness](ROUTING.md#head-freshness). |
+
+### Log verification
+
+For client `eth_getLogs` requests, `verify_logs: full` checks filters that name one block hash
+or an inclusive numeric range of one or two blocks against those blocks' headers and receipts.
+Wider ranges are never checked. Lasso waits up to 500 ms per request for missing evidence. If
+evidence is unavailable, the caller can still receive an unverified answer. If evidence
+contradicts the answer, Lasso rejects that answer and tries another eligible upstream. When
+every answer is rejected, the client gets a retryable `-32000` error,
+`Upstream logs contradict block evidence`. When upstreams return different verified header hashes for
+the same height and no eligible alternate settles the request, the default is the retryable
+`-32000` error `Upstreams disagree about this block, retry`. Lasso checks each alternate against
+the original evidence first. An alternate contradicted for a block it identifies is rejected.
+An alternate names its block at each height through its rows there or its own upstream's
+header, and one that can't is rejected. For a remaining unresolved alternate that names its own
+block, Lasso can check the whole requested range against the instance whose header conflicted.
+For each numbered height, the hash identified by the alternate's rows or its own header must
+match the corresponding block on the same side used to check all returned logs. A full match on
+evidence from an instance other than the alternate is served unverified, and so is an answer that
+matches both sides when only one is its own evidence. On the original
+side, if the alternate supplied evidence at any height, Lasso serves its full match unverified only
+when a third instance confirms the hash at each such height. That instance must differ from both
+the alternate and the instance whose header conflicted.
+
+Evidence reads count against your provider plans. To check a block named by number, Lasso reads
+its header to learn the hash. Concurrent requests in the same profile, with the same provider
+pin, failover setting, upstream transport and exclusions, can share that fetch. If
+the block may contain matching logs and its receipts are needed, the fetch also reads the
+receipts. A failed fetch can try a second source. Confirming a block hash, or cross-checking a
+match on the answering upstream's own evidence, can add a header read. During a disagreement,
+an alternate's own upstream can add a header read for a block its answer has no row in, and a
+match on its own evidence can add a header read from a third instance per such block. This
+second check can add a header read and, when needed, a receipts read per block, within the same
+500 ms wait. The
+reads go to any provider the profile lets serve `eth_getBlockByNumber`, `eth_getBlockByHash` and
+`eth_getBlockReceipts`, also one it never asks for logs, but never to a provider with a
+`request_budget`.
+
+Each profile sets the check per chain, and no bundled profile turns it on. Setting
+`config :lasso, :log_evidence, false` stops it on every profile. Client metadata's
+`log_check.verify_logs` names the level a request was checked at; a request at `off` has no such
+field.
 
 ### HTTP chain identity
 
 The configured `chain_id` is the expected identity of every provider on that
 chain. A background HTTP `eth_chainId` probe that returns a readable, different
 chain ID rejects the provider. An empty, null or malformed answer is an ordinary
-probe failure and leaves identity as it was. Once observed, a rejection blocks HTTP dispatch even while the
-provider's circuit is closed; requests can fail over to another eligible route.
+probe failure and leaves identity as it was. Once observed, a rejection blocks the
+provider's HTTP and WebSocket dispatch even while its circuits are closed; requests
+can fail over to another eligible route.
 A later matching probe clears the identity rejection without resetting circuit
 state. Transport errors, rate limits, and JSON-RPC errors cannot clear it.
+While a provider is rejected, Lasso rechecks its identity every 5 minutes, or at
+its `chain_identity_interval_ms` when that is shorter. This one check runs even
+when periodic identity probes are off (`background_observations: false`, a
+reserved provider or a small request budget): a refused provider sends nothing,
+so no timed-out request would ask for a probe, and without the recheck the
+refusal could not end. It costs at most about 290 `eth_chainId` calls a day per
+rejected provider.
 
 Identity observations are local to the physical endpoint (chain, URLs, and
 authentication). Rejection survives unrelated configuration changes; stale probe
 completions cannot clear it. A changed or newly configured endpoint has no identity
 verdict and keeps normal admission behavior until observed. This is protection
 against observed misconfiguration, not mandatory verification before first use.
-HTTP observations do not establish the identity of a separate WebSocket URL.
+The probe runs over HTTP, and its rejection also refuses a separate WebSocket URL
+that serves the right chain, since a refused read is safer than a wrong answer. A
+matching HTTP probe does not verify a separate WebSocket URL.
 
 A provider that switches to a different chain while Lasso is running is caught
 at its next identity probe: the scheduled one every `chain_identity_interval_ms`
 (30 minutes by default), or sooner if a routed request to it times out and
-schedules one. Until then Lasso keeps routing to it, and its head is compared
-like any other. In a profile with two head-observing upstreams, a taller wrong
-chain sets the mark the other is measured against, so Lasso treats the right
-provider as behind and can send `latest` reads to the wrong chain. With three or
-more, a head more than the agreement band (at most 20 blocks) above their lower
-median cannot set the mark. A rejection stops only the provider's HTTP route and
-HTTP head polls; a WebSocket route and its `newHeads` head carry on. The harm can
-outlast the window: a client that read the wrong chain's higher `latest` may keep
-waiting for that height after the provider is rejected, until the client
-restarts. A shorter `chain_identity_interval_ms` narrows the scheduled window at
-the cost of one `eth_chainId` call per upstream per interval: 48 a day at the
-default, 288 a day at 5 minutes, plus any probes that request timeouts schedule.
+schedules one. A switch to a taller chain is caught sooner. Lasso compares each
+HTTP head it polls from a provider with the provider's last polled head, credited
+with the blocks the chain made (from `block_time_ms`) since that head was first
+seen, and with every other provider's fresh head on the chain (observed within
+`monitoring.evidence_freshness_ms`) whose identity is not rejected. A head more
+than an hour of blocks above the first, or above all of the second, asks for an identity probe at once,
+without the spacing that follows a due probe. Heads that client reads report
+never stand in for the provider's last polled head. Nothing else changes: the
+head counts and the provider keeps its place until the probe answers.
+
+A switch is stopped within one HTTP head poll plus the check. The next poll
+comes within `http_heads_interval_ms` (by default `max(2 × block_time_ms, 5 s)`),
+or, while the provider's `newHeads` evidence is fresh, within
+`http_backup_interval_ms` (three times the normal interval when unset, and a
+minute on chains created with current defaults). With
+`http_backup_interval_ms: 0` and fresh `newHeads` evidence there is no early
+check, only the scheduled one. The check
+normally answers in under a second, up to the 5 s probe timeout, and still waits
+for the probe coordinator's 2 s floor between probes of a provider, its failure
+backoff and any rate-limit cooldown.
+
+A different chain rejects the provider as above. A matching chain is not asked
+about its peers again until one of its heads is no higher than a peer's; a
+further jump of more than an hour above its own last head asks again. A probe
+without a verdict (a rate limit, an error or a timeout) is asked again at the
+provider's next far head, paced by the probe backoff. A provider back from an
+outage is credited with the blocks made meanwhile. A switch to a shorter chain needs no
+probe: the provider reads as lagging and its peers serve the head. With
+`chain_identity_interval_ms: 0` scheduled probes stop, but a far head still asks.
+
+Limits:
+
+- Only HTTP polls are checked; a `newHeads` head does not trigger the check. A
+  rejection stops the provider's HTTP and WebSocket reads and its HTTP head
+  polls, keeps its `newHeads` head out of head rounds and the head snapshot, and
+  starts a new upstream subscription on another provider. Subscriptions already
+  running on the provider stay there, and a subscription's failover can still
+  choose it.
+- Until the check answers, the head counts. In a profile with two
+  head-observing upstreams, a taller wrong chain sets the mark the other is
+  measured against, so Lasso treats the right provider as behind and can send
+  `latest` reads to the wrong chain. With three or more, a head more than the
+  agreement band (at most 20 blocks) above their lower median cannot set the mark.
+- A right chain can be checked again and again: a provider catching up over
+  several polls asks at each far step; a chain
+  much faster than its `block_time_ms`, polled every minute while `newHeads` is
+  fresh, asks every other poll; and a provider whose head flaps to `0x0` and back
+  is compared with its peers again at each return.
+- A far-ahead provider whose `eth_chainId` keeps failing is probed about every
+  30 s, and each failure counts toward its health, so it reads as unhealthy
+  after about a minute.
+- Under `head_policy: local`, a tall block served before the check raises the
+  profile's floor; after the rejection it gives way to a younger head once its
+  block is older than the agreement window (2 s) plus one block time.
+- After a rejection, the healthy providers' lags measured against the tall head
+  stay until they go stale, which reorders reads but refuses none.
+- Behind a gateway that balances across backends, the probe can reach a backend
+  on the right chain and verify while reads reach one on another chain; Lasso
+  cannot tell them apart.
+- A client that read the wrong chain's higher `latest` before the check may keep
+  waiting for that height until the client restarts.
+
+A shorter `chain_identity_interval_ms` narrows the scheduled window at the cost
+of one `eth_chainId` call per upstream per interval: 48 a day at the default, 288
+a day at 5 minutes, plus any probes that request timeouts or far heads ask for.
 
 ### Monitoring
 

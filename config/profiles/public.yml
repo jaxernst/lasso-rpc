@@ -55,7 +55,7 @@ chains:
         subscribe_new_heads: true
         capabilities:
           limits:
-            max_block_range: 10000
+            max_block_range: 100
           error_rules:
             - code: 30
               message_contains: "timeout on the free tier"
@@ -75,9 +75,9 @@ chains:
         ws_url: "wss://ethereum-rpc.publicnode.com"
         subscribe_new_heads: true
         capabilities:
-          unsupported_categories: [debug, trace, txpool, eip4844, filters]
+          unsupported_categories: [debug, trace, txpool, eip4844]
           limits:
-            history_from: {age: 128}
+            history_from: {blocks: {age: 128}, debug: {age: 128}, logs: {age: 9000}, state: {age: 128}, trace: {age: 128}}
           error_rules:
             - code: -32701
               category: capability_violation
@@ -125,7 +125,7 @@ chains:
         url: "https://ethereum-public.nodies.app"
         capabilities:
           limits:
-            max_block_range: 500
+            max_block_range: 49
 
       - id: "ethereum_onfinality"
         name: "OnFinality Ethereum"
@@ -138,8 +138,11 @@ chains:
         url: "https://rpc.flashbots.net"
         capabilities:
           unsupported_categories:
-            [debug, trace, txpool, filters, subscriptions, eip4844]
+            [debug, trace, txpool, subscriptions, eip4844]
           unsupported_methods: ["eth_call", "web3_sha3"]
+          limits:
+            history_from: {logs: {age: 10000}}
+            max_block_range: 2000
 
       # Removed: Tatum - rate limit too restrictive (5 requests per minute)
       # - id: "ethereum_tatum"
@@ -174,10 +177,10 @@ chains:
   base:
     chain_id: 8453
     name: "Base Mainnet"
-    block_time_ms: 2000
+    block_time_ms: 200
 
     monitoring:
-      lag_alert_threshold_blocks: 5
+      lag_alert_threshold_blocks: 20
 
     websocket:
       subscribe_new_heads: true
@@ -199,10 +202,10 @@ chains:
         ws_url: "wss://base-rpc.publicnode.com"
         subscribe_new_heads: false
         capabilities:
-          unsupported_categories: [debug, trace, txpool, filters]
+          unsupported_categories: [debug, trace, txpool]
           unsupported_methods: ["eth_protocolVersion"]
           limits:
-            history_from: {age: 750}
+            history_from: {blocks: {age: 750}, debug: {age: 750}, logs: {age: 2000000}, state: {age: 750}, trace: {age: 750}}
             max_block_range: 42496
 
       - id: "base_bloxroute"
@@ -220,7 +223,7 @@ chains:
         url: "https://base.gateway.tenderly.co"
         capabilities:
           limits:
-            max_block_range: 976
+            max_block_range: 10000
 
       - id: "base_sentio"
         name: "Sentio Base"
@@ -230,7 +233,7 @@ chains:
           # Raw transaction submissions did not return a valid response.
           unsupported_methods: ["eth_sendRawTransaction"]
           limits:
-            max_block_range: 256
+            max_block_range: 99
 
       # Served every log span we measured, so no range limit is declared.
       - id: "base_pocket"
@@ -240,6 +243,9 @@ chains:
         request_budget:
           requests_per_second: 5
           burst: 5
+        capabilities:
+          limits:
+            history_from: {logs: {age: 750}}
 
       - id: "base_drpc"
         name: "dRPC Base"
@@ -399,7 +405,7 @@ chains:
         capabilities:
           limits:
             history_from: {blocks: {age: 6000}, logs: {age: 6000}, state: {age: 6000}}
-            max_block_range: 10000
+            max_block_range: 100
 
       - id: "arbitrum_thirdweb"
         name: "thirdweb Arbitrum"
@@ -443,6 +449,7 @@ chains:
         capabilities:
           limits:
             history_from: {age: 6000}
+            max_block_range: 49
 
   # ──────────────────────────────────────────────────────────────────────────
   # OPTIMISM (L2)
@@ -473,9 +480,9 @@ chains:
         priority: 2
         url: "https://optimism-rpc.publicnode.com"
         capabilities:
-          unsupported_categories: [debug, trace, txpool, filters]
+          unsupported_categories: [debug, trace, txpool]
           limits:
-            history_from: {age: 750}
+            history_from: {blocks: {age: 750}, debug: {age: 750}, logs: {age: 7500}, state: {age: 750}, trace: {age: 750}}
             max_block_range: 4096
 
       # Served every log span we measured, so no range limit is declared.
@@ -492,7 +499,7 @@ chains:
           # Raw transaction submissions did not return a valid response.
           unsupported_methods: ["eth_sendRawTransaction"]
           limits:
-            max_block_range: 256
+            max_block_range: 99
 
       - id: "optimism_drpc"
         name: "dRPC Optimism"
@@ -571,9 +578,9 @@ chains:
         priority: 2
         url: "https://unichain-rpc.publicnode.com"
         capabilities:
-          unsupported_categories: [debug, trace, txpool, filters]
+          unsupported_categories: [debug, trace, txpool]
           limits:
-            history_from: {age: 1500}
+            history_from: {blocks: {age: 1500}, debug: {age: 1500}, logs: {age: 4000}, state: {age: 1500}, trace: {age: 1500}}
             max_block_range: 4096
 
       # Served every log span we measured, so no range limit is declared.
@@ -590,7 +597,7 @@ chains:
           # Raw transaction submissions did not return a valid response.
           unsupported_methods: ["eth_sendRawTransaction"]
           limits:
-            max_block_range: 256
+            max_block_range: 99
 
       - id: "unichain_blockreq"
         name: "BlockReq Unichain"
@@ -827,7 +834,7 @@ chains:
         subscribe_new_heads: true
         capabilities:
           limits:
-            max_block_range: 10000
+            max_block_range: 100
 
       - id: "sepolia_publicnode"
         name: "PublicNode Sepolia"
@@ -862,7 +869,7 @@ chains:
         capabilities:
           unsupported_methods: ["eth_protocolVersion"]
           limits:
-            max_block_range: 500
+            max_block_range: 49
 
   # ──────────────────────────────────────────────────────────────────────────
   # BASE SEPOLIA (Testnet, L2)
@@ -870,10 +877,10 @@ chains:
   base-sepolia:
     chain_id: 84532
     name: "Base Sepolia"
-    block_time_ms: 2000
+    block_time_ms: 200
 
     monitoring:
-      lag_alert_threshold_blocks: 5
+      lag_alert_threshold_blocks: 20
 
     websocket:
       subscribe_new_heads: true
@@ -896,7 +903,7 @@ chains:
         capabilities:
           unsupported_methods: ["eth_protocolVersion"]
           limits:
-            max_block_range: 10000
+            max_block_range: 100
 
       - id: "base_sepolia_publicnode"
         name: "PublicNode Base Sepolia"
@@ -922,7 +929,7 @@ chains:
         capabilities:
           unsupported_methods: ["eth_protocolVersion"]
           limits:
-            max_block_range: 500
+            max_block_range: 49
 
   # ──────────────────────────────────────────────────────────────────────────
   # ARBITRUM SEPOLIA (Testnet, L2)
@@ -955,7 +962,7 @@ chains:
         subscribe_new_heads: true
         capabilities:
           limits:
-            max_block_range: 10000
+            max_block_range: 100
 
       - id: "arb_sepolia_publicnode"
         name: "PublicNode Arbitrum Sepolia"
