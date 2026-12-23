@@ -260,14 +260,18 @@ defmodule LassoCore.LogEvidenceTest do
     assert {:contradicted, :different_block} = LogEvidence.confirmed(fork, [:same])
 
     for verdict <- [missing, fork] do
-      assert {:unverified, :sources_disagree} = LogEvidence.confirmed(verdict, [:same, :other])
-      assert {:unverified, :sources_disagree} = LogEvidence.confirmed(verdict, [:none, :other])
+      other = {:other, <<1::256>>}
+      assert {:unverified, :sources_disagree} = LogEvidence.confirmed(verdict, [:same, other])
+      assert {:unverified, :sources_disagree} = LogEvidence.confirmed(verdict, [:none, other])
       assert {:unverified, :unconfirmed} = LogEvidence.confirmed(verdict, [:same, :none])
     end
   end
 
   test "held/2 refuses only a known disagreement, and only under :error" do
-    held = fn reason -> %{verdict: {:unverified, reason}, basis: :independent, blocks: []} end
+    held = fn reason ->
+      %{verdict: {:unverified, reason}, basis: :independent, blocks: [], dissent: []}
+    end
+
     disputed = held.(:sources_disagree)
 
     assert LogEvidence.held(disputed, :error) == :error
@@ -287,6 +291,28 @@ defmodule LassoCore.LogEvidenceTest do
     end
 
     assert LogEvidence.on_dispute() in [:error, :serve_marked]
+  end
+
+  test "two instances naming one hash outvote the evidence's source, and only that" do
+    block = {:number, 7}
+    other_block = {:number, 8}
+    {h1, h2} = {<<1::256>>, <<2::256>>}
+    disputed = fn dissent -> %{verdict: {:unverified, :sources_disagree}, dissent: dissent} end
+
+    for {dissent, outvoted} <- [
+          {[], []},
+          {[{block, :a, h1}], []},
+          {[{block, :a, h1}, {block, :a, h1}], []},
+          {[{block, :a, h1}, {block, :b, h2}], []},
+          {[{block, :a, h1}, {other_block, :b, h1}], []},
+          {[{block, :a, h1}, {block, :b, h1}], [block]},
+          {[{block, :a, h1}, {block, :b, h2}, {block, :c, h1}], [block]}
+        ] do
+      assert LogEvidence.outvoted(dissent) == outvoted
+
+      assert LogEvidence.held(disputed.(dissent), :error) ==
+               if(outvoted == [], do: :error, else: :serve_marked)
+    end
   end
 
   describe "source_order/3" do
@@ -361,7 +387,7 @@ defmodule LassoCore.LogEvidenceTest do
     sources = %{first => :b, second => :c}
 
     assert LogEvidence.finding(:matched, [first, second], evidence, sources, :a) ==
-             %{verdict: :matched, basis: :independent, blocks: [ctx.block.hash]}
+             %{verdict: :matched, basis: :independent, blocks: [ctx.block.hash], dissent: []}
 
     assert %{basis: :same_source} =
              LogEvidence.finding(:matched, [first, second], evidence, sources, :c)

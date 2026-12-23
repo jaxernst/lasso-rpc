@@ -444,6 +444,7 @@ defmodule Lasso.RPC.RequestRunner do
        when plan not in [nil, :off] do
     {finding, plan} = LogEvidence.check(plan, walk)
     state = %{state | evidence: plan, walk: %{walk | ctx: %{walk.ctx | log_evidence: finding}}}
+    state = second(state, finding)
 
     disputed? =
       match?(
@@ -471,6 +472,19 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp verify_logs(state, report), do: {state, report}
+
+  # An alternate's header that names the same other hash as the held answer's own joins its
+  # dissent, so the walk's end can tell whether two upstreams outvote the evidence's source.
+  defp second(%{held_logs: %{finding: held} = logs} = state, %{dissent: [_ | _] = dissent}) do
+    seconds =
+      Enum.filter(dissent, fn {selector, _instance, hash} ->
+        Enum.any?(held.dissent, &match?({^selector, _, ^hash}, &1))
+      end)
+
+    %{state | held_logs: %{logs | finding: %{held | dissent: held.dissent ++ seconds}}}
+  end
+
+  defp second(state, _finding), do: state
 
   defp past(%{blocks: blocks}, %{verdict: :matched, blocks: blocks}, state, report),
     do: {state, %{report | recovery: nil}}
@@ -764,8 +778,9 @@ defmodule Lasso.RPC.RequestRunner do
     finish({:attempt, id}, ending, state)
   end
 
-  defp finish(reply, _ending, %{held_logs: %{attempt: original, finding: finding}, walk: walk}) do
-    walk = %{walk | attempt: original, ctx: %{walk.ctx | log_evidence: finding}}
+  defp finish(reply, _ending, %{held_logs: %{attempt: original, finding: finding}} = state) do
+    walk = %{state.walk | attempt: original, ctx: %{state.walk.ctx | log_evidence: finding}}
+    LogEvidence.outvoted(state.evidence, finding)
 
     cond do
       reply == {:stopped, :caller_gone} or caller_gone?(walk) ->

@@ -165,23 +165,24 @@ defmodule Lasso.RPC.LogEvidence do
   defp verify(plan, %{ctx: ctx, attempt: %{decision: {:ok, %Success{} = answer}}} = walk) do
     started_us = now_us()
 
-    {verdict, plan} =
+    {verdict, plan, dissent} =
       case rows(answer) do
         {:ok, rows} ->
           until_us = wait_until(plan, ctx, started_us)
           plan = await(plan, until_us)
           verdict = LogEvidence.judge(plan.selectors, plan.results, plan.filter, rows)
           {verdict, plan} = prove_rows(verdict, plan, rows, until_us)
-          {verdict, plan} = confirm(verdict, plan, rows, walk.channel, until_us)
-          {vouched(verdict, plan, walk.channel, until_us), plan}
+          {verdict, dissent} = confirm(verdict, plan, rows, walk.channel, until_us)
+          {vouched(verdict, plan, walk.channel, until_us), plan, dissent}
 
         _unreadable ->
-          {{:unverified, :unreadable_answer}, plan}
+          {{:unverified, :unreadable_answer}, plan, []}
       end
 
     waited_us = now_us() - started_us
     answering = walk.channel.instance_id
     finding = LogEvidence.finding(verdict, plan.selectors, plan.results, plan.sources, answering)
+    finding = %{finding | dissent: dissent}
     emit(verdict, finding.basis, waited_us, walk)
     {finding, %{plan | waited_us: plan.waited_us + waited_us}}
   rescue
@@ -264,7 +265,7 @@ defmodule Lasso.RPC.LogEvidence do
           integer()
         ) :: {:log_proof, map()}
   def prove(ctx, sides, criteria, blocks, deadline_us) do
-    if enabled?() and level(ctx) == "full",
+    if enabled?() and level(ctx) == "full" and deadline_us > now_us(),
       do: prove_blocks(ctx, sides, criteria, blocks, deadline_us),
       else: unproven(blocks)
   end
@@ -401,7 +402,7 @@ defmodule Lasso.RPC.LogEvidence do
         for ref <- Map.keys(reads), do: Process.demonitor(ref, [:flush])
       end
 
-    moved = for {{_side, n, :own}, :other} <- outcomes, do: n
+    moved = for {{_side, n, :own}, {:other, _hash}} <- outcomes, do: n
 
     Map.new(verdicts, fn {side, by} ->
       {side,
@@ -411,7 +412,7 @@ defmodule Lasso.RPC.LogEvidence do
     end)
   end
 
-  defp after_header(:confirm, :same, third, _moved?) when third != :other, do: :contradicted
+  defp after_header(:confirm, :same, third, _moved?) when not is_tuple(third), do: :contradicted
   defp after_header(:confirm, _own, _third, _moved?), do: :unproven
   defp after_header(:matched, _own, _third, true), do: :unproven
   defp after_header(verdict, _own, _third, _moved?), do: verdict
@@ -526,8 +527,9 @@ defmodule Lasso.RPC.LogEvidence do
   # that ends without evidence for it leaves the block late at once.
   defp fetch(plan, selector, filter, head, last \\ []) do
     subscriber = {plan.alias, filter}
+    shared? = shared?(plan.candidates)
 
-    case owner(plan.scope, selector) do
+    case shared? && owner(plan.scope, selector) do
       {pid, started_us} ->
         if late?(started_us) do
           put_result(plan, selector, {:unverified, :evidence_late})
@@ -536,17 +538,22 @@ defmodule Lasso.RPC.LogEvidence do
           watch(plan, pid, selector)
         end
 
-      nil ->
+      unowned when unowned in [nil, false] ->
         if claim_fetch() do
           %{scope: scope, candidates: candidates} = plan
           reads = {spares(selector, head), last}
-          pid = spawn(fn -> own(scope, selector, subscriber, candidates, reads) end)
+          pid = spawn(fn -> own(scope, {selector, shared?}, subscriber, candidates, reads) end)
           watch(plan, pid, selector)
         else
           put_result(plan, selector, {:unverified, :evidence_busy})
         end
     end
   end
+
+  # A request pinned to a provider, or excluding providers, reads evidence only within that scope,
+  # so it never joins another request's fetch.
+  defp shared?({_channel, {:select, _profile, _admission, opts}}), do: opts[:exclude] in [nil, []]
+  defp shared?(_candidates), do: false
 
   defp watch(plan, pid, selector),
     do: %{plan | owners: Map.put(plan.owners, Process.monitor(pid), selector)}
@@ -580,12 +587,13 @@ defmodule Lasso.RPC.LogEvidence do
   # block still reaches the cache, and it releases its claim and the node's fetch slot exactly
   # once. A claim whose owner died is taken over by the next request that finds it. A process
   # that loses the claim to another hands that one its subscriber and ends with it.
-  defp own(scope, selector, subscriber, candidates, reads) do
-    claim = {{scope, :claim, selector}, self(), now_us()}
+  defp own(scope, {selector, shared?}, subscriber, candidates, reads) do
+    key = if shared?, do: {scope, :claim, selector}, else: {scope, :claim, selector, make_ref()}
+    claim = {key, self(), now_us()}
 
     if :ets.insert_new(@table, claim) do
       try do
-        run(claim, subscriber, candidates, reads)
+        run(claim, {scope, selector}, subscriber, candidates, reads)
       after
         :ets.delete_object(@table, claim)
       end
@@ -603,7 +611,7 @@ defmodule Lasso.RPC.LogEvidence do
     release_fetch()
   end
 
-  defp run({{scope, :claim, selector}, _pid, _started_us} = claim, subscriber, candidates, reads) do
+  defp run(claim, {scope, selector}, subscriber, candidates, reads) do
     {spares, last} = reads
     {channel, rest} = candidates
 
@@ -958,21 +966,45 @@ defmodule Lasso.RPC.LogEvidence do
     min(started_us + budget_us, RequestContext.deadline_us(ctx) - @delivery_reserve_us)
   end
 
+  # The verdict once the blocks to confirm were read again, with the dissent: each header from
+  # an instance other than the block's evidence source that names another hash there.
   defp confirm(verdict, plan, rows, channel, until_us) do
     case LogEvidence.to_confirm(verdict, plan.selectors, plan.results, plan.filter, rows) do
       [] ->
-        {verdict, plan}
+        {verdict, []}
 
       blocks ->
-        outcomes =
-          Enum.map(
-            blocks,
-            &compare(plan, &1, confirming_route(plan, &1, channel, until_us), until_us)
-          )
+        read =
+          for {selector, _hash} = block <- blocks do
+            route = confirming_route(plan, block, channel, until_us)
+            {selector, route, compare(plan, block, route, until_us)}
+          end
 
-        {LogEvidence.confirmed(verdict, outcomes), plan}
+        dissent =
+          for {selector, %Channel{instance_id: instance}, {:other, hash}} <- read,
+              instance != Map.get(plan.sources, selector),
+              do: {selector, instance, hash}
+
+        {LogEvidence.confirmed(verdict, for({_, _, outcome} <- read, do: outcome)), dissent}
     end
   end
+
+  @doc """
+  Marks as failed, for the usual while, the evidence source of each block two other upstreams
+  outvoted in a held answer's finding, so later fetches read the others first.
+  """
+  @spec outvoted(plan(), map()) :: :ok
+  def outvoted(%{scope: scope, sources: sources}, %{dissent: dissent}) do
+    for selector <- LogEvidence.outvoted(dissent), source = Map.get(sources, selector) do
+      :ets.insert(@table, {{scope, :failed, source}, now_us()})
+    end
+
+    :ok
+  rescue
+    ArgumentError -> :ok
+  end
+
+  def outvoted(_plan, _finding), do: :ok
 
   # Rows in a block proven only by its bloom need its receipts, which an empty bloom excludes even
   # for a filter that admits every log, so the block is fetched again for every log within the
@@ -1011,7 +1043,7 @@ defmodule Lasso.RPC.LogEvidence do
     with {:ok, json} <- read,
          {:verified, header} <- LogProof.verify_header(json),
          true <- LogEvidence.names?(selector, header) do
-      if header.hash == hash, do: :same, else: :other
+      if header.hash == hash, do: :same, else: {:other, header.hash}
     else
       _no_header -> :none
     end
@@ -1043,7 +1075,10 @@ defmodule Lasso.RPC.LogEvidence do
       end
 
     outcomes = for {read, selector, hash} <- reads, do: vouch(read, selector, hash, until_us)
-    if :other in outcomes, do: {:unverified, :sources_disagree}, else: :matched
+
+    if Enum.any?(outcomes, &match?({:other, _hash}, &1)),
+      do: {:unverified, :sources_disagree},
+      else: :matched
   end
 
   defp vouched(verdict, _plan, _channel, _until_us), do: verdict
@@ -1174,7 +1209,7 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   defp budgeted?(config) when is_map(config),
-    do: Map.get(config, :request_budget, Map.get(config, "request_budget")) != nil
+    do: Map.get(config, :request_budget) != nil
 
   defp budgeted?(_config), do: false
 
