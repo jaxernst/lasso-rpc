@@ -5,8 +5,10 @@ defmodule Lasso.Integration.LogEvidenceTest do
   """
   use ExUnit.Case, async: false
 
+  alias Lasso.Core.Support.CircuitBreaker.Snapshot
   alias Lasso.Providers
   alias Lasso.RPC.ChainState
+  alias Lasso.Test.CircuitBreakerHelper
   alias Lasso.Testing.ChainHelper
 
   @moduletag :integration
@@ -176,6 +178,11 @@ defmodule Lasso.Integration.LogEvidenceTest do
     defp hash(%{"header" => %{"hash" => hash}}), do: hash
 
     defp reply(conn, _request, :server_error), do: send_resp(conn, 500, "unavailable")
+
+    defp reply(conn, request, {:refused, code, message}) do
+      error = %{code: code, message: message}
+      send_resp(conn, 200, Jason.encode!(%{jsonrpc: "2.0", id: request["id"], error: error}))
+    end
 
     defp reply(conn, request, {:raw, result}) do
       id = Jason.encode!(request["id"])
@@ -1281,6 +1288,30 @@ defmodule Lasso.Integration.LogEvidenceTest do
            }
   end
 
+  for circuit <- [:half_open, :degraded] do
+    test "evidence reads leave a #{circuit} circuit's next attempt alone", %{chain: chain} do
+      CircuitBreakerHelper.put_cooldown(50)
+
+      add_upstreams(chain, [
+        {"a", expected(), block()},
+        {"b", expected(), block(), %{background_observations: false}}
+      ])
+
+      breaker = {Providers.Catalog.lookup_instance_id("public", chain, "b"), :http}
+      recovering(unquote(circuit), breaker)
+
+      assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+      assert result == expected()
+      assert_verdict(:matched, :same_source)
+
+      assert calls() == %{
+               {"a", "eth_getLogs"} => 1,
+               {"a", "eth_getBlockByNumber"} => 1,
+               {"a", "eth_getBlockReceipts"} => 1
+             }
+    end
+  end
+
   test "every provider omitting a log is an explicit error", %{chain: chain} do
     add_upstreams(chain, [{"a", bad(:omitted), block()}, {"b", bad(:omitted), block()}])
 
@@ -1524,6 +1555,26 @@ defmodule Lasso.Integration.LogEvidenceTest do
              {"a", "eth_getLogs"} => 1,
              {"a", "eth_getBlockByNumber"} => 1,
              {"a", "eth_getBlockReceipts"} => 1
+           }
+  end
+
+  test "a held answer waits on two providers that pruned the block, not on all", %{
+    chain: chain
+  } do
+    pruned = {:refused, 4444, "pruned history unavailable"}
+    others = for name <- ~w(b c d e), do: {name, pruned, block()}
+    add_upstreams(chain, [{"a", bad(:past), block()} | others])
+
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == bad(:past)
+    assert_verdict({:unverified, :beyond_receipts}, :independent)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getLogs"} => 1,
+             {"c", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getBlockReceipts"} => 1
            }
   end
 
@@ -2048,6 +2099,17 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert result == bad(:omitted)
     assert_verdict({:unverified, :span_too_wide}, :none)
     assert calls() == %{{"a", "eth_getLogs"} => 1}
+  end
+
+  defp recovering(:half_open, breaker) do
+    CircuitBreakerHelper.force_open(breaker)
+    CircuitBreakerHelper.assert_circuit_breaker_state(breaker, :half_open)
+  end
+
+  defp recovering(:degraded, breaker) do
+    CircuitBreakerHelper.assert_circuit_breaker_state(breaker, :closed)
+    {:ok, snapshot} = Snapshot.lookup(breaker)
+    Snapshot.put(%{snapshot | control_health: :degraded})
   end
 
   defp assert_verdict(verdict, bases) do

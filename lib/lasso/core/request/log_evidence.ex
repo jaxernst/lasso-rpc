@@ -994,6 +994,7 @@ defmodule Lasso.RPC.LogEvidence do
           [
             captured_selection: capture,
             request_origin: :system,
+            include_half_open: false,
             params: params,
             deadline_us: until_us
           ]

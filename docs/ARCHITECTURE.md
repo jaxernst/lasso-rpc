@@ -820,7 +820,8 @@ header read. One route's reads get at most 2 s together, so a fetch holds its sl
 4 s at worst, and reads still out on the first route are stopped when the fetch moves on. The
 fetch reads the header first, as a system request pinned to its route, outside the request's
 send budget, with the `:log_evidence` observation activity, which reports to the route's breaker
-as neutral and asks for no probe. A verified header counts only for the block the request names,
+as neutral and asks for no probe. It is admitted only through a closed, healthy circuit, so it
+never takes a recovering provider's half-open attempt from a request that could settle it. A verified header counts only for the block the request names,
 by hash or number, and only then is its bloom read. Receipts are read, by the header's hash so
 that they are that block's even if the upstream moves to another at its height, once the header
 shows that any waiting filter's bloom admits the block, unless the node already holds a verified block
@@ -904,7 +905,9 @@ request's pins, deadline and send budget, and exhaustion answers
 block whose logs each one left out. When the request has no head policy and no null recovery, an
 `unconfirmed`, `sources_disagree` or `transaction_hash_mismatch` answer is held, unreleased, and the request's other
 candidates are tried within its pins, deadline and send budget. So is a `malformed_answer`: its
-blocks are proven, but a row the proof cannot read cannot be shown to match them. An answer with
+blocks are proven, but a row the proof cannot read cannot be shown to match them. While an
+answer is held, a history refusal spends one of those sends, so a caller who already has an
+answer does not wait on every provider that pruned the block. An answer with
 rows past the last receipt (`beyond_receipts`) is held too, since one provider can add such a
 row. It gives way only to an alternate that matches the same blocks' evidence, whoever supplied
 that evidence: the rows name the block's hash and the evidence is bound to it, so a matched

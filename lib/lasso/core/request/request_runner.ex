@@ -373,7 +373,7 @@ defmodule Lasso.RPC.RequestRunner do
             {release(state), %{budget_effect: :release}}
           else
             state = record_failure(state, observed, attempt, translation)
-            failure_evidence(state, observed, refused?)
+            failure_evidence(state, observed, refused? and is_nil(state.held_logs))
           end
 
         ordered = Shell.effect(:order_rest, %{walk | ctx: state.walk.ctx})
@@ -615,6 +615,7 @@ defmodule Lasso.RPC.RequestRunner do
   defp fallback_source(walk, true), do: Shell.history_fallback_source(walk)
   defp fallback_source(walk, false), do: Shell.fallback_source(walk)
 
+  # A history refusal spends no send, unless a logs answer is already held for the caller.
   defp failure_evidence(state, _observed, true), do: excluded(state)
 
   defp failure_evidence(%{walk: %{ctx: ctx}} = state, %{ending: ending}, false) do

@@ -180,6 +180,16 @@ defmodule Lasso.Core.Support.CircuitBreaker do
     end
   end
 
+  @doc false
+  @spec admit_closed(breaker_id(), integer()) ::
+          {:ok, AdmissionReceipt.t()} | {:error, rejection_reason()}
+  def admit_closed(id, deadline_us) when is_integer(deadline_us) do
+    case Admission.check(id, deadline_us) do
+      {:exceptional, _snapshot} -> {:error, :half_open_busy}
+      result -> result
+    end
+  end
+
   defp admit_exceptional(snapshot, deadline_us) do
     now_us = System.monotonic_time(:microsecond)
 
