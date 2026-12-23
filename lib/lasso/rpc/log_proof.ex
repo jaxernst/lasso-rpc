@@ -1,0 +1,59 @@
+defmodule Lasso.RPC.LogProof do
+  @moduledoc """
+  Hashes for `LassoCore.LogProof`, which decides everything else.
+
+  Keccak is a native function the core may not call, so this module hashes the header
+  encoding, the receipts trie plan and the filter's bloom values the core hands it, and
+  passes the hashes back. It holds no state and performs no I/O.
+  """
+
+  alias LassoCore.LogProof
+
+  @doc "The header a decoded header proves, with its hash, number, receipts root and bloom."
+  @spec verify_header(term()) :: {:verified, LogProof.header()} | {:unverified, LogProof.reason()}
+  def verify_header(header) do
+    with {:ok, encoded, claim} <- LogProof.header(header),
+         do: LogProof.bind_header(claim, ExKeccak.hash_256(encoded))
+  end
+
+  @doc "The block a decoded header and its decoded receipts prove, ready to cache."
+  @spec verify_block(term(), term()) ::
+          {:verified, LogProof.block()} | {:unverified, LogProof.reason()}
+  def verify_block(header, receipts) do
+    with {:verified, bound} <- verify_header(header),
+         {:ok, plan, logs} <- LogProof.receipts(receipts),
+         do: LogProof.bind_receipts(bound, root(plan), logs, length(receipts))
+  end
+
+  @doc "The root that decoded receipts rebuild, whatever header they claim to belong to."
+  @spec receipts_root(term()) :: {:ok, <<_::256>>} | {:unverified, LogProof.reason()}
+  def receipts_root(receipts) do
+    with {:ok, plan, _logs} <- LogProof.receipts(receipts), do: {:ok, root(plan)}
+  end
+
+  @doc "Whether a verified header's bloom rules the filter out for its block."
+  @spec bloom(LogProof.header(), term()) ::
+          :ruled_out | :possible | {:unverified, LogProof.filter_reason()}
+  def bloom(header, filter) do
+    with {:ok, groups} <- LogProof.bloom_values(filter) do
+      LogProof.bloom(
+        header,
+        Enum.map(groups, fn group -> group |> Map.keys() |> Enum.map(&ExKeccak.hash_256/1) end)
+      )
+    end
+  end
+
+  defp root(plan) do
+    [root] = Enum.reduce(plan, [], &hash_node/2)
+    root
+  end
+
+  defp hash_node(parts, stack) do
+    {children, stack} = Enum.split(stack, Enum.count(parts, &(&1 == :hash)))
+    [ExKeccak.hash_256(IO.iodata_to_binary(fill(parts, Enum.reverse(children)))) | stack]
+  end
+
+  defp fill([:hash | parts], [hash | hashes]), do: [hash | fill(parts, hashes)]
+  defp fill([part | parts], hashes), do: [part | fill(parts, hashes)]
+  defp fill([], []), do: []
+end

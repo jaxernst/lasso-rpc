@@ -150,6 +150,51 @@ defmodule LassoCore.Head do
   def max_age_ms({:some, block_time_ms}), do: max(60_000, 4 * block_time_ms)
   def max_age_ms(:none), do: max_age_ms({:some, @default_block_time_ms})
 
+  @typedoc "The last head an upstream fed with when it was first seen, and its check status."
+  @type identity ::
+          {{integer(), integer()} | nil, :clear | {:asking, integer()} | :answered}
+
+  @doc """
+  Whether a head asks for a chain identity check, and the upstream's next `identity`. A head asks
+  when it is more than an hour of blocks above the upstream's last head, credited with the blocks
+  made since that head was first seen, or, until a check answers, above every fresh peer head.
+  While asking, the last head stays the one from before the jump and each far head asks again,
+  until a verdict from a probe captured after the first ask (`verdict_sequence` is the latest
+  verdict's sequence, 0 for none). An answered upstream is compared with its peers again once a
+  head is no higher than one of theirs.
+  """
+  @spec identity_check(
+          integer(),
+          integer(),
+          [integer()],
+          identity(),
+          integer(),
+          integer(),
+          pos_integer()
+        ) :: {:ask | :quiet, identity()}
+  def identity_check(height, now_ms, peers, {last, status}, verdict_sequence, sequence, block_ms) do
+    hour = div(3_600_000, block_ms)
+    seen = if match?({^height, _}, last), do: last, else: {height, now_ms}
+
+    above_last? =
+      match?({h, at} when height - div(max(now_ms - at, 0), block_ms) > h + hour, last)
+
+    above_peers? = peers != [] and :lists.all(fn peer -> height > peer + hour end, peers)
+
+    next =
+      cond do
+        match?({:asking, since} when since < verdict_sequence, status) -> :answered
+        above_last? or (above_peers? and status != :answered) -> asking(status, sequence)
+        status == :answered and not :lists.any(&(height <= &1), peers) -> :answered
+        true -> :clear
+      end
+
+    if match?({:asking, _}, next), do: {:ask, {last, next}}, else: {:quiet, {seen, next}}
+  end
+
+  defp asking({:asking, _sequence} = status, _new), do: status
+  defp asking(_status, sequence), do: {:asking, sequence}
+
   @doc """
   The height selection prefers: a recovered height above the floor, or above nothing when no
   floor is held. A recovered height never changes admission.
