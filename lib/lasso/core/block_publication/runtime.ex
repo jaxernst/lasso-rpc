@@ -184,9 +184,9 @@ defmodule Lasso.BlockPublication.Runtime do
     end
   end
 
-  # Profile edits commit journal changes inside their own transactions and
-  # broadcast only after commit, so reconcile reads committed state.
-  def handle_info({:profile_change, _change}, state),
+  # A fleet push is broadcast after its profiles are installed, so the
+  # reconciliation it wakes reads the new configuration.
+  def handle_info({:fleet_updated, _view}, state),
     do: handle_info(:publication_changed, state)
 
   def handle_info({:publication_committed, key, publication}, state) do
@@ -255,6 +255,8 @@ defmodule Lasso.BlockPublication.Runtime do
       else: {:noreply, finish_task(state, ref)}
   end
 
+  def handle_info(_message, state), do: {:noreply, state}
+
   defp reconcile_delay(%{snapshots: snapshots} = state) when map_size(snapshots) == 0,
     do: state.reconcile_interval
 
@@ -303,7 +305,8 @@ defmodule Lasso.BlockPublication.Runtime do
         chain_id <- ConfigStore.list_chains_for_profile(profile),
         {:ok, %{head_policy: "global"} = chain} <- [ConfigStore.get_chain(profile, chain_id)],
         not Gate.managed?({profile, chain_id}) do
-      state.journal.ensure({profile, chain_id}, state.members, max_age(chain.block_time_ms))
+      key = {profile, chain_id}
+      notify_commit(key, state.journal.ensure(key, state.members, max_age(chain.block_time_ms)))
     end
   end
 

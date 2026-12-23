@@ -433,6 +433,59 @@ defmodule Lasso.BlockPublication.ClusterTest do
     end)
   end
 
+  test "fleet pushes wake the runtime and a scope created during an inventory is read once it ends" do
+    [a, b] = nodes = LocalPeers.start(2, "wake", peer_env())
+    key = {"wake-" <> Ecto.UUID.generate(), 1}
+    {profile, _} = key
+
+    on_exit(fn ->
+      Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
+        Repo.delete_all(from(p in BlockPublicationJournal, where: p.profile == ^profile))
+      end)
+    end)
+
+    for {node, member} <- Enum.zip(nodes, ["a", "b"]),
+        do: assert(:ok == :erpc.call(node, Peer, :configure, [member, ["a", "b"], key]))
+
+    runtime = :erpc.call(a, Process, :whereis, [Lasso.BlockPublication.Runtime])
+
+    for _ <- 1..5 do
+      :erpc.call(a, Phoenix.PubSub, :local_broadcast, [
+        Lasso.PubSub,
+        Lasso.Topics.config_profile_changes(),
+        {:fleet_updated, :erpc.call(a, Lasso.Fleet.SystemView, :current, [])}
+      ])
+    end
+
+    assert %{} = :erpc.call(a, :sys, :get_state, [Lasso.BlockPublication.Runtime])
+    assert :erpc.call(a, Process, :whereis, [Lasso.BlockPublication.Runtime]) == runtime
+
+    # b manages no scope, so only an announcement read at once, not its 60 s idle
+    # inventory, can install the scope within the deadline below.
+    :erpc.call(b, Peer, :block_changes, [self()])
+    :erpc.call(b, :erlang, :send, [Lasso.BlockPublication.Runtime, :reconcile])
+    assert_receive {:journal_changes_waiting, ^b, read_worker, {:ok, _}}, 2_000
+
+    try do
+      Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
+        assert {:ok, _} = BlockPublicationJournal.ensure(key, ["a", "b"], 60_000)
+      end)
+
+      :erpc.call(b, :erlang, :send, [Lasso.BlockPublication.Runtime, :publication_changed])
+    after
+      :erpc.call(b, Peer, :block_changes, [nil])
+      send(read_worker, :continue)
+    end
+
+    eventually(
+      fn ->
+        state = :erpc.call(b, :sys, :get_state, [Lasso.BlockPublication.Runtime])
+        Map.has_key?(state.snapshots, key)
+      end,
+      10
+    )
+  end
+
   defp flush_commands(key) do
     receive do
       {:journal_command, _, ^key, _} -> flush_commands(key)
