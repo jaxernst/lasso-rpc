@@ -81,6 +81,7 @@ class SourceCiTest(unittest.TestCase):
         self.addCleanup(patch.stopall)
         patch.dict(os.environ, {"GITHUB_REPOSITORY": "jaxernst/lasso-rpc"}).start()
         self.branch = "main"
+        self.event = "push"
         patch.object(release, "api", side_effect=self.answer).start()
 
     def answer(self, path):
@@ -90,7 +91,7 @@ class SourceCiTest(unittest.TestCase):
             return {"sha": self.sha}
         if "/contents/mix.exs" in path:
             return {"content": base64.b64encode(b'version: "0.15.1",').decode()}
-        run = {"head_sha": self.sha, "event": "push", "head_branch": self.branch, "conclusion": "success"}
+        run = {"head_sha": self.sha, "event": self.event, "head_branch": self.branch, "conclusion": "success"}
         return {"workflow_runs": [run]}
 
     def test_main_and_the_matching_release_branch_are_accepted(self):
@@ -99,10 +100,15 @@ class SourceCiTest(unittest.TestCase):
             self.assertEqual(release.identity("v0.15.1")["revision"], self.sha)
 
     def test_another_release_branch_or_a_feature_branch_is_refused(self):
-        for branch in ["release/v0.14.x", "release/anything", "feature/wide-logs"]:
+        for branch in ["release/v0.14.x", "release/anything", "feature/wide-logs", "v0.15.1"]:
             self.branch = branch
             with self.assertRaisesRegex(ValueError, "push to main or release/v0.15.x"):
                 release.identity("v0.15.1")
+
+    def test_a_pull_request_run_on_the_release_branch_is_refused(self):
+        self.branch, self.event = "release/v0.15.x", "pull_request"
+        with self.assertRaisesRegex(ValueError, "push to main or release/v0.15.x"):
+            release.identity("v0.15.1")
 
 
 if __name__ == "__main__":
