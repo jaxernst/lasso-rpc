@@ -261,6 +261,27 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert_released(context)
     end
 
+    test "is judged on the head the short side had when its attempt was sent",
+         %{chain: chain} = context do
+      quiet = %{background_observations: false}
+      short = rows([@from, @from + 4])
+      add_upstreams(chain, [{"a", {:slow, 400, short}, quiet}, {"b", rows(), quiet}])
+      put_heights(chain, [{"a", @to - 1}, {"b", @to + 5}])
+
+      spawn(fn ->
+        Process.sleep(200)
+        put_heights(chain, [{"a", @to + 1}])
+      end)
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain)
+      assert result == short
+
+      assert %{"status" => "not_compared", "reason" => "behind", "not_compared_from" => @to} =
+               meta["log_check"]["comparison"]
+
+      assert_released(context)
+    end
+
     test "is an error when the short side's lower head is stale", %{chain: chain} = context do
       quiet = %{background_observations: false}
       short = rows([@from, @from + 4])

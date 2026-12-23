@@ -323,7 +323,9 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp send_attempt(state, id, binding, lease) do
     %{walk: walk} = state = state |> watch() |> start_evidence()
+    head = state.quorum && LogQuorum.sent_head(walk.ctx.chain_id, walk.channel)
     {observed, report, walk} = dispatch(walk, lease)
+    report = Map.put(report, :sent_head, head)
     ctx = RequestContext.runner_report(walk.ctx, observed.certainty, report.refused_vendor_groups)
 
     ctx =
@@ -434,7 +436,7 @@ defmodule Lasso.RPC.RequestRunner do
       walk = Shell.effect({:release_answer, :qualified, :caller_abandoned}, state.walk)
       step(%{state | walk: walk}, {:abort, :caller_gone})
     else
-      facts = state.quorum && LogQuorum.facts(walk.attempt, walk.ctx)
+      facts = state.quorum && LogQuorum.facts(walk.attempt, Map.get(report, :sent_head))
       state = if state.quorum, do: put_in(state.quorum.lane, id), else: state
 
       result =
@@ -1244,7 +1246,7 @@ defmodule Lasso.RPC.RequestRunner do
       report.disposition == :ok ->
         state = record(state, observed, %{outcome: :success, category: nil, code: nil})
         state = %{state | attempts: Map.put(state.attempts, id, peer_walk.attempt)}
-        facts = LogQuorum.facts(peer_walk.attempt, walk.ctx)
+        facts = LogQuorum.facts(peer_walk.attempt, peer.sent_head)
         step(state, {:result, id, {:ok, observed.route, facts}})
 
       Ending.authoritative_not_dispatched?(observed.ending) ->

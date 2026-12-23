@@ -120,8 +120,9 @@ defmodule Lasso.RPC.ChainState do
     BlockCache.get_latest_block(chain_id)
   end
 
-  @doc "A provider's block height, only while its observation is fresh."
-  @spec fresh_provider_height(pos_integer(), String.t()) :: {:ok, integer()} | {:error, term()}
+  @doc "A provider's block height and observation time, only while that observation is fresh."
+  @spec fresh_provider_height(pos_integer(), String.t()) ::
+          {:ok, integer(), integer()} | {:error, term()}
   def fresh_provider_height(chain_id, provider_id) when is_integer(chain_id) and chain_id > 0,
     do: BlockSyncRegistry.get_fresh_height(chain_id, provider_id)
 

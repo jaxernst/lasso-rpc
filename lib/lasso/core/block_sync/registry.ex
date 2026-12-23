@@ -225,12 +225,16 @@ defmodule Lasso.BlockSync.Registry do
     end
   end
 
-  @doc "A provider's stored height while its observation is within its own freshness window."
-  @spec get_fresh_height(pos_integer(), String.t()) :: {:ok, integer()} | {:error, :not_fresh}
+  @doc """
+  A provider's stored height and its observation time, while that observation is within its own
+  freshness window.
+  """
+  @spec get_fresh_height(pos_integer(), String.t()) ::
+          {:ok, integer(), integer()} | {:error, :not_fresh}
   def get_fresh_height(chain_id, provider_id) do
     with {:ok, {height, timestamp, _source, metadata}} <- get_height(chain_id, provider_id),
          true <- observation_fresh?(timestamp, metadata, nil, System.system_time(:millisecond)) do
-      {:ok, height}
+      {:ok, height, timestamp}
     else
       _stale_or_unknown -> {:error, :not_fresh}
     end

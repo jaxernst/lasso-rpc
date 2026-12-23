@@ -570,6 +570,7 @@ defmodule Lasso.RPC.LogQuorum do
   # ordinary requests.
   defp spawn_peer(%{ctx: ctx} = peer, lease) do
     peer = %{peer | ctx: half_share(ctx)}
+    head = sent_head(ctx.chain_id, peer.channel)
     owner = self()
     ref = make_ref()
 
@@ -587,7 +588,7 @@ defmodule Lasso.RPC.LogQuorum do
         end)
       end)
 
-    %{pid: pid, monitor: monitor, ref: ref, walk: peer, lease: lease}
+    %{pid: pid, monitor: monitor, ref: ref, walk: peer, lease: lease, sent_head: head}
   end
 
   defp half_share(%{prepared_request: %PreparedRequest{} = prepared} = ctx),
@@ -642,34 +643,39 @@ defmodule Lasso.RPC.LogQuorum do
   def lose_peer(%{lease: lease}), do: ProviderCapacity.release(lease)
 
   @doc """
-  What the Engine settles an accepted answer on: the block digests of an answer that matched
-  its filter, read again from its bytes, its operator and the provider's tracked head while it
-  is fresh. An
-  answer over `:log_quorum_max_bytes` carries no digests, so it reads as unreadable.
+  The answering instance's tracked head and that observation's time, taken as its attempt is
+  sent and only while the observation is fresh then, or `nil`.
   """
-  @spec facts(map(), RequestContext.t()) :: map()
-  def facts(%{decision: {:ok, %Success{} = success}, channel: %Channel{} = channel}, ctx) do
+  @spec sent_head(pos_integer(), Channel.t() | nil) :: {integer(), integer()} | nil
+  def sent_head(chain_id, %Channel{instance_id: instance}) when is_binary(instance) do
+    case ChainState.fresh_provider_height(chain_id, instance) do
+      {:ok, height, at} -> {height, at}
+      _stale_or_unknown -> nil
+    end
+  end
+
+  def sent_head(_chain_id, _channel), do: nil
+
+  @doc """
+  What the Engine settles an accepted answer on: the block digests of an answer that matched
+  its filter, from the transport's read or read again from its bytes, its operator and the head
+  its instance was tracked at when the attempt was sent. An answer without transport digests
+  and over `:lasso, :log_quorum_max_bytes` carries none, so it reads as unreadable.
+  """
+  @spec facts(map(), {integer(), integer()} | nil) :: map()
+  def facts(%{decision: {:ok, %Success{} = success}, channel: %Channel{} = channel}, sent_head) do
     check =
       if is_list(success.log_blocks) or
            (is_binary(success.raw_bytes) and not large?(success.raw_bytes)),
          do: {:matched, blocks(success)},
          else: :unchecked
 
-    facts = %{operator: operator(channel), head: tracked(ctx.chain_id, channel)}
+    head = with {height, _at} <- sent_head, do: height
+    facts = %{operator: operator(channel), head: head}
     if check == {:matched, :unreadable}, do: facts, else: Map.put(facts, :log_check, check)
   end
 
-  def facts(_attempt, _ctx), do: %{}
-
-  # Only a fresh head for the instance that answered counts as evidence of its lag.
-  defp tracked(chain_id, %Channel{instance_id: instance}) when is_binary(instance) do
-    case ChainState.fresh_provider_height(chain_id, instance) do
-      {:ok, height} -> height
-      _stale_or_unknown -> nil
-    end
-  end
-
-  defp tracked(_chain_id, _channel), do: nil
+  def facts(_attempt, _sent_head), do: %{}
 
   @doc "The error a request returns when two operators' answers differ and no proof settles it."
   @spec dispute_error() :: Lasso.JSONRPC.Error.t()
