@@ -324,6 +324,10 @@ defmodule LassoCore.Classify do
     "does not support",
     # A gateway's -32611 for a method its request filter blocks
     "rejected due to request filter settings",
+    # A disabled method or namespace under -32600, and a node that runs only built-in tracers
+    :method_not_allowed,
+    :namespace_disabled,
+    "custom tracers are not allowed",
     # Parameter range limits (provider-specific)
     "unsupported parameter range",
     "unsupported param range",
@@ -351,9 +355,11 @@ defmodule LassoCore.Classify do
   @block_span_patterns for {pattern, :block_span} <- @capability_violation_patterns,
                            do: pattern
 
-  # Affirmative plan restrictions may override Invalid Request. A tier name or
+  # Affirmative plan or method restrictions may override Invalid Request. A tier name or
   # upgrade phrase alone is insufficient: either can appear in a quoted input.
   @plan_restriction_patterns [
+    :method_not_allowed,
+    :namespace_disabled,
     "you can make eth_getlogs requests with up to",
     "free tier max block range is",
     "free tier maximum block range is",
@@ -925,6 +931,12 @@ defmodule LassoCore.Classify do
 
   defp pattern_matches?(message, :ranges_over),
     do: Regex.match?(~r/\branges over [0-9]+ blocks are not supported\b/, message)
+
+  defp pattern_matches?(message, :method_not_allowed),
+    do: Regex.match?(~r/\bmethod [a-z][a-z0-9]*_\w+ not allowed\b/, message)
+
+  defp pattern_matches?(message, :namespace_disabled),
+    do: Regex.match?(~r/\bis found (?:but the|in) namespace\b/, message)
 
   defp pattern_matches?(message, pattern), do: String.contains?(message, pattern)
 
