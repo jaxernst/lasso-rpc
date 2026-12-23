@@ -117,13 +117,24 @@ defmodule Lasso.Core.Transport.UpstreamAdmission do
     %{config: config, identity: identity, counters: counters}
   end
 
+  @doc """
+  Spends one send from the bucket. With `share: :half` the send is refused unless at least half
+  the burst stays for other sends, decided in the same atomic step as the debit, so concurrent
+  sends cannot all pass a reading of the same schedule.
+  """
   # No-budget admission performs no clock read, lookup, or atomic operation.
-  @spec admit_budget(budget() | nil, :http | :ws) ::
+  @spec admit_budget(budget() | nil, :http | :ws, :all | :half) ::
           :ok | {:error, {:upstream_request_budget_exhausted, pos_integer()}}
-  def admit_budget(nil, _transport), do: :ok
+  def admit_budget(bucket, transport, share \\ :all)
+  def admit_budget(nil, _transport, _share), do: :ok
 
-  def admit_budget(bucket, transport) do
-    result = debit_budget(bucket)
+  def admit_budget(bucket, transport, share) do
+    result =
+      debit_budget(
+        bucket,
+        if(share == :half, do: div(bucket.config.burst, 2), else: bucket.config.burst)
+      )
+
     event = if result == :ok, do: :accepted, else: :rejected
     :atomics.add(bucket.counters, if(result == :ok, do: 2, else: 3), 1)
 
@@ -162,20 +173,20 @@ defmodule Lasso.Core.Transport.UpstreamAdmission do
   # The bucket is a virtual schedule: it holds when the next token is due, which is continuous
   # refill capped at `burst` with a send admitted once a whole token has accrued. A send moves
   # the schedule one interval later and is refused when that would run more than `burst`
-  # intervals ahead.
-  defp debit_budget(bucket) do
+  # intervals ahead, or more than `limit` intervals for a send that leaves part of the burst.
+  defp debit_budget(bucket, limit) do
     now = System.monotonic_time(:microsecond)
     previous = :atomics.get(bucket.counters, 1)
     interval = ceil(1_000_000 / bucket.config.requests_per_second)
     next = max(previous, now) + interval
-    excess = next - now - bucket.config.burst * interval
+    excess = next - now - limit * interval
 
     if excess > 0 do
       {:error, {:upstream_request_budget_exhausted, div(excess + 999, 1_000)}}
     else
       case :atomics.compare_exchange(bucket.counters, 1, previous, next) do
         :ok -> :ok
-        _changed -> debit_budget(bucket)
+        _changed -> debit_budget(bucket, limit)
       end
     end
   end

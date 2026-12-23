@@ -497,6 +497,23 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     assert_released(context)
   end
 
+  test "concurrent comparisons spend at most half a budgeted peer's burst",
+       %{chain: chain} = context do
+    quiet = %{background_observations: false}
+    budget = Map.put(quiet, :request_budget, %{requests_per_second: 1 / 86_400, burst: 4})
+    add_upstreams(chain, [{"a", {:slow, 100, rows()}, quiet}, {"b", rows(), budget}])
+
+    replies =
+      1..8
+      |> Enum.map(fn _ -> Task.async(fn -> Jason.decode!(get_logs(chain))["result"] end) end)
+      |> Task.await_many(5_000)
+
+    assert Enum.all?(replies, &(&1 == rows()))
+    assert %{"a" => 8} = calls = calls()
+    assert Map.get(calls, "b", 0) <= 2
+    assert_released(context, :any)
+  end
+
   describe "the lane" do
     test "that fails over is compared on the provider that answered",
          %{chain: chain} = context do

@@ -80,7 +80,7 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
   @impl true
   def request_prepared(
         %{url: url} = provider,
-        %PreparedRequest{encoded: encoded, method: method},
+        %PreparedRequest{encoded: encoded, method: method, budget_share: share},
         opts
       ) do
     timeout_ms = Keyword.get(opts, :timeout, 30_000)
@@ -88,7 +88,9 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
     finch_name = Keyword.get(opts, :finch_name, Lasso.Finch)
     context = Keyword.get(opts, :attempt_dispatch)
 
-    opts = Keyword.put(opts, :method_class, ExecutionEnvelope.classify(method))
+    opts =
+      Keyword.merge(opts, method_class: ExecutionEnvelope.classify(method), budget_share: share)
+
     request_encoded(provider, url, encoded, context, deadline_us, finch_name, opts)
   end
 
@@ -221,7 +223,8 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
              :ok <-
                UpstreamAdmission.admit_budget(
                  Keyword.get(opts, :request_budget),
-                 :http
+                 :http,
+                 Keyword.get(opts, :budget_share, :all)
                ),
              :ok <- DispatchTracker.open_send(context, tracker_token) do
           io_start_us = System.monotonic_time(:microsecond)

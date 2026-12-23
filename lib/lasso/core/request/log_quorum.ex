@@ -566,7 +566,10 @@ defmodule Lasso.RPC.LogQuorum do
     end
   end
 
+  # The peer's send spends from its provider's budget only while half the burst stays for
+  # ordinary requests.
   defp spawn_peer(%{ctx: ctx} = peer, lease) do
+    peer = %{peer | ctx: half_share(ctx)}
     owner = self()
     ref = make_ref()
 
@@ -586,6 +589,11 @@ defmodule Lasso.RPC.LogQuorum do
 
     %{pid: pid, monitor: monitor, ref: ref, walk: peer, lease: lease}
   end
+
+  defp half_share(%{prepared_request: %PreparedRequest{} = prepared} = ctx),
+    do: %{ctx | prepared_request: %{prepared | budget_share: :half}}
+
+  defp half_share(ctx), do: ctx
 
   @doc """
   Settles a peer's outcome in the request process as a client attempt: its breaker,
@@ -741,7 +749,8 @@ defmodule Lasso.RPC.LogQuorum do
     }
 
   # A declared request budget keeps a provider out of observation. A request's own comparison
-  # may spend one of its calls when that leaves at least half its burst for ordinary requests.
+  # may spend one of its calls when that leaves at least half its burst for ordinary requests;
+  # this reading picks the candidate, and the debit itself enforces the floor.
   defp budget(%Channel{template_provider_config: config} = channel, mode) when is_map(config) do
     bucket = bucket(channel)
 
