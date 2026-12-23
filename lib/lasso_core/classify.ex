@@ -165,6 +165,10 @@ defmodule LassoCore.Classify do
   # Erigon rpc/jsonrpc/eth_receipts.go, v3.1 to v3.3.
   @pruned_old_data ~r/\Aold data not available due to pruning\z/
 
+  # A node behind the requested block that names both heights. The latest block it names must be
+  # lower than the requested one.
+  @beyond_node_latest ~r/\A\s*block (\d{1,20}) is beyond the latest block (\d{1,20}) of this node, retry later\.?\s*\z/
+
   @definitive_rate_limit_patterns [
     "chain is not available on free plan"
   ]
@@ -270,7 +274,8 @@ defmodule LassoCore.Classify do
     "unsupported block number",
     "block range extends beyond current head block",
     # A gateway's code 1 when no upstream behind it has reached the block
-    :upstream_height_below
+    :upstream_height_below,
+    :beyond_node_latest
   ]
 
   @capability_violation_patterns [
@@ -957,6 +962,13 @@ defmodule LassoCore.Classify do
 
   defp pattern_matches?(message, :upstream_height_below),
     do: Regex.match?(~r/\bupstream height \d+ is less than \d+/, message)
+
+  defp pattern_matches?(message, :beyond_node_latest) do
+    case Regex.run(@beyond_node_latest, message, capture: :all_but_first) do
+      [requested, latest] -> String.to_integer(requested) > String.to_integer(latest)
+      _no_match -> false
+    end
+  end
 
   defp pattern_matches?(message, :upstream_lower_bound_above),
     do: Regex.match?(~r/\bupstream lower height \d+ of type [a-z]+ is greater than \d+/, message)

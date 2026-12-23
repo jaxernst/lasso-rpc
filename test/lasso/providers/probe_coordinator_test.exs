@@ -114,7 +114,7 @@ defmodule Lasso.Providers.ProbeCoordinatorTest do
   end
 
   describe "chain identity probes" do
-    test "rejects a readable wrong chain ID without restoring HTTP or changing WS eligibility" do
+    test "rejects a readable wrong chain ID on both transports without restoring HTTP" do
       assert_probe_identity("0x61", :degraded, {:error, :chain_identity_rejected})
     end
 
@@ -578,8 +578,7 @@ defmodule Lasso.Providers.ProbeCoordinatorTest do
 
     assert Lasso.Providers.ChainIdentity.check(instance_id, :http) == expected_identity
 
-    assert Lasso.Providers.ChainIdentity.check(instance_id, :ws) ==
-             :ok
+    assert Lasso.Providers.ChainIdentity.check(instance_id, :ws) == expected_identity
 
     assert CandidateListing.list_candidates(@profile, @chain, %{protocol: :http}) == []
 
