@@ -793,15 +793,22 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
+  @doc "Sends the activated attempt, then settles its outcome."
+  def send_candidate(walk), do: settle_attempt(run_attempt(walk), walk)
+
+  @doc "Runs the activated attempt's transport under its owner and returns the outcome."
+  def run_attempt(%{channel: channel, ctx: ctx, attempt: {timeout_ms, _}} = walk),
+    do: run_owned_attempt(channel, ctx, walk, timeout_ms)
+
   @doc """
-  Sends the activated attempt and reports its outcome to the breaker, projections and
-  knowledge. An attempt whose projected breaker effect is a failure and that timed out or
-  ran into its deadline asks for a probe.
+  Reports an attempt's outcome to the breaker, projections and knowledge. An attempt whose
+  projected breaker effect is a failure and that timed out or ran into its deadline asks for
+  a probe.
   """
-  def send_candidate(
-        %{channel: channel, ctx: ctx, attempt: {timeout_ms, knowledge_dispatch}} = walk
+  def settle_attempt(
+        outcome,
+        %{channel: channel, ctx: ctx, attempt: {_timeout_ms, knowledge_dispatch}} = walk
       ) do
-    outcome = run_owned_attempt(channel, ctx, walk, timeout_ms)
     {:attempted, observed} = observe_attempt(outcome, channel, ctx)
     observed = breaker_neutral(observed, ctx)
     attempt = new_attempt(outcome, channel, knowledge_dispatch)
