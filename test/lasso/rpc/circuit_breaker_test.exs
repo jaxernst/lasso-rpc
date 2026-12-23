@@ -258,7 +258,7 @@ defmodule Lasso.RPC.CircuitBreakerTest do
       assert CircuitBreaker.get_state(id).state == :closed
     end
 
-    test "shared mode reopens a half-open circuit whose half-open attempt times out" do
+    test "shared mode keeps a circuit half-open when its half-open attempt times out" do
       alias Lasso.JSONRPC.Error, as: JError
 
       id = {"cb_shared_trial_timeout", :http}
@@ -281,45 +281,22 @@ defmodule Lasso.RPC.CircuitBreakerTest do
         JError.new(-32_007, "Request timeout",
           category: :timeout,
           retriable?: true,
-          breaker_penalty?: false
+          breaker_penalty?: true
         )
 
       assert {:executed, {:error, _}} = CircuitBreaker.call(id, fn -> {:error, server_error} end)
       Process.sleep(100)
       assert CircuitBreaker.get_state(id).state == :half_open
 
-      assert {:executed, {:error, _}} = CircuitBreaker.call(id, fn -> {:error, timeout_error} end)
-      assert CircuitBreaker.get_state(id).state == :open
-      assert {:rejected, :circuit_open} = CircuitBreaker.call(id, fn -> {:ok, :ok} end)
-    end
+      for _ <- 1..5 do
+        assert {:executed, {:error, _}} =
+                 CircuitBreaker.call(id, fn -> {:error, timeout_error} end)
 
-    test "shared mode leaves a half-open circuit alone on a timeout reported without a lease" do
-      alias Lasso.JSONRPC.Error, as: JError
+        assert %{state: :half_open, failure_count: 1} = CircuitBreaker.get_state(id)
+      end
 
-      id = {"cb_shared_unleased_timeout", :http}
-
-      {:ok, _pid} =
-        CircuitBreaker.start_link(
-          {id,
-           %{
-             shared_mode: true,
-             failure_threshold: 1,
-             recovery_timeout: 60,
-             category_thresholds: %{server_error: 1}
-           }}
-        )
-
-      server_error =
-        JError.new(-32_000, "Upstream server error", category: :server_error, retriable?: true)
-
-      timeout_error =
-        JError.new(-32_007, "Request timeout", category: :timeout, retriable?: true)
-
-      assert {:executed, {:error, _}} = CircuitBreaker.call(id, fn -> {:error, server_error} end)
-      Process.sleep(100)
-      assert CircuitBreaker.get_state(id).state == :half_open
-
-      assert {:ok, :half_open} = CircuitBreaker.record_failure_sync(id, timeout_error)
+      assert {:executed, {:ok, :ok}} = CircuitBreaker.call(id, fn -> {:ok, :ok} end)
+      assert CircuitBreaker.get_state(id).state == :closed
     end
 
     test "a bounded timeout report leaves half-open alone; a bounded network error reopens" do

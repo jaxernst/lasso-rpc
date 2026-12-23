@@ -795,7 +795,8 @@ defmodule Lasso.RPC.RequestPipeline do
 
   @doc """
   Sends the activated attempt and reports its outcome to the breaker, projections and
-  knowledge. A failure the breaker counts after a timeout or deadline asks for a probe.
+  knowledge. An attempt whose projected breaker effect is a failure and that timed out or
+  ran into its deadline asks for a probe.
   """
   def send_candidate(
         %{channel: channel, ctx: ctx, attempt: {timeout_ms, knowledge_dispatch}} = walk

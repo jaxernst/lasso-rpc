@@ -700,6 +700,7 @@ chains:
     # None of these endpoints served state at genesis, so none is archival.
     providers:
       # Served state 10,000 blocks behind the head; 100,000 blocks back needs a token.
+      # The only BSC endpoint here that answers `eth_getLogs`.
       - id: "bsc_publicnode"
         name: "PublicNode BNB Smart Chain"
         priority: 2
@@ -707,7 +708,7 @@ chains:
         ws_url: "wss://bsc-rpc.publicnode.com"
         subscribe_new_heads: true
         capabilities:
-          unsupported_categories: [debug, trace, txpool, filters]
+          unsupported_categories: [debug, trace, txpool]
           limits:
             history_from: {age: 10000}
             max_block_range: 496
