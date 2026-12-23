@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Wide log reads on Base work again.** In 0.15.0 no endpoint in the shipped public profile accepted an `eth_getLogs` range over 976 blocks on Base, about three minutes, so Lasso refused it with `log_range_too_large`. PublicNode now serves them, and so does Tenderly up to 10,000 blocks.
 - **Free endpoints' log limits.** Several shipped endpoints now accept much narrower `eth_getLogs` ranges than their settings said, so a wide read spent a call on a refusal before moving on. dRPC goes to 100 blocks on Ethereum, Arbitrum and three testnets (was 10,000), Nodies to 50 (was 500, or unset on Arbitrum) and Sentio to 100 (was 256). PublicNode now serves `eth_getLogs` on Ethereum, Base, Optimism and Unichain, and Flashbots on Ethereum, where the shipped profile had logs switched off. The Chainstack example follows for dRPC and PublicNode.
 
+### Removed
+
+- `ethereum_llamarpc`, `robinhood_globalstake` and `arbitrum_tenderly` are no longer in the shipped public profile. The first two stopped answering, and the third now asks for an access key.
+
 ## [0.15.0] - 2026-12-23
 
 ### Upgrade notes

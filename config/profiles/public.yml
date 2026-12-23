@@ -102,15 +102,6 @@ chains:
             history_from: {age: 128}
             max_block_range: 10000
 
-      - id: "ethereum_llamarpc"
-        name: "LlamaRPC Ethereum"
-        priority: 5
-        url: "https://eth.llamarpc.com"
-        capabilities:
-          limits:
-            history_from: {age: 128}
-            max_block_range: 1000
-
       - id: "ethereum_blockpi"
         name: "BlockPI Ethereum"
         priority: 7
@@ -308,15 +299,6 @@ chains:
 
     # both qualification passes; false marks endpoints with pruned history.
     providers:
-      - id: "robinhood_globalstake"
-        name: "GlobalStake Robinhood"
-        priority: 2
-        url: "https://rpc-robinhood.globalstake.io"
-        capabilities:
-          limits:
-            history_from: {age: 128}
-            max_block_range: 4096
-
       - id: "robinhood_drpc"
         name: "dRPC Robinhood"
         priority: 3
@@ -431,15 +413,6 @@ chains:
             history_from: {age: 6000}
           unsupported_categories: [debug, trace, txpool, filters]
           unsupported_methods: ["eth_protocolVersion"]
-
-      - id: "arbitrum_tenderly"
-        name: "Tenderly Arbitrum"
-        priority: 6
-        url: "https://arbitrum.gateway.tenderly.co"
-        subscribe_new_heads: false
-        capabilities:
-          limits:
-            history_from: {age: 6000}
 
       - id: "arbitrum_nodies"
         name: "Nodies Arbitrum"

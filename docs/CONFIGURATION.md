@@ -67,7 +67,7 @@ chains:
       size: xl
 
     providers:
-      - id: "ethereum_llamarpc"
+      - id: "ethereum_drpc"
         # ...
 ```
 
@@ -313,15 +313,15 @@ Each provider is an entry in a chain's `providers` list.
 
 ```yaml
 providers:
-  - id: "ethereum_llamarpc"
-    name: "LlamaRPC Ethereum"
+  - id: "ethereum_drpc"
+    name: "dRPC Ethereum"
     priority: 2
-    url: "https://eth.llamarpc.com"
-    ws_url: "wss://eth.llamarpc.com"
+    url: "https://eth.drpc.org"
+    ws_url: "wss://eth.drpc.org"
     subscribe_new_heads: true
     capabilities:
       limits:
-        max_block_range: 1000
+        max_block_range: 100
 ```
 
 | Field | Type | Required | Description |

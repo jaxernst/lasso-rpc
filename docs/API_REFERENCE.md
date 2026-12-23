@@ -202,7 +202,7 @@ Response body includes a `lasso_meta` field:
   "lasso_meta": {
     "request_id": "abc-123",
     "strategy": "fastest",
-    "selected_provider": {"id": "ethereum_llamarpc"},
+    "selected_provider": {"id": "ethereum_drpc"},
     "upstream_latency_ms": 45,
     "end_to_end_latency_ms": 48,
     "lasso_overhead_ms": 3,
