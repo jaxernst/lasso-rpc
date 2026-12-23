@@ -423,12 +423,11 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
     if ErrorClassification.provider_health_failure?(category) do
       apply_health_failure(state, reason)
     else
-      if category == :rate_limit do
-        InstanceState.record_rate_limit(
-          state.instance_id,
-          :http,
-          rate_limit_ttl_ms(reason)
-        )
+      # A refusal with no stated wait records no rest: `due?/3` already holds the next poll to
+      # its own interval or to a rest that client reads started, whichever ends later.
+      with true <- category == :rate_limit,
+           ttl_ms when is_integer(ttl_ms) <- rate_limit_ttl_ms(reason) do
+        InstanceState.record_rate_limit(state.instance_id, :http, ttl_ms)
       end
 
       write_health_success(state.instance_id)
@@ -470,15 +469,12 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
         do: Map.get(data, :retry_after_ms) || Map.get(data, "retry_after_ms"),
         else: nil
 
-    ttl_ms = valid_retry_after_ms(retry_after_ms)
+    ttl_ms = if is_integer(retry_after_ms) and retry_after_ms > 0, do: retry_after_ms
 
     if ErrorClassification.quota_exhausted?(error.message),
-      do: max(ttl_ms, @quota_exhaustion_poll_delay_ms),
+      do: max(ttl_ms || 0, @quota_exhaustion_poll_delay_ms),
       else: ttl_ms
   end
-
-  defp valid_retry_after_ms(value) when is_integer(value) and value > 0, do: value
-  defp valid_retry_after_ms(_value), do: 30_000
 
   defp write_health_success(instance_id) do
     :ets.insert(

@@ -116,18 +116,29 @@ defmodule Lasso.RPC.AttemptProjection do
     generation = ConfigStore.route_generation()
     workload = Workload.decode(identity.workload_key)
     delta = control_delta(event)
+    physical_id = instance_id || identity.upstream_instance_id
 
-    # Quota is a physical-instance fact, not replacement-generation learning.
-    # Record it before the generation fence, including a concurrent config flip.
-    if delta.kind == :rate_limit and workload != :unknown and
-         identity.route_generation <= generation do
-      InstanceState.record_rate_limit(
-        instance_id || identity.upstream_instance_id,
-        identity.transport,
-        max(delta.retry_after_ms, 1),
-        identity.circuit_epoch
-      )
-    end
+    # Quota is a physical-instance fact, not replacement-generation learning. The instance
+    # cooldown decides the rest and the route rows copy it. Record it before the generation
+    # fence, including a concurrent config flip.
+    delta =
+      if delta.kind == :rate_limit and workload != :unknown and
+           identity.route_generation <= generation do
+        rest_ms =
+          InstanceState.record_refusal(
+            physical_id,
+            identity.transport,
+            delta.retry_after_ms,
+            identity.circuit_epoch
+          )
+
+        %{delta | retry_after_ms: rest_ms}
+      else
+        delta
+      end
+
+    if delta.kind == :success and Workload.client?(workload),
+      do: InstanceState.reset_rest(physical_id, identity.transport)
 
     cond do
       identity.route_generation != generation ->
@@ -864,7 +875,7 @@ defmodule Lasso.RPC.AttemptProjection do
     do: %{kind: :success, latency_ms: us / 1_000}
 
   defp control_delta(%AttemptTerminal.Response{error_category: :quota} = fact),
-    do: %{kind: :rate_limit, retry_after_ms: fact.retry_after_ms || 30_000}
+    do: %{kind: :rate_limit, retry_after_ms: fact.retry_after_ms}
 
   defp control_delta(%AttemptTerminal.Response{error_category: :provider_failure}),
     do: %{kind: :failure, category: :server_error}
