@@ -12,8 +12,7 @@ defmodule Lasso.RPC.LogQuorum do
   The peer's outcome leaves breakers, probes, rankings and provider knowledge as they were. A
   proof's header and receipts reads are `LogEvidence`'s, with the effects they have for a client's
   own check: a rate limit on one is recorded for its provider. At most `:log_quorum_max`
-  comparisons (default 2) run on a node at once, which leaves half of the node's evidence fetch
-  slots to clients' checks, and an answer over `:log_quorum_max_bytes`
+  comparisons (default 2) run on a node at once, and an answer over `:log_quorum_max_bytes`
   (default 4 MiB) is not compared.
   """
 
