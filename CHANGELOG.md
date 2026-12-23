@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- An upstream reply to a request that spells `jsonrpc`, `id`, `result`, `error` or `method` in another case beside the exact name, such as `Result` beside `result`, is refused as an invalid envelope over HTTP and WebSocket, and the request fails over to another provider. Before, some JSON clients read a different answer than the one Lasso checked.
+
 ## [0.15.0] - 2026-12-23
 
 ### Upgrade notes
