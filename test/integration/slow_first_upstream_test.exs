@@ -63,8 +63,8 @@ defmodule Lasso.Integration.SlowFirstUpstreamTest do
   # The calls each upstream receives, each at the time it arrives, until the answer.
   defp await(started, calls) do
     receive do
-      {:fleet, _, %{fleet: fleet, transport: transport, request: %{"method" => "eth_getBalance"}}} ->
-        await(started, [{fleet, transport, elapsed(started)} | calls])
+      {:fleet, _, %{request: %{"method" => "eth_getBalance"}} = call} ->
+        await(started, [{call.fleet, call.transport, elapsed(started)} | calls])
 
       {:rpc_frame, _, {:text, bytes}} ->
         {bytes, elapsed(started), Enum.reverse(calls)}
