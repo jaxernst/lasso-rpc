@@ -86,7 +86,7 @@ defmodule Lasso.LogsSpanRefusalTest do
     assert [_ | _] = walks
     assert Enum.all?(walks, &(&1 == [node, archive])), inspect(Enum.reverse(walks))
 
-    assert %{"result" => []} = rpc(chain, logs(5, 100))
+    assert %{"result" => []} = rpc(chain, logs(5, @node_span))
     assert drain_calls() == [node]
   end
 
