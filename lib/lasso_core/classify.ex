@@ -585,12 +585,16 @@ defmodule LassoCore.Classify do
       categorize_with_path(code, message, data) == {:capability_violation, :message_pattern}
   end
 
+  @per_second_or_minute ~r/\bper\s+(?:second|minute|sec|min)\b|\/\s*(?:second|minute|sec|min)\b|\b(?:rps|rpm)\b/
+
   @doc """
   Returns true when a response unambiguously reports an exhausted allowance.
 
   Bare throttling messages do not qualify because they should retain the normal
   retry cadence. Windowed limits, depleted credits, HTTP 402, and exhausted
-  plan or quota messages qualify for longer-lived capacity handling.
+  plan or quota messages qualify for longer-lived capacity handling. A limit per
+  second or per minute refills by itself, so its wording qualifies only when it also
+  names a day, a month or a plan.
   """
   @spec quota_exhausted?(map() | integer() | String.t()) :: boolean()
   def quota_exhausted?(402), do: true
@@ -603,7 +607,9 @@ defmodule LassoCore.Classify do
   def quota_exhausted?(message) when is_binary(message) do
     message = message |> bounded_message() |> String.downcase()
 
-    :lists.any(&affirmative_quota_exhaustion?/1, String.split(message, ~r/[.;!]|\bbut\b/))
+    :lists.any(&affirmative_quota_exhaustion?/1, String.split(message, ~r/[.;!]|\bbut\b/)) and
+      (not Regex.match?(@per_second_or_minute, message) or
+         contains_any?(message, ["day", "daily", "month", "plan"]))
   end
 
   def quota_exhausted?(_value), do: false
