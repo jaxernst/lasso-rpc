@@ -1,4 +1,5 @@
 """Publication guards for immutable versions and verified platform identities."""
+import base64
 import json
 import os
 from pathlib import Path
@@ -72,6 +73,36 @@ class PromotionTest(unittest.TestCase):
         release.main()
         self.assertFalse(any(self.meta["image"] + ":v0.3.4" in call.args for call in self.commands.call_args_list))
         self.assertTrue(any(call.args[:3] == ("gh", "release", "upload") for call in self.commands.call_args_list))
+
+
+class SourceCiTest(unittest.TestCase):
+    def setUp(self):
+        self.sha = "b" * 40
+        self.addCleanup(patch.stopall)
+        patch.dict(os.environ, {"GITHUB_REPOSITORY": "jaxernst/lasso-rpc"}).start()
+        self.branch = "main"
+        patch.object(release, "api", side_effect=self.answer).start()
+
+    def answer(self, path):
+        if "/releases/tags/" in path:
+            return {"draft": False, "prerelease": False}
+        if "/commits/" in path:
+            return {"sha": self.sha}
+        if "/contents/mix.exs" in path:
+            return {"content": base64.b64encode(b'version: "0.15.1",').decode()}
+        run = {"head_sha": self.sha, "event": "push", "head_branch": self.branch, "conclusion": "success"}
+        return {"workflow_runs": [run]}
+
+    def test_main_and_the_matching_release_branch_are_accepted(self):
+        for branch in ["main", "release/v0.15.x"]:
+            self.branch = branch
+            self.assertEqual(release.identity("v0.15.1")["revision"], self.sha)
+
+    def test_another_release_branch_or_a_feature_branch_is_refused(self):
+        for branch in ["release/v0.14.x", "release/anything", "feature/wide-logs"]:
+            self.branch = branch
+            with self.assertRaisesRegex(ValueError, "push to main or release/v0.15.x"):
+                release.identity("v0.15.1")
 
 
 if __name__ == "__main__":

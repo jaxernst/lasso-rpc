@@ -104,7 +104,9 @@ gh run list --repo jaxernst/lasso-rpc --workflow publish-container.yml
 The workflow has six stages:
 
 1. **Resolve source:** require a stable published release, a matching application
-   version, and successful main-branch CI at the exact tagged commit.
+   version, and successful CI from a push to `main` at the exact tagged commit. A
+   patch such as v0.15.1 may instead come from `release/v0.15.x`, the one release
+   branch that matches its tag; CI runs on pushes to such branches.
 2. **Build:** native Linux AMD64 and ARM64 runners build the pinned public Git
    source, embedding version/revision labels, BuildKit provenance, and SBOMs.
    Platform images are pushed by digest using the workflow's `GITHUB_TOKEN`.
