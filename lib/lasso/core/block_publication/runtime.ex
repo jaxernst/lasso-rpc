@@ -31,10 +31,7 @@ defmodule Lasso.BlockPublication.Runtime do
   def init(opts) do
     config = Keyword.merge(Application.get_env(:lasso, :block_publication, []), opts)
     members = Keyword.get(config, :members, [])
-    member = config[:member] || Lasso.Cluster.Topology.self_node_id()
-
-    if members != [] and member not in members,
-      do: Logger.error("Block publication member #{member} is not in the configured roster")
+    member = member(config)
 
     state = %{
       members: members,
@@ -49,7 +46,8 @@ defmodule Lasso.BlockPublication.Runtime do
       timer: nil,
       next_probe: %{},
       retired: Gate.retired?(),
-      urgent: false
+      urgent: false,
+      unlisted: MapSet.new()
     }
 
     if members == [] and is_nil(state.journal) do
@@ -284,6 +282,33 @@ defmodule Lasso.BlockPublication.Runtime do
     end
   end
 
+  defp member(config) do
+    case Keyword.get(config, :member) do
+      nil ->
+        Lasso.Cluster.Topology.self_node_id()
+
+      member when is_binary(member) and member != "" ->
+        member
+
+      other ->
+        raise ArgumentError,
+              "block publication member must be a non-empty string, got: #{inspect(other)}"
+    end
+  end
+
+  # A runtime whose member a scope's durable roster lacks can never join it; say so once.
+  defp unlisted(state, key) do
+    if MapSet.member?(state.unlisted, key) do
+      state
+    else
+      Logger.error(
+        "Block publication member #{state.member} is not in the roster of #{inspect(key)} and cannot join it"
+      )
+
+      %{state | unlisted: MapSet.put(state.unlisted, key)}
+    end
+  end
+
   defp progress(state, key, publication) do
     boot = Gate.boot()
     member = state.member
@@ -297,7 +322,7 @@ defmodule Lasso.BlockPublication.Runtime do
         state
 
       not Map.has_key?(publication["members"], member) ->
-        state
+        unlisted(state, key)
 
       publication["members"][member] == nil ->
         floor = HeadPolicy.fence_local(key)

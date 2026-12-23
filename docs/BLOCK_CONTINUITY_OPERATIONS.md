@@ -80,9 +80,10 @@ Unknown or unfenced replacement boots cannot serve protected block choices.
 
 A host can join under a member name other than its node ID with
 `config :lasso, :block_publication, member: "iad"`, for example a region name
-that outlives machine replacement. Run one publishing process per such name. A
-runtime whose member is missing from the member list logs an error and cannot
-join.
+that outlives machine replacement. Run one publishing process per such name.
+Fence and remove commands take this member name, not the node ID. A runtime
+whose member is missing from a scope's durable roster logs an error once for
+that scope and cannot join it.
 
 Run migrations once using the new artifact and the database environment:
 

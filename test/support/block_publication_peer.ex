@@ -135,17 +135,17 @@ defmodule Lasso.Test.BlockPublicationPeer do
   def block_history(keys, owner),
     do: :persistent_term.put({Journal, :blocked_history}, {Map.from_keys(keys, true), owner})
 
-  def configure(member, members, key) do
-    Application.put_env(:lasso, :node_id, member)
-    :persistent_term.put({Lasso.Cluster.Topology, :self_node_id}, member)
+  def configure(member, members, key, node_id \\ nil) do
+    Application.put_env(:lasso, :node_id, node_id || member)
+    :persistent_term.put({Lasso.Cluster.Topology, :self_node_id}, node_id || member)
     set_height(key, 100)
     :ok = Supervisor.terminate_child(Lasso.Supervisor, Lasso.BlockPublication.Supervisor)
 
-    Application.put_env(:lasso, :block_publication,
-      members: members,
-      journal: Journal,
-      probe: __MODULE__,
-      interval_ms: 100
+    Application.put_env(
+      :lasso,
+      :block_publication,
+      [members: members, journal: Journal, probe: __MODULE__, interval_ms: 100] ++
+        if(node_id, do: [member: member], else: [])
     )
 
     {:ok, _} = Supervisor.restart_child(Lasso.Supervisor, Lasso.BlockPublication.Supervisor)
