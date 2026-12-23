@@ -19,10 +19,10 @@ Guard: `harness/test/identity_rejection_test.exs` uses real HTTP and WebSocket R
 - A read pinned to the first upstream's WebSocket route is then refused, and a client `eth_subscribe` to logs opens its upstream subscription on the second.
 - Once the first answers the configured chain again, reads pinned to its HTTP and WebSocket routes are served there within the recheck, and a new `eth_subscribe` opens on it.
 
-**Head snapshot.** Configure four upstreams with background observations on, 1000 ms head polls and identity probes, and a 12 s block time, so heads agree within one block. The first declares `history_from: {logs: {age: 128}}`. The first two report block 10,000 and the third 9,998. The fourth reports 10,000 and has a `newHeads` feed.
+**Head snapshot.** Configure four upstreams with background observations on, 1000 ms head polls, backup polls and identity probes, and a 12 s block time, so heads agree within one block. The first declares `history_from: {logs: {age: 128}}`. The first two report block 10,000 and the third 9,998. The fourth reports 10,000 and has a `newHeads` feed.
 
 - A read of logs `[1000, 1999]` skips the first upstream and is served by the second.
-- The fourth's polls and feed then report block 11,000, the snapshot no longer qualifies, and the same read reaches the first upstream.
+- The fourth's feed and an HTTP poll then report block 11,000, the snapshot no longer qualifies, and the same read reaches the first upstream.
 - Once a probe rejects the fourth, while its HTTP head is still fresh, the snapshot qualifies again and the read goes back to the second.
 
 The oracle is which fixture received each read or subscription and over which transport.

@@ -236,7 +236,8 @@ defmodule Lasso.Harness.IdentityRejectionTest do
   # Two upstreams agree on the head and a third is two blocks behind, so their snapshot qualifies
   # and names a reference head. A fourth that moves to a far-ahead head over HTTP polls and
   # newHeads makes it ambiguous, and an old log range then reaches the first upstream, whose
-  # declared log history is too short. Its HTTP row is still fresh when it is rejected.
+  # declared log history is too short. Backup polling keeps the fourth's HTTP head current while
+  # newHeads is live, so that row also carries the far-ahead head when it is rejected.
   @tag feature: ["core-failover-13"]
   @tag timeout: 120_000
   test "a quarantined upstream's newHeads head no longer votes in the head snapshot" do
@@ -265,7 +266,8 @@ defmodule Lasso.Harness.IdentityRejectionTest do
             "block_time_ms" => 12_000,
             "monitoring" => %{
               "chain_identity_interval_ms" => 1_000,
-              "http_heads_interval_ms" => 1_000
+              "http_heads_interval_ms" => 1_000,
+              "http_backup_interval_ms" => 1_000
             }
           },
           providers: %{
@@ -290,8 +292,23 @@ defmodule Lasso.Harness.IdentityRejectionTest do
           "the qualified snapshot keeps old logs off the limited upstream"
         )
 
-        Fleet.script(wrong, "eth_blockNumber", [], {:answer, hex(@current + 1_000)})
+        ahead = {:answer, hex(@current + 1_000)}
+        Fleet.script(wrong, "eth_blockNumber", [], ahead)
         Fleet.notify(subscription!(wrong), head(@current + 1_000))
+
+        Settle.await("#{wrong.name} answers an HTTP head poll with the far-ahead head", fn ->
+          polled? =
+            Enum.any?(
+              Fleet.drain(wrong),
+              &match?(
+                %{transport: :http, action: ^ahead, request: %{"method" => "eth_blockNumber"}},
+                &1
+              )
+            )
+
+          if polled?, do: {:ok, :polled}, else: :waiting
+        end)
+
         old_logs!(tenant, fleets, limited, "the far-ahead head leaves no reference head")
 
         Fleet.script(wrong, "eth_chainId", [], {:answer, "0x1"})
