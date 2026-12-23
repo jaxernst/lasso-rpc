@@ -858,8 +858,10 @@ its size, so the bound covers the memory held; decoded, a response's strings can
 the whole response. A match on a block the answering upstream supplied, for this request or an
 earlier attempt of it, stands as `same_source`. When that block was named by number, one header
 at that number is read, within the same wait, from a route that is neither the answering one
-nor the block's source; another hash there makes the answer `sources_disagree`, held as above,
-and no header in time leaves the match standing. The basis records which instance the evidence is
+nor the block's source; another hash there makes the answer `sources_disagree`, held as above.
+The headers for both blocks of a range are read at once. A route whose reads failed in the last
+five minutes is not asked, since every such match would wait on it, and no header in time
+leaves the match standing. The basis records which instance the evidence is
 credited to, not every one that agreed with it. Pins and exclusions scope only the fetches a
 request starts: a pinned request can join a fetch that another of its profile's routes started.
 
