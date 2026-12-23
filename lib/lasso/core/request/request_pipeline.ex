@@ -612,7 +612,7 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   def effect(:log_identity_rejection, %{channel: channel, ctx: ctx} = walk) do
-    Logger.warning("HTTP provider chain identity rejected, skipping",
+    Logger.warning("Provider chain identity rejected, skipping",
       instance_id: channel.instance_id,
       request_id: ctx.request_id
     )
@@ -803,6 +803,7 @@ defmodule Lasso.RPC.RequestPipeline do
       ) do
     outcome = run_owned_attempt(channel, ctx, walk, timeout_ms)
     {:attempted, observed} = observe_attempt(outcome, channel, ctx)
+    observed = breaker_neutral(observed, ctx)
     attempt = new_attempt(outcome, channel, knowledge_dispatch)
 
     probe =
@@ -813,7 +814,10 @@ defmodule Lasso.RPC.RequestPipeline do
 
     {decision, ctx} = qualify_response(outcome, ctx, channel)
     qualification = Request.qualification(elem(decision, 0))
-    projection = ExecutionProjector.qualify(outcome.projection, qualification)
+
+    projection =
+      breaker_neutral(ExecutionProjector.qualify(outcome.projection, qualification), ctx)
+
     _control_result = CircuitBreaker.report_canonical(walk.receipt, outcome.fact, projection)
     :ok = request_probe(probe, channel)
 
@@ -855,6 +859,15 @@ defmodule Lasso.RPC.RequestPipeline do
      }, %{walk | ctx: ctx, attempt: %{attempt | decision: decision, projection: projection}}}
   end
 
+  # A log evidence read checks another request's answer. Its outcome says nothing the breaker
+  # should act on, so it neither opens nor closes the route's breaker and asks for no probe.
+  defp breaker_neutral(%{breaker_effect: _} = effect, %{
+         opts: %{observation_activity: :log_evidence}
+       }),
+       do: %{effect | breaker_effect: :none}
+
+  defp breaker_neutral(effect, _ctx), do: effect
+
   @doc "Admits the walk's channel: its parameters, then its breaker."
   def admit(%{ctx: ctx, channel: channel} = walk, bypass?) do
     %{"method" => method, "params" => params} = ctx.rpc_request
@@ -882,7 +895,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp admit_breaker(%{channel: %Channel{instance_id: instance_id} = channel, ctx: ctx} = walk)
        when is_binary(instance_id) do
-    case CircuitBreaker.admit(breaker_id(channel), RequestContext.deadline_us(ctx)) do
+    case admit_circuit(breaker_id(channel), ctx) do
       {:ok, receipt} ->
         {:ok, %{walk | receipt: receipt}}
 
@@ -900,6 +913,13 @@ defmodule Lasso.RPC.RequestPipeline do
 
     {:error, :unidentified}
   end
+
+  # A log evidence read reports as neutral, so it cannot settle a half-open circuit; that trial
+  # stays free for a request that can.
+  defp admit_circuit(id, %{opts: %{observation_activity: :log_evidence}} = ctx),
+    do: CircuitBreaker.admit_closed(id, RequestContext.deadline_us(ctx))
+
+  defp admit_circuit(id, ctx), do: CircuitBreaker.admit(id, RequestContext.deadline_us(ctx))
 
   defp breaker_id(%Channel{transport: :ws, raw_channel: %{socket_id: socket_id}}),
     do: {socket_id, :ws}
@@ -2261,12 +2281,15 @@ defmodule Lasso.RPC.RequestPipeline do
 
     route = request_projection_route(ctx)
     account_id = ctx.account_id
+    log_evidence = ctx.log_evidence
+    verify_logs = ctx.verify_logs
     ctx = release_execution_payloads(ctx)
 
     outcome =
       ctx
       |> RequestOutcome.finish(terminal, request_terminal.elapsed_us)
       |> RequestOutcome.put_log_filter_check(status, value)
+      |> RequestOutcome.put_log_evidence(status, log_evidence, verify_logs)
 
     RequestProjection.record_and_enqueue(
       request_terminal,

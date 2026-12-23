@@ -1,0 +1,9 @@
+%% LassoCore.Attempt.Http: which HTTP statuses a tracked attempt keeps beside a JSON-RPC error
+%% body, so the classifier can read them. Each term after the first is {Function, Args, Result}.
+%% A 502, 503 or 504 keeps its status like a credential refusal; a 500 does not.
+{module,'Elixir.LassoCore.Attempt.Http'}.
+{retention,[tracked,502],{ok,leased_with_status}}.
+{retention,[tracked,503],{ok,leased_with_status}}.
+{retention,[tracked,504],{ok,leased_with_status}}.
+{retention,[tracked,500],{ok,leased}}.
+{retention,[untracked,503],{ok,plain}}.
