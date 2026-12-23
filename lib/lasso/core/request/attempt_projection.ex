@@ -882,10 +882,12 @@ defmodule Lasso.RPC.AttemptProjection do
   defp control_delta(%AttemptTerminal.Deadline{dispatch_certainty: :dispatched} = fact),
     do: timeout(fact.censoring_boundary_us)
 
-  # A read that another upstream answered first ran past its wait; the wait is the side
-  # request's choice, not the upstream's latency.
+  # A read that another upstream answered first counts as a timeout at the time it had waited,
+  # a lower bound on its latency.
   defp control_delta(%AttemptTerminal.Cancelled{reason: :superseded} = fact) do
-    if fact.dispatch_certainty == :dispatched, do: timeout(nil), else: %{kind: :neutral}
+    if fact.dispatch_certainty == :dispatched,
+      do: timeout(fact.censoring_boundary_us),
+      else: %{kind: :neutral}
   end
 
   defp control_delta(_fact), do: %{kind: :neutral}

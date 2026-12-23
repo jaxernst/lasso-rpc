@@ -9,7 +9,7 @@ defmodule Lasso.RPC.SideRequest do
   distinct upstream in the cursor's order, through that route's own gates: its circuit, rate
   limit, capacity lease and head policy, so a gate that refuses sends nothing. A success is
   handed to the request's owner, which cancels the attempt it is waiting on as superseded, a
-  timeout without a latency sample, stops the walk and answers with the side request's result.
+  timeout at the time it had waited, stops the walk and answers with the side request's result.
   A side request that fails answers nothing, and the walk goes on as if it had not been sent.
   When the walk answers first the side request is stopped: before its send nothing goes out,
   and after it the attempt is cancelled and its lease returned.

@@ -90,34 +90,54 @@ defmodule Lasso.Harness.SideRequestTest do
     end
   end
 
+  # The rows tagged :slow_route print numbers to read beside the same file run on main's lib/;
+  # they assert only that every read is answered.
   @tag :slow_route
-  @tag timeout: 180_000
-  test "a heavy-tailed upstream on the load-balanced route, slow one read in ten" do
-    with_fleets(["tail-a", "tail-slow", "tail-c"], fn [_, tail, _] = fleets, tenant ->
-      # About 50 ms on average: 10 ms, with every tenth read at 400 ms, well within the cut.
-      Fleet.script(tail, "eth_getBalance", for(n <- 1..600, do: tail_action(n)), after_ms(10))
-      for peer <- fleets -- [tail], do: Fleet.script(peer, "eth_getBalance", [], after_ms(20))
+  @tag timeout: 300_000
+  test "beside main: thirty hung reads in a row on /priority and the default route" do
+    lost =
+      for strategy <- ["priority", "balanced-fast"] do
+        with_fleets(["drift-hung", "drift-next"], fn [first, _] = fleets, tenant ->
+          warm(tenant, fleets, @balance, strategy, if(strategy == "priority", do: first))
+          Fleet.script(first, "eth_getBalance", [], hung())
+          reads = for _ <- 1..30, do: timed(tenant, fleets, @balance, strategy)
 
-      reads = for _ <- 1..600, do: timed(tenant, fleets, @balance, "load-balanced")
-      to_tail = Enum.filter(reads, fn {_response, sends, _ms} -> tail.name in sends end)
-      shared = Enum.count(to_tail, fn {_response, sends, _ms} -> length(sends) > 1 end)
-      waited = Enum.count(reads, fn {_response, _sends, ms} -> ms > 300 end)
-      arrived = Enum.count(Fleet.drain(tail), &(&1.request["method"] == "eth_getBalance"))
+          IO.puts(
+            "drift #{strategy}: waits #{inspect(Enum.map(reads, &elem(&1, 2)))} ms, " <>
+              "#{Enum.count(reads, &(first.name in elem(&1, 1)))} reads sent to the hung " <>
+              "upstream, #{Enum.sum(Enum.map(reads, &length(elem(&1, 1))))} sends, " <>
+              "hung upstream #{evidence(tenant, first)}"
+          )
 
-      latencies = reads |> Enum.map(&elem(&1, 2)) |> Enum.sort()
-      sent = Enum.sum(Enum.map(reads, &length(elem(&1, 1))))
+          Enum.count(reads, fn {response, _sends, _ms} -> response.body["result"] != "0x10" end)
+        end)
+      end
 
-      IO.puts(
-        "heavy tail load-balanced: 600 reads, #{length(to_tail)} sent to the tail upstream, " <>
-          "#{div(arrived, 10)} of them its slow reads, #{shared} also sent elsewhere, " <>
-          "#{waited} waited over 300 ms, #{sent} sends, " <>
-          "client p50 #{Enum.at(latencies, 299)} ms, p99 #{Enum.at(latencies, 593)} ms"
-      )
+    assert lost == [0, 0]
+  end
 
-      IO.puts("heavy tail load-balanced: #{tail_evidence(tenant, tail)}")
+  @tag :slow_route
+  @tag timeout: 600_000
+  test "beside main: a heavy-tailed upstream, slow one read in ten, on three routes" do
+    # About 50 ms on average: 10 ms, with every tenth read at 400 ms, well within the cut.
+    tail = fn n -> after_ms(if rem(n, 10) == 0, do: 400, else: 10) end
+    steady = fn _n -> after_ms(20) end
+    matrix("heavy tail", [{"peer-a", steady}, {"tail", tail}, {"peer-b", steady}], 600)
+  end
 
-      assert Enum.all?(reads, fn {response, _sends, _ms} -> response.body["result"] == "0x10" end)
-    end)
+  @tag :slow_route
+  @tag timeout: 600_000
+  test "beside main: an upstream that hangs one read in ten, on three routes" do
+    flaky = fn n -> if rem(n, 10) == 0, do: {:hold, make_ref()}, else: after_ms(20) end
+    steady = fn _n -> after_ms(20) end
+    matrix("flaky", [{"peer-a", steady}, {"flaky", flaky}, {"peer-b", steady}], 600)
+  end
+
+  @tag :slow_route
+  @tag timeout: 300_000
+  test "beside main: three healthy upstreams on three routes" do
+    steady = fn _n -> after_ms(20) end
+    matrix("healthy", [{"peer-a", steady}, {"peer-b", steady}, {"peer-c", steady}], 200)
   end
 
   test "a send never takes a side request" do
@@ -282,27 +302,88 @@ defmodule Lasso.Harness.SideRequestTest do
   end
 
   defp hung, do: {:respond, fn _ -> {:hold, make_ref()} end}
+  defp after_ms(ms), do: {:after, ms, {:answer, "0x10"}}
+
+  defp matrix(label, plan, count) do
+    lost =
+      for strategy <- ["balanced-fast", "fastest", "load-balanced"] do
+        with_fleets(Enum.map(plan, &elem(&1, 0)), fn fleets, tenant ->
+          arrivals = :ets.new(:side_request_arrivals, [:ordered_set, :public])
+          for {fleet, {_name, action}} <- Enum.zip(fleets, plan),
+              do: counted(fleet, arrivals, action)
+
+          reads = for _ <- 1..count, do: first_attempt(tenant, fleets, arrivals, strategy)
+          report("#{label} #{strategy}", fleets, reads, tenant)
+        end)
+      end
+
+    assert lost == [0, 0, 0]
+  end
+
+  # Each arrival is stamped in order, so a read's first attempt is its earliest arrival.
+  defp counted(fleet, arrivals, action) do
+    calls = :counters.new(1, [])
+
+    responder = fn _request ->
+      :counters.add(calls, 1, 1)
+      :ets.insert(arrivals, {:erlang.unique_integer([:monotonic]), fleet.name})
+      action.(:counters.get(calls, 1))
+    end
+
+    Fleet.script(fleet, "eth_getBalance", [], {:respond, responder})
+  end
+
+  defp first_attempt(tenant, fleets, arrivals, strategy) do
+    :ets.delete_all_objects(arrivals)
+    {response, sends, ms} = timed(tenant, fleets, @balance, strategy)
+
+    first =
+      case :ets.first(arrivals) do
+        :"$end_of_table" -> nil
+        key -> :ets.lookup_element(arrivals, key, 2)
+      end
+
+    {response, sends, ms, first}
+  end
+
+  defp report(label, fleets, reads, tenant) do
+    firsts = Enum.frequencies(Enum.map(reads, &elem(&1, 3)))
+    latencies = reads |> Enum.map(&elem(&1, 2)) |> Enum.sort()
+    shares = Enum.map_join(fleets, ", ", &"#{short(&1)} #{Map.get(firsts, &1.name, 0)}")
+
+    IO.puts(
+      "matrix #{label}: #{length(reads)} reads, first attempts #{shares}, " <>
+        "p50 #{percentile(latencies, 50)} ms, p99 #{percentile(latencies, 99)} ms, " <>
+        "#{Enum.sum(Enum.map(reads, &length(elem(&1, 1))))} sends"
+    )
+
+    for fleet <- fleets,
+        do: IO.puts("matrix #{label}: #{short(fleet)} #{evidence(tenant, fleet)}")
+
+    Enum.count(reads, fn {response, _, _, _} -> response.body["result"] != "0x10" end)
+  end
+
+  defp percentile(sorted, p), do: Enum.at(sorted, div(length(sorted) * p + 99, 100) - 1)
+  defp short(fleet), do: fleet.name |> String.split("-") |> Enum.drop(-1) |> Enum.join("-")
+
   # No public surface reports a route's routing evidence, so this diagnostic reads the
   # projection; nothing asserts on it, and a failed read prints instead of failing the test.
-  defp tail_evidence(tenant, tail) do
-    instance = Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, 31_337, tail.name)
+  defp evidence(tenant, fleet) do
+    instance = Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, 31_337, fleet.name)
     workload = Workload.encode(Workload.for_request(:client, "eth_getBalance"))
     scope = AttemptProjection.scope_state(tenant.profile, 31_337)
 
     case AttemptProjection.route_state(scope, instance, :http, workload) do
       %{} = row ->
-        "tail #{workload} mean #{inspect(row.mean_latency_ms)} ms, " <>
+        "mean #{inspect(row.mean_latency_ms)} ms, " <>
           "#{row.consecutive_failures} failures in a row, #{row.total_failures} failures"
 
       nil ->
-        "tail #{workload} evidence unavailable: no visible route row"
+        "evidence unavailable: no visible route row"
     end
   rescue
     error -> "evidence unavailable: #{Exception.message(error)}"
   end
-
-  defp after_ms(ms), do: {:after, ms, {:answer, "0x10"}}
-  defp tail_action(n), do: after_ms(if rem(n, 10) == 0, do: 400, else: 10)
 
   defp release_holds(fleets) do
     for fleet <- fleets,

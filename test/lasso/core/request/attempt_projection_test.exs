@@ -392,7 +392,7 @@ defmodule Lasso.RPC.AttemptProjectionTest do
     assert recovered.probation_remaining == 0
   end
 
-  test "a superseded attempt fails in a row as a timeout without entering the mean" do
+  test "a superseded attempt fails in a row as a timeout at the time it had waited" do
     generation = publish_routes(["projection-instance"])
 
     for stamp <- [100, 101] do
@@ -407,13 +407,14 @@ defmodule Lasso.RPC.AttemptProjectionTest do
     for stamp <- [102, 103] do
       assert :ok =
                AttemptProjection.apply_control(
-                 superseded_event(stamp, 1_200_000, "projection-instance", generation)
+                 superseded_event(stamp, 200_000, "projection-instance", generation)
                )
     end
 
     row = route_row()
+    # Each 200 ms wait moves the mean an eighth of the way: 100, then 112.5, then 123.4375.
     assert before.mean_latency_ms == 100.0
-    assert row.mean_latency_ms == 100.0
+    assert row.mean_latency_ms == 123.4375
     assert row.consecutive_failures == 2
     assert row.total_failures == 2
     assert row.last_error_category == :timeout

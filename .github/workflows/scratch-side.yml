@@ -48,7 +48,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache: test-harness
-      - run: set -o pipefail; scripts/check --part harness harness/test/side_request_test.exs | tee side.txt
+      - run: set -o pipefail; scripts/check --part harness harness/test/side_request_test.exs --include slow_route | tee side.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
