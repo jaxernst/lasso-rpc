@@ -149,6 +149,17 @@ defmodule Lasso.RPC.HeadPolicy do
           | {:retry, Error.t(), RequestContext.t()}
           | {:error, Error.t(), RequestContext.t()}
   def accept(result, ctx, source) do
+    case admit(result, ctx, source) do
+      {:ok, _result, _ctx} = accepted ->
+        accepted
+
+      {_refusal, error, ctx} = refused ->
+        :ok = Admission.record_refusal(ctx, error)
+        refused
+    end
+  end
+
+  defp admit(result, ctx, source) do
     case Head.accept(mode(ctx.head_policy), Admission.guarded?(ctx)) do
       :check_published -> Admission.accept(result, ctx)
       {:refuse, reason} -> {:error, Admission.error(reason), ctx}

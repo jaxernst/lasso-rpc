@@ -117,6 +117,14 @@ Set `observer_pid` to your collector process first. Telemetry handlers run
 synchronously in the emitting process: keep them short and offload blocking
 work. Detach with `:telemetry.detach("lasso-request-observer")`.
 
+A head policy emits `[:lasso, :rpc, :head_policy, :refused]` once for each
+head read it refuses, whether it refused the answer an upstream returned or
+refused to choose a block at all. The measurement is `count: 1`. Metadata
+holds `reason` (the same string as the error's `data.reason`), `mode` (the
+chain's configured policy: `local`, `global` or `off`), `profile` and
+`chain_id`. One request can emit it more than once when it tries several
+upstreams.
+
 The [pipeline observability module](../lib/lasso/core/request/request_pipeline/observability.ex)
 and [circuit breaker](../lib/lasso/core/support/circuit_breaker.ex) define
 additional failure, exhaustion, slow-request, and state-transition events.
