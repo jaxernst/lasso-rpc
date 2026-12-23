@@ -78,6 +78,7 @@ defmodule Lasso.CapacityClassificationTest do
     assert %{"result" => "0x123"} = rpc(chain)
     assert_receive {:called, "limited"}
     assert_receive {:called, "peer"}
+    assert_receive {:event, [:lasso, :rpc, :upstream_capacity], %{outcome: :throttled}}
 
     assert %{"result" => "0x123"} = rpc(chain)
     assert_receive {:called, "peer"}
@@ -137,7 +138,9 @@ defmodule Lasso.CapacityClassificationTest do
                validate: false
              )
 
-    Providers.Catalog.lookup_instance_id("public", chain, name)
+    instance_id = Providers.Catalog.lookup_instance_id("public", chain, name)
+    assert is_binary(instance_id)
+    instance_id
   end
 
   defp rpc(chain) do

@@ -1496,9 +1496,12 @@ end
 
 A JSON-RPC error with code 429 is `:rate_limit` whatever its message, since it
 carries HTTP 429 in the error envelope; a message about some other failure would
-otherwise count a provider's own throttling against its circuit. The whole message
-`request limit reached` is `:rate_limit` under any code. It is matched only whole,
-because the same words also end block-range and gas-limit refusals.
+otherwise count a provider's own throttling against its circuit. Explicit
+execution-revert and invalid-argument wording still outranks the code, because the
+caller caused that error. The whole message `request limit reached` is `:rate_limit`
+under any code that is not definitive. It is matched only whole, ignoring case,
+surrounding whitespace and one trailing period, because the same words also end
+block-range and gas-limit refusals.
 
 **No circuit breaker penalty**:
 

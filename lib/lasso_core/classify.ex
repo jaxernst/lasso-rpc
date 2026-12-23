@@ -169,7 +169,7 @@ defmodule LassoCore.Classify do
   @too_many_requests 429
 
   # Matched only as the whole message: the same words also end block-range and gas-limit wording.
-  @request_limit_reached "request limit reached"
+  @request_limit_reached ~r/^\s*request limit reached\.?\s*$/
 
   # Patterns indicating transient/retriable server errors
   # These are provider-specific errors that should trigger failover
@@ -402,7 +402,10 @@ defmodule LassoCore.Classify do
     classify_by_code(code)
   end
 
-  defp categorize_evidence(@too_many_requests, _message), do: :rate_limit
+  defp categorize_evidence(@too_many_requests, message) do
+    {category, _path, _claim} = do_categorize(@too_many_requests, message)
+    category
+  end
 
   defp categorize_evidence(code, message) when is_binary(message) do
     message
@@ -489,12 +492,19 @@ defmodule LassoCore.Classify do
        when code in @definitive_error_codes,
        do: {classify_by_code(code), :definitive_code, :unknown}
 
+  # Explicit execution and argument evidence outranks the code, as it outranks provider phrases.
   defp do_categorize(@too_many_requests, message) when is_binary(message) do
     {message, _complete?} = claim_message(message)
 
-    if definitive_rate_limit_message?(message),
-      do: {:rate_limit, :definitive_capacity_message, :unknown},
-      else: {:rate_limit, :code_based, :unknown}
+    case classify_message(message) do
+      {category, _claim} when category in [:execution_revert, :invalid_params] ->
+        {category, :message_pattern, :unknown}
+
+      _capacity ->
+        if definitive_rate_limit_message?(message),
+          do: {:rate_limit, :definitive_capacity_message, :unknown},
+          else: {:rate_limit, :code_based, :unknown}
+    end
   end
 
   defp do_categorize(code, message) when is_binary(message) do
@@ -869,7 +879,7 @@ defmodule LassoCore.Classify do
         {:invalid_params, :unknown}
 
       # Provider capacity signals
-      message_lower == @request_limit_reached or
+      Regex.match?(@request_limit_reached, message_lower) or
           contains_any?(message_lower, @rate_limit_patterns) ->
         {:rate_limit, :unknown}
 
