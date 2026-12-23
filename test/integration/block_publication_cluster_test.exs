@@ -266,9 +266,12 @@ defmodule Lasso.BlockPublication.ClusterTest do
       end)
     end)
 
-    for {node, member} <- Enum.zip(nodes, members) do
+    # The second instance joins under a member name other than its node ID.
+    for {node, member, node_id} <- Enum.zip([nodes, members, [nil, "closure-host-b"]]) do
       for key <- keys, do: :erpc.call(node, Peer, :set_height, [key, 100])
-      assert :ok == :erpc.call(node, Peer, :configure, [member, members, hd(keys)])
+
+      assert :ok ==
+               :erpc.call(node, Peer, :configure, [member, members, hd(keys), [node_id: node_id]])
     end
 
     eventually(fn -> Enum.all?(keys, &(reads(nodes, &1) == [ok: 100, ok: 100])) end)

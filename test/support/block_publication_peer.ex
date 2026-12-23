@@ -139,8 +139,9 @@ defmodule Lasso.Test.BlockPublicationPeer do
     do: :persistent_term.put({Journal, :blocked_history}, {Map.from_keys(keys, true), owner})
 
   def configure(member, members, key, opts \\ []) do
-    Application.put_env(:lasso, :node_id, member)
-    :persistent_term.put({Lasso.Cluster.Topology, :self_node_id}, member)
+    {node_id, opts} = Keyword.pop(opts, :node_id)
+    Application.put_env(:lasso, :node_id, node_id || member)
+    :persistent_term.put({Lasso.Cluster.Topology, :self_node_id}, node_id || member)
     set_height(key, 100)
     :ok = Supervisor.terminate_child(Lasso.Supervisor, Lasso.BlockPublication.Supervisor)
 
@@ -154,7 +155,7 @@ defmodule Lasso.Test.BlockPublicationPeer do
           probe: __MODULE__,
           interval_ms: 100,
           reconcile_interval_ms: 60_000
-        ],
+        ] ++ if(node_id, do: [member: member], else: []),
         opts
       )
     )
