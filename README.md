@@ -16,6 +16,12 @@ place of a provider URL. It adapts to transient failures, absorbs provider incon
 and learns the optimal path for your app's RPC workload. Use it to aggregate all your RPC
 infra and tune your RPC throughput and performance without redeploys.
 
+If you have one app making plain reads through a couple of provider URLs, you probably
+don't need Lasso: fallback inside your client is often enough. Lasso starts to help when
+several apps or services should share one place to manage providers, when subscriptions
+need to carry on after a provider drops, or when you want log answers that don't match
+the request refused.
+
 Express routing controls right in the RPC endpoint path:
 
 ```
