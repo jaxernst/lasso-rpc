@@ -649,6 +649,19 @@ defmodule Lasso.RPC.LogQuorum do
     }
   end
 
+  @doc """
+  Counts one acted-on comparison as `[:lasso, :rpc, :log_quorum, :outcome]`, labelled with the
+  chain, the outcome's `status` and its `reason`. It names no provider, host or filter.
+  """
+  @spec report_outcome(pos_integer(), map()) :: :ok
+  def report_outcome(chain_id, %{status: status, reason: reason}) do
+    :telemetry.execute([:lasso, :rpc, :log_quorum, :outcome], %{count: 1}, %{
+      chain_id: chain_id,
+      outcome: status,
+      reason: reason
+    })
+  end
+
   defp status(:agreed), do: {:compared, nil, nil}
   defp status(:settled), do: {:settled, nil, nil}
   defp status(:other_disproven), do: {:other_disproven, nil, nil}

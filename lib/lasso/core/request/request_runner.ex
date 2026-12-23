@@ -1137,10 +1137,9 @@ defmodule Lasso.RPC.RequestRunner do
     state = Enum.reduce(cancels, state, &cancel/2)
     state = release_unserved(state, reply)
 
-    ctx = %{
-      state.walk.ctx
-      | log_quorum: LogQuorum.outcome(verdict, state.engine.quorum, state.quorum)
-    }
+    outcome = LogQuorum.outcome(verdict, state.engine.quorum, state.quorum)
+    :ok = LogQuorum.report_outcome(state.walk.ctx.chain_id, outcome)
+    ctx = %{state.walk.ctx | log_quorum: outcome}
 
     execute(finish, %{state | walk: %{state.walk | ctx: ctx}})
   end

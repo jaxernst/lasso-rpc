@@ -163,6 +163,42 @@ defmodule Lasso.Observability.PrometheusMetricsTest do
         do: refute(body =~ secret)
   end
 
+  test "wide log comparisons count by chain, outcome and bounded reason" do
+    for {outcome, reason} <- [
+          {:compared, nil},
+          {:compared, nil},
+          {:not_compared, :peer_late},
+          {:disputed, :unsettled},
+          {:not_compared, "https://secret/key"}
+        ],
+        do:
+          :telemetry.execute([:lasso, :rpc, :log_quorum, :outcome], %{count: 1}, %{
+            chain_id: 10,
+            outcome: outcome,
+            reason: reason
+          })
+
+    body = output()
+
+    lines =
+      for line <- String.split(body, "\n"),
+          String.starts_with?(line, "lasso_rpc_log_comparisons_total{"),
+          do: line
+
+    count = fn match ->
+      line = Enum.find(lines, &String.contains?(&1, match))
+      line |> String.split(" ") |> List.last() |> String.to_integer()
+    end
+
+    assert length(lines) == 4
+    assert count.(~s(outcome="compared",reason="none")) == 2
+    assert count.(~s(outcome="not_compared",reason="peer_late")) == 1
+    assert count.(~s(outcome="disputed",reason="unsettled")) == 1
+    assert count.(~s(outcome="not_compared",reason="other")) == 1
+    assert Enum.all?(lines, &String.contains?(&1, ~s(chain="10")))
+    refute body =~ "secret"
+  end
+
   test "series admission is bounded and overflow remains visible" do
     for id <- 1..8000 do
       PrometheusMetrics.handle_event(

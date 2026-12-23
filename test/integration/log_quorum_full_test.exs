@@ -452,9 +452,29 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     end
   end
 
+  # The reply, after checking that the operator event counted the comparison its metadata names.
   defp meta(chain, filter \\ filter()) do
     {:ok, response} = request(chain, filter, 5_000, "/rpc/priority/#{chain}?include_meta=body")
     assert response.status == 200
-    Jason.decode!(response.body)
+    reply = Jason.decode!(response.body)
+
+    case reply do
+      %{"lasso_meta" => %{"log_check" => %{"comparison" => comparison}}} ->
+        assert_received {:outcome, %{chain_id: ^chain, outcome: outcome, reason: reason}}
+        assert to_string(outcome) == comparison["status"]
+        assert (reason && to_string(reason)) == comparison["reason"]
+
+      %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} ->
+        assert_received {:outcome, %{outcome: :disputed, reason: reason}}
+        assert reason in [:unsettled, :proof_late, :both_disproven]
+
+      %{"error" => _error} ->
+        assert_received {:outcome, %{outcome: :not_compared}}
+
+      _unchanged ->
+        refute_received {:outcome, _}
+    end
+
+    reply
   end
 end

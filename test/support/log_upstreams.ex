@@ -183,8 +183,18 @@ defmodule Lasso.Test.LogUpstreams do
       nil
     )
 
+    :telemetry.attach(
+      "#{handler}-outcome",
+      [:lasso, :rpc, :log_quorum, :outcome],
+      fn _event, _measurements, metadata, _ ->
+        if metadata.chain_id == chain, do: send(test, {:outcome, metadata})
+      end,
+      nil
+    )
+
     on_exit(fn ->
       :telemetry.detach(handler)
+      :telemetry.detach("#{handler}-outcome")
       :telemetry.detach("#{handler}-report")
       :telemetry.detach("#{handler}-send")
       :telemetry.detach("#{handler}-ledger")

@@ -806,15 +806,21 @@ the answer at hand is served.
 A side whose only difference is a missing tail is behind rather than in dispute when its own
 provider lacks the first missing block: its tracked head is below it, or its own header read in
 the proof found no such block. The longer answer is then served, from whichever side, when the
-proof matched it on that block; otherwise the lane's answer is served. A longer answer the
-proof contradicted anywhere is never served.
+proof matched it on that block, and marked `settled` when the proof also contradicted the
+shorter answer on every differing block; otherwise the lane's answer is served. A longer answer
+the proof contradicted anywhere is never served: when it is the peer's, the behind lane's answer
+is served marked not compared from the first block it lacks, and when it is the lane's, the
+request ends in the dispute error.
 
 `log_check.comparison` in client metadata says what happened: `status` is `compared` (two
 operators agreed, or the shorter side was behind, with `not_compared_from` naming the first
 block the shorter side lacked), `settled` (proof decided every differing block),
 `other_disproven` (served because the other side was disproven, with some differing block left
 unproven) or `not_compared` with a `reason`; `peer` names the peer's provider, and
-`differing_blocks` and `proven_blocks` count blocks. Agreement is not proof: completeness and
+`differing_blocks` and `proven_blocks` count blocks. Each such request also emits one
+`[:lasso, :rpc, :log_quorum, :outcome]` event with the chain, the `status` as `outcome` and the
+`reason`, which `lasso_rpc_log_comparisons_total` counts; it names no provider, host or filter.
+Agreement is not proof: completeness and
 contents stay `unverified` for these ranges. The peer's outcome leaves breakers and provider
 knowledge as observation does, and every lease, slot and response byte either side held is
 released when the request ends.
