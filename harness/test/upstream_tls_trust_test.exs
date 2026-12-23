@@ -2,11 +2,13 @@ defmodule Lasso.Harness.UpstreamTlsTrustTest do
   @moduledoc """
   Upstream TLS trusts the operating system's root store, as OTP's `public_key` loads it, and
   nothing else. Each test loads test roots as that store, the way an administrator adds a root
-  to the host, and makes real handshakes through an upstream HTTP pool built as Lasso builds it.
+  to the host, and makes real handshakes through an upstream HTTP pool built as Lasso builds it
+  or through Lasso's upstream WebSocket client.
   """
   use ExUnit.Case, async: false
 
   alias Lasso.RPC.Transport.HTTP.Client
+  alias Lasso.RPC.Transport.WebSocket.Client, as: WebSocketClient
   alias Lasso.Test.Harness.Unique
 
   @moduletag :harness
@@ -23,8 +25,26 @@ defmodule Lasso.Harness.UpstreamTlsTrustTest do
 
     def call(conn, observer) do
       send(observer, :upstream)
-      send_resp(conn, 200, ~s({"jsonrpc":"2.0","id":1,"result":"0x1"}))
+
+      if conn.request_path == "/ws",
+        do: WebSockAdapter.upgrade(conn, Socket, nil, []),
+        else: send_resp(conn, 200, ~s({"jsonrpc":"2.0","id":1,"result":"0x1"}))
     end
+  end
+
+  defmodule Socket do
+    def init(state), do: {:ok, state}
+    def handle_in(_frame, state), do: {:ok, state}
+    def handle_info(_message, state), do: {:ok, state}
+  end
+
+  defmodule Handler do
+    def handle_connect(_connection, state), do: {:ok, state}
+    def handle_connect_error(_reason, state), do: {:ok, state}
+    def handle_cast(_message, state), do: {:ok, state}
+    def handle_info(_message, state), do: {:ok, state}
+    def handle_frame(_frame, state), do: {:ok, state}
+    def handle_disconnect(_reason, state), do: {:ok, state}
   end
 
   setup do
@@ -109,6 +129,56 @@ defmodule Lasso.Harness.UpstreamTlsTrustTest do
       assert alert(send_to(port, finch)) == :unknown_ca
       refute_received :upstream
     end
+  end
+
+  test "a WSS upstream from a root in the store is trusted", %{tmp_dir: tmp_dir} do
+    root = root("websocket root")
+    trust([root("unrelated websocket root").cert, root.cert], tmp_dir)
+
+    assert {:ok, socket} = connect_websocket(serve(leaf(root)))
+    assert_received :upstream
+    GenServer.stop(socket)
+  end
+
+  test "a WSS upstream from a root missing from the store is refused even when it sends the root",
+       %{tmp_dir: tmp_dir} do
+    root = root("unknown websocket root")
+    trust([root("trusted websocket root").cert], tmp_dir)
+
+    assert {:error, {:network_error, %Mint.TransportError{reason: {:tls_alert, {alert, _}}}}} =
+             connect_websocket(serve(leaf(root), [root.cert]))
+
+    assert alert == :unknown_ca
+    refute_received :upstream
+  end
+
+  test "a cacerts_path that gives no roots stops Lasso from starting", %{tmp_dir: tmp_dir} do
+    empty = Path.join(tmp_dir, "empty.pem")
+    File.write!(empty, "")
+
+    for path <- [empty, Path.join(tmp_dir, "missing.pem")] do
+      boot = """
+      Application.load(:lasso)
+      endpoint = Application.fetch_env!(:lasso, LassoWeb.Endpoint)
+      Application.put_env(:lasso, LassoWeb.Endpoint, Keyword.put(endpoint, :server, false))
+      IO.inspect(Application.ensure_all_started(:lasso), label: "boot")
+      """
+
+      {output, _status} =
+        System.cmd("mix", ["run", "--no-compile", "--no-start", "-e", boot],
+          env: [{"ERL_FLAGS", ~s(-public_key cacerts_path '"#{path}"')}],
+          stderr_to_stdout: true
+        )
+
+      assert output =~ "boot: {:error,"
+      assert output =~ "cacerts_path #{path} gives no usable root certificates"
+    end
+  end
+
+  defp connect_websocket(port) do
+    WebSocketClient.start_link("wss://localhost:#{port}/ws", Handler, nil,
+      resolver: fn _host -> {:ok, [{127, 0, 0, 1}]} end
+    )
   end
 
   defp root(name), do: :public_key.pkix_test_root_cert(String.to_charlist(name), @cert)

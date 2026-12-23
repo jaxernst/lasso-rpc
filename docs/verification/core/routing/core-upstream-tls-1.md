@@ -1,10 +1,10 @@
 # core-upstream-tls-1
 
-- `core-upstream-tls-1` Upstream HTTPS connections verify the upstream's certificate chain and hostname against the operating system's root store, as OTP's `public_key` loads it, including roots an administrator added and roots only OTP's lenient decoder reads. Lasso passes no root list of its own. A chain that ends at a root missing from the store, an expired certificate and a certificate for another hostname are refused before any request is sent. An empty or unreadable store never yields an unverified connection: verification falls back to the castore bundle.
+- `core-upstream-tls-1` Upstream HTTPS and WSS connections verify the upstream's certificate chain and hostname against the operating system's root store, as OTP's `public_key` loads it, including roots an administrator added and roots only OTP's lenient decoder reads. Lasso passes no root list of its own. A chain that ends at a root missing from the store, an expired certificate and a certificate for another hostname are refused before any request is sent. An empty or unreadable store never yields an unverified connection: with `public_key`'s `cacerts_path` set Lasso refuses to start, and otherwise verification falls back to the castore bundle.
 
 [Area and shared preconditions](README.md).
 
-Guard: `harness/test/upstream_tls_trust_test.exs` makes real TLS handshakes through an upstream HTTP pool built as Lasso builds it.
+Guard: `harness/test/upstream_tls_trust_test.exs` makes real TLS handshakes through an upstream HTTP pool built as Lasso builds it and through Lasso's upstream WebSocket client, and boots Lasso in a separate VM for the `cacerts_path` refusal.
 
 ## Driving it through surfaces
 
@@ -16,5 +16,7 @@ Load test roots as the system store with `:public_key.cacerts_load/1`, or point 
 - Serve a certificate for another hostname from a trusted root. The handshake fails with a hostname-verification alert.
 - Trust a root whose country name is a UTF-8 string, which `:plain` decoding rejects. The request succeeds.
 - Make the store empty, then unreadable. The handshake fails with `unknown_ca` each time.
+- Open a WSS connection to an upstream whose root is in the store, then to one whose root is missing while the upstream sends it. The first connects; the second fails with `unknown_ca`.
+- Start Lasso with `-public_key cacerts_path` naming an empty file, then a missing one. Lasso refuses to start and names the path.
 
 The oracle is the client result and whether the fixture received a request.

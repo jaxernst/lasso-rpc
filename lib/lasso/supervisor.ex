@@ -2,6 +2,7 @@ defmodule Lasso.Supervisor do
   @moduledoc "Supervises one Lasso routing engine per node."
 
   use Supervisor
+  require Logger
 
   @observer_event [:lasso, :observability, :observer_unavailable]
 
@@ -28,6 +29,7 @@ defmodule Lasso.Supervisor do
   end
 
   defp initialize_engine do
+    check_trust_store!()
     Lasso.Observability.Tracing.configure(Application.get_env(:lasso, :otel_enabled, false))
 
     # Store application start time for uptime calculation
@@ -82,6 +84,32 @@ defmodule Lasso.Supervisor do
     ])
 
     Lasso.Core.Streaming.Ingress.create_tables!()
+  end
+
+  # Mint verifies upstream TLS against this store, which OTP reads once and keeps.
+  defp check_trust_store! do
+    failure =
+      try do
+        if :public_key.cacerts_get() == [], do: "it holds no certificates"
+      rescue
+        error -> Exception.message(error)
+      end
+
+    case {failure, Application.get_env(:public_key, :cacerts_path)} do
+      {nil, _path} ->
+        :ok
+
+      {failure, nil} ->
+        Logger.warning(
+          "Upstream TLS cannot read the operating system's root certificates (#{failure}), " <>
+            "so it verifies against Mint's fallback, the castore root bundle. Install the " <>
+            "system's root certificates, for example the ca-certificates package."
+        )
+
+      {failure, path} ->
+        raise ArgumentError,
+              "public_key cacerts_path #{path} gives no usable root certificates: #{failure}"
+    end
   end
 
   defp engine_children do
