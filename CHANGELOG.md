@@ -22,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
-- `ethereum_llamarpc`, `robinhood_globalstake` and `arbitrum_tenderly` are no longer in the shipped public profile. The first two stopped answering, and the third now asks for an access key.
+- `ethereum_llamarpc`, `robinhood_globalstake` and `arbitrum_tenderly` are no longer in the shipped public profile, because they no longer serve keyless requests.
 
 ## [0.15.0] - 2026-12-23
 
