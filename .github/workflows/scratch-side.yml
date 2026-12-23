@@ -68,6 +68,8 @@ jobs:
           git checkout da4d3f86b8001a7ae994bb63dff20442bc7d9e58 -- lib
           rm lib/lasso/core/request/side_request.ex
       - run: set -o pipefail; scripts/check --part harness harness/test/side_request_test.exs --only slow_route | tee slow-route-main.txt
+      - if: always()
+        run: set -o pipefail; scripts/check --part harness harness/test/load_balanced_deferral_test.exs | tee -a slow-route-main.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:

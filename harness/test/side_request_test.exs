@@ -1,5 +1,7 @@
 defmodule Lasso.Harness.SideRequestTest do
   use ExUnit.Case, async: false
+  alias Lasso.RPC.AttemptProjection
+  alias Lasso.RPC.RoutingEvidence.Workload
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
   @moduletag :harness
   @moduletag feature: ["core-failover-5"]
@@ -104,17 +106,15 @@ defmodule Lasso.Harness.SideRequestTest do
 
       latencies = reads |> Enum.map(&elem(&1, 2)) |> Enum.sort()
       sent = Enum.sum(Enum.map(reads, &length(elem(&1, 1))))
-      evidence = tail_evidence(tenant, tail)
 
       IO.puts(
         "heavy tail load-balanced: 600 reads, #{length(to_tail)} sent to the tail upstream, " <>
           "#{div(arrived, 10)} of them its slow reads, #{shared} also sent elsewhere, " <>
           "#{waited} waited over 300 ms, #{sent} sends, " <>
-          "client p50 #{Enum.at(latencies, 299)} ms, p99 #{Enum.at(latencies, 593)} ms, " <>
-          "tail mean #{inspect(evidence[:mean_latency_ms])} ms, " <>
-          "#{inspect(evidence[:consecutive_failures])} failures in a row, " <>
-          "#{inspect(evidence[:total_failures])} failures"
+          "client p50 #{Enum.at(latencies, 299)} ms, p99 #{Enum.at(latencies, 593)} ms"
       )
+
+      IO.puts("heavy tail load-balanced: #{tail_evidence(tenant, tail)}")
 
       assert Enum.all?(reads, fn {response, _sends, _ms} -> response.body["result"] == "0x10" end)
     end)
@@ -283,13 +283,22 @@ defmodule Lasso.Harness.SideRequestTest do
 
   defp hung, do: {:respond, fn _ -> {:hold, make_ref()} end}
   # No public surface reports a route's routing evidence, so this diagnostic reads the
-  # projection; nothing asserts on it.
+  # projection; nothing asserts on it, and a failed read prints instead of failing the test.
   defp tail_evidence(tenant, tail) do
     instance = Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, 31_337, tail.name)
-    workload = Lasso.RPC.RoutingEvidence.Workload.for_request(:client, "eth_getBalance")
+    workload = Workload.encode(Workload.for_request(:client, "eth_getBalance"))
+    scope = AttemptProjection.scope_state(tenant.profile, 31_337)
 
-    scope = Lasso.RPC.AttemptProjection.scope_state(tenant.profile, 31_337)
-    Lasso.RPC.AttemptProjection.route_state(scope, instance, :http, workload) || %{}
+    case AttemptProjection.route_state(scope, instance, :http, workload) do
+      %{} = row ->
+        "tail #{workload} mean #{inspect(row.mean_latency_ms)} ms, " <>
+          "#{row.consecutive_failures} failures in a row, #{row.total_failures} failures"
+
+      nil ->
+        "tail #{workload} evidence unavailable: no visible route row"
+    end
+  rescue
+    error -> "evidence unavailable: #{Exception.message(error)}"
   end
 
   defp after_ms(ms), do: {:after, ms, {:answer, "0x10"}}
