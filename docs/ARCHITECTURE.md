@@ -849,7 +849,9 @@ neither answer is contradicted or behind and one side's rows name another block 
 Lasso reads headers by number for every differing height, all at once, from one instance that
 answered neither side, within the request's routing scope, the proof's fetch slots and its
 deadline; an instance that does not return them all in time gives way to the next, which is
-asked for all of them again. An answer is served `corroborated` with reason `fork` when that
+asked for all of them again. Where an answer has no evidence yet of the block that instance
+names, such as a block in which only the other answer has rows, that block's evidence is fetched
+by hash and the answer's rows are judged against it. An answer is served `corroborated` with reason `fork` when that
 instance's validated header names, at every differing height, the block whose evidence the
 answer's rows matched there. A third instance reported this answer's block hash at every
 disputed height. Lasso served the whole answer. Range completeness and canonicality remain

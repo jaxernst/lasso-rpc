@@ -422,12 +422,16 @@ defmodule LassoCore.Engine.Quorum do
 
   # Sides that name different blocks are told apart by one third instance: a side whose rows
   # matched evidence of the block they name at every differing height, where that instance's
-  # header by number named the same block at each, when the other side named another block
-  # somewhere.
+  # header by number named the same block at each, when the rows name different blocks or
+  # either side's own header named a block other than the evidence's.
   defp corroborated?(%{proof: {:done, chosen, _lane, _peer, sides}}, side) do
     %{bound: bound, corroborated: third} = Map.fetch!(sides, side)
-    %{forked: forked} = Map.fetch!(sides, other(side))
-    fork? = forked != [] or :lists.any(fn {_number, kind} -> kind == :fork end, chosen)
+    %{forked: forked_a} = Map.fetch!(sides, :a)
+    %{forked: forked_b} = Map.fetch!(sides, :b)
+
+    fork? =
+      forked_a != [] or forked_b != [] or
+        :lists.any(fn {_number, kind} -> kind == :fork end, chosen)
 
     fork? and
       :lists.all(

@@ -306,7 +306,9 @@ defmodule Lasso.RPC.LogEvidence do
 
     {confirmed, reads} = confirm_sides(plan, {sides, rows}, verdicts, selectors, deadline_us)
     bound = Map.new(verdicts, fn {side, by} -> {side, bound(plan, selectors, rows[side], by)} end)
-    third = corroborate(plan, {sides, rows}, bound, {confirmed, reads}, numbers, deadline_us)
+
+    {bound, third} =
+      corroborate(plan, {sides, rows}, bound, {confirmed, reads}, numbers, deadline_us)
 
     facts =
       Map.merge(reads, %{
@@ -457,49 +459,91 @@ defmodule Lasso.RPC.LogEvidence do
   # Sides naming different blocks are told apart by one instance that answered neither: its
   # headers by number for every differing block, read at once, each holding one of the node's
   # fetch slots. An instance that does not return all of them in time gives way to the next,
-  # which is asked for all of them again, while the proof's deadline allows. Per side, the
-  # blocks where those headers named the block the side's rows matched.
+  # which is asked for all of them again, while the proof's deadline allows. Where a side has
+  # no evidence of the block that instance names, such as a block in which only the other side
+  # has rows, that block's evidence is fetched by hash and the side's rows judged against it.
+  # Per side, the blocks bound to evidence and those where the headers named the bound block.
   defp corroborate(plan, {sides, rows}, bound, {confirmed, reads}, numbers, until_us) do
-    none = %{lane: [], peer: []}
+    fork? =
+      reads.forked.lane != [] or reads.forked.peer != [] or
+        Enum.any?(numbers, fn n ->
+          lane = named_in(rows.lane, n)
+          peer = named_in(rows.peer, n)
+          lane != nil and peer != nil and lane != peer
+        end)
 
     candidate? =
-      Enum.any?(bound, fn {side, hashes} ->
-        other = if side == :lane, do: :peer, else: :lane
+      fork? and
+        Enum.any?([:lane, :peer], &(:contradicted not in confirmed[&1]))
 
-        map_size(hashes) == length(numbers) and :contradicted not in confirmed[side] and
-          (reads.forked[other] != [] or
-             Enum.any?(numbers, &(named_in(rows[other], &1) not in [nil, hashes[&1]])))
+    {lane, _raw} = sides.lane
+    {peer, _raw} = sides.peer
+    excluded = [lane.instance_id, peer.instance_id]
+
+    named =
+      if candidate?,
+        do:
+          plan
+          |> third_routes({:number, Enum.max(numbers)}, excluded, lane, until_us)
+          |> named_by_one(plan, numbers, until_us),
+        else: %{}
+
+    bound = if named == %{}, do: bound, else: bind(plan, rows, bound, {named, excluded}, until_us)
+
+    third =
+      Map.new(bound, fn {side, hashes} ->
+        {side, for(n <- numbers, Map.has_key?(named, n), named[n] == hashes[n], do: n)}
       end)
 
-    if candidate? do
-      {lane, _raw} = sides.lane
-      {peer, _raw} = sides.peer
-      excluded = [lane.instance_id, peer.instance_id]
-
-      plan
-      |> third_routes({:number, Enum.max(numbers)}, excluded, lane, until_us)
-      |> corroborate_from(plan, numbers, bound, until_us, none)
-    else
-      none
-    end
+    {bound, third}
   end
 
-  defp corroborate_from([route | routes], plan, numbers, bound, until_us, none) do
+  defp named_by_one([route | routes], plan, numbers, until_us) do
     if until_us - now_us() >= 1_000 do
       named = headers_by_number(route, plan, numbers, until_us)
 
       if map_size(named) == length(numbers),
-        do:
-          Map.new(bound, fn {side, hashes} ->
-            {side, for(n <- numbers, named[n] == hashes[n], do: n)}
-          end),
-        else: corroborate_from(routes, plan, numbers, bound, until_us, none)
+        do: named,
+        else: named_by_one(routes, plan, numbers, until_us)
     else
-      none
+      %{}
     end
   end
 
-  defp corroborate_from([], _plan, _numbers, _bound, _until_us, none), do: none
+  defp named_by_one([], _plan, _numbers, _until_us), do: %{}
+
+  # Each side's rows judged against the named block's evidence where the side has no evidence
+  # of that block yet and its rows name no other.
+  defp bind(plan, rows, bound, {named, owners}, until_us) do
+    wanted =
+      for {side, hashes} <- bound,
+          {n, hash} <- named,
+          hashes[n] != hash,
+          named_in(rows[side], n) in [nil, hash],
+          do: {side, n, hash}
+
+    if wanted == [] or until_us - now_us() < 1_000 do
+      bound
+    else
+      selectors = Enum.uniq(for {_side, _n, hash} <- wanted, do: {:hash, hash})
+
+      fetched =
+        begin(plan.scope, selectors, plan.filter, plan.candidates, plan.share, owners, plan.slots)
+
+      fetched =
+        try do
+          await(fetched, until_us)
+        after
+          close(fetched)
+        end
+
+      Enum.reduce(wanted, bound, fn {side, n, hash}, bound ->
+        if block_verdict(fetched, {:hash, hash}, rows[side], n) == :matched,
+          do: put_in(bound, [side, n], hash),
+          else: bound
+      end)
+    end
+  end
 
   # The hash each verified header by number named, for the blocks whose read returned in time.
   defp headers_by_number(route, plan, numbers, until_us) do

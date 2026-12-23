@@ -239,6 +239,22 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert_released(context)
     end
 
+    test "serve the side without rows where a third instance names its empty block",
+         %{chain: chain, canonical: canonical} = context do
+      empty = moved(canonical, %{"logsBloom" => "0x" <> String.duplicate("00", 256)})
+      side = moved(canonical, %{"extraData" => "0x01"})
+
+      add_upstreams(chain, [
+        {"a", [], fixture(empty)},
+        {"b", rows_of(side), fixture(side)},
+        {"c", [], fixture(empty)}
+      ])
+
+      assert %{"result" => [], "lasso_meta" => meta} = meta(chain, block_filter())
+      assert %{"status" => "corroborated", "reason" => "fork"} = meta["log_check"]["comparison"]
+      assert_released(context)
+    end
+
     test "serve the side a third instance names at every height",
          %{chain: chain, canonical: canonical, side: side} = context do
       below = at(canonical, block_number() - 1)
