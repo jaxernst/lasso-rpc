@@ -77,7 +77,9 @@ defmodule LassoCore.LogEvidenceBlocksTest do
         forked = Enum.map([wrong | rest], &Map.put(&1, "blockHash", @fork))
 
         assert verdict(ctx, [first | rest]) == :matched
+        assert verdict(ctx, stamped.(hex(ctx.block.timestamp * 1_000))) == :matched
         assert verdict(ctx, [wrong | rest]) == :contradicted
+        assert verdict(ctx, [wrong, Map.put(first, "blockHash", @fork)]) == :confirm
         assert verdict(ctx, Enum.map(ctx.logs, &Map.delete(&1, "blockTimestamp"))) == :matched
         assert verdict(ctx, stamped.("0xzz")) == :unproven
         assert verdict(ctx, forked) == :confirm
@@ -105,6 +107,11 @@ defmodule LassoCore.LogEvidenceBlocksTest do
     raw = reply(Enum.map([Map.put(hd(logs), "blockNumber", "0x") | logs], &encode/1))
     assert LogBlocks.rows(raw, [block.number]) == :unreadable
     assert LogBlocks.rows(~s({"jsonrpc":"2.0","id":1,"error":{}}), [block.number]) == :unreadable
+
+    for result <- [encode(hd(logs)), ~s("0x"), "null"] do
+      raw = ~s({"jsonrpc":"2.0","id":1,"result":#{result}})
+      assert LogBlocks.rows(raw, [block.number]) == :unreadable
+    end
   end
 
   test "both readings of a log short of trailing null topic positions match", ctx do
@@ -128,13 +135,17 @@ defmodule LassoCore.LogEvidenceBlocksTest do
     assert verdict(ctx, left_out) == :matched
   end
 
-  test "rows of unnamed blocks are dropped as the reply is read", ctx do
+  test "rows of unnamed blocks, and fields a log has not, are dropped as the reply is read",
+       ctx do
     %{block: block, logs: logs} = ctx.blocks["arbitrum_535543687"]
     raw = wide(block, logs)
     assert %{} = rows = LogBlocks.rows(raw, [block.number])
     assert Map.keys(rows) == [block.number]
     assert rows[block.number] == logs
     assert LogBlocks.rows(raw, [block.number + 1]) |> Map.keys() == [block.number + 1]
+
+    nested = Enum.map(logs, &Map.put(&1, "extra", [[%{"deep" => [1]}]]))
+    assert LogBlocks.rows(wide(block, nested), [block.number])[block.number] == logs
   end
 
   defp verdict(ctx, rows, evidence \\ :proof) do

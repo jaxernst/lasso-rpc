@@ -318,15 +318,6 @@ defmodule LassoCore.LogEvidenceTest do
     end
   end
 
-  test "vouched/3 keeps what a header said of a hash for five seconds" do
-    now = 1_000_000_000
-    assert LogEvidence.vouched({"h", :other, now - 5_000_000}, "h", now) == :other
-    assert LogEvidence.vouched({"h", :none, now}, "h", now) == :none
-    assert LogEvidence.vouched({"h", :same, now - 5_000_001}, "h", now) == nil
-    assert LogEvidence.vouched({"h", :same, now}, "other", now) == nil
-    assert LogEvidence.vouched(nil, "h", now) == nil
-  end
-
   test "settled?/2 waits for every requested block", ctx do
     first = {:number, ctx.number}
     second = {:number, ctx.number + 1}

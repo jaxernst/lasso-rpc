@@ -682,9 +682,10 @@ such as a tag bound, was not, and `:unverified` when none was, also for an answe
 reached. Other methods, errors and answers replaced by a delivered error carry no such fact.
 Client metadata projects it as `log_check`, with `filter_match` set to the verdict.
 `completeness` and `log_contents` are `verified` only when the served answer matched verified
-block evidence (see [Log evidence check](#log-evidence-check)). `verify_logs` records
-whether block-evidence checking was enabled for the request. A request at `full` can still
-return an unverified answer. At `off`, the ordinary row filter check still runs. `completeness`
+block evidence (see [Log evidence check](#log-evidence-check)). `verify_logs` names the level
+of a request the check started for, and is absent otherwise, so a request at `off` gets the same
+`log_check` as without the check. A request at `full` can still return an unverified answer. At
+`off`, the ordinary row filter check still runs. `completeness`
 and `log_contents` concern the matching logs committed by the checked blocks' receipts.
 `transactionHash` is outside that commitment.
 `checked_blocks` lists those blocks' hashes and `evidence_basis` says to whom their evidence is
@@ -775,9 +776,8 @@ routing plan captured when the request sends its first logs attempt, so a reload
 changes neither the check nor the level its metadata names.
 `off` is the default, and no bundled profile sets another level. With it off, a logs request
 makes no evidence read, starts no fetch, writes no cache or ETS entry, waits for nothing and
-emits no evidence telemetry; it is served as before, with client metadata's `verify_logs` set to
-`off`. The filter check on each returned row is separate and
-always runs.
+emits no evidence telemetry; it is served as before, and its Outcome and client metadata omit
+`verify_logs`. The ordinary row filter check still runs, and `log_check` keeps its usual fields.
 
 `Lasso.RPC.LogEvidence` checks a client's `eth_getLogs` answer against block evidence before
 the runner accepts it, through `Lasso.RPC.LogProof`. `LassoCore.LogEvidence` decides coverage and
@@ -827,8 +827,7 @@ of two routes still applies.
 The fetch skips a route that refuses `eth_getBlockByNumber`, `eth_getBlockByHash` or
 `eth_getBlockReceipts`, by declaration or as
 learned for system reads, and any provider with a declared `request_budget` in every role, the
-answering one included, by the same rule (`UpstreamAdmission.declared?/1`) that keeps stale
-hedges off it. With no route left the answer is served unverified with `no_evidence_route`. It
+answering one included, as stale hedges skip it. With no route left the answer is served unverified with `no_evidence_route`. It
 reads from the first route, and from the second only when the first lacks the block, fails,
 runs out of time or returns evidence that does not verify. A numbered block above the chain's
 consensus height gets no second route, so polling for a block that does not exist yet costs one
@@ -845,33 +844,17 @@ shows that any waiting filter's bloom admits the block, unless the node already 
 under the header's hash, which is then used and credited to the route that named the hash.
 Evidence is credited to the route that supplied it when it arrives. A node runs at most 32
 fetches. Verified headers and blocks are cached by hash, shared by the chain's profiles, and
-evicted oldest first past 64 MB for the node. A header proves only its own hash, so the hint
-from a block number to its hash belongs to the profile whose route read it, together with that
-route's instance, and every header a fetch verifies at that number for the profile replaces
-it. A numbered read from the cache is credited to the instance in its profile's hint, whoever
-later supplied the same bytes; a read by hash is credited to the instance whose bytes the cache
-holds, since the caller, not an upstream, chose the hash. The cache lives in
+evicted oldest first past 64 MB for the node. An entry is found only by hash, since a header
+proves only its own hash: a numbered block always reads its header from a route, and a verified
+block already held under that hash is then used and credited to the route that named it. A read
+by hash is credited to the instance whose bytes the cache holds, since the caller, not an
+upstream, chose the hash. The cache lives in
 `Lasso.RPC.LogEvidence.Cache`, which stores each entry encoded with `term_to_binary` and counts
 its size, so the bound covers the memory held; decoded, a response's strings can be slices of
-the whole response. A request uses a cached block only when it names the hash or its own
-profile's hint does. When the profile's hint led to a block the answering upstream supplied
-itself, a match on it waits for one header at that number from the first other route, as
-evidence reads order them, within the same wait: a header naming another hash holds the answer
-(`sources_disagree`) with the block, its source and the hint kept, so only a match on another
-upstream's evidence replaces it. A header naming the block only guards against a block the
-answering upstream planted, and the match keeps its `same_source` basis. What the header said is
-kept for the profile, height and hash for five seconds, as is a missing header when the request
-had at least half the wait to hear it; requests in that time, including those that arrive while
-it is read, take it instead of asking, so such a block costs about one header per five seconds.
-So for up to five seconds after a reorg a match can still stand on the replaced block, a real
-block proven for its own hash and reported with `canonicality` unverified; a new block at the
-height has another hash and is asked about afresh. With no header in time, or no other route to
-read, as for a pinned request, the match stands as `same_source`, as does one on a block the
-answering upstream supplied for this request or an earlier attempt of it, or one the request
-names by hash. The basis records which instance the evidence is credited to, not every one that
-agreed with it. Pins and exclusions scope only the
-fetches a request starts: a pinned request can join a fetch, or use a hint, that another of its
-profile's routes supplied.
+the whole response. A match on a block the answering upstream supplied, for this request or an
+earlier attempt of it, stands as `same_source`. The basis records which instance the evidence is
+credited to, not every one that agreed with it. Pins and exclusions scope only the fetches a
+request starts: a pinned request can join a fetch that another of its profile's routes started.
 
 An accepted answer waits for missing evidence at most 500 ms per request, and never closer
 than 50 ms to the request deadline. A bloom that rules the filter out proves an empty answer
@@ -889,22 +872,9 @@ the evidence's hash. That header comes from the answering upstream, whose own bl
 its answer wrong, or, when its route cannot be used, from the first route, as evidence reads
 order them, that is neither the answering upstream nor the evidence's source. The read gets
 the rest of the answer's wait. A header naming another hash leaves the answer unverified
-(`sources_disagree`), never becomes the profile's hint, and drops the hint at its height; no
-header in time leaves it `unconfirmed`, as with a provider that has not reached the block yet.
-When that block's evidence came from the cache through the profile's hint, as after a reorg
-or a block most providers invented, the hint
-outlived what it named: the block is fetched again once per request, within the rest of the
-same wait, as any fetch the request starts (one header read by number, then its receipts by
-hash when the filter's bloom admits the block and the node does not already hold it, and the
-same from one spare route if that one fails), and the answer is judged again against it with
-its bloom-only rows and header confirmation as before, but never a second fetch. Routes are
-asked in the usual order, except that the upstream that supplied the replaced block and then the
-answering upstream are asked last: a liar would only repeat the block it planted, and the
-answering upstream's own block never counts here, since it already named that block and would only
-vouch for itself. The new evidence names its source and stays for the request's alternates only
-when it settles the answer. Without another source's proven evidence in time, or when the answer
-disagrees with that too, the old evidence and verdict stay, so the answer is still held. Evidence the request
-fetched itself is never read again. A contradiction (an omitted, altered, extra or
+(`sources_disagree`); no header in time leaves it `unconfirmed`, as with a provider that has not
+reached the block yet.
+A contradiction (an omitted, altered, extra or
 reordered row) releases the answer and fails over like a typed head-policy rejection, within the
 request's pins, deadline and send budget, and exhaustion answers
 `-32000 Upstream logs contradict block evidence`, also when every upstream's own header names a

@@ -210,9 +210,8 @@ defmodule LassoCore.LogProof do
 
   @doc """
   The verdict on an `eth_getLogs` answer's decoded rows under its filter, given bound blocks
-  that cover every block the filter selects. With `:proven`, the rows are those of the given
-  blocks only, one per height: the filter's block bounds count as met, and its address and
-  topics still select.
+  that cover every block the filter selects. With `:proven`, the rows are those of one given
+  block only: the filter's block bounds count as met, and its address and topics still select.
   """
   @spec compare([block()], term(), term(), :request | :proven) :: verdict()
   def compare(blocks, criteria, rows, scope \\ :request) do
@@ -642,10 +641,8 @@ defmodule LassoCore.LogProof do
 
   # Coverage
 
-  defp covered(:proven, _filter, blocks) do
-    numbers = :lists.foldl(fn %{number: n}, acc -> Map.put(acc, n, true) end, %{}, blocks)
-    {:ok, {:numbers, numbers}, blocks}
-  end
+  # Proven rows are already those of the given block, so the span admits no other.
+  defp covered(:proven, _filter, [%{hash: hash}] = blocks), do: {:ok, {:hash, hash}, blocks}
 
   defp covered(:request, filter, blocks) do
     with {:ok, span} <- block_span(filter),
@@ -793,7 +790,6 @@ defmodule LassoCore.LogProof do
   # A request that names its block admits no other, so such a row is an extra, not a fork.
   defp within?({:hash, _hash}, _number), do: false
   defp within?({:range, from, to}, number), do: number >= from and number <= to
-  defp within?({:numbers, numbers}, number), do: Map.has_key?(numbers, number)
 
   defp tally(expected, answer, blocks) do
     wanted =

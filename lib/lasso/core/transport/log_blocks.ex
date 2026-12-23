@@ -22,6 +22,8 @@ defmodule Lasso.Core.Transport.LogBlocks do
   @topics 4
   @upper ["A", "B", "C", "D", "E", "F", "X"]
   @upper_key {__MODULE__, :upper}
+  @kept ~w(result address topics data blockNumber blockHash blockTimestamp transactionHash
+           transactionIndex logIndex removed)
 
   @type t :: {[LassoCore.LogCompare.block()], open()} | :unreadable
   @typep open ::
@@ -118,11 +120,14 @@ defmodule Lasso.Core.Transport.LogBlocks do
     _undecodable -> :unreadable
   end
 
+  # Only the reply's `result` and a log's own keys are kept, so an unknown field, however
+  # deep, holds no memory.
   defp object(pairs, outer) do
     object = :maps.from_list(pairs)
     spelled? = :lists.all(&(LassoCore.LogFilter.alias_of(&1) == nil), :maps.keys(object))
     readable? = map_size(object) == length(pairs) and spelled?
-    {if(readable?, do: object, else: Map.put(object, :unreadable, true)), outer}
+    kept = :maps.with(@kept, object)
+    {if(readable?, do: kept, else: Map.put(kept, :unreadable, true)), outer}
   end
 
   defp named_row(%{} = row, acc, named) do

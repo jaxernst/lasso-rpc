@@ -23,9 +23,6 @@ defmodule LassoCore.LogEvidence do
 
   @max_span 2
   @failed_ttl_us 300_000_000
-  # What another route's header said of a block stands this long, so a block costs about one
-  # header per interval and a reorg leaves a match on the replaced block standing no longer.
-  @vouch_ttl_us 5_000_000
 
   # The route's own doing: an error answer, an unreadable one, a header for another block,
   # evidence that does not hash to what it claims, or reads that outlast the route's time. A
@@ -49,7 +46,6 @@ defmodule LassoCore.LogEvidence do
           | {:unverified, atom()}
   @type verdict :: :matched | {:contradicted, atom()} | {:unverified, atom()}
   @type basis :: :independent | :same_source | :none
-  @type vouched :: {binary(), :same | :other | :none, integer()}
   @type finding :: %{verdict: verdict(), basis: basis(), blocks: [<<_::256>>]}
   @type facts :: %{
           completeness: :verified | :unverified,
@@ -137,16 +133,6 @@ defmodule LassoCore.LogEvidence do
   def failed?({:unverified, _reason}, _in_time), do: nil
   def failed?(_evidence, in_time), do: not in_time
 
-  @doc """
-  What another route's header said of the block with this hash, `:same`, `:other` or `:none`, as
-  recorded with when, for five seconds; `nil` once the record is older or names another hash.
-  """
-  @spec vouched(vouched() | nil, binary(), integer()) :: :same | :other | :none | nil
-  def vouched({hash, outcome, at_us}, hash, now_us) when now_us - at_us <= @vouch_ttl_us,
-    do: outcome
-
-  def vouched(_vouched, _hash, _now_us), do: nil
-
   @doc "Whether every requested block has evidence or a reason it has none."
   @spec settled?([selector()], %{optional(selector()) => evidence()}) :: boolean()
   def settled?(selectors, evidence),
@@ -179,11 +165,12 @@ defmodule LassoCore.LogEvidence do
   One side's verdict on one block named inside a wide answer, given the block's evidence under
   `selector` and the side's rows in that block, or `:unreadable`. The answer's block bounds
   count as met. A contradiction stands on the receipts alone only when every one of the side's
-  rows names the evidence's hash, and then a row's `blockTimestamp` other than the header's
-  contradicts too, while one that cannot be read leaves the block `:unproven`; a side with no rows there, or rows naming another hash, is
-  `:confirm`: contradicted only once a header read now by number, from a source other than the
-  evidence's, names that hash. Late, missing or unreadable evidence, rows past the receipts or
-  proven only by a bloom, and transaction hashes the receipts disagree with are `:unproven`.
+  rows names the evidence's hash. Then a row's `blockTimestamp` contradicts too unless it is the
+  header's timestamp in seconds or in milliseconds, since clients give either, and one that
+  cannot be read leaves the block `:unproven`. A side with no rows there, or rows naming another
+  hash, is `:confirm`: contradicted only once its own upstream's header read now by number names
+  that hash. Late, missing or unreadable evidence, rows past the receipts or proven only by a
+  bloom, and transaction hashes the receipts disagree with are `:unproven`.
   """
   @spec proven(selector(), evidence() | nil, map(), [map()] | :unreadable) ::
           :matched | :contradicted | :confirm | :unproven
@@ -216,8 +203,8 @@ defmodule LassoCore.LogEvidence do
     end
   end
 
-  # Rows naming the evidence's block are held to its header's timestamp; a row without one says
-  # nothing about it.
+  # Rows naming the evidence's block are held to its header's timestamp, in seconds or
+  # milliseconds; a row without one says nothing about it.
   defp timestamps(rows, timestamp) when is_integer(timestamp),
     do: :lists.foldl(&row_timestamp(&1, &2, timestamp), :same, rows)
 
@@ -232,7 +219,7 @@ defmodule LassoCore.LogEvidence do
 
       value ->
         case quantity(value) do
-          {:ok, ^timestamp} -> acc
+          {:ok, value} when value == timestamp or value == timestamp * 1_000 -> acc
           {:ok, _other} -> :other
           :error -> :unreadable
         end
