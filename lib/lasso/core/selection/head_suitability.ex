@@ -6,7 +6,15 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
   A selection phase captures its evidence once from the scope's head snapshot,
   which carries every scope transport's latest observation and is refreshed when
   observations are written: the observations, the round lags for a moving head,
-  the band and the chain's cadence. `assess/2` is pure over that capture:
+  the band and the chain's cadence. `assess/2` is pure over that capture.
+
+  A route is judged by its own fresh observation, or else by its instance's
+  fresh observation from the other transport, so a WebSocket route whose feed
+  went quiet or never ran takes the evidence its HTTP polls keep. Stale
+  observations are never borrowed. For a fixed height, neither is one below the
+  route's own last height, which most likely describes another backend, and for
+  a fixed request height, a route whose own observation of any age reached the
+  height borrows nothing and stays `:unknown`. The verdict is:
 
   - `:against` needs a fresh observation at the qualified reference height
     with a different block hash, or:
@@ -14,17 +22,17 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
     judges a route. A round with at least two of the scope's head-observing
     upstreams measures each one's lag behind the round's mark, and both of an
     upstream's routes take the lag its upstream last measured. A lag counts
-    while it was measured no longer ago than the route's own observation
+    while it was measured no longer ago than the judged observation's
     freshness window: above the band it is `:against`, otherwise `:supports`.
     Routes no round measured, such as routes whose profile turns background
     observations off, are `:unknown`. Passive observations never change a
     moving-head verdict;
   - for a fixed height, `:supports` needs fresh evidence at or above it, and
     `:against` needs fresh evidence that stays short of it even when credited
-    with the blocks the chain could have produced since it was observed, at the
-    fastest cadence the chain has shown, or at twice the configured rate until
-    cadence is measured; without either, an exact request height uses the
-    observed height while a recovery height remains unknown. A request height
+    with the blocks the chain could have produced since it was observed, at
+    twice the rate of its configured block time; without a block time, an exact
+    request height uses the observed height while a recovery height remains
+    unknown. A request height
     above a route's observation gets no credit while its upstream's round lag,
     as above, exceeds the band and the observation stays more than the band
     below the height that round says it should have reached: such a route is
@@ -370,14 +378,52 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
 
   @doc "The verdict and its reason for one route under the captured evidence."
   @spec assess(t(), route()) :: {verdict(), reason()}
-  def assess(%__MODULE__{} = capture, route) do
-    case Map.fetch(capture.evidence, route) do
-      {:ok, %{fresh?: true, branch_conflict?: true}} -> {:against, :branch_conflict}
-      {:ok, %{fresh?: true} = observation} -> judge(capture, observation)
-      {:ok, _stale} -> {:unknown, :observation_stale}
-      :error -> {:unknown, :no_observation}
+  def assess(%__MODULE__{evidence: evidence} = capture, route) do
+    case judged_observation(capture, route) do
+      {_transport, %{branch_conflict?: true}} -> {:against, :branch_conflict}
+      {_transport, observation} -> judge(capture, observation)
+      nil when is_map_key(evidence, route) -> {:unknown, :observation_stale}
+      nil -> {:unknown, :no_observation}
     end
   end
+
+  @doc """
+  The transport and fresh observation a route is judged by, or nil when it has
+  none to use.
+  """
+  @spec judged_observation(t(), route()) :: {:http | :ws, evidence()} | nil
+  def judged_observation(%__MODULE__{evidence: evidence} = capture, {instance, transport} = route) do
+    case {Map.get(evidence, route), capture.requirement} do
+      {%{fresh?: true} = own, _requirement} ->
+        {transport, own}
+
+      {%{height: observed}, {:request_height, height}} when observed >= height ->
+        nil
+
+      {own, requirement} ->
+        borrow(
+          Map.get(evidence, {instance, sibling(transport)}),
+          own,
+          requirement,
+          sibling(transport)
+        )
+    end
+  end
+
+  # A moving head is judged by the upstream's shared round lag. A fixed height judges the
+  # borrowed height itself, so a sibling below the route's own last height, most likely another
+  # backend's head, is not borrowed for one.
+  defp borrow(%{fresh?: true, height: height}, %{height: own}, requirement, _transport)
+       when requirement != :at_head and height < own,
+       do: nil
+
+  defp borrow(%{fresh?: true} = observation, _own, _requirement, transport),
+    do: {transport, observation}
+
+  defp borrow(_stale_or_missing, _own, _requirement, _transport), do: nil
+
+  defp sibling(:http), do: :ws
+  defp sibling(:ws), do: :http
 
   defp judge(%__MODULE__{requirement: :at_head, band: band}, observation) do
     case observation.round_lag do
