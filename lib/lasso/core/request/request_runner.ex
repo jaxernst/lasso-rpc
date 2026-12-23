@@ -50,7 +50,8 @@ defmodule Lasso.RPC.RequestRunner do
       capacity_adapter: ProviderCapacity.configured(),
       fallback: nil,
       recovery: nil,
-      bypass?: false
+      bypass?: false,
+      trial_resting: trial_resting()
     }
 
     result = step(state, {:start, %{}, [], %{}})
@@ -315,7 +316,7 @@ defmodule Lasso.RPC.RequestRunner do
     route = observed.route
 
     Logger.warning(
-      "TRIALTRY req=#{walk.ctx.request_id} m=#{walk.ctx.method} p=#{walk.channel.provider_id} t=#{walk.channel.transport} e=#{inspect(observed.ending)}"
+      "TRIALTRY req=#{walk.ctx.request_id} m=#{walk.ctx.method} p=#{walk.channel.provider_id} t=#{walk.channel.transport} r=#{MapSet.member?(state.trial_resting, {walk.channel.instance_id, walk.channel.transport})} e=#{inspect(observed.ending)}"
     )
 
     cond do
@@ -491,6 +492,11 @@ defmodule Lasso.RPC.RequestRunner do
        when rule in ["B", "D"],
        do: true
 
+  defp trial_free?("F", state, Ending.response(error_category: {:some, :quota})) do
+    %{instance_id: instance, transport: transport} = state.walk.channel
+    not MapSet.member?(state.trial_resting, {instance, transport})
+  end
+
   defp trial_free?("D", _state, Ending.transport_failure(dispatch_certainty: :not_dispatched)),
     do: true
 
@@ -507,6 +513,21 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp trial_free?(_rule, _state, _ending), do: false
+
+  defp trial_resting do
+    now_ms = System.monotonic_time(:millisecond)
+
+    :lasso_instance_state
+    |> :ets.match_object({{:rate_limit, :_, :_}, :_})
+    |> Enum.flat_map(fn
+      {{:rate_limit, instance, transport}, %{expiry_ms: expiry}} when expiry > now_ms ->
+        [{instance, transport}]
+
+      _ ->
+        []
+    end)
+    |> MapSet.new()
+  end
 
   defp trial_server_failure?(Ending.response(error_category: {:some, :provider_failure})),
     do: true
