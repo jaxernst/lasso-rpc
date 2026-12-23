@@ -476,8 +476,9 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp failure_evidence(state, _observed, true), do: excluded(state)
 
-  defp failure_evidence(%{walk: %{ctx: ctx}} = state, %{ending: ending}, false) do
-    if SignedSend.refused?(ctx, ending) or trial_free?(state, ctx, ending),
+  defp failure_evidence(%{walk: %{ctx: ctx}} = state, %{ending: ending} = observed, false) do
+    if SignedSend.refused?(ctx, ending) or trial_free?(state, ctx, ending) or
+         trial_health_free?(ctx, observed),
       do: excluded(state),
       else: {state, %{}}
   end
@@ -513,6 +514,15 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp trial_free?(_rule, _state, _ending), do: false
+
+  defp trial_health_free?(ctx, observed) do
+    {category, _code} = Request.attempt_error_summary(observed.error)
+
+    System.get_env("LASSO_TRIES_RULE", "A") == "G" and
+      RequestContext.execution_safety(ctx) == :replay_safe and
+      category != :timeout and Classify.provider_health_failure?(category) and
+      not match?(Ending.deadline(), observed.ending)
+  end
 
   defp trial_resting do
     now_ms = System.monotonic_time(:millisecond)
