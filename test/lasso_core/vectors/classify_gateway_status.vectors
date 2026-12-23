@@ -1,0 +1,16 @@
+%% LassoCore.Classify: a JSON-RPC error body under an HTTP gateway status. Each term after the
+%% first is {Function, Args, Result}. A 502, 503 or 504 turns a server-range code with
+%% unrecognized wording into a server error, which a provider rule cannot override. A 500 leaves
+%% it unclassified, since some nodes answer ordinary call errors with 500. Recognized wording and
+%% definitive codes keep their class under any of these statuses.
+{module,'Elixir.LassoCore.Classify'}.
+{baseline,[-32000,<<"Service unavailable">>,<<"Service unavailable">>,nil,502],{ok,{server_error,http_status,unknown}}}.
+{baseline,[-32000,<<"Service unavailable">>,<<"Service unavailable">>,nil,503],{ok,{server_error,http_status,unknown}}}.
+{baseline,[-32000,<<"Service unavailable">>,<<"Service unavailable">>,nil,504],{ok,{server_error,http_status,unknown}}}.
+{baseline,[-32099,nil,nil,nil,503],{ok,{server_error,http_status,unknown}}}.
+{baseline,[-32000,<<"Service unavailable">>,<<"Service unavailable">>,nil,500],{ok,{unclassified_server_error,code_based,unknown}}}.
+{baseline,[-32000,<<"Service unavailable">>,<<"Service unavailable">>,nil,nil],{ok,{unclassified_server_error,code_based,unknown}}}.
+{baseline,[-32000,<<"rate limit exceeded">>,<<"rate limit exceeded">>,nil,503],{ok,{rate_limit,message_pattern,unknown}}}.
+{baseline,[-32000,<<"execution reverted">>,<<"execution reverted">>,nil,503],{ok,{execution_revert,message_pattern,unknown}}}.
+{baseline,[-32601,<<"Service unavailable">>,<<"Service unavailable">>,nil,503],{ok,{method_not_found,definitive_code,unknown}}}.
+{baseline,[1,<<"Service unavailable">>,<<"Service unavailable">>,nil,503],{ok,{unknown_error,code_based,unknown}}}.

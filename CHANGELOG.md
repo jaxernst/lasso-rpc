@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A provider that answers HTTP 502, 503 or 504 with a JSON-RPC error body now counts as a server error and opens its circuit like one answering an HTML 5xx. Recognized wording, such as a rate limit or a revert, keeps its class. HTTP 500 is unchanged, because some nodes use it for ordinary call errors.
+
 ## [0.15.0] - 2026-12-23
 
 ### Upgrade notes
