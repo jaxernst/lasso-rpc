@@ -759,11 +759,16 @@ which keeps its own provider unless one is found:
   providers with background observation, and a block time from the profile or from Lasso.
 
 Trying a provider means subscribing to its feed, in priority order, each for at most the
-timeout. The stream moves only when that feed delivers a head that is ahead, one provider serves
-both ends of the remaining gap over HTTP fast enough to replay it within 15 seconds, and the gap
-leaves a tenth of the replay allowance free. The move replays through that provider. A quiet feed that sends a
-head in the meantime keeps the stream. A move doesn't count the old provider as failed, so it
-can serve the replay and take the stream back.
+timeout. The stream moves when all of these hold:
+
+- That feed delivers a head that is ahead, and isn't the timeout behind the last block the
+  stream delivered.
+- One provider serves both ends of the remaining gap over HTTP, fast enough to replay it within
+  15 seconds. The move replays through that provider.
+- The gap leaves a tenth of the replay allowance free.
+- A quiet feed hasn't sent a head in the meantime.
+
+A move doesn't count the old provider as failed, so it can take the stream back.
 
 Providers with an open circuit or resting for a rate limit are neither asked nor tried. A
 provider whose feed went quiet in the last five minutes is tried after the others until it

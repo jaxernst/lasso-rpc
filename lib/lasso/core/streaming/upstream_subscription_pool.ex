@@ -1705,6 +1705,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
       with {:ok, height} <- HeadFeed.first_head(channel, new_heads_timeout_ms(state)),
            true <- HeadFeed.ahead?(trigger, height, last_head, limits),
            {:ok, delivered} <- settled_delivery(state, pool_key, @replay_settle_ms),
+           true <- keeps_up?(height, delivered, limits),
            {:ok, source} <- replay_source(state, delivered, height, limits.replay) do
         {:better, channel.provider_id, height, source}
       else
@@ -1730,6 +1731,11 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
         delivered
     end
   end
+
+  # Replay can take a quiet stream past the target's feed. The target's head was read before
+  # that replay settled, so it may trail a little, but not by more than a feed may fall behind.
+  defp keeps_up?(_height, nil, _limits), do: true
+  defp keeps_up?(height, delivered, limits), do: delivered - height < (limits.max_lag || 1)
 
   # A move replays the blocks up to the new head one at a time over HTTP, and ends the stream
   # when that fails or takes too long. So the provider that replays them has to serve both ends

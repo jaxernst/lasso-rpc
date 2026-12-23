@@ -189,6 +189,22 @@ defmodule Lasso.HeadFeedFailoverTest do
     Rpc.close!(wire)
   end
 
+  test "a replayed stream keeps its provider when the other feed is behind it", %{chain: chain} do
+    [a, b] = fleets(chain, ["a", "b"], head: 100)
+    {wire, subscription} = subscribe(chain)
+    Fleet.notify(upstream_subscription(a), header(100))
+    assert_head(wire, subscription, 100)
+
+    set_head([a, b], 160)
+    behind = upstream_subscription(b)
+    for height <- 101..160, do: assert_head(wire, subscription, height)
+    Fleet.notify(behind, header(110))
+    Eventually.assert_eventually(fn -> is_nil(feed_check(chain)) end)
+    assert pool_entry(chain).primary_provider_id == a.name
+    assert pool_entry(chain).last_head == 100
+    Rpc.close!(wire)
+  end
+
   test "a check that ends while its stream has no provider is still cleared", %{chain: chain} do
     [a, b] = fleets(chain, ["a", "b"], head: 100, ws_only: ["b"])
     {wire, subscription} = subscribe(chain)
