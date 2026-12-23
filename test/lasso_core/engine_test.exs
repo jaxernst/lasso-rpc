@@ -212,6 +212,7 @@ defmodule LassoCore.EngineTest do
           {:ok, route},
           {:failure, route, :execution_revert, :terminal, %{}},
           {:failure, route, :network_error, :fallback, %{}},
+          :cancelled,
           :hang
         ]),
       facts: facts(),
@@ -326,18 +327,19 @@ defmodule LassoCore.EngineTest do
     plain_policy = %{settle: :first_accepted, max_sends: policy.max_sends, hedge_after_us: :none}
     lane_fleet = Enum.map(fleet, &Map.delete(&1, :facts))
     plain = EngineSimulation.run(plain_policy, @quorum_deadline, lane_fleet, abort_at: abort_at)
-    {observed_at, observed} = lane_finish(run.log)
-    {plain_at, plain_reply} = lane_finish(plain.log)
+    {observed_at, observed, answered?} = lane_finish(run.log)
+    {plain_at, plain_reply, plain_answered?} = lane_finish(plain.log)
     context = context <> "\nplain #{inspect(plain.log, limit: :infinity)}"
 
     case {observed, plain_reply} do
-      {same, same} when elem(same, 0) == :attempt ->
+      {same, same} when answered? ->
         assert observed_at >= plain_at and observed_at <= plain_at + wait + proof, context
 
       {same, same} ->
         assert observed_at == plain_at, context
 
       {{:stopped, :caller_gone}, {:attempt, _}} ->
+        assert plain_answered?, context
         assert observed_at == abort_at and abort_at >= plain_at, context
 
       _different ->
@@ -345,7 +347,8 @@ defmodule LassoCore.EngineTest do
     end
   end
 
-  # The finish time and reply, with attempt IDs counted among the lane's dispatches only.
+  # The finish time and reply, with attempt IDs counted among the lane's dispatches only, and
+  # whether the reply is an attempt that answered.
   defp lane_finish(log) do
     lane =
       for {_, {:dispatch, id, role, _, :request, _}} <- log,
@@ -355,6 +358,8 @@ defmodule LassoCore.EngineTest do
     index = lane |> Enum.with_index() |> Map.new()
     [{at, %{reply: reply}}] = for {at, {:finish, outcome}} <- log, do: {at, outcome}
 
+    answered? = match?({:attempt, _}, reply) and answered_in?(log, reply)
+
     reply =
       case reply do
         {:attempt, id} -> {:attempt, index[id]}
@@ -362,7 +367,17 @@ defmodule LassoCore.EngineTest do
         other -> other
       end
 
-    {at, reply}
+    {at, reply, answered?}
+  end
+
+  defp answered_in?(log, {:attempt, id}) do
+    Enum.any?(log, fn
+      {_, {:event, {:result, ^id, result}}} when is_tuple(result) ->
+        elem(result, 0) in [:ok, :missing_block]
+
+      _entry ->
+        false
+    end)
   end
 
   defp check_quorum_sends(run, policy, roles, cancels, outcome, context) do
@@ -376,12 +391,14 @@ defmodule LassoCore.EngineTest do
   end
 
   defp check_quorum_reply(settings, roles, reports, %{log_quorum: verdict} = outcome, context) do
-    accepted = for {id, result} <- reports, elem(result, 0) == :ok, do: id
+    accepted = for {id, result} <- reports, is_tuple(result), elem(result, 0) == :ok, do: id
+    cancelled = for {id, :cancelled} <- reports, do: id
     peer = Enum.find_value(roles, fn {id, role} -> if role == :quorum, do: id end)
     aborted = match?({:stopped, _}, outcome.reply)
 
     case outcome.reply do
-      {:attempt, id} -> assert id in accepted, context
+      # A cancelled attempt keeps its own reply, as it would alone.
+      {:attempt, id} -> assert id in accepted or id in cancelled, context
       _ -> :ok
     end
 
@@ -407,7 +424,7 @@ defmodule LassoCore.EngineTest do
 
   defp check_quorum_evidence(settings, roles, reports, %{log_quorum: verdict} = outcome, context) do
     answers =
-      for {id, result} <- reports, elem(result, 0) == :ok do
+      for {id, result} <- reports, is_tuple(result), elem(result, 0) == :ok do
         facts = if tuple_size(result) == 3, do: elem(result, 2), else: %{}
         {if(roles[id] == :quorum, do: :peer, else: :lane), facts}
       end
