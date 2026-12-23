@@ -24,7 +24,9 @@ defmodule Lasso.Harness.DueProbeSpacingTest do
 
       probes = with_pressure(readers, fn -> probe_arrivals(flapping, 17_000) end)
 
-      assert length(held_reads(flapping) -- held_before) >= 6
+      # Two readers time out together twice, and three failures in a row move the upstream
+      # behind the backup for 30 s, longer than this window.
+      assert length(held_reads(flapping) -- held_before) == 4
       assert length(probes) >= 3
       assert_spaced(probes, interval)
 

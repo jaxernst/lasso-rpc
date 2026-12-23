@@ -15,13 +15,7 @@ defmodule Lasso.Test.Harness.ExcludedProvidersTest do
     world(~w(first second third), %{}, fn tenant, fleets ->
       Fleet.script(fleets["second"], "eth_getBalance", [], @unavailable)
 
-      for strategy <- [:priority, :load_balanced, :fastest, :balanced_fast] do
-        options = options(tenant, strategy: strategy, exclude_providers: ["first"])
-        assert {{:ok, "0x10"}, sends} = call(fleets, options)
-        refute "first" in sends
-        assert "third" in sends
-      end
-
+      # Before `second` has failed three reads in a row, which would move it behind `third`.
       priority = options(tenant, exclude_providers: ["first"])
       assert {{:ok, "0x10"}, ["second", "third"]} = call(fleets, priority)
 
@@ -33,6 +27,13 @@ defmodule Lasso.Test.Harness.ExcludedProvidersTest do
         )
 
       assert {{:ok, "0x10"}, ["second", "third"]} = call(fleets, pinned)
+
+      for strategy <- [:priority, :load_balanced, :fastest, :balanced_fast] do
+        options = options(tenant, strategy: strategy, exclude_providers: ["first"])
+        assert {{:ok, "0x10"}, sends} = call(fleets, options)
+        refute "first" in sends
+        assert "third" in sends
+      end
     end)
   end
 
