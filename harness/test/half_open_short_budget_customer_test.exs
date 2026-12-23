@@ -146,7 +146,7 @@ defmodule Lasso.Harness.HalfOpenShortBudgetCustomerTest do
   defp start_normal(acc, _credentials, _deadline), do: acc
 
   # A read refused while the lease is taken returns at once; one that holds the lease runs out its
-  # whole budget.
+  # whole budget and answers a timeout.
   defp short_read(credentials, n, parent) do
     started = now()
     params = [address(n), "latest"]
@@ -156,8 +156,10 @@ defmodule Lasso.Harness.HalfOpenShortBudgetCustomerTest do
     read
   end
 
-  defp waited_out?(%{ms: ms, body: body}),
-    do: ms >= @short_budget_ms and not Map.has_key?(body, "result")
+  defp waited_out?(%{ms: ms, body: %{"error" => %{"code" => -32_007}}}),
+    do: ms >= @short_budget_ms
+
+  defp waited_out?(_read), do: false
 
   defp flush_fleet_reports do
     receive do
