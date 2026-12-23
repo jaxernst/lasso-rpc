@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.15.0] - 2026-12-22
+## [0.15.0] - 2026-12-23
 
 ### Upgrade notes
 
@@ -77,12 +77,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- **Provider credentials in crash reports.** Before 0.15.0, a crash report or an `inspect/1` of fleet or transport data could print provider credentials in full. That covers provider header values, including the `Authorization` header Lasso builds from `api_key` or from URL userinfo; `api_key`, `auth_headers` and `credentials`; and keys in an endpoint's path or query. Lasso's console formatters reduce a full URL in a log line to its origin, but they did not mask header values, the `api_key` in the default text format, or the path and query the HTTP transport stores apart from the URL. This happened only when a process holding that data crashed or was inspected. 0.15.0 omits these fields from `inspect/1` and from crash reports. If you configure provider credentials in headers, `api_key` or endpoint URLs, check your logs and anywhere they were copied (log collectors, error trackers, support tickets) for crash reports containing provider configuration. Search by field name, such as `headers:`, `api_key:` or `path:`, never by the key itself. Replace any key that may have reached a place others can read.
+- **Provider credentials in crash reports.** Every release before 0.15.0 is affected: a crash report or an `inspect/1` of fleet or transport data could print provider credentials in full. That covers provider header values, including the `Authorization` header Lasso builds from `api_key` or from URL userinfo; `api_key`, `auth_headers` and `credentials`; and keys in an endpoint's path or query. Lasso's console formatters reduce a full URL in a log line to its origin, but they did not mask header values, the `api_key` in the default text format, or the path and query the HTTP transport stores apart from the URL. This happened only when a process holding that data crashed or was inspected. 0.15.0 leaves these fields out when Lasso's own provider data is inspected or printed in a crash report. Save your current logs before you upgrade: recreating a Docker container deletes them, so you couldn't check them afterwards. On Kubernetes, run `kubectl logs <pod> --all-containers > lasso-old-<pod>.log` once for each pod, and if the pod has restarted, run it again with `--previous` into a second file, such as `lasso-old-<pod>-previous.log`, because the second run would otherwise overwrite the first. If you configure provider credentials in headers, `api_key` or endpoint URLs, check your logs and anywhere they were copied (log collectors, error trackers, support tickets) for crash reports containing provider configuration. Search by field name, such as `headers:`, `api_key:`, `path:`, `query:` or each provider's own header names, never by the key itself. Replace any key that may have reached a place others can read.
 - **What 0.15.0 still does not hide.** The values remain in memory and can still appear in:
   - `inspect` with `structs: false`, including in IEx;
   - `:observer` and other OTP views of process state;
-  - an Erlang crash dump. A VM crash writes `erl_crash.dump` into Lasso's working directory with raw memory, keys included. Set `ERL_CRASH_DUMP` to a protected path, or `ERL_CRASH_DUMP_BYTES=0` to turn dumps off.
-  - Your own `:telemetry` handlers on Finch events, such as OpenTelemetry instrumentation, receive each full upstream request by design, headers and URL included.
+  - an Erlang crash dump. A VM crash writes `erl_crash.dump` into Lasso's working directory with raw memory, keys included. Set `ERL_CRASH_DUMP` to a protected path, or `ERL_CRASH_DUMP_BYTES=0` to turn dumps off;
+  - an error that prints a raw provider configuration map, such as one your host code passes to Lasso, or a crash of the WebSocket client while it is connecting;
+  - your own `:telemetry` handlers on Finch events, such as OpenTelemetry instrumentation, which receive each full upstream request by design, headers and URL included.
 - mint is 1.12.0, hpax 1.1.1, decimal 3.2.1, Phoenix LiveView 1.1.36 and Postgrex 0.23.1, which fix their published advisories. The mint fix restores the hostname check for TLS chains that end at an end-entity certificate in the trust store.
 - Plug is 1.21.0, which fixes EEF-CVE-2026-155471: `Plug.Upload` created its temporary directory so that other local users could read uploaded files. Request size limits are unchanged; the generic 413 body on non-RPC paths now reads `Content Too Large`.
 
