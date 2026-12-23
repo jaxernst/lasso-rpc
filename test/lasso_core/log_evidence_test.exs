@@ -205,6 +205,27 @@ defmodule LassoCore.LogEvidenceTest do
       assert {:unverified, :transaction_hash_mismatch} =
                LogEvidence.judge([{:number, number}], evidence, filter, renamed)
     end
+
+    test "a row that repeated a key is judged on its values, and its marker changes no verdict",
+         ctx do
+      %{block: block, logs: logs, number: number, filter: filter} = ctx
+      selector = {:number, number}
+      evidence = %{selector => {:verified, block}}
+      marked = fn rows -> List.update_at(rows, -1, &Map.put(&1, :repeated, true)) end
+      altered = List.update_at(logs, -1, &Map.put(&1, "data", "0x" <> String.duplicate("ff", 32)))
+      past = %{"transactionIndex" => hex(10_000), "logIndex" => hex(10_000)}
+      cases = [logs, altered, Enum.drop(logs, 1), logs ++ [Map.merge(List.last(logs), past)]]
+
+      for rows <- cases do
+        unmarked = LogEvidence.judge([selector], evidence, filter, rows)
+        repeated = LogEvidence.judge([selector], evidence, filter, marked.(rows))
+        expected = if unmarked == :matched, do: {:unverified, :malformed_answer}, else: unmarked
+        assert repeated == expected
+      end
+
+      assert {:contradicted, :altered} =
+               LogEvidence.judge([selector], evidence, filter, marked.(altered))
+    end
   end
 
   describe "to_confirm/5" do
@@ -264,6 +285,68 @@ defmodule LassoCore.LogEvidenceTest do
       assert {:unverified, :sources_disagree} = LogEvidence.confirmed(verdict, [:none, :other])
       assert {:unverified, :unconfirmed} = LogEvidence.confirmed(verdict, [:same, :none])
     end
+  end
+
+  test "unnamed/3 lists each numbered block the answer has no row in, with its evidence's hash",
+       ctx do
+    selector = {:number, ctx.number}
+    next = {:number, ctx.number + 1}
+    hash = ctx.block.hash
+    evidence = %{selector => {:verified, ctx.block}}
+
+    assert [{^selector, ^hash}, {^next, nil}] =
+             LogEvidence.unnamed([selector, next], evidence, [])
+
+    assert [{^next, nil}] = LogEvidence.unnamed([selector, next], evidence, ctx.logs)
+    assert [] = LogEvidence.unnamed([{:hash, hash}], %{}, [])
+  end
+
+  test "named/2 needs every own header to name the evidence's block" do
+    fork = {:unverified, :different_block}
+
+    assert LogEvidence.named(:matched, []) == :same
+    assert LogEvidence.named({:contradicted, :missing}, [:same, :same]) == :same
+    assert LogEvidence.named(fork, []) == :other
+    assert LogEvidence.named(:matched, [:same, :other]) == :other
+    assert LogEvidence.named(fork, [:none]) == :none
+    assert LogEvidence.named(:matched, [:other, :none]) == :none
+  end
+
+  test "names_side?/2 needs every own header to name the evidence's hash at its block", ctx do
+    selector = {:number, ctx.number}
+    next = {:number, ctx.number + 1}
+    hash = ctx.block.hash
+    evidence = %{selector => {:verified, ctx.block}, next => {:ruled_out, %{hash: <<2::256>>}}}
+
+    assert LogEvidence.names_side?([], evidence)
+    assert LogEvidence.names_side?([{selector, hash}, {next, <<2::256>>}], evidence)
+    refute LogEvidence.names_side?([{selector, <<1::256>>}], evidence)
+    refute LogEvidence.names_side?([{selector, hash}, {next, <<1::256>>}], evidence)
+    refute LogEvidence.names_side?([{selector, hash}], %{selector => {:unverified, :late}})
+    refute LogEvidence.names_side?([{selector, nil}], %{selector => {:unverified, :late}})
+  end
+
+  test "held/2 refuses only a known disagreement, and only under :error" do
+    held = fn reason -> %{verdict: {:unverified, reason}, basis: :independent, blocks: []} end
+    disputed = held.(:sources_disagree)
+
+    assert LogEvidence.held(disputed, :error) == :error
+    assert LogEvidence.held(disputed, :serve_marked) == :serve_marked
+
+    for reason <- [
+          :unconfirmed,
+          :evidence_late,
+          :evidence_unavailable,
+          :unreadable_answer,
+          :beyond_receipts,
+          :transaction_hash_mismatch,
+          :malformed_answer
+        ],
+        on_dispute <- [:error, :serve_marked] do
+      assert LogEvidence.held(held.(reason), on_dispute) == :serve_marked
+    end
+
+    assert LogEvidence.on_dispute() in [:error, :serve_marked]
   end
 
   describe "source_order/3" do

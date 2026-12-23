@@ -732,8 +732,10 @@ so an answer may return it or leave it out, each such log on its own; returned, 
 the block's log in its place like any other. `selects?/2` says whether a bound block holds a
 log the filter selects that every answer must return.
 
-The proof judges the answer as clients read it. The decoded answer keeps the last value of a
-repeated key, as JavaScript, Go and Python decoders do. Response validation has already refused,
+The proof judges the answer as clients read it. Decoders differ on a repeated key: JavaScript,
+Go and Python keep its last value, Jason and OTP's `:json` its first. A row that repeats a key is
+judged on the last value: a contradiction is refused, and a match leaves the answer unverified
+as `malformed_answer`, held like any other. Response validation has already refused,
 for every method and whatever `verify_logs` says, a reply whose envelope has another
 spelling of `jsonrpc`, `id`, `result`, `error` or `method`, which Go's case-insensitive decoder
 would read as that member. It is an invalid upstream response, like a repeated member. A row with
@@ -830,7 +832,7 @@ of two routes still applies.
 The fetch skips a route that refuses `eth_getBlockByNumber`, `eth_getBlockByHash` or
 `eth_getBlockReceipts`, by declaration or as
 learned for system reads, and any provider with a declared `request_budget` in every role, the
-answering one included, as stale hedges skip it. With no route left the answer is served unverified with `no_evidence_route`. It
+answering one included, whether its spec spells the key as an atom or a string. With no route left the answer is served unverified with `no_evidence_route`. It
 reads from the first route, and from the second only when the first lacks the block, fails,
 runs out of time or returns evidence that does not verify. A numbered block above the chain's
 consensus height gets no second route, so polling for a block that does not exist yet costs one
@@ -847,7 +849,8 @@ shows that any waiting filter's bloom admits the block, unless the node already 
 under the header's hash, which is then used and credited to the route that named the hash.
 Evidence is credited to the route that supplied it when it arrives. A node runs at most 32
 fetches. Verified headers and blocks are cached by hash, shared by the chain's profiles, and
-evicted oldest first past 64 MB for the node. An entry is found only by hash, since a header
+evicted oldest first past 64 MB for the node. A header is kept only when nothing is cached
+under its hash, so polls of one block neither rewrite nor recount it. An entry is found only by hash, since a header
 proves only its own hash: a numbered block always reads its header from a route, and a verified
 block already held under that hash is then used and credited to the route that named it. A read
 by hash is credited to the instance whose bytes the cache holds, since the caller, not an
@@ -855,9 +858,16 @@ upstream, chose the hash. The cache lives in
 `Lasso.RPC.LogEvidence.Cache`, which stores each entry encoded with `term_to_binary` and counts
 its size, so the bound covers the memory held; decoded, a response's strings can be slices of
 the whole response. A match on a block the answering upstream supplied, for this request or an
-earlier attempt of it, stands as `same_source`. The basis records which instance the evidence is
-credited to, not every one that agreed with it. Pins and exclusions scope only the fetches a
-request starts: a pinned request can join a fetch that another of its profile's routes started.
+earlier attempt of it, stands as `same_source`. For each numbered block credited to the
+answering instance, Lasso attempts a header read from another eligible instance within the
+remaining wait. A different verified hash at that height records `sources_disagree`. If no
+confirming header arrives, the match stays `same_source`. The headers for both blocks of a
+range are read at once, and a route whose reads failed in the last five minutes is not asked,
+since every such match would wait on it. The basis records which instance the evidence is
+credited to, not every one that agreed with it. Requests share a fetch only within one routing
+scope: the same pin, failover setting, upstream transport (HTTP unless the request names one)
+and exclusions, so a pinned or excluding request reads
+only within its scope, and joins only requests that have the same one.
 
 An accepted answer waits for missing evidence at most 500 ms per request, and never closer
 than 50 ms to the request deadline. A bloom that rules the filter out proves an empty answer
@@ -881,7 +891,7 @@ A contradiction (an omitted, altered, extra or
 reordered row) releases the answer and fails over like a typed head-policy rejection, within the
 request's pins, deadline and send budget, and exhaustion answers
 `-32000 Upstream logs contradict block evidence`, also when every upstream's own header names a
-block whose logs each one left out. When the request has no head policy and no null recovery, an
+block whose logs each one left out. An
 `unconfirmed`, `sources_disagree` or `transaction_hash_mismatch` answer is held, unreleased, and the request's other
 candidates are tried within its pins, deadline and send budget. So is a `malformed_answer`: its
 blocks are proven, but a row the proof cannot read cannot be shown to match them. While an
@@ -903,8 +913,43 @@ upstream instance supplied its evidence, so a provider whose answer matches a bl
 itself never does. The runner retains the provisional answer and its evidence, and the Engine
 drives the alternate client sends through the existing retry path. If no eligible alternate
 replaces the held answer, the runner serves it unverified to a live caller, so a provider that is
-behind and answers `[]` is replaced when an honest one is available. If the caller has gone, it
-releases the answer. Outside a hold, late, failed or unreadable evidence, a crash, or a full
+behind and answers `[]` is replaced when an honest one is available. A held `sources_disagree`
+answer is the exception: upstreams name different blocks at one height and none of the others
+settled it, so the caller gets the retryable `-32000 Upstreams disagree about this block, retry`
+instead, its Outcome carries `log_dispute: true`, and `[:lasso, :rpc, :log_evidence, :dispute]`
+counts it. Before that, a dispute has two sides: the original evidence, and the evidence of the
+instance whose header named the other block, which is the answering upstream, or the third
+route that confirmed or cross-checked for it. The first instance is kept when headers conflict
+at two heights. Each alternate is judged on the original evidence first. While the dispute is
+open, an alternate settles nothing unless it names its own block at every numbered height,
+through its rows there or its own upstream's header: for each numbered height where it has no
+row, a match included, that header is read from the alternate's own route within the remaining
+wait, never from a third one. When every such header names the original evidence's hash, the
+first verdict stands: a match on evidence another instance supplied is served, `verified`
+included, and a contradiction is refused. When one names another hash, or a row names another
+block (`different_block`), the alternate is judged on the other side: every block of the
+request read afresh from that instance, once per request, within the request's 500 ms, by
+fetches of the request's own that read no other instance, use no cached block another instance
+supplied, and leave a cached block credited to the instance that supplied it. A full match there
+is served unverified as `sources_disagree`, never verified. When the alternate
+supplied the second side's evidence, Lasso serves it unverified only if its returned logs also
+matched the original evidence at every height and other instances supplied all of that evidence. Each side is used whole: for each numbered height, the hash
+identified by the alternate's rows or its own header must match the corresponding block on the
+same side used to check all returned logs, so an alternate naming a third block, or one block of
+each side, is not served. When any of its headers is missing,
+late, failed, or its upstream cannot serve headers, the alternate is refused, so an empty answer
+from an upstream that is behind matches neither side. With no such instance, one no longer
+eligible in the request's scope, or that side's reads failed or late, the dispute stands. Once
+any header in a request has named another block, a match on the
+alternate's own evidence alone cannot replace a held answer for the rest of that request, even one
+held only as
+`unconfirmed`. `LassoCore.LogEvidence.on_dispute/0` holds the choice of the error;
+`:serve_marked` serves the answer unverified as for any other hold. A check that could not
+finish never becomes this error. The check has these limits. Two upstreams that name the same
+wrong block outweigh one honest one. With no dispute, an empty answer from an upstream that is
+behind passes as verified if the evidence source invented a block without matching logs. A
+same-source match stands when its cross-check gets no header.
+If the caller has gone, the runner releases the answer. Outside a hold, late, failed or unreadable evidence, a crash, or a full
 node leaves the answer's bytes unchanged and unverified. A matched answer skips missing-block
 recovery. Neither the check nor a gap in evidence reports to the answering upstream's breaker.
 Setting `:lasso, :log_evidence` to `false` also leaves a request already running unverified
@@ -1081,7 +1126,14 @@ detects an observed branch conflict, not canonical ancestry across heights.
 
 Selection captures each route's latest observation once per request and judges
 it against what the request needs: a numeric block, the moving head, or
-nothing. For the moving head, a route is deferred when the latest head round
+nothing. A route with no fresh observation of its own is judged by its
+instance's fresh observation from the other transport, because a WebSocket
+route without a live `newHeads` feed has no head evidence of its own while its
+HTTP polls keep measuring the same upstream; stale evidence is never borrowed,
+and at a fixed block a route borrows nothing once its own observation reached
+the block, nor evidence below its own last height, which most likely comes from
+a different backend.
+For the moving head, a route is deferred when the latest head round
 that judged its profile found its upstream more than the agreement band behind
 that round's mark; passive observations never change that verdict. For a
 numeric block, a route is deferred when its fresh observation stays short of

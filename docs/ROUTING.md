@@ -77,9 +77,15 @@ upstream on a chain is asked for its head in the same tick. An upstream fed by a
 live `newHeads` subscription answers with its latest head and needs no poll; any
 other is polled over HTTP. A route is compared with the other upstreams its
 profile observes in that round, and an upstream's HTTP and WebSocket routes
-share its verdict. The round's mark is their highest height; with three or more
-upstreams, a height more than the agreement band above their lower median is an
-outlier and cannot be the mark. A route's lag is the mark less its own height.
+share its verdict. A route is judged by its own fresh head observation, or,
+when it has none, by its upstream's fresh observation from the other transport.
+So a WebSocket route without a `newHeads` subscription, or one whose feed has
+gone quiet and whose last head has expired, takes the lag its HTTP polls
+measured. Stale evidence is never borrowed: when the other transport's polls
+fail, its evidence expires and the route reads unknown again. The round's mark
+is the highest height among its answers; with three or more upstreams, a height
+more than the agreement band above their lower median is an outlier and cannot
+be the mark. A route's lag is the mark less its own height.
 Answers land at different moments, since an HTTP poll may take up to its 3 s
 deadline, so a route that answered before the mark is also credited with the
 whole blocks its block time fits between the two answers. The credit
@@ -127,10 +133,10 @@ ever read. Until a round that started after the change has heights from at
 least two of the profile's observing upstreams, the profile has no lag verdict,
 and its moving-head reads keep strategy order as they do with no stored lag. A
 route that errors or skips a round keeps its last measured lag until that
-measurement is older than the freshness window of the route's own head
-observations. When an upstream switches between `newHeads` and HTTP polling, or
-its `newHeads` head moves backward, a round starts at once, so the change is
-measured without waiting for the next tick.
+measurement is older than the freshness window of the head observation the
+route is judged by. When an upstream switches between `newHeads` and HTTP
+polling, or its `newHeads` head moves backward, a round starts at once, so the
+change is measured without waiting for the next tick.
 
 A profile with background observations off gets no round lag, so its
 moving-head reads keep strategy order even when another profile observes the
@@ -144,8 +150,14 @@ answer plus its lag), gets no such credit, so a measured laggard is deferred for
 every block above its observation until it reports a head within the band of
 that height. A
 fresh route that reports the qualified reference height on a different block
-hash is deferred the same way. Deferral never excludes a route, so when every
-current route fails or lacks the method, a lagging route still serves.
+hash is deferred the same way. At a fixed block, a route whose own observation
+of any age already reached the block borrows nothing from its other transport
+and keeps its unknown verdict, since a block it reported does not disappear. Nor
+does a route borrow an observation below its own last height, however old: the
+lower one most likely comes from a different backend and says nothing about the
+blocks this route can serve.
+Deferral never excludes a route, so when every current route fails or lacks the
+method, a lagging route still serves.
 
 What a request needs comes from its own parameters:
 
