@@ -20,6 +20,11 @@ defmodule Lasso.Harness.LoadBalancedDeferralTest do
       # Undeferred, the flaky route takes a third of first attempts (about 133 of 400, standard
       # deviation 9.4) and every tenth of those times out (about 13). Deferral leaves it at most
       # 61 first attempts and 6 timeouts in 20,000 simulated runs of this journey.
+      IO.puts(
+        "load-balanced flaky route: #{window.arrivals[flaky.name]} first attempts " <>
+          "in 400 reads, #{window.timeouts} timeouts"
+      )
+
       assert window.arrivals[flaky.name] <= 80
       assert window.timeouts <= 8
 

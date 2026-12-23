@@ -89,21 +89,34 @@ defmodule Lasso.Harness.SideRequestTest do
   end
 
   @tag :slow_route
-  @tag timeout: 60_000
-  test "an upstream three times slower than its peers, answering well within its wait" do
-    with_fleets(["steady-a", "steady-slow", "steady-c"], fn [_, slow, _] = fleets, tenant ->
-      for {fleet, ms} <- Enum.zip(fleets, [20, 60, 20]),
-          do: Fleet.script(fleet, "eth_getBalance", [], {:after, ms, {:answer, "0x10"}})
+  @tag timeout: 180_000
+  test "a heavy-tailed upstream on the load-balanced route, slow one read in ten" do
+    with_fleets(["tail-a", "tail-slow", "tail-c"], fn [_, tail, _] = fleets, tenant ->
+      # About 50 ms on average: 10 ms, with every tenth read at 400 ms, well within the cut.
+      Fleet.script(tail, "eth_getBalance", for(n <- 1..600, do: tail_action(n)), after_ms(10))
+      for peer <- fleets -- [tail], do: Fleet.script(peer, "eth_getBalance", [], after_ms(20))
 
-      sends = for _ <- 1..60, do: elem(timed(tenant, fleets, @balance, "balanced-fast"), 1)
-      to_slow = Enum.count(sends, &(slow.name in &1))
+      reads = for _ <- 1..600, do: timed(tenant, fleets, @balance, "load-balanced")
+      to_tail = Enum.filter(reads, fn {_response, sends, _ms} -> tail.name in sends end)
+      shared = Enum.count(to_tail, fn {_response, sends, _ms} -> length(sends) > 1 end)
+      waited = Enum.count(reads, fn {_response, _sends, ms} -> ms > 300 end)
+      arrived = Enum.count(Fleet.drain(tail), &(&1.request["method"] == "eth_getBalance"))
+
+      latencies = reads |> Enum.map(&elem(&1, 2)) |> Enum.sort()
+      sent = Enum.sum(Enum.map(reads, &length(elem(&1, 1))))
+      evidence = tail_evidence(tenant, tail)
 
       IO.puts(
-        "slow route balanced-fast: 60 reads, #{to_slow} first sent to the slow upstream, " <>
-          "#{Enum.sum(Enum.map(sends, &length/1))} sends"
+        "heavy tail load-balanced: 600 reads, #{length(to_tail)} sent to the tail upstream, " <>
+          "#{div(arrived, 10)} of them its slow reads, #{shared} also sent elsewhere, " <>
+          "#{waited} waited over 300 ms, #{sent} sends, " <>
+          "client p50 #{Enum.at(latencies, 299)} ms, p99 #{Enum.at(latencies, 593)} ms, " <>
+          "tail mean #{inspect(evidence[:mean_latency_ms])} ms, " <>
+          "#{inspect(evidence[:consecutive_failures])} failures in a row, " <>
+          "#{inspect(evidence[:total_failures])} failures"
       )
 
-      assert Enum.all?(sends, &(length(&1) == 1))
+      assert Enum.all?(reads, fn {response, _sends, _ms} -> response.body["result"] == "0x10" end)
     end)
   end
 
@@ -269,6 +282,18 @@ defmodule Lasso.Harness.SideRequestTest do
   end
 
   defp hung, do: {:respond, fn _ -> {:hold, make_ref()} end}
+  # No public surface reports a route's routing evidence, so this diagnostic reads the
+  # projection; nothing asserts on it.
+  defp tail_evidence(tenant, tail) do
+    instance = Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, 31_337, tail.name)
+    workload = Lasso.RPC.RoutingEvidence.Workload.for_request(:client, "eth_getBalance")
+
+    scope = Lasso.RPC.AttemptProjection.scope_state(tenant.profile, 31_337)
+    Lasso.RPC.AttemptProjection.route_state(scope, instance, :http, workload) || %{}
+  end
+
+  defp after_ms(ms), do: {:after, ms, {:answer, "0x10"}}
+  defp tail_action(n), do: after_ms(if rem(n, 10) == 0, do: 400, else: 10)
 
   defp release_holds(fleets) do
     for fleet <- fleets,
