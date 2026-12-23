@@ -1804,6 +1804,32 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert stored(chain) == []
   end
 
+  for {from, to, completeness} <- [{"off", "full", "unverified"}, {"full", "off", "verified"}] do
+    test "a request sent under #{from} keeps it when a reload sets #{to}", %{chain: chain} do
+      :ok = put_chain("public", chain, unquote(from))
+
+      add_upstreams(chain, [
+        {"a", {:slow, 400, :server_error}, block()},
+        {"b", expected(), block()}
+      ])
+
+      path = "/rpc/priority/#{chain}?include_meta=body"
+      request = Task.async(fn -> get_logs(chain, %{"address" => @wanted}, path) end)
+      assert_receive {:upstream, "a", "eth_getLogs"}, 2_000
+      reload(chain, %{verify_logs: unquote(to)})
+
+      response = Task.await(request)
+      assert response["result"] == expected()
+
+      assert %{"verify_logs" => unquote(from), "completeness" => unquote(completeness)} =
+               response["lasso_meta"]["log_check"]
+
+      assert get_logs(chain, %{"address" => @wanted}, path)["lasso_meta"]["log_check"][
+               "verify_logs"
+             ] == unquote(to)
+    end
+  end
+
   test "two profiles on one chain each follow their own verify_logs", %{chain: chain} do
     other = other_profile(chain, "off")
     add_upstreams(chain, [{"a", bad(:omitted), block()}, {"b", expected(), block()}])
@@ -2260,17 +2286,18 @@ defmodule Lasso.Integration.LogEvidenceTest do
     end
   end
 
-  defp route(chain, routes) do
+  defp route(chain, routes), do: reload(chain, %{routes: routes})
+
+  # Publishes the chain again with `changes` and the providers it has now.
+  defp reload(chain, changes) do
     {:ok, config} = Lasso.Config.ConfigStore.get_chain("public", chain)
+    providers = Enum.map(config.providers, &Map.from_struct/1)
 
     :ok =
       ChainHelper.put_chain(
         "public",
         chain,
-        Map.merge(Map.from_struct(config), %{
-          providers: Enum.map(config.providers, &Map.from_struct/1),
-          routes: routes
-        })
+        config |> Map.from_struct() |> Map.put(:providers, providers) |> Map.merge(changes)
       )
 
     Providers.Catalog.build_from_config()

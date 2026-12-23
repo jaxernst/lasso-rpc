@@ -65,7 +65,7 @@ defmodule Lasso.RPC.LogEvidence do
   # Verdicts on a re-read block that leave the answer unsettled, so the old evidence stays.
   @unsettled [:unconfirmed | @disputed]
 
-  @type plan :: map() | {:uncovered, atom()} | nil
+  @type plan :: map() | {:uncovered, atom()} | :off | nil
 
   @spec create_table!() :: atom()
   def create_table! do
@@ -93,9 +93,10 @@ defmodule Lasso.RPC.LogEvidence do
   @doc """
   Starts the evidence for a client's logs request as it sends its first attempt, when the
   captured routing plan's `verify_logs` level is `full` and the operator has not stopped the
-  check. Any other request, a system read among them, or one already started, keeps its plan.
+  check. Otherwise the check is `:off` for the whole request, so a profile reloaded between two
+  attempts changes nothing. Any other request, a system read among them, has no plan.
   """
-  @spec start(plan(), map()) :: plan()
+  @spec start(nil, map()) :: plan()
   def start(
         nil,
         %{
@@ -112,7 +113,7 @@ defmodule Lasso.RPC.LogEvidence do
         uncovered
 
       false ->
-        nil
+        :off
     end
   rescue
     error ->
@@ -120,7 +121,7 @@ defmodule Lasso.RPC.LogEvidence do
       {:uncovered, :evidence_failed}
   end
 
-  def start(plan, _walk), do: plan
+  def start(nil, _walk), do: nil
 
   @doc """
   The `verify_logs` level of the chain in the profile the request is routed under, from the

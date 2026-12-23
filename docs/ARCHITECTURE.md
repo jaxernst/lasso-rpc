@@ -732,9 +732,10 @@ the block's log in its place like any other. `selects?/2` says whether a bound b
 log the filter selects that every answer must return.
 
 The proof judges the answer as clients read it. The decoded answer keeps the last value of a
-repeated key, as JavaScript, Go and Python decoders do. A reply whose envelope has another
+repeated key, as JavaScript, Go and Python decoders do. Response validation has already refused,
+for every method and whatever `verify_logs` says, a reply whose envelope has another
 spelling of `jsonrpc`, `id`, `result`, `error` or `method`, which Go's case-insensitive decoder
-would read as that member, is an invalid upstream response, like a repeated member. A row with
+would read as that member. It is an invalid upstream response, like a repeated member. A row with
 a key that a case-insensitive reader could take for a field the proof reads (`address`,
 `topics`, `data`, `blockNumber`, `blockHash`, `transactionIndex`, `logIndex`, `removed`,
 `transactionHash`), or with such a field it cannot read, such as bad hex, a null `blockHash`,
@@ -748,7 +749,8 @@ holds a log reorganized away.
 
 The check is opt-in per chain of a profile: it runs only when the chain of the profile a
 request is routed under sets `verify_logs: full`, read once, by `LogEvidence.level/1`, from the
-routing plan the request captured, so a reload while the request runs cannot change its answer.
+routing plan captured when the request sends its first logs attempt, so a reload after that
+changes neither the check nor the level its metadata names.
 `off` is the default, and no bundled profile sets another level. With it off, a logs request
 makes no evidence read, starts no fetch, writes no cache or ETS entry, waits for nothing and
 emits no evidence telemetry; it is served as before, with client metadata's `verify_logs` set to

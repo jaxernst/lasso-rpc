@@ -304,10 +304,8 @@ defmodule Lasso.RPC.RequestRunner do
     ProviderCapacity.release(lease)
   end
 
-  defp send_attempt(%{walk: walk} = state, id, binding, lease) do
-    evidence = LogEvidence.start(state.evidence, walk)
-    walk = if evidence, do: put_in(walk.ctx.verify_logs, LogEvidence.level(walk.ctx)), else: walk
-    state = %{state | evidence: evidence, walk: walk}
+  defp send_attempt(state, id, binding, lease) do
+    %{walk: walk} = state = start_evidence(state)
     {observed, report, walk} = dispatch(walk, lease)
     ctx = RequestContext.runner_report(walk.ctx, observed.certainty, report.refused_vendor_groups)
 
@@ -328,6 +326,20 @@ defmodule Lasso.RPC.RequestRunner do
 
     result(%{state | walk: walk}, id, binding, observed, Map.put(report, :recovery, recovery))
   end
+
+  # The first logs attempt settles whether the request is checked and at what level.
+  defp start_evidence(%{evidence: nil, walk: walk} = state) do
+    case LogEvidence.start(nil, walk) do
+      unchecked when unchecked in [nil, :off] ->
+        %{state | evidence: unchecked}
+
+      plan ->
+        walk = put_in(walk.ctx.verify_logs, LogEvidence.level(walk.ctx))
+        %{state | evidence: plan, walk: walk}
+    end
+  end
+
+  defp start_evidence(state), do: state
 
   defp result(%{walk: walk} = state, id, binding, observed, report) do
     route = observed.route
@@ -430,7 +442,7 @@ defmodule Lasso.RPC.RequestRunner do
          %{evidence: plan, walk: %{ctx: %{method: "eth_getLogs"}} = walk} = state,
          report
        )
-       when not is_nil(plan) do
+       when plan not in [nil, :off] do
     {finding, plan} = LogEvidence.check(plan, walk)
     state = %{state | evidence: plan, walk: %{walk | ctx: %{walk.ctx | log_evidence: finding}}}
 

@@ -87,11 +87,17 @@ For client `eth_getLogs` requests, `verify_logs: full` checks filters that name 
 or an inclusive numeric range of one or two blocks against those blocks' headers and receipts.
 Wider ranges are never checked. Lasso waits up to 500 ms per request for missing evidence. If
 evidence is unavailable, the caller can still receive an unverified answer. If evidence
-contradicts the answer, Lasso rejects that answer and tries another eligible upstream.
+contradicts the answer, Lasso rejects that answer and tries another eligible upstream. When
+every answer is rejected, the client gets a retryable `-32000` error,
+`Upstream logs contradict block evidence`.
 
-The evidence reads are extra calls that count against your own provider plans, and Lasso never
-reads evidence from a provider with a `request_budget`. Each profile sets the check per chain,
-and no bundled profile turns it on. Setting
+The evidence reads are extra calls that count against your own provider plans: usually a header
+and the block's receipts for each block Lasso doesn't already hold, and up to twice that when
+the first source fails. They go to any provider the profile lets serve `eth_getBlockByNumber`,
+`eth_getBlockByHash` and `eth_getBlockReceipts`, also one it never asks for logs, but never to a
+provider with a `request_budget`.
+
+Each profile sets the check per chain, and no bundled profile turns it on. Setting
 `config :lasso, :log_evidence, false` stops it on every profile. Client metadata's
 `log_check.verify_logs` names the level a request was checked at.
 
