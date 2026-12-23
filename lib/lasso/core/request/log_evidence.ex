@@ -175,7 +175,7 @@ defmodule Lasso.RPC.LogEvidence do
           settle(verdict, plan, rows, walk.channel, until_us)
 
         _unreadable ->
-          {{:unverified, :unreadable_answer}, %{plan | conflict: nil, named: nil}}
+          {{:unverified, :unreadable_answer}, %{plan | conflict: nil, named: nil, headers: []}}
       end
 
     waited_us = now_us() - started_us
@@ -475,6 +475,7 @@ defmodule Lasso.RPC.LogEvidence do
       conflict: nil,
       disagreed: false,
       named: nil,
+      headers: [],
       side: nil,
       candidates: candidates,
       selectors: selectors,
@@ -599,7 +600,7 @@ defmodule Lasso.RPC.LogEvidence do
 
     verdict =
       case walk.attempt.decision do
-        {:ok, %Success{} = answer} -> judge_side(side, rows(answer))
+        {:ok, %Success{} = answer} -> judge_side(side, plan.headers, rows(answer))
         _unreadable -> {:unverified, :unreadable_answer}
       end
 
@@ -627,10 +628,13 @@ defmodule Lasso.RPC.LogEvidence do
       :failed
   end
 
-  defp judge_side(side, {:ok, rows}),
-    do: LogEvidence.judge(side.selectors, side.results, side.filter, rows)
+  defp judge_side(side, headers, {:ok, rows}) do
+    if LogEvidence.names_side?(headers, side.results),
+      do: LogEvidence.judge(side.selectors, side.results, side.filter, rows),
+      else: {:unverified, :sources_disagree}
+  end
 
-  defp judge_side(_side, _unreadable), do: {:unverified, :unreadable_answer}
+  defp judge_side(_side, _headers, _unreadable), do: {:unverified, :unreadable_answer}
 
   defp watch(plan, pid, selector),
     do: %{plan | owners: Map.put(plan.owners, Process.monitor(pid), selector)}
@@ -834,7 +838,7 @@ defmodule Lasso.RPC.LogEvidence do
 
   # A single-instance read leaves a block another instance supplied credited to that one.
   defp read_done(fetch, :receipts, evidence) do
-    if not (fetch.only && held?(fetch.chain_id, evidence)),
+    if is_nil(fetch.only) or not held?(fetch.chain_id, evidence),
       do: Cache.put_block(fetch.chain_id, evidence, fetch.route.instance_id)
 
     {:done, fetch, evidence}
@@ -1061,7 +1065,8 @@ defmodule Lasso.RPC.LogEvidence do
 
   # Before a dispute, the blocks to confirm are read again and a same-source match is cross-checked,
   # keeping the first instance whose header named another hash. During one, the alternate's own
-  # upstream names each numbered block its rows leave out.
+  # upstream names each numbered block its rows leave out, and those hashes bind the side that
+  # settles it.
   defp settle(verdict, %{side: nil} = plan, rows, channel, until_us) do
     checked = confirm(verdict, plan, rows, channel, until_us)
     {verdict, conflict} = vouched(checked, plan, channel, until_us)
@@ -1071,13 +1076,16 @@ defmodule Lasso.RPC.LogEvidence do
   defp settle(verdict, plan, rows, channel, until_us) do
     route = if usable?(channel, ["eth_getBlockByNumber"]), do: channel
 
-    outcomes =
-      for {_selector, hash} = block <- LogEvidence.unnamed(plan.selectors, plan.results, rows),
-          do: if(hash, do: compare(plan, block, route, until_us), else: :none)
+    read =
+      for {selector, hash} <- LogEvidence.unnamed(plan.selectors, plan.results, rows) do
+        own = hash && header_hash(plan, selector, route, until_us)
+        {{selector, own}, outcome(own, hash)}
+      end
 
+    {headers, outcomes} = Enum.unzip(read)
     named = LogEvidence.named(verdict, outcomes)
     verdict = if outcomes == [], do: verdict, else: LogEvidence.confirmed(verdict, outcomes)
-    {verdict, %{plan | named: named}}
+    {verdict, %{plan | named: named, headers: headers}}
   end
 
   defp confirm(verdict, plan, rows, channel, until_us) do
@@ -1124,24 +1132,30 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp prove_rows(verdict, plan, _rows, _until_us), do: {verdict, plan}
 
-  defp compare(plan, {selector, hash}, route, until_us) do
-    with true <- until_us > now_us(),
-         %Channel{} <- route do
-      header_outcome(header_at(route, plan, selector, until_us), selector, hash)
-    else
-      _no_header -> :none
-    end
+  defp compare(plan, {selector, hash}, route, until_us),
+    do: outcome(header_hash(plan, selector, route, until_us), hash)
+
+  defp header_hash(plan, selector, route, until_us) do
+    if until_us > now_us() and match?(%Channel{}, route),
+      do: read_hash(header_at(route, plan, selector, until_us), selector)
   end
 
-  defp header_outcome(read, selector, hash) do
+  defp header_outcome(read, selector, hash), do: outcome(read_hash(read, selector), hash)
+
+  # The hash of the verified header a read returned for the block `selector` names, or `nil`.
+  defp read_hash(read, selector) do
     with {:ok, json} <- read,
          {:verified, header} <- LogProof.verify_header(json),
          true <- LogEvidence.names?(selector, header) do
-      if header.hash == hash, do: :same, else: :other
+      header.hash
     else
-      _no_header -> :none
+      _no_header -> nil
     end
   end
+
+  defp outcome(nil, _hash), do: :none
+  defp outcome(hash, hash), do: :same
+  defp outcome(_other, _hash), do: :other
 
   defp confirming_route(plan, block, channel, until_us) do
     if usable?(channel, ["eth_getBlockByNumber"]) do

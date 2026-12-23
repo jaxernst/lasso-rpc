@@ -932,8 +932,10 @@ request read afresh from that instance, once per request, within the request's 5
 fetches of the request's own that read no other instance, use no cached block another instance
 supplied, and leave a cached block credited to the instance that supplied it. A full match there
 is served unverified as `sources_disagree`, never verified, and never when that instance
-supplied the alternate's own answer. Each side is used whole, so an alternate matching one side
-at one height and the other at the next is not served. When any of its headers is missing,
+supplied the alternate's own answer. Each side is used whole: for each numbered height, the hash
+identified by the alternate's rows or its own header must match the corresponding block on the
+same side used to check all returned logs, so an alternate naming a third block, or one block of
+each side, is not served. When any of its headers is missing,
 late, failed, or its upstream cannot serve headers, the alternate is refused, so an empty answer
 from an upstream that is behind matches neither side. With no such instance, one no longer
 eligible in the request's scope, or that side's reads failed or late, the dispute stands. Once
