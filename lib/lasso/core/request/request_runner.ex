@@ -755,9 +755,9 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp step_back(%{ctx: %{method: method}, channel: channel}, hung) do
-    Lasso.RPC.ReadStepBack.answered({channel.instance_id, channel.transport}, method)
-    for {instance_id, _} = route <- hung, instance_id != channel.instance_id,
-        do: Lasso.RPC.ReadStepBack.hung(route, method)
+    route = {channel.instance_id, channel.transport}
+    Lasso.RPC.ReadStepBack.answered(route, method)
+    for other <- hung -- [route], do: Lasso.RPC.ReadStepBack.hung(other, method)
   end
 
   defp record(%{walk: walk} = state, observed, attempt),
