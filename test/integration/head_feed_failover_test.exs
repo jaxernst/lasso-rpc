@@ -289,15 +289,53 @@ defmodule Lasso.HeadFeedFailoverTest do
 
   test "a provider found on another chain is never tried", %{chain: chain} do
     [a, b, c] = fleets(chain, ["a", "b", "c"], head: 100)
-    Fleet.script(b, "eth_chainId", [], {:answer, hex(chain + 1)})
-    observation = chain |> instance(b) |> ChainIdentity.capture(Catalog.snapshot())
-    :ok = ChainIdentity.record(observation, :rejected)
+    reject_chain(chain, b)
 
     {wire, _subscription} = subscribe(chain)
     upstream_subscription(a)
     upstream_subscription(c)
     Eventually.assert_eventually(fn -> is_nil(feed_check(chain)) end)
     refute_upstream_subscription(b)
+    Rpc.close!(wire)
+  end
+
+  test "a dropped provider gives way to a quiet one before one on another chain", %{chain: chain} do
+    [a, b, c] = fleets(chain, ["a", "b", "c"], head: 100, timeout_ms: 10_000)
+    reject_chain(chain, c)
+    chain |> instance(a) |> Catalog.ws_socket_id() |> HeadFeed.mark_quiet()
+    {wire, subscription} = subscribe(chain)
+    Fleet.notify(upstream_subscription(b), header(100))
+    assert_head(wire, subscription, 100)
+
+    set_head([a, c], 101)
+    Fleet.stop(b)
+    live = upstream_subscription(a)
+    assert_head(wire, subscription, 101)
+    Fleet.notify(live, header(102))
+    assert_head(wire, subscription, 102)
+    refute_upstream_subscription(c)
+    Rpc.close!(wire)
+  end
+
+  test "a refused replacement gives way to a quiet provider before one on another chain", %{
+    chain: chain
+  } do
+    [a, b, c, d] = fleets(chain, ["a", "b", "c", "d"], head: 100, timeout_ms: 10_000)
+    reject_chain(chain, c)
+    refuse_subscriptions(d)
+    chain |> instance(a) |> Catalog.ws_socket_id() |> HeadFeed.mark_quiet()
+    {wire, subscription} = subscribe(chain)
+    Fleet.notify(upstream_subscription(b), header(100))
+    assert_head(wire, subscription, 100)
+
+    set_head([a, c, d], 101)
+    Fleet.stop(b)
+    upstream_subscription(d)
+    live = upstream_subscription(a)
+    assert_head(wire, subscription, 101)
+    Fleet.notify(live, header(102))
+    assert_head(wire, subscription, 102)
+    refute_upstream_subscription(c)
     Rpc.close!(wire)
   end
 
@@ -555,6 +593,12 @@ defmodule Lasso.HeadFeedFailoverTest do
     Eventually.assert_eventually(fn ->
       pool_entry(chain).primary_provider_id == fleet.name
     end)
+  end
+
+  defp reject_chain(chain, fleet) do
+    Fleet.script(fleet, "eth_chainId", [], {:answer, hex(chain + 1)})
+    observation = chain |> instance(fleet) |> ChainIdentity.capture(Catalog.snapshot())
+    :ok = ChainIdentity.record(observation, :rejected)
   end
 
   defp hang_http(fleet) do

@@ -23,7 +23,7 @@ defmodule Lasso.Core.Streaming.HeadFeed do
 
   alias Lasso.Core.Support.GapFiller
   alias Lasso.JSONRPC.Quantity
-  alias Lasso.Providers.Catalog
+  alias Lasso.Providers.{Catalog, ChainIdentity}
   alias Lasso.RPC.Channel
 
   @table :lasso_instance_state
@@ -56,13 +56,19 @@ defmodule Lasso.Core.Streaming.HeadFeed do
   @spec recently_quiet?(String.t()) :: boolean()
   def recently_quiet?(socket_id), do: quiet_at(socket_id) != nil
 
-  @doc "Keeps the given order, with recently quiet feeds last and the longest quiet of them first."
+  @doc """
+  Keeps the given order, with recently quiet feeds after the others, the longest quiet first, and
+  providers found on another chain last.
+  """
   @spec prefer_live([Channel.t()]) :: [Channel.t()]
   def prefer_live(channels) do
-    Enum.sort_by(channels, fn channel ->
-      case quiet_at(Catalog.ws_socket_id(channel.instance_id)) do
-        nil -> {0, 0}
-        at -> {1, at}
+    Enum.sort_by(channels, fn %Channel{instance_id: instance_id} ->
+      quiet_at = quiet_at(Catalog.ws_socket_id(instance_id))
+
+      cond do
+        ChainIdentity.check(instance_id, :ws) != :ok -> {2, 0}
+        quiet_at -> {1, quiet_at}
+        true -> {0, 0}
       end
     end)
   end

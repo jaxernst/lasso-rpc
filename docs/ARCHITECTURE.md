@@ -1064,9 +1064,9 @@ A move doesn't count the old provider as failed, so it can take the stream back.
 
 Providers with an open circuit, resting for a rate limit or found on another chain are neither
 asked nor tried. A provider whose feed went quiet in the last five minutes is tried after the
-others until it sends a head. A subscription pinned to one provider stays on it, and a stream
-doesn't return to its earlier provider when that one recovers. `logs` subscriptions have no
-quiet check.
+others until it sends a head, both here and when a dropped stream picks its next provider. A
+subscription pinned to one provider stays on it, and a stream doesn't return to its earlier
+provider when that one recovers. `logs` subscriptions have no quiet check.
 
 ---
 

@@ -14,7 +14,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
   alias Lasso.Config.ConfigStore
   alias Lasso.Core.Support.GapFiller
   alias Lasso.Events.Subscription
-  alias Lasso.Providers.Catalog
+  alias Lasso.Providers.{Catalog, ChainIdentity}
 
   alias Lasso.RPC.{Channel, ExecutionEnvelope, Selection}
 
@@ -1891,24 +1891,35 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     Enum.count(history, fn entry -> entry.failed_at > cutoff end)
   end
 
+  # Providers in the order `HeadFeed.prefer_live/1` gives: live, then recently quiet, then any.
   defp pick_next_provider(state, excluded, opts \\ []) do
-    with [_ | _] = quiet <- quiet_providers(state),
-         {:ok, provider_id} <- select_next_provider(state, quiet ++ excluded, opts) do
-      {:ok, provider_id}
-    else
-      _none_live -> select_next_provider(state, excluded, opts)
-    end
+    {quiet, rejected} = doubtful_providers(state)
+
+    [quiet ++ rejected, rejected, []]
+    |> Enum.uniq()
+    |> Enum.find_value({:error, :no_providers}, fn doubtful ->
+      with {:error, _none} <- select_next_provider(state, doubtful ++ excluded, opts), do: nil
+    end)
   end
 
-  defp quiet_providers(state) do
+  defp doubtful_providers(state) do
     with {:newHeads} <- subscription_key(state.key),
          {:ok, _snapshot, plan} <-
            Selection.capture(state.profile, state.chain_id, state.profile_admission) do
-      for provider <- plan.providers,
-          HeadFeed.recently_quiet?(Catalog.ws_socket_id(provider.instance_id)),
-          do: provider.id
+      rejected =
+        for %{id: id, instance_id: instance_id} <- plan.providers,
+            ChainIdentity.check(instance_id, :ws) != :ok,
+            do: id
+
+      quiet =
+        for %{id: id, instance_id: instance_id} <- plan.providers,
+            id not in rejected,
+            HeadFeed.recently_quiet?(Catalog.ws_socket_id(instance_id)),
+            do: id
+
+      {quiet, rejected}
     else
-      _logs_or_withdrawn -> []
+      _logs_or_withdrawn -> {[], []}
     end
   end
 
