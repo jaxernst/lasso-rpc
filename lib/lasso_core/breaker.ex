@@ -8,29 +8,25 @@ defmodule LassoCore.Breaker do
 
   @type phase :: :closed | :open | :half_open
   @type mode :: :shared | :dedicated
-  @type admission :: :half_open | :closed | :unleased
 
   @doc """
-  Whether a retriable failure counts against a breaker, given how its attempt was admitted:
-  under the half-open lease, while closed, or reported with no lease, as a WebSocket
-  connection reports its own connects and drops. A breaker shared across profiles counts only
-  provider-wide failures: a server or network error always, an authentication refusal never,
-  and anything else as the error marks itself. A timeout counts only for a half-open attempt.
-  Elsewhere it shows only that the provider was slower than one attempt's share of one
-  request's budget; but the lease admits one attempt at a time, so a neutral half-open timeout
-  would let callers wait on the same hanging provider one after another. So a caller whose
-  budget is too short for a working provider can reopen a half-open breaker. Each such timeout
-  costs one more cooldown, about 1.05 s, for as long as short-budget callers keep getting the
-  trial: the next success from any caller closes the breaker, and timeouts while it is closed
-  stay neutral.
+  Whether a retriable failure counts against a breaker. A breaker shared across profiles counts
+  only provider-wide failures: a server or network error always, an authentication refusal or a
+  timeout never, and anything else as the error marks itself. A timeout shows only that the
+  provider was slower than one attempt's share of one request's budget, and budgets differ by
+  caller, so it stays neutral in every phase. A half-open trial that times out leaves the
+  breaker half-open for the next success from any caller to close; counting it would let
+  callers whose budget is too short for a working provider win trial after trial and keep it
+  out of service. The cost is that while a hung provider is half-open, callers take its trial
+  one after another and each waits out its attempt, until its own failures open the circuit:
+  two probe timeouts in a row.
   """
-  @spec counts?(mode(), admission(), atom(), boolean()) :: boolean()
-  def counts?(:shared, :half_open, :timeout, _marked), do: true
-  def counts?(:shared, _admission, :server_error, _marked), do: true
-  def counts?(:shared, _admission, :network_error, _marked), do: true
-  def counts?(:shared, _admission, :timeout, _marked), do: false
-  def counts?(:shared, _admission, :auth_error, _marked), do: false
-  def counts?(_mode, _admission, _category, marked), do: marked
+  @spec counts?(mode(), atom(), boolean()) :: boolean()
+  def counts?(:shared, :server_error, _marked), do: true
+  def counts?(:shared, :network_error, _marked), do: true
+  def counts?(:shared, :timeout, _marked), do: false
+  def counts?(:shared, :auth_error, _marked), do: false
+  def counts?(_mode, _category, marked), do: marked
 
   @doc """
   What a success does: a closed breaker forgets its failures, and an open or half-open one

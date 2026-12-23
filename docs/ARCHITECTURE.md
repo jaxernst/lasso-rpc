@@ -984,14 +984,18 @@ failures say the same thing about each of them.
 - **:closed** → **:open**: After `failure_threshold` consecutive failures
 - **:open** → **:half_open**: After `recovery_timeout`
 - **:half_open** → **:closed**: On one successful half-open attempt
-- **:half_open** → **:open**: On any counted failure of a half-open attempt, including a
-  timeout
+- **:half_open** → **:open**: On any counted failure, for the same
+  `recovery_timeout`. If a request holding the half-open lease times out, it
+  releases the lease and the circuit stays half-open. This keeps one caller's
+  short budget from restarting the cooldown for everyone. A dispatched client
+  request or head poll that times out asks for an HTTP `eth_chainId` probe. Two
+  consecutive probe timeouts for the same upstream instance open its HTTP circuit.
 
 The cooldown is `recovery_timeout`, 1 second by default, plus up to 5% jitter. It
 is the same after every open and every failed half-open attempt. Half-open admits
 one attempt at a time under its lease, from a client request or a head poll, so a
-provider that stays down takes about one attempt per cooldown from each breaker on
-each node, and one breaker serves every profile that shares the upstream. When
+provider that keeps failing takes about one attempt per cooldown from each breaker
+on each node, and one breaker serves every profile that shares the upstream. When
 every candidate's circuit is open, the request is refused with the shortest
 remaining cooldown; the next request after it expires makes the half-open attempt,
 so the next eligible request after the cooldown can test recovery.
@@ -1019,19 +1023,29 @@ circuit or count toward its recovery, and no other probe outcome reaches the
 breaker. Routed request outcomes drive circuit recovery, and those include head
 polls and the other system requests sent through the request pipeline.
 
-A half-open attempt's timeout counts, and reopens the circuit. The lease admits
-one attempt at a time, so a neutral timeout would hand the lease straight to the
-next caller, and callers would wait on the same hanging upstream one after
-another. Counting it holds a hanging provider to one waiting caller per cooldown,
-and every other caller gets the fast refusal. Timeouts reported outside a
-half-open attempt, such as a WebSocket connection's own, stay neutral.
+A half-open attempt's timeout is neutral too. It gives the lease back without
+reopening the circuit, so the circuit stays half-open for the next success from
+any caller to close. When a request tries a closed peer first, it can reach the
+half-open route with too little time left for a working provider to answer.
+Counting that timeout let callers whose budget was too short win trial after
+trial, each reopening the circuit for another cooldown, while the head poll that
+would have closed it lost the race for the lease every time. A hung provider
+leaves the route through its own failures instead: a half-open timeout asks for
+a probe like any other request timeout, and two probe timeouts in a row open the
+circuit.
 
-When a request tries a closed peer first, it can reach the half-open route with
-too little time left for a working provider to answer. For as long as
-short-budget callers keep getting the half-open trial and timing out, each
-timeout reopens the circuit for one more cooldown (up to 1.05 seconds per
-cooldown by default). One successful half-open trial closes the circuit.
-Subsequent request timeouts are neutral while it is closed.
+The known cost falls on a provider that hangs on reads and on its own probes and
+polls. It is half-open most of the time, and between probe timeouts the lease
+admits one caller after another, so on each node and circuit about one request
+is nearly always waiting out its whole attempt budget there. A longer cooldown
+would refuse that request at once. Counting half-open timeouts would cut the
+cost only by the cooldown between waits, one second by default.
+
+The probe path has two limits. The coordinator probes only an instance that an
+observation policy references and that is not rate-limited, so a hung instance
+outside those stays half-open until a counted failure reopens it. Each probe
+waits out its own 5 second timeout, so a provider that hangs completely, probes
+included, takes about 10 to 12 seconds to leave the route the first time.
 
 One successful half-open attempt closes the circuit, whatever opened it. The lease
 admits one attempt at a time for every profile that shares the breaker, and
@@ -1039,9 +1053,8 @@ attempts come from callers with different budgets. A rule that needed two
 successes in a row would let any attempt whose budget cannot fit a recovered but
 slow provider reopen the circuit and start the count again, so that provider
 would stay out of service for as long as short-budget callers kept arriving.
-Short-budget timeouts can still delay the first successful trial. Once a trial
-succeeds, the circuit closes immediately, so the next caller's request timeout
-is neutral. The cost falls on callers whose budget is
+A short-budget trial that times out holds the lease only for its attempt, and
+once a trial succeeds the circuit closes. The cost falls on callers whose budget is
 shorter than that provider's latency: once the circuit is closed, such a caller
 spends its attempt's share of the budget there and fails unless another provider
 answers in time, where an open circuit would have refused it at once.

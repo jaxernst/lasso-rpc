@@ -24,9 +24,10 @@ defmodule Lasso.Core.Support.CircuitBreaker do
   one cooldown ahead (`recovery_timeout`, 1 s by default, plus jitter). Both
   proactive timer recovery and traffic-triggered recovery are gated by this
   deadline, and additional failures while open do not extend it. A counted
-  failure of a half-open attempt, including one that times out, reopens the
-  circuit for the same cooldown, so a provider that stays down takes at most
-  one half-open attempt per cooldown from this breaker.
+  failure of a half-open attempt reopens the circuit for the same cooldown, so a
+  provider that stays down takes at most one half-open attempt per cooldown from
+  this breaker. A half-open attempt that times out is neutral and gives the lease
+  back.
 
   ## Snapshot Write-Through
 
@@ -696,7 +697,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
 
   @impl true
   def handle_call({:report_external_sync, outcome}, _from, state) do
-    new_state = apply_result(outcome, state, :unleased)
+    new_state = apply_result(outcome, state)
     {:reply, new_state.state, new_state}
   end
 
@@ -742,7 +743,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
 
   @impl true
   def handle_cast({:report_external, outcome}, state) do
-    new_state = apply_result(outcome, state, :unleased)
+    new_state = apply_result(outcome, state)
     {:noreply, new_state}
   end
 
@@ -1127,7 +1128,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
           true ->
             result
             |> normalize_transport_result()
-            |> apply_result(state_without_attempt, :half_open)
+            |> apply_result(state_without_attempt)
             |> release_half_open_attempt(attempt)
         end
 
@@ -1435,7 +1436,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
   defp apply_control_signal(:neutral, state, _generation, _epoch), do: state
 
   defp apply_control_signal(:success, state, _generation, _epoch) do
-    apply_result({:ok, :control_success}, state, :closed)
+    apply_result({:ok, :control_success}, state)
   end
 
   defp apply_control_signal({:failure, category, breaker_penalty?}, state, _generation, _epoch) do
@@ -1446,16 +1447,16 @@ defmodule Lasso.Core.Support.CircuitBreaker do
         breaker_penalty?: breaker_penalty?
       )
 
-    apply_result({:error, error}, state, :closed)
+    apply_result({:error, error}, state)
   end
 
-  defp apply_result(result, state, admission) do
+  defp apply_result(result, state) do
     case result do
       {:ok, _value} ->
         handle_success(state)
 
       {:error, %JError{retriable?: true} = reason} ->
-        if counts_against_breaker?(reason, state, admission),
+        if counts_against_breaker?(reason, state),
           do: handle_failure(reason, state),
           else: state
 
@@ -1469,7 +1470,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
             transport: state.transport
           )
 
-        if jerr.retriable? and counts_against_breaker?(jerr, state, admission),
+        if jerr.retriable? and counts_against_breaker?(jerr, state),
           do: handle_failure(jerr, state),
           else: state
 
@@ -1490,13 +1491,9 @@ defmodule Lasso.Core.Support.CircuitBreaker do
     end
   end
 
-  defp counts_against_breaker?(
-         %JError{category: category, breaker_penalty?: marked},
-         state,
-         admission
-       ) do
+  defp counts_against_breaker?(%JError{category: category, breaker_penalty?: marked}, state) do
     mode = if state.shared_mode == true, do: :shared, else: :dedicated
-    Breaker.counts?(mode, admission, category, marked not in [nil, false])
+    Breaker.counts?(mode, category, marked not in [nil, false])
   end
 
   defp handle_success(state) do

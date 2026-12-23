@@ -160,7 +160,7 @@ defmodule Lasso.AllOpenRecoveryTest do
     for _ <- 1..5, do: assert(%{"result" => _} = rpc(ctx.chain))
   end
 
-  test "with every provider hanging, about one caller per cooldown waits on each", ctx do
+  test "with every provider hanging, at most one caller at a time waits on each", ctx do
     put_method_timeout("web3_clientVersion", 400)
     assert %{"result" => "a"} = rpc(ctx.chain)
     set_modes(ctx, a: :down, b: :down)
@@ -183,15 +183,25 @@ defmodule Lasso.AllOpenRecoveryTest do
 
     calls = Task.await_many(tasks, 5_000)
 
-    refute Enum.any?(calls, fn {_ms, response} -> Map.has_key?(response, "result") end)
+    refute Enum.any?(calls, fn {_started, _ms, response} -> Map.has_key?(response, "result") end)
 
-    # A half-open attempt that times out reopens its circuit, so each provider holds at most
-    # one caller for its 240 ms attempt per one-second cooldown and every other caller is
-    # answered at once. Leaving those timeouts neutral would hold a caller on each provider
-    # for nearly the whole window, one after another.
-    {waited, answered} = Enum.split_with(calls, fn {ms, _response} -> ms >= 150 end)
-    assert length(waited) <= 2 * (div(window_ms, 1_000) + 1)
-    assert Enum.all?(answered, fn {_ms, response} -> Map.has_key?(response, "error") end)
+    # A half-open attempt that times out gives the lease back without reopening the circuit, so
+    # the next caller takes it at once. Each provider's lease holds one waiting caller at a time,
+    # and every other caller is answered at once.
+    {waited, answered} = Enum.split_with(calls, fn {_started, ms, _response} -> ms >= 150 end)
+    assert waited != []
+
+    assert Enum.all?(answered, fn {_started, _ms, response} ->
+             Map.has_key?(response, "error")
+           end)
+
+    for {started, ms, _response} <- waited do
+      midpoint = started + div(ms, 2)
+
+      assert Enum.count(waited, fn {other, other_ms, _} ->
+               other <= midpoint and midpoint < other + other_ms
+             end) <= 2
+    end
   end
 
   @tag cooldown_ms: 200
@@ -331,7 +341,7 @@ defmodule Lasso.AllOpenRecoveryTest do
   defp timed_rpc(chain) do
     started = now()
     response = rpc(chain)
-    {now() - started, response}
+    {started, now() - started, response}
   end
 
   defp put_method_timeout(method, timeout_ms) do
