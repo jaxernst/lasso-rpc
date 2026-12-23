@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `config :lasso, Lasso.Providers.ObservationPolicy, adjustment: Module` lets a host rewrite each profile reference's observation policy through `Lasso.Providers.ObservationAdjustment.adjust/4` before shared upstreams coalesce. See [Observation adjustment](docs/CONFIGURATION.md#observation-adjustment).
 - With a head observation placement set, the polling node shares each head observation with the other nodes, which record it as their head evidence and keep only the newest. See [Head observation placement](docs/CONFIGURATION.md#head-observation-placement).
 - `config :lasso, Lasso.BlockSync.Worker, placement: Module` lets a host choose which node runs each upstream's background head observations, through `Lasso.BlockSync.Placement.active?/1`. Without it every node observes every upstream, as before. See [Head observation placement](docs/CONFIGURATION.md#head-observation-placement).
 - `LassoWeb.RPCSocket.close/3` and a delivery refusal `{:close, reason, opts}` take `code:`, a sendable WebSocket close code, and `frame:`, one text frame the client receives before the CLOSE frame. Without options a host close is unchanged: code 1008 and no frame.

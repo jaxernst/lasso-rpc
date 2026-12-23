@@ -592,6 +592,23 @@ Routes that name no strategy, such as `/rpc/:chain` and `/ws/rpc/:chain`, use `:
 config :lasso, :provider_selection_strategy, :load_balanced
 ```
 
+### Observation adjustment
+
+A host can rewrite the observation policy each profile resolves for each
+provider before Lasso coalesces the references that share an upstream:
+
+```elixir
+config :lasso, Lasso.Providers.ObservationPolicy, adjustment: MyApp.ObservationFloor
+```
+
+The module implements `Lasso.Providers.ObservationAdjustment`:
+`adjust(profile, chain, provider, policy)` returns the policy to use, with the
+same fields as the [Monitoring](#monitoring) settings. It applies to head
+polling, backup polling, chain identity probes and `newHeads` demand alike,
+and runs whenever a worker or probe coordinator resolves demand, including
+after a YAML reload. Without the option each profile's settings apply as
+written.
+
 ### Head observation placement
 
 Every node runs background head observations for every upstream it serves. A

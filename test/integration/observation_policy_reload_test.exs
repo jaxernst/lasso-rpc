@@ -10,6 +10,14 @@ defmodule Lasso.Config.ObservationPolicyReloadTest do
 
   @moduletag :integration
 
+  defmodule SlowerPolls do
+    @behaviour Lasso.Providers.ObservationAdjustment
+
+    @impl true
+    def adjust(_profile, _chain, _provider, policy),
+      do: %{policy | http_heads_interval_ms: 4_000}
+  end
+
   defmodule Placement do
     @behaviour Lasso.BlockSync.Placement
 
@@ -216,6 +224,23 @@ defmodule Lasso.Config.ObservationPolicyReloadTest do
     assert_receive {:shared_head_observation,
                     %HeadObservation{instance_id: ^instance_id, height: 100}},
                    5_000
+  end
+
+  test "a host adjustment rewrites each reference's policy before upstreams coalesce" do
+    %{chain_id: chain_id, slug: slug, root: root, url: url} = boot("adjusted")
+    Application.put_env(:lasso, Lasso.Providers.ObservationPolicy, adjustment: SlowerPolls)
+    on_exit(fn -> Application.delete_env(:lasso, Lasso.Providers.ObservationPolicy) end)
+
+    write_profile(root, slug, chain_id, url, true)
+    assert :ok = ConfigStore.reload()
+    instance_id = Catalog.lookup_instance_id(slug, chain_id, "rpc")
+
+    Lasso.Test.Eventually.assert_eventually(fn ->
+      match?(
+        {:ok, %{mode: :http_only, config: %{poll_interval_ms: 4_000}}},
+        Worker.get_status(chain_id, instance_id)
+      )
+    end)
   end
 
   defp shared(chain_id, instance_id, height, observed_at_ms) do

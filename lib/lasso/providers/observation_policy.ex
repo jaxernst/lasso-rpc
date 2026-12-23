@@ -1,5 +1,12 @@
 defmodule Lasso.Providers.ObservationPolicy do
-  @moduledoc "Resolves file-profile observation demand before coalescing physical provider work."
+  @moduledoc """
+  Resolves file-profile observation demand before coalescing physical provider work.
+
+  A host can rewrite each resolved reference policy with
+  `config :lasso, Lasso.Providers.ObservationPolicy, adjustment: MyHost.Adjustment`,
+  a module implementing `Lasso.Providers.ObservationAdjustment`. Without it the
+  profile's settings apply as written.
+  """
 
   alias Lasso.Config.{ChainConfig, ConfigStore, ObservationConfig}
   alias Lasso.Providers.Catalog
@@ -41,7 +48,14 @@ defmodule Lasso.Providers.ObservationPolicy do
 
     chain.providers
     |> Enum.filter(&(&1.id in provider_ids))
-    |> Enum.map(&ObservationConfig.resolve(chain, &1))
+    |> Enum.map(&adjust(profile, chain, &1, ObservationConfig.resolve(chain, &1)))
+  end
+
+  defp adjust(profile, chain, provider, policy) do
+    case Keyword.get(Application.get_env(:lasso, __MODULE__, []), :adjustment) do
+      nil -> policy
+      adjustment -> adjustment.adjust(profile, chain, provider, policy)
+    end
   end
 
   @spec effective(String.t(), pos_integer(), boolean()) :: map()
