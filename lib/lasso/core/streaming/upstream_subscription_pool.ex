@@ -48,6 +48,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
   @replay_check_ms 2_000
   @replay_check_retry_ms 200
   @replay_budget_ms 15_000
+  @replay_settle_ms 10_000
 
   @type profile :: String.t()
   @type chain_id :: pos_integer()
@@ -1082,9 +1083,12 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
 
   def handle_info({{:feed_checked, pool_key}, ref, :process, _pid, reason}, state) do
     case state.keys[pool_key] do
-      %{feed_check: %{ref: ^ref} = check, status: :active} = entry ->
+      %{feed_check: %{ref: ^ref} = check} = entry ->
         state = put_in(state.keys[pool_key].feed_check, nil)
-        {:noreply, settle_feed_check(state, pool_key, entry, check, reason)}
+
+        if entry.status == :active,
+          do: {:noreply, settle_feed_check(state, pool_key, entry, check, reason)},
+          else: {:noreply, state}
 
       _superseded ->
         {:noreply, state}
@@ -1669,7 +1673,9 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
       channels ->
         {_pid, ref} =
           :erlang.spawn_opt(
-            fn -> exit({:shutdown, find_better(state, channels, trigger, entry.last_head)}) end,
+            fn ->
+              exit({:shutdown, find_better(state, pool_key, channels, trigger, entry.last_head)})
+            end,
             monitor: [tag: {:feed_checked, pool_key}]
           )
 
@@ -1689,7 +1695,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
   defp feed_check_on(%{feed_check: %{instance_id: instance_id} = check}, instance_id), do: check
   defp feed_check_on(_entry, _instance_id), do: nil
 
-  defp find_better(state, channels, trigger, last_head) do
+  defp find_better(state, pool_key, channels, trigger, last_head) do
     limits = feed_limits(state)
 
     channels
@@ -1698,8 +1704,9 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
     |> Enum.find_value(:none, fn channel ->
       with {:ok, height} <- HeadFeed.first_head(channel, new_heads_timeout_ms(state)),
            true <- HeadFeed.ahead?(trigger, height, last_head, limits),
-           true <- replayable?(state, last_head || height - 1, height) do
-        {:better, channel.provider_id, height}
+           {:ok, delivered} <- settled_delivery(state, pool_key, @replay_settle_ms),
+           {:ok, source} <- replay_source(state, delivered, height, limits.replay) do
+        {:better, channel.provider_id, height, source}
       else
         _no_better -> nil
       end
@@ -1711,26 +1718,47 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
     RequestPipeline.execute_owned(scope, chain_id, method, params, opts)
   end
 
-  # A move replays the blocks between the two heads one at a time over HTTP, and ends the stream
-  # when that fails or takes too long. So one provider has to serve both ends of the gap, fast
-  # enough to replay it well within the recovery deadline.
-  defp replayable?(state, last_head, height) do
-    state.profile
-    |> Selection.select_channels(state.chain_id, "eth_getBlockByNumber",
-      profile_admission: state.profile_admission,
-      strategy: :priority,
-      transport: :http
-    )
-    |> Enum.any?(fn channel ->
-      deadline_ms = System.monotonic_time(:millisecond) + @replay_check_ms
+  # A quiet stream is being replayed on its own provider while the check runs. Waiting for that
+  # leaves only the blocks a move would add.
+  defp settled_delivery(state, pool_key, wait_ms) do
+    case StreamCoordinator.last_delivered(state.profile, state.chain_id, pool_key) do
+      {:error, :recovering} when wait_ms > 0 ->
+        Process.sleep(@replay_check_retry_ms)
+        settled_delivery(state, pool_key, wait_ms - @replay_check_retry_ms)
 
-      with {:ok, _first_ms} <- read_block(state, channel, last_head + 1, deadline_ms),
-           {:ok, read_ms} <- read_block(state, channel, height, deadline_ms) do
-        (height - last_head) * read_ms <= @replay_budget_ms
-      else
-        :error -> false
-      end
-    end)
+      delivered ->
+        delivered
+    end
+  end
+
+  # A move replays the blocks up to the new head one at a time over HTTP, and ends the stream
+  # when that fails or takes too long. So the provider that replays them has to serve both ends
+  # of the gap first, fast enough to replay it well within the recovery deadline.
+  defp replay_source(state, delivered, height, limit) do
+    first = min((delivered || height - 1) + 1, height)
+
+    if height - first < limit do
+      state.profile
+      |> Selection.select_channels(state.chain_id, "eth_getBlockByNumber",
+        profile_admission: state.profile_admission,
+        strategy: :priority,
+        transport: :http,
+        exclude_rate_limited: true
+      )
+      |> Enum.find_value(:error, fn channel ->
+        deadline_ms = System.monotonic_time(:millisecond) + @replay_check_ms
+
+        with {:ok, _first_ms} <- read_block(state, channel, first, deadline_ms),
+             {:ok, read_ms} <- read_block(state, channel, height, deadline_ms),
+             true <- (height - first + 1) * read_ms <= @replay_budget_ms do
+          {:ok, channel}
+        else
+          _unserved_or_slow -> nil
+        end
+      end)
+    else
+      :error
+    end
   end
 
   # The provider's HTTP side can serve a new head slightly later than another's feed sends it.
@@ -1762,7 +1790,13 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
   end
 
   # A quiet feed that has sent a head since the check began has recovered.
-  defp settle_feed_check(state, pool_key, entry, check, {:shutdown, {:better, provider, height}}) do
+  defp settle_feed_check(
+         state,
+         pool_key,
+         entry,
+         check,
+         {:shutdown, {:better, provider, height, source}}
+       ) do
     move? =
       case check.trigger do
         :quiet -> entry.last_head == check.last_head
@@ -1775,7 +1809,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
         reason: check.trigger
       )
 
-      StreamCoordinator.move(state.profile, state.chain_id, pool_key, provider)
+      StreamCoordinator.move(state.profile, state.chain_id, pool_key, provider, source)
       put_in(state.keys[pool_key].last_head, height)
     else
       state

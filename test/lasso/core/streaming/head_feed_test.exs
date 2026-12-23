@@ -14,8 +14,8 @@ defmodule Lasso.Core.Streaming.HeadFeedTest do
       assert quiet([{"b", 100}, {"c", nil}, {"d", 98}], 100) == []
     end
 
-    test "leave out a height too far ahead to replay" do
-      assert quiet([{"b", 9_000_000}, {"c", 101}], 100) == ["c"]
+    test "put a height too far ahead to replay last" do
+      assert quiet([{"b", 9_000_000}, {"c", 101}], 100) == ["c", "b"]
     end
 
     test "are all of them when nobody answers" do

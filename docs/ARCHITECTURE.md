@@ -385,7 +385,7 @@ so publication depends on local worker startup.
   addressing each event to every attached instance
 - Detects stale `newHeads` at the shortest `new_heads_timeout_ms` among the profiles attached
   through its instances, read from the socket's fleet row. A provider's first head is due in the
-  same time, or 30 seconds after its feed last went quiet
+  same time, or in at least 30 seconds if its feed went quiet in the last five minutes
 
 **UpstreamSubscriptionPool** (`Lasso.Core.Streaming.UpstreamSubscriptionPool`)
 
@@ -760,8 +760,8 @@ which keeps its own provider unless one is found:
 
 Trying a provider means subscribing to its feed, in priority order, each for at most the
 timeout. The stream moves only when that feed delivers a head that is ahead, one provider serves
-both ends of the gap over HTTP fast enough to replay it within 15 seconds, and the gap leaves a
-tenth of the replay allowance free. A quiet feed that sends a
+both ends of the remaining gap over HTTP fast enough to replay it within 15 seconds, and the gap
+leaves a tenth of the replay allowance free. The move replays through that provider. A quiet feed that sends a
 head in the meantime keeps the stream. A move doesn't count the old provider as failed, so it
 can serve the replay and take the stream back.
 

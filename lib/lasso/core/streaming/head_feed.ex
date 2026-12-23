@@ -113,7 +113,9 @@ defmodule Lasso.Core.Streaming.HeadFeed do
     {answered, unanswered} = Enum.split_with(answers, fn {_provider, height} -> height end)
 
     ahead =
-      Enum.filter(answered, fn {_, height} -> ahead?(trigger, height, last_head, limits) end)
+      answered
+      |> Enum.filter(fn {_, height} -> ahead?(trigger, height, last_head, limits) end)
+      |> Enum.sort_by(fn {_, height} -> beyond_replay?(height, last_head, limits) end)
 
     unanswered =
       if trigger == :quiet and (is_nil(last_head) or answered == []),
@@ -126,19 +128,21 @@ defmodule Lasso.Core.Streaming.HeadFeed do
   @doc """
   Whether a provider at `height` should take over a feed whose newest head is `last_head`.
 
-  Any newer block will do for a quiet feed. A feed that still sends heads is replaced only by one
-  at least `max_lag` ahead. Neither moves when the blocks between them are too many to replay,
-  because the move would end the stream.
+  Any newer block will do for a quiet feed. Its stream is replayed over HTTP meanwhile, so the
+  distance says nothing about how much a move would replay. A feed that still sends heads is
+  replaced only by one at least `max_lag` ahead and close enough to replay.
   """
   @spec ahead?(trigger(), non_neg_integer(), non_neg_integer() | nil, limits()) :: boolean()
-  def ahead?(:quiet, _height, nil, _limits), do: true
-  def ahead?(:behind, _height, nil, _limits), do: false
-  def ahead?(:behind, _height, _last_head, %{max_lag: nil}), do: false
+  def ahead?(:quiet, height, last_head, _limits), do: is_nil(last_head) or height > last_head
 
-  def ahead?(trigger, height, last_head, %{max_lag: max_lag, replay: replay}) do
-    lead = if trigger == :behind, do: max_lag, else: 1
-    (height - last_head) in lead..replay//1
-  end
+  def ahead?(:behind, height, last_head, %{max_lag: max_lag} = limits)
+      when is_integer(last_head) and is_integer(max_lag),
+      do: height - last_head >= max_lag and not beyond_replay?(height, last_head, limits)
+
+  def ahead?(:behind, _height, _last_head, _limits), do: false
+
+  defp beyond_replay?(height, last_head, %{replay: replay}),
+    do: is_integer(last_head) and height - last_head > replay
 
   @doc """
   Subscribes the calling process to a provider's feed and returns the first head it sends. The
