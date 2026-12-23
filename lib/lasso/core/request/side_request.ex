@@ -101,7 +101,12 @@ defmodule Lasso.RPC.SideRequest do
     owner = self()
     ref = make_ref()
     deadline_us = RequestContext.deadline_us(ctx)
-    opts = %{ctx.opts | captured_channel: target, transport: target.transport}
+    opts = %{
+      ctx.opts
+      | provider_override: target.provider_id,
+        failover_on_override: false,
+        transport: target.transport
+    }
     {chain_id, method, params} = {ctx.chain_id, ctx.method, ctx.params}
 
     {:ok, pid} =
