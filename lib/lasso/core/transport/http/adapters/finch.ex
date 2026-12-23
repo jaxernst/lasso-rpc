@@ -691,21 +691,15 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
     do: {:error, {:local_capacity_rejection, :dial_refused}}
 
   defp normalize_finch_error(%Finch.TransportError{reason: reason}),
-    do: {:error, {:network_error, transport_message(reason)}}
+    do: {:error, {:network_error, reason}}
 
   defp normalize_finch_error(%Finch.Error{reason: reason}),
     do: {:error, {:local_capacity_rejection, reason}}
 
   defp normalize_finch_error(%Finch.HTTPError{}),
-    do: {:error, {:network_error, "HTTP protocol error"}}
+    do: {:error, {:network_error, :http_protocol_error}}
 
   defp normalize_finch_error(reason), do: {:error, reason}
-
-  defp transport_message(:closed), do: "Connection closed"
-  defp transport_message(:econnrefused), do: "Connection refused"
-  defp transport_message(:nxdomain), do: "DNS resolution failed"
-  defp transport_message(reason) when is_atom(reason), do: "Connection error: #{reason}"
-  defp transport_message(_reason), do: "Connection error"
 
   defp bounded_error_message(message) do
     prefix = binary_part(message, 0, min(byte_size(message), 1_000))

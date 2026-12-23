@@ -2532,7 +2532,7 @@ defmodule Lasso.RPC.RequestPipeline do
       JError.new(-32_602, "Invalid JSON-RPC request payload",
         category: :invalid_params,
         retriable?: false,
-        data: %{reason: inspect(reason, limit: 4, printable_limit: 256)}
+        data: %{reason: payload_reason(reason)}
       )
 
     prepared_error(
@@ -2540,6 +2540,9 @@ defmodule Lasso.RPC.RequestPipeline do
       RequestContext.put_terminal_reason(ctx, :invalid_request)
     )
   end
+
+  defp payload_reason(reason) when is_atom(reason), do: reason
+  defp payload_reason(_reason), do: :unencodable
 
   # A request free to use either transport waits on its socket's first connect only when the
   # provider gives it no HTTP channel.

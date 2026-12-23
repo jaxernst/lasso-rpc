@@ -493,11 +493,13 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       :erlang.raise(kind, reason, __STACKTRACE__)
   end
 
+  # The client gets the normalized error; the log and telemetry keep the connect failure itself.
   defp connect_failed(state, error) do
     jerr = normalize_connect_error(error, state.endpoint.id)
+    detail = connect_detail(error)
 
     Logger.warning(
-      "Failed to connect to #{state.endpoint.name} (WebSocket): #{jerr.message} (code=#{inspect(jerr.code)})"
+      "Failed to connect to #{state.endpoint.name} (WebSocket): #{detail} (code=#{inspect(jerr.code)})"
     )
 
     if jerr.breaker_penalty? do
@@ -511,7 +513,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
         provider_id: state.endpoint.id,
         chain_id: state.endpoint.chain_id,
         error_code: jerr.code,
-        error_message: jerr.message,
+        error_message: detail,
         retriable: jerr.retriable?,
         will_reconnect: jerr.retriable?
       }
@@ -1178,8 +1180,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
         {:ws_connect_failed, connection, generation, reason},
         %{connection: connection, connection_id: generation, connected: false} = state
       ) do
-    error = ErrorNormalizer.normalize(reason, provider_id: state.endpoint.id, transport: :ws)
-    connect_failed(%{state | connection: nil}, error)
+    connect_failed(%{state | connection: nil}, reason)
   end
 
   def handle_info({:ws_connect_failed, _connection, _generation, _reason}, state) do
@@ -1782,8 +1783,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   # Typed failures clear the client first; this exit belongs to a pending handshake.
   def handle_info({:EXIT, pid, reason}, %{connection: pid, connected: false} = state) do
-    error = ErrorNormalizer.normalize(reason, provider_id: state.endpoint.id, transport: :ws)
-    connect_failed(%{state | connection: nil}, error)
+    connect_failed(%{state | connection: nil}, reason)
   end
 
   # Handle supervisor shutdown signals - propagate cleanly
@@ -1959,7 +1959,10 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   defp normalize_connect_error(%JError{} = jerr, _endpoint_id), do: jerr
 
   defp normalize_connect_error(other, endpoint_id),
-    do: JError.from(other, provider_id: endpoint_id)
+    do: JError.from(other, provider_id: endpoint_id, transport: :ws)
+
+  defp connect_detail(%JError{message: message}), do: message
+  defp connect_detail(reason), do: inspect(reason, limit: 20, printable_limit: 1_000)
 
   defp connect_to_websocket(endpoint, parent_pid, connection_generation) do
     opts = [
@@ -1969,22 +1972,16 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       async_connect: true
     ]
 
-    case ws_client().start_link(
-           endpoint.ws_url,
-           Handler,
-           %{
-             endpoint: endpoint,
-             parent: parent_pid,
-             connection_generation: connection_generation
-           },
-           opts
-         ) do
-      {:ok, pid} ->
-        {:ok, pid}
-
-      {:error, reason} ->
-        {:error, ErrorNormalizer.normalize(reason, provider_id: endpoint.id, transport: :ws)}
-    end
+    ws_client().start_link(
+      endpoint.ws_url,
+      Handler,
+      %{
+        endpoint: endpoint,
+        parent: parent_pid,
+        connection_generation: connection_generation
+      },
+      opts
+    )
   end
 
   defp schedule_heartbeat(state) do
