@@ -648,17 +648,16 @@ such as a tag bound, was not, and `:unverified` when none was, also for an answe
 reached. Other methods, errors and answers replaced by a delivered error carry no such fact.
 Client metadata projects it as `log_check`, with `filter_match` set to the verdict.
 `completeness` and `log_contents` are `verified` only when the served answer matched verified
-block evidence (see [Log evidence check](#log-evidence-check)); then `evidence_basis` says
-whose headers that evidence came from and `checked_blocks` lists the block hashes it covered.
-`same_source` means the answering upstream supplied the header and receipts for at least one
-of those blocks, so the answer agrees with that upstream's own blocks but no other upstream
-vouched for them; `independent` means every block's evidence came from other upstream
-instances, which may still share an operator or backend.
-Neither shows that the blocks are canonical, so `canonicality` stays `unverified`. Any other
-answer, including a held answer served after its alternates failed, keeps all three
-`unverified`. A matched empty result
-shows only that no returned row broke the filter, not that the range has none. The
-projection names no address, topic, log or rejected attempt. When the
+block evidence (see [Log evidence check](#log-evidence-check)). They concern the matching logs
+the checked blocks' receipts commit to; `transactionHash` is outside that commitment.
+`checked_blocks` lists those blocks' hashes and `evidence_basis` says to whom their evidence is
+credited. `same_source` means the answering upstream instance was credited with evidence for at
+least one checked block. `independent` means every checked block was credited to a different
+instance from the one that answered. Those instances may share an operator or backend. Both
+verdicts apply to the checked hashes; `canonicality` stays `unverified`. Any other answer,
+including a held answer served after its alternates failed, keeps all three `unverified`. A
+matched empty result shows only that no returned row broke the filter, not that the range has
+none. The projection names no address, topic, log or rejected attempt. When the
 [reply callback](#reply-projection) replaces the answer, client metadata describes what the
 client received: a replaced result is `unverified` and a replaced error has no `log_check`,
 while the Outcome keeps the served reply's verdict.
@@ -712,8 +711,8 @@ holds a log reorganized away.
 
 `Lasso.RPC.LogEvidence` checks a client's `eth_getLogs` answer against block evidence before
 the runner accepts it, through `Lasso.RPC.LogProof`. `LassoCore.LogEvidence` decides coverage and
-the verdict. A request is covered when its filter names one `blockHash`, or numeric
-`fromBlock` and `toBlock` at most two blocks apart, and `LogProof` can read its criteria. Any
+the verdict. A request is covered when its filter names one `blockHash`, or an
+inclusive numeric range covering one or two blocks, and `LogProof` can read its criteria. Any
 other filter is served as before and reported unverified. System reads (gap filling, probes,
 host reads) are not checked. Setting `:lasso, :log_evidence` to `false` turns the check off;
 it is read per request, so it takes effect on a running node.
@@ -763,12 +762,14 @@ Lasso cannot read record nothing. When every route's last read failed, as on a c
 receipts never verify, a fetch reads one route and no second, so a cold block costs one header
 and one receipts read and the answer is served unverified. A slow time or a failure stays five
 minutes, since a cold connection or a rate limit passes, so a slow independent source costs the
-full wait at most about once every five minutes. A timed instance's failure stays 30 s, however
-many reads fail at once, since a quick source's rate limit usually passes sooner, and while it is
-asked last, blocks that only it serves quickly, such as older ones, wait on slower sources; one
-that fails again after that, or always fails, keeps five minutes. A quick source refreshes its time whenever it is read. In a profile
-whose only independent sources are slow, answers are judged `same_source` against the answering
-route's own evidence for those five minutes, unless the answering route is itself slower. Until
+full wait at most about once every five minutes. A failure after a recorded time puts the source
+last for only 30 s after the latest failure, since a quick source's rate limit usually passes
+sooner, and while it is last, blocks that only it serves quickly, such as older ones, wait on
+slower sources. Another failure within that window restarts it. A failure after the window
+expires, with no fresh time, puts it last for five minutes. A quick source refreshes its time
+whenever it is read. In a profile whose only independent sources are slow, answers are judged
+`same_source` against the answering route's own evidence for those five minutes, unless the
+answering route is itself slower. Until
 its time expires, blocks that need only a header are read elsewhere too, and when no other
 instance is quick they read the answering route's own evidence, which judges its answer
 `same_source` and a later candidate's answer independently.
@@ -826,7 +827,8 @@ block proven for its own hash and reported with `canonicality` unverified; a new
 height has another hash and is asked about afresh. With no header in time, or no other route to
 read, as for a pinned request, the match stands as `same_source`, as does one on a block the
 answering upstream supplied for this request or an earlier attempt of it, or one the request
-names by hash: no other upstream vouched for the block. Pins and exclusions scope only the
+names by hash. The basis records which instance the evidence is credited to, not every one that
+agreed with it. Pins and exclusions scope only the
 fetches a request starts: a pinned request can join a fetch, or use a hint, that another of its
 profile's routes supplied.
 
@@ -882,19 +884,21 @@ matches the evidence is served, as is one that holds every log the evidence has
 (`beyond_receipts`, `bloom_only`) or that no check judged (`disabled`); any other is released
 and the walk goes on. A checked alternate replaces a `sources_disagree` or `transaction_hash_mismatch` hold only when another
 upstream instance supplied its evidence, so a provider whose answer matches a block it invented
-itself never does. When the walk ends any other way, the held answer is served
-unverified, never an error, so a provider that is behind and answers `[]` is replaced when an
-honest one is available. Outside a hold, late, failed or unreadable evidence, a crash, or a full
+itself never does. The runner retains the provisional answer and its evidence, and the Engine
+drives the alternate client sends through the existing retry path. If no eligible alternate
+replaces the held answer, the runner serves it unverified to a live caller, so a provider that is
+behind and answers `[]` is replaced when an honest one is available. If the caller has gone, it
+releases the answer. Outside a hold, late, failed or unreadable evidence, a crash, or a full
 node leaves the answer's bytes unchanged and unverified. A matched answer skips missing-block
 recovery. Neither the check nor a gap in evidence reports to the answering upstream's breaker.
 Setting `:lasso, :log_evidence` to `false` also leaves a request already running unverified
 (`disabled`); its fetches finish for the cache. Each check emits `[:lasso, :rpc, :log_evidence]`
 with its verdict, reason, evidence basis and wait, and each evidence read emits
-`[:lasso, :rpc, :log_evidence, :read]` once, with its method and provider. The basis says whose
-headers the verdict rests on: `:same_source` when any block's evidence, fetched or cached, came
-from the answering upstream, `:independent` when it all came from other upstream instances, and
-`:none` without evidence. `:independent` means another upstream instance vouched for the block,
-not that the block is canonical: two upstreams that invent the same block vouch for each other.
+`[:lasso, :rpc, :log_evidence, :read]` once, with its method and provider. The basis is
+`:same_source` when any block's evidence, fetched or cached, is credited to the answering
+upstream instance, `:independent` when it is all credited to others, and `:none` without
+evidence. `:independent` does not mean the block is canonical: two upstreams that invent the same
+block vouch for each other.
 The request keeps the verdict, basis and verified block hashes for client log metadata.
 
 ### Transport Implementations

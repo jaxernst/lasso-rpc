@@ -734,7 +734,7 @@ defmodule Lasso.RPC.RequestRunner do
   defp alternate_failed(state, _attempt), do: state
 
   # A held logs answer is released when an alternate that matched the evidence replaces it, and
-  # served, unverified, however else the request ends.
+  # served unverified to a live caller however else the request ends.
   defp finish({:attempt, id}, ending, %{held_logs: %{attempt: original}, walk: walk} = state) do
     released =
       Shell.effect({:release_answer, :qualified, :log_gap_replaced}, %{walk | attempt: original})
