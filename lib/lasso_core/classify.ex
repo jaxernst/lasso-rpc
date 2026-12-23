@@ -151,11 +151,11 @@ defmodule LassoCore.Classify do
   # go-ethereum core/history/historymode.go, and reth's fixed text.
   @pruned_history ~r/\Apruned history unavailable\z/
   # reth crates/rpc/rpc-eth-types/src/error/mod.rs.
-  @pruned_history_window ~r/\Apruned history unavailable: requested \d+, earliest available \d+\z/
+  @pruned_history_window ~r/\Apruned history unavailable: requested (\d+), earliest available (\d+)\z/
   # Erigon rpc/jsonrpc/eth_api.go.
   @pruned_old_data_window Regex.compile!(
-                            "\\Aold data not available due to pruning: requested block \\d+, " <>
-                              "(?:blocks are|history is) available from block \\d+\\z",
+                            "\\Aold data not available due to pruning: requested block (\\d+), " <>
+                              "(?:blocks are|history is) available from block (\\d+)\\z",
                             ""
                           )
   # Erigon rpc/jsonrpc/eth_receipts.go, v3.1 to v3.3.
@@ -1084,23 +1084,36 @@ defmodule LassoCore.Classify do
 
   def history_refusal?(_code, _message, _data), do: false
 
-  @doc "Whether a logs error is exactly a client's pruned-history or an old-block window refusal."
-  @spec logs_history_refusal?(map()) :: boolean()
-  def logs_history_refusal?(%{code: code, message: message} = error)
+  @doc """
+  Whether an error is exactly an execution client's pruned-history refusal or an old-block
+  window refusal. A client text that names both blocks matches only when the requested block
+  is below the earliest one it serves.
+  """
+  @spec exact_history_refusal?(map()) :: boolean()
+  def exact_history_refusal?(%{code: code, message: message} = error)
       when is_binary(message) and byte_size(message) <= 512 do
     history_refusal?(code, message, Map.get(error, :data)) or
-      pruned_logs?(code, message)
+      pruned_history?(code, message)
   end
 
-  def logs_history_refusal?(_error), do: false
+  def exact_history_refusal?(_error), do: false
 
-  defp pruned_logs?(4444, message),
-    do: Regex.match?(@pruned_history, message) or Regex.match?(@pruned_history_window, message)
+  defp pruned_history?(4444, message),
+    do: Regex.match?(@pruned_history, message) or below_earliest?(@pruned_history_window, message)
 
-  defp pruned_logs?(-32_000, message),
-    do: Regex.match?(@pruned_old_data_window, message) or Regex.match?(@pruned_old_data, message)
+  defp pruned_history?(-32_000, message),
+    do:
+      below_earliest?(@pruned_old_data_window, message) or
+        Regex.match?(@pruned_old_data, message)
 
-  defp pruned_logs?(_code, _message), do: false
+  defp pruned_history?(_code, _message), do: false
+
+  defp below_earliest?(pattern, message) do
+    case Regex.run(pattern, message, capture: :all_but_first) do
+      [requested, earliest] -> String.to_integer(requested) < String.to_integer(earliest)
+      _no_match -> false
+    end
+  end
 
   defp exact?(pattern, text) when is_binary(text) and byte_size(text) <= 512,
     do: Regex.match?(pattern, String.downcase(text))

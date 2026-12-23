@@ -553,14 +553,13 @@ send it reserved. A route or quota refusal moves to the next candidate without s
 attempt or recording an upstream failure; a request refusal (caller gone, deadline or budget)
 ends the request. An empty cursor reports `:no_candidate`. A sent
 attempt whose refusal should not use up a send carries `budget_effect: :exclude` and raises
-the send cap by one, up to 16: an upstream history refusal on a read of prunable history
-(state, proofs, traces or logs selected by block hash, or whose lowest fixed block is below the
-qualified head), a quota answer to a registered transaction send, or a `-32601` answer to
+the send cap by one, up to 16: a qualifying history refusal on a state, proof, trace or logs
+read, a quota answer to a registered transaction send, or a `-32601` answer to
 `eth_sendRawTransaction`. Logs are included because an old logs read behind three shallow
 upstreams used to fail at the send cap even when an archive upstream could answer. Block and
 receipt reads stay out until a case shows they need it. For `eth_getLogs`, only a recognized
 execution-client pruned-history error or an exact old-block-window refusal earns an extra send
-(`LassoCore.Classify.logs_history_refusal?/1`), because broad history wording also appears in
+(`LassoCore.Classify.exact_history_refusal?/1`), because broad history wording also appears in
 range and plan limits that an archive would not lift. A history refusal also removes that
 provider's other channels from the walk, so each provider that refuses for history is asked at
 most once; one provider reachable over HTTP and WebSocket would otherwise refuse twice and use
@@ -568,14 +567,28 @@ two of the cursor's channels. A state read's refusal that is also `:block_not_av
 the steered missing-block path, which rebuilds the remaining candidates without this exclusion.
 An HTTP timeout leaves the provider's WebSocket channel eligible if the read still has send
 budget. The exclusion is by provider id, while upstream identity is per
-instance, so every instance configured under that provider id is skipped. Without a qualified
-head, a height-based read keeps its ordinary send cap. A block-hash read still qualifies.
+instance, so every instance configured under that provider id is skipped.
 Learned historical depth moves shallow providers later in the walk. If every provider refuses,
 an old logs read can still send once per provider ID it reaches, until its deadline expires or
 the cursor's `@max_channel_candidates` limit of 10 channels runs out; only a catalog change that
 rebuilds the cursor mid-read takes it further, to the 16 sends `@max_candidate_admissions`
 allows. A read whose refusals are slow can run out its deadline before its candidates and answer
 a deadline error rather than the last refusal.
+
+A block-hash read needs no head reference. For a read at a fixed height, an exact refusal
+qualifies without a head reference. If the head is qualified, the requested height must be at
+or below it. For state, proof and trace reads, broader archival wording such as geth's
+`missing trie node` also qualifies on a block hash or at a fixed height strictly below a
+qualified head.
+A syncing node can report the same error for a recent block. For logs, only an exact refusal
+qualifies. When a pruned-history message gives both the requested height and the earliest
+served height, `LassoCore.Classify.exact_history_refusal?/1` requires the requested height to
+be lower. The refusal lets the runner try another provider. It supplies no independent evidence
+that the block exists.
+
+For a valid range, `Lasso.RPC.RequestFacts.history_block?/2` uses the start height. A range
+starting at a fixed height can qualify even when it ends at `safe` or `finalized`. A point read
+or range starting at a moving tag keeps the ordinary send cap.
 
 **Error choice and settlement.** Settlement is first-accepted: the first success finishes
 the request. The runner reports an upstream error as `{:failure, route, category, kind,

@@ -200,14 +200,20 @@ history. A recognized pruned-history refusal (such as geth's `missing trie node`
 to a replay-safe state, proof, trace or log read selected by block hash, or whose
 lowest fixed block is below the qualified head, does not spend the read's dispatch
 budget, so the read can reach an archive behind several full nodes; the deadline,
-the cursor's 10-channel limit and the admission cap still bound it. Without a
-qualified head, a height-based read keeps its ordinary send cap; a block-hash read
-still qualifies. For `eth_getLogs`, only a recognized execution-client
+the cursor's 10-channel limit and the admission cap still bound it. An exact
+refusal, an old-block-window refusal or one of the client texts below, qualifies
+when the read's lowest block is a fixed number (a block number, or a range starting
+at one), even without a qualified head, since a wrong one costs one send and never
+a wrong answer; only a block above a qualified head is excluded. Broad wording such as `missing trie node` keeps the reference
+check, because a syncing node can say it about a recent block; without a qualified
+head such a height-based read keeps its ordinary send cap. A moving tag, `safe` and
+`finalized` included, never qualifies. For `eth_getLogs`, only a recognized execution-client
 pruned-history error or an exact old-block-window refusal earns an extra send. The
 client errors are code `4444` with geth's or reth's
 `pruned history unavailable` text, or `-32000` with Erigon's
 `old data not available due to pruning` text, matched with case against the whole
-message. The read then skips that provider's other transports, so each provider
+message; a text that names the requested and earliest blocks counts only when the
+requested one is lower. The read then skips that provider's other transports, so each provider
 that refuses for history is asked at most once. An HTTP timeout leaves the
 provider's WebSocket channel eligible if the read still has send budget.
 Block and receipt reads keep spending the budget. Span

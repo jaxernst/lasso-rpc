@@ -1657,15 +1657,15 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   # Reads of history a full node may prune: state, proofs, traces and logs. A block
-  # hash names a block that already exists. Any other selector counts when its
-  # lowest fixed block is below the phase's accepted head.
-  def prunable_history_read?(%{block_facts: %{resource: resource} = facts} = ctx)
+  # hash names a block that already exists; any other selector is judged by its
+  # lowest fixed block.
+  def prunable_history_read?(%{block_facts: %{resource: resource} = facts} = ctx, exact?)
       when resource in [:state, :proofs, :traces, :logs] do
     match?(%{block: {:hash, _}}, facts) or
-      Lasso.RPC.RequestFacts.before_reference?(ctx.request_facts)
+      Lasso.RPC.RequestFacts.history_block?(ctx.request_facts, exact?)
   end
 
-  def prunable_history_read?(_ctx), do: false
+  def prunable_history_read?(_ctx, _exact?), do: false
 
   defp qualify_response(
          %{fact: %AttemptTerminal.Response{kind: :success}, result: {:ok, result, _io_ms}},

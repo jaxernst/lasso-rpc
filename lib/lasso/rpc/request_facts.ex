@@ -130,20 +130,23 @@ defmodule Lasso.RPC.RequestFacts do
   def historical_age(%__MODULE__{}, _expected, _dispatched_at_ms), do: {:abstain, :other_request}
 
   @doc """
-  Whether the lowest block the request names is a fixed number below the
-  phase's qualified reference head. That block is a point selector, or the
-  start of a valid range whose end is a fixed number at or after it or a
-  moving tag. Without a qualified reference the answer is false.
+  Whether a history refusal of the lowest block the request names counts as a refusal of an
+  old block. That block is a fixed number: a point selector, or the start of a valid range
+  whose end is a fixed number at or after it or a moving tag. Broad wording needs it below the
+  phase's qualified reference head. An exact refusal says the block is below the refusing
+  node's retained history, so it counts without a qualified reference, but not above one.
   """
-  @spec before_reference?(t() | nil) :: boolean()
-  def before_reference?(%__MODULE__{reference: {:qualified, head, _}, block_facts: facts}) do
-    case lowest_fixed_height(facts) do
-      {:ok, height} -> height < head.height
-      _ -> false
+  @spec history_block?(t() | nil, boolean()) :: boolean()
+  def history_block?(%__MODULE__{reference: reference, block_facts: facts}, exact?) do
+    case {lowest_fixed_height(facts), reference} do
+      {{:ok, height}, {:qualified, head, _}} when exact? -> height <= head.height
+      {{:ok, height}, {:qualified, head, _}} -> height < head.height
+      {{:ok, _height}, _unqualified} -> exact?
+      _no_fixed_block -> false
     end
   end
 
-  def before_reference?(_facts), do: false
+  def history_block?(_facts, _exact?), do: false
 
   @doc "Lowest fixed height of a point read or a well-formed range."
   @spec lowest_fixed_height(LassoCore.Analysis.block_facts()) :: {:ok, non_neg_integer()} | term()
