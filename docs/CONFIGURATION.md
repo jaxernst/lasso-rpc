@@ -83,12 +83,15 @@ chains:
 
 ### Log verification
 
-`verify_logs: full` checks each `eth_getLogs` answer that names one block hash, or a range of
-one or two blocks, against those blocks' headers and receipts; wider ranges are never checked.
-An answer shown to leave out, add, change or reorder logs is refused and another upstream is
-tried. The check can hold an answer for up to 500 ms, and its reads are extra calls that count
-against your own provider plans; it never reads from a provider with a `request_budget`. Each
-profile sets it per chain, and no bundled profile turns it on. Setting
+For client `eth_getLogs` requests, `verify_logs: full` checks filters that name one block hash
+or an inclusive numeric range of one or two blocks against those blocks' headers and receipts.
+Wider ranges are never checked. Lasso waits up to 500 ms per request for missing evidence. If
+evidence is unavailable, the caller can still receive an unverified answer. If evidence
+contradicts the answer, Lasso rejects that answer and tries another eligible upstream.
+
+The evidence reads are extra calls that count against your own provider plans, and Lasso never
+reads evidence from a provider with a `request_budget`. Each profile sets the check per chain,
+and no bundled profile turns it on. Setting
 `config :lasso, :log_evidence, false` stops it on every profile. Client metadata's
 `log_check.verify_logs` names the level a request was checked at.
 

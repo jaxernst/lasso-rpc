@@ -682,11 +682,11 @@ such as a tag bound, was not, and `:unverified` when none was, also for an answe
 reached. Other methods, errors and answers replaced by a delivered error carry no such fact.
 Client metadata projects it as `log_check`, with `filter_match` set to the verdict.
 `completeness` and `log_contents` are `verified` only when the served answer matched verified
-block evidence (see [Log evidence check](#log-evidence-check)). `verify_logs` names the level the
-request was checked at: `full` when its profile asked for the check and the operator had not
-stopped it, otherwise `off`. An `unverified` answer at `off` was never checked; one at `full`
-could not be. They concern the matching logs
-the checked blocks' receipts commit to; `transactionHash` is outside that commitment.
+block evidence (see [Log evidence check](#log-evidence-check)). `verify_logs` records
+whether block-evidence checking was enabled for the request. A request at `full` can still
+return an unverified answer. At `off`, the ordinary row filter check still runs. `completeness`
+and `log_contents` concern the matching logs committed by the checked blocks' receipts.
+`transactionHash` is outside that commitment.
 `checked_blocks` lists those blocks' hashes and `evidence_basis` says to whom their evidence is
 credited. `same_source` means the answering upstream instance was credited with evidence for at
 least one checked block. `independent` means every checked block was credited to a different
@@ -788,16 +788,17 @@ instance whose reads failed in the profile within five minutes
 (`LassoCore.LogEvidence.source_order/3`). Reads fail when the upstream answers with an error (an
 HTTP error, a 429 or a method refusal among them), with something unreadable, with a header for
 another block, or with evidence that does not hash to what it claims, when they run out of the
-route's time, or when they end after the request's 500 ms wait (`LassoCore.LogEvidence.failed?/2`);
-reads that end within the wait clear the record. Some free providers fail every evidence read,
+route's time, or when an otherwise successful evidence read takes more than 500 ms from the start
+of that route's turn (`LassoCore.LogEvidence.failed?/2`). A successful read within that time
+clears the record. Some free providers fail every evidence read,
 and without the record they would take a fetch's two routes on every block. A method refusal
 learned from client traffic never covers these reads, since a refusal for a fixed block cannot
 show the method fails at head. A header for another block is the upstream's fault even across a
 fork, as an honest node answers a number with its block at that number. Lasso's own refusal of a
 read (its capacity or response byte budget), a read that never left the node, a crash of the
 read's process, a block the upstream does not have yet and evidence in a format Lasso cannot read
-change nothing. When every route has failed, the order stays as selected and the fetch still
-reads two.
+change nothing. When every route has failed, the order stays as selected and the usual limit
+of two routes still applies.
 
 The fetch skips a route that refuses `eth_getBlockByNumber`, `eth_getBlockByHash` or
 `eth_getBlockReceipts`, by declaration or as
