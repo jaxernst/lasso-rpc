@@ -928,7 +928,8 @@ defmodule Lasso.RPC.RequestPipeline do
       %{state: state, mean_latency_ms: mean} when state != :stale and is_number(mean) ->
         ceil(mean)
 
-      _unmeasured -> nil
+      _unmeasured ->
+        nil
     end
   end
 
