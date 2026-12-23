@@ -192,7 +192,6 @@ defmodule Lasso.Integration.LogQuorumTest do
   end
 
   test "a peer on the lane's own operator is never asked", %{chain: chain} = context do
-    Logger.configure(level: :error)
     add_upstreams(chain, [{"a", rows()}, {"b", rows()}], fn _name -> "127.0.0.1" end)
 
     get_logs(chain)
