@@ -15,6 +15,7 @@ defmodule Lasso.Config.ChainConfig do
           url_aliases: [String.t()],
           block_time_ms: non_neg_integer() | nil,
           head_policy: String.t(),
+          verify_logs: String.t(),
           providers: [__MODULE__.Provider.t()],
           routing: __MODULE__.Routing.t() | nil,
           monitoring: __MODULE__.Monitoring.t(),
@@ -33,6 +34,7 @@ defmodule Lasso.Config.ChainConfig do
     :websocket,
     :topology,
     head_policy: "off",
+    verify_logs: "off",
     url_aliases: []
   ]
 
@@ -200,6 +202,12 @@ defmodule Lasso.Config.ChainConfig do
     defstruct color: "#6B7280",
               size: :md
   end
+
+  @log_check_levels ["off", "full"]
+
+  @doc "The `eth_getLogs` check levels a chain's `verify_logs` can name; `off` is the default."
+  @spec log_check_levels() :: [String.t()]
+  def log_check_levels, do: @log_check_levels
 
   @doc """
   Gets a specific provider by ID.

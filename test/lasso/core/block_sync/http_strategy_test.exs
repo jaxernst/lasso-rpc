@@ -107,6 +107,88 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategyTest do
     HttpStrategy.stop(state)
   end
 
+  test "only a dispatched poll reports its completion, with the error's category", %{
+    instance_id: instance_id
+  } do
+    test_pid = self()
+    handler = "poll-completed-#{instance_id}"
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:lasso, :block_sync, :poll, :completed],
+        fn _event, measurements, meta, _ ->
+          send(test_pid, {:poll_completed, measurements, meta})
+        end,
+        nil
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    dispatched = fn result ->
+      fn ->
+        %HttpStrategy.PollOutcome{
+          result: result,
+          completed_at_us: System.monotonic_time(:microsecond),
+          observed_at_ms: System.system_time(:millisecond),
+          dispatched: true
+        }
+      end
+    end
+
+    # A refused dial and a deadline spent before dispatch reach no upstream.
+    outcomes = [
+      fn -> {:error, :local_refusal} end,
+      fn -> {:error, :deadline_exhausted} end,
+      dispatched.({:ok, 7}),
+      dispatched.({:error, Lasso.JSONRPC.Error.new(-32_005, "Rate limit", category: :rate_limit)})
+    ]
+
+    runner = fn _plan ->
+      receive do
+        {:outcome, outcome} -> outcome.()
+      end
+    end
+
+    {:ok, state} =
+      HttpStrategy.start(1, instance_id,
+        parent: self(),
+        poll_interval_ms: 10_000,
+        route_resolver: fn ^instance_id, 1 -> {:ok, "profile-a", "provider-a"} end,
+        poll_runner: runner
+      )
+
+    state =
+      Enum.reduce(outcomes, state, fn outcome, state ->
+        assert {:polling, state} = HttpStrategy.poll(state)
+        send(state.poll_owner_pid, {:outcome, outcome})
+        assert_receive {:http_strategy, :poll_result, ^instance_id, id, pid, result}
+        {:ok, state} = HttpStrategy.handle_message({:poll_result, id, pid, result}, state)
+        state
+      end)
+
+    assert_receive {:poll_completed, %{duration_ms: duration_ms},
+                    %{
+                      chain_id: 1,
+                      instance_id: ^instance_id,
+                      transport: :http,
+                      method: "eth_blockNumber",
+                      profile: "profile-a",
+                      provider_id: "provider-a",
+                      outcome: :success,
+                      error_category: nil,
+                      height: 7
+                    }}
+
+    assert duration_ms >= 0
+
+    assert_receive {:poll_completed, _,
+                    %{instance_id: ^instance_id, outcome: :error, error_category: :rate_limit}}
+
+    refute_received {:poll_completed, _, _}
+    HttpStrategy.stop(state)
+  end
+
   test "an owner crash is local and answers the round without a height", %{
     instance_id: instance_id
   } do

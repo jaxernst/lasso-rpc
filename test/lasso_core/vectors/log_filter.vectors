@@ -54,6 +54,16 @@
 {alias_of,[<<"data">>],{ok,nil}}.
 {alias_of,[<<"bloc",226,132,170,"number">>],{ok,<<"blockNumber">>}}.
 {alias_of,[<<"logIndex">>],{ok,nil}}.
+{alias_of,[<<"LogIndex">>],{ok,<<"logIndex">>}}.
+{alias_of,[<<"Data">>],{ok,<<"data">>}}.
+{alias_of,[<<"DATA">>],{ok,<<"data">>}}.
+{alias_of,[<<"Removed">>],{ok,<<"removed">>}}.
+{alias_of,[<<"transactionindex">>],{ok,<<"transactionIndex">>}}.
+{alias_of,[<<"TransactionHash">>],{ok,<<"transactionHash">>}}.
+{alias_of,[<<"tran",197,191,"actionHa",197,191,"h">>],{ok,<<"transactionHash">>}}.
+{alias_of,[<<"transactionIndex">>],{ok,nil}}.
+{alias_of,[<<"blockTimestamp">>],{ok,nil}}.
+{alias_of,[<<"dat">>],{ok,nil}}.
 {summary,[#{address => {only,#{<<10:160>> => true}},topics => [],block => {range,{unchecked,tag},{unchecked,tag}}}],
        {ok,#{rows => 0,seen => #{},address => {#{},1,true},topics => [skip,skip,skip,skip],lengths => skip,numbers => skip,hashes => skip}}}.
 {summary,[#{address => any,topics => [any,{only,#{<<2:256>> => true,<<3:256>> => true}}],block => {range,16,{unchecked,tag}}}],
