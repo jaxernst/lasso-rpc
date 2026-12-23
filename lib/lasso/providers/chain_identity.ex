@@ -79,10 +79,6 @@ defmodule Lasso.Providers.ChainIdentity do
 
   @doc "The sequence of the probe behind the latest HTTP identity verdict, or 0 without one."
   @spec verdict_sequence(String.t()) :: non_neg_integer()
-  def verdict_sequence(instance_id) do
-    case :ets.lookup(@table, {:chain_identity, instance_id, :http}) do
-      [{_key, _generation, sequence, _status}] -> sequence
-      [] -> 0
-    end
-  end
+  def verdict_sequence(instance_id),
+    do: :ets.lookup_element(@table, {:chain_identity, instance_id, :http}, 3, 0)
 end

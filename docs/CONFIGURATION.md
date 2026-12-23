@@ -101,17 +101,19 @@ A provider that switches to a different chain while Lasso is running is caught
 at its next identity probe: the scheduled one every `chain_identity_interval_ms`
 (30 minutes by default), or sooner if a routed request to it times out and
 schedules one. A switch to a taller chain is caught sooner. Lasso compares each
-HTTP head it polls from a provider with the provider's last polled head, credited
+head a provider feeds it, from an HTTP poll or `newHeads`, with the last head it
+fed, credited
 with the blocks the chain made (from `block_time_ms`) since that head was first
 seen, and with every other provider's fresh head on the chain (observed within
 `monitoring.evidence_freshness_ms`) whose identity is not rejected. A head more
 than an hour of blocks above the first, or above all of the second, asks for an
 identity probe at once, without the spacing that follows a due probe. Heads that
-client reads report never stand in for the provider's last polled head. Nothing
+client reads report never stand in for the provider's last head. Nothing
 else changes: the head counts and the provider keeps its place until the probe
-answers. A switch is stopped within one head poll plus the check: the next poll
-comes within `http_heads_interval_ms` (by default `max(2 × block_time_ms, 5 s)`),
-and the check normally answers in under a second, up to the 5 s probe timeout.
+answers. A switch is stopped within one head plus the check: the next `newHeads`
+head, or the next poll within `http_heads_interval_ms` (by default
+`max(2 × block_time_ms, 5 s)`), then the check, normally under a second and at
+most the 5 s probe timeout.
 
 A different chain rejects the provider as above. A matching chain is not asked
 about its peers again until one of its heads is no higher than a peer's; a
@@ -124,10 +126,12 @@ after a long gap. A switch to a shorter chain needs no probe: the provider reads
 as lagging and its peers serve the head. With `chain_identity_interval_ms: 0`
 scheduled probes stop, but a far head still asks.
 
-Limits: only HTTP polls are checked. A `newHeads` head is not, and a rejection
-stops only the provider's HTTP route and HTTP head polls, so a provider whose
-WebSocket route serves reads, or whose `newHeads` head feeds head rounds, keeps
-doing so on the wrong chain until a WebSocket identity check exists (#799).
+Limits: a rejection stops only the provider's HTTP route and HTTP head polls, so
+a provider whose WebSocket route serves reads, or whose `newHeads` head feeds
+head rounds, keeps doing so on the wrong chain until a WebSocket identity check
+exists (#799). A provider whose `newHeads` and HTTP heads stay more than an hour
+apart on the right chain asks again each time a head from the other source
+moves its last head.
 Under `head_policy: local`, a tall block served before the check raises the
 profile's floor; after the rejection it gives way to a younger head once its
 block is older than the agreement window (2 s) plus one block time. After a

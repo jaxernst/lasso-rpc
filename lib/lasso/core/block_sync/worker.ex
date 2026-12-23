@@ -33,6 +33,7 @@ defmodule Lasso.BlockSync.Worker do
   alias Lasso.Config.{ConfigStore, MonitoringDefaults, ObservationConfig}
   alias Lasso.Core.Streaming.InstanceEventBus
   alias Lasso.Events.HeadObserved
+  alias Lasso.JSONRPC.Quantity
   alias Lasso.Observations.HeadObservation
   alias Lasso.Providers.{Catalog, ChainIdentity, HeadEvidence, ObservationPolicy}
   alias Lasso.Providers.{ProbeCoordinator, RestartCounter}
@@ -368,6 +369,7 @@ defmodule Lasso.BlockSync.Worker do
         state
       )
       when instance_id == state.instance_id and state.ws_strategy != nil and is_map(payload) do
+    state = check_head(state, %{result: Quantity.decode(payload["number"])})
     new_ws_state = WsStrategy.handle_new_head(state.ws_strategy, payload, received_at)
 
     if state.http_reduced and regressed?(state.ws_strategy, new_ws_state),
@@ -486,8 +488,8 @@ defmodule Lasso.BlockSync.Worker do
     end
   end
 
-  # A far polled head asks for an identity probe and counts as usual. Its last head is the one
-  # this Worker polled, never one that a client read reported.
+  # A far head, polled or from newHeads, asks for an identity probe and counts as usual. Its last
+  # head is the one this Worker was fed, never one that a client read reported.
   defp check_head(%{identity: identity} = state, %{result: {:ok, height}}) do
     {now, sequence} = {System.system_time(:millisecond), BlockSyncRegistry.next_sequence()}
     configured = instance_block_time_ms(state.instance_id)

@@ -805,10 +805,10 @@ Per-provider GenServer managing block height tracking:
 - Sends no requests itself; each poll runs in its Worker's disposable owner
   process, so one upstream's failure costs only that upstream's answer
 
-A Worker checks each HTTP head it polls before handing it on
-(`LassoCore.Head.identity_check/7`), against its own last polled head, kept with
-when it was first seen so that a head a client read reports never stands in for
-it. A head more than an hour of blocks above that head, credited with the blocks
+A Worker checks each head it is fed, polled or from `newHeads`, before handing
+it on (`LassoCore.Head.identity_check/7`), against the last head it was fed,
+kept with when it was first seen so that a head a client read reports never
+stands in for it. A head more than an hour of blocks above that head, credited with the blocks
 made since, or above every other upstream's fresh head whose identity is not
 rejected, asks the probe coordinator for an identity probe without its due
 spacing, and still counts as usual. Each far head asks again, paced by the
@@ -821,7 +821,9 @@ a provider that switches to a taller chain sets the round's mark until its next
 scheduled identity probe (30 minutes apart by default) and makes healthy peers
 look behind. Asking at once cuts that to one head poll plus the probe's answer,
 and leaving the head and the provider's place untouched means a right chain that
-is merely ahead loses nothing while it waits. Comparing with the upstream's own
+is merely ahead loses nothing while it waits. A rejection stops only the HTTP
+route, so a `newHeads` head that asks shortens the HTTP route's window but leaves
+the WebSocket route serving (#799). Comparing with the upstream's own
 last head as well as its peers keeps two providers that switch together from
 hiding each other.
 
@@ -931,7 +933,7 @@ Per-chain health probe coordinator (one per unique chain):
 - Probes an instance on the next tick after a request to it times out, beside the scheduled visit, with at most one probe of an instance in flight
 - After such a probe succeeds, the next one waits the instance's chain-identity interval, at least 2s and at most 60s, so an upstream that answers probes while its reads time out is not probed every few seconds
 - Reports chain identity and probe health; two consecutive probe timeouts open the HTTP circuit
-- Probes an instance on the next tick after its BlockSync Worker polls a far head, without the spacing that follows a due probe's success
+- Probes an instance on the next tick after its BlockSync Worker is fed a far head, without the spacing that follows a due probe's success
 - Writes health status to `:lasso_instance_state` ETS
 
 **Configuration**:

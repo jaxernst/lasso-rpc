@@ -86,6 +86,24 @@ defmodule Lasso.Harness.FarAheadHeadTest do
     end)
   end
 
+  # A rejection stops only the switcher's HTTP route, so the reads measured here ask for HTTP;
+  # its WebSocket route keeps serving, as an identity rejection leaves it.
+  test "a newHeads head far ahead asks for the check too" do
+    world(2, %{}, [ws: true], fn tenant, [switcher, _peer] ->
+      probes = count(switcher, "eth_chainId")
+      Fleet.script(switcher, "eth_chainId", [], {:answer, @other_chain})
+      Fleet.script(switcher, "eth_getBalance", [], {:answer, @wrong})
+      started = now()
+      Fleet.notify(subscription!(switcher), head(@taller))
+      wrong_ms = last_ms(reads(started, fn -> balance(tenant, "http") end), @wrong)
+      report("newHeads: wrong balances over HTTP", wrong_ms)
+
+      assert wrong_ms < @probe_timeout_ms
+      assert count(switcher, "eth_chainId") > probes
+      assert balance(tenant, "http") == "0x2"
+    end)
+  end
+
   # Were every poll to ask, the probe backoff would let a probe through every few seconds.
   test "a right chain far ahead is checked once while it stays ahead, and again after a jump" do
     world(2, %{}, fn tenant, [switcher, _peer] ->
@@ -199,7 +217,7 @@ defmodule Lasso.Harness.FarAheadHeadTest do
         do: Fleet.script(fleet, "eth_getBalance", [], {:answer, balance})
 
     live = opts[:live] && live!(fleets, opts[:live])
-    providers = Map.new(fleets, &{&1.name, %{"background_observations" => true}})
+    providers = Map.new(fleets, &{&1.name, provider(&1, opts)})
     polls = if opts[:default_poll], do: %{}, else: %{"http_heads_interval_ms" => 1_000}
     monitoring = Map.merge(polls, chain["monitoring"] || %{})
     chain = Map.merge(%{"block_time_ms" => 2_000}, Map.put(chain, "monitoring", monitoring))
@@ -229,6 +247,15 @@ defmodule Lasso.Harness.FarAheadHeadTest do
       if live, do: Agent.stop(live.agent)
     end
   end
+
+  defp provider(%{name: "switcher-" <> _} = fleet, ws: true),
+    do: %{
+      "background_observations" => true,
+      "ws_url" => fleet.ws_url,
+      "subscribe_new_heads" => true
+    }
+
+  defp provider(_fleet, _opts), do: %{"background_observations" => true}
 
   # Every upstream follows one chain whose head moves with the clock. An upstream that is down
   # drops each connection; a halted one keeps answering the head it halted at.
@@ -338,6 +365,15 @@ defmodule Lasso.Harness.FarAheadHeadTest do
   defp report(label, ms),
     do: IO.puts("#{label} for #{Float.round(ms / 1_000, 1)} s after the switch")
 
+  defp subscription!(fleet) do
+    Settle.await("the newHeads subscription opens", fn ->
+      case Enum.find(Fleet.drain(fleet), &(&1.request["method"] == "eth_subscribe")) do
+        nil -> :waiting
+        report -> {:ok, report}
+      end
+    end)
+  end
+
   defp head(height), do: %{"number" => hex(height), "timestamp" => Fleet.block_timestamp()}
 
   defp block(height),
@@ -346,15 +382,16 @@ defmodule Lasso.Harness.FarAheadHeadTest do
   defp count(fleet, method),
     do: Enum.count(Fleet.drain(fleet), &(&1.request["method"] == method))
 
-  defp balance(tenant) do
+  defp balance(tenant, transport \\ nil) do
     address = "0x" <> String.duplicate("11", 20)
-    result(tenant, "eth_getBalance", [address, "latest"])
+    result(tenant, "eth_getBalance", [address, "latest"], transport)
   end
 
   defp block_number(tenant), do: result(tenant, "eth_blockNumber", [])
 
-  defp result(tenant, method, params) do
-    body = Rpc.call(%{rpc_url: tenant.rpc_url}, method, params).body
+  defp result(tenant, method, params, transport \\ nil) do
+    query = if transport, do: "?transport=" <> transport, else: ""
+    body = Rpc.call(%{rpc_url: tenant.rpc_url <> query}, method, params).body
     body["result"] || body["error"]["message"]
   end
 
