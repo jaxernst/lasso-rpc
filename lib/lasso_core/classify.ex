@@ -746,7 +746,9 @@ defmodule LassoCore.Classify do
   @doc """
   The static classification of an error before any provider rule: its category, the path
   that chose it and the constraint it claims. An HTTP 401 or 403 turns a definitive
-  invalid-request or parse-error code into a credential refusal.
+  invalid-request or parse-error code into a credential refusal. An HTTP 502, 503 or 504 turns
+  an otherwise unclassified server error into a server error that a provider rule may still
+  override.
   """
   @spec baseline(integer() | nil, term(), term(), term(), term()) ::
           {atom(), atom(), constraint_claim()}
@@ -832,6 +834,10 @@ defmodule LassoCore.Classify do
   defp status_baseline(status, message, category, :definitive_code)
        when status in [401, 403] and category in [:invalid_request, :parse_error],
        do: {credential_refusal_category(message), :http_status}
+
+  defp status_baseline(status, _message, :unclassified_server_error, :code_based)
+       when status in [502, 503, 504],
+       do: {:server_error, :gateway_status}
 
   defp status_baseline(_status, _message, category, path), do: {category, path}
 
