@@ -100,7 +100,11 @@ defmodule Lasso.RPC.Transports.HTTP do
   @impl true
   def request_prepared(channel, %PreparedRequest{} = prepared, timeout) do
     perform_request(
-      Map.merge(channel, %{method: prepared.method, log_filter: prepared.log_filter}),
+      Map.merge(channel, %{
+        method: prepared.method,
+        log_filter: prepared.log_filter,
+        log_blocks: prepared.log_blocks
+      }),
       prepared.transport_id,
       prepared.client_id,
       timeout,
@@ -207,9 +211,10 @@ defmodule Lasso.RPC.Transports.HTTP do
     tune_response_heap()
 
     log_filter = Map.get(channel, :log_filter, :none)
+    summary = LassoCore.LogFilter.summary(log_filter)
 
     {validation, validated_at_us} =
-      case UpstreamResponse.parse_unary(raw_bytes, LassoCore.LogFilter.summary(log_filter)) do
+      case UpstreamResponse.parse_unary(raw_bytes, summary, Map.get(channel, :log_blocks, false)) do
         {:ok, validated} ->
           reply = UpstreamResponse.finalize_unary(validated, raw_bytes, upstream_id, client_id)
           validated_at_us = System.monotonic_time(:microsecond)

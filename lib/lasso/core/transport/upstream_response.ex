@@ -966,7 +966,8 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
        jsonrpc: "2.0",
        raw_bytes: restored_bytes,
        result_shape: validated.result_shape,
-       result_offset: restored_result_offset(validated, raw_bytes, restored_bytes)
+       result_offset: restored_result_offset(validated, raw_bytes, restored_bytes),
+       log_blocks: validated.log_blocks
      }}
   end
 

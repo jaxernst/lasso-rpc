@@ -21,7 +21,16 @@ defmodule Lasso.RPC.LogQuorum do
 
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Transport.{UpstreamAdmission, UpstreamResponse}
-  alias Lasso.RPC.{ChainState, Channel, LogEvidence, ProviderCapacity, RequestContext}
+
+  alias Lasso.RPC.{
+    ChainState,
+    Channel,
+    LogEvidence,
+    PreparedRequest,
+    ProviderCapacity,
+    RequestContext
+  }
+
   alias Lasso.RPC.RequestPipeline, as: Shell
   alias Lasso.RPC.Response.Capacity
   alias Lasso.RPC.Response.Success
@@ -61,6 +70,16 @@ defmodule Lasso.RPC.LogQuorum do
   @spec engaged(map()) :: {non_neg_integer(), non_neg_integer()} | nil
   def engaged(ctx),
     do: if(Application.get_env(:lasso, :log_quorum, :off) != :observe, do: wide(ctx))
+
+  @doc """
+  Asks the request's transports for each answer's block digests from the pass that already
+  reads its rows, so comparing needs no second read of the bytes.
+  """
+  @spec digest_on_read(RequestContext.t()) :: RequestContext.t()
+  def digest_on_read(%{prepared_request: %PreparedRequest{} = prepared} = ctx),
+    do: %{ctx | prepared_request: %{prepared | log_blocks: true}}
+
+  def digest_on_read(ctx), do: ctx
 
   # A client's numeric `eth_getLogs` range of three or more blocks, not pinned to a provider
   # nor part of a batch, on a chain whose profile checks logs in full.
@@ -377,6 +396,13 @@ defmodule Lasso.RPC.LogQuorum do
       0 -> :ok
     end
   end
+
+  # A transport asked for digests computed them in its own pass over the reply; any other
+  # answer is read again here.
+  defp blocks(%Success{log_filter_check: :matched, log_blocks: blocks}) when is_list(blocks),
+    do: blocks
+
+  defp blocks(%Success{log_filter_check: :matched, log_blocks: :unreadable}), do: :unreadable
 
   defp blocks(%Success{log_filter_check: :matched, raw_bytes: raw}) when is_binary(raw) do
     case UpstreamResponse.parse_unary(raw, nil, true) do

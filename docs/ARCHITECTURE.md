@@ -751,8 +751,9 @@ holds a log reorganized away.
 ### Log answer comparison
 
 `LassoCore.LogCompare` says where two `eth_getLogs` answers to the same numeric range differ,
-block by block, without either answer's rows. Only the
-[observation](#log-answer-observation) calls it, at runner finish. Asked for it, the envelope decoder's pass that folds rows into the filter summary also folds them
+block by block, without either answer's rows. [Settlement](#wide-log-answer-settlement) calls
+it inside the request and [observation](#log-answer-observation) at runner finish. Asked for it,
+the envelope decoder's pass that folds rows into the filter summary also folds them
 into one entry per block (`Lasso.Core.Transport.LogBlocks`): its number, the 32 bytes of its
 hash, its `blockTimestamp`, its row count and a SHA-256 over its rows in order. A row
 contributes `logIndex` and `transactionIndex` as integers, `address`, `topics`, `data` and
@@ -761,7 +762,8 @@ left out. For otherwise comparable entries with the same block hash, different t
 as a content difference when both sides supply one. Each is read as seconds first: a value
 above 99,999,999,999 is in milliseconds and keeps its whole seconds. A timestamp omitted by one
 side does not by itself make the entries differ. Unasked, the pass computes nothing more than
-before.
+before. Settlement asks for it on the HTTP transport's own pass over each answer, so the
+digests cost no second read; observation reads the selected answer again in its watcher.
 
 `compare/3` takes both lists and the range the request named. Within it, a block is
 `:content` (same hash, other rows), `:fork` (another hash), `{:only, side}`, `:order` (out of
@@ -773,7 +775,7 @@ comparison never says which side is right; proving the differing blocks
 ([Log proofs](#log-proofs)) does. Rows outside the range are the filter check's to catch: an
 answer is compared only after passing it, and one that fails it is a failed attempt.
 
-### Log answer comparison
+### Wide log answer settlement
 
 On a chain whose profile sets `verify_logs: full`, a client's unpinned, non-batch numeric
 `eth_getLogs` range of three or more blocks is compared with one provider of another operator

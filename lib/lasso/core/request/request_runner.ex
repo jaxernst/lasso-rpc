@@ -55,6 +55,7 @@ defmodule Lasso.RPC.RequestRunner do
   defp selected({:selected, :some, :ok}, %{source: {_, remaining}, ctx: ctx} = walk) do
     ctx = RequestContext.mark_upstream_start(ctx)
     range = LogQuorum.engaged(ctx)
+    ctx = if range, do: LogQuorum.digest_on_read(ctx), else: ctx
 
     policy = %{
       max_sends: ctx.request.budget.dispatch_limit,
