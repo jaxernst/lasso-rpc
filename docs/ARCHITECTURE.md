@@ -746,22 +746,23 @@ Clients receive continuous event stream without gaps.
 ### Quiet and Lagging newHeads Feeds
 
 A connected provider can stop sending heads, or keep sending old ones. `new_heads_timeout_ms`
-bounds both. `Lasso.Core.Streaming.HeadFeed` decides what happens next:
+bounds both. `Lasso.Core.Streaming.HeadFeed` looks for a better provider beside the stream,
+which keeps its own provider unless one is found:
 
-- **Quiet for the timeout.** Lasso asks the stream's other WebSocket providers for
-  `eth_blockNumber` in parallel, for at most 2 seconds. If providers answer and none is ahead of
-  the last delivered block, the chain has paused, so the stream resubscribes on its provider.
-  Otherwise Lasso tries the providers that are ahead, in priority order. If nobody answers, or
-  no head was ever delivered, it tries all of them.
-- **Behind by the timeout's worth of blocks.** The head round's lag starts the same question,
-  while the stream keeps its feed. Only providers at least that far ahead are tried, and only
-  when the blocks between them can be replayed over HTTP. This needs two providers with
-  background observation, and a block time from the profile or from Lasso.
+- **Quiet for the timeout.** The stream resubscribes on its provider at once and replays what it
+  missed over HTTP. Beside it, Lasso asks the other WebSocket providers for `eth_blockNumber` in
+  parallel, for at most 2 seconds. If providers answer and none is ahead of the last head the
+  feed sent, the chain has paused, and the check ends. If nobody answers, or the feed never sent
+  a head, every provider is tried.
+- **Behind by the timeout's worth of blocks.** The head round's lag starts the same check, at
+  most every 30 seconds. Only providers at least that far ahead are tried. This needs two
+  providers with background observation, and a block time from the profile or from Lasso.
 
-Trying a provider means subscribing to its feed beside the stream. The stream moves only once
-that feed delivers a head that is ahead, so a provider that refuses the subscription, stays
-silent or reports a height it doesn't have leaves the stream where it was. Each try lasts at
-most the timeout.
+Trying a provider means subscribing to its feed, in priority order, each for at most the
+timeout. The stream moves only when that feed delivers a head that is ahead, an HTTP provider
+serves the first missed block, and the gap fits the replay allowance. A quiet feed that sends a
+head in the meantime keeps the stream. A move doesn't count the old provider as failed, so it
+can serve the replay and take the stream back.
 
 Providers with an open circuit or resting for a rate limit are neither asked nor tried. A
 provider whose feed went quiet in the last five minutes is tried after the others until it
