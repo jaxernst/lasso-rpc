@@ -66,7 +66,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- mint is 1.12.0, hpax 1.1.1 and decimal 3.2.1, which fix their published advisories. The mint fix restores the hostname check for TLS chains that end at an end-entity certificate in the trust store.
+- mint is 1.12.1, hpax 1.1.1 and decimal 3.2.1, which fix their published advisories. The mint fix restores the hostname check for TLS chains that end at an end-entity certificate in the trust store.
 - Plug is 1.21.0, which fixes EEF-CVE-2026-155471: `Plug.Upload` created its temporary directory so that other local users could read uploaded files. Request size limits are unchanged; the generic 413 body on non-RPC paths now reads `Content Too Large`.
 
 ### Fixed
@@ -82,7 +82,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A WebSocket batch whose owner exits after the batch settles but before the socket adopts its reply bytes still answers each item with the bounded `-32000` owner error, but each item's Outcome now keeps `served_provider`, `attempts` and `upstream_kind`, and the reply callback is no longer called a second time for each item.
 - `GET /api/metrics/:chain` lists every configured provider in `providers`, including one with no retained call, with its current circuit states, `head_lag` and `blocks_behind`. A removed provider is no longer listed there, though the chain totals still count its retained calls.
 - The trial kit's workload scorer treats a log line cut mid-write as incomplete evidence and marks the run inconclusive, where it used to stop with an error.
-- Upstream TLS connections trust only the operating system roots that decode, so a root Mint cannot decode, such as some device-management roots, no longer fails every HTTPS and WSS upstream. Lasso decodes the store once per node and gives Mint a chain check over those roots, so a connect no longer decodes every root and HTTP pool options no longer carry the root list. A node logs a warning naming how many roots it ignored.
+- Upstream HTTPS and WSS connections trust the operating system's root store, as OTP loads it, including roots an administrator added, such as a company's traffic-inspection root. Lasso passes no root list of its own. A root that OTP reads but mint 1.12.0 could not decode, such as one with a UTF-8 country name, no longer fails every upstream connection. If the store is empty or cannot be read, mint verifies against the castore bundle Lasso's dependencies include; it never connects unverified. See [Upstream TLS trust](docs/DEPLOYMENT.md#upstream-tls-trust).
 
 ## [0.14.0] - 2026-12-11
 

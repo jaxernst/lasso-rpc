@@ -239,9 +239,7 @@ defmodule Lasso.Supervisor do
       count: count,
       pool_max_idle_time: :timer.seconds(60),
       conn_opts: [
-        transport_opts:
-          [timeout: 5_000, reuse_sessions: true] ++
-            Lasso.Core.Transport.TrustedRoots.transport_opts() ++ dial_options()
+        transport_opts: [timeout: 5_000, reuse_sessions: true] ++ dial_options()
       ]
     ]
   end
