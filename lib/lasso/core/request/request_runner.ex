@@ -442,8 +442,9 @@ defmodule Lasso.RPC.RequestRunner do
   # that is not its own is served unverified, never verified. An answer with rows past the last
   # receipt is held the same way, and gives way only to an alternate that matches the same
   # blocks, whoever supplied their evidence, since it is bound to their hashes; an alternate with
-  # such rows too ends the search, and the original is served. During a missing-block recovery, an alternate that contradicts the
-  # evidence, or is missing the same logs, gives way to the held original.
+  # such rows too ends the search, and the original is served. During a missing-block recovery, an
+  # alternate that contradicts the evidence, or is missing the same logs, gives way to the held
+  # original.
   defp verify_logs(
          %{evidence: plan, walk: %{ctx: %{method: "eth_getLogs"}} = walk} = state,
          report
