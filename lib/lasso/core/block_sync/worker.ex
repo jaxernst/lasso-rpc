@@ -33,12 +33,10 @@ defmodule Lasso.BlockSync.Worker do
   alias Lasso.Config.{ConfigStore, MonitoringDefaults, ObservationConfig}
   alias Lasso.Core.Streaming.InstanceEventBus
   alias Lasso.Events.HeadObserved
-  alias Lasso.JSONRPC.Quantity
   alias Lasso.Observations.HeadObservation
   alias Lasso.Providers.{Catalog, ChainIdentity, HeadEvidence, ObservationPolicy}
   alias Lasso.Providers.{ProbeCoordinator, RestartCounter}
   alias Lasso.RPC.Transport.WebSocket.Connection
-  alias LassoCore.Head
 
   @reconnect_delay_ms 5_000
   @round_rejoin_ms 1_000
@@ -83,7 +81,7 @@ defmodule Lasso.BlockSync.Worker do
     :start_timer_ref,
     :policy_timer_ref,
     :round_ref,
-    identity: %{},
+    identity: {nil, :clear},
     ws_retry_count: 0,
     http_reduced: false,
     restart_count_cleared: false
@@ -325,7 +323,7 @@ defmodule Lasso.BlockSync.Worker do
         state
       )
       when instance_id == state.instance_id and state.http_strategy != nil do
-    state = check_head(state, :http, result)
+    state = check_head(state, result)
 
     {:ok, new_http_state} =
       HttpStrategy.handle_message(
@@ -370,7 +368,6 @@ defmodule Lasso.BlockSync.Worker do
         state
       )
       when instance_id == state.instance_id and state.ws_strategy != nil and is_map(payload) do
-    state = check_head(state, :ws, Quantity.decode(payload["number"]))
     new_ws_state = WsStrategy.handle_new_head(state.ws_strategy, payload, received_at)
 
     if state.http_reduced and regressed?(state.ws_strategy, new_ws_state),
@@ -489,18 +486,13 @@ defmodule Lasso.BlockSync.Worker do
     end
   end
 
-  # Each source keeps the last head it fed, so a head that a client read reports, or one from the
-  # other source, cannot stand in for it. A far head asks for a probe and counts as usual.
-  defp check_head(state, source, %{result: result}), do: check_head(state, source, result)
-
-  defp check_head(state, source, {:ok, height}) do
-    now = System.system_time(:millisecond)
+  # A far polled head asks for an identity probe and counts as usual. Its last head is the one
+  # this Worker polled, never one that a client read reported.
+  defp check_head(%{identity: identity} = state, %{result: {:ok, height}}) do
+    {now, sequence} = {System.system_time(:millisecond), BlockSyncRegistry.next_sequence()}
     configured = instance_block_time_ms(state.instance_id)
-    {_source, block_time_ms} = HeadEvidence.block_time_ms(state.chain_id, configured)
-    {_last, status} = identity = Map.get(state.identity, source, {nil, :clear})
-
-    verdict? =
-      is_tuple(status) and ChainIdentity.verdict_since?(state.instance_id, elem(status, 1))
+    {_source, block_ms} = HeadEvidence.block_time_ms(state.chain_id, configured)
+    verdict = ChainIdentity.verdict_sequence(state.instance_id)
 
     peers =
       for {id, {peer, at, _, _}} <- BlockSyncRegistry.get_all_heights(state.chain_id),
@@ -508,16 +500,14 @@ defmodule Lasso.BlockSync.Worker do
           ChainIdentity.check(id, :http) == :ok,
           do: peer
 
-    sequence = BlockSyncRegistry.next_sequence()
-
     {action, identity} =
-      Head.identity_check(height, now, peers, identity, verdict?, sequence, block_time_ms)
+      LassoCore.Head.identity_check(height, now, peers, identity, verdict, sequence, block_ms)
 
-    if action == :ask, do: ProbeCoordinator.probe_soon(state.chain_id, state.instance_id)
-    %{state | identity: Map.put(state.identity, source, identity)}
+    if action == :ask, do: ProbeCoordinator.probe_identity_soon(state.chain_id, state.instance_id)
+    %{state | identity: identity}
   end
 
-  defp check_head(state, _source, _no_height), do: state
+  defp check_head(state, _no_height), do: state
 
   # A fed head below the last one is measured in a round at once, not at the next tick.
   defp regressed?(%{last_height: previous}, %{last_height: height})

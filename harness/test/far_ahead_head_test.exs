@@ -1,10 +1,11 @@
 defmodule Lasso.Harness.FarAheadHeadTest do
   @moduledoc """
-  A head more than an hour of blocks above every fresh peer head, or above the upstream's own
-  last head when no peer is fresh, asks for a chain identity check and counts as usual. A wrong
-  chain stops answering within seconds, a right one is checked once while it stays ahead, and a
-  check without a verdict is asked again. Heads a real chain makes after an outage, a halt or
-  under a wrong profile block time ask for nothing and lose no reads.
+  A polled head more than an hour of blocks above the upstream's own last polled head, or above
+  every fresh peer head, asks for a chain identity check and counts as usual. A wrong chain stops
+  answering within one head poll plus the check, a right one is checked once while it stays
+  ahead, and a check without a verdict is asked again. The vectors pin how blocks made since a
+  head are credited; the healthy cases here show that an upstream back from an outage or a halt,
+  or under a profile block time ten times too slow, is served again and asks nothing.
   """
   use ExUnit.Case, async: false
 
@@ -15,17 +16,20 @@ defmodule Lasso.Harness.FarAheadHeadTest do
   @moduletag feature: ["core-routing-18"]
   @moduletag timeout: 60_000
 
-  # On the 2 s chain an hour is 1,800 blocks; every upstream starts at block 1,000.
+  # On the 2 s chain an hour is 1,800 blocks; every upstream starts at block 1,000. A switch is
+  # stopped within one head poll plus the check, which may take its whole probe timeout.
   @height 1_000
   @taller 60_000_000
   @other_chain "0x89"
   @wrong "0xbad"
   @window_ms 12_000
+  @probe_timeout_ms 5_000
+  @check_ms 1_000 + @probe_timeout_ms
 
-  test "a taller wrong chain stops answering within seconds with one upstream",
+  test "a taller wrong chain stops answering within one poll and the check with one upstream",
     do: wrong_chain(1)
 
-  test "a taller wrong chain stops answering within seconds with two upstreams",
+  test "a taller wrong chain stops answering within one poll and the check with two upstreams",
     do: wrong_chain(2)
 
   test "client eth_blockNumber reads do not hide a taller wrong chain from one upstream" do
@@ -33,14 +37,15 @@ defmodule Lasso.Harness.FarAheadHeadTest do
       started = now()
       switch(switcher)
 
-      wrong_ms =
-        last_match_ms(started, fn ->
+      reads =
+        reads(started, fn ->
           block_number(tenant)
-          balance(tenant) == @wrong
+          balance(tenant)
         end)
 
+      wrong_ms = last_ms(reads, @wrong)
       report("1 upstream read with eth_blockNumber: wrong balances", wrong_ms)
-      assert wrong_ms < 10_000
+      assert wrong_ms < @check_ms
     end)
   end
 
@@ -48,75 +53,57 @@ defmodule Lasso.Harness.FarAheadHeadTest do
     world(2, %{}, fn tenant, fleets ->
       started = now()
       Enum.each(fleets, &switch/1)
-      wrong_ms = last_match_ms(started, fn -> balance(tenant) == @wrong end)
+      wrong_ms = last_ms(reads(started, fn -> balance(tenant) end), @wrong)
       report("2 upstreams switching together: wrong balances", wrong_ms)
 
-      assert wrong_ms < 10_000
-      refute balance(tenant) == @wrong
+      assert wrong_ms < @check_ms
     end)
   end
 
-  test "a taller wrong chain is stopped at the default head poll interval" do
+  # The default head poll on a 2 s chain is 5 s.
+  test "a taller wrong chain stops answering within one default head poll and the check" do
     world(2, %{}, [default_poll: true], fn tenant, [switcher, _peer] ->
       started = now()
       switch(switcher)
-      wrong_ms = last_match_ms(started, fn -> balance(tenant) == @wrong end)
+      wrong_ms = last_ms(reads(started, fn -> balance(tenant) end), @wrong)
       report("default 5 s head polls on a 2 s chain: wrong balances", wrong_ms)
-      assert wrong_ms < 10_000
+      assert wrong_ms < 5_000 + @probe_timeout_ms
     end)
   end
 
-  test "under head_policy local the tall head's floor does not outlast the rejection" do
+  # A tall block served before the check raises the floor, which gives way to a younger head once
+  # its block is older than the 2 s agreement window plus one block time.
+  test "under head_policy local the raised floor gives way within its lifetime of the check" do
     world(2, %{"head_policy" => "local"}, fn tenant, [switcher, _peer] ->
       started = now()
       switch(switcher)
-      raised_ms = last_match_ms(started, fn -> block_number(tenant) != hex(@height) end)
+      reads = reads(started, fn -> block_number(tenant) end)
+      raised_ms = last_ms(reads, &(&1 != hex(@height)))
       report("head_policy local: block numbers other than the peer's", raised_ms)
 
-      assert raised_ms < 10_000
+      assert raised_ms < @check_ms + 2_000 + 2_000
       assert block_number(tenant) == hex(@height)
     end)
   end
 
-  # A rejection stops only the switcher's HTTP route, so the reads measured here ask for HTTP;
-  # the switcher's WebSocket route keeps serving, as an identity rejection leaves it.
-  test "a newHeads head far ahead asks for the check too" do
-    world(2, %{}, [ws: true], fn tenant, [switcher, _peer] ->
-      probes = count(switcher, "eth_chainId")
-      Fleet.script(switcher, "eth_chainId", [], {:answer, @other_chain})
-      Fleet.script(switcher, "eth_getBalance", [], {:answer, @wrong})
-      started = now()
-      Fleet.notify(subscription!(switcher), head(@taller))
-      wrong_ms = last_match_ms(started, fn -> balance(tenant, "http") == @wrong end)
-      report("newHeads: wrong balances over HTTP", wrong_ms)
-
-      assert wrong_ms < 10_000
-      assert count(switcher, "eth_chainId") > probes
-      assert balance(tenant, "http") == "0x2"
-    end)
-  end
-
-  # After a due check succeeds the probe coordinator spaces the next due one by up to a minute,
-  # so only polls past that minute show the far head stopped asking. A later jump above the
-  # verified head is checked again.
-  @tag timeout: 120_000
+  # Were every poll to ask, the probe backoff would let a probe through every few seconds.
   test "a right chain far ahead is checked once while it stays ahead, and again after a jump" do
     world(2, %{}, fn tenant, [switcher, _peer] ->
       probes = count(switcher, "eth_chainId")
       Fleet.script(switcher, "eth_blockNumber", [], {:answer, hex(@taller)})
-      await_count(switcher, "eth_chainId", probes + 1, 5_000)
+      await_count(switcher, "eth_chainId", probes + 1, @check_ms)
       polls = count(switcher, "eth_blockNumber")
 
-      Process.sleep(66_000)
-      assert count(switcher, "eth_blockNumber") >= polls + 30
+      Process.sleep(10_000)
+      assert count(switcher, "eth_blockNumber") >= polls + 8
       assert count(switcher, "eth_chainId") == probes + 1
 
       started = now()
       switch(switcher)
       Fleet.script(switcher, "eth_blockNumber", [], {:answer, hex(2 * @taller)})
-      wrong_ms = last_match_ms(started, fn -> balance(tenant) == @wrong end)
+      wrong_ms = last_ms(reads(started, fn -> balance(tenant) end), @wrong)
       report("a switch after a verified jump: wrong balances", wrong_ms)
-      assert wrong_ms < 10_000
+      assert wrong_ms < @check_ms
     end)
   end
 
@@ -135,8 +122,7 @@ defmodule Lasso.Harness.FarAheadHeadTest do
       set(chain, [switcher], :live)
 
       steady(tenant, "0x1")
-      report_probes("back from an outage, peer down", switcher, probes)
-      assert count(switcher, "eth_chainId") <= probes + 2
+      assert count(switcher, "eth_chainId") == probes
     end)
   end
 
@@ -148,8 +134,7 @@ defmodule Lasso.Harness.FarAheadHeadTest do
       set(chain, [switcher, peer], :live)
 
       steady(tenant, "0x1")
-      report_probes("back from a shared outage", switcher, probes)
-      assert count(switcher, "eth_chainId") <= probes + 2
+      assert count(switcher, "eth_chainId") == probes
     end)
   end
 
@@ -178,18 +163,19 @@ defmodule Lasso.Harness.FarAheadHeadTest do
     end)
   end
 
+  # With a peer, every read after the last wrong one returns the peer's balance.
   defp wrong_chain(count) do
     world(count, %{}, fn tenant, [switcher | peers] ->
       started = now()
       switch(switcher)
-      wrong_ms = last_match_ms(started, fn -> balance(tenant) == @wrong end)
+      reads = reads(started, fn -> balance(tenant) end)
+      wrong_ms = last_ms(reads, @wrong)
       report("#{count} upstream(s): wrong balances", wrong_ms)
 
-      assert wrong_ms < 10_000
-
-      if peers == [],
-        do: refute(balance(tenant) == @wrong),
-        else: assert(balance(tenant) == "0x2")
+      assert wrong_ms < @check_ms
+      after_wrong = for {at, answer} <- reads, at > wrong_ms, do: answer
+      if peers != [], do: assert(Enum.all?(after_wrong, &(&1 == "0x2")), inspect(after_wrong))
+      refute balance(tenant) == @wrong
     end)
   end
 
@@ -198,7 +184,7 @@ defmodule Lasso.Harness.FarAheadHeadTest do
       probes = count(switcher, "eth_chainId")
       Fleet.script(switcher, "eth_chainId", [], {:answer, nil})
       Fleet.script(switcher, "eth_blockNumber", [], {:answer, hex(@taller)})
-      await_count(switcher, "eth_chainId", probes + 2, 12_000)
+      await_count(switcher, "eth_chainId", probes + 2, 2 * @check_ms)
     end)
   end
 
@@ -213,7 +199,7 @@ defmodule Lasso.Harness.FarAheadHeadTest do
         do: Fleet.script(fleet, "eth_getBalance", [], {:answer, balance})
 
     live = opts[:live] && live!(fleets, opts[:live])
-    providers = Map.new(fleets, &{&1.name, provider(&1, opts)})
+    providers = Map.new(fleets, &{&1.name, %{"background_observations" => true}})
     polls = if opts[:default_poll], do: %{}, else: %{"http_heads_interval_ms" => 1_000}
     monitoring = Map.merge(polls, chain["monitoring"] || %{})
     chain = Map.merge(%{"block_time_ms" => 2_000}, Map.put(chain, "monitoring", monitoring))
@@ -243,15 +229,6 @@ defmodule Lasso.Harness.FarAheadHeadTest do
       if live, do: Agent.stop(live.agent)
     end
   end
-
-  defp provider(%{name: "switcher-" <> _} = fleet, ws: true),
-    do: %{
-      "background_observations" => true,
-      "ws_url" => fleet.ws_url,
-      "subscribe_new_heads" => true
-    }
-
-  defp provider(_fleet, _opts), do: %{"background_observations" => true}
 
   # Every upstream follows one chain whose head moves with the clock. An upstream that is down
   # drops each connection; a halted one keeps answering the head it halted at.
@@ -309,23 +286,25 @@ defmodule Lasso.Harness.FarAheadHeadTest do
     )
   end
 
-  # Reads every 100 ms through the window and returns how long after `started` the last read
-  # that matched came back, or 0 when none did.
-  defp last_match_ms(started, matches?) do
-    deadline = started + @window_ms
-
+  # Reads every 100 ms through the window, returning each answer with how long after `started`
+  # it came back.
+  defp reads(started, read) do
     Stream.repeatedly(fn ->
-      matched = matches?.()
+      answer = read.()
       at = now()
       Process.sleep(100)
-      {matched, at}
+      {at - started, answer}
     end)
-    |> Stream.take_while(fn {_matched, at} -> at < deadline end)
-    |> Enum.reduce(0, fn
-      {true, at}, _last -> at - started
-      {false, _at}, last -> last
-    end)
+    |> Stream.take_while(fn {at, _answer} -> at < @window_ms end)
+    |> Enum.to_list()
   end
+
+  # How long after the start the last answer that matches came back, or 0 when none did.
+  defp last_ms(reads, matches) when is_function(matches),
+    do:
+      Enum.reduce(reads, 0, fn {at, answer}, last -> if matches.(answer), do: at, else: last end)
+
+  defp last_ms(reads, value), do: last_ms(reads, &(&1 == value))
 
   defp steady(tenant, expected) do
     Settle.await(
@@ -359,21 +338,6 @@ defmodule Lasso.Harness.FarAheadHeadTest do
   defp report(label, ms),
     do: IO.puts("#{label} for #{Float.round(ms / 1_000, 1)} s after the switch")
 
-  defp report_probes(label, fleet, before),
-    do:
-      IO.puts(
-        "#{label}: #{count(fleet, "eth_chainId") - before} identity checks after the return"
-      )
-
-  defp subscription!(fleet) do
-    Settle.await("the newHeads subscription opens", fn ->
-      case Enum.find(Fleet.drain(fleet), &(&1.request["method"] == "eth_subscribe")) do
-        nil -> :waiting
-        report -> {:ok, report}
-      end
-    end)
-  end
-
   defp head(height), do: %{"number" => hex(height), "timestamp" => Fleet.block_timestamp()}
 
   defp block(height),
@@ -382,16 +346,15 @@ defmodule Lasso.Harness.FarAheadHeadTest do
   defp count(fleet, method),
     do: Enum.count(Fleet.drain(fleet), &(&1.request["method"] == method))
 
-  defp balance(tenant, transport \\ nil) do
+  defp balance(tenant) do
     address = "0x" <> String.duplicate("11", 20)
-    result(tenant, "eth_getBalance", [address, "latest"], transport)
+    result(tenant, "eth_getBalance", [address, "latest"])
   end
 
   defp block_number(tenant), do: result(tenant, "eth_blockNumber", [])
 
-  defp result(tenant, method, params, transport \\ nil) do
-    query = if transport, do: "?transport=" <> transport, else: ""
-    body = Rpc.call(%{rpc_url: tenant.rpc_url <> query}, method, params).body
+  defp result(tenant, method, params) do
+    body = Rpc.call(%{rpc_url: tenant.rpc_url}, method, params).body
     body["result"] || body["error"]["message"]
   end
 

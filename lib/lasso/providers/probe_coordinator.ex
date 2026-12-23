@@ -102,6 +102,14 @@ defmodule Lasso.Providers.ProbeCoordinator do
   def probe_soon(chain_id, instance_id),
     do: GenServer.cast(via_name(chain_id), {:probe_soon, instance_id})
 
+  @doc """
+  As `probe_soon/2`, without the spacing after a due probe's success. A far-ahead head asks
+  again only until a verdict, so its probes need no spacing of their own.
+  """
+  @spec probe_identity_soon(pos_integer(), String.t()) :: :ok
+  def probe_identity_soon(chain_id, instance_id),
+    do: GenServer.cast(via_name(chain_id), {:probe_identity_soon, instance_id})
+
   @impl true
   def init(chain_id) do
     state = %__MODULE__{chain_id: chain_id, last_reload_at: System.monotonic_time(:millisecond)}
@@ -125,6 +133,11 @@ defmodule Lasso.Providers.ProbeCoordinator do
   def handle_cast({:probe_soon, instance_id}, state) do
     due = if instance_id in state.due, do: state.due, else: state.due ++ [instance_id]
     {:noreply, %{state | due: due}}
+  end
+
+  def handle_cast({:probe_identity_soon, instance_id}, state) do
+    instances = Map.replace_lazy(state.instances, instance_id, &%{&1 | due_sent_monotonic: nil})
+    handle_cast({:probe_soon, instance_id}, %{state | instances: instances})
   end
 
   @impl true
