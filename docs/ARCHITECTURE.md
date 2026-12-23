@@ -1038,8 +1038,10 @@ admits one attempt at a time for every profile that shares the breaker, and
 attempts come from callers with different budgets. A rule that needed two
 successes in a row would let any attempt whose budget cannot fit a recovered but
 slow provider reopen the circuit and start the count again, so that provider
-would stay out of service for as long as short-budget callers kept arriving. One
-success cannot be undone that way. The cost falls on callers whose budget is
+would stay out of service for as long as short-budget callers kept arriving.
+Short-budget timeouts can still delay the first successful trial. Once a trial
+succeeds, the circuit closes immediately, so the next caller's request timeout
+is neutral. The cost falls on callers whose budget is
 shorter than that provider's latency: once the circuit is closed, such a caller
 spends its attempt's share of the budget there and fails unless another provider
 answers in time, where an open circuit would have refused it at once.
