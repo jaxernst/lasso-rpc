@@ -54,6 +54,7 @@ defmodule Lasso.BlockPublication.Runtime do
       tasks: %{},
       closure_tasks: %{},
       reconciliation: nil,
+      reconciliation_started: nil,
       snapshots: %{},
       timer: nil,
       next_probe: %{},
@@ -275,12 +276,14 @@ defmodule Lasso.BlockPublication.Runtime do
 
   defp reconcile_delay(state), do: state.interval
 
-  # The next reconciliation is chosen once an inventory finishes, when the
-  # managed scopes are known; a failed inventory retries on the progress
-  # cadence. A change announced during the inventory reruns it at once.
+  # Inventories start a delay apart, measured from the previous start and chosen
+  # once it finishes, when the managed scopes are known; one slower than the
+  # delay is followed at once. A failed inventory retries on the progress
+  # cadence, and a change announced during one reruns it at once.
   defp schedule_reconcile(state, delay) do
     if state.timer, do: Process.cancel_timer(state.timer)
-    delay = if state.urgent, do: 10, else: delay
+    elapsed = System.monotonic_time(:millisecond) - state.reconciliation_started
+    delay = if state.urgent, do: 10, else: max(delay - elapsed, 0)
     %{state | timer: Process.send_after(self(), :reconcile, delay)}
   end
 
@@ -296,7 +299,11 @@ defmodule Lasso.BlockPublication.Runtime do
         {:inventory, state.journal.changes(revisions)}
       end)
 
-    %{state | reconciliation: task.ref}
+    %{
+      state
+      | reconciliation: task.ref,
+        reconciliation_started: System.monotonic_time(:millisecond)
+    }
   end
 
   defp progress_snapshots(state) do
