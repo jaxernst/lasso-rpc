@@ -98,7 +98,8 @@ header, and one that can't is rejected. For a remaining unresolved alternate tha
 block, Lasso can check the whole requested range against the instance whose header conflicted.
 For each numbered height, the hash identified by the alternate's rows or its own header must
 match the corresponding block on the same side used to check all returned logs. A full match on
-evidence from an instance other than the alternate is served unverified.
+evidence from an instance other than the alternate is served unverified, and so is an answer that
+matches both sides when only one is its own evidence.
 
 Evidence reads count against your provider plans. To check a block named by number, Lasso reads
 its header to learn the hash. Concurrent requests in the same profile, with the same provider

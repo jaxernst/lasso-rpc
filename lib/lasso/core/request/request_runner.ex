@@ -461,7 +461,8 @@ defmodule Lasso.RPC.RequestRunner do
         state.held_logs
       )
 
-    trusted? = finding.basis == :independent or not (disputed? or plan.disagreed)
+    disagreed? = disputed? or match?(%{disagreed: true}, plan)
+    trusted? = finding.basis == :independent or not disagreed?
 
     case {state.held_logs, state.recovery, finding.verdict} do
       {%{finding: %{verdict: @beyond} = held}, _, _} -> past(held, finding, state, report)
@@ -492,9 +493,13 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp contested(state, finding, _report), do: refused(state, finding.verdict)
 
-  defp second_side(state, finding, report) do
+  # An answer that also matched the original evidence, which another instance supplied, is the
+  # same on both blocks, so its own evidence can complete the second side.
+  defp second_side(%{evidence: %{agreed: agreed?}} = state, finding, report) do
+    both? = agreed? and finding.basis == :independent
+
     case LogEvidence.second(state.evidence, state.walk) do
-      {%{verdict: :matched, basis: :independent} = second, plan} ->
+      {%{verdict: :matched, basis: basis} = second, plan} when both? or basis == :independent ->
         state = put_in(state.walk.ctx.log_evidence, %{second | verdict: @contested})
         {%{state | evidence: plan}, %{report | recovery: nil}}
 

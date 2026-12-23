@@ -245,11 +245,13 @@ defmodule LassoCore.LogEvidence do
   so its answer can be judged on that evidence. Rows need no check here: a row naming another
   hash never matches the evidence.
   """
-  @spec names_side?([{selector(), <<_::256>>}], %{optional(selector()) => evidence()}) ::
+  @spec names_side?([{selector(), <<_::256>> | nil}], %{optional(selector()) => evidence()}) ::
           boolean()
   def names_side?(headers, evidence) do
     :lists.all(
-      fn {selector, hash} -> evidence_hash(Map.get(evidence, selector)) == hash end,
+      fn {selector, hash} ->
+        hash != nil and evidence_hash(Map.get(evidence, selector)) == hash
+      end,
       headers
     )
   end

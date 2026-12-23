@@ -631,7 +631,10 @@ defmodule Lasso.Integration.LogEvidenceTest do
       {"c", [], block()}
     ])
 
-    assert_dispute(get_logs(chain, %{"address" => @absent}))
+    path = "/rpc/priority/#{chain}?include_meta=body"
+    response = get_logs(chain, %{"address" => @absent}, path)
+    assert response["result"] == []
+    assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
     assert_verdict({:unverified, :sources_disagree}, :same_source)
   end
 

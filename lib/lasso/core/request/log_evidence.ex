@@ -184,7 +184,7 @@ defmodule Lasso.RPC.LogEvidence do
   rescue
     error ->
       Logger.warning("Log evidence check failed: #{Exception.message(error)}")
-      {unverified(:evidence_failed), plan}
+      {unverified(:evidence_failed), %{plan | named: nil, headers: []}}
   end
 
   defp verify(plan, _walk), do: {unverified(:unreadable_answer), plan}
@@ -258,6 +258,7 @@ defmodule Lasso.RPC.LogEvidence do
       disagreed: false,
       named: nil,
       headers: [],
+      agreed: false,
       side: nil,
       candidates: candidates,
       selectors: selectors,
@@ -839,7 +840,7 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   defp settle(verdict, plan, rows, channel, until_us) do
-    route = if usable?(channel, ["eth_getBlockByNumber"]), do: channel
+    route = if names_blocks?(plan, channel), do: channel
 
     read =
       for {selector, hash} <- LogEvidence.unnamed(plan.selectors, plan.results, rows) do
@@ -848,9 +849,15 @@ defmodule Lasso.RPC.LogEvidence do
       end
 
     {headers, outcomes} = Enum.unzip(read)
-    named = LogEvidence.named(verdict, outcomes)
-    verdict = if outcomes == [], do: verdict, else: LogEvidence.confirmed(verdict, outcomes)
-    {verdict, %{plan | named: named, headers: headers}}
+
+    plan = %{
+      plan
+      | named: LogEvidence.named(verdict, outcomes),
+        headers: headers,
+        agreed: verdict == :matched
+    }
+
+    {if(outcomes == [], do: verdict, else: LogEvidence.confirmed(verdict, outcomes)), plan}
   end
 
   defp confirm(verdict, plan, rows, channel, until_us) do
@@ -923,7 +930,7 @@ defmodule Lasso.RPC.LogEvidence do
   defp outcome(_other, _hash), do: :other
 
   defp confirming_route(plan, block, channel, until_us) do
-    if usable?(channel, ["eth_getBlockByNumber"]) do
+    if names_blocks?(plan, channel) do
       channel
     else
       other_route(plan, block, channel, until_us)
@@ -1044,6 +1051,22 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp candidates(rest, channel, _scope, _selector, until_us),
     do: {peek(rest, until_us, @lookahead, []), [channel]}
+
+  # Whether the answering route may be asked for a block's header: it serves the method, and the
+  # profile's routes let it, unless the request is pinned to its own candidates.
+  defp names_blocks?(plan, channel) do
+    method = "eth_getBlockByNumber"
+
+    usable?(channel, [method]) and
+      case plan.candidates do
+        {_first, {:select, profile, admission, _opts}} ->
+          capture = Selection.capture(profile, elem(plan.scope, 0), admission)
+          routed(Selection.route_all(capture, [method]), channel) != []
+
+        _pinned ->
+          true
+      end
+  end
 
   defp routed(capture, %Channel{provider_id: id, instance_id: instance} = channel) do
     case Selection.provider(capture, id) do

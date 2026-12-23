@@ -906,8 +906,9 @@ block (`different_block`), the alternate is judged on the other side: every bloc
 request read afresh from that instance, once per request, within the request's 500 ms, by
 fetches of the request's own that read no other instance, use no cached block another instance
 supplied, and leave a cached block credited to the instance that supplied it. A full match there
-is served unverified as `sources_disagree`, never verified, and never when that instance
-supplied the alternate's own answer. Each side is used whole: for each numbered height, the hash
+is served unverified as `sources_disagree`, never verified. When that instance
+also supplied the alternate's answer, it is served only if it matched the original evidence too,
+since the answer is then the same on both blocks. Each side is used whole: for each numbered height, the hash
 identified by the alternate's rows or its own header must match the corresponding block on the
 same side used to check all returned logs, so an alternate naming a third block, or one block of
 each side, is not served. When any of its headers is missing,
