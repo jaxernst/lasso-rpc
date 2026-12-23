@@ -60,7 +60,8 @@ defmodule LassoCore.Engine do
   distinct operators. The lane is the serial walk above, unchanged. Beside its first dispatch
   the Engine reserves one send outside the lane's `max_sends` and dispatches the peer:
   `{:dispatch, id, :quorum, :peer, :request, deadline}`. The runner resolves `:peer` and
-  reports an accepted answer as `{:ok, route, %{log_check: {:matched, blocks}, operator: operator}}`:
+  reports an accepted answer as `{:ok, route, %{log_check: {:matched, blocks}, operator: operator}}`,
+  with the answering provider's tracked head as `head` when known:
   its block digests travel only inside a filter check that matched, so an answer that was not
   checked carries none and reads as unreadable, and one that failed the check is a failure. A
   lane answer that missing-block recovery may replace carries the same facts as a fifth element,
@@ -678,7 +679,13 @@ defmodule LassoCore.Engine do
         _unnamed -> :unknown
       end
 
-    {:answer, id, blocks, operator}
+    head =
+      case facts do
+        %{head: head} when is_integer(head) -> head
+        _untracked -> :unknown
+      end
+
+    {:answer, id, blocks, operator, head}
   end
 
   defp conclude(

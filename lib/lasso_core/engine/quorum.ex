@@ -33,6 +33,13 @@ defmodule LassoCore.Engine.Quorum do
   the other side but did not cover every difference;
   `{:disputed, :both_disproven | :unsettled | :proof_late}`; `{:unavailable, reason}`; and
   `:none` when there is no answer to settle.
+
+  A side whose only difference is a missing tail, from block `from` on, is behind rather than in
+  dispute when its own provider lacks `from`: its tracked head is below it, or its own header read
+  in the proof found no such block. The longer answer is then served, whichever side sent it,
+  when the proof matched it on `from`, as `{:behind, from}`. When the proof did not match it there
+  or did not finish, the lane's answer is served as `{:unavailable, {:behind, from}}`. A longer
+  answer the proof contradicted anywhere is never served, and the disagreement stays unsettled.
   """
 
   alias LassoCore.LogCompare
@@ -46,7 +53,7 @@ defmodule LassoCore.Engine.Quorum do
           on_dispute: :error | :serve_marked,
           observe: boolean()
         }
-  @type answer :: {:answer, pos_integer(), LogCompare.blocks(), term()}
+  @type answer :: {:answer, pos_integer(), LogCompare.blocks(), term(), integer() | :unknown}
   @type failed :: {:failed, %{reply: term(), cancel: atom(), ending: term(), sent: boolean()}}
   @type peer :: :pending | answer() | {:failed, pos_integer()} | {:unavailable, term()}
   @type action ::
@@ -101,7 +108,7 @@ defmodule LassoCore.Engine.Quorum do
   @spec lane(map(), answer() | failed(), term(), integer(), integer()) :: map()
   def lane(
         %{settings: %{wait_us: wait}} = quorum,
-        {:answer, _, _, _} = answer,
+        {:answer, _, _, _, _} = answer,
         ending,
         now_us,
         deadline_us
@@ -119,15 +126,28 @@ defmodule LassoCore.Engine.Quorum do
   @spec peer(map(), peer()) :: map()
   def peer(quorum, peer), do: %{quorum | peer: peer}
 
-  @doc "Per proven block and side, `:matched`, `:contradicted` or `:unproven`; anything else proves nothing."
+  @doc """
+  Per proven block and side, `:matched`, `:contradicted` or `:unproven`, and in `facts.missing`
+  the blocks each side's own provider was found not to have; anything else proves nothing.
+  """
   @spec proven(map(), term()) :: map()
-  def proven(%{proof: {:pending, blocks, _}} = quorum, {:log_proof, %{lane: lane, peer: peer}})
-      when length(lane) == length(blocks) and length(peer) == length(blocks),
-      do: %{quorum | proof: {:done, blocks, lane, peer}}
+  def proven(
+        %{proof: {:pending, blocks, _}} = quorum,
+        {:log_proof, %{lane: lane, peer: peer} = proof}
+      )
+      when length(lane) == length(blocks) and length(peer) == length(blocks) do
+    missing =
+      case proof do
+        %{facts: %{missing: %{lane: a, peer: b}}} when is_list(a) and is_list(b) -> %{a: a, b: b}
+        _none -> %{a: [], b: []}
+      end
+
+    %{quorum | proof: {:done, blocks, lane, peer, missing}}
+  end
 
   def proven(%{proof: {:pending, blocks, _}} = quorum, _result) do
     unproven = :lists.map(fn _block -> :unproven end, blocks)
-    %{quorum | proof: {:done, blocks, unproven, unproven}}
+    %{quorum | proof: {:done, blocks, unproven, unproven, %{a: [], b: []}}}
   end
 
   @doc """
@@ -147,7 +167,7 @@ defmodule LassoCore.Engine.Quorum do
   defp differences({:differ, blocks, _cut}), do: blocks
   defp differences(_compared), do: []
 
-  defp by_block({:done, chosen, lane, peer}, acc), do: by_block(chosen, lane, peer, acc)
+  defp by_block({:done, chosen, lane, peer, _missing}, acc), do: by_block(chosen, lane, peer, acc)
   defp by_block(_proof, acc), do: acc
 
   defp by_block([{number, _} | chosen], [lane | lanes], [peer | peers], acc),
@@ -166,10 +186,10 @@ defmodule LassoCore.Engine.Quorum do
     %{cancel: cancel, ending: ending, sent: sent} = lane
 
     case peer do
-      {:answer, id, _, _} when ending == :deadline ->
+      {:answer, id, _, _, _} when ending == :deadline ->
         {quorum, reply(quorum, {:attempt, id}, cancel, :deadline, {:unavailable, :deadline})}
 
-      {:answer, id, _, _} ->
+      {:answer, id, _, _, _} ->
         {quorum, reply(quorum, {:attempt, id}, cancel, :winner, {:unavailable, :lane_failed})}
 
       :pending when ending != :deadline and now_us < deadline_us ->
@@ -199,19 +219,28 @@ defmodule LassoCore.Engine.Quorum do
     do: {quorum, own(quorum, :winner, {:unavailable, reason})}
 
   # Only answers from two known, distinct operators are compared.
-  def decide(%{lane: {:answer, _, _, lane}, peer: {:answer, _, _, peer}} = quorum, _now, _dl)
+  def decide(
+        %{lane: {:answer, _, _, lane, _}, peer: {:answer, _, _, peer, _}} = quorum,
+        _now,
+        _dl
+      )
       when lane == :unknown or peer == :unknown,
       do: {quorum, own(quorum, :winner, {:unavailable, :operator_unknown})}
 
   def decide(
-        %{lane: {:answer, _, _, operator}, peer: {:answer, _, _, operator}} = quorum,
+        %{lane: {:answer, _, _, operator, _}, peer: {:answer, _, _, operator, _}} = quorum,
         _now_us,
         _deadline_us
       ),
       do: {quorum, own(quorum, :winner, {:unavailable, :same_operator})}
 
   def decide(
-        %{lane: {:answer, _, lane, _}, peer: {:answer, _, peer, _}, compared: :none, range: range} =
+        %{
+          lane: {:answer, _, lane, _, _},
+          peer: {:answer, _, peer, _, _},
+          compared: :none,
+          range: range
+        } =
           quorum,
         now_us,
         deadline_us
@@ -231,7 +260,7 @@ defmodule LassoCore.Engine.Quorum do
     until = min(now_us + proof, deadline_us - @margin_us)
 
     if until <= now_us do
-      {quorum, dispute(quorum, blocks, :proof_late)}
+      {quorum, late(quorum, blocks)}
     else
       chosen = choose(blocks, cut, most)
       {%{quorum | proof: {:pending, chosen, until}}, {:prove, chosen, until}}
@@ -240,20 +269,81 @@ defmodule LassoCore.Engine.Quorum do
 
   def decide(%{compared: {:differ, blocks, _}, proof: {:pending, _, until}} = quorum, now, _) do
     if now >= until,
-      do: {quorum, dispute(quorum, blocks, :proof_late)},
+      do: {quorum, late(quorum, blocks)},
       else: {quorum, {:hold, until}}
   end
 
   def decide(
-        %{compared: {:differ, blocks, _}, proof: {:done, chosen, lane, peer}} = quorum,
+        %{compared: {:differ, blocks, _}, proof: {:done, chosen, lane, peer, _}} = quorum,
         _,
         _
-      ),
-      do: {quorum, judge(quorum, blocks, length(chosen) == length(blocks), lane, peer)}
+      ) do
+    case behind(quorum) do
+      {short, from} -> {quorum, caught_up(quorum, blocks, short, from)}
+      :none -> {quorum, judge(quorum, blocks, length(chosen) == length(blocks), lane, peer)}
+    end
+  end
+
+  defp late(quorum, blocks) do
+    case behind(quorum) do
+      {_short, from} -> own(quorum, :winner, {:unavailable, {:behind, from}})
+      :none -> dispute(quorum, blocks, :proof_late)
+    end
+  end
+
+  # The side cut short and the first block it lacks, when every difference is a block only the
+  # other side holds and the short side's own provider is known not to have the first of them.
+  defp behind(%{compared: {:differ, [{from, _} | _] = blocks, short}} = quorum)
+       when short in [:a, :b] do
+    long = other(short)
+    tail? = :lists.all(fn {_number, kind} -> kind == {:only, long} end, blocks)
+    if tail? and missing?(quorum, short, from), do: {short, from}, else: :none
+  end
+
+  defp behind(_quorum), do: :none
+
+  defp missing?(%{proof: proof} = quorum, side, from) do
+    head =
+      case Map.fetch!(quorum, if(side == :a, do: :lane, else: :peer)) do
+        {:answer, _, _, _, head} -> head
+        _none -> :unknown
+      end
+
+    found =
+      case proof do
+        {:done, _, _, _, missing} -> Map.fetch!(missing, side)
+        _not_done -> []
+      end
+
+    (is_integer(head) and head < from) or :lists.member(from, found)
+  end
+
+  # The longer answer is served when the proof matched it where the short side stops.
+  defp caught_up(%{proof: {:done, chosen, lane, peer, _}} = quorum, blocks, short, from) do
+    long = if short == :a, do: peer, else: lane
+    at = :lists.nth(index(chosen, from), long)
+
+    cond do
+      :lists.member(:contradicted, long) -> unsettled(quorum, :unsettled)
+      at != :matched -> own(quorum, :winner, {:unavailable, {:behind, from}})
+      short == :b -> own(quorum, :winner, {:behind, from})
+      true -> served_peer(quorum, blocks, {:behind, from})
+    end
+  end
+
+  defp served_peer(%{peer: {:answer, id, _, _, _}} = quorum, _blocks, verdict),
+    do: reply(quorum, {:attempt, id}, :winner, :winner, verdict)
+
+  defp index(chosen, number), do: index(chosen, number, 1)
+  defp index([{number, _} | _], number, at), do: at
+  defp index([_ | rest], number, at), do: index(rest, number, at + 1)
+
+  defp other(:a), do: :b
+  defp other(:b), do: :a
 
   # One contradicted block disproves its side, and an answer proven wrong is served only
   # under observation.
-  defp judge(%{peer: {:answer, peer_id, _, _}} = quorum, blocks, whole, lane, peer) do
+  defp judge(%{peer: {:answer, peer_id, _, _, _}} = quorum, blocks, whole, lane, peer) do
     lane_disproven = :lists.member(:contradicted, lane)
     peer_disproven = :lists.member(:contradicted, peer)
 
@@ -325,7 +415,7 @@ defmodule LassoCore.Engine.Quorum do
     do: {:finish, reply, cancel, ending, verdict}
 
   # The lane's own reply: its accepted answer, or the error its walk chose.
-  defp own(%{lane: {:answer, id, _, _}, ending: ending}, cancel, verdict),
+  defp own(%{lane: {:answer, id, _, _, _}, ending: ending}, cancel, verdict),
     do: {:finish, {:attempt, id}, cancel, ending, verdict}
 
   defp own(%{lane: {:failed, %{reply: reply, ending: ending}}}, cancel, verdict),

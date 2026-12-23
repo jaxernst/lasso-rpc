@@ -240,7 +240,7 @@ defmodule Lasso.RPC.LogQuorum do
     do:
       Quorum.lane(
         state.quorum,
-        {:answer, 1, blocks, operator(channel)},
+        {:answer, 1, blocks, operator(channel), :unknown},
         :winner,
         state.served_at,
         state.deadline
@@ -248,7 +248,7 @@ defmodule Lasso.RPC.LogQuorum do
 
   defp compare(%{lane: {_, %Success{} = lane}, peer: {channel, %Success{} = peer, _}} = state) do
     quorum = lane_answer(state, blocks(lane))
-    %{state | quorum: Quorum.peer(quorum, {:answer, 2, blocks(peer), operator(channel)})}
+    %{state | quorum: Quorum.peer(quorum, {:answer, 2, blocks(peer), operator(channel), :unknown})}
   end
 
   defp compare(state), do: state
