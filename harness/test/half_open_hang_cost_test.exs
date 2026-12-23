@@ -3,15 +3,20 @@ defmodule Lasso.Harness.HalfOpenHangCost do
   Drives 50 balance reads a second at a profile whose first upstream accepts every request and
   never answers, its probes and head polls included, and measures, from the moment its circuit
   first opens, how many callers wait out an attempt on it, how long they wait, and how everyone
-  else fares.
+  else fares. With `:connect_failure`, the upstream first refuses connections until its circuit
+  opens, then accepts them and hangs, as a node does while it restarts.
   """
   import ExUnit.Assertions
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
 
   @interval_ms 20
   @window_ms 45_000
+  @cooldown_ms 1_000
 
-  def measure(peer?, budget_ms) do
+  @doc "Waiting callers a window allows when each half-open timeout costs a full cooldown."
+  def counted_ceiling(budget_ms), do: @window_ms / (budget_ms + @cooldown_ms)
+
+  def measure(peer?, budget_ms, opened_by \\ :timeout) do
     unique = Lasso.Test.Harness.Unique.integer()
     hung = Fleet.start!(self(), "hung-#{unique}")
     fleets = if peer?, do: [hung, Fleet.start!(self(), "peer-#{unique}")], else: [hung]
@@ -23,7 +28,7 @@ defmodule Lasso.Harness.HalfOpenHangCost do
       tenant = Tenant.open!(fleets)
 
       try do
-        run(tenant, hung, peer?, budget_ms)
+        run(tenant, hung, peer?, budget_ms, opened_by)
       after
         release_holds(fleets)
         Tenant.close!(tenant)
@@ -37,15 +42,23 @@ defmodule Lasso.Harness.HalfOpenHangCost do
     end
   end
 
-  defp run(tenant, hung, peer?, budget_ms) do
-    for method <- ["eth_getBalance", "eth_chainId", "eth_blockNumber"],
-        do: Fleet.script(hung, method, [], {:respond, fn _ -> {:hold, make_ref()} end})
-
+  defp run(tenant, hung, peer?, budget_ms, opened_by) do
     instance = Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, 31_337, hung.name)
     opened = Settle.listen([:lasso, :circuit_breaker, :open])
     credentials = Tenant.credentials(tenant)
+    if opened_by == :connect_failure, do: refuse_connections!(tenant, hung, opened, instance)
 
-    warmup = load(credentials, fn -> opened?(opened, instance) end, now() + 60_000)
+    for method <- ["eth_getBalance", "eth_chainId", "eth_blockNumber"],
+        do: Fleet.script(hung, method, [], {:respond, fn _ -> {:hold, make_ref()} end})
+
+    warmup =
+      if opened_by == :connect_failure do
+        :ok = Fleet.resume_listener(hung)
+        %{tasks: [], opened?: true}
+      else
+        load(credentials, fn -> opened?(opened, instance) end, now() + 60_000)
+      end
+
     assert opened?(warmup), "the hung upstream's circuit never opened"
     held_before = held_reads(hung)
     window = load(credentials, fn -> false end, now() + @window_ms)
@@ -65,7 +78,8 @@ defmodule Lasso.Harness.HalfOpenHangCost do
     per_minute = Float.round(waiting * 60_000 / @window_ms, 1)
 
     IO.puts(
-      "half-open hang cost: peer=#{peer?} budget_ms=#{budget_ms} reads=#{length(reads)} " <>
+      "half-open hang cost: peer=#{peer?} budget_ms=#{budget_ms} opened_by=#{opened_by} " <>
+        "reads=#{length(reads)} " <>
         "waiting_per_min=#{per_minute} others=#{length(others)} " <>
         "others_refused=#{refused} others_p50_ms=#{p50} " <>
         "waited_p50_ms=#{percentile(waited_ms, 50)} waited_max_ms=#{waited_max} " <>
@@ -81,6 +95,22 @@ defmodule Lasso.Harness.HalfOpenHangCost do
       reopens: reopens,
       window_ms: @window_ms
     }
+  end
+
+  # Connections are refused until a pinned read finds the circuit open on connection failures.
+  defp refuse_connections!(tenant, hung, opened, instance) do
+    pinned = %{rpc_url: tenant.rpc_url <> "?provider=" <> hung.name}
+    :ok = Fleet.suspend_listener(hung)
+
+    refused_open? = fn ->
+      Rpc.call(pinned, "web3_clientVersion")
+      if opened?(opened, instance), do: {:ok, :open}, else: :pending
+    end
+
+    Settle.await("#{hung.name} connection circuit open", refused_open?, 15_000)
+
+    assert {:ok, %{opened_by_category: :connect_failure}} =
+             Lasso.Core.Support.CircuitBreaker.Snapshot.lookup({instance, :http})
   end
 
   # One read every 20 ms until `stop?` holds or the deadline passes.
@@ -168,19 +198,26 @@ defmodule Lasso.Harness.HalfOpenHangAloneTest do
   @moduletag feature: ["core-failover-5"]
   @moduletag timeout: 180_000
 
+  # The lease admits one waiting caller at a time, and a half-open timeout gives it back without
+  # reopening the circuit, so the next caller takes it as soon as the last one gives up. Only the
+  # probe coordinator reopens the circuit. Its opens end a wait's hold on the lease early and let
+  # the next caller in while that one still waits, so the count runs a little above one caller
+  # per budget.
   test "with no peer, one caller at a time waits on a hung upstream at a 3 s budget" do
     result = HalfOpenHangCost.measure(false, 3_000)
 
-    # The half-open lease admits one attempt at a time, so at most one caller per budget waits.
-    assert result.waiting <= div(result.window_ms, 3_000) + 2
+    assert result.reopens.request == 0
+    assert result.waiting in 14..18
     assert result.p50 < 250
-    assert result.reopens.request + result.reopens.probe >= 1
+    assert result.reopens.probe >= 1
   end
 
   test "with no peer, callers on a hung upstream at a 150 ms budget are measured" do
     result = HalfOpenHangCost.measure(false, 150)
-    assert result.reads != []
-    assert result.reopens.request + result.reopens.probe >= 1
+
+    assert result.reopens.request == 0
+    assert result.waiting > 2 * HalfOpenHangCost.counted_ceiling(150)
+    assert result.reopens.probe >= 1
   end
 end
 
@@ -191,16 +228,42 @@ defmodule Lasso.Harness.HalfOpenHangBesidePeerTest do
   @moduletag feature: ["core-failover-5"]
   @moduletag timeout: 180_000
 
+  # A half-open route ranks behind a closed peer, so callers reach the hung upstream only while
+  # its circuit is closed, before the window starts.
   test "beside a healthy peer, a hung upstream costs callers nothing at a 3 s budget" do
     result = HalfOpenHangCost.measure(true, 3_000)
 
-    assert result.waiting <= div(result.window_ms, 3_000) + 2
+    assert result.waiting <= 2
     assert result.refused == 0
     assert result.p50 < 250
   end
 
   test "beside a healthy peer, callers at a 150 ms budget are measured" do
     result = HalfOpenHangCost.measure(true, 150)
-    assert result.reads != []
+    assert result.waiting <= 2
+  end
+end
+
+defmodule Lasso.Harness.HalfOpenHangAfterRefusalsTest do
+  use ExUnit.Case, async: false
+  alias Lasso.Harness.HalfOpenHangCost
+  @moduletag :harness
+  @moduletag feature: ["core-failover-5"]
+  @moduletag timeout: 180_000
+
+  # A circuit opened by refused connections keeps its priority slot while half-open, so a
+  # restarted node that answers at once is back in service on its first trial. Once a trial
+  # connects and times out, the route ranks behind the peer like any other half-open route.
+  test "after refusing connections, a hung upstream takes one trial beside a peer at 3 s" do
+    result = HalfOpenHangCost.measure(true, 3_000, :connect_failure)
+
+    assert result.waiting <= 2
+    assert result.refused == 0
+    assert result.p50 < 250
+  end
+
+  test "after refusing connections, a hung upstream takes one trial beside a peer at 150 ms" do
+    result = HalfOpenHangCost.measure(true, 150, :connect_failure)
+    assert result.waiting <= 2
   end
 end
