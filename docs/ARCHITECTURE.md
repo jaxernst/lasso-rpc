@@ -32,6 +32,12 @@ profile. Lasso starts its own `Lasso.PubSub`. Use one engine per BEAM node.
 If the host enables durable block publication, call
 `Lasso.BlockPublication.Operator.quiesce_local()` in the host's
 `Application.prep_stop/1` to retire the local serving grants before shutdown.
+A host that writes the journal itself wraps each write in
+`Lasso.BlockPublication.Runtime.announce(key, result)`, or broadcasts the topic and
+message `Runtime.wake/0` returns after it commits, so every runtime installs the change without
+waiting for its next inventory. A runtime that manages no scope reads the
+journal every `reconcile_interval_ms` (default: the 1 s progress tick). Inventories start that
+interval apart, counted from the previous start; one that takes longer is followed at once.
 
 Require `LassoWeb.RPCIngress` in a Phoenix router and call `http_routes()`
 on it to mount HTTP and batch under `/rpc`. Import `Phoenix.Controller.accepts/2`
