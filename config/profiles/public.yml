@@ -206,7 +206,7 @@ chains:
           unsupported_methods: ["eth_protocolVersion"]
           limits:
             history_from: {blocks: {age: 750}, debug: {age: 750}, logs: {age: 2000000}, state: {age: 750}, trace: {age: 750}}
-            max_block_range: 42496
+            max_block_range: 50000
 
       - id: "base_bloxroute"
         name: "bloXroute Base"
@@ -412,6 +412,9 @@ chains:
         priority: 3
         url: "https://arbitrum.rpc.thirdweb.com"
         subscribe_new_heads: false
+        capabilities:
+          limits:
+            max_block_range: 999
 
       - id: "arbitrum_blast"
         name: "Blast Arbitrum"
@@ -485,11 +488,13 @@ chains:
             history_from: {blocks: {age: 750}, debug: {age: 750}, logs: {age: 7500}, state: {age: 750}, trace: {age: 750}}
             max_block_range: 4096
 
-      # Served every log span we measured, so no range limit is declared.
       - id: "optimism_tenderly"
         name: "Tenderly Optimism"
         priority: 3
         url: "https://optimism.gateway.tenderly.co"
+        capabilities:
+          limits:
+            max_block_range: 9000
 
       - id: "optimism_sentio"
         name: "Sentio Optimism"
@@ -583,11 +588,13 @@ chains:
             history_from: {blocks: {age: 1500}, debug: {age: 1500}, logs: {age: 4000}, state: {age: 1500}, trace: {age: 1500}}
             max_block_range: 4096
 
-      # Served every log span we measured, so no range limit is declared.
       - id: "unichain_tenderly"
         name: "Tenderly Unichain"
         priority: 3
         url: "https://unichain.gateway.tenderly.co"
+        capabilities:
+          limits:
+            max_block_range: 18000
 
       - id: "unichain_sentio"
         name: "Sentio Unichain"
@@ -667,6 +674,9 @@ chains:
         request_budget:
           requests_per_second: 1
           burst: 1
+        capabilities:
+          limits:
+            max_block_range: 10000
 
       # Recent-blocks fallback within its published request budget.
       - id: "world_blockvectra"
@@ -921,6 +931,8 @@ chains:
         url: "https://sepolia.base.org"
         capabilities:
           unsupported_methods: ["eth_protocolVersion"]
+          limits:
+            max_block_range: 200
 
       - id: "base_sepolia_nodies"
         name: "Nodies Base Sepolia"
