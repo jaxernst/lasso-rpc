@@ -116,6 +116,31 @@ defmodule LassoCore.Engine.Quorum do
     %{quorum | proof: {:done, blocks, unproven, unproven}}
   end
 
+  @doc """
+  The differing blocks, each with what the proof said about the lane's and the peer's answer
+  there, or `:unasked` for a block no proof covered.
+  """
+  @spec report(map()) :: [{non_neg_integer(), LogCompare.kind(), {atom(), atom()}}]
+  def report(%{compared: compared, proof: proof}) do
+    proven = by_block(proof, %{})
+
+    :lists.map(
+      fn {number, kind} -> {number, kind, Map.get(proven, number, {:unasked, :unasked})} end,
+      differences(compared)
+    )
+  end
+
+  defp differences({:differ, blocks, _cut}), do: blocks
+  defp differences(_compared), do: []
+
+  defp by_block({:done, chosen, lane, peer}, acc), do: by_block(chosen, lane, peer, acc)
+  defp by_block(_proof, acc), do: acc
+
+  defp by_block([{number, _} | chosen], [lane | lanes], [peer | peers], acc),
+    do: by_block(chosen, lanes, peers, Map.put(acc, number, {lane, peer}))
+
+  defp by_block(_chosen, _lane, _peer, acc), do: acc
+
   @doc "What the Engine does next."
   @spec decide(map(), integer(), integer()) :: {map(), action()}
   def decide(%{lane: :open} = quorum, _now_us, _deadline_us), do: {quorum, :hold}

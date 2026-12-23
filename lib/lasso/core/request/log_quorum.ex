@@ -1,24 +1,15 @@
 defmodule Lasso.RPC.LogQuorum do
   @moduledoc """
-  The shell's side of a wide `eth_getLogs` comparison under `LassoCore.Engine`'s
-  `settle: {:log_quorum, settings}` policy, for observation only.
-
-  The node setting `:lasso, :log_quorum` is `:off` (the default) or `:observe`. Under
-  `:observe`, a client's numeric range of at least three blocks, on a chain whose profile says
-  `verify_logs: full`, is also sent to a peer of another operator, and the two answers are
-  compared and, on a difference, proven. The caller is always served what the lane alone
-  would have served; the cost to the caller is the wait, at most the peer's wait and the
-  proof's, ending 50 ms before the request deadline.
-
-  The peer's transport runs in a helper the request process monitors and never links, so a
-  helper crash cannot fail the request. The helper hands its response bytes to the request
-  process before it exits, and every effect of the peer's outcome, its breaker report, records
-  and knowledge, runs in the request process when the runner reads it.
+  The shell's side of `settle: {:log_quorum, settings}`, for observation only. With
+  `:lasso, :log_quorum` set to `:observe`, a client's numeric range of three or more blocks on a
+  `verify_logs: full` chain also goes to a peer of another operator, and the caller is still
+  served the lane's answer. The peer runs in a monitored, never-linked helper that hands its
+  bytes to the request process, where every effect of its outcome runs.
   """
 
   alias Lasso.Core.Request.{ExecutionScope, RequestOwner}
   alias Lasso.Core.Transport.UpstreamAdmission
-  alias Lasso.RPC.{Channel, LogEvidence, ProviderCapacity}
+  alias Lasso.RPC.{ChainState, Channel, LogEvidence, ProviderCapacity}
   alias Lasso.RPC.RequestPipeline, as: Shell
   alias Lasso.RPC.Response.Capacity
   alias Lasso.RPC.Response.Success
@@ -37,10 +28,7 @@ defmodule Lasso.RPC.LogQuorum do
   # Candidates looked at for a peer before the comparison is refused.
   @peer_tries 4
 
-  @doc """
-  The quorum policy, start event and context for a request under observation, or nil. Any
-  method but `eth_getLogs` reads nothing.
-  """
+  @doc "The quorum policy, start event and context for a request under observation, or nil."
   @spec engage(map(), map()) :: {map(), tuple(), map()} | nil
   def engage(%{method: "eth_getLogs"} = ctx, policy) do
     with :observe <- Application.get_env(:lasso, :log_quorum, :off),
@@ -60,11 +48,9 @@ defmodule Lasso.RPC.LogQuorum do
   def engage(_ctx, _policy), do: nil
 
   @doc """
-  A guess at who runs an upstream: a known vendor, else the host's last two labels. Two names
-  for one company must not pass for two operators, so the guess errs towards the same one:
-  `a.example.com` and `b.example.com` are one. An IP address stays whole, and a single-label
-  host such as `localhost` or a container name counts with its port, so two self-hosted nodes
-  stay distinct. Nil when the channel has no URL.
+  Who runs an upstream: a known vendor, else the host's last two labels, erring towards "the
+  same" so one company never passes for two. An IP stays whole and a single-label host counts
+  with its port, so two self-hosted nodes stay distinct. Nil without a URL.
   """
   @spec operator(Channel.t()) :: term()
   def operator(%Channel{} = channel) do
@@ -110,10 +96,9 @@ defmodule Lasso.RPC.LogQuorum do
   def facts(_attempt, channel), do: %{operator: operator(channel)}
 
   @doc """
-  Opens the peer beside the lane's first send: the first candidate after the lane's that
-  `LassoCore.Engine.Quorum.eligible?/2` admits, through a closed circuit, the send budget and
-  provider capacity. Its transport starts in a helper, and the lane's walk skips its provider
-  from then on. A refusal leaves the request's context as it was.
+  Opens the peer beside the lane's first send: the next candidate `Quorum.eligible?/2` admits,
+  through a closed circuit, the send budget and provider capacity. The lane then skips its
+  provider. A refusal leaves the context as it was.
   """
   @spec open(map(), module() | nil) ::
           {:ok, map(), map()} | {:refused, atom()}
@@ -233,9 +218,8 @@ defmodule Lasso.RPC.LogQuorum do
   defp exclude_provider(source, _provider), do: source
 
   @doc """
-  Starts `fun` in a helper the request process monitors and never links. The helper's caller
-  guard is the request process, so its attempt cancels when the request dies. It sends
-  `{ref, result}` and exits once the request process has taken the result's response bytes.
+  Starts `fun` in a monitored, never-linked helper guarded by the request process. It sends
+  `{ref, result}` and exits once the request process has taken the result's bytes.
   """
   @spec start((ExecutionScope.CallerGuard.t() -> term())) :: map()
   def start(fun) do
@@ -252,10 +236,7 @@ defmodule Lasso.RPC.LogQuorum do
     %{pid: pid, monitor: monitor, ref: ref}
   end
 
-  @doc """
-  Takes a delivered result's response bytes into the request process and lets the helper exit.
-  A result whose bytes cannot move is released and reads as a crash.
-  """
+  @doc "Takes a delivered result's bytes and lets the helper exit; bytes that cannot move read as a crash."
   @spec take(map(), term()) :: {:ok, term()} | :lost
   def take(%{pid: pid, monitor: monitor, ref: ref}, result) do
     taken =
@@ -273,10 +254,7 @@ defmodule Lasso.RPC.LogQuorum do
     taken
   end
 
-  @doc """
-  Stops a helper that is no longer needed and drops a result it already sent. Bytes it still
-  holds return to admission when it exits, so nothing here releases them a second time.
-  """
+  @doc "Stops a helper and drops a result it sent; bytes it still holds return when it exits."
   @spec cancel(map()) :: :ok
   def cancel(%{pid: pid, monitor: monitor, ref: ref}) do
     Process.exit(pid, :shutdown)
@@ -289,10 +267,7 @@ defmodule Lasso.RPC.LogQuorum do
     end
   end
 
-  @doc """
-  The Engine event for the peer's settled outcome. An accepted answer carries its facts; any
-  other outcome is a failure, its bytes released.
-  """
+  @doc "The Engine event for the peer's settled outcome; a failure's bytes are released."
   @spec event(map(), map(), map(), term()) :: tuple()
   def event(observed, %{disposition: :ok}, peer, _outcome),
     do: {:ok, observed.route, facts(peer.attempt, peer.channel)}
@@ -301,6 +276,92 @@ defmodule Lasso.RPC.LogQuorum do
     Capacity.release(outcome, :log_quorum_peer_failed)
     {:failure, observed.route, category(peer, report), :terminal, %{}}
   end
+
+  @doc "What the runner keeps about the peer's send once it ends: answered, failed, cut or lost."
+  @spec seen(map(), term(), map() | nil) :: map()
+  def seen(%{walk: %{channel: channel}, sent_at: sent_at}, result, attempt) do
+    %{
+      provider: channel.provider_id,
+      operator: label(operator(channel)),
+      result: result(result),
+      us: System.monotonic_time(:microsecond) - sent_at,
+      bytes: bytes(attempt)
+    }
+  end
+
+  defp result({:ok, _route, _facts}), do: :answered
+  defp result({:failure, _route, category, _, _}), do: {:failed, category}
+  defp result(ended) when ended in [:cut, :lost], do: ended
+
+  defp bytes(%{decision: {:ok, %Success{raw_bytes: raw}}}) when is_binary(raw), do: byte_size(raw)
+  defp bytes(_attempt), do: 0
+
+  @doc """
+  Reports a finished comparison as one `[:lasso, :rpc, :log_quorum]` event and returns the map
+  the Outcome keeps as `log_quorum`. It names providers, operators and block numbers, never
+  filter contents, addresses or answer rows.
+  """
+  @spec report(term(), list(), Channel.t() | nil, map() | nil, map(), non_neg_integer()) :: map()
+  def report(verdict, differences, lane, peer, ctx, wait_us) do
+    {verdict, reason} = split(verdict)
+    head = if differences != [], do: head(ctx.chain_id)
+
+    differences =
+      Enum.map(differences, fn {number, kind, {lane_proof, peer_proof}} ->
+        %{
+          block: number,
+          kind: kind,
+          behind_head: head && head - number,
+          lane: lane_proof,
+          peer: peer_proof
+        }
+      end)
+
+    lane = lane && %{provider: lane.provider_id, operator: label(operator(lane))}
+
+    report = %{
+      verdict: verdict,
+      reason: reason,
+      lane: lane,
+      peer: peer,
+      differences: differences,
+      disproven: disproven(differences, lane, peer)
+    }
+
+    measurements = %{
+      count: 1,
+      wait_us: wait_us,
+      peer_us: (peer && peer.us) || 0,
+      peer_bytes: (peer && peer.bytes) || 0,
+      sends: if(peer, do: 1, else: 0),
+      proof_reads: 0
+    }
+
+    metadata = Map.merge(report, %{chain_id: ctx.chain_id, profile: ctx.effective_profile})
+    :telemetry.execute([:lasso, :rpc, :log_quorum], measurements, metadata)
+    report
+  end
+
+  defp split({tag, reason}), do: {tag, reason}
+  defp split(tag), do: {tag, nil}
+
+  defp head(chain_id) do
+    case ChainState.consensus_height(chain_id) do
+      {:ok, height} -> height
+      _unknown -> nil
+    end
+  end
+
+  defp disproven(differences, lane, peer) do
+    for {side, %{provider: provider}} <- [lane: lane, peer: peer],
+        Enum.any?(differences, &(Map.fetch!(&1, side) == :contradicted)),
+        do: provider
+  end
+
+  defp label({:vendor, vendor}), do: to_string(vendor)
+  defp label({:host, host}), do: host
+  defp label({:host, host, port}), do: "#{host}:#{port}"
+  defp label(nil), do: nil
 
   defp category(peer, report) do
     case Shell.translate_failure(peer, false, report.details) do

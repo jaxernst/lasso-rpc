@@ -2307,6 +2307,7 @@ defmodule Lasso.RPC.RequestPipeline do
     account_id = ctx.account_id
     log_evidence = ctx.log_evidence
     verify_logs = ctx.verify_logs
+    log_quorum = ctx.log_quorum
     ctx = release_execution_payloads(ctx)
 
     outcome =
@@ -2314,6 +2315,7 @@ defmodule Lasso.RPC.RequestPipeline do
       |> RequestOutcome.finish(terminal, request_terminal.elapsed_us)
       |> RequestOutcome.put_log_filter_check(status, value)
       |> RequestOutcome.put_log_evidence(status, log_evidence, verify_logs)
+      |> RequestOutcome.put_log_quorum(log_quorum)
 
     RequestProjection.record_and_enqueue(
       request_terminal,

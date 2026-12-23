@@ -1,7 +1,7 @@
 defmodule LassoCore.QuorumPeerVectorsTest do
   @moduledoc """
   Which candidates `LassoCore.Engine.Quorum.eligible?/2` admits as the peer of the lane's
-  first candidate.
+  first candidate, and what `Quorum.report/1` says about the differing blocks.
   """
   use ExUnit.Case, async: true
 
@@ -21,5 +21,19 @@ defmodule LassoCore.QuorumPeerVectorsTest do
         ] do
       assert Quorum.eligible?(@lane, Map.merge(@peer, change)) == eligible?, inspect(change)
     end
+  end
+
+  test "the report pairs each differing block with the proof's verdict on each side" do
+    differ = {:differ, [{7, :content}, {9, {:only, :a}}], :none}
+
+    for {proof, report} <- [
+          {:none, [{7, :content, {:unasked, :unasked}}, {9, {:only, :a}, {:unasked, :unasked}}]},
+          {{:done, [{9, {:only, :a}}], [:matched], [:contradicted]},
+           [{7, :content, {:unasked, :unasked}}, {9, {:only, :a}, {:matched, :contradicted}}]}
+        ] do
+      assert Quorum.report(%{compared: differ, proof: proof}) == report
+    end
+
+    assert Quorum.report(%{compared: :agree, proof: :none}) == []
   end
 end

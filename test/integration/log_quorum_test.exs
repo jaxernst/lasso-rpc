@@ -85,7 +85,20 @@ defmodule Lasso.Integration.LogQuorumTest do
       nil
     )
 
-    on_exit(fn -> :telemetry.detach(handler) end)
+    :telemetry.attach(
+      "#{handler}-report",
+      [:lasso, :rpc, :log_quorum],
+      fn _event, measurements, metadata, _ ->
+        if metadata.chain_id == chain, do: send(test, {:quorum, measurements, metadata})
+      end,
+      nil
+    )
+
+    on_exit(fn ->
+      :telemetry.detach(handler)
+      :telemetry.detach("#{handler}-report")
+    end)
+
     admission = UpstreamAdmission.stats()
     %{chain: chain, bytes: admission.response_bytes, reclaimed: admission.reclaimed}
   end
@@ -103,19 +116,59 @@ defmodule Lasso.Integration.LogQuorumTest do
     assert_released(context)
   end
 
+  test "an agreed comparison reports both sides, the wait and the peer's cost in one event and the Outcome",
+       %{chain: chain} do
+    callback = Application.get_env(:lasso, :outcome_callback)
+    on_exit(fn -> restore(:outcome_callback, callback) end)
+    test = self()
+
+    Application.put_env(:lasso, :outcome_callback, fn
+      %{method: "eth_getLogs"} = outcome -> send(test, {:outcome, outcome})
+      _outcome -> :ok
+    end)
+
+    add_upstreams(chain, [{"a", rows()}, {"b", rows()}])
+    body = get_logs(chain)
+
+    {measurements, report} = report()
+    assert %{verdict: :agreed, reason: nil, differences: [], disproven: []} = report
+    assert report.lane == %{provider: "a", operator: "localhost:#{port(chain, "a")}"}
+    assert %{provider: "b", result: :answered, us: us, bytes: bytes} = report.peer
+    assert bytes == byte_size(body) and us > 0
+    assert %{count: 1, sends: 1, proof_reads: 0, peer_bytes: ^bytes, wait_us: wait} = measurements
+    assert wait >= 0 and wait < 1_000_000
+
+    assert_receive {:outcome, outcome}, 1_000
+    assert outcome.log_quorum == Map.drop(report, [:chain_id, :profile])
+    refute inspect(report) =~ @address
+
+    Application.put_env(:lasso, :log_quorum, :off)
+    get_logs(chain)
+    assert_receive {:outcome, outcome}, 1_000
+    refute Map.has_key?(outcome, :log_quorum)
+    refute_received {:quorum, _, _}
+  end
+
   test "a lane that differs from its peer is still the answer", %{chain: chain} = context do
     add_upstreams(chain, [{"a", rows()}, {"b", tl(rows())}])
 
     assert Jason.decode!(get_logs(chain))["result"] == rows()
     assert calls() == %{"a" => 1, "b" => 1}
+    assert {_, %{verdict: :disputed, reason: :unsettled, disproven: []} = report} = report()
+
+    assert [%{block: @from, kind: {:only, :a}, lane: :unproven, peer: :unproven}] =
+             report.differences
+
     assert_released(context)
   end
 
   test "a peer on the lane's own operator is never asked", %{chain: chain} = context do
+    Logger.configure(level: :error)
     add_upstreams(chain, [{"a", rows()}, {"b", rows()}], fn _name -> "127.0.0.1" end)
 
     get_logs(chain)
     assert calls() == %{"a" => 1}
+    assert {%{sends: 0}, %{reason: {:peer_refused, :no_peer}, peer: nil}} = report()
     assert_released(context)
   end
 
@@ -154,6 +207,11 @@ defmodule Lasso.Integration.LogQuorumTest do
     {elapsed_us, body} = :timer.tc(fn -> get_logs(chain) end)
     assert Jason.decode!(body)["result"] == rows()
     assert elapsed_us < 1_500_000
+
+    assert {%{wait_us: wait}, %{reason: :peer_late, peer: %{provider: "b", result: :cut}}} =
+             report()
+
+    assert wait > 400_000
     assert_released(context, 1)
   end
 
@@ -192,6 +250,7 @@ defmodule Lasso.Integration.LogQuorumTest do
 
     get_logs(chain)
     assert calls() == %{"a" => 1}
+    assert {%{sends: 0}, %{reason: {:peer_refused, :peer_circuit}}} = report()
     assert_released(context)
   end
 
@@ -210,6 +269,7 @@ defmodule Lasso.Integration.LogQuorumTest do
     get_logs(chain)
     Enum.each(leases, &UpstreamAdmission.release/1)
     assert calls() == %{"a" => 1}
+    assert {%{sends: 0}, %{reason: {:peer_refused, :node_busy}}} = report()
     assert_released(context)
   end
 
@@ -227,6 +287,7 @@ defmodule Lasso.Integration.LogQuorumTest do
 
     assert Jason.decode!(get_logs(chain))["result"] == rows()
     assert_receive {:attempt, "b"}, 1_000
+    assert {_, %{reason: :peer_failed, peer: %{result: {:failed, :server_error}}}} = report()
     assert_released(context)
   end
 
@@ -235,8 +296,16 @@ defmodule Lasso.Integration.LogQuorumTest do
 
     assert Jason.decode!(get_logs(chain))["result"] == rows()
     assert calls() == %{"a" => 1, "b" => 1, "c" => 1}
+    assert {_, %{verdict: :agreed, lane: %{provider: "c"}, peer: %{provider: "b"}}} = report()
     assert_released(context)
   end
+
+  defp report do
+    assert_receive {:quorum, measurements, metadata}, 2_000
+    {measurements, metadata}
+  end
+
+  defp port(chain, name), do: :ranch.get_port({__MODULE__, chain, name})
 
   defp helpers do
     for pid <- Process.list(),
