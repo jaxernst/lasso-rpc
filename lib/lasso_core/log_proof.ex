@@ -52,12 +52,14 @@ defmodule LassoCore.LogProof do
   @type header :: %{
           hash: <<_::256>>,
           number: non_neg_integer(),
+          timestamp: non_neg_integer(),
           receipts_root: binary(),
           bloom: binary()
         }
   @type block :: %{
           hash: <<_::256>>,
           number: non_neg_integer(),
+          timestamp: non_neg_integer(),
           receipts: non_neg_integer(),
           logs: [log()]
         }
@@ -65,6 +67,7 @@ defmodule LassoCore.LogProof do
           hash: <<_::256>> | nil,
           unknown_fields: boolean(),
           number: non_neg_integer(),
+          timestamp: non_neg_integer(),
           receipts_root: binary(),
           bloom: binary()
         }
@@ -138,6 +141,7 @@ defmodule LassoCore.LogProof do
          {:ok, fields} <- fields(header, @header ++ forks, []),
          {:ok, claimed} <- optional_hash(Map.get(header, "hash")),
          {:ok, number} <- quantity(Map.get(header, "number")),
+         {:ok, timestamp} <- quantity(Map.get(header, "timestamp")),
          {:ok, root} <- data(Map.get(header, "receiptsRoot")),
          {:ok, bloom} <- data(Map.get(header, "logsBloom")) do
       {:ok, rlp_list(fields),
@@ -145,6 +149,7 @@ defmodule LassoCore.LogProof do
          hash: claimed,
          unknown_fields: entries(header) > present_count(header, @header_known),
          number: :binary.decode_unsigned(number),
+         timestamp: :binary.decode_unsigned(timestamp),
          receipts_root: root,
          bloom: bloom
        }}
@@ -158,8 +163,12 @@ defmodule LassoCore.LogProof do
 
   @doc "The header a claim proves when its encoding hashes to `hash`."
   @spec bind_header(claim(), <<_::256>>) :: {:verified, header()} | {:unverified, reason()}
-  def bind_header(%{hash: hash, number: number, receipts_root: root, bloom: bloom}, hash),
-    do: {:verified, %{hash: hash, number: number, receipts_root: root, bloom: bloom}}
+  def bind_header(%{hash: hash, number: number, timestamp: timestamp} = claim, hash) do
+    %{receipts_root: root, bloom: bloom} = claim
+
+    {:verified,
+     %{hash: hash, number: number, timestamp: timestamp, receipts_root: root, bloom: bloom}}
+  end
 
   def bind_header(%{unknown_fields: true}, _hash), do: {:unverified, :unknown_header_field}
   def bind_header(%{hash: nil}, _hash), do: {:unverified, :header_hash_missing}
@@ -181,8 +190,10 @@ defmodule LassoCore.LogProof do
   """
   @spec bind_receipts(header(), binary(), [log()], non_neg_integer()) ::
           {:verified, block()} | {:unverified, reason()}
-  def bind_receipts(%{receipts_root: root, hash: hash, number: number}, root, logs, count),
-    do: {:verified, %{hash: hash, number: number, receipts: count, logs: logs}}
+  def bind_receipts(%{receipts_root: root} = header, root, logs, count) do
+    %{hash: hash, number: number, timestamp: timestamp} = header
+    {:verified, %{hash: hash, number: number, timestamp: timestamp, receipts: count, logs: logs}}
+  end
 
   def bind_receipts(_header, _root, _logs, _count), do: {:unverified, :receipts_root_mismatch}
 
@@ -199,14 +210,14 @@ defmodule LassoCore.LogProof do
 
   @doc """
   The verdict on an `eth_getLogs` answer's decoded rows under its filter, given bound blocks
-  that cover every block the filter selects.
+  that cover every block the filter selects. With `:proven`, the rows are those of one given
+  block only: the filter's block bounds count as met, and its address and topics still select.
   """
-  @spec compare([block()], term(), term()) :: verdict()
-  def compare(blocks, criteria, rows) do
+  @spec compare([block()], term(), term(), :request | :proven) :: verdict()
+  def compare(blocks, criteria, rows, scope \\ :request) do
     with {:ok, filter} <- read_filter(criteria),
          {:ok, addresses, topics} <- selection(filter),
-         {:ok, span} <- block_span(filter),
-         {:ok, covered} <- cover(blocks, span) do
+         {:ok, span, covered} <- covered(scope, filter, blocks) do
       hashes = hashes(covered)
 
       case {read_rows(rows, []), other_block(rows, hashes, span)} do
@@ -629,6 +640,15 @@ defmodule LassoCore.LogProof do
     do: if(:lists.all(fn set -> set == :any end, wanted), do: :optional, else: false)
 
   # Coverage
+
+  # Proven rows are already those of the given block, so the span admits no other.
+  defp covered(:proven, _filter, [%{hash: hash}] = blocks), do: {:ok, {:hash, hash}, blocks}
+
+  defp covered(:request, filter, blocks) do
+    with {:ok, span} <- block_span(filter),
+         {:ok, covered} <- cover(blocks, span),
+         do: {:ok, span, covered}
+  end
 
   defp cover(blocks, {:hash, hash}) do
     case :lists.search(fn block -> match?(%{hash: ^hash}, block) end, blocks) do

@@ -35,6 +35,7 @@ defmodule Lasso.RPC.LogEvidence do
   require Logger
 
   alias Lasso.Core.Request.ExecutionScope
+  alias Lasso.Core.Transport.LogBlocks
   alias Lasso.RPC.{ChainState, Channel, LogProof, RequestContext, RequestOptions}
   alias Lasso.RPC.LogEvidence.Cache
   alias Lasso.RPC.ProviderKnowledge.{Effects, Evidence}
@@ -55,6 +56,7 @@ defmodule Lasso.RPC.LogEvidence do
   @lookahead 3
   @decoders %{null: nil, object_finish: &__MODULE__.__object_finish__/2}
   @receipts_heap_words 262_144
+  @rows_heap_words 8_388_608
   @event [:lasso, :rpc, :log_evidence]
   @methods ["eth_getBlockByNumber", "eth_getBlockByHash", "eth_getBlockReceipts"]
 
@@ -242,6 +244,222 @@ defmodule Lasso.RPC.LogEvidence do
     )
   end
 
+  @doc """
+  Each side's verdict on the named blocks of two wide `eth_getLogs` answers to `criteria`, in
+  the blocks' order, read by `deadline_us` (monotonic microseconds). A block is fetched by the
+  hash a side's rows all name, or by number for a fork or when no side names one hash, through
+  the same fetch, cache and route order as a covered answer, with both sides' own upstreams read
+  last. A side the evidence's block leaves out is `:contradicted` only on its own upstream's
+  header, unless a header from a third upstream names another hash. `facts.own_source` names,
+  per side, the blocks whose evidence came from that side's own upstream. A by-number block
+  whose evidence came from a liar's sibling can leave that liar `:matched` when the other
+  side's header fails; that changes the label of a settled answer, never the answer served.
+  Without `verify_logs: full` every block is `:unproven` and nothing is read.
+  """
+  @spec prove(
+          RequestContext.t(),
+          %{lane: {Channel.t(), iodata()}, peer: {Channel.t(), iodata()}},
+          map(),
+          [{non_neg_integer(), LassoCore.LogCompare.kind()}],
+          integer()
+        ) :: {:log_proof, map()}
+  def prove(ctx, sides, criteria, blocks, deadline_us) do
+    if enabled?() and level(ctx) == "full" and deadline_us > now_us(),
+      do: prove_blocks(ctx, sides, criteria, blocks, deadline_us),
+      else: unproven(blocks)
+  end
+
+  defp prove_blocks(
+         ctx,
+         %{lane: {lane, _}, peer: {peer, _}} = sides,
+         criteria,
+         blocks,
+         deadline_us
+       ) do
+    numbers = for {number, _kind} <- blocks, do: number
+    rows = block_rows(sides, numbers, deadline_us)
+    selectors = Map.new(blocks, fn {number, kind} -> {number, selector(number, kind, rows)} end)
+    owners = %{lane: lane.instance_id, peer: peer.instance_id}
+    candidates = {lane, evidence_routes(ctx, [])}
+    scope = {ctx.chain_id, lane.profile}
+    selected = Enum.uniq(Map.values(selectors))
+    plan = begin(scope, selected, criteria, candidates, share(ctx), Map.values(owners))
+
+    plan =
+      try do
+        await(plan, deadline_us)
+      after
+        close(plan)
+      end
+
+    verdicts =
+      Map.new(owners, fn {side, _instance} ->
+        {side, for(n <- numbers, do: {n, block_verdict(plan, selectors[n], rows[side], n)})}
+      end)
+
+    own =
+      Map.new(owners, fn {side, instance} ->
+        {side, for(n <- numbers, plan.sources[selectors[n]] == instance, do: n)}
+      end)
+
+    confirmed = confirm_sides(plan, {sides, rows}, verdicts, selectors, deadline_us)
+    {:log_proof, Map.put(confirmed, :facts, %{own_source: own})}
+  rescue
+    error ->
+      Logger.warning("Log block proof failed: #{Exception.message(error)}")
+      unproven(blocks)
+  catch
+    :exit, reason ->
+      Logger.warning("Log block proof failed: #{inspect(reason)}")
+      unproven(blocks)
+  end
+
+  # Each side's rows are read in a process of its own whose heap is capped, so a hostile reply
+  # cannot grow the node; a side whose read outgrows it, or is not done by the deadline, is
+  # unreadable.
+  defp block_rows(sides, numbers, until_us) do
+    heap = %{size: @rows_heap_words, kill: true, error_logger: false}
+
+    sides
+    |> Enum.map(fn {side, {_channel, raw}} ->
+      read = fn -> exit({:rows, LogBlocks.rows(raw, numbers)}) end
+      {side, :erlang.spawn_opt(read, [:monitor, max_heap_size: heap])}
+    end)
+    |> Map.new(fn {side, {pid, ref}} ->
+      receive do
+        {:DOWN, ^ref, :process, ^pid, {:rows, rows}} -> {side, rows}
+        {:DOWN, ^ref, :process, ^pid, _killed} -> {side, :unreadable}
+      after
+        max(div(until_us - now_us(), 1_000), 0) ->
+          Process.exit(pid, :kill)
+          Process.demonitor(ref, [:flush])
+          {side, :unreadable}
+      end
+    end)
+  end
+
+  defp unproven(blocks) do
+    verdicts = for _block <- blocks, do: :unproven
+    {:log_proof, %{lane: verdicts, peer: verdicts, facts: %{own_source: %{lane: [], peer: []}}}}
+  end
+
+  defp selector(number, :fork, _rows), do: {:number, number}
+
+  defp selector(number, _kind, rows) do
+    case Enum.find_value([rows.lane, rows.peer], &named_in(&1, number)) do
+      nil -> {:number, number}
+      hash -> {:hash, hash}
+    end
+  end
+
+  defp named_in(%{} = by_block, n) do
+    case Map.get(by_block, n) do
+      [_ | _] = in_block -> LogEvidence.named_hash(in_block)
+      _none -> nil
+    end
+  end
+
+  defp named_in(_unreadable, _n), do: nil
+
+  defp block_verdict(plan, selector, by_block, number) do
+    in_block = if is_map(by_block), do: Map.get(by_block, number, []), else: by_block
+    LogEvidence.proven(selector, Map.get(plan.results, selector), plan.filter, in_block)
+  end
+
+  # A side the evidence's block leaves out is wrong only when its own upstream's header, read now
+  # by number, names the evidence's hash; no other source can convict it. An upstream may answer
+  # its header from another node or a cache, so a header from a third upstream, neither the
+  # side's, nor the evidence's source, nor one whose rows name the hash, is read with it: naming
+  # another hash, it leaves the side unproven, and silent or absent it changes nothing. When the
+  # side's own header names another hash, neither side has settled the block, so a side matched
+  # there is unproven too. All reads start at once under the proof's deadline, each holding one
+  # of the node's fetch slots.
+  defp confirm_sides(plan, {sides, rows}, verdicts, selectors, until_us) do
+    reads =
+      for {side, by} <- verdicts,
+          {n, :confirm} <- by,
+          {kind, %{hash: hash}} when kind in [:verified, :ruled_out] <- [
+            plan.results[selectors[n]]
+          ],
+          {channel, _raw} <- [sides[side]],
+          usable?(channel, ["eth_getBlockByNumber"]),
+          until_us > now_us(),
+          third <- [third_route(plan, {sides, rows}, {side, n, selectors[n]}, hash, until_us)],
+          {role, route} <- [own: channel, third: third],
+          %Channel{} <- [route],
+          {_pid, ref} <- [counted_header(route, plan, n, until_us)],
+          into: %{} do
+        {ref, {{side, n, role}, hash}}
+      end
+
+    outcomes =
+      try do
+        collect_headers(reads, %{}, until_us)
+      after
+        for ref <- Map.keys(reads), do: Process.demonitor(ref, [:flush])
+      end
+
+    moved = for {{_side, n, :own}, :other} <- outcomes, do: n
+
+    Map.new(verdicts, fn {side, by} ->
+      {side,
+       for {n, verdict} <- by do
+         after_header(verdict, outcomes[{side, n, :own}], outcomes[{side, n, :third}], n in moved)
+       end}
+    end)
+  end
+
+  defp after_header(:confirm, :same, third, _moved?) when third != :other, do: :contradicted
+  defp after_header(:confirm, _own, _third, _moved?), do: :unproven
+  defp after_header(:matched, _own, _third, true), do: :unproven
+  defp after_header(verdict, _own, _third, _moved?), do: verdict
+
+  # A route whose reads failed lately is not asked, since every such proof would wait on it.
+  defp third_route(plan, {sides, rows}, {side, n, selector}, hash, until_us) do
+    {channel, _raw} = sides[side]
+    namers = for {other, {c, _raw}} <- sides, named_in(rows[other], n) == hash, do: c.instance_id
+    excluded = [channel.instance_id, Map.get(plan.sources, selector) | namers]
+
+    with %Channel{} = route <- route_except(plan, {:number, n}, excluded, channel, until_us),
+         false <- LogEvidence.failed_since?(failed_at({plan.scope, route.instance_id}), now_us()) do
+      route
+    else
+      _none -> nil
+    end
+  end
+
+  # A header read outside any fetch holds one of the node's fetch slots until it ends; with none
+  # free it is not read.
+  defp counted_header(route, plan, n, until_us) do
+    if claim_fetch() do
+      timeout_ms = max(div(until_us - now_us(), 1_000), 1)
+      chain_id = elem(plan.scope, 0)
+
+      read = fn -> exit({:evidence, counted_read(route, chain_id, n, timeout_ms)}) end
+      :erlang.spawn_opt(read, [:monitor])
+    end
+  end
+
+  defp counted_read(route, chain_id, n, timeout_ms) do
+    proven_read(route, chain_id, :header, {:number, n}, timeout_ms, nil)
+  after
+    release_fetch()
+  end
+
+  # A read still out at the deadline finishes on its own.
+  defp collect_headers(reads, outcomes, _until_us) when map_size(reads) == 0, do: outcomes
+
+  defp collect_headers(reads, outcomes, until_us) do
+    receive do
+      {:DOWN, ref, :process, _pid, reason} when is_map_key(reads, ref) ->
+        {{{_side, n, _role} = key, hash}, reads} = Map.pop(reads, ref)
+        outcome = header_outcome(read_result(reason), {:number, n}, hash)
+        collect_headers(reads, Map.put(outcomes, key, outcome), until_us)
+    after
+      max(div(until_us - now_us(), 1_000), 0) -> outcomes
+    end
+  end
+
   # Requests share a fetch only within one routing scope: the same pin, failover, transport and
   # exclusions.
   defp share(%{opts: %RequestOptions{} = opts}),
@@ -249,7 +467,7 @@ defmodule Lasso.RPC.LogEvidence do
       {opts.provider_override, opts.failover_on_override, opts.transport || :http,
        Enum.sort(opts.exclude_providers || [])}
 
-  defp begin({chain_id, _profile} = scope, selectors, filter, candidates, share) do
+  defp begin({chain_id, _profile} = scope, selectors, filter, candidates, share, last \\ []) do
     plan = %{
       scope: scope,
       share: share,
@@ -273,10 +491,17 @@ defmodule Lasso.RPC.LogEvidence do
 
     head = head(chain_id)
 
+    # A fetch that fails partway leaves nothing watched or addressed.
     Enum.reduce(selectors, plan, fn selector, plan ->
-      case cached(scope, selector, filter) do
-        {:settled, evidence, source} -> settle(plan, selector, evidence, source)
-        :missing -> fetch(plan, selector, filter, head)
+      try do
+        case cached(scope, selector, filter) do
+          {:settled, evidence, source} -> settle(plan, selector, evidence, source)
+          :missing -> fetch(plan, selector, filter, head, last)
+        end
+      rescue
+        error ->
+          close(plan)
+          reraise error, __STACKTRACE__
       end
     end)
   end
@@ -313,7 +538,7 @@ defmodule Lasso.RPC.LogEvidence do
   # wait bound; an older one is left to fill the cache without this request waiting on it.
   # Otherwise a new fetch claims the block. The request watches the fetch's owner, so an owner
   # that ends without evidence for it leaves the block late at once.
-  defp fetch(plan, selector, filter, head) do
+  defp fetch(plan, selector, filter, head, last \\ []) do
     subscriber = {plan.alias, filter}
     identity = {selector, plan.share}
 
@@ -329,7 +554,7 @@ defmodule Lasso.RPC.LogEvidence do
       nil ->
         if claim_fetch() do
           %{scope: scope, candidates: candidates} = plan
-          reads = {spares(selector, head), plan.only}
+          reads = {spares(selector, head), last, plan.only}
           pid = spawn(fn -> own(scope, identity, subscriber, candidates, reads) end)
           watch(plan, pid, selector)
         else
@@ -468,7 +693,7 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   defp run(claim, {scope, selector}, subscriber, candidates, reads) do
-    {spares, only} = reads
+    {spares, last, only} = reads
     {channel, rest} = candidates
 
     fetch = %{
@@ -488,6 +713,11 @@ defmodule Lasso.RPC.LogEvidence do
 
     until_us = now_us() + @wait_ms * 1_000
     routes = in_order(scope, routes(channel, rest, scope, selector, until_us), channel)
+    # Instances in `last` are read after every other route, in that order.
+    routes =
+      Enum.reject(routes, &(&1.instance_id in last)) ++
+        for(id <- last, r <- routes, r.instance_id == id, do: r)
+
     routes = if only, do: Enum.filter(routes, &(&1.instance_id == only)), else: routes
 
     case routes do
@@ -649,12 +879,17 @@ defmodule Lasso.RPC.LogEvidence do
   defp spawn_read(route, chain_id, kind, selector, timeout_ms, header \\ nil) do
     :erlang.spawn_opt(
       fn ->
-        {result, response} = read(route, chain_id, kind, selector, timeout_ms)
-        if response, do: Success.release_capacity(response, :log_evidence)
-        exit({:evidence, prove(result, kind, header)})
+        exit({:evidence, proven_read(route, chain_id, kind, selector, timeout_ms, header)})
       end,
       [:monitor | heap(kind)]
     )
+  end
+
+  # Each spawned read ends in its own `exit/1`, which hands the result to its monitor.
+  defp proven_read(route, chain_id, kind, selector, timeout_ms, header) do
+    {result, response} = read(route, chain_id, kind, selector, timeout_ms)
+    if response, do: Success.release_capacity(response, :log_evidence)
+    prove(result, kind, header)
   end
 
   defp heap(:receipts), do: [min_heap_size: @receipts_heap_words]
@@ -980,13 +1215,22 @@ defmodule Lasso.RPC.LogEvidence do
 
   # The first usable route, as `in_order/3` puts them, that is neither the evidence's source nor
   # the answering route.
-  defp other_route(plan, {selector, _hash}, channel, until_us) do
+  defp other_route(plan, {selector, _hash}, channel, until_us),
+    do:
+      route_except(
+        plan,
+        selector,
+        [Map.get(plan.sources, selector), channel.instance_id],
+        channel,
+        until_us
+      )
+
+  defp route_except(plan, selector, excluded, answering, until_us) do
     {first, rest} = plan.candidates
-    excluded = [Map.get(plan.sources, selector), channel.instance_id]
     routes = routes(first, rest, plan.scope, selector, until_us)
 
     plan.scope
-    |> in_order(Enum.reject(routes, &(&1.instance_id in excluded)), channel)
+    |> in_order(Enum.reject(routes, &(&1.instance_id in excluded)), answering)
     |> List.first()
   end
 
