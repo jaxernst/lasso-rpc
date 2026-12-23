@@ -674,7 +674,16 @@ defmodule Lasso.RPC.RequestRunner do
   defp failure_evidence(state, _observed, true), do: excluded(state)
 
   defp failure_evidence(%{walk: %{ctx: ctx}} = state, %{ending: ending}, false) do
-    if SignedSend.refused?(ctx, ending), do: excluded(state), else: {state, %{}}
+    if SignedSend.refused?(ctx, ending) or unanswered_read?(ctx, ending),
+      do: excluded(state),
+      else: {state, %{}}
+  end
+
+  # A read that got no JSON-RPC answer learned nothing about the call, and the provider's
+  # circuit counts the failure, which bounds what such failures cost.
+  defp unanswered_read?(ctx, ending) do
+    RequestContext.execution_safety(ctx) == :replay_safe and
+      (match?(Ending.transport_failure(), ending) or match?(Ending.invalid_response(), ending))
   end
 
   defp excluded(%{walk: %{ctx: %{request: request}}} = state),
