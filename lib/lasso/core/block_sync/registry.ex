@@ -225,6 +225,17 @@ defmodule Lasso.BlockSync.Registry do
     end
   end
 
+  @doc "A provider's stored height while its observation is within its own freshness window."
+  @spec get_fresh_height(pos_integer(), String.t()) :: {:ok, integer()} | {:error, :not_fresh}
+  def get_fresh_height(chain_id, provider_id) do
+    with {:ok, {height, timestamp, _source, metadata}} <- get_height(chain_id, provider_id),
+         true <- observation_fresh?(timestamp, metadata, nil, System.system_time(:millisecond)) do
+      {:ok, height}
+    else
+      _stale_or_unknown -> {:error, :not_fresh}
+    end
+  end
+
   @doc "Get the latest valid head fact for one upstream transport."
   @spec get_observation(pos_integer(), String.t(), :http | :ws) ::
           {:ok, HeadObservation.t()} | {:error, :not_found}

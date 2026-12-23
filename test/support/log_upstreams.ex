@@ -219,6 +219,12 @@ defmodule Lasso.Test.LogUpstreams do
           )
   end
 
+  def put_stale_height(chain, name, height) do
+    instance = Providers.Catalog.lookup_instance_id("public", chain, name)
+    at = System.system_time(:millisecond) - :timer.minutes(10)
+    :ok = Registry.put_height_at(chain, instance, height, at, :http, %{})
+  end
+
   def port(chain, name), do: :ranch.get_port({__MODULE__, chain, name})
 
   def helpers, do: labeled(&match?({Lasso.RPC.LogQuorum, _role}, &1))

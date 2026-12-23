@@ -631,7 +631,8 @@ defmodule Lasso.RPC.LogQuorum do
 
   @doc """
   What the Engine settles an accepted answer on: the block digests of an answer that matched
-  its filter, read again from its bytes, its operator and the provider's tracked head. An
+  its filter, read again from its bytes, its operator and the provider's tracked head while it
+  is fresh. An
   answer over `:log_quorum_max_bytes` carries no digests, so it reads as unreadable.
   """
   @spec facts(map(), RequestContext.t()) :: map()
@@ -648,10 +649,11 @@ defmodule Lasso.RPC.LogQuorum do
 
   def facts(_attempt, _ctx), do: %{}
 
+  # Only a fresh head for the instance that answered counts as evidence of its lag.
   defp tracked(chain_id, %Channel{instance_id: instance}) when is_binary(instance) do
-    case ChainState.provider_height(chain_id, instance) do
-      {:ok, height, _at} -> height
-      _unknown -> nil
+    case ChainState.fresh_provider_height(chain_id, instance) do
+      {:ok, height} -> height
+      _stale_or_unknown -> nil
     end
   end
 
@@ -710,7 +712,7 @@ defmodule Lasso.RPC.LogQuorum do
   defp status(:agreed), do: {:compared, nil, nil}
   defp status(:settled), do: {:settled, nil, nil}
   defp status(:other_disproven), do: {:other_disproven, nil, nil}
-  defp status({:behind, from}), do: {:compared, nil, from}
+  defp status({:behind, from}), do: {:compared, :behind, from}
   defp status({:unavailable, {:behind, from}}), do: {:not_compared, :behind, from}
   defp status({:unavailable, {:peer_refused, reason}}), do: {:not_compared, flat(reason), nil}
   defp status({:unavailable, reason}), do: {:not_compared, flat(reason), nil}

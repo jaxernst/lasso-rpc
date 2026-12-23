@@ -176,6 +176,18 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert_released(context)
     end
 
+    test "is an error when the short side's lower head is stale", %{chain: chain} = context do
+      quiet = %{background_observations: false}
+      short = rows([@from, @from + 4])
+      add_upstreams(chain, [{"a", rows(), quiet}, {"b", short, quiet}])
+      put_heights(chain, [{"a", @to + 5}])
+      put_stale_height(chain, "b", @to - 1)
+
+      assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} = meta(chain)
+      assert calls() == %{"a" => 1, "b" => 1}
+      assert_released(context)
+    end
+
     test "is settled for the peer's longer answer when the proof decides the tail",
          %{chain: chain} = context do
       block = block()
@@ -195,11 +207,43 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert_released(context)
     end
 
-    test "serves the behind lane's answer when the proof contradicts the peer's longer one",
+    test "serves the peer's longer answer as behind when the lane's header read finds no block",
+         %{chain: chain} = context do
+      block = block()
+      number = block_number()
+      behind = %{block: :absent, head: number - 1}
+      add_upstreams(chain, [{"a", [], behind}, {"b", block["logs"], fixture(block)}])
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain, block_filter())
+      assert result == block["logs"]
+      assert meta["selected_provider"]["id"] == "b"
+
+      assert %{"status" => "compared", "reason" => "behind", "not_compared_from" => ^number} =
+               meta["log_check"]["comparison"]
+
+      assert_released(context)
+    end
+
+    test "is an error when both answers are contradicted, though the lane's head is below",
          %{chain: chain} = context do
       block = block()
       number = block_number()
       behind = %{fixture(block) | head: number - 1}
+      add_upstreams(chain, [{"a", [], behind}, {"b", tl(block["logs"]), fixture(block)}])
+      put_heights(chain, [{"a", number - 1}, {"b", number + 0x100}])
+
+      assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} =
+               meta(chain, block_filter())
+
+      assert calls() == %{"a" => 1, "b" => 1}
+      assert_released(context)
+    end
+
+    test "serves the behind lane's answer when the proof contradicts the peer's longer one",
+         %{chain: chain} = context do
+      block = block()
+      number = block_number()
+      behind = %{block: :absent, head: number - 1}
       add_upstreams(chain, [{"a", [], behind}, {"b", tl(block["logs"]), fixture(block)}])
       put_heights(chain, [{"a", number - 1}, {"b", number + 0x100}])
 
@@ -217,7 +261,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
          %{chain: chain} = context do
       block = block()
       number = block_number()
-      behind = %{fixture(block) | head: number - 1}
+      behind = %{block: :absent, head: number - 1}
       add_upstreams(chain, [{"a", tl(block["logs"]), fixture(block)}, {"b", [], behind}])
       put_heights(chain, [{"a", number + 0x100}, {"b", number - 1}])
 
@@ -238,7 +282,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert %{"result" => result, "lasso_meta" => meta} = meta(chain, block_filter())
       assert result == block["logs"]
 
-      assert %{"status" => "compared", "not_compared_from" => ^number} =
+      assert %{"status" => "compared", "reason" => "behind", "not_compared_from" => ^number} =
                meta["log_check"]["comparison"]
 
       assert_released(context)

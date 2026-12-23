@@ -249,8 +249,9 @@ defmodule Lasso.RPC.LogEvidence do
   the same fetch, cache and route order as a covered answer; a fetch this starts reads both
   sides' own upstreams last. A side the evidence's block leaves out is `:contradicted` only on its own upstream's
   header, unless a header from a third upstream names another hash in time. `facts.own_source` names,
-  per side, the blocks whose evidence came from that side's own upstream, and `facts.missing` the
-  blocks that side's own upstream answered with no block, so has not reached. A by-number block
+  per side, the blocks whose evidence came from that side's own upstream, `facts.missing` the
+  blocks that side's own upstream answered with no block, so has not reached, and
+  `facts.reached` those it answered with a header. A failed read is in neither. A by-number block
   whose evidence came from a liar's sibling can leave that liar `:matched` when the other
   side's header fails; that changes the label of a settled answer, never the answer served.
   Without `verify_logs: full` every block is `:unproven` and nothing is read.
@@ -302,8 +303,8 @@ defmodule Lasso.RPC.LogEvidence do
         {side, for(n <- numbers, plan.sources[selectors[n]] == instance, do: n)}
       end)
 
-    {confirmed, missing} = confirm_sides(plan, {sides, rows}, verdicts, selectors, deadline_us)
-    {:log_proof, Map.put(confirmed, :facts, %{own_source: own, missing: missing})}
+    {confirmed, reads} = confirm_sides(plan, {sides, rows}, verdicts, selectors, deadline_us)
+    {:log_proof, Map.put(confirmed, :facts, Map.put(reads, :own_source, own))}
   rescue
     error ->
       Logger.warning("Log block proof failed: #{Exception.message(error)}")
@@ -341,7 +342,8 @@ defmodule Lasso.RPC.LogEvidence do
   defp unproven(blocks) do
     verdicts = for _block <- blocks, do: :unproven
     none = %{lane: [], peer: []}
-    {:log_proof, %{lane: verdicts, peer: verdicts, facts: %{own_source: none, missing: none}}}
+    facts = %{own_source: none, missing: none, reached: none}
+    {:log_proof, %{lane: verdicts, peer: verdicts, facts: facts}}
   end
 
   defp selector(number, :fork, _rows), do: {:number, number}
@@ -417,12 +419,16 @@ defmodule Lasso.RPC.LogEvidence do
          end}
       end)
 
-    missing =
-      Map.new(verdicts, fn {side, _by} ->
-        {side, for({{^side, n, :own}, :absent} <- outcomes, do: n) |> Enum.sort()}
-      end)
+    missing = own_reads(verdicts, outcomes, [:absent])
+    reached = own_reads(verdicts, outcomes, [:same, :other])
+    {confirmed, %{missing: missing, reached: reached}}
+  end
 
-    {confirmed, missing}
+  # Per side, the blocks whose own header read had one of `outcomes`.
+  defp own_reads(verdicts, outcomes, kinds) do
+    Map.new(verdicts, fn {side, _by} ->
+      {side, Enum.sort(for {{^side, n, :own}, outcome} <- outcomes, outcome in kinds, do: n)}
+    end)
   end
 
   defp after_header(:confirm, :same, third, _moved?) when third != :other, do: :contradicted
