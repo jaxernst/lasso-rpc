@@ -79,7 +79,7 @@ defmodule Lasso.RPC.HeadPolicy do
           max_head_age_ms: Head.max_age_ms(block_time),
           target: nil,
           minimum_height: if(is_map(floor), do: floor.height),
-          comparison: HeadEvidence.policy(chain.block_time_ms),
+          comparison: HeadEvidence.policy(ctx.chain_id, chain.block_time_ms),
           reference: nil,
           reference_height: nil,
           last_error: nil,
@@ -149,6 +149,17 @@ defmodule Lasso.RPC.HeadPolicy do
           | {:retry, Error.t(), RequestContext.t()}
           | {:error, Error.t(), RequestContext.t()}
   def accept(result, ctx, source) do
+    case admit(result, ctx, source) do
+      {:ok, _result, _ctx} = accepted ->
+        accepted
+
+      {_refusal, error, ctx} = refused ->
+        :ok = Admission.record_refusal(ctx, error)
+        refused
+    end
+  end
+
+  defp admit(result, ctx, source) do
     case Head.accept(mode(ctx.head_policy), Admission.guarded?(ctx)) do
       :check_published -> Admission.accept(result, ctx)
       {:refuse, reason} -> {:error, Admission.error(reason), ctx}

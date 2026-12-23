@@ -680,7 +680,7 @@ defmodule Lasso.RPC.RequestPipelineTest do
       instance_id = "test_half_open_#{:erlang.unique_integer([:positive])}"
       breaker_id = {instance_id, :http}
 
-      config = %{failure_threshold: 1, recovery_timeout: 100, success_threshold: 1}
+      config = %{failure_threshold: 1, recovery_timeout: 100}
       {:ok, _pid} = CircuitBreaker.start_link({breaker_id, config})
 
       # Initially closed — should admit
@@ -708,7 +708,7 @@ defmodule Lasso.RPC.RequestPipelineTest do
     test "CircuitBreaker.get_recovery_time_remaining returns time in ms when open" do
       instance_id = "test_recovery_#{:erlang.unique_integer([:positive])}"
       breaker_id = {instance_id, :http}
-      config = %{failure_threshold: 1, recovery_timeout: 5_000, success_threshold: 1}
+      config = %{failure_threshold: 1, recovery_timeout: 5_000}
 
       {:ok, _pid} = CircuitBreaker.start_link({breaker_id, config})
 

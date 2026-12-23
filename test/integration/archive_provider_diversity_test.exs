@@ -583,6 +583,8 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
   end
 
   test "a deferred sibling still passes final circuit admission after health changes" do
+    Lasso.Test.CircuitBreakerHelper.hold_open_cooldown()
+
     {chain, snapshot, plan} =
       fixture([
         {"bad-a", true, [:http, :ws]},

@@ -51,6 +51,9 @@ defmodule Lasso.Discovery.ErrorClassifier do
       ] ->
         map_core_category(core_category, code)
 
+      LassoCore.Classify.history_refusal?(code, message, Map.get(error, "data")) ->
+        {:state_unavailable, %{code: code}}
+
       code == -32_601 ->
         {:method_not_found, %{code: code}}
 

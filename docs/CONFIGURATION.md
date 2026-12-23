@@ -78,7 +78,7 @@ chains:
 | `chain_id` | integer | Yes | EIP-155 chain ID |
 | `name` | string | No | Display name (defaults to chain key) |
 | `head_policy` | string | No | `off` (default), `local` (one running instance), or `global` ([durable fleet setup](BLOCK_CONTINUITY_OPERATIONS.md)). Covers block choice, not automatic pinning of state reads. |
-| `block_time_ms` | integer | No | Average block time in milliseconds. Sets the bounded profile-head reference window and supports legacy chain-wide time alignment. |
+| `block_time_ms` | integer | No | Average block time in milliseconds. Head comparison uses it to credit observations and size the head band and reference window, and with `head_policy` on it sets the floor lifetime (2 s plus one block time). Without it, all of these use the value for the chain ID in the copy of `config/profiles/public.yml` that Lasso was built with (a `public.yml` edited or mounted later does not change it), or 12000 for a chain Lasso does not ship. In that last case a chain with at least two upstreams gets a warning, logged when the node first publishes the chain and again after its configuration changes or the node restarts. An explicit value always wins. Head-poll intervals and observation freshness read only this field, never the shipped value. See [Head freshness](ROUTING.md#head-freshness). |
 
 ### HTTP chain identity
 
@@ -96,6 +96,22 @@ completions cannot clear it. A changed or newly configured endpoint has no ident
 verdict and keeps normal admission behavior until observed. This is protection
 against observed misconfiguration, not mandatory verification before first use.
 HTTP observations do not establish the identity of a separate WebSocket URL.
+
+A provider that switches to a different chain while Lasso is running is caught
+at its next identity probe: the scheduled one every `chain_identity_interval_ms`
+(30 minutes by default), or sooner if a routed request to it times out and
+schedules one. Until then Lasso keeps routing to it, and its head is compared
+like any other. In a profile with two head-observing upstreams, a taller wrong
+chain sets the mark the other is measured against, so Lasso treats the right
+provider as behind and can send `latest` reads to the wrong chain. With three or
+more, a head more than the agreement band (at most 20 blocks) above their lower
+median cannot set the mark. A rejection stops only the provider's HTTP route and
+HTTP head polls; a WebSocket route and its `newHeads` head carry on. The harm can
+outlast the window: a client that read the wrong chain's higher `latest` may keep
+waiting for that height after the provider is rejected, until the client
+restarts. A shorter `chain_identity_interval_ms` narrows the scheduled window at
+the cost of one `eth_chainId` call per upstream per interval: 48 a day at the
+default, 288 a day at 5 minutes, plus any probes that request timeouts schedule.
 
 ### Monitoring
 
@@ -358,7 +374,7 @@ All strategies are subject to health-based tiering after initial ranking. The pi
 
 Open-circuit providers are excluded entirely. Within each tier, the strategy's ranking is preserved; load-balanced replay-safe fallback gives distinct physical instances a first pass before alternate transports, subject to the cursor's candidate bound and explicit recovered-head preference. See [load-balanced semantics](ROUTING.md#load-balanced) for limits and tradeoffs.
 
-Exception: a connection-class HTTP circuit in half-open with a free probation lease and no rate limit keeps its ordinary strategy ranking instead of being deferred behind closed circuits.
+Exception: a connection-class HTTP circuit in half-open with its lease free and no rate limit keeps its ordinary strategy ranking instead of being deferred behind closed circuits.
 
 This ensures healthy providers receive traffic first while allowing recovering providers to gradually reintegrate. See [ROUTING.md](ROUTING.md#health-based-tiering) for detailed behavior and examples.
 
@@ -560,10 +576,11 @@ Upstream HTTP responses are streamed under these limits. The byte budget initial
 
 ```elixir
 config :lasso, :circuit_breaker,
-  failure_threshold: 5,     # Aggregate failure threshold; category thresholds also apply
-  success_threshold: 2,     # Consecutive successes to close
-  recovery_timeout: 60_000  # Base ms before half-open; category/backoff rules also apply
+  failure_threshold: 5,    # Aggregate failure threshold; category thresholds also apply
+  recovery_timeout: 1_000  # Cooldown in ms before an open circuit admits one attempt
 ```
+
+`recovery_timeout` is one flat cooldown, plus up to 5% jitter. It applies after the circuit opens and again after every failed half-open attempt; it does not grow with repeated failures. A provider that stays down therefore takes about one attempt per cooldown from each breaker on each Lasso node. A rate limit never opens the circuit: until its `Retry-After` expires, the provider ranks after every provider that is not rate-limited, and it still serves when no other route remains. One successful half-open attempt closes the circuit. `success_threshold`, `category_recovery_timeouts` and `max_recovery_timeout` have no effect, and Lasso does not warn when they are set.
 
 Circuit settings take effect when provider instances start; restart Lasso after changing application configuration. YAML reload does not restart existing circuit breakers.
 

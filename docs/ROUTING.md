@@ -82,15 +82,32 @@ upstreams, a height more than the agreement band above their lower median is an
 outlier and cannot be the mark. A route's lag is the mark less its own height.
 Answers land at different moments, since an HTTP poll may take up to its 3 s
 deadline, so a route that answered before the mark is also credited with the
-whole blocks its `block_time_ms` fits between the two answers. The credit
-assumes the chain makes blocks at its configured `block_time_ms` and never
+whole blocks its block time fits between the two answers. The credit
+assumes the chain makes blocks at that block time and never
 consults measured cadence, so it is exactly as good as that setting: on a chain
 that runs faster than configured, an early answer can still look up to the
-difference behind, and the band absorbs small drift. The band is the blocks the chain produces in two seconds at its `block_time_ms`,
+difference behind, and the band absorbs small drift. The band is the blocks the chain produces in two seconds at its block time,
 from 1 to 20, the same span of time on a 250 ms chain and a 12 s chain. A route
 whose lag exceeds the band is deferred behind the others in its health tier
 until a later round measures it within the band. Client head reads and
 `newHeads` events between rounds never change a route's moving-head verdict.
+
+Head comparison takes the chain's block time from the profile's
+`block_time_ms` when it sets one, even when that value is wrong for the chain.
+Otherwise it uses the value for that chain ID in the copy of
+`config/profiles/public.yml` that Lasso was built with, and otherwise 12 s; a
+`public.yml` edited or mounted after the build does not change it. For a chain
+with neither and at least two upstreams, Lasso logs a warning naming
+`block_time_ms` when the node first publishes that profile's chain, and again
+after the chain's configuration changes or the node restarts, since on a faster chain 12 s blocks make an upstream
+polled a moment ago look behind for blocks it has. The shipped value
+applies to head comparison: the round credit, the band, the credit for a fixed
+block, the reference window and, under `head_policy`, the floor lifetime (the
+agreement window plus one block time, so 2.25 s rather than 14 s on Arbitrum
+One). Head-poll intervals, observation freshness and the head policy's maximum
+head age follow the profile's own `block_time_ms`, so a chain that leaves it
+out keeps polling every 12 s. Set `block_time_ms` to choose any of these
+values yourself.
 
 A round judges a profile's routes only when at least two of its upstreams
 answered. Two heights cannot show which one is wrong, so the higher one is the
@@ -119,7 +136,8 @@ A profile with background observations off gets no round lag, so its
 moving-head reads keep strategy order even when another profile observes the
 same upstreams, and so do unobserved and stale routes. A read at a fixed block,
 in any profile, defers a route whose fresh observation stays short of that
-block even after crediting the blocks the chain could have produced since. A
+block even after crediting the blocks the chain could have produced since, at
+twice the rate of its block time. A
 route whose round lag exceeds the band, and whose fresh observation stays more
 than the band below the height that round said it should have reached (its
 answer plus its lag), gets no such credit, so a measured laggard is deferred for
@@ -178,11 +196,27 @@ resource class (state, proofs, traces, blocks, receipts or logs), so an
 `eth_call` refusal and an `eth_getBalance` refusal at the same depth describe the
 same pruned state. Hints need a qualified request age plus fresh failure
 witnesses; head lag, empty results and zero values do not establish missing
-history. A recognized pruned-state refusal (such as geth's `missing trie node`)
-to a replay-safe state, proof or trace read of a block below the accepted head
-does not spend the read's dispatch budget, so the read can reach an archive
-behind several full nodes; the deadline and the admission cap still bound it.
-Block, receipt and log reads keep spending the budget. Span
+history. A recognized pruned-history refusal (such as geth's `missing trie node`)
+to a replay-safe state, proof, trace or log read selected by block hash, or whose
+lowest fixed block is below the qualified head, does not spend the read's dispatch
+budget, so the read can reach an archive behind several full nodes; the deadline,
+the cursor's 10-channel limit and the admission cap still bound it. An exact
+refusal, an old-block-window refusal or one of the client texts below, qualifies
+when the read's lowest block is a fixed number (a block number, or a range starting
+at one), even without a qualified head, since a wrong one costs one send and never
+a wrong answer; only a block above a qualified head is excluded. Broad wording such as `missing trie node` keeps the reference
+check, because a syncing node can say it about a recent block; without a qualified
+head such a height-based read keeps its ordinary send cap. A moving tag, `safe` and
+`finalized` included, never qualifies. For `eth_getLogs`, only a recognized execution-client
+pruned-history error or an exact old-block-window refusal earns an extra send. The
+client errors are code `4444` with geth's or reth's
+`pruned history unavailable` text, or `-32000` with Erigon's
+`old data not available due to pruning` text, matched with case against the whole
+message; a text that names the requested and earliest blocks counts only when the
+requested one is lower. The read then skips that provider's other transports, so each provider
+that refuses for history is asked at most once. An HTTP timeout leaves the
+provider's WebSocket channel eligible if the read still has send budget.
+Block and receipt reads keep spending the budget. Span
 learning uses numeric block ranges and explicit block-span failures; result-volume
 limits and mixed or ambiguous wording do not establish a span boundary.
 
@@ -400,7 +434,7 @@ Circuit breakers track provider health per transport (HTTP/WS independently):
 
 - **Closed**: Healthy. Provider is tried normally.
 - **Half-open**: Recovering. Provider is deprioritized but periodically probed for recovery.
-- **Open**: Failing. Provider is excluded from selection entirely until timeout expires.
+- **Open**: Failing. Provider is excluded from selection until its cooldown expires (one second by default); then one request at a time may try it.
 
 Circuit breakers trip based on consecutive failures and success rate thresholds. See [OBSERVABILITY.md](OBSERVABILITY.md#circuit-breaker-metrics) for metrics and configuration.
 
@@ -436,7 +470,7 @@ shares or account for provider capacity.
 
 All strategies are subject to health tiering. The strategy determines the order within each tier, but tier ordering takes precedence.
 
-Exception: a connection-class HTTP circuit in half-open with a free probation lease and no rate limit keeps its ordinary strategy ranking instead of being deferred behind closed circuits.
+Exception: a connection-class HTTP circuit in half-open with its lease free and no rate limit keeps its ordinary strategy ranking instead of being deferred behind closed circuits.
 
 | Strategy | Within-Tier Behavior | Cross-Tier Impact |
 |----------|---------------------|-------------------|

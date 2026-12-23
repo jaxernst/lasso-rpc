@@ -504,7 +504,7 @@ defmodule LassoWeb.Plugs.RequestByteBudgetTest do
       |> put_req_header("content-type", "application/json")
       |> put_content_length(byte_size(body))
 
-    assert {413, %{"errors" => %{"detail" => "Request Entity Too Large"}}} =
+    assert {413, %{"errors" => %{"detail" => "Content Too Large"}}} =
              endpoint_error_response(oversized, Plug.Parsers.RequestTooLargeError)
   end
 

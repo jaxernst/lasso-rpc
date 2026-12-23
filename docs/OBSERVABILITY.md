@@ -117,6 +117,16 @@ Set `observer_pid` to your collector process first. Telemetry handlers run
 synchronously in the emitting process: keep them short and offload blocking
 work. Detach with `:telemetry.detach("lasso-request-observer")`.
 
+A head policy emits `[:lasso, :rpc, :head_policy, :refused]` once for each
+upstream answer it refuses, and once when it refuses to choose a block at all.
+It counts refusals, not requests a client sees refused: a request that a later
+upstream answers still counts each earlier refusal. The measurement is
+`count: 1`. Metadata holds `reason` (the same string as the error's
+`data.reason`), `mode` (the chain's configured policy: `local`, `global` or
+`off`), `profile` and `chain_id`. `mode: "off"` appears while a publication
+still guards a chain whose policy is off. The event is not exported on
+`/metrics`; attach a handler to count it.
+
 The [pipeline observability module](../lib/lasso/core/request/request_pipeline/observability.ex)
 and [circuit breaker](../lib/lasso/core/support/circuit_breaker.ex) define
 additional failure, exhaustion, slow-request, and state-transition events.
@@ -195,8 +205,9 @@ when the connection owner is replaced.
 
 Protocol and authentication refusals park the connection. Code 1013 and
 capacity-marked codes 1003/1008 use the existing 60-second delay; other recoverable
-closes use the circuit-aware backoff. An oversized message remains nonretryable as an RPC but
-allows future WebSocket traffic to reconnect. Logs and telemetry use the same
+closes use the ordinary reconnect backoff, the same whether or not the circuit is
+open. An oversized message remains nonretryable as an RPC but allows future
+WebSocket traffic to reconnect. Logs and telemetry use the same
 bounded, redacted reason.
 
 ## Block freshness

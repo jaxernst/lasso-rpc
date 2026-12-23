@@ -9,6 +9,8 @@ defmodule Lasso.Harness.HeadPolicyFloorLifetimeTest do
   @fast 200
   @slow 12_000
   @floor 10_000
+  @arbitrum 42_161
+  @shipped_block_time 250
 
   test "an unexpired 200 ms floor retries a 30 s stale head" do
     check_stale_retry(@fast, 0, :immediate, 150, 30)
@@ -49,6 +51,17 @@ defmodule Lasso.Harness.HeadPolicyFloorLifetimeTest do
 
   test "an agreed rollback on a 12000 ms chain heals when the block-age window ends" do
     check_rollback(@slow)
+  end
+
+  test "an agreed rollback on Arbitrum with no block_time_ms heals at the shipped 250 ms window" do
+    check_rollback(@shipped_block_time, %{"chain_id" => @arbitrum})
+  end
+
+  test "an agreed rollback on Arbitrum with block_time_ms 250 heals at the same window" do
+    check_rollback(@shipped_block_time, %{
+      "chain_id" => @arbitrum,
+      "block_time_ms" => @shipped_block_time
+    })
   end
 
   test "a wrong 200 ms floor refuses corrected reads until its block-age window ends" do
@@ -92,8 +105,8 @@ defmodule Lasso.Harness.HeadPolicyFloorLifetimeTest do
     end)
   end
 
-  defp check_rollback(block_time) do
-    world(block_time, fn tenant, primary, fallback ->
+  defp check_rollback(block_time, chain \\ nil) do
+    world(chain || %{"block_time_ms" => block_time}, fn tenant, primary, fallback ->
       timestamp = establish(tenant, primary, @floor, now_seconds())
       fleets = [primary, fallback]
 
@@ -106,12 +119,19 @@ defmodule Lasso.Harness.HeadPolicyFloorLifetimeTest do
     end)
   end
 
-  defp world(block_time, run) do
+  defp world(block_time, run) when is_integer(block_time),
+    do: world(%{"block_time_ms" => block_time}, run)
+
+  defp world(chain, run) do
     fleets = [primary, fallback] = Enum.map(~w(primary fallback), &Fleet.start!(self(), &1))
 
     try do
-      tenant =
-        Tenant.open!(fleets, chain: %{"head_policy" => "local", "block_time_ms" => block_time})
+      if chain_id = chain["chain_id"] do
+        chain_hex = "0x" <> String.downcase(Integer.to_string(chain_id, 16))
+        for fleet <- fleets, do: Fleet.script(fleet, "eth_chainId", [], {:answer, chain_hex})
+      end
+
+      tenant = Tenant.open!(fleets, chain: Map.put(chain, "head_policy", "local"))
 
       try do
         run.(tenant, primary, fallback)

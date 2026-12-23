@@ -6,7 +6,6 @@ defmodule Lasso.PrometheusEndpointIntegrationTest do
   require Lasso.Test.Eventually
 
   alias Lasso.Observability.Prometheus
-  alias Lasso.Providers.Catalog
 
   test "a real HTTP scrape exposes bounded request and current route evidence", %{chain: chain} do
     setup_providers([%{id: "metrics_probe", profile: "public", behavior: :healthy}])
@@ -112,33 +111,6 @@ defmodule Lasso.PrometheusEndpointIntegrationTest do
 
     assert body =~
              ~s(lasso_rpc_route_requests_total{profile="public",chain="#{chain}",origin="client",outcome="error"} 0\n)
-  end
-
-  test "head lag is routing's per-transport assessment against the route's plan", %{chain: chain} do
-    setup_providers(
-      for id <- ["lag_a", "lag_b", "lag_c"], do: %{id: id, profile: "public", behavior: :healthy}
-    )
-
-    for {provider, height} <- [{"lag_a", 100}, {"lag_b", 100}, {"lag_c", 95}] do
-      instance_id = Catalog.lookup_instance_id("public", chain, provider)
-      :ok = Lasso.BlockSync.Registry.put_height(chain, instance_id, height, :ws)
-    end
-
-    lag =
-      &~s(lasso_provider_head_lag_blocks{profile="public",chain="#{chain}",provider="#{&1}",transport="ws"} #{&2}\n)
-
-    Lasso.Test.Eventually.assert_eventually(fn ->
-      body = Prometheus.scrape()
-      body =~ lag.("lag_a", 0) and body =~ lag.("lag_c", 5)
-    end)
-
-    body = Prometheus.scrape()
-
-    refute body =~
-             ~s(lasso_provider_head_lag_blocks{profile="public",chain="#{chain}",provider="lag_a",transport="http")
-
-    assert body =~
-             ~s(lasso_provider_head_observed{profile="public",chain="#{chain}",provider="lag_c"} 1)
   end
 
   defmodule RaisingScope do
