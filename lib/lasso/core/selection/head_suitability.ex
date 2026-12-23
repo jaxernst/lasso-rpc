@@ -6,7 +6,14 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
   A selection phase captures its evidence once from the scope's head snapshot,
   which carries every scope transport's latest observation and is refreshed when
   observations are written: the observations, the round lags for a moving head,
-  the band and the chain's cadence. `assess/2` is pure over that capture:
+  the band and the chain's cadence. `assess/2` is pure over that capture.
+
+  A route is judged by its own fresh observation, or else by its instance's
+  fresh observation from the other transport, so a WebSocket route whose feed
+  went quiet or never ran takes the evidence its HTTP polls keep. Stale
+  observations are never borrowed. For a fixed request height, a route whose own
+  observation of any age reached the height borrows nothing and stays
+  `:unknown`. The verdict is:
 
   - `:against` needs a fresh observation at the qualified reference height
     with a different block hash, or:
@@ -14,7 +21,7 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
     judges a route. A round with at least two of the scope's head-observing
     upstreams measures each one's lag behind the round's mark, and both of an
     upstream's routes take the lag its upstream last measured. A lag counts
-    while it was measured no longer ago than the route's own observation
+    while it was measured no longer ago than the judged observation's
     freshness window: above the band it is `:against`, otherwise `:supports`.
     Routes no round measured, such as routes whose profile turns background
     observations off, are `:unknown`. Passive observations never change a
@@ -370,14 +377,30 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
 
   @doc "The verdict and its reason for one route under the captured evidence."
   @spec assess(t(), route()) :: {verdict(), reason()}
-  def assess(%__MODULE__{} = capture, route) do
-    case Map.fetch(capture.evidence, route) do
-      {:ok, %{fresh?: true, branch_conflict?: true}} -> {:against, :branch_conflict}
-      {:ok, %{fresh?: true} = observation} -> judge(capture, observation)
-      {:ok, _stale} -> {:unknown, :observation_stale}
-      :error -> {:unknown, :no_observation}
+  def assess(%__MODULE__{evidence: evidence} = capture, route) do
+    case judged_observation(capture, route) do
+      %{branch_conflict?: true} -> {:against, :branch_conflict}
+      nil when is_map_key(evidence, route) -> {:unknown, :observation_stale}
+      nil -> {:unknown, :no_observation}
+      observation -> judge(capture, observation)
     end
   end
+
+  @doc "The fresh observation a route is judged by, or nil when it has none to use."
+  @spec judged_observation(t(), route()) :: evidence() | nil
+  def judged_observation(%__MODULE__{evidence: evidence} = capture, {instance, transport} = route) do
+    case {Map.get(evidence, route), capture.requirement} do
+      {%{fresh?: true} = own, _requirement} -> own
+      {%{height: observed}, {:request_height, height}} when observed >= height -> nil
+      _missing_or_stale -> fresh(Map.get(evidence, {instance, sibling(transport)}))
+    end
+  end
+
+  defp fresh(%{fresh?: true} = observation), do: observation
+  defp fresh(_missing_or_stale), do: nil
+
+  defp sibling(:http), do: :ws
+  defp sibling(:ws), do: :http
 
   defp judge(%__MODULE__{requirement: :at_head, band: band}, observation) do
     case observation.round_lag do
