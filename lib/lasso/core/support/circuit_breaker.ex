@@ -196,6 +196,19 @@ defmodule Lasso.Core.Support.CircuitBreaker do
     end
   end
 
+  @doc """
+  Admits a request only through a circuit its published snapshot shows closed and healthy,
+  without asking the breaker process, for a send that must never wait on a busy breaker.
+  """
+  @spec admit_published_closed(breaker_id(), integer()) ::
+          {:ok, AdmissionReceipt.t()} | {:error, rejection_reason()}
+  def admit_published_closed(id, deadline_us) when is_integer(deadline_us) do
+    case Admission.check(id, deadline_us) do
+      {:exceptional, _snapshot} -> {:error, :half_open_busy}
+      result -> result
+    end
+  end
+
   # The published snapshot can trail a success report already queued at the breaker, so the
   # breaker answers from its current state.
   defp ask_closed(snapshot, deadline_us) do

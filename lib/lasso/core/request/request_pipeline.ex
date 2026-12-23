@@ -952,14 +952,20 @@ defmodule Lasso.RPC.RequestPipeline do
     {:error, :unidentified}
   end
 
-  @doc "Admits a quorum peer's channel: its parameters, then a closed circuit only."
+  @doc """
+  Admits a quorum peer's channel: its parameters, then a circuit its published state shows
+  closed, never waiting on its breaker.
+  """
   def admit_peer(%{ctx: ctx, channel: %Channel{instance_id: instance_id} = channel} = walk)
       when is_binary(instance_id) do
     %{"method" => method, "params" => params} = ctx.rpc_request
 
     with {:params, :ok} <- {:params, AdapterFilter.validate_params(channel, method, params)},
          {:ok, receipt} <-
-           CircuitBreaker.admit_closed(breaker_id(channel), RequestContext.deadline_us(ctx)) do
+           CircuitBreaker.admit_published_closed(
+             breaker_id(channel),
+             RequestContext.deadline_us(ctx)
+           ) do
       {:ok, %{walk | receipt: receipt}}
     else
       {:params, {:error, reason}} -> {:rejected, reason}

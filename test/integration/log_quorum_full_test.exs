@@ -10,6 +10,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
   import Lasso.Test.LogUpstreams
 
   alias Lasso.Core.Transport.UpstreamAdmission
+  alias Lasso.Test.CircuitBreakerHelper
 
   @moduletag :integration
 
@@ -569,6 +570,34 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     assert %{"a" => 8} = calls = calls()
     assert Map.get(calls, "b", 0) <= 2
     assert_released(context, :any)
+  end
+
+  test "a candidate peer whose breaker is busy never delays the lane", %{chain: chain} do
+    timeouts = Application.get_env(:lasso, :method_timeouts)
+    on_exit(fn -> restore(:method_timeouts, timeouts) end)
+    Application.put_env(:lasso, :method_timeouts, %{"eth_getLogs" => 2_000})
+    CircuitBreakerHelper.put_cooldown(50)
+    quiet = %{background_observations: false}
+    add_upstreams(chain, [{"a", rows(), quiet}, {"b", rows(), quiet}])
+
+    breaker = {Lasso.Providers.Catalog.lookup_instance_id("public", chain, "b"), :http}
+    CircuitBreakerHelper.force_open(breaker)
+    CircuitBreakerHelper.assert_circuit_breaker_state(breaker, :half_open)
+    [{pid, _}] = Registry.lookup(Lasso.Registry, {:circuit_breaker, "#{elem(breaker, 0)}:http"})
+    :sys.suspend(pid)
+    on_exit(fn -> if Process.alive?(pid), do: :sys.resume(pid) end)
+
+    {elapsed_us, reply} = :timer.tc(fn -> meta(chain) end)
+    :sys.resume(pid)
+
+    assert %{"result" => result, "lasso_meta" => meta} = reply
+    assert result == rows()
+    assert elapsed_us < 1_000_000
+
+    assert %{"status" => "not_compared", "reason" => "peer_circuit"} =
+             meta["log_check"]["comparison"]
+
+    assert calls() == %{"a" => 1}
   end
 
   describe "the lane" do
