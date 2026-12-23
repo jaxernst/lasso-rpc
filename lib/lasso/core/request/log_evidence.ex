@@ -248,9 +248,9 @@ defmodule Lasso.RPC.LogEvidence do
   Each side's verdict on the named blocks of two wide `eth_getLogs` answers to `criteria`, in
   the blocks' order, read by `deadline_us` (monotonic microseconds). A block is fetched by the
   hash a side's rows all name, or by number for a fork or when no side names one hash, through
-  the same fetch, cache and route order as a covered answer, with both sides' own upstreams read
-  last. A side the evidence's block leaves out is `:contradicted` only on its own upstream's
-  header, unless a header from a third upstream names another hash. `facts.own_source` names,
+  the same fetch, cache and route order as a covered answer; a fetch this starts reads both
+  sides' own upstreams last. A side the evidence's block leaves out is `:contradicted` only on its own upstream's
+  header, unless a header from a third upstream names another hash in time. `facts.own_source` names,
   per side, the blocks whose evidence came from that side's own upstream. A by-number block
   whose evidence came from a liar's sibling can leave that liar `:matched` when the other
   side's header fails; that changes the label of a settled answer, never the answer served.
@@ -377,12 +377,13 @@ defmodule Lasso.RPC.LogEvidence do
   defp confirm_sides(plan, {sides, rows}, verdicts, selectors, until_us) do
     reads =
       for {side, by} <- verdicts,
+          List.keymember?(by, :confirm, 1),
+          names_blocks?(plan, elem(sides[side], 0)),
           {n, :confirm} <- by,
           {kind, %{hash: hash}} when kind in [:verified, :ruled_out] <- [
             plan.results[selectors[n]]
           ],
           {channel, _raw} <- [sides[side]],
-          usable?(channel, ["eth_getBlockByNumber"]),
           until_us > now_us(),
           third <- [third_route(plan, {sides, rows}, {side, n, selectors[n]}, hash, until_us)],
           {role, route} <- [own: channel, third: third],

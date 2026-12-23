@@ -102,12 +102,12 @@ defmodule Lasso.Core.Transport.LogBlocks do
   @doc """
   The rows of a raw `eth_getLogs` reply that fall in the named blocks, by block number, in
   arrival order. One pass reads the reply and drops every other row as soon as it is read, so
-  only rows in those blocks are ever kept. A row that repeats a key or spells a log field in
-  another case makes its block `:unreadable`, since clients read it differently; a row whose
-  `blockNumber` cannot be read makes the whole reply `:unreadable`, since its block is unknown.
+  only rows in those blocks are ever kept. A row whose `blockNumber` cannot be read makes the
+  whole reply `:unreadable`, and so does one that repeats a key or spells a log field in another
+  case, since clients differ on which block and values it holds.
   """
   @spec rows(iodata(), [non_neg_integer()]) ::
-          %{optional(non_neg_integer()) => [map()] | :unreadable} | :unreadable
+          %{optional(non_neg_integer()) => [map()]} | :unreadable
   def rows(raw, numbers) do
     named = :maps.from_list(:lists.map(&{&1, true}, numbers))
     decoders = %{array_push: &named_row(&1, &2, named), object_finish: &object/2}
@@ -120,8 +120,8 @@ defmodule Lasso.Core.Transport.LogBlocks do
     _undecodable -> :unreadable
   end
 
-  # Only the reply's `result` and a log's own keys are kept, so an unknown field, however
-  # deep, holds no memory.
+  # Only the reply's `result` and a log's own keys are kept, so an unknown field holds no memory
+  # once its object is read.
   defp object(pairs, outer) do
     object = :maps.from_list(pairs)
     spelled? = :lists.all(&(LassoCore.LogFilter.alias_of(&1) == nil), :maps.keys(object))
@@ -129,6 +129,8 @@ defmodule Lasso.Core.Transport.LogBlocks do
     kept = :maps.with(@kept, object)
     {if(readable?, do: kept, else: Map.put(kept, :unreadable, true)), outer}
   end
+
+  defp named_row(%{unreadable: true}, acc, _named), do: [:unreadable | acc]
 
   defp named_row(%{} = row, acc, named) do
     case quantity(Map.get(row, "blockNumber")) do
@@ -141,15 +143,9 @@ defmodule Lasso.Core.Transport.LogBlocks do
   defp named_row(value, acc, _named), do: [value | acc]
 
   defp by_block(result) do
-    if :lists.all(&match?({_number, _row}, &1), result) do
-      result
-      |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
-      |> Map.new(fn {number, rows} ->
-        {number, if(Enum.any?(rows, &is_map_key(&1, :unreadable)), do: :unreadable, else: rows)}
-      end)
-    else
-      :unreadable
-    end
+    if :lists.all(&match?({_number, _row}, &1), result),
+      do: Enum.group_by(result, &elem(&1, 0), &elem(&1, 1)),
+      else: :unreadable
   end
 
   defp close(closed, nil), do: closed
