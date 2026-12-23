@@ -176,6 +176,8 @@ defmodule Lasso.RPC.AttemptProjection do
   defp record_rest(%{kind: :rate_limit} = delta, identity, workload, generation, physical_id)
        when workload != :unknown do
     if identity.route_generation <= generation do
+      InstanceState.note_refusal(identity.profile, identity.chain_id)
+
       rest_ms =
         InstanceState.record_refusal(
           physical_id,

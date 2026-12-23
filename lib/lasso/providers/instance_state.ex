@@ -377,6 +377,22 @@ defmodule Lasso.Providers.InstanceState do
     end
   end
 
+  @doc "Notes that an upstream of a profile's chain refused for capacity."
+  @spec note_refusal(String.t(), pos_integer()) :: true
+  def note_refusal(profile, chain_id) do
+    now_ms = System.monotonic_time(:millisecond)
+    :ets.insert(:lasso_instance_state, {{:refused_at, profile, chain_id}, now_ms})
+  end
+
+  @doc "Whether an upstream of a profile's chain refused for capacity in the last `window_ms`."
+  @spec refused_within?(String.t(), pos_integer(), pos_integer()) :: boolean()
+  def refused_within?(profile, chain_id, window_ms) do
+    case safe_lookup({:refused_at, profile, chain_id}) do
+      [{_, at_ms}] -> System.monotonic_time(:millisecond) - at_ms < window_ms
+      [] -> false
+    end
+  end
+
   @doc "Ends a rest when the transport answers a client read sent after the rest began."
   @spec end_rest(String.t(), :http | :ws, number()) :: boolean()
   def end_rest(instance_id, transport, sent_ms) do
