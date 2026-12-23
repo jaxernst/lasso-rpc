@@ -28,3 +28,13 @@
 {'quota_exhausted?',[<<"You've reached the usage limit for your current plan.">>],{ok,true}}.
 {'quota_exhausted?',[<<"project ID request rate exceeded">>],{ok,false}}.
 {'quota_exhausted?',[<<"You reached Public endpoint rate limit, please upgrade to paid plan">>],{ok,false}}.
+{'quota_exhausted?',[<<"Rate limit exceeded: per-second request quota">>],{ok,false}}.
+{'quota_exhausted?',[<<"You have exceeded your credits per second limit">>],{ok,false}}.
+%% A refusal about one request's size or span is never a spent allowance, even when it names a
+%% quota, credits or a plan.
+{'quota_exhausted?',[<<"query returned too many results; exceeds quota for your current plan">>],{ok,false}}.
+{'quota_exhausted?',[<<"Request exceeds the compute credits allowed for a single request">>],{ok,false}}.
+{'quota_exhausted?',[<<"exceeded maximum block range for your monthly plan">>],{ok,false}}.
+{baseline,[-32000,<<"query returned too many results; exceeds quota for your current plan">>,
+           <<"query returned too many results; exceeds quota for your current plan">>,nil,200],
+          {ok,{capability_violation,message_pattern,result_volume}}}.

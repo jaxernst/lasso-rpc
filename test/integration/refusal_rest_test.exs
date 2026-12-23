@@ -26,6 +26,9 @@ defmodule Lasso.RefusalRestTest do
           send(opts[:observer], {:called, name, chain, System.monotonic_time(:millisecond)})
           answer(conn, request, name, Agent.get(opts[:modes], &Map.get(&1, name, :ok)))
 
+        "eth_getLogs" ->
+          answer(conn, request, name, Agent.get(opts[:modes], &Map.get(&1, {name, :logs}, :head)))
+
         "eth_blockNumber" ->
           send(opts[:observer], {:head, name, chain})
           answer(conn, request, name, Agent.get(opts[:modes], &Map.get(&1, {name, :head}, :head)))
@@ -49,13 +52,14 @@ defmodule Lasso.RefusalRestTest do
       answer(conn, request, name, mode)
     end
 
-    defp answer(conn, request, _name, {:spent_wait, seconds}) do
+    defp answer(conn, request, _name, {:wait_saying, status, seconds, message}) do
       conn
       |> put_resp_header("retry-after", seconds)
-      |> reply(429, request, %{
-        error: %{code: 429, message: "Monthly capacity limit exceeded. Upgrade your plan."}
-      })
+      |> reply(status, request, %{error: %{code: 429, message: message}})
     end
+
+    defp answer(conn, request, _name, {:error_in_200, code, message}),
+      do: reply(conn, 200, request, %{error: %{code: code, message: message}})
 
     defp answer(conn, request, _name, {:header_wait, seconds}) do
       conn
@@ -66,6 +70,16 @@ defmodule Lasso.RefusalRestTest do
     defp answer(conn, request, _name, {:body_wait, seconds}) do
       reply(conn, 200, request, %{
         error: %{code: -32_005, message: "Too many requests", data: %{retry_after: seconds}}
+      })
+    end
+
+    defp answer(conn, request, _name, {:body_wait_ms, milliseconds}) do
+      reply(conn, 200, request, %{
+        error: %{
+          code: -32_005,
+          message: "Too many requests",
+          data: %{retry_after_ms: milliseconds}
+        }
       })
     end
 
@@ -218,11 +232,80 @@ defmodule Lasso.RefusalRestTest do
 
   describe "a refusal that keeps stating a one-second wait" do
     test "for a used-up month rests 1, 1, 1, 2 and 4 seconds, and one answer resets it", ctx do
-      assert_stated_wait_doubles(ctx, {:spent_wait, "1"})
+      assert_stated_wait_doubles(
+        ctx,
+        {:wait_saying, 429, "1", "Monthly capacity limit exceeded. Upgrade your plan."}
+      )
     end
 
     test "for a busy second rests a bit longer each time, and one answer resets it", ctx do
       assert_stated_wait_doubles(ctx, {:header_wait, "1"})
+    end
+  end
+
+  describe "a stated wait of zero" do
+    test "is no stated wait", ctx do
+      chain = chain(ctx.base, ["first", "second"])
+      set(ctx.modes, "first", {:body_wait_ms, 0})
+      for _ <- 1..20, do: assert(answered_by(chain) == "second")
+      assert [_] = drain(chain, "first")
+    end
+  end
+
+  describe "a per-second limit worded as a quota" do
+    test "rests for its stated wait, not an hour", ctx do
+      chain = chain(ctx.base, ["first", "second"])
+      message = "Rate limit exceeded: per-second request quota"
+      set(ctx.modes, "first", {:wait_saying, 429, "1", message})
+      assert answered_by(chain) == "second"
+      set(ctx.modes, "first", :ok)
+      Process.sleep(1_500)
+      assert answered_by(chain) == "first"
+    end
+  end
+
+  describe "a refusal about one request's size" do
+    test "does not rest the provider, even when it names a quota and a plan", ctx do
+      for message <- [
+            "query returned too many results; exceeds quota for your current plan",
+            "Request exceeds the compute credits allowed for a single request",
+            "exceeded maximum block range for your monthly plan"
+          ] do
+        chain = chain(ctx.base, ["first", "second"])
+        set(ctx.modes, {"first", :logs}, {:error_in_200, -32_000, message})
+        assert %{"result" => _} = logs(chain)
+        Process.sleep(1_000)
+        assert answered_by(chain) == "first", message
+      end
+    end
+  end
+
+  describe "a refusal on a balanced route" do
+    test "spreads reads evenly over the quick providers for 10 s, then favours the quickest",
+         ctx do
+      chain = chain(ctx.base, ["first", "second", "third"])
+      set(ctx.modes, "first", {:slow, 5, :ok})
+      set(ctx.modes, "second", {:slow, 15, :ok})
+      set(ctx.modes, "third", {:slow, 150, :ok})
+      for _ <- 1..60, do: answered_by(chain, "balanced-fast")
+
+      before = shares(chain, 100)
+      assert before["first"] > 0.6, inspect(before)
+
+      set(ctx.modes, "first", :busy)
+      refused_at = refuse_once(chain)
+      set(ctx.modes, "first", {:slow, 5, :ok})
+      Process.sleep(300)
+
+      spread = shares(chain, 100)
+      assert System.monotonic_time(:millisecond) - refused_at < 9_000
+      assert spread["first"] > 0.3 and spread["first"] < 0.7, inspect(spread)
+      assert spread["second"] > 0.3 and spread["second"] < 0.7, inspect(spread)
+      assert spread["third"] < 0.05, inspect(spread)
+
+      Process.sleep(max(0, refused_at + 10_500 - System.monotonic_time(:millisecond)))
+      afterwards = shares(chain, 100)
+      assert afterwards["first"] > 0.6, inspect(afterwards)
     end
   end
 
@@ -399,6 +482,27 @@ defmodule Lasso.RefusalRestTest do
     assert answered_by(chain) == "first"
   end
 
+  defp shares(chain, reads) do
+    counts = Enum.frequencies(for _ <- 1..reads, do: answered_by(chain, "balanced-fast"))
+    Map.new(["first", "second", "third"], &{&1, Map.get(counts, &1, 0) / reads})
+  end
+
+  defp refuse_once(chain) do
+    drain(chain, "first")
+
+    Enum.find_value(1..50, fn _ ->
+      answered_by(chain, "balanced-fast")
+
+      receive do
+        {:called, "first", _chain, at} -> at
+      after
+        0 -> nil
+      end
+    end) || flunk("the first provider was never asked")
+  after
+    drain(chain, "first")
+  end
+
   defp eventually_answered_by(chain, name, within_ms) do
     stop = System.monotonic_time(:millisecond) + within_ms
 
@@ -429,30 +533,33 @@ defmodule Lasso.RefusalRestTest do
     end
   end
 
-  defp answered_by(chain) do
-    port = LassoWeb.Endpoint.config(:http)[:port]
+  defp logs(chain),
+    do: call(chain, "priority", "eth_getLogs", [%{fromBlock: "0x1", toBlock: "0x2"}])
 
-    request = %{
-      jsonrpc: "2.0",
-      id: 42,
-      method: "eth_getBalance",
-      params: ["0x0000000000000000000000000000000000000001", "latest"]
-    }
+  defp answered_by(chain, strategy \\ "priority") do
+    params = ["0x0000000000000000000000000000000000000001", "latest"]
 
-    {:ok, response} =
-      Finch.build(
-        :post,
-        "http://127.0.0.1:#{port}/rpc/priority/#{chain}",
-        [{"content-type", "application/json"}],
-        Jason.encode!(request)
-      )
-      |> Finch.request(Lasso.Finch)
-
-    case Jason.decode!(response.body) do
+    case call(chain, strategy, "eth_getBalance", params) do
       %{"result" => "0x1"} -> "first"
       %{"result" => "0x2"} -> "second"
       %{"result" => "0x3"} -> "third"
       other -> other
     end
+  end
+
+  defp call(chain, strategy, method, params) do
+    port = LassoWeb.Endpoint.config(:http)[:port]
+    request = %{jsonrpc: "2.0", id: 42, method: method, params: params}
+
+    {:ok, response} =
+      Finch.build(
+        :post,
+        "http://127.0.0.1:#{port}/rpc/#{strategy}/#{chain}",
+        [{"content-type", "application/json"}],
+        Jason.encode!(request)
+      )
+      |> Finch.request(Lasso.Finch)
+
+    Jason.decode!(response.body)
   end
 end
