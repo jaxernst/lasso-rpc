@@ -476,31 +476,32 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp failure_evidence(state, _observed, true), do: excluded(state)
 
-  defp failure_evidence(%{walk: %{ctx: ctx}} = state, %{ending: ending}, false) do
-    if SignedSend.refused?(ctx, ending) or trial_free?(state, ctx, ending),
+  defp failure_evidence(%{walk: %{ctx: ctx}} = state, %{ending: ending} = observed, false) do
+    if SignedSend.refused?(ctx, ending) or trial_free?(state, ctx, ending) or
+         trial_health_free?(ctx, observed),
       do: excluded(state),
       else: {state, %{}}
   end
 
   defp trial_free?(state, ctx, ending) do
     if RequestContext.execution_safety(ctx) == :replay_safe,
-      do: trial_free?(System.get_env("LASSO_TRIES_RULE", "A"), state, ending),
+      do: trial_rule_free?(System.get_env("LASSO_TRIES_RULE", "A"), state, ending),
       else: false
   end
 
-  defp trial_free?(rule, _state, Ending.response(error_category: {:some, :quota}))
+  defp trial_rule_free?(rule, _state, Ending.response(error_category: {:some, :quota}))
        when rule in ["B", "D"],
        do: true
 
-  defp trial_free?("F", state, Ending.response(error_category: {:some, :quota})) do
+  defp trial_rule_free?("F", state, Ending.response(error_category: {:some, :quota})) do
     %{instance_id: instance, transport: transport} = state.walk.channel
     not MapSet.member?(state.trial_resting, {instance, transport})
   end
 
-  defp trial_free?("D", _state, Ending.transport_failure(dispatch_certainty: :not_dispatched)),
+  defp trial_rule_free?("D", _state, Ending.transport_failure(dispatch_certainty: :not_dispatched)),
     do: true
 
-  defp trial_free?("D", state, ending) do
+  defp trial_rule_free?("D", state, ending) do
     if trial_server_failure?(ending) do
       extras = Process.get(:trial_server_extras, %{})
       key = state.walk.ctx.request_id
@@ -512,7 +513,16 @@ defmodule Lasso.RPC.RequestRunner do
     end
   end
 
-  defp trial_free?(_rule, _state, _ending), do: false
+  defp trial_rule_free?(_rule, _state, _ending), do: false
+
+  defp trial_health_free?(ctx, observed) do
+    {category, _code} = Request.attempt_error_summary(observed.error)
+
+    System.get_env("LASSO_TRIES_RULE", "A") == "G" and
+      RequestContext.execution_safety(ctx) == :replay_safe and
+      category != :timeout and Classify.provider_health_failure?(category) and
+      not match?(Ending.deadline(), observed.ending)
+  end
 
   defp trial_resting do
     now_ms = System.monotonic_time(:millisecond)
