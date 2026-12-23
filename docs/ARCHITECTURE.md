@@ -838,8 +838,9 @@ remaining wait. A different verified hash at that height records `sources_disagr
 confirming header arrives, the match stays `same_source`. The headers for both blocks of a
 range are read at once, and a route whose reads failed in the last five minutes is not asked,
 since every such match would wait on it. The basis records which instance the evidence is
-credited to, not every one that agreed with it. Pins and exclusions scope only the fetches a
-request starts: a pinned request can join a fetch that another of its profile's routes started.
+credited to, not every one that agreed with it. A request pinned to a provider, or excluding
+providers, never joins another request's fetch: it starts its own, which reads only within its
+scope.
 
 An accepted answer waits for missing evidence at most 500 ms per request, and never closer
 than 50 ms to the request deadline. A bloom that rules the filter out proves an empty answer
@@ -889,7 +890,12 @@ behind and answers `[]` is replaced when an honest one is available. A held `sou
 answer is the exception: upstreams name different blocks at one height and none of the others
 settled it, so the caller gets the retryable `-32000 Upstreams disagree about this block, retry`
 instead, its Outcome carries `log_dispute: true`, and `[:lasso, :rpc, :log_evidence, :dispute]`
-counts it. `LassoCore.LogEvidence.on_dispute/0` holds that choice; `:serve_marked` serves the
+counts it. When an alternate's confirming header names the same hash as the held answer's, and
+the two came from instances other than the evidence's source, the source is outvoted: the held
+answer is served unverified as `sources_disagree`, and the source is marked failed for five
+minutes, so later fetches read the others first. Agreement decides only that the answer is
+served, never that it is verified; three different hashes, or one against one, still get the
+error. `LassoCore.LogEvidence.on_dispute/0` holds that choice; `:serve_marked` serves the
 answer unverified as for any other hold. A check that could not finish never becomes this error.
 If the caller has gone, the runner releases the answer. Outside a hold, late, failed or unreadable evidence, a crash, or a full
 node leaves the answer's bytes unchanged and unverified. A matched answer skips missing-block
