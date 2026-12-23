@@ -19,6 +19,11 @@ defmodule Lasso.SubscriptionReconnectTest do
     reconnect(context, :sole)
   end
 
+  @tag timeout: 45_000
+  test "sole upstream asking to slow down after a stable connection keeps the client", context do
+    reconnect(context, :stable_slow_down)
+  end
+
   test "a route lost during replay can return without replaying delivered heads", context do
     reconnect(context, :repair_returning)
   end
@@ -42,7 +47,7 @@ defmodule Lasso.SubscriptionReconnectTest do
     a = Fleet.start!(self(), "reconnect-a-#{chain}")
 
     fleets =
-      if scenario in [:sole, :repair_returning],
+      if scenario in [:sole, :stable_slow_down, :repair_returning],
         do: [a],
         else: [a, Fleet.start!(self(), "reconnect-b-#{chain}")]
 
@@ -141,6 +146,9 @@ defmodule Lasso.SubscriptionReconnectTest do
       Fleet.notify(source, header(100))
       assert_head!(wire, subscription, 100)
 
+      # The socket passes its 5-second stability mark, so a slow-down close reconnects at once.
+      if scenario == :stable_slow_down, do: Process.sleep(5_500)
+
       for fleet <- fleets, do: Fleet.script(fleet, "fixture_upgrade", [], {:hold, :reconnect})
       # Break only the upstream socket; HTTP remains available for canonical replay.
       started = System.monotonic_time(:millisecond)
@@ -165,7 +173,7 @@ defmodule Lasso.SubscriptionReconnectTest do
         assert_receive {:fleet, ^a_pid, %{action: {:hold, :repair}}}, 5_000
       end
 
-      if scenario not in [:sole, :repair_returning] do
+      if scenario not in [:sole, :stable_slow_down, :repair_returning] do
         b_pid = b.pid
         assert_receive {:fleet, ^b_pid, %{request: %{"method" => "fixture_connected"}}}, 5_000
         Fleet.script(b, "eth_subscribe", [{:hold, :proposal}])
@@ -181,7 +189,12 @@ defmodule Lasso.SubscriptionReconnectTest do
                         %{request: %{"method" => "fixture_upgrade"}, action: {:hold, :reconnect}}},
                        5_000
       else
-        send(source.connection, :fixture_disconnect)
+        close =
+          if scenario == :stable_slow_down,
+            do: {:fixture_disconnect, 4008, "Too many connections"},
+            else: :fixture_disconnect
+
+        send(source.connection, close)
       end
 
       assert_receive {:fleet, ^a_pid,
