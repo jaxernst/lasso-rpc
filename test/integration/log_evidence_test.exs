@@ -2417,7 +2417,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
       lane = other_block()["logs"] ++ all_logs()
 
       assert {%{peer: [:unproven, :unproven]}, ms} = prove(chain, both, 150, lane)
-      assert ms >= 150
+      # Each wait rounds down to whole milliseconds, so it can end just before the deadline.
+      assert ms >= 140
       refute_receive {:read, "eth_getBlockByNumber"}, 150
     end
 
