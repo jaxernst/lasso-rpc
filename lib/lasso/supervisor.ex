@@ -86,13 +86,15 @@ defmodule Lasso.Supervisor do
     Lasso.Core.Streaming.Ingress.create_tables!()
   end
 
-  # Mint verifies upstream TLS against this store, which OTP reads once and keeps.
+  # Mint verifies upstream TLS against this store. OTP keeps a store that loads; after a failed
+  # load, every new connection tries the operating system paths again.
   defp check_trust_store! do
     failure =
       try do
-        if :public_key.cacerts_get() == [], do: "it holds no certificates"
+        _roots = :public_key.cacerts_get()
+        nil
       rescue
-        error -> Exception.message(error)
+        error -> trust_store_failure(error)
       end
 
     case {failure, Application.get_env(:public_key, :cacerts_path)} do
@@ -111,6 +113,12 @@ defmodule Lasso.Supervisor do
               "public_key cacerts_path #{path} gives no usable root certificates: #{failure}"
     end
   end
+
+  # OTP 28 raises a function clause error while describing `no_cacerts_found`.
+  defp trust_store_failure(%FunctionClauseError{module: :pubkey_os_cacerts}),
+    do: "no root certificates found"
+
+  defp trust_store_failure(error), do: Exception.message(error)
 
   defp engine_children do
     [

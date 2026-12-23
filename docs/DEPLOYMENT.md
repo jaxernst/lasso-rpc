@@ -419,13 +419,13 @@ Lasso closes an idle HTTP connection after 65 seconds. Where your proxy allows i
 
 HTTPS and WSS upstreams are verified against the operating system's root store, as OTP's `:public_key.cacerts_get/0` loads it, with the hostname checked. That includes every root an administrator added to the store, such as a company's traffic-inspection root. On Linux OTP reads the first bundle it finds, `/etc/ssl/certs/ca-certificates.crt` on Debian and in the Lasso image; on macOS it reads the system root and System keychains. On macOS that is every certificate in those keychains, whatever their trust settings.
 
-Lasso reads the store once when it starts, before any upstream connects, and OTP keeps it until the node stops:
+Lasso reads the store when it starts, before any upstream connects. OTP keeps a store that loads until the node stops:
 
 - The store loads: upstream connections are verified against it.
 - The store is empty or unreadable and `cacerts_path` is set: Lasso refuses to start and names the path and the reason.
-- The store is empty or unreadable and `cacerts_path` is not set: Lasso starts and logs one warning. Upstream connections are then verified against Mint's fallback, the castore root bundle. Install the system's root certificates, for example the `ca-certificates` package, to use the operating system's store.
+- The store is empty or unreadable and `cacerts_path` is not set: Lasso starts and logs one warning. Upstream connections are then verified against Mint's fallback, the castore root bundle. OTP keeps no failed load, so every new connection tries the operating system's paths again. Once the system's root certificates are installed, for example with the `ca-certificates` package, new connections use the operating system's store without a restart and without a log line. Connections already open keep the roots they were verified against.
 
-No connection is made unverified. Lasso has no setting that narrows the list. To trust fewer roots, give the node a smaller bundle at the operating system's path, or point OTP at one with `ERL_FLAGS="-public_key cacerts_path '\"/path/to/roots.pem\"'"`. A store change takes effect when the node restarts.
+No connection is made unverified. Lasso has no setting that narrows the list. To trust fewer roots, give the node a smaller bundle at the operating system's path, or point OTP at one with `ERL_FLAGS="-public_key cacerts_path '\"/path/to/roots.pem\"'"`. A change to a store that loaded takes effect when the node restarts.
 
 ### Reverse proxy examples
 

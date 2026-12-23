@@ -152,11 +152,29 @@ defmodule Lasso.Harness.UpstreamTlsTrustTest do
     refute_received :upstream
   end
 
+  test "a WSS upstream with a certificate for another hostname is refused", %{tmp_dir: tmp_dir} do
+    root = root("websocket hostname root")
+    trust([root.cert], tmp_dir)
+
+    assert {:error, {:network_error, %Mint.TransportError{reason: {:tls_alert, {_, message}}}}} =
+             connect_websocket(serve(leaf(root, name: "elsewhere.invalid")))
+
+    # The alert name varies across OTP releases; the hostname check is the contract.
+    assert to_string(message) =~ "hostname_check_failed"
+    refute_received :upstream
+  end
+
   test "a cacerts_path that gives no roots stops Lasso from starting", %{tmp_dir: tmp_dir} do
     empty = Path.join(tmp_dir, "empty.pem")
     File.write!(empty, "")
+    directory = Path.join(tmp_dir, "no-pem")
+    File.mkdir_p!(directory)
 
-    for path <- [empty, Path.join(tmp_dir, "missing.pem")] do
+    for {path, reason} <- [
+          {empty, ""},
+          {Path.join(tmp_dir, "missing.pem"), ""},
+          {directory, "no root certificates found"}
+        ] do
       boot = """
       Application.load(:lasso)
       endpoint = Application.fetch_env!(:lasso, LassoWeb.Endpoint)
@@ -171,7 +189,7 @@ defmodule Lasso.Harness.UpstreamTlsTrustTest do
         )
 
       assert output =~ "boot: {:error,"
-      assert output =~ "cacerts_path #{path} gives no usable root certificates"
+      assert output =~ "cacerts_path #{path} gives no usable root certificates: #{reason}"
     end
   end
 
