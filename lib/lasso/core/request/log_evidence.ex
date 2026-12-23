@@ -133,7 +133,7 @@ defmodule Lasso.RPC.LogEvidence do
     {:select, profile, opts.profile_admission,
      [
        strategy: if(opts.strategy == :priority, do: :priority, else: :load_balanced),
-       transport: opts.transport,
+       transport: opts.transport || :http,
        exclude: opts.exclude_providers
      ]}
   end
