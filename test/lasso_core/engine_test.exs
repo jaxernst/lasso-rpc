@@ -252,6 +252,7 @@ defmodule LassoCore.EngineTest do
       %{log_check: {:matched, pick(@answers)}, operator: pick(@operators)},
       %{log_check: {:partial, pick(@answers)}, operator: pick(@operators)},
       %{log_check: {:matched, pick(@answers)}},
+      %{log_check: {:matched, pick(@answers)}, operator: nil},
       %{}
     ])
   end

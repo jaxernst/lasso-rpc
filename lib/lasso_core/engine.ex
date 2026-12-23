@@ -642,7 +642,13 @@ defmodule LassoCore.Engine do
         _unchecked -> :unreadable
       end
 
-    {:answer, id, blocks, Map.get(facts, :operator, :unknown)}
+    operator =
+      case facts do
+        %{operator: operator} when operator != nil -> operator
+        _unnamed -> :unknown
+      end
+
+    {:answer, id, blocks, operator}
   end
 
   defp conclude(%{quorum: quorum, deadline_us: deadline} = state, lane, now_us),
