@@ -113,39 +113,39 @@ defmodule Lasso.Harness.SideRequestTest do
 
     with_fleets(["lease-a", "lease-b"], fn [first, second] = fleets, tenant ->
       warm(tenant, fleets, @balance, "priority", first)
-    Fleet.script(first, "eth_getBalance", [], hung())
+      Fleet.script(first, "eth_getBalance", [], hung())
 
-    for _ <- 1..3 do
-      {response, _sends, ms} = timed(tenant, fleets, @balance, "priority")
-      assert response.body["result"] == "0x10"
-      assert ms < 1_000
-    end
+      for _ <- 1..3 do
+        {response, _sends, ms} = timed(tenant, fleets, @balance, "priority")
+        assert response.body["result"] == "0x10"
+        assert ms < 1_000
+      end
 
-    {method, params} = @balance
+      {method, params} = @balance
 
-    reads =
-      for _ <- 1..2,
-          do: Task.async(fn -> Rpc.call(Tenant.credentials(tenant), method, params) end)
+      reads =
+        for _ <- 1..2,
+            do: Task.async(fn -> Rpc.call(Tenant.credentials(tenant), method, params) end)
 
-    Enum.each(reads, &Task.await(&1, 10_000))
-    release_holds(fleets)
+      Enum.each(reads, &Task.await(&1, 10_000))
+      release_holds(fleets)
 
-    for fleet <- [first, second] do
-      Settle.await("#{fleet.name} has every lease back", fn ->
-        case Capacity.count({:held, fleet.name}) do
-          0 -> {:ok, 0}
-          held -> {:held, held}
-        end
-      end)
+      for fleet <- [first, second] do
+        Settle.await("#{fleet.name} has every lease back", fn ->
+          case Capacity.count({:held, fleet.name}) do
+            0 -> {:ok, 0}
+            held -> {:held, held}
+          end
+        end)
 
-      IO.puts(
-        "side request leases #{fleet.name}: taken #{Capacity.count({:leases, fleet.name})}, " <>
-          "returned #{Capacity.count({:returned, fleet.name})}, " <>
-          "refused #{Capacity.count({:denied, fleet.name})}"
-      )
+        IO.puts(
+          "side request leases #{fleet.name}: taken #{Capacity.count({:leases, fleet.name})}, " <>
+            "returned #{Capacity.count({:returned, fleet.name})}, " <>
+            "refused #{Capacity.count({:denied, fleet.name})}"
+        )
 
-      assert Capacity.count({:leases, fleet.name}) == Capacity.count({:returned, fleet.name})
-    end
+        assert Capacity.count({:leases, fleet.name}) == Capacity.count({:returned, fleet.name})
+      end
     end)
   end
 
@@ -154,16 +154,16 @@ defmodule Lasso.Harness.SideRequestTest do
     names = ["head-a", "head-behind", "head-c"]
 
     with_fleets(names, &lagging/2, fn fleets ->
-    for {fleet, height} <- Enum.zip(fleets, [10_000, 9_950, 10_000]),
-        do: Fleet.script(fleet, "eth_blockNumber", [], {:answer, hex(height)})
+      for {fleet, height} <- Enum.zip(fleets, [10_000, 9_950, 10_000]),
+          do: Fleet.script(fleet, "eth_blockNumber", [], {:answer, hex(height)})
 
-    [
-      chain: %{
-        "selection" => %{"max_lag_blocks" => 10},
-        "monitoring" => %{"http_heads_interval_ms" => 600_000}
-      },
-      providers: Map.new(fleets, &{&1.name, %{"background_observations" => true}})
-    ]
+      [
+        chain: %{
+          "selection" => %{"max_lag_blocks" => 10},
+          "monitoring" => %{"http_heads_interval_ms" => 600_000}
+        },
+        providers: Map.new(fleets, &{&1.name, %{"background_observations" => true}})
+      ]
     end)
   end
 
