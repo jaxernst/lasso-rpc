@@ -257,6 +257,18 @@ defmodule Lasso.BlockPublication.Runtime do
 
   def handle_info(_message, state), do: {:noreply, state}
 
+  # A fleet view carries provider URLs, which can hold credentials; crash reports
+  # and `:sys.get_status/1` show only that one arrived.
+  @impl true
+  def format_status(status) do
+    status
+    |> Map.replace_lazy(:message, &redact/1)
+    |> Map.replace_lazy(:queue, &Enum.map(&1, fn message -> redact(message) end))
+  end
+
+  defp redact({:fleet_updated, _view}), do: {:fleet_updated, :redacted}
+  defp redact(message), do: message
+
   defp reconcile_delay(%{snapshots: snapshots} = state) when map_size(snapshots) == 0,
     do: state.reconcile_interval
 
