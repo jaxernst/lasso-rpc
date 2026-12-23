@@ -806,19 +806,24 @@ Per-provider GenServer managing block height tracking:
   process, so one upstream's failure costs only that upstream's answer
 
 A Worker checks each head it is fed, polled or from `newHeads`, before handing
-it on. A head more than an hour of blocks above every other upstream's fresh head
-on the chain, or above the upstream's own last head credited with the blocks
-made since when no other head is fresh (`LassoCore.Head.ahead?/5`), asks the
-probe coordinator for an identity probe, and still counts as usual. The Worker
-asks again at each such head, paced by the coordinator's queue and backoff, and
-compares with its own head from before the jump while it asks. A verdict from a
-probe captured after the first ask ends the asking until the head drops back
-within the hour; a rejection blocks HTTP dispatch as any identity probe's does.
+it on (`LassoCore.Head.identity_check/7`). Each source keeps the last head it fed
+with when that head was first seen, so neither a head that a client read reports
+nor one from the other source stands in for it. A head more than an hour of
+blocks above that last head, credited with the blocks made since, or above every
+other upstream's fresh head whose identity is not rejected, asks the probe
+coordinator for an identity probe, and still counts as usual. While asking, the
+last head stays the one from before the jump and each far head asks again, paced
+by the coordinator's queue and backoff; a verdict from a probe captured after the
+first ask ends it. An answered source is not compared with its peers again until
+one of its heads is no higher than a peer's, but a further jump above its own last
+head asks again. A rejection blocks HTTP dispatch as any identity probe's does.
 A provider that switches to a taller chain otherwise sets the round's mark until
 its next scheduled identity probe (30 minutes apart by default) and makes healthy
 peers look behind. Asking at once cuts that to the probe's answer, and leaving
 the head and the provider's place untouched means a right chain that is merely
-ahead loses nothing while it waits.
+ahead loses nothing while it waits. Comparing with the source's own last head as
+well as its peers keeps two providers that switch together from hiding each
+other.
 
 **BlockSync.Registry** (`Lasso.BlockSync.Registry`)
 
@@ -926,7 +931,7 @@ Per-chain health probe coordinator (one per unique chain):
 - Probes an instance on the next tick after a request to it times out, beside the scheduled visit, with at most one probe of an instance in flight
 - After such a probe succeeds, the next one waits the instance's chain-identity interval, at least 2s and at most 60s, so an upstream that answers probes while its reads time out is not probed every few seconds
 - Reports chain identity and probe health; two consecutive probe timeouts open the HTTP circuit
-- Probes an instance on the next tick after its BlockSync Worker sees a head far ahead of the chain, as for a timed-out request
+- Probes an instance on the next tick after its BlockSync Worker sees a far head, as for a timed-out request
 - Writes health status to `:lasso_instance_state` ETS
 
 **Configuration**:

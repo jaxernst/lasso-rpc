@@ -83,7 +83,7 @@ defmodule Lasso.BlockSync.Worker do
     :start_timer_ref,
     :policy_timer_ref,
     :round_ref,
-    :ask,
+    identity: %{},
     ws_retry_count: 0,
     http_reduced: false,
     restart_count_cleared: false
@@ -325,7 +325,7 @@ defmodule Lasso.BlockSync.Worker do
         state
       )
       when instance_id == state.instance_id and state.http_strategy != nil do
-    state = check_head(state, result)
+    state = check_head(state, :http, result)
 
     {:ok, new_http_state} =
       HttpStrategy.handle_message(
@@ -370,7 +370,7 @@ defmodule Lasso.BlockSync.Worker do
         state
       )
       when instance_id == state.instance_id and state.ws_strategy != nil and is_map(payload) do
-    state = check_head(state, Quantity.decode(payload["number"]))
+    state = check_head(state, :ws, Quantity.decode(payload["number"]))
     new_ws_state = WsStrategy.handle_new_head(state.ws_strategy, payload, received_at)
 
     if state.http_reduced and regressed?(state.ws_strategy, new_ws_state),
@@ -489,37 +489,35 @@ defmodule Lasso.BlockSync.Worker do
     end
   end
 
-  # A head over an hour of blocks ahead asks for an identity probe, paced by the coordinator, and
-  # counts as usual. While asking it is compared with the own head from before the jump; a verdict
-  # from a probe after the first ask ends the asking until the head drops back.
-  defp check_head(state, %{result: result}), do: check_head(state, result)
+  # Each source keeps the last head it fed, so a head that a client read reports, or one from the
+  # other source, cannot stand in for it. A far head asks for a probe and counts as usual.
+  defp check_head(state, source, %{result: result}), do: check_head(state, source, result)
 
-  defp check_head(state, {:ok, height}) do
+  defp check_head(state, source, {:ok, height}) do
     now = System.system_time(:millisecond)
     configured = instance_block_time_ms(state.instance_id)
     {_source, block_time_ms} = HeadEvidence.block_time_ms(state.chain_id, configured)
-    {own, peers} = Map.pop(BlockSyncRegistry.get_all_heights(state.chain_id), state.instance_id)
+    {_last, status} = identity = Map.get(state.identity, source, {nil, :clear})
 
-    fresh =
-      for {_, {peer, at, _, _}} <- peers, now - at <= state.config.evidence_freshness_ms, do: peer
+    verdict? =
+      is_tuple(status) and ChainIdentity.verdict_since?(state.instance_id, elem(status, 1))
 
-    {since, own} =
-      state.ask || {BlockSyncRegistry.next_sequence(), with({h, at, _, _} <- own, do: {h, at})}
+    peers =
+      for {id, {peer, at, _, _}} <- BlockSyncRegistry.get_all_heights(state.chain_id),
+          id != state.instance_id and now - at <= state.config.evidence_freshness_ms,
+          ChainIdentity.check(id, :http) == :ok,
+          do: peer
 
-    cond do
-      not Head.ahead?(height, fresh, own, now, block_time_ms) ->
-        %{state | ask: nil}
+    sequence = BlockSyncRegistry.next_sequence()
 
-      since == :answered or ChainIdentity.verdict_since?(state.instance_id, since) ->
-        %{state | ask: {:answered, own}}
+    {action, identity} =
+      Head.identity_check(height, now, peers, identity, verdict?, sequence, block_time_ms)
 
-      true ->
-        ProbeCoordinator.probe_soon(state.chain_id, state.instance_id)
-        %{state | ask: {since, own}}
-    end
+    if action == :ask, do: ProbeCoordinator.probe_soon(state.chain_id, state.instance_id)
+    %{state | identity: Map.put(state.identity, source, identity)}
   end
 
-  defp check_head(state, _no_height), do: state
+  defp check_head(state, _source, _no_height), do: state
 
   # A fed head below the last one is measured in a round at once, not at the next tick.
   defp regressed?(%{last_height: previous}, %{last_height: height})

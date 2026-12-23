@@ -100,23 +100,31 @@ HTTP observations do not establish the identity of a separate WebSocket URL.
 A provider that switches to a different chain while Lasso is running is caught
 at its next identity probe: the scheduled one every `chain_identity_interval_ms`
 (30 minutes by default), or sooner if a routed request to it times out and
-schedules one. A switch to a taller chain is caught sooner. When a provider's
-newest head, from an HTTP poll or `newHeads`, is more than an hour of blocks
-(from `block_time_ms`) above every other provider's fresh head on the chain
-(observed within `monitoring.evidence_freshness_ms`), or, with no other head
-fresh, above its own last head credited with the blocks made since, Lasso asks
-for an identity probe. Nothing else changes: the head counts and the provider
-keeps its place until the probe answers. A wrong chain can set the head until
-the check answers, normally under a second, up to the 5 s probe timeout; if a
-probe the provider's timed-out requests asked for succeeded within the last
-minute, the check waits out that spacing first. A different chain rejects the
-provider as above. A matching chain is not asked again until the provider's head
-drops back within an hour of the comparison. A probe without a verdict (a rate
-limit, an error or a timeout) is asked again at the provider's next head, paced
-by the probe backoff. A provider back from an outage is credited with the blocks
-made meanwhile and asks nothing; a `block_time_ms` far slower than the chain's
-can cost a check after a long gap. A switch to a shorter chain needs no probe:
-the provider reads as lagging and its peers serve the head.
+schedules one. A switch to a taller chain is caught sooner. Lasso compares each
+head a provider feeds it, from an HTTP poll or `newHeads`, with the last head
+that source fed, credited with the blocks the chain made (from `block_time_ms`)
+since that head was first seen, and with every other provider's fresh head on
+the chain (observed within `monitoring.evidence_freshness_ms`) whose identity is
+not rejected. A head more than an hour of blocks above the first, or above all of
+the second, asks for an identity probe. Heads that client reads report never
+stand in for the provider's last head. Nothing else changes: the head counts and
+the provider keeps its place until the probe answers. A wrong chain can set the
+head until the check answers, normally under a second, up to the 5 s probe
+timeout, after the provider's next head: its next HTTP poll
+(`http_heads_interval_ms`, by default twice `block_time_ms` and at least 5 s) or
+`newHeads` head. If a probe Lasso asked for this way, or for a timed-out request,
+succeeded within the last minute, the check also waits out that spacing.
+
+A different chain rejects the provider as above. A matching chain is not asked
+about its peers again until one of its heads is no higher than a peer's, though a
+further jump of more than an hour above its own last head asks again. A probe
+without a verdict (a rate limit, an error or a timeout) is asked again at the
+provider's next far head, paced by the probe backoff. A provider back from an
+outage, or catching up after a halt, is credited with the blocks made meanwhile
+and asks nothing; a `block_time_ms` far slower than the chain's can cost a check
+after a long gap. A switch to a shorter chain needs no probe: the provider reads
+as lagging and its peers serve the head. With `chain_identity_interval_ms: 0`
+scheduled probes stop, but a far head still asks.
 
 Behind a gateway that balances across backends, the probe can reach a backend on
 the right chain and verify while reads reach one on another chain; Lasso cannot
@@ -126,7 +134,7 @@ the wrong chain's higher `latest` before the check may keep waiting for that
 height until the client restarts. A shorter `chain_identity_interval_ms` narrows
 the scheduled window at the cost of one `eth_chainId` call per upstream per
 interval: 48 a day at the default, 288 a day at 5 minutes, plus any probes that
-request timeouts or far-ahead heads ask for.
+request timeouts or far heads ask for.
 
 ### Monitoring
 

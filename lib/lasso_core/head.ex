@@ -150,19 +150,55 @@ defmodule LassoCore.Head do
   def max_age_ms({:some, block_time_ms}), do: max(60_000, 4 * block_time_ms)
   def max_age_ms(:none), do: max_age_ms({:some, @default_block_time_ms})
 
+  @typedoc "The last head an upstream fed with when it was first seen, and its check status."
+  @type identity ::
+          {{integer(), integer()} | nil, :clear | {:asking, integer()} | :answered}
+
   @doc """
-  Whether a head is over an hour of blocks above every fresh peer head or, with none, above the
-  upstream's own last `{height, observed_at_ms}` credited with the blocks made since.
+  Whether a head asks for a chain identity check, and the upstream's next `identity`. A head asks
+  when it is more than an hour of blocks above the upstream's last head, credited with the blocks
+  made since that head was first seen, or, until a check answers, above every fresh peer head.
+  While asking, the last head stays the one from before the jump and each far head asks again,
+  until a verdict from a probe after the first ask. An answered upstream is compared with its
+  peers again once a head is no higher than one of theirs.
   """
-  @spec ahead?(integer(), [integer()], {integer(), integer()} | nil, integer(), pos_integer()) ::
-          boolean()
-  def ahead?(_height, [], nil, _now_ms, _block_time_ms), do: false
+  @spec identity_check(
+          integer(),
+          integer(),
+          [integer()],
+          identity(),
+          boolean(),
+          integer(),
+          pos_integer()
+        ) ::
+          {:ask | :quiet, identity()}
+  def identity_check(height, now_ms, peers, {last, status}, verdict?, sequence, block_time_ms) do
+    hour = div(3_600_000, block_time_ms)
+    seen = if match?({^height, _}, last), do: last, else: {height, now_ms}
 
-  def ahead?(height, [], {own, at_ms}, now_ms, block_time_ms),
-    do: ahead?(height - div(max(now_ms - at_ms, 0), block_time_ms), [own], nil, 0, block_time_ms)
+    above_last? =
+      match?({_, _}, last) and
+        height - div(max(now_ms - elem(last, 1), 0), block_time_ms) > elem(last, 0) + hour
 
-  def ahead?(height, peers, _own, _now_ms, block_time_ms),
-    do: :lists.all(fn peer -> height > peer + div(3_600_000, block_time_ms) end, peers)
+    above_peers? = peers != [] and :lists.all(fn peer -> height > peer + hour end, peers)
+
+    cond do
+      verdict? ->
+        {:quiet, {seen, :answered}}
+
+      above_last? or (above_peers? and status != :answered) ->
+        {:ask, {last, asking(status, sequence)}}
+
+      status == :answered and not :lists.any(fn peer -> height <= peer end, peers) ->
+        {:quiet, {seen, :answered}}
+
+      true ->
+        {:quiet, {seen, :clear}}
+    end
+  end
+
+  defp asking({:asking, _sequence} = status, _new), do: status
+  defp asking(_status, sequence), do: {:asking, sequence}
 
   @doc """
   The height selection prefers: a recovered height above the floor, or above nothing when no

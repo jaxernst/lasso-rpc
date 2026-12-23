@@ -1,0 +1,51 @@
+%% LassoCore.Head: each term after the first is {Function, Args, Result}, where Result is
+%% {ok, Value} or {raise, Class, Reason}. Whether a head asks for a chain identity check: Args
+%% are the new height, the clock, the other upstreams' fresh heights, the upstream's identity
+%% {LastHead, Status} with LastHead {height, first_seen_ms} or nil, whether a verdict arrived
+%% since the ask, the sequence a new ask takes and the block time. At 12 s blocks an hour is 300
+%% blocks, at 2 s it is 1,800. Each group's comment names the case it pins.
+{module,'Elixir.LassoCore.Head'}.
+%% A first head with no peers has nothing to compare with and becomes the last head.
+{identity_check,[1000,0,[],{nil,clear},false,1,12000],{ok,{quiet,{{1000,0},clear}}}}.
+%% Above every fresh peer by more than an hour asks; within the hour does not.
+{identity_check,[60000000,0,[1000],{nil,clear},false,1,12000],{ok,{ask,{nil,{asking,1}}}}}.
+{identity_check,[1300,0,[1000],{nil,clear},false,1,12000],{ok,{quiet,{{1300,0},clear}}}}.
+{identity_check,[1301,0,[1000],{nil,clear},false,1,12000],{ok,{ask,{nil,{asking,1}}}}}.
+{identity_check,[60000000,0,[20000000,59999800],{nil,clear},false,1,12000],{ok,{quiet,{{60000000,0},clear}}}}.
+%% A wrong chain that climbs in small steps is measured against its peers, not its last step.
+{identity_check,[1600,0,[1290],{{1590,0},clear},false,1,12000],{ok,{ask,{{1590,0},{asking,1}}}}}.
+%% More than an hour above the upstream's own last head asks whatever the peers say, so two
+%% upstreams that switch together do not hide each other.
+{identity_check,[1301,0,[],{{1000,0},clear},false,1,12000],{ok,{ask,{{1000,0},{asking,1}}}}}.
+{identity_check,[1300,0,[],{{1000,0},clear},false,1,12000],{ok,{quiet,{{1300,0},clear}}}}.
+{identity_check,[60000000,1000,[60000000],{{1000,0},clear},false,1,12000],{ok,{ask,{{1000,0},{asking,1}}}}}.
+%% While asking, the last head stays the one from before the jump and each far head asks again
+%% under the first ask's sequence.
+{identity_check,[60000000,2000,[],{{1000,0},{asking,1}},false,2,12000],{ok,{ask,{{1000,0},{asking,1}}}}}.
+%% A head that drops back while asking ends the asking.
+{identity_check,[1000,6000,[],{{1000,0},{asking,1}},false,6,12000],{ok,{quiet,{{1000,0},clear}}}}.
+%% A verdict ends the asking and makes the far head the last head.
+{identity_check,[60000000,3000,[],{{1000,0},{asking,1}},true,3,12000],{ok,{quiet,{{60000000,3000},answered}}}}.
+%% An answered upstream far above its peers asks nothing while its own head moves as a chain
+%% does, including near the threshold.
+{identity_check,[60000005,4000,[1000],{{60000000,3000},answered},false,4,12000],{ok,{quiet,{{60000005,4000},answered}}}}.
+{identity_check,[1200,5000,[1000],{{1199,0},answered},false,5,12000],{ok,{quiet,{{1200,5000},answered}}}}.
+%% It asks again when it jumps more than an hour above its own last head.
+{identity_check,[90000000,5000,[1000],{{60000005,4000},answered},false,5,12000],{ok,{ask,{{60000005,4000},{asking,5}}}}}.
+%% It is compared with its peers again once a head is no higher than one of theirs.
+{identity_check,[1000,5000,[1000],{{60000005,4000},answered},false,5,12000],{ok,{quiet,{{1000,5000},clear}}}}.
+%% The last head keeps when it was first seen, so blocks made while an upstream is stuck are
+%% credited: a 2 h halt that catches up asks nothing.
+{identity_check,[1000,7200000,[],{{1000,0},clear},false,1,12000],{ok,{quiet,{{1000,0},clear}}}}.
+{identity_check,[1600,7200000,[],{{1000,0},clear},false,1,12000],{ok,{quiet,{{1600,7200000},clear}}}}.
+%% Back from a 3 h outage with every peer down: the blocks made meanwhile are credited.
+{identity_check,[2200,10800000,[],{{1000,0},clear},false,1,12000],{ok,{quiet,{{2200,10800000},clear}}}}.
+{identity_check,[2201,10800000,[],{{1000,0},clear},false,1,12000],{ok,{ask,{{1000,0},{asking,1}}}}}.
+%% Lasso loses the network for 10 minutes with every upstream down together.
+{identity_check,[1050,600000,[],{{1000,0},clear},false,1,12000],{ok,{quiet,{{1050,600000},clear}}}}.
+%% A profile block time of 2 s on a 200 ms chain: polls a second apart stay quiet, and only a
+%% long gap asks.
+{identity_check,[1005,1000,[],{{1000,0},clear},false,1,2000],{ok,{quiet,{{1005,1000},clear}}}}.
+{identity_check,[4000,600000,[],{{1000,0},clear},false,1,2000],{ok,{ask,{{1000,0},{asking,1}}}}}.
+%% A clock behind the last head credits nothing.
+{identity_check,[1301,0,[],{{1000,5000},clear},false,1,12000],{ok,{ask,{{1000,5000},{asking,1}}}}}.
