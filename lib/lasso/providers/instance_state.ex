@@ -334,24 +334,58 @@ defmodule Lasso.Providers.InstanceState do
   end
 
   @doc "Records quota feedback only for the originating physical breaker lifetime."
-  @spec record_rate_limit(String.t(), :http | :ws, pos_integer(), non_neg_integer()) :: :ok
-  def record_rate_limit(instance_id, transport, ttl_ms, epoch)
+  @spec record_rate_limit(String.t(), :http | :ws, pos_integer(), non_neg_integer(), map()) :: :ok
+  def record_rate_limit(instance_id, transport, ttl_ms, epoch, fields \\ %{})
       when is_binary(instance_id) and transport in [:http, :ws] and is_integer(ttl_ms) and
              ttl_ms > 0 and is_integer(epoch) and epoch >= 0 do
     case Snapshot.lookup(CircuitBreaker.owner({instance_id, transport})) do
       {:ok, %{epoch: ^epoch, owner_pid: owner}} when is_pid(owner) ->
         if Process.alive?(owner) do
-          put_longer_rate_limit({:rate_limit, instance_id, transport}, %{
-            expiry_ms: System.monotonic_time(:millisecond) + ttl_ms,
-            retry_after_ms: ttl_ms,
-            circuit_epoch: epoch
-          })
+          put_longer_rate_limit(
+            {:rate_limit, instance_id, transport},
+            Map.merge(fields, %{
+              expiry_ms: System.monotonic_time(:millisecond) + ttl_ms,
+              retry_after_ms: ttl_ms,
+              circuit_epoch: epoch
+            })
+          )
         else
           :ok
         end
 
       _retired ->
         :ok
+    end
+  end
+
+  @doc "Rests a transport for the asked wait, else 250 ms doubling per rest up to 10 minutes."
+  @spec record_refusal(String.t(), :http | :ws, non_neg_integer() | nil, non_neg_integer()) ::
+          pos_integer()
+  def record_refusal(instance_id, transport, asked_ms, epoch) do
+    now_ms = System.monotonic_time(:millisecond)
+    key = {:rate_limit, instance_id, transport}
+    [{_, current} | _] = safe_lookup(key) ++ [{key, %{expiry_ms: 0}}]
+    next_ms = Map.get(current, :next_rest_ms, 250)
+
+    if is_nil(asked_ms) and active_rate_limit?(current.expiry_ms, now_ms) do
+      current.expiry_ms - now_ms
+    else
+      rest_ms = max(asked_ms || next_ms, 1)
+      doubled = if asked_ms, do: next_ms, else: min(next_ms * 2, 600_000)
+      record_rate_limit(instance_id, transport, rest_ms, epoch, %{next_rest_ms: doubled})
+      rest_ms
+    end
+  end
+
+  @doc "Ends a rest when the transport answers a client read sent after the rest began."
+  @spec end_rest(String.t(), :http | :ws, number()) :: boolean()
+  def end_rest(instance_id, transport, sent_ms) do
+    case safe_lookup({:rate_limit, instance_id, transport}) do
+      [{_, %{expiry_ms: expiry, retry_after_ms: rest}} = row] when sent_ms >= expiry - rest ->
+        :ets.delete_object(:lasso_instance_state, row)
+
+      _other ->
+        false
     end
   end
 

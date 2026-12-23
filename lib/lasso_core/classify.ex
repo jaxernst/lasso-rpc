@@ -542,7 +542,13 @@ defmodule LassoCore.Classify do
   defp do_categorize(code, message) when is_binary(message) do
     {message, complete?} = claim_message(message)
 
+    # A spent allowance is a rest, even when its wording also names a plan tier.
+    spent? = quota_exhausted?(message) and not contains_any?(message, ["revert"])
+
     case classify_message(message) do
+      {category, _claim} when spent? and category in [nil, :capability_violation] ->
+        {:rate_limit, :message_pattern, :unknown}
+
       {nil, _claim} ->
         {classify_by_code(code), :code_based, :unknown}
 
