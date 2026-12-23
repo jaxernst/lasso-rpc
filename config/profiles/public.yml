@@ -174,10 +174,10 @@ chains:
   base:
     chain_id: 8453
     name: "Base Mainnet"
-    block_time_ms: 2000
+    block_time_ms: 200
 
     monitoring:
-      lag_alert_threshold_blocks: 5
+      lag_alert_threshold_blocks: 20
 
     websocket:
       subscribe_new_heads: true
@@ -873,10 +873,10 @@ chains:
   base-sepolia:
     chain_id: 84532
     name: "Base Sepolia"
-    block_time_ms: 2000
+    block_time_ms: 200
 
     monitoring:
-      lag_alert_threshold_blocks: 5
+      lag_alert_threshold_blocks: 20
 
     websocket:
       subscribe_new_heads: true

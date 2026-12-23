@@ -516,9 +516,9 @@ defmodule Lasso.BlockSync.Worker do
 
   defp regressed?(_previous, _current), do: false
 
-  defp fed_height(%{http_reduced: true, ws_strategy: %{last_height: height}})
+  defp fed_height(%{http_reduced: true, ws_strategy: %{last_height: height}} = state)
        when is_integer(height),
-       do: height
+       do: if(ChainIdentity.check(state.instance_id, :ws) == :ok, do: height)
 
   defp fed_height(_state), do: nil
 

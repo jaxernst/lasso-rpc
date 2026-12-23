@@ -816,7 +816,8 @@ coordinator's backoff, until a verdict from a probe captured after the first
 ask; meanwhile the last head stays the one from before the jump. An answered
 upstream is not compared with its peers again until one of its heads is no
 higher than a peer's, but a further jump above its own last head asks again. A
-rejection blocks HTTP dispatch as any identity probe's does. Without the check,
+rejection refuses the provider's HTTP and WebSocket reads as any identity
+probe's does. Without the check,
 a provider that switches to a taller chain sets the round's mark until its next
 scheduled identity probe (30 minutes apart by default) and makes healthy peers
 look behind. Asking at once cuts that to one HTTP head poll plus the probe's

@@ -305,7 +305,8 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
       log_rows: :unreadable,
       error: :missing,
       error_count: 0,
-      method_count: 0
+      method_count: 0,
+      recased?: false
     }
   end
 
@@ -458,6 +459,15 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
     %{fields | method_count: fields.method_count + 1}
   end
 
+  # Clients that match member names case-insensitively read another spelling of an envelope
+  # member as that member and others ignore it, so the envelope reads differently by client.
+  defp capture_response_field(fields, key, _value)
+       when is_binary(key) and byte_size(key) >= 2 and byte_size(key) <= 8 do
+    if :string.casefold(key) in ["jsonrpc", "id", "result", "error", "method"],
+      do: %{fields | recased?: true},
+      else: fields
+  end
+
   defp capture_response_field(fields, _key, _value), do: fields
 
   defp result_shape(nil), do: :null
@@ -503,6 +513,9 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
 
       fields.id_count == 0 and legacy_frame?(fields) ->
         {:legacy, legacy_kind(fields)}
+
+      fields.recased? ->
+        {:invalid, :invalid_envelope, candidate_id}
 
       fields.id_count != 1 ->
         {:invalid, :invalid_envelope, nil}

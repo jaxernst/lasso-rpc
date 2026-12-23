@@ -6,9 +6,11 @@ defmodule Lasso.Providers.ChainIdentity do
   configuration changes until a matching probe or physical endpoint teardown.
 
   Unknown identity preserves normal admission. A readable `eth_chainId` answer naming
-  another chain rejects HTTP admission until a later matching probe. Malformed answers,
-  transport failures and JSON-RPC errors cannot establish or clear identity.
-  HTTP observations never authorize or reject the independent WebSocket endpoint.
+  another chain rejects admission on both transports until a later matching probe, since
+  the HTTP and WebSocket routes share one instance id. A WebSocket route on a separate
+  address that serves the right chain is refused too: a refusal is safer than a wrong
+  answer. Malformed answers, transport failures and JSON-RPC errors cannot establish or
+  clear identity.
   """
 
   alias Lasso.Providers.Catalog
@@ -68,14 +70,12 @@ defmodule Lasso.Providers.ChainIdentity do
 
   @spec check(String.t(), :http | :ws) ::
           :ok | {:error, :chain_identity_rejected}
-  def check(instance_id, :http) do
+  def check(instance_id, transport) when transport in [:http, :ws] do
     case :ets.lookup(@table, {:chain_identity, instance_id, :http}) do
       [{_, _, _, :rejected}] -> {:error, :chain_identity_rejected}
       _ -> :ok
     end
   end
-
-  def check(_instance_id, :ws), do: :ok
 
   @doc "The sequence of the probe behind the latest HTTP identity verdict, or 0 without one."
   @spec verdict_sequence(String.t()) :: non_neg_integer()

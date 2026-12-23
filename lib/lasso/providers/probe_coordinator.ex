@@ -391,7 +391,9 @@ defmodule Lasso.Providers.ProbeCoordinator do
 
   # A cached interval can outlive the references it was computed from.
   defp should_probe?(inst, now, state) do
-    case {effective_probe_interval_ms(state, inst.instance_id), inst.last_probe_monotonic} do
+    effective = effective_probe_interval_ms(state, inst.instance_id)
+
+    case {recheck_interval(effective, inst.instance_id), inst.last_probe_monotonic} do
       {nil, _last} ->
         {false, nil}
 
@@ -400,8 +402,15 @@ defmodule Lasso.Providers.ProbeCoordinator do
 
       {interval, last} ->
         {elapsed?(last, max(inst.current_backoff_ms, interval), now) and
-           referenced?(inst.instance_id, state), interval}
+           referenced?(inst.instance_id, state), effective}
     end
+  end
+
+  # A rejected identity is rechecked even with periodic probes off, so a refusal can end.
+  defp recheck_interval(interval, instance_id) do
+    recheck_ms = Application.get_env(:lasso, :identity_recheck_ms, 300_000)
+    rejected? = ChainIdentity.check(instance_id, :http) != :ok
+    if rejected? and interval not in 1..recheck_ms//1, do: recheck_ms, else: interval
   end
 
   defp referenced?(instance_id, state),
