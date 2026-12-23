@@ -478,6 +478,7 @@ defmodule Lasso.RPC.LogEvidence do
       named: nil,
       headers: [],
       agreed: false,
+      vouched: false,
       side: nil,
       candidates: candidates,
       selectors: selectors,
@@ -616,7 +617,9 @@ defmodule Lasso.RPC.LogEvidence do
       {unverified(:evidence_failed), plan}
   end
 
-  def second(%{side: :failed} = plan, _walk), do: {unverified(:evidence_failed), plan}
+  def second(%{side: {:failed, _instance}} = plan, _walk),
+    do: {unverified(:evidence_failed), plan}
+
   def second(plan, _walk), do: {unverified(:no_evidence_route), plan}
 
   # A side whose fetches could not start is closed and never fetched again in the request.
@@ -627,7 +630,7 @@ defmodule Lasso.RPC.LogEvidence do
     error ->
       Logger.warning("Log evidence check failed: #{Exception.message(error)}")
       close(side)
-      :failed
+      {:failed, side.only}
   end
 
   defp judge_side(side, headers, {:ok, rows}) do
@@ -1086,15 +1089,31 @@ defmodule Lasso.RPC.LogEvidence do
 
     {headers, outcomes} = Enum.unzip(read)
 
+    named = LogEvidence.named(verdict, outcomes)
+    vouched? = named == :same and verdict == :matched and third_agrees?(plan, channel, until_us)
+
     plan = %{
       plan
-      | named: LogEvidence.named(verdict, outcomes),
+      | named: named,
         headers: headers,
-        agreed: verdict == :matched
+        agreed: verdict == :matched,
+        vouched: vouched?
     }
 
     {if(outcomes == [], do: verdict, else: LogEvidence.confirmed(verdict, outcomes)), plan}
   end
+
+  # A match on blocks the alternate supplied itself counts during a dispute only when, for each,
+  # a header from an instance that is neither the alternate nor the dispute's other side names
+  # the same hash.
+  defp third_agrees?(plan, channel, until_us) do
+    read = cross_check(plan, channel, [side_instance(plan.side)], until_us)
+    read != [] and Enum.all?(read, fn {_route, outcome} -> outcome == :same end)
+  end
+
+  defp side_instance({:from, instance}), do: instance
+  defp side_instance({:read, side}), do: side.only
+  defp side_instance({:failed, instance}), do: instance
 
   defp confirm(verdict, plan, rows, channel, until_us) do
     case LogEvidence.to_confirm(verdict, plan.selectors, plan.results, plan.filter, rows) do
@@ -1179,29 +1198,38 @@ defmodule Lasso.RPC.LogEvidence do
   # since every such match would wait on it, and no header in time leaves the match standing. The
   # reads for both blocks start at once.
   defp vouched({:matched, nil}, plan, channel, until_us) do
-    reads =
-      for {:number, _number} = selector <- plan.selectors,
-          Map.get(plan.sources, selector) == channel.instance_id,
-          {kind, %{hash: hash}} when kind in [:verified, :ruled_out] <- [plan.results[selector]],
-          %Channel{} = route <- [other_route(plan, {selector, hash}, channel, until_us)],
-          not LogEvidence.failed_since?(failed_at({plan.scope, route.instance_id}), now_us()),
-          until_us > now_us() do
-        timeout_ms = max(div(until_us - now_us(), 1_000), 1)
-        read = spawn_read(route, elem(plan.scope, 0), :header, selector, timeout_ms)
-        {read, route, selector, hash}
-      end
-
-    read =
-      for {read, route, selector, hash} <- reads,
-          do: {route, vouch(read, selector, hash, until_us)}
-
-    case conflict(read) do
+    case conflict(cross_check(plan, channel, [], until_us)) do
       nil -> {:matched, nil}
       instance -> {{:unverified, :sources_disagree}, instance}
     end
   end
 
   defp vouched(checked, _plan, _channel, _until_us), do: checked
+
+  # For each numbered block the answering upstream supplied itself, the outcome of one header
+  # from another usable route outside `exclude`, or `:none` without one.
+  defp cross_check(plan, channel, exclude, until_us) do
+    reads =
+      for {:number, _number} = selector <- plan.selectors,
+          Map.get(plan.sources, selector) == channel.instance_id,
+          {kind, %{hash: hash}} when kind in [:verified, :ruled_out] <- [plan.results[selector]] do
+        route = other_route(plan, {selector, hash}, channel, until_us, exclude)
+        {read(plan, route, selector, until_us), route, selector, hash}
+      end
+
+    for {read, route, selector, hash} <- reads,
+        do: {route, if(read, do: vouch(read, selector, hash, until_us), else: :none)}
+  end
+
+  defp read(plan, %Channel{} = route, selector, until_us) do
+    if until_us > now_us() and
+         not LogEvidence.failed_since?(failed_at({plan.scope, route.instance_id}), now_us()) do
+      timeout_ms = max(div(until_us - now_us(), 1_000), 1)
+      spawn_read(route, elem(plan.scope, 0), :header, selector, timeout_ms)
+    end
+  end
+
+  defp read(_plan, nil, _selector, _until_us), do: nil
 
   # A read still out at the deadline finishes on its own.
   defp vouch({pid, ref}, selector, hash, until_us) do
@@ -1214,17 +1242,12 @@ defmodule Lasso.RPC.LogEvidence do
     end
   end
 
-  # The first usable route, as `in_order/3` puts them, that is neither the evidence's source nor
-  # the answering route.
-  defp other_route(plan, {selector, _hash}, channel, until_us),
-    do:
-      route_except(
-        plan,
-        selector,
-        [Map.get(plan.sources, selector), channel.instance_id],
-        channel,
-        until_us
-      )
+  # The first usable route, as `in_order/3` puts them, that is neither the evidence's source, the
+  # answering route nor one in `exclude`.
+  defp other_route(plan, {selector, _hash}, channel, until_us, exclude \\ []) do
+    excluded = [Map.get(plan.sources, selector), channel.instance_id | exclude]
+    route_except(plan, selector, excluded, channel, until_us)
+  end
 
   defp route_except(plan, selector, excluded, answering, until_us) do
     {first, rest} = plan.candidates

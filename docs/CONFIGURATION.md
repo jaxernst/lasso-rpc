@@ -99,7 +99,10 @@ block, Lasso can check the whole requested range against the instance whose head
 For each numbered height, the hash identified by the alternate's rows or its own header must
 match the corresponding block on the same side used to check all returned logs. A full match on
 evidence from an instance other than the alternate is served unverified, and so is an answer that
-matches both sides when only one is its own evidence.
+matches both sides when only one is its own evidence. On the original
+side, if the alternate supplied evidence at any height, Lasso serves its full match unverified only
+when a third instance confirms the hash at each such height. That instance must differ from both
+the alternate and the instance whose header conflicted.
 
 Evidence reads count against your provider plans. To check a block named by number, Lasso reads
 its header to learn the hash. Concurrent requests in the same profile, with the same provider
@@ -107,7 +110,8 @@ pin, failover setting, upstream transport and exclusions, can share that fetch. 
 the block may contain matching logs and its receipts are needed, the fetch also reads the
 receipts. A failed fetch can try a second source. Confirming a block hash, or cross-checking a
 match on the answering upstream's own evidence, can add a header read. During a disagreement,
-an alternate's own upstream can add a header read for a block its answer has no row in. This
+an alternate's own upstream can add a header read for a block its answer has no row in, and a
+match on its own evidence can add a header read from a third instance per such block. This
 second check can add a header read and, when needed, a receipts read per block, within the same
 500 ms wait. The
 reads go to any provider the profile lets serve `eth_getBlockByNumber`, `eth_getBlockByHash` and
