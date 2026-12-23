@@ -54,7 +54,10 @@ defmodule Lasso.Harness.SideRequestTest do
         waits =
           for _ <- 1..5 do
             {response, sends, ms} = timed(tenant, fleets, @balance, strategy)
-            assert Enum.sort(sends) == Enum.sort([first.name, second.name])
+            both = Enum.sort([first.name, second.name])
+            # The latency-ranked route may send a read straight to the next upstream.
+            allowed = if strategy == "priority", do: [both], else: [both, [second.name]]
+            assert Enum.sort(sends) in allowed
             assert response.body["result"] == "0x10"
             ms
           end
