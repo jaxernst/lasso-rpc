@@ -1123,6 +1123,10 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp quorum([{:timer, at}], state), do: await(put_in(state.quorum.timer, at))
+
+  defp quorum([], %{quorum: %{peer: {:refusing, id, reason}}} = state),
+    do: put_in(state.quorum.peer, {:refused, id, reason})
+
   defp quorum([], state), do: await(state)
   defp quorum([{:dispatch, _, _, _, :request, _} = lane], state), do: execute(lane, state)
 
@@ -1192,11 +1196,10 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp peer_unsent(state, _reason), do: state
 
+  # The Engine answers a peer refused before its send with no command, and the lane goes on.
   defp peer_refused(state, id, reason) do
-    now = System.monotonic_time(:microsecond)
-    event = {:result, id, {:predispatch, :peer, reason, nil}}
-    {engine, []} = Engine.step(state.engine, event, now, div(now, 1_000))
-    %{put_in(state.quorum.peer, {:refused, id, reason}) | engine: engine}
+    state = put_in(state.quorum.peer, {:refusing, id, reason})
+    step(state, {:result, id, {:predispatch, :peer, reason, nil}})
   end
 
   defp await(%{quorum: %{peer: {:running, id, %{ref: ref, monitor: monitor} = peer}}} = state) do

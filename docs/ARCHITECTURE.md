@@ -773,6 +773,52 @@ comparison never says which side is right; proving the differing blocks
 ([Log proofs](#log-proofs)) does. Rows outside the range are the filter check's to catch: an
 answer is compared only after passing it, and one that fails it is a failed attempt.
 
+### Log answer comparison
+
+On a chain whose profile sets `verify_logs: full`, a client's unpinned, non-batch numeric
+`eth_getLogs` range of three or more blocks is compared with one provider of another operator
+before it is served, unless `:lasso, :log_quorum` is `:observe` ([Log answer
+observation](#log-answer-observation)) or `:lasso, :log_evidence` is `false`. The runner runs
+`LassoCore.Engine` with its `{:log_quorum, settings}` policy: beside the lane's first send it
+starts a peer that repeats the client's request in a monitored helper, on a send reserved
+beyond the lane's allowance, and waits for both answers in the request process.
+
+The peer is the next candidate `LassoCore.Engine.Quorum.eligible?/2` admits, as for
+observation, with two differences: a provider with a declared request budget may be the peer
+when it can take a call now and at least half its burst stays free, and a candidate whose
+tracked head is below the range's end is taken only when no other is. It must pass the same
+circuit, history and block range limits ordinary routing applies. No peer is sent from a
+WebSocket lane or while the node's attempts or response bytes in flight are over half its
+limits.
+
+The lane keeps its failover, and a lane that fails over is compared on the provider that
+answered. A peer gets up to 500 ms after the lane's answer, and waits and proofs end 50 ms
+before the request deadline. Equal answers are served. A difference is proven for up to eight
+blocks by `LogEvidence.prove/5`, whose fetches hold at most 8 of the node's 32 evidence slots
+and wait for a free one until the proof's own deadline. The side the proof did not contradict
+is served, from whichever provider sent it. Two contradicted answers, or a difference no proof
+settles in time, end in a retryable `-32000` error with reason `sources_disagree`. Merged
+answers are never served. A comparison that could not happen (no eligible peer, a peer that is
+late, refused or failed, an answer over `:lasso, :log_quorum_max_bytes`, a lane that failed
+while the peer answered) never fails the request:
+the answer at hand is served.
+
+A side whose only difference is a missing tail is behind rather than in dispute when its own
+provider lacks the first missing block: its tracked head is below it, or its own header read in
+the proof found no such block. The longer answer is then served, from whichever side, when the
+proof matched it on that block; otherwise the lane's answer is served. A longer answer the
+proof contradicted anywhere is never served.
+
+`log_check.comparison` in client metadata says what happened: `status` is `compared` (two
+operators agreed, or the shorter side was behind, with `not_compared_from` naming the first
+block the shorter side lacked), `settled` (proof decided every differing block),
+`other_disproven` (served because the other side was disproven, with some differing block left
+unproven) or `not_compared` with a `reason`; `peer` names the peer's provider, and
+`differing_blocks` and `proven_blocks` count blocks. Agreement is not proof: completeness and
+contents stay `unverified` for these ranges. The peer's outcome leaves breakers and provider
+knowledge as observation does, and every lease, slot and response byte either side held is
+released when the request ends.
+
 ### Log answer observation
 
 With `:lasso, :log_quorum` set to `:observe`, a client's numeric `eth_getLogs` range of three
