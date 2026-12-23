@@ -19,6 +19,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
   alias Lasso.Config.ConfigStore
   alias Lasso.Events.{Provider, Subscription}
   alias Lasso.JSONRPC.Error, as: JError
+  alias Lasso.Providers.ChainIdentity
 
   alias Lasso.RPC.{
     Channel,
@@ -749,16 +750,14 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
         strategy: :priority,
         transport: :ws,
         exclude: excluded_providers,
-        limit: if(provider_constraint, do: 1_000, else: 1),
         requires_subscribe_new_heads: subscription_key == {:newHeads}
       )
 
     channel =
-      if provider_constraint do
-        Enum.find(channels, &(&1.provider_id == provider_constraint))
-      else
-        List.first(channels)
-      end
+      Enum.find(channels, fn %Channel{} = channel ->
+        provider_constraint in [nil, channel.provider_id] and
+          ChainIdentity.check(channel.instance_id, :ws) == :ok
+      end)
 
     case channel do
       %Channel{provider_id: provider_id} -> {:ok, provider_id}

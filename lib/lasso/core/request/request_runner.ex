@@ -623,7 +623,7 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp failure(%{attempt: attempt} = walk, observed, details) do
-    indeterminate? = SignedSend.indeterminate?(walk.ctx, observed)
+    indeterminate? = SignedSend.indeterminate?(walk.ctx, observed, details)
 
     {attempt, error, kind, evidence} =
       case Shell.translate_failure(walk, indeterminate?, details) do
@@ -819,7 +819,7 @@ defmodule Lasso.RPC.RequestRunner do
         walk = Shell.effect({:release_answer, :qualified, :caller_abandoned}, walk)
         Shell.finish({:stop, :caller_abandoned}, walk)
 
-      LassoCore.LogEvidence.held(finding, LogEvidence.on_dispute()) == :error ->
+      LassoCore.LogEvidence.held(finding, LassoCore.LogEvidence.on_dispute()) == :error ->
         disputed(reply, walk)
 
       true ->
