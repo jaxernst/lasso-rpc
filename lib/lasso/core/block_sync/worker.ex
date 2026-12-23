@@ -17,6 +17,16 @@ defmodule Lasso.BlockSync.Worker do
   - `:http_only` - HTTP polling only (WS unavailable or disabled)
   - `:http_with_ws` - WS subscription, with optional HTTP backup polling
 
+  ## Placement
+
+  By default every node runs every instance's background observations. A host
+  that spreads that work across nodes sets
+  `config :lasso, Lasso.BlockSync.Worker, placement: MyHost.Placement`, a module
+  implementing `Lasso.BlockSync.Placement`. A worker whose instance is not
+  placed on this node starts no strategy and joins no round; it asks again on
+  every cluster topology event and instance config update, starting or stopping
+  its strategies when the answer changes.
+
   ## WS-Aware Polling
 
   When WS head evidence is fresh, HTTP polling uses each reference's backup
@@ -157,6 +167,8 @@ defmodule Lasso.BlockSync.Worker do
 
     InstanceEventBus.subscribe(Lasso.Topics.instance_sub_manager_restarted(state.chain_id))
 
+    if placement(), do: Phoenix.PubSub.subscribe(Lasso.PubSub, "cluster:topology")
+
     {config, auth_scope, last_emitted_coalesced} =
       load_config_with_telemetry(state.instance_id, state.chain_id, nil, nil)
 
@@ -224,6 +236,7 @@ defmodule Lasso.BlockSync.Worker do
       |> Map.put(:auth_scope, auth_scope)
       |> Map.put(:last_emitted_coalesced, last_emitted_coalesced)
       |> apply_config_reload(new_config)
+      |> place()
 
     {:noreply, schedule_policy_refresh(state)}
   end
@@ -231,9 +244,12 @@ defmodule Lasso.BlockSync.Worker do
   @impl true
   def handle_info(:start_strategies, state) do
     state = %{state | start_timer_ref: nil}
-    state = start_strategies(state)
+    state = if placed?(state), do: start_strategies(state), else: state
     {:noreply, schedule_policy_refresh(state)}
   end
+
+  def handle_info({:topology_event, _event}, state),
+    do: {:noreply, state |> place() |> schedule_policy_refresh()}
 
   def handle_info(:refresh_observation_policy, state) do
     state = %{state | policy_timer_ref: nil}
@@ -811,6 +827,43 @@ defmodule Lasso.BlockSync.Worker do
     %{state | ws_strategy: nil, mode: :http_only, ws_retry_count: 0}
   end
 
+  defp placement, do: Keyword.get(Application.get_env(:lasso, __MODULE__, []), :placement)
+
+  defp placed?(state) do
+    case placement() do
+      nil -> true
+      placement -> placement.active?(state.instance_id)
+    end
+  end
+
+  defp place(%{start_timer_ref: ref} = state) when ref != nil, do: state
+
+  defp place(state) do
+    case {state.mode, placed?(state)} do
+      {nil, true} -> start_strategies(state)
+      {mode, false} when mode != nil -> stop_strategies(state)
+      _unchanged -> state
+    end
+  end
+
+  defp stop_strategies(state) do
+    if state.ws_strategy, do: WsStrategy.stop(state.ws_strategy)
+    if state.http_strategy, do: HttpStrategy.stop(state.http_strategy)
+    if state.policy_timer_ref, do: Process.cancel_timer(state.policy_timer_ref)
+    if state.round_ref, do: Process.demonitor(state.round_ref, [:flush])
+
+    %{
+      state
+      | mode: nil,
+        ws_strategy: nil,
+        http_strategy: nil,
+        policy_timer_ref: nil,
+        round_ref: nil,
+        http_reduced: false,
+        ws_retry_count: 0
+    }
+  end
+
   defp start_strategies(state) do
     state = start_http_polling(state)
 
@@ -1120,6 +1173,8 @@ defmodule Lasso.BlockSync.Worker do
       state
     end
   end
+
+  defp attempt_ws_reconnect(%{mode: nil} = state), do: state
 
   defp attempt_ws_reconnect(state) do
     if state.config.subscribe_new_heads and state.ws_strategy == nil do

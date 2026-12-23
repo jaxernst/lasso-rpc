@@ -592,6 +592,24 @@ Routes that name no strategy, such as `/rpc/:chain` and `/ws/rpc/:chain`, use `:
 config :lasso, :provider_selection_strategy, :load_balanced
 ```
 
+### Head observation placement
+
+Every node runs background head observations for every upstream it serves. A
+cluster that wants one node to poll each upstream names a placement module:
+
+```elixir
+config :lasso, Lasso.BlockSync.Worker, placement: MyApp.HeadPlacement
+```
+
+The module implements `Lasso.BlockSync.Placement`: `active?(instance_id)`
+returns whether this node runs that upstream's head polling and `newHeads`
+subscription. A node that answers `false` sends that upstream no background
+head traffic and joins none of its rounds. Each worker asks again on every
+cluster topology change and every instance config update, so the work moves
+when the module's answer moves. Client requests, chain identity probes and
+head evidence learned from client reads are unaffected. Without the option
+nothing changes.
+
 ## Learned routing
 
 Four routing effects learned from traffic are enabled by default:

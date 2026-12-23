@@ -8,6 +8,13 @@ defmodule Lasso.Config.ObservationPolicyReloadTest do
 
   @moduletag :integration
 
+  defmodule Placement do
+    @behaviour Lasso.BlockSync.Placement
+
+    @impl true
+    def active?(_instance_id), do: :persistent_term.get({__MODULE__, :active})
+  end
+
   defmodule Upstream do
     import Plug.Conn
 
@@ -40,46 +47,9 @@ defmodule Lasso.Config.ObservationPolicyReloadTest do
   end
 
   test "file-profile reload starts and stops physical head polling with observation demand" do
-    chain_id = 730_000_000 + rem(System.unique_integer([:positive]), 100_000_000)
-    slug = "observation-reload-#{chain_id}"
-    other_slug = "observation-other-#{chain_id}"
-    root = Path.join(System.tmp_dir!(), slug)
-    File.mkdir_p!(root)
+    %{chain_id: chain_id, slug: slug, other_slug: other_slug, root: root, url: url, polls: polls} =
+      boot("observation-reload")
 
-    File.write!(
-      Path.join(root, "public.yml"),
-      "---\nname: Public\nslug: public\n---\nchains: {}\n"
-    )
-
-    polls = start_supervised!({Agent, fn -> %{heads: 0, identity: 0} end})
-    ref = {:observation_reload, chain_id}
-    {:ok, _} = Plug.Cowboy.http(Upstream, [chain_id: chain_id, polls: polls], ref: ref, port: 0)
-    url = "http://127.0.0.1:#{:ranch.get_port(ref)}"
-
-    %{backend_module: original_backend_module, backend_state: original_backend_state} =
-      :sys.get_state(ConfigStore)
-
-    original_client = Application.get_env(:lasso, :http_client)
-
-    on_exit(fn ->
-      :sys.replace_state(ConfigStore, fn state ->
-        %{state | backend_module: original_backend_module, backend_state: original_backend_state}
-      end)
-
-      ConfigStore.reload()
-      Application.put_env(:lasso, :http_client, original_client)
-      Plug.Cowboy.shutdown(ref)
-      File.rm_rf!(root)
-    end)
-
-    {:ok, backend_state} =
-      FileBackend.init(profiles_dir: root, legacy_config_path: root <> "/absent")
-
-    :sys.replace_state(ConfigStore, fn state ->
-      %{state | backend_module: FileBackend, backend_state: backend_state}
-    end)
-
-    Application.put_env(:lasso, :http_client, Lasso.RPC.Transport.HTTP.Client.Finch)
     write_profile(root, slug, chain_id, url, false)
     assert :ok = ConfigStore.reload()
     instance_id = Catalog.lookup_instance_id(slug, chain_id, "rpc")
@@ -168,6 +138,82 @@ defmodule Lasso.Config.ObservationPolicyReloadTest do
     stopped_count = Agent.get(polls, & &1)
     Process.sleep(2_200)
     assert Agent.get(polls, & &1) == stopped_count
+  end
+
+  test "a host placement decides which node polls, and topology changes move the work" do
+    %{chain_id: chain_id, slug: slug, root: root, url: url, polls: polls} = boot("placement")
+    :persistent_term.put({Placement, :active}, false)
+    Application.put_env(:lasso, Worker, placement: Placement)
+
+    on_exit(fn ->
+      Application.delete_env(:lasso, Worker)
+      :persistent_term.erase({Placement, :active})
+    end)
+
+    write_profile(root, slug, chain_id, url, true)
+    assert :ok = ConfigStore.reload()
+    instance_id = Catalog.lookup_instance_id(slug, chain_id, "rpc")
+    Process.sleep(1_500)
+    assert Agent.get(polls, & &1.heads) == 0
+
+    :persistent_term.put({Placement, :active}, true)
+    Phoenix.PubSub.broadcast(Lasso.PubSub, "cluster:topology", {:topology_event, %{}})
+    Lasso.Test.Eventually.assert_eventually(fn -> Agent.get(polls, & &1.heads) > 0 end)
+
+    :persistent_term.put({Placement, :active}, false)
+    Phoenix.PubSub.broadcast(Lasso.PubSub, "cluster:topology", {:topology_event, %{}})
+
+    Lasso.Test.Eventually.assert_eventually(fn ->
+      match?({:ok, %{mode: nil, http_status: nil}}, Worker.get_status(chain_id, instance_id))
+    end)
+
+    stopped_count = Agent.get(polls, & &1.heads)
+    Process.sleep(1_500)
+    assert Agent.get(polls, & &1.heads) == stopped_count
+  end
+
+  defp boot(prefix) do
+    chain_id = 730_000_000 + rem(System.unique_integer([:positive]), 100_000_000)
+    slug = "#{prefix}-#{chain_id}"
+    other_slug = "observation-other-#{chain_id}"
+    root = Path.join(System.tmp_dir!(), slug)
+    File.mkdir_p!(root)
+
+    File.write!(
+      Path.join(root, "public.yml"),
+      "---\nname: Public\nslug: public\n---\nchains: {}\n"
+    )
+
+    polls = start_supervised!({Agent, fn -> %{heads: 0, identity: 0} end})
+    ref = {:observation_reload, chain_id}
+    {:ok, _} = Plug.Cowboy.http(Upstream, [chain_id: chain_id, polls: polls], ref: ref, port: 0)
+    url = "http://127.0.0.1:#{:ranch.get_port(ref)}"
+
+    %{backend_module: original_backend_module, backend_state: original_backend_state} =
+      :sys.get_state(ConfigStore)
+
+    original_client = Application.get_env(:lasso, :http_client)
+
+    on_exit(fn ->
+      :sys.replace_state(ConfigStore, fn state ->
+        %{state | backend_module: original_backend_module, backend_state: original_backend_state}
+      end)
+
+      ConfigStore.reload()
+      Application.put_env(:lasso, :http_client, original_client)
+      Plug.Cowboy.shutdown(ref)
+      File.rm_rf!(root)
+    end)
+
+    {:ok, backend_state} =
+      FileBackend.init(profiles_dir: root, legacy_config_path: root <> "/absent")
+
+    :sys.replace_state(ConfigStore, fn state ->
+      %{state | backend_module: FileBackend, backend_state: backend_state}
+    end)
+
+    Application.put_env(:lasso, :http_client, Lasso.RPC.Transport.HTTP.Client.Finch)
+    %{chain_id: chain_id, slug: slug, other_slug: other_slug, root: root, url: url, polls: polls}
   end
 
   defp write_profile(
