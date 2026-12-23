@@ -8,6 +8,7 @@ defmodule LassoCore.Breaker do
 
   @type phase :: :closed | :open | :half_open
   @type mode :: :shared | :dedicated
+  @type origin :: :client | :system
 
   @doc """
   Whether a retriable failure counts against a breaker. A breaker shared across profiles counts
@@ -29,15 +30,25 @@ defmodule LassoCore.Breaker do
   def counts?(_mode, _category, marked), do: marked
 
   @doc """
-  What a success does: a closed breaker forgets its failures, and an open or half-open one
-  closes. One success is enough because the half-open lease admits one attempt at a time for
+  What a success does, given whether a client request has failed since the last success: a
+  closed breaker forgets its failures, and an open or half-open one closes.
+  A system request's success, such as a head poll's, leaves a closed breaker's failures in place
+  while a client failure is that recent, since answering a poll says little about serving reads.
+  Every success clears the flag, so a second poll with no failed read between clears what earlier
+  reads left. One success closes because the half-open lease admits one attempt at a time for
   every profile sharing the breaker: requiring a second success in a row lets any caller whose
   attempt cannot fit the provider's latency reset the count, so a recovered but slow provider
-  could stay out of service for as long as short-budget callers keep arriving.
+  could stay out of service while short-budget callers keep arriving.
   """
-  @spec success(phase()) :: :clear_failures | :close
-  def success(:closed), do: :clear_failures
-  def success(_phase), do: :close
+  @spec success(phase(), origin(), boolean()) :: :clear_failures | :keep_failures | :close
+  def success(:closed, :system, true), do: :keep_failures
+  def success(:closed, _origin, _client_failed?), do: :clear_failures
+  def success(_phase, _origin, _client_failed?), do: :close
+
+  @doc "Whether a client request has failed since the last success, after a counted failure."
+  @spec client_failed?(origin(), boolean()) :: boolean()
+  def client_failed?(:client, _client_failed?), do: true
+  def client_failed?(:system, client_failed?), do: client_failed?
 
   @doc "How many counted failures open a closed breaker: the category's own count, or the default."
   @spec failure_threshold(%{optional(atom()) => pos_integer()}, atom(), pos_integer()) ::

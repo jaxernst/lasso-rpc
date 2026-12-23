@@ -71,6 +71,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
     :last_failure_time,
     :config,
     inflight_count: 0,
+    client_failed_since_success?: false,
     half_open_max_inflight: 1,
     opened_by_category: nil,
     recovery_timer_ref: nil,
@@ -291,15 +292,22 @@ defmodule Lasso.Core.Support.CircuitBreaker do
   end
 
   @doc false
-  @spec report_canonical(AdmissionReceipt.t(), AttemptTerminal.t(), Projection.t()) ::
+  @spec report_canonical(
+          AdmissionReceipt.t(),
+          AttemptTerminal.t(),
+          Projection.t(),
+          Breaker.origin()
+        ) ::
           :ok | {:error, :saturated | :stale}
   def report_canonical(
         %AdmissionReceipt{kind: :closed} = receipt,
         fact,
-        %{breaker_effect: _} = projection
+        %{breaker_effect: _} = projection,
+        origin
       ) do
     with {:ok, route_generation} <- current_fact_generation(fact),
          signal when signal != :neutral <- canonical_control_signal(fact, projection) do
+      signal = if origin == :system, do: {:system, signal}, else: signal
       ControlRing.enqueue(receipt, {:route_generation, route_generation, signal})
     else
       _neutral_or_stale -> :ok
@@ -309,7 +317,8 @@ defmodule Lasso.Core.Support.CircuitBreaker do
   def report_canonical(
         %AdmissionReceipt{kind: :half_open} = receipt,
         fact,
-        %{breaker_effect: _} = projection
+        %{breaker_effect: _} = projection,
+        _origin
       ) do
     case {current_fact_generation(fact), canonical_control_signal(fact, projection)} do
       {{:ok, _route_generation}, :neutral} ->
@@ -736,7 +745,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
 
   @impl true
   def handle_call({:report_external_sync, outcome}, _from, state) do
-    new_state = apply_result(outcome, state)
+    new_state = apply_result(outcome, state, :client)
     {:reply, new_state.state, new_state}
   end
 
@@ -782,7 +791,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
 
   @impl true
   def handle_cast({:report_external, outcome}, state) do
-    new_state = apply_result(outcome, state)
+    new_state = apply_result(outcome, state, :client)
     {:noreply, new_state}
   end
 
@@ -829,6 +838,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
       state
       | state: :closed,
         failure_count: 0,
+        client_failed_since_success?: false,
         inflight_count: 0,
         last_failure_time: nil,
         opened_by_category: nil,
@@ -1167,7 +1177,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
           true ->
             result
             |> normalize_transport_result()
-            |> apply_result(state_without_attempt)
+            |> apply_result(state_without_attempt, :client)
             |> release_half_open_attempt(attempt)
         end
 
@@ -1472,13 +1482,18 @@ defmodule Lasso.Core.Support.CircuitBreaker do
       else: state
   end
 
-  defp apply_control_signal(:neutral, state, _generation, _epoch), do: state
+  defp apply_control_signal({:system, signal}, state, _generation, _epoch),
+    do: apply_origin_signal(signal, state, :system)
 
-  defp apply_control_signal(:success, state, _generation, _epoch) do
-    apply_result({:ok, :control_success}, state)
-  end
+  defp apply_control_signal(signal, state, _generation, _epoch),
+    do: apply_origin_signal(signal, state, :client)
 
-  defp apply_control_signal({:failure, category, breaker_penalty?}, state, _generation, _epoch) do
+  defp apply_origin_signal(:neutral, state, _origin), do: state
+
+  defp apply_origin_signal(:success, state, origin),
+    do: apply_result({:ok, :control_success}, state, origin)
+
+  defp apply_origin_signal({:failure, category, breaker_penalty?}, state, origin) do
     error =
       JError.new(-32_000, "Bounded breaker control failure",
         category: category,
@@ -1486,17 +1501,17 @@ defmodule Lasso.Core.Support.CircuitBreaker do
         breaker_penalty?: breaker_penalty?
       )
 
-    apply_result({:error, error}, state)
+    apply_result({:error, error}, state, origin)
   end
 
-  defp apply_result(result, state) do
+  defp apply_result(result, state, origin) do
     case result do
       {:ok, _value} ->
-        handle_success(state)
+        handle_success(state, origin)
 
       {:error, %JError{retriable?: true} = reason} ->
         if counts_against_breaker?(reason, state),
-          do: handle_failure(reason, state),
+          do: handle_failure(reason, state, origin),
           else: handle_neutral(reason, state)
 
       {:error, %JError{retriable?: false}} ->
@@ -1510,7 +1525,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
           )
 
         if jerr.retriable? and counts_against_breaker?(jerr, state),
-          do: handle_failure(jerr, state),
+          do: handle_failure(jerr, state, origin),
           else: handle_neutral(jerr, state)
 
       other ->
@@ -1526,7 +1541,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
             retriable?: false
           )
 
-        handle_failure(jerr, state)
+        handle_failure(jerr, state, origin)
     end
   end
 
@@ -1548,10 +1563,13 @@ defmodule Lasso.Core.Support.CircuitBreaker do
     Breaker.counts?(mode, category, marked not in [nil, false])
   end
 
-  defp handle_success(state) do
-    case Breaker.success(state.state) do
+  defp handle_success(state, origin) do
+    case Breaker.success(state.state, origin, state.client_failed_since_success?) do
       :clear_failures ->
-        %{state | failure_count: 0}
+        %{state | failure_count: 0, client_failed_since_success?: false}
+
+      :keep_failures ->
+        %{state | client_failed_since_success?: false}
 
       :close when state.state == :half_open ->
         reset_to_closed(state, :half_open)
@@ -1582,6 +1600,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
       state
       | state: :closed,
         failure_count: 0,
+        client_failed_since_success?: false,
         inflight_count: 0,
         last_failure_time: nil,
         opened_by_category: nil,
@@ -1607,7 +1626,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
     new_state
   end
 
-  defp handle_failure(%JError{category: error_category} = error, state) do
+  defp handle_failure(%JError{category: error_category} = error, state, origin) do
     current_time = System.monotonic_time(:millisecond)
 
     threshold =
@@ -1618,6 +1637,9 @@ defmodule Lasso.Core.Support.CircuitBreaker do
       )
 
     cooldown = state.recovery_timeout
+
+    client_failed? = Breaker.client_failed?(origin, state.client_failed_since_success?)
+    state = %{state | client_failed_since_success?: client_failed?}
 
     case Breaker.failure(state.state, state.failure_count, threshold) do
       {:open, new_failure_count} ->

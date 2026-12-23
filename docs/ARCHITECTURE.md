@@ -32,6 +32,12 @@ profile. Lasso starts its own `Lasso.PubSub`. Use one engine per BEAM node.
 If the host enables durable block publication, call
 `Lasso.BlockPublication.Operator.quiesce_local()` in the host's
 `Application.prep_stop/1` to retire the local serving grants before shutdown.
+A host that writes the journal itself wraps each write in
+`Lasso.BlockPublication.Runtime.announce(key, result)`, or broadcasts the topic and
+message `Runtime.wake/0` returns after it commits, so every runtime installs the change without
+waiting for its next inventory. A runtime that manages no scope reads the
+journal every `reconcile_interval_ms` (default: the 1 s progress tick). Inventories start that
+interval apart, counted from the previous start; one that takes longer is followed at once.
 
 Require `LassoWeb.RPCIngress` in a Phoenix router and call `http_routes()`
 on it to mount HTTP and batch under `/rpc`. Import `Phoenix.Controller.accepts/2`
@@ -748,6 +754,31 @@ keys, upper-case hex digits and leading zeros in quantities read alike everywher
 judged as written. A row marked `removed: true` is altered, since an `eth_getLogs` answer never
 holds a log reorganized away.
 
+### Log answer comparison
+
+`LassoCore.LogCompare` says where two `eth_getLogs` answers to the same numeric range differ,
+block by block, without either answer's rows. Nothing on the request path calls it yet. Asked
+for it, the envelope decoder's pass that folds rows into the filter summary also folds them
+into one entry per block (`Lasso.Core.Transport.LogBlocks`): its number, the 32 bytes of its
+hash, its `blockTimestamp`, its row count and a SHA-256 over its rows in order. A row
+contributes `logIndex` and `transactionIndex` as integers, `address`, `topics`, `data` and
+`transactionHash` as lower-case hex, and `removed` only when true; other keys and key order are
+left out. For otherwise comparable entries with the same block hash, different timestamps count
+as a content difference when both sides supply one. Each is read as seconds first: a value
+above 99,999,999,999 is in milliseconds and keeps its whole seconds. A timestamp omitted by one
+side does not by itself make the entries differ. Unasked, the pass computes nothing more than
+before.
+
+`compare/3` takes both lists and the range the request named. Within it, a block is
+`:content` (same hash, other rows), `:fork` (another hash), `{:only, side}`, `:order` (out of
+ascending order or given twice) or `:unread`. A row spelling the digest does not read, such as
+a case variant of a field name, a repeated key, a quantity that is no hex string or has
+leading zeros, or more than four topics, makes its block `:unread`, never equal, so it can cost a proof of that block but
+cannot hide a difference. A side is cut short when it is a per-block prefix of the other. The
+comparison never says which side is right; proving the differing blocks
+([Log proofs](#log-proofs)) does. Rows outside the range are the filter check's to catch: an
+answer is compared only after passing it, and one that fails it is a failed attempt.
+
 ### Log evidence check
 
 The check is opt-in per chain of a profile: it runs only when the chain of the profile a
@@ -1265,7 +1296,9 @@ failures say the same thing about each of them.
 
 ### State Machine
 
-- **:closed** → **:open**: After `failure_threshold` consecutive failures
+- **:closed** → **:open**: After `failure_threshold` counted failures since the
+  count was last cleared. A client success clears it; a system success clears it
+  only if no client request has failed since the last success
 - **:open** → **:half_open**: After `recovery_timeout`
 - **:half_open** → **:closed**: On one successful half-open attempt
 - **:half_open** → **:open**: On any counted failure, for the same
@@ -1374,6 +1407,41 @@ connection-class route with its lease free. Without head-poll closes, a recovere
 provider would stay out of service for as long as its peer stayed healthy, and on
 `/priority` the operator's first choice would not come back.
 
+System requests cannot hold a failing circuit closed, though. A closed breaker
+remembers whether a client request has failed since the last success. A client
+success clears the failure count and that mark. A system success, such as a head
+poll's, clears the mark and keeps the count if the mark was set; otherwise it
+clears the count too. Answering `eth_blockNumber` says little about whether the
+provider serves reads, so failed reads that keep arriving between polls reach the
+threshold however often polls succeed. Without the mark, a provider that answered
+every poll while failing every read would never open while fewer than the
+threshold's worth of reads fell between two polls. Once client failures stop, the
+second successful poll after the last one clears the count. So on an idle provider
+failed polls never add up across successful ones, and a failed poll cannot join
+failed reads from before the last two successful polls to open the circuit.
+
+When failed reads arrive less often than successful polls, an interval with no
+failed read clears the accumulated count at its closing poll. The circuit can
+still open if enough failures arrive before the next reset. In one-minute CI runs
+with a successful poll every second and a five-failure threshold for server
+errors, one failing read per second opened the circuit 10 times (50 failed reads).
+One failing read every 1.5 seconds produced 40 failed reads and no opens.
+
+The mark does not say which request failed. A backup that receives only the
+failovers of a request every provider fails, such as one returning -32603
+everywhere, gets no client success to clear its count, so while that request keeps
+arriving the backups can open together even though they serve other reads well.
+If the primary then fails as well, reads can go unserved while every route is
+open. Client reads do reach a half-open backup once no closed route is left, one at
+a time, and the first success closes it. In CI runs with good reads every 100 ms
+and that request every 300 ms, 10 or 11 good reads went unserved in the first
+second after the primary failed, all within one cooldown of the backups opening,
+and every read after that was served; with the same workload, main served them all.
+A backup that still receives only that request keeps reopening while it lasts.
+While that backup is open, other reads have one fewer failover route. The count is
+also shared across error types and methods, so a provider that keeps failing one
+method opens for all of them.
+
 One success is a thin signal, and a provider that answers it and then misbehaves
 makes the circuit flap:
 
@@ -1384,9 +1452,13 @@ makes the circuit flap:
   half-open route, the next attempt closes it again a cooldown later, so a cycle
   takes about one second; beside a healthy peer the cycle is the head poll
   interval, as below.
-- **Fails reads while head polls succeed.** A head poll that finds the circuit
-  half-open closes it, failed reads reopen it, and client requests skip the
-  half-open route until the next poll. If each successful head poll closes the
+- **Fails reads while head polls succeed.** While failed reads arrive between
+  every two polls, successful polls keep them counted and the circuit opens at the
+  threshold; when they arrive less often than polls, it opens late or not at
+  all, as above.
+  Once it is open, a head poll that finds the circuit half-open closes it, failed
+  reads reopen it, and client requests skip the half-open route until the next
+  poll. If each successful head poll closes the
   circuit and enough reads fail to reopen it before the next poll, the five-error
   threshold costs at least 25 failed attempts per minute at a 12-second interval
   (the default for an unknown block time), 60 at 5 seconds (the floor of the
@@ -1777,6 +1849,15 @@ end
 **Non-retriable**:
 
 - `:invalid_params`, `:invalid_request`, `:parse_error`, `:user_error`, `:client_error`
+
+A JSON-RPC error with code 429 is `:rate_limit` whatever its message, since it
+carries HTTP 429 in the error envelope; a message about some other failure would
+otherwise count a provider's own throttling against its circuit. Explicit
+execution-revert and invalid-argument wording still outranks the code, because the
+caller caused that error. The whole message `request limit reached` is `:rate_limit`
+under any code that is not definitive. It is matched only whole, ignoring case,
+surrounding whitespace and one trailing period, because the same words also end
+block-range and gas-limit refusals.
 
 **No circuit breaker penalty**:
 
