@@ -1010,11 +1010,12 @@ circuit after three failures. While a connection-class circuit is half-open with
 its lease free, the route keeps its normal priority position, so ordinary requests
 can recover it even with background observations disabled. A refused connection
 says nothing about how the provider behaves once connected, so a half-open trial
-that connects and times out ends that priority. The route then ranks like any
-other half-open route, behind closed peers, until a success closes the circuit.
-An open the probe coordinator requests keeps the mark, so gap filling still
-retries that provider for a backfill it refused. Rate limits never open a
-circuit. Until its `Retry-After` expires, a rate-limited
+that connects and times out ends that priority, whatever the caller's budget, as
+it did when that timeout reopened the circuit. The route then ranks like any
+other half-open route, behind closed peers, until a success closes the circuit or
+refused connections reopen it. An open the probe coordinator requests keeps the
+mark, so gap filling still retries that provider for a backfill it refused. Rate
+limits never open a circuit. Until its `Retry-After` expires, a rate-limited
 provider ranks after every provider that is not rate-limited, and it still serves
 when no other route remains.
 
@@ -1023,10 +1024,11 @@ that a provider was slower than that attempt's share of one request's budget. It
 asks the probe coordinator to probe the instance instead. The coordinator runs one
 probe of an instance at a time and counts consecutive probe timeouts; at two it
 opens the HTTP circuit, so an upstream that accepts requests and never answers
-still has its circuit opened. A probe success resets only that count. Probes never close a
-circuit or count toward its recovery, and no other probe outcome reaches the
-breaker. Routed request outcomes drive circuit recovery, and those include head
-polls and the other system requests sent through the request pipeline.
+still has its circuit opened. A probe success resets only that count. Probes
+never close a circuit or count toward its recovery, and no other probe outcome
+reaches the breaker. Routed request outcomes drive circuit recovery, and those
+include head polls and the other system requests sent through the request
+pipeline.
 
 A half-open attempt's timeout is neutral too. It gives the lease back without
 reopening the circuit, so the circuit stays half-open for the next success from
@@ -1044,7 +1046,7 @@ polls, on a route with no closed peer. It is half-open most of the time, and
 between probe timeouts the lease admits one caller after another, so on each
 node and circuit about one request is nearly always waiting out its whole attempt
 budget B there, up to 60,000 / B callers a minute. Counting half-open timeouts
-admitted at most one per budget and cooldown, 60,000 / (B + 1,000) a minute with
+admitted about one per budget and cooldown, 60,000 / (B + 1,000) a minute with
 the default cooldown: at a 3 second budget that is about 15 against up to 20, and
 at 150 ms about 52 against up to 400. A longer cooldown would refuse those
 requests at once. Beside a closed peer the half-open route ranks behind it, and
@@ -1053,10 +1055,12 @@ neither rule makes callers wait there.
 A provider whose probes answer while its reads hang pays the same cost for
 longer. Once counted failures open its circuit, nothing reopens it, so it stays
 half-open and admits one waiting caller after another, where counting half-open
-timeouts kept it open most of the time: with no peer, about 30% more waiting
-callers at a 3 second budget and 7 times as many at 150 ms. If its circuit is
-closed when its reads start to hang, it stays closed under either rule, because
-read timeouts are neutral and the answered probes end each probe-timeout streak.
+timeouts kept it open for a cooldown after each wait: about a quarter of the time
+at a 3 second budget and most of the time at 150 ms. With no peer that is about a
+third more waiting callers at 3 seconds and about 7.6 times as many at 150 ms. If
+its circuit is closed when its reads start to hang, it stays closed under either
+rule, because read timeouts are neutral and the answered probes end each
+probe-timeout streak.
 
 The probe path has limits. The coordinator probes only an instance that an
 observation policy references and that is not rate-limited, so a hung instance
@@ -1068,8 +1072,8 @@ best, under steady traffic, a provider that hangs completely, probes included,
 opens about 10 to 12 seconds after its first request timeout. That first timeout
 itself comes up to one attempt budget after the hang starts. Backoff from earlier
 probe failures that were not timeouts can hold the first probe back by up to
-36 seconds, and a due probe waits up to 60 seconds after a recent successful
-one. The open does not take the provider out for long: the circuit is half-open
+36 seconds, and after a successful due probe the next due probe waits up to 60
+seconds. The open does not take the provider out for long: the circuit is half-open
 again about a second later, and later probes back off until they are 24 to 36
 seconds apart, so it reopens on each probe timeout and in between admits callers
 as above.
