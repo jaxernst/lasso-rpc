@@ -390,8 +390,9 @@ so publication depends on local worker startup.
 - Dispatches events to consumers via `InstanceSubscriptionRegistry` (duplicate-key Registry),
   addressing each event to every attached instance
 - Detects stale `newHeads` at the shortest `new_heads_timeout_ms` among the profiles attached
-  through its instances, read from the socket's fleet row. A provider's first head is due in the
-  same time, or in at least 30 seconds if its feed went quiet in the last five minutes
+  through its instances, read from the socket's fleet row. The first head is due within that
+  timeout. While the socket is marked recently quiet, the first-head timeout is the greater of
+  that timeout and 30 seconds
 
 **UpstreamSubscriptionPool** (`Lasso.Core.Streaming.UpstreamSubscriptionPool`)
 
@@ -1032,27 +1033,32 @@ Clients receive continuous event stream without gaps.
 ### Quiet and Lagging newHeads Feeds
 
 A connected provider can stop sending heads, or keep sending old ones. `new_heads_timeout_ms`
-bounds both. `Lasso.Core.Streaming.HeadFeed` looks for a better provider beside the stream,
-which keeps its own provider unless one is found:
+sets the silence threshold and, with a known block time, the lag threshold for starting a check.
+`Lasso.Core.Streaming.HeadFeed` looks for a better provider beside the stream, which keeps its
+own provider unless one is found:
 
 - **Quiet for the timeout.** The stream resubscribes on its provider at once and replays what it
   missed over HTTP. Beside it, Lasso asks the other WebSocket providers for `eth_blockNumber` in
-  parallel, for at most 2 seconds. If providers answer and none is ahead of the last head the
-  feed sent, the chain has paused, and the check ends. If nobody answers, or the feed never sent
-  a head, every provider is tried.
+  parallel, for at most 2 seconds. If the feed has sent a head and at least one provider answers,
+  Lasso tries only eligible providers reporting a greater height. If none reports one, the check
+  ends. If nobody answers or the feed has never sent a head, every eligible provider is a
+  candidate.
 - **Behind by the timeout's worth of blocks.** The head round's lag starts the same check, at
   most every 30 seconds. Only providers at least that far ahead are tried. This needs two
   providers with background observation, and a block time from the profile or from Lasso.
 
-Trying a provider means subscribing to its feed, in priority order, each for at most the
-timeout. The stream moves when all of these hold:
+Lasso tries candidates in order until one qualifies. The order is priority, after moving recently
+quiet providers and those too far ahead to replay to the end. After acquiring each candidate's
+subscription, it waits up to the timeout for the first head. The stream moves when all of these
+hold:
 
-- That feed delivers a head that is ahead, and isn't the timeout behind the last block the
-  stream delivered.
-- One provider serves both ends of the remaining gap over HTTP, fast enough to replay it within
-  15 seconds. The move replays through that provider.
+- That head is ahead, and isn't the timeout behind the last block the stream delivered.
+- One HTTP provider serves the first and last blocks of the remaining gap. Lasso multiplies the
+  last block's successful read time by the number of blocks and proceeds if the estimate is at
+  most 15 seconds. Replay uses that provider.
 - The gap leaves a tenth of the replay allowance free.
-- A quiet feed hasn't sent a head in the meantime.
+- For a quiet feed, its last reported height still equals the height recorded when the check
+  began.
 
 A move doesn't count the old provider as failed, so it can take the stream back.
 
