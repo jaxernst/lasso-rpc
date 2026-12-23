@@ -91,18 +91,22 @@ contradicts the answer, Lasso rejects that answer and tries another eligible ups
 every answer is rejected, the client gets a retryable `-32000` error,
 `Upstream logs contradict block evidence`. When upstreams return different verified header hashes for
 the same height and no eligible alternate settles the request, the default is the retryable
-`-32000` error `Upstreams disagree about this block, retry`. Before that, each other upstream's
-answer is checked against the original evidence, then against the blocks read from the upstream
-whose header named the other block. A full match on the second side, from an upstream that did
-not supply that evidence, is served unverified instead.
+`-32000` error `Upstreams disagree about this block, retry`. Lasso checks each alternate against
+the original evidence first. An alternate contradicted for a block it identifies is rejected.
+An alternate names its block at each height through its rows there or its own upstream's
+header, and one that can't is rejected. For a remaining unresolved alternate that names its own
+block, Lasso can check the whole requested range against the instance whose header conflicted. A
+full match on evidence from an instance other than the alternate is served unverified.
 
 Evidence reads count against your provider plans. To check a block named by number, Lasso reads
 its header to learn the hash. Concurrent requests in the same profile, with the same provider
-pin and exclusions, can share that fetch. If
+pin, failover setting, upstream transport and exclusions, can share that fetch. If
 the block may contain matching logs and its receipts are needed, the fetch also reads the
 receipts. A failed fetch can try a second source. Confirming a block hash, or cross-checking a
-match on the answering upstream's own evidence, can add a header read, and a disagreement can
-add one more read of each block from the upstream on its other side. The
+match on the answering upstream's own evidence, can add a header read. During a disagreement,
+an alternate's own upstream can add a header read for a block its answer has no row in. This
+second check can add a header read and, when needed, a receipts read per block, within the same
+500 ms wait. The
 reads go to any provider the profile lets serve `eth_getBlockByNumber`, `eth_getBlockByHash` and
 `eth_getBlockReceipts`, also one it never asks for logs, but never to a provider with a
 `request_budget`.

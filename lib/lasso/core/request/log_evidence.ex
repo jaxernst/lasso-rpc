@@ -133,7 +133,7 @@ defmodule Lasso.RPC.LogEvidence do
     {:select, profile, opts.profile_admission,
      [
        strategy: if(opts.strategy == :priority, do: :priority, else: :load_balanced),
-       transport: opts.transport || :http,
+       transport: opts.transport,
        exclude: opts.exclude_providers
      ]}
   end
@@ -172,12 +172,10 @@ defmodule Lasso.RPC.LogEvidence do
           plan = await(plan, until_us)
           verdict = LogEvidence.judge(plan.selectors, plan.results, plan.filter, rows)
           {verdict, plan} = prove_rows(verdict, plan, rows, until_us)
-          checked = confirm(verdict, plan, rows, walk.channel, until_us)
-          {verdict, conflict} = vouched(checked, plan, walk.channel, until_us)
-          {verdict, %{plan | conflict: conflict}}
+          settle(verdict, plan, rows, walk.channel, until_us)
 
         _unreadable ->
-          {{:unverified, :unreadable_answer}, %{plan | conflict: nil}}
+          {{:unverified, :unreadable_answer}, %{plan | conflict: nil, named: nil}}
       end
 
     waited_us = now_us() - started_us
@@ -462,10 +460,12 @@ defmodule Lasso.RPC.LogEvidence do
     end
   end
 
-  # Requests share a fetch only within one routing scope: the same pin, failover and exclusions.
+  # Requests share a fetch only within one routing scope: the same pin, failover, transport and
+  # exclusions.
   defp share(%{opts: %RequestOptions{} = opts}),
     do:
-      {opts.provider_override, opts.failover_on_override, Enum.sort(opts.exclude_providers || [])}
+      {opts.provider_override, opts.failover_on_override, opts.transport || :http,
+       Enum.sort(opts.exclude_providers || [])}
 
   defp begin({chain_id, _profile} = scope, selectors, filter, candidates, share, last \\ []) do
     plan = %{
@@ -473,6 +473,8 @@ defmodule Lasso.RPC.LogEvidence do
       share: share,
       only: nil,
       conflict: nil,
+      disagreed: false,
+      named: nil,
       side: nil,
       candidates: candidates,
       selectors: selectors,
@@ -588,9 +590,7 @@ defmodule Lasso.RPC.LogEvidence do
         alias: :erlang.alias()
     }
 
-    head = head(elem(plan.scope, 0))
-    side = Enum.reduce(plan.selectors, side, &fetch(&2, &1, plan.filter, head))
-    second(%{plan | side: {:read, side}}, walk)
+    second(%{plan | side: read_side(side)}, walk)
   end
 
   def second(%{side: {:read, side}} = plan, %{ctx: ctx} = walk) do
@@ -613,7 +613,19 @@ defmodule Lasso.RPC.LogEvidence do
       {unverified(:evidence_failed), plan}
   end
 
+  def second(%{side: :failed} = plan, _walk), do: {unverified(:evidence_failed), plan}
   def second(plan, _walk), do: {unverified(:no_evidence_route), plan}
+
+  # A side whose fetches could not start is closed and never fetched again in the request.
+  defp read_side(side) do
+    head = head(elem(side.scope, 0))
+    {:read, Enum.reduce(side.selectors, side, &fetch(&2, &1, side.filter, head))}
+  rescue
+    error ->
+      Logger.warning("Log evidence check failed: #{Exception.message(error)}")
+      close(side)
+      :failed
+  end
 
   defp judge_side(side, {:ok, rows}),
     do: LogEvidence.judge(side.selectors, side.results, side.filter, rows)
@@ -820,10 +832,18 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp read_done(fetch, _kind, {:error, reason}), do: {:done, fetch, {:unverified, reason}}
 
+  # A single-instance read leaves a block another instance supplied credited to that one.
   defp read_done(fetch, :receipts, evidence) do
-    Cache.put_block(fetch.chain_id, evidence, fetch.route.instance_id)
+    if not (fetch.only && held?(fetch.chain_id, evidence)),
+      do: Cache.put_block(fetch.chain_id, evidence, fetch.route.instance_id)
+
     {:done, fetch, evidence}
   end
+
+  defp held?(chain_id, {:verified, block}),
+    do: match?({:verified, _block, _supplier}, Cache.get(chain_id, block.hash))
+
+  defp held?(_chain_id, _evidence), do: false
 
   # Receipts are read by the verified header's hash, so an upstream that has moved to another
   # block at that height lacks them instead of answering with the other block's.
@@ -1039,8 +1059,27 @@ defmodule Lasso.RPC.LogEvidence do
     min(started_us + budget_us, RequestContext.deadline_us(ctx) - @delivery_reserve_us)
   end
 
-  # The verdict once the blocks to confirm were read again, with the first instance whose header
-  # named another hash.
+  # Before a dispute, the blocks to confirm are read again and a same-source match is cross-checked,
+  # keeping the first instance whose header named another hash. During one, the alternate's own
+  # upstream names each numbered block its rows leave out.
+  defp settle(verdict, %{side: nil} = plan, rows, channel, until_us) do
+    checked = confirm(verdict, plan, rows, channel, until_us)
+    {verdict, conflict} = vouched(checked, plan, channel, until_us)
+    {verdict, %{plan | conflict: conflict, disagreed: plan.disagreed or conflict != nil}}
+  end
+
+  defp settle(verdict, plan, rows, channel, until_us) do
+    route = if usable?(channel, ["eth_getBlockByNumber"]), do: channel
+
+    outcomes =
+      for {_selector, hash} = block <- LogEvidence.unnamed(plan.selectors, plan.results, rows),
+          do: if(hash, do: compare(plan, block, route, until_us), else: :none)
+
+    named = LogEvidence.named(verdict, outcomes)
+    verdict = if outcomes == [], do: verdict, else: LogEvidence.confirmed(verdict, outcomes)
+    {verdict, %{plan | named: named}}
+  end
+
   defp confirm(verdict, plan, rows, channel, until_us) do
     case LogEvidence.to_confirm(verdict, plan.selectors, plan.results, plan.filter, rows) do
       [] ->

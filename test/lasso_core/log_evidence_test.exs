@@ -287,6 +287,31 @@ defmodule LassoCore.LogEvidenceTest do
     end
   end
 
+  test "unnamed/3 lists each numbered block the answer has no row in, with its evidence's hash",
+       ctx do
+    selector = {:number, ctx.number}
+    next = {:number, ctx.number + 1}
+    hash = ctx.block.hash
+    evidence = %{selector => {:verified, ctx.block}}
+
+    assert [{^selector, ^hash}, {^next, nil}] =
+             LogEvidence.unnamed([selector, next], evidence, [])
+
+    assert [{^next, nil}] = LogEvidence.unnamed([selector, next], evidence, ctx.logs)
+    assert [] = LogEvidence.unnamed([{:hash, hash}], %{}, [])
+  end
+
+  test "named/2 needs every own header to name the evidence's block" do
+    fork = {:unverified, :different_block}
+
+    assert LogEvidence.named(:matched, []) == :same
+    assert LogEvidence.named({:contradicted, :missing}, [:same, :same]) == :same
+    assert LogEvidence.named(fork, []) == :other
+    assert LogEvidence.named(:matched, [:same, :other]) == :other
+    assert LogEvidence.named(fork, [:none]) == :none
+    assert LogEvidence.named(:matched, [:other, :none]) == :none
+  end
+
   test "held/2 refuses only a known disagreement, and only under :error" do
     held = fn reason -> %{verdict: {:unverified, reason}, basis: :independent, blocks: []} end
     disputed = held.(:sources_disagree)

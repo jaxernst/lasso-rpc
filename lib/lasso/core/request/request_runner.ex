@@ -435,14 +435,16 @@ defmodule Lasso.RPC.RequestRunner do
   # header did not confirm the evidence's block, that names other transaction hashes, or with a
   # row the proof cannot read, is held while the request's other candidates are tried. It gives
   # way to an alternate that matches the evidence or holds every log it has, or that was not
-  # checked. When two upstreams disagree, only evidence the alternate did not supply itself can
-  # show it complete. When they disagree about a block, an alternate that fails that check but
-  # is not contradicted is judged again on the dispute's other side, the evidence of the instance
-  # whose header named the other block, as `LogEvidence.second/2` reads it; a full match there
-  # that is not its own is served unverified, never verified. An answer with rows past the last
-  # receipt is held the same way, and gives way only to an alternate that matches the same
-  # blocks, whoever supplied their evidence, since it is bound to their hashes; an alternate with
-  # such rows too ends the search, and the original is served. During a missing-block recovery, an
+  # checked. Once any header in the request has named another block, or two upstreams disagree,
+  # only evidence the alternate did not supply itself can show it complete. While a dispute about
+  # a block is open, an alternate settles nothing unless it names its own block at every height,
+  # through its rows or its own upstream's header. Naming the original evidence's block everywhere
+  # keeps its first verdict; naming another sends it to the dispute's other side, the evidence of
+  # the instance whose header named the other block, as `LogEvidence.second/2` reads it, where only
+  # a full match that is not its own is served, unverified; a missing header refuses it. An
+  # answer with rows past the last receipt is held the same way, and gives way only to an
+  # alternate that matches the same blocks, whoever supplied their evidence, since it is bound to
+  # their hashes; an alternate with such rows too ends the search, and the original is served. During a missing-block recovery, an
   # alternate that contradicts the evidence, or is missing the same logs, gives way to the held
   # original.
   defp verify_logs(
@@ -459,14 +461,13 @@ defmodule Lasso.RPC.RequestRunner do
         state.held_logs
       )
 
-    trusted? = finding.basis == :independent or not disputed?
+    trusted? = finding.basis == :independent or not (disputed? or plan.disagreed)
 
     case {state.held_logs, state.recovery, finding.verdict} do
       {%{finding: %{verdict: @beyond} = held}, _, _} -> past(held, finding, state, report)
-      {%{}, _, found} when found in @complete and trusted? -> {state, %{report | recovery: nil}}
       {%{}, _recovery, {:unverified, :disabled}} -> {state, %{report | recovery: nil}}
-      {%{}, _recovery, {:contradicted, reason}} -> {:contradicted, reason, state}
-      {%{finding: %{verdict: @contested}}, _, _} -> second_side(state, finding, report)
+      {%{finding: %{verdict: @contested}}, _, _} -> contested(state, finding, report)
+      {%{}, _, found} when found in @complete and trusted? -> {state, %{report | recovery: nil}}
       {%{}, _recovery, verdict} -> refused(state, verdict)
       {nil, {_, _}, {:contradicted, _reason}} -> {:unproven, state}
       {nil, {_, _}, {:unverified, reason}} when reason in @held -> {:unproven, state}
@@ -481,6 +482,15 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp verify_logs(state, report), do: {state, report}
+
+  defp contested(%{evidence: %{named: :other}} = state, finding, report),
+    do: second_side(state, finding, report)
+
+  defp contested(%{evidence: %{named: :same}} = state, %{basis: :independent} = finding, report)
+       when finding.verdict in @complete,
+       do: {state, %{report | recovery: nil}}
+
+  defp contested(state, finding, _report), do: refused(state, finding.verdict)
 
   defp second_side(state, finding, report) do
     case LogEvidence.second(state.evidence, state.walk) do

@@ -865,7 +865,8 @@ confirming header arrives, the match stays `same_source`. The headers for both b
 range are read at once, and a route whose reads failed in the last five minutes is not asked,
 since every such match would wait on it. The basis records which instance the evidence is
 credited to, not every one that agreed with it. Requests share a fetch only within one routing
-scope: the same pin, failover setting and exclusions, so a pinned or excluding request reads
+scope: the same pin, failover setting, upstream transport (HTTP unless the request names one)
+and exclusions, so a pinned or excluding request reads
 only within its scope, and joins only requests that have the same one.
 
 An accepted answer waits for missing evidence at most 500 ms per request, and never closer
@@ -919,20 +920,31 @@ instead, its Outcome carries `log_dispute: true`, and `[:lasso, :rpc, :log_evide
 counts it. Before that, a dispute has two sides: the original evidence, and the evidence of the
 instance whose header named the other block, which is the answering upstream, or the third
 route that confirmed or cross-checked for it. The first instance is kept when headers conflict
-at two heights. Each alternate is judged on the original evidence first, exactly as for any
-hold, so a match on evidence another instance supplied is served as it is, `verified`
-included. An alternate that fails that check and is not contradicted is judged on the other
-side: every block of the request read afresh from that instance, once per request, within the
-request's 500 ms, by fetches of the request's own that read no other instance and use no
-cached block another instance supplied. A full match there is served unverified as
-`sources_disagree`, never verified, and never when that instance supplied the alternate's own
-answer. Each side is used whole, so an alternate matching one side at one height and the other
-at the next is not served. With no such instance, one no longer eligible in the request's
-scope, or that side's reads failed or late, the dispute stands. A contradicted alternate is not
-judged on the other side: its own header named the original evidence's block, or its rows
-contradict that block. `LassoCore.LogEvidence.on_dispute/0` holds the choice of the error;
+at two heights. Each alternate is judged on the original evidence first. While the dispute is
+open, an alternate settles nothing unless it names its own block at every numbered height,
+through its rows there or its own upstream's header: for each numbered height where it has no
+row, a match included, that header is read from the alternate's own route within the remaining
+wait, never from a third one. When every such header names the original evidence's hash, the
+first verdict stands: a match on evidence another instance supplied is served, `verified`
+included, and a contradiction is refused. When one names another hash, or a row names another
+block (`different_block`), the alternate is judged on the other side: every block of the
+request read afresh from that instance, once per request, within the request's 500 ms, by
+fetches of the request's own that read no other instance, use no cached block another instance
+supplied, and leave a cached block credited to the instance that supplied it. A full match there
+is served unverified as `sources_disagree`, never verified, and never when that instance
+supplied the alternate's own answer. Each side is used whole, so an alternate matching one side
+at one height and the other at the next is not served. When any of its headers is missing,
+late, failed, or its upstream cannot serve headers, the alternate is refused, so an empty answer
+from an upstream that is behind matches neither side. With no such instance, one no longer
+eligible in the request's scope, or that side's reads failed or late, the dispute stands. Once
+any header in a request has named another block, a match on evidence the alternate supplied
+itself no longer replaces a held answer for the rest of that request, even one held only as
+`unconfirmed`. `LassoCore.LogEvidence.on_dispute/0` holds the choice of the error;
 `:serve_marked` serves the answer unverified as for any other hold. A check that could not
-finish never becomes this error.
+finish never becomes this error. The check has these limits. Two upstreams that name the same
+wrong block outweigh one honest one. With no dispute, an empty answer from an upstream that is
+behind passes as verified if the evidence source invented a block without matching logs. A
+same-source match stands when its cross-check gets no header.
 If the caller has gone, the runner releases the answer. Outside a hold, late, failed or unreadable evidence, a crash, or a full
 node leaves the answer's bytes unchanged and unverified. A matched answer skips missing-block
 recovery. Neither the check nor a gap in evidence reports to the answering upstream's breaker.

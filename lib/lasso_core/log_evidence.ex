@@ -298,6 +298,36 @@ defmodule LassoCore.LogEvidence do
     )
   end
 
+  @doc "The numbered blocks the answer has no row in, each with its evidence's hash or `nil`."
+  @spec unnamed([selector()], %{optional(selector()) => evidence()}, [map()]) ::
+          [{selector(), <<_::256>> | nil}]
+  def unnamed(selectors, evidence, rows) do
+    :lists.flatmap(
+      fn
+        {:number, number} = selector ->
+          hash = evidence_hash(Map.get(evidence, selector))
+          if row_at?(rows, number), do: [], else: [{selector, hash}]
+
+        {:hash, _hash} ->
+          []
+      end,
+      selectors
+    )
+  end
+
+  @doc """
+  Whether an alternate named the original evidence's block at every height, from its verdict and
+  its own headers for `unnamed/3`'s blocks: `:none` if any is missing, `:other` if one differs.
+  """
+  @spec named(verdict(), [:same | :other | :none]) :: :same | :other | :none
+  def named(verdict, outcomes) do
+    cond do
+      :lists.member(:none, outcomes) -> :none
+      :lists.member(:other, outcomes) or verdict == {:unverified, :different_block} -> :other
+      true -> :same
+    end
+  end
+
   @doc """
   The verdict once each block `to_confirm/5` named was read again: `:same` when the header names
   the evidence's hash, `:other` when it names another and `:none` without a header in time. Only
