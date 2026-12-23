@@ -62,6 +62,12 @@ defmodule Lasso.RefusalRestTest do
       })
     end
 
+    defp answer(conn, request, _name, :spent_at_503) do
+      reply(conn, 503, request, %{
+        error: %{code: -32_000, message: "Monthly request quota exceeded. Upgrade your plan."}
+      })
+    end
+
     defp answer(conn, request, _name, :spent_in_200) do
       reply(conn, 200, request, %{
         error: %{
@@ -175,7 +181,7 @@ defmodule Lasso.RefusalRestTest do
 
   describe "a used-up month" do
     test "is asked once, not again, and an answer as a last resort brings it back", ctx do
-      for mode <- [:spent, :spent_in_200] do
+      for mode <- [:spent, :spent_in_200, :spent_at_503] do
         chain = chain(ctx.base, ["first", "second"])
         set(ctx.modes, "first", mode)
         set(ctx.modes, "second", :ok)
@@ -280,16 +286,6 @@ defmodule Lasso.RefusalRestTest do
       {:head, ^name, ^chain} -> flush_heads(name, chain)
     after
       0 -> :ok
-    end
-  end
-
-  defp drain_all(chain), do: drain_all(Integer.to_string(chain), [])
-
-  defp drain_all(chain, acc) do
-    receive do
-      {:called, name, ^chain, _at} -> drain_all(chain, [name | acc])
-    after
-      0 -> Enum.reverse(acc)
     end
   end
 
