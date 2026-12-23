@@ -2,6 +2,7 @@ defmodule Lasso.RequestBudgetWaitTest do
   use ExUnit.Case, async: false
 
   alias Lasso.Operator.Commands
+  alias Lasso.Test.CircuitBreakerHelper
   alias Lasso.Test.Harness.Fleet
 
   @moduletag :integration
@@ -19,7 +20,7 @@ defmodule Lasso.RequestBudgetWaitTest do
       for name <- ["first", "second"] do
         fleet = Fleet.start!(self(), name)
 
-        for method <- ["eth_getBalance", "eth_sendRawTransaction"],
+        for method <- ["eth_getBalance", "eth_blockNumber", "eth_sendRawTransaction"],
             do:
               Fleet.script(fleet, method, [], {:respond, arrive(owner, name, {:answer, "0x10"})})
 
@@ -39,7 +40,7 @@ defmodule Lasso.RequestBudgetWaitTest do
     {:ok, path: path, fleets: fleets}
   end
 
-  test "a burst over the budgets that fits within a second is answered in full", ctx do
+  test "a burst over the budgets that fits within the wait is answered in full", ctx do
     publish(ctx, [%{requests_per_second: 10, burst: 2}, %{requests_per_second: 10, burst: 2}])
 
     replies = concurrently(20)
@@ -69,15 +70,71 @@ defmodule Lasso.RequestBudgetWaitTest do
     end
   end
 
-  test "a read with a short deadline fails on time when no budget frees in it", ctx do
+  test "a batch read fails on time when its deadline leaves no room after the next send", ctx do
     Application.put_env(:lasso, :method_timeouts, %{"eth_getBalance" => 500})
-    publish(ctx, [%{requests_per_second: 4, burst: 1}])
+    publish(ctx, [%{requests_per_second: 2, burst: 1}])
+    batch = for id <- 1..3, do: %{jsonrpc: "2.0", id: id, method: "eth_getBalance", params: []}
 
-    replies = concurrently(4)
+    %{body: replies, ms: ms} = post(batch)
 
-    assert Enum.count(replies, &(&1.body["result"] == "0x10")) == 2
-    assert Enum.all?(errors(replies), &(&1["code"] == -32005))
-    assert Enum.all?(replies, &(&1.ms < 500 + 100)), inspect(Enum.map(replies, & &1.ms))
+    assert Enum.count(replies, &(&1["result"] == "0x10")) == 1
+    assert Enum.all?(for(%{"error" => e} <- replies, do: e), &(&1["code"] == -32005))
+    assert ms < 500 + 100
+    assert length(arrivals()) == 1
+  end
+
+  test "a read waits past its method's own time budget and is answered", ctx do
+    publish(ctx, [%{requests_per_second: 1, burst: 1}])
+
+    replies = concurrently(3, "eth_blockNumber")
+
+    assert Enum.all?(replies, &(&1.body["result"] == "0x10")), inspect(errors(replies))
+    assert Enum.max(Enum.map(replies, & &1.ms)) > 1_500
+  end
+
+  test "a provider that takes 90 ms rides out a 3 s burst over its budget", ctx do
+    [first, _second] = ctx.fleets
+    Fleet.pace(first, 90)
+    publish(ctx, [%{requests_per_second: 50, burst: 5}])
+
+    replies = paced(210, 70)
+
+    assert Enum.all?(replies, &(&1.body["result"] == "0x10")), inspect(errors(replies))
+    assert length(arrivals()) == 210
+  end
+
+  test "a read waits for a provider at its budget while another provider is down", ctx do
+    publish(ctx, [nil, %{requests_per_second: 4, burst: 1}])
+    down = Lasso.Providers.Catalog.lookup_instance_id("public", 31_337, "first")
+    CircuitBreakerHelper.force_open({down, :http})
+
+    replies = concurrently(3)
+
+    assert Enum.all?(replies, &(&1.body["result"] == "0x10")), inspect(errors(replies))
+    assert Enum.map(arrivals(), &elem(&1, 0)) == ["second", "second", "second"]
+  end
+
+  test "a read waits for a provider at its budget while another stops accepting connections",
+       ctx do
+    [first, _second] = ctx.fleets
+    publish(ctx, [nil, %{requests_per_second: 4, burst: 1}])
+    Fleet.suspend_listener(first)
+
+    replies = concurrently(3)
+
+    assert Enum.all?(replies, &(&1.body["result"] == "0x10")), inspect(errors(replies))
+    assert Enum.map(arrivals(), &elem(&1, 0)) == ["second", "second", "second"]
+  end
+
+  test "a read books the provider whose next send is soonest", ctx do
+    publish(ctx, [%{requests_per_second: 1, burst: 1}, %{requests_per_second: 10, burst: 1}])
+    assert Enum.all?(concurrently(2), &(&1.body["result"] == "0x10"))
+
+    reply = timed_rpc()
+
+    assert reply.body["result"] == "0x10"
+    assert {"second", _} = List.last(arrivals())
+    assert reply.ms < 300
   end
 
   test "a budget with room sends at once, as without a budget", ctx do
@@ -147,16 +204,29 @@ defmodule Lasso.RequestBudgetWaitTest do
     end
   end
 
-  defp concurrently(count) do
+  defp concurrently(count, method \\ "eth_getBalance") do
     1..count
-    |> Task.async_stream(fn _ -> timed_rpc() end,
-      max_concurrency: count,
-      timeout: 10_000
-    )
+    |> Task.async_stream(fn _ -> timed_rpc(method) end, max_concurrency: count, timeout: 10_000)
     |> Enum.map(fn {:ok, reply} -> reply end)
   end
 
-  defp timed_rpc(method \\ "eth_getBalance", params \\ []) do
+  defp paced(count, per_second) do
+    started = System.monotonic_time(:millisecond)
+
+    for n <- 1..count do
+      Process.sleep(
+        max(started + div(n * 1_000, per_second) - System.monotonic_time(:millisecond), 0)
+      )
+
+      Task.async(fn -> timed_rpc() end)
+    end
+    |> Task.await_many(10_000)
+  end
+
+  defp timed_rpc(method \\ "eth_getBalance", params \\ []),
+    do: post(%{jsonrpc: "2.0", id: 1, method: method, params: params})
+
+  defp post(body) do
     port = LassoWeb.Endpoint.config(:http)[:port]
     started = System.monotonic_time(:millisecond)
 
@@ -165,7 +235,7 @@ defmodule Lasso.RequestBudgetWaitTest do
         :post,
         "http://127.0.0.1:#{port}/rpc/profile/public/priority/31337?include_meta=body",
         [{"content-type", "application/json"}],
-        Jason.encode!(%{jsonrpc: "2.0", id: 1, method: method, params: params})
+        Jason.encode!(body)
       )
       |> Finch.request(Lasso.Finch, receive_timeout: 5_000)
 

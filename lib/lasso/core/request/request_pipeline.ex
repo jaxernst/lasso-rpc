@@ -197,6 +197,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
     ctx = HeadPolicy.initialize(ctx)
     walk = new_walk(ctx, caller_guard)
+    walk = Map.put(walk, :scope_deadline_us, ExecutionScope.deadline_us(execution_scope))
 
     walk
     |> Lasso.RPC.RequestRunner.run()
@@ -1428,14 +1429,7 @@ defmodule Lasso.RPC.RequestPipeline do
       RequestOwner.execute(
         identity,
         attempt_deadline_us,
-        channel
-        |> build_transport_task(prepared_request, timeout_ms, ctx.opts)
-        |> then(fn task ->
-          fn ->
-            Process.put(:lasso_budget_wait_until_us, walk[:budget_wait])
-            task.()
-          end
-        end)
+        build_transport_task(channel, prepared_request, timeout_ms, ctx.opts)
         |> Lasso.BlockSync.ClientObservation.wrap(
           prepared_request,
           identity,

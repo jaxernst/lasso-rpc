@@ -153,18 +153,11 @@ defmodule Lasso.UpstreamRequestBudgetTest do
     end
   end
 
-  # A read waits up to 1 s for the budget's next send, so two at once are needed to outrun it.
+  # A read waits up to 2.5 s for the budget's next send, so four at once are needed to outrun it.
   defp refused(profile) do
-    [first, second] =
-      Task.await_many(
-        for(
-          _ <- 1..2,
-          do: Task.async(fn -> rpc(profile, "eth_getBalance", "provider/metered/") end)
-        ),
-        5_000
-      )
-
-    if Map.has_key?(first, "error"), do: first, else: second
+    for(_ <- 1..4, do: Task.async(fn -> rpc(profile, "eth_getBalance", "provider/metered/") end))
+    |> Task.await_many(5_000)
+    |> Enum.find(&Map.has_key?(&1, "error"))
   end
 
   defp rpc(profile, method, route \\ "priority/") do

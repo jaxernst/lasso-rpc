@@ -3,6 +3,7 @@ defmodule Lasso.RPC.RequestRunner do
   require Logger
   require LassoCore.Ending
 
+  alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.JSONRPC.Error, as: JError
 
   alias Lasso.RPC.{
@@ -51,8 +52,7 @@ defmodule Lasso.RPC.RequestRunner do
       fallback: nil,
       recovery: nil,
       bypass?: false,
-      budget_held: [],
-      ruled_out?: false
+      budget_held: []
     }
 
     result = step(state, {:start, %{}, [], %{}})
@@ -185,25 +185,56 @@ defmodule Lasso.RPC.RequestRunner do
       {nil, rest, ctx, held} ->
         state = %{state | walk: %{walk | ctx: ctx, source: rest, passed_over: held}}
 
-        if wait_for_budget?(state, rest, held) do
-          until_us = System.monotonic_time(:microsecond) + 1_000_000
-          walk = Map.merge(state.walk, %{source: state.budget_held, budget_wait: until_us})
-          candidate(%{state | walk: walk, budget_held: []}, id, binding)
-        else
-          retry = if held == [], do: nil, else: :passed_over
-          refuse(state, id, binding, :no_candidate, retry)
+        case held == [] and book_held(state) do
+          {channel, wait_us} ->
+            candidate(after_wait(state, channel, wait_us), id, binding)
+
+          _no_booking ->
+            retry = if held == [], do: nil, else: :passed_over
+            refuse(state, id, binding, :no_candidate, retry)
         end
     end
   end
 
-  # Once the walk runs out, the routes refused only by Lasso's own request budgets are offered
-  # again, each attempt allowed to wait up to 1 s in total for its budget's next free send. Any
-  # other reason a route was passed over or skipped ends the walk as before.
-  defp wait_for_budget?(state, rest, held) do
-    state.budget_held != [] and is_nil(state.walk[:budget_wait]) and
-      not state.ruled_out? and held == [] and state.engine.budget_retry_at_us != :other and
-      not match?(%{effect_context: %{selection_rejection_count: count}} when count > 0, rest)
+  # Once the walk runs out, a replay-safe read books the earliest free send among the routes
+  # refused only by their own request budget, if it falls due within 2.5 s. A caller's deadline
+  # must still leave the send half the method's timeout after it falls due.
+  defp book_held(%{budget_held: [_ | _] = held, walk: %{ctx: %{request: request}} = walk}) do
+    now = System.monotonic_time(:microsecond)
+    scope = walk[:scope_deadline_us]
+    margin_us = request.budget.original_timeout_ms * 500
+    limit = if scope, do: min(scope - margin_us, now + 2_500_000), else: now + 2_500_000
+
+    with :replay_safe <- request.budget.execution_safety,
+         [_ | _] = held <- Enum.filter(held, &budget_handle/1),
+         channel = Enum.min_by(held, &UpstreamAdmission.budget_due_us(budget_handle(&1))),
+         {:ok, wait_us} <- UpstreamAdmission.book_budget(budget_handle(channel), limit - now),
+         do: {channel, wait_us}
   end
+
+  defp book_held(_state), do: nil
+
+  # The read sleeps until its booked send is due, and its deadline moves by the time it waited.
+  # The send itself is already paid for, so its channel carries no budget.
+  defp after_wait(%{walk: walk, engine: engine} = state, channel, wait_us) do
+    started = System.monotonic_time(:microsecond)
+    Process.sleep(div(wait_us + 999, 1_000))
+    waited = System.monotonic_time(:microsecond) - started
+    %{ctx: %{request: request} = ctx} = walk
+    scope = walk[:scope_deadline_us]
+    deadline_us = request.budget.deadline_us + waited
+    deadline_us = if scope, do: min(deadline_us, scope - ctx.started_at_us), else: deadline_us
+    config = Map.put(channel.raw_channel.request_config, :request_budget_handle, nil)
+    paid = %{channel | raw_channel: %{channel.raw_channel | request_config: config}}
+    request = %{request | budget: %{request.budget | deadline_us: deadline_us}}
+    state = request(%{state | budget_held: [], walk: %{walk | source: [paid]}}, request)
+    %{state | engine: %{engine | deadline_us: RequestContext.deadline_us(state.walk.ctx)}}
+  end
+
+  defp budget_handle(%{transport: :http, raw_channel: %{request_config: config}}),
+    do: Map.get(config, :request_budget_handle)
+
+  defp budget_handle(_channel), do: nil
 
   defp gate(%{walk: %{ctx: ctx, channel: channel, rest: rest}} = state, id, binding) do
     if ctx.opts.provider_override == nil and is_list(rest) and
@@ -566,7 +597,7 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp skipped(%{walk: %{ctx: %{request: request}}} = state, reason \\ nil),
     do:
-      request(%{state | ruled_out?: true}, %{
+      request(state, %{
         request
         | retries: request.retries + 1,
           terminal_reason: reason || request.terminal_reason

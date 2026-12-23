@@ -181,8 +181,6 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
   end
 
   defp run_request(request, finch_name, deadline_us, context, tracker_token, opts) do
-    opts = wait_for_budget(opts, deadline_us)
-
     case acquire_admission(request, context, opts) do
       {:ok, lease} ->
         result =
@@ -211,20 +209,6 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
       {:error, reason} ->
         AttemptProtocol.predispatch_failure(context, :local)
         {:error, {:local_capacity_rejection, reason}}
-    end
-  end
-
-  # An attempt allowed to wait for its request budget books the next free send, sleeps until it
-  # is due holding no connection lease, and then sends without debiting the budget again.
-  defp wait_for_budget(opts, deadline_us) do
-    with until_us when is_integer(until_us) <- Process.get(:lasso_budget_wait_until_us),
-         now_us = System.monotonic_time(:microsecond),
-         max_wait_ms = div(min(until_us, deadline_us - @minimum_timeout_us) - now_us, 1_000),
-         {:ok, wait_ms} <- UpstreamAdmission.book_budget(opts[:request_budget], max_wait_ms) do
-      Process.sleep(wait_ms)
-      Keyword.put(opts, :request_budget, nil)
-    else
-      _no_booking -> opts
     end
   end
 

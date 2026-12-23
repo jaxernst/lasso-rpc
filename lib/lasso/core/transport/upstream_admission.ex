@@ -137,17 +137,24 @@ defmodule Lasso.Core.Transport.UpstreamAdmission do
   end
 
   @doc """
-  Books the budget's next free send when it falls due within `max_wait_ms` and returns the
-  milliseconds until it does. Each booking moves the schedule, so waiters get distinct times.
+  Books the budget's next free send when it falls due within `max_wait_us` and returns the
+  microseconds until it does. Each booking moves the schedule, so waiters get distinct times.
   """
-  @spec book_budget(budget() | nil, integer()) :: {:ok, non_neg_integer()} | :none
-  def book_budget(bucket, max_wait_ms) do
-    with %{} <- bucket, {:ok, wait_us} <- debit_budget(bucket, max(max_wait_ms, 0) * 1_000) do
+  @spec book_budget(budget(), integer()) :: {:ok, non_neg_integer()} | :none
+  def book_budget(bucket, max_wait_us) do
+    with {:ok, wait_us} <- debit_budget(bucket, max(max_wait_us, 0)) do
       :atomics.add(bucket.counters, 2, 1)
-      {:ok, div(wait_us + 999, 1_000)}
+      {:ok, wait_us}
     else
       _no_booking -> :none
     end
+  end
+
+  @doc "Microseconds until the budget's next free send."
+  @spec budget_due_us(budget()) :: non_neg_integer()
+  def budget_due_us(bucket) do
+    now = System.monotonic_time(:microsecond)
+    max(due(bucket, now, :atomics.get(bucket.counters, 1)) - now, 0)
   end
 
   @spec budget_stats(budget() | nil) :: map() | nil
@@ -168,9 +175,8 @@ defmodule Lasso.Core.Transport.UpstreamAdmission do
   defp debit_budget(bucket, allowance_us) do
     now = System.monotonic_time(:microsecond)
     previous = :atomics.get(bucket.counters, 1)
-    interval = ceil(1_000_000 / bucket.config.requests_per_second)
-    next = max(previous, now) + interval
-    excess = next - now - bucket.config.burst * interval
+    next = max(previous, now) + interval(bucket)
+    excess = due(bucket, now, previous) - now
 
     if excess > allowance_us do
       {:error, {:upstream_request_budget_exhausted, div(excess + 999, 1_000)}}
@@ -181,6 +187,11 @@ defmodule Lasso.Core.Transport.UpstreamAdmission do
       end
     end
   end
+
+  defp due(bucket, now, previous),
+    do: max(previous, now) + interval(bucket) - bucket.config.burst * interval(bucket)
+
+  defp interval(bucket), do: ceil(1_000_000 / bucket.config.requests_per_second)
 
   @spec child_spec(keyword()) :: Supervisor.child_spec()
   def child_spec(opts) do

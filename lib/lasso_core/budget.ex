@@ -3,7 +3,8 @@ defmodule LassoCore.Budget do
   Immutable bounds and safety policy for one logical JSON-RPC item.
 
   Callers replace the budget with the value returned by admission and dispatch accounting
-  functions. The deadline is never extended. Every time is an integer count of microseconds
+  functions. The shell extends the deadline only by time a read spent waiting for a provider's
+  request budget. Every time is an integer count of microseconds
   since the request started, read by the caller; callers keep times within 2^53 of zero, a
   range every target represents exactly.
 
