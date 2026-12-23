@@ -1040,6 +1040,43 @@ defmodule Lasso.Integration.LogEvidenceTest do
            }
   end
 
+  test "a captured route whose circuit leaves closed is not read, and keeps its trial", %{
+    chain: chain
+  } do
+    CircuitBreakerHelper.put_cooldown(50)
+    add_upstreams(chain, [{"a", [], block(), %{background_observations: false}}])
+    breaker = {Providers.Catalog.lookup_instance_id("public", chain, "a"), :http}
+    handler = "log-evidence-open-#{chain}"
+    once = :atomics.new(1, [])
+    test = self()
+
+    # Opens a's circuit as its first evidence read is about to be sent, and lets the cooldown
+    # pass, so only a half-open trial could admit the read.
+    :telemetry.attach(
+      handler,
+      [:lasso, :rpc, :log_evidence, :read],
+      fn _event, _measurements, metadata, _ ->
+        if metadata.chain_id == chain and :atomics.compare_exchange(once, 1, 0, 1) == :ok do
+          CircuitBreakerHelper.force_open(breaker)
+          Process.sleep(80)
+          send(test, :opened)
+        end
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+    pinned = "/rpc/provider/a/#{chain}"
+
+    assert %{"result" => []} = get_logs(chain, %{"address" => @absent}, pinned)
+    assert_receive :opened, 2_000
+    assert calls() == %{{"a", "eth_getLogs"} => 1}
+
+    assert %{"result" => []} = get_logs(chain, %{"address" => @absent}, pinned)
+    assert calls()[{"a", "eth_getLogs"}] == 1
+    CircuitBreakerHelper.assert_circuit_breaker_state(breaker, :closed)
+  end
+
   test "an answering provider is read once its breaker has closed", %{chain: chain} do
     add_upstreams(chain, [{"a", expected(), block(), %{background_observations: false}}])
 
