@@ -451,6 +451,20 @@ chains:
             history_from: {age: 6000}
             max_block_range: 49
 
+      - id: "arbitrum_pocket"
+        name: "Pocket Arbitrum"
+        priority: 8
+        url: "https://arb-one.api.pocket.network"
+        subscribe_new_heads: false
+        request_budget:
+          requests_per_second: 5
+          burst: 5
+        capabilities:
+          unsupported_methods: ["eth_protocolVersion"]
+          limits:
+            history_from: {logs: {age: 1000000}}
+            max_block_range: 9999
+
   # ──────────────────────────────────────────────────────────────────────────
   # OPTIMISM (L2)
   # ──────────────────────────────────────────────────────────────────────────

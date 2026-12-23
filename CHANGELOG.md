@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The shipped public profile adds `arbitrum_pocket`, with `eth_getLogs` ranges up to 10,000 blocks and logs back 1,000,000 blocks, about three days.
+
 ### Changed
 
 - When the chain identity check finds a provider on another chain, Lasso now refuses that provider's WebSocket reads too, not only its HTTP route, and keeps its `newHeads` head out of head rounds and the head snapshot. Its WebSocket reads go to another provider, or are refused if it is the only one, and new client subscriptions avoid it. This also applies when the provider's separate WebSocket address was on the right chain: refusing is safer than a wrong answer. While a provider is rejected, Lasso rechecks its identity every 5 minutes, or at its shorter configured interval, even when periodic identity checks are off. All three come back after a later check finds the right chain. Live subscriptions already on the provider stay where they are, and a subscription's failover can still choose it ([#799](https://github.com/jaxernst/lasso-rpc/issues/799)).
