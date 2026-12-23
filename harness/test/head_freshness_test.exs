@@ -385,6 +385,107 @@ defmodule Lasso.Harness.HeadFreshnessTest do
     end
   end
 
+  # Reads pinned to WebSocket choose among the upstreams' WebSocket routes only. Without a
+  # newHeads subscription those routes have no head observation of their own.
+  test "a lagging primary's WebSocket route takes the lag its HTTP polls measured" do
+    [primary | _current] = fleets = paced!("freshness-sibling", [@behind, @current, @current])
+
+    try do
+      tenant = open!(fleets, %{}, websockets(fleets))
+
+      try do
+        ws_lead(tenant, fleets)
+
+        Settle.window(2_000, fn ->
+          assert [{sent, :ws}] = ws_sends(tenant, fleets)
+          assert sent != primary.name
+        end)
+      after
+        Tenant.close!(tenant)
+      end
+    after
+      Enum.each(fleets, &Fleet.stop/1)
+    end
+  end
+
+  # The primary's feed sends one head and freezes. With `evidence_freshness_ms` below
+  # `new_heads_timeout_ms`, its WebSocket observation expires 5 s after that head, while its
+  # HTTP polls keep reporting the same head.
+  test "a frozen feed's WebSocket route stays deferred after its last head expires" do
+    [primary | _current] = fleets = paced!("freshness-frozen", [@behind, @current, @current])
+
+    try do
+      tenant =
+        open!(
+          fleets,
+          %{
+            "monitoring" => monitoring(),
+            "websocket" => %{"new_heads_timeout_ms" => 5_000}
+          },
+          websockets(fleets, %{primary.name => %{"subscribe_new_heads" => true}})
+        )
+
+      try do
+        Fleet.notify(subscription!(primary), head(@behind))
+        ws_lead(tenant, fleets)
+
+        Settle.window(
+          10_000,
+          fn ->
+            assert [{sent, :ws}] = ws_sends(tenant, fleets)
+            assert sent != primary.name
+          end,
+          250
+        )
+      after
+        Tenant.close!(tenant)
+      end
+    after
+      Enum.each(fleets, &Fleet.stop/1)
+    end
+  end
+
+  # Once the primary's HTTP polls fail, the lag they measured expires with their last
+  # observation, and its WebSocket route returns to its strategy place.
+  test "a WebSocket route regains its place once its failing HTTP sibling's lag is old" do
+    [primary | _current] = fleets = paced!("freshness-http-down", [@behind, @current, @current])
+
+    try do
+      tenant =
+        open!(
+          fleets,
+          %{"monitoring" => monitoring()},
+          websockets(fleets)
+        )
+
+      try do
+        ws_lead(tenant, fleets)
+
+        Fleet.script(
+          primary,
+          "eth_blockNumber",
+          [],
+          {:status, 503, [], "<html>unavailable</html>"}
+        )
+
+        Settle.await(
+          "latest reads return to the primary's WebSocket route",
+          fn ->
+            case ws_sends(tenant, fleets) do
+              [{name, :ws}] = sent when name == primary.name -> {:ok, sent}
+              other -> other
+            end
+          end,
+          15_000
+        )
+      after
+        Tenant.close!(tenant)
+      end
+    after
+      Enum.each(fleets, &Fleet.stop/1)
+    end
+  end
+
   # Three upstreams by default, so the round's outlier rule applies. The round polls each
   # once when the tenant opens; its long interval keeps later rounds out of the sends.
   defp world(action, opts \\ []) do
@@ -449,6 +550,45 @@ defmodule Lasso.Harness.HeadFreshnessTest do
 
     Settle.identified(fleets)
     tenant
+  end
+
+  # Head polls every second, and observations expire after their own window rather than the
+  # 30 s default evidence freshness.
+  defp monitoring,
+    do: %{
+      "http_heads_interval_ms" => 1_000,
+      "probe_interval_ms" => 1_000,
+      "evidence_freshness_ms" => 1_000
+    }
+
+  defp websockets(fleets, providers \\ %{}) do
+    Map.new(fleets, fn fleet ->
+      {fleet.name, Map.merge(%{"ws_url" => fleet.ws_url}, Map.get(providers, fleet.name, %{}))}
+    end)
+  end
+
+  defp ws_lead(tenant, [primary | _current] = fleets) do
+    Settle.rounds("a round defers the lagging primary's WebSocket route", tenant, fn ->
+      case ws_sends(tenant, fleets) do
+        [{name, :ws}] = sent when name != primary.name -> {:ok, sent}
+        other -> other
+      end
+    end)
+  end
+
+  defp ws_sends(tenant, fleets) do
+    params = [@address, "latest"]
+    credentials = %{rpc_url: tenant.rpc_url <> "?transport=ws"}
+
+    {response, reports} =
+      Settle.closed(
+        fn -> Rpc.call(credentials, "eth_getBalance", params) end,
+        fleets,
+        %{method: "eth_getBalance", params: params}
+      )
+
+    assert response.status == 200
+    Enum.map(reports, &{&1.fleet, &1.transport})
   end
 
   defp subscription!(fleet) do
