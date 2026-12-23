@@ -179,15 +179,15 @@ defmodule LassoCore.Budget do
   latency, and at least 200 ms, within its share. An unmeasured route keeps
   its share.
   """
-  @spec first_cut_ms(t(), pos_integer(), number() | nil, fallback()) :: pos_integer()
+  @spec first_cut_ms(t(), pos_integer(), pos_integer() | nil, fallback()) :: pos_integer()
   def first_cut_ms(
         %{execution_safety: :replay_safe, dispatch_count: 1},
         timeout_ms,
         mean_ms,
         :fallback_available
       )
-      when is_number(mean_ms) and mean_ms > 0,
-      do: min(timeout_ms, max(@first_cut_floor_ms, trunc(mean_ms * 4) + 1))
+      when is_integer(mean_ms) and mean_ms > 0,
+      do: min(timeout_ms, max(@first_cut_floor_ms, mean_ms * 4 + 1))
 
   def first_cut_ms(_budget, timeout_ms, _mean_ms, _fallback), do: timeout_ms
 
