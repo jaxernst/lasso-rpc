@@ -680,13 +680,293 @@ reply that is served. A successful `eth_getLogs` Outcome records it as `log_filt
 `:matched` when every constraint was checked on every row, `:partial` when some constraint,
 such as a tag bound, was not, and `:unverified` when none was, also for an answer no check
 reached. Other methods, errors and answers replaced by a delivered error carry no such fact.
-Client metadata projects it as `log_check`, with `filter_match` set to the verdict and
-`completeness`, `log_contents` and `canonicality` always `unverified`. A matched empty result
-shows only that no returned row broke the filter, not that the range has none. The
-projection names no address, topic, log or rejected attempt. When the
+Client metadata projects it as `log_check`, with `filter_match` set to the verdict.
+`completeness` and `log_contents` are `verified` only when the served answer matched verified
+block evidence (see [Log evidence check](#log-evidence-check)). `verify_logs` names the level
+of a request the check started for, and is absent otherwise, so a request at `off` gets the same
+`log_check` as without the check. A request at `full` can still return an unverified answer. At
+`off`, the ordinary row filter check still runs. `completeness`
+and `log_contents` concern the matching logs committed by the checked blocks' receipts.
+`transactionHash` is outside that commitment.
+`checked_blocks` lists those blocks' hashes and `evidence_basis` says to whom their evidence is
+credited. `same_source` means the answering upstream instance was credited with evidence for at
+least one checked block. `independent` means every checked block was credited to a different
+instance from the one that answered. Those instances may share an operator or backend. Both
+verdicts apply to the checked hashes; `canonicality` stays `unverified`. Any other answer,
+including a held answer served after its alternates failed, keeps all three `unverified`. A
+matched empty result shows only that no returned row broke the filter, not that the range has
+none. The projection names no address, topic, log or rejected attempt. When the
 [reply callback](#reply-projection) replaces the answer, client metadata describes what the
 client received: a replaced result is `unverified` and a replaced error has no `log_check`,
 while the Outcome keeps the served reply's verdict.
+
+### Log proofs
+
+`LassoCore.LogProof` decides whether an `eth_getLogs` answer omits, adds, reorders or
+alters logs, given block headers and receipts. `Lasso.RPC.LogEvidence` calls it on the
+request path. A header is bound when its fields hash to its own `hash`, and its receipts
+when they rebuild its `receiptsRoot`. The bound block keeps its hash, number, receipt count
+and ordered logs, with transaction and log indexes derived from receipt order. Unknown header fields, unknown receipt types,
+pre-Byzantium receipts, malformed hex and a wrong root leave the block unverified with a
+named reason.
+
+Keccak is a native function outside the core's allowed list, so the core returns the
+header's RLP encoding and the receipts trie as a plan of nodes with holes for child
+hashes. `Lasso.RPC.LogProof` hashes them and hands the results back for the decision.
+
+`compare/3` reads the criteria through `LassoCore.LogFilter`, the same reading as the
+[Log filter check](#log-filter-check), with Geth's semantics, and needs one bound block for
+each selected height. A proof is stricter than the filter check: a key other than Geth's five
+in any spelling, and any constraint `LogFilter` leaves unchecked, leave the answer unverified,
+never contradicted. It returns `:matched`, `:contradicted` with `:missing`, `:altered`,
+`:extra` or `:order`, `:different_block` when a row in a range names another hash at a
+covered height (possibly an honest fork), or `:unverified` with a reason. Moving bounds, a null or
+empty list of topic alternatives and missing proofs are unverified. Transaction hashes
+are not committed by the receipts root, so a disagreeing `transactionHash` is counted and
+never convicts; the answer is unverified as `transaction_hash_mismatch`. Receipts that
+name no transaction leave the rows' names unjudged. A bound header is not shown to be canonical. A header's bloom can rule a
+filter out for its block without receipts; a positive bloom proves nothing.
+A log that satisfies every topic position it has but has fewer topics than the filter has
+positions, short only of trailing null ones, is returned by some clients and not by others,
+so an answer may return it or leave it out, each such log on its own; returned, it must be
+the block's log in its place like any other. `selects?/2` says whether a bound block holds a
+log the filter selects that every answer must return.
+
+The proof judges the answer as clients read it. Decoders differ on a repeated key: JavaScript,
+Go and Python keep its last value, Jason and OTP's `:json` its first. A row that repeats a key is
+judged on the last value: a contradiction is refused, and a match leaves the answer unverified
+as `malformed_answer`, held like any other. Response validation has already refused,
+for every method and whatever `verify_logs` says, a reply whose envelope has another
+spelling of `jsonrpc`, `id`, `result`, `error` or `method`, which Go's case-insensitive decoder
+would read as that member. It is an invalid upstream response, like a repeated member. A row with
+a key that a case-insensitive reader could take for a field the proof reads (`address`,
+`topics`, `data`, `blockNumber`, `blockHash`, `transactionIndex`, `logIndex`, `removed`,
+`transactionHash`), or with such a field it cannot read, such as bad hex, a null `blockHash`,
+a JSON number or a nested topic, leaves the answer unverified as `malformed_answer`, unless its
+rows name another block, which is then `different_block`. Extra
+keys, upper-case hex digits and leading zeros in quantities read alike everywhere and are
+judged as written. A row marked `removed: true` is altered, since an `eth_getLogs` answer never
+holds a log reorganized away.
+
+### Log answer comparison
+
+`LassoCore.LogCompare` says where two `eth_getLogs` answers to the same numeric range differ,
+block by block, without either answer's rows. Nothing on the request path calls it yet. Asked
+for it, the envelope decoder's pass that folds rows into the filter summary also folds them
+into one entry per block (`Lasso.Core.Transport.LogBlocks`): its number, the 32 bytes of its
+hash, its `blockTimestamp`, its row count and a SHA-256 over its rows in order. A row
+contributes `logIndex` and `transactionIndex` as integers, `address`, `topics`, `data` and
+`transactionHash` as lower-case hex, and `removed` only when true; other keys and key order are
+left out. For otherwise comparable entries with the same block hash, different timestamps count
+as a content difference when both sides supply one. Each is read as seconds first: a value
+above 99,999,999,999 is in milliseconds and keeps its whole seconds. A timestamp omitted by one
+side does not by itself make the entries differ. Unasked, the pass computes nothing more than
+before.
+
+`compare/3` takes both lists and the range the request named. Within it, a block is
+`:content` (same hash, other rows), `:fork` (another hash), `{:only, side}`, `:order` (out of
+ascending order or given twice) or `:unread`. A row spelling the digest does not read, such as
+a case variant of a field name, a repeated key, a quantity that is no hex string or has
+leading zeros, or more than four topics, makes its block `:unread`, never equal, so it can cost a proof of that block but
+cannot hide a difference. A side is cut short when it is a per-block prefix of the other. The
+comparison never says which side is right; proving the differing blocks
+([Log proofs](#log-proofs)) does. Rows outside the range are the filter check's to catch: an
+answer is compared only after passing it, and one that fails it is a failed attempt.
+
+### Log evidence check
+
+The check is opt-in per chain of a profile: it runs only when the chain of the profile a
+request is routed under sets `verify_logs: full`, read once, by `LogEvidence.level/1`, from the
+routing plan captured when the request sends its first logs attempt, so a reload after that
+changes neither the check nor the level its metadata names.
+`off` is the default, and no bundled profile sets another level. With it off, a logs request
+makes no evidence read, starts no fetch, writes no cache or ETS entry, waits for nothing and
+emits no evidence telemetry; it is served as before, and its Outcome and client metadata omit
+`verify_logs`. The ordinary row filter check still runs, and `log_check` keeps its usual fields.
+
+`Lasso.RPC.LogEvidence` checks a client's `eth_getLogs` answer against block evidence before
+the runner accepts it, through `Lasso.RPC.LogProof`. `LassoCore.LogEvidence` decides coverage and
+the verdict. A request is covered when its filter names one `blockHash`, or an
+inclusive numeric range covering one or two blocks, and `LogProof` can read its criteria. Any
+other filter is served as before and reported unverified. System reads (gap filling, probes,
+host reads) are not checked. Setting `:lasso, :log_evidence` to `false` stops the check on every
+profile, whatever `verify_logs` says, and never turns it on; it is read per request, so it takes
+effect on a running node.
+
+When the request sends its first logs attempt, each covered block missing from the cache gets
+one fetch process, claimed per chain, profile and block in ETS. A request wanting a block joins
+its fetch while the fetch is younger than 500 ms and watches the fetch's process; an older fetch
+is left to fill the cache and the request reports `evidence_late` without waiting on it, as it
+does at once when a fetch it joined ends without evidence for it. A claim whose process died is
+taken over by the next request that finds it. The fetch takes the routes a system selection
+returns for the block's `eth_getBlockReceipts`, from one capture of the profile in the scope the
+request was admitted with, narrowed to the providers the profile's routes allow for all three
+evidence methods (`Selection.route_all/2`), under the request's exclusions and the routes'
+declared history. So an upstream the profile never asks for logs can still supply evidence. The
+selection uses HTTP unless the request pins a transport, so a provider reachable only over
+WebSocket supplies evidence only as the answering route, and a socket that is down is not asked
+for on each fetch. It ranks with `:priority` for a priority request and as load balancing
+otherwise, which spreads the reads. A read is pinned to the channel the selection
+chose and can only be refused, never moved to another provider. A profile whose routes leave no
+provider for all three methods gets no evidence. A request pinned to a provider takes its next
+three candidates instead, so a strict pin reads only its provider. The attempt's own route is
+added when the narrowed capture still holds its instance, one route per upstream instance,
+opening a channel no request has used yet for at most 500 ms, and the fetch reads the other
+instances in the selection's order, then the answering route, and last, in the same order, every
+instance whose reads failed in the profile within five minutes
+(`LassoCore.LogEvidence.source_order/3`). Reads fail when the upstream answers with an error (an
+HTTP error, a 429 or a method refusal among them), with something unreadable, with a header for
+another block, or with evidence that does not hash to what it claims, when they run out of the
+route's time, or when an otherwise successful evidence read takes more than 500 ms from the start
+of that route's turn (`LassoCore.LogEvidence.failed?/2`). A successful read within that time
+clears the record. Some free providers fail every evidence read,
+and without the record they would take a fetch's two routes on every block. A method refusal
+learned from client traffic never covers these reads, since a refusal for a fixed block cannot
+show the method fails at head. A header for another block is the upstream's fault even across a
+fork, as an honest node answers a number with its block at that number. Lasso's own refusal of a
+read (its capacity or response byte budget), a read that never left the node, a crash of the
+read's process, a block the upstream does not have yet and evidence in a format Lasso cannot read
+change nothing. When every route has failed, the order stays as selected and the usual limit
+of two routes still applies.
+
+The fetch skips a route that refuses `eth_getBlockByNumber`, `eth_getBlockByHash` or
+`eth_getBlockReceipts`, by declaration or as
+learned for system reads, and any provider with a declared `request_budget` in every role, the
+answering one included, whether its spec spells the key as an atom or a string. With no route left the answer is served unverified with `no_evidence_route`. It
+reads from the first route, and from the second only when the first lacks the block, fails,
+runs out of time or returns evidence that does not verify. A numbered block above the chain's
+consensus height gets no second route, so polling for a block that does not exist yet costs one
+header read. One route's reads get at most 2 s together, so a fetch holds its slot for about
+4 s at worst, and reads still out on the first route are stopped when the fetch moves on. The
+fetch reads the header first, as a system request pinned to its route, outside the request's
+send budget, with the `:log_evidence` observation activity, which reports to the route's breaker
+as neutral and asks for no probe. Every evidence read is admitted only through a closed, healthy
+circuit, so none takes a recovering provider's half-open attempt from a request that could settle
+it. A verified header counts only for the block the request names,
+by hash or number, and only then is its bloom read. Receipts are read, by the header's hash so
+that they are that block's even if the upstream moves to another at its height, once the header
+shows that any waiting filter's bloom admits the block, unless the node already holds a verified block
+under the header's hash, which is then used and credited to the route that named the hash.
+Evidence is credited to the route that supplied it when it arrives. A node runs at most 32
+fetches. Verified headers and blocks are cached by hash, shared by the chain's profiles, and
+evicted oldest first past 64 MB for the node. A header is kept only when nothing is cached
+under its hash, so polls of one block neither rewrite nor recount it. An entry is found only by hash, since a header
+proves only its own hash: a numbered block always reads its header from a route, and a verified
+block already held under that hash is then used and credited to the route that named it. A read
+by hash is credited to the instance whose bytes the cache holds, since the caller, not an
+upstream, chose the hash. The cache lives in
+`Lasso.RPC.LogEvidence.Cache`, which stores each entry encoded with `term_to_binary` and counts
+its size, so the bound covers the memory held; decoded, a response's strings can be slices of
+the whole response. A match on a block the answering upstream supplied, for this request or an
+earlier attempt of it, stands as `same_source`. For each numbered block credited to the
+answering instance, Lasso attempts a header read from another eligible instance within the
+remaining wait. A different verified hash at that height records `sources_disagree`. If no
+confirming header arrives, the match stays `same_source`. The headers for both blocks of a
+range are read at once, and a route whose reads failed in the last five minutes is not asked,
+since every such match would wait on it. The basis records which instance the evidence is
+credited to, not every one that agreed with it. Requests share a fetch only within one routing
+scope: the same pin, failover setting, upstream transport (HTTP unless the request names one)
+and exclusions, so a pinned or excluding request reads
+only within its scope, and joins only requests that have the same one.
+
+An accepted answer waits for missing evidence at most 500 ms per request, and never closer
+than 50 ms to the request deadline. A bloom that rules the filter out proves an empty answer
+for its block without receipts, but never judges rows: when rows name a block whose only
+evidence is its bloom, the block is fetched again within the same wait with a filter that
+admits every log, an empty bloom included, so its receipts judge the rows, and without them in
+time the answer is unverified (`bloom_only`). Rows naming a verified block at a transaction
+index past its last receipt are not committed by its receipts root, as with logs some chains add
+outside their receipts, and leave the answer unverified (`beyond_receipts`) unless the rest of
+the answer contradicts the evidence. Otherwise `LogProof.compare` judges the whole answer
+against every requested block. Evidence for a numbered block never convicts an answer on its
+source's word alone when the answer names no row in that block, or names another block there.
+At any height, such an answer is convicted only when one header read during the request reports
+the evidence's hash. That header comes from the answering upstream, whose own block then shows
+its answer wrong, or, when its route cannot be used, from the first route, as evidence reads
+order them, that is neither the answering upstream nor the evidence's source. The read gets
+the rest of the answer's wait. A header naming another hash leaves the answer unverified
+(`sources_disagree`); no header in time leaves it `unconfirmed`, as with a provider that has not
+reached the block yet.
+A contradiction (an omitted, altered, extra or
+reordered row) releases the answer and fails over like a typed head-policy rejection, within the
+request's pins, deadline and send budget, and exhaustion answers
+`-32000 Upstream logs contradict block evidence`, also when every upstream's own header names a
+block whose logs each one left out. An
+`unconfirmed`, `sources_disagree` or `transaction_hash_mismatch` answer is held, unreleased, and the request's other
+candidates are tried within its pins, deadline and send budget. So is a `malformed_answer`: its
+blocks are proven, but a row the proof cannot read cannot be shown to match them. While an
+answer is held, a history refusal spends one of those sends, so a caller who already has an
+answer does not wait on every provider that pruned the block. An answer with
+rows past the last receipt (`beyond_receipts`) is held too, since one provider can add such a
+row. It gives way only to an alternate that matches the same blocks' evidence, whoever supplied
+that evidence: the rows name the block's hash and the evidence is bound to it, so a matched
+alternate holds exactly the logs that block commits to. A verified answer covers only what the
+block's header commits to, so on a chain whose nodes return logs outside the receipts, an answer
+without those logs still counts as complete. An alternate with such rows as well
+ends the walk and the held answer is served, so such a chain pays one extra logs call for such
+an answer rather than a walk over every candidate. Any other alternate is released and the walk
+goes on. For an answer held for another reason, the first alternate that
+matches the evidence is served, as is one that holds every log the evidence has
+(`beyond_receipts`, `bloom_only`) or that no check judged (`disabled`); any other is released
+and the walk goes on. A checked alternate replaces a `sources_disagree` or `transaction_hash_mismatch` hold only when another
+upstream instance supplied its evidence, so a provider whose answer matches a block it invented
+itself never does. The runner retains the provisional answer and its evidence, and the Engine
+drives the alternate client sends through the existing retry path. If no eligible alternate
+replaces the held answer, the runner serves it unverified to a live caller, so a provider that is
+behind and answers `[]` is replaced when an honest one is available. A held `sources_disagree`
+answer is the exception: upstreams name different blocks at one height and none of the others
+settled it, so the caller gets the retryable `-32000 Upstreams disagree about this block, retry`
+instead, its Outcome carries `log_dispute: true`, and `[:lasso, :rpc, :log_evidence, :dispute]`
+counts it. Before that, a dispute has two sides: the original evidence, and the evidence of the
+instance whose header named the other block, which is the answering upstream, or the third
+route that confirmed or cross-checked for it. The first instance is kept when headers conflict
+at two heights. Each alternate is judged on the original evidence first. While the dispute is
+open, an alternate settles nothing unless it names its own block at every numbered height,
+through its rows there or its own upstream's header: for each numbered height where it has no
+row, a match included, that header is read from the alternate's own route within the remaining
+wait, never from a third one. When every such header names the original evidence's hash, the
+first verdict stands: a match on evidence another instance supplied is served, `verified`
+included, and a contradiction is refused. When one names another hash, or a row names another
+block (`different_block`), the alternate is judged on the other side: every block of the
+request read afresh from that instance, once per request, within the request's 500 ms, by
+fetches of the request's own that read no other instance, use no cached block another instance
+supplied, and leave a cached block credited to the instance that supplied it. A full match there
+is served unverified as `sources_disagree`, never verified. When the alternate
+supplied the second side's evidence, Lasso serves it unverified only if its returned logs also
+matched the original evidence at every height and other instances supplied all of that evidence. Each side is used whole: for each numbered height, the hash
+identified by the alternate's rows or its own header must match the corresponding block on the
+same side used to check all returned logs, so an alternate naming a third block, or one block of
+each side, is not served. When any of its headers is missing,
+late, failed, or its upstream cannot serve headers, the alternate is refused, so an empty answer
+from an upstream that is behind matches neither side. With no such instance, one no longer
+eligible in the request's scope, or that side's reads failed or late, the dispute stands. Once
+any header in a request has named another block, a match on the
+alternate's own evidence alone cannot replace a held answer for the rest of that request, even one
+held only as
+`unconfirmed`. During a dispute, such a match that names the original evidence's block at every
+height is served unverified (`sources_disagree`) when, for each height whose evidence the
+alternate supplied, a verified header from a third instance names the same hash. The third
+instance is neither the alternate nor the dispute's other side, is a route the profile allows
+whose reads have not failed lately, and is read within the request's 500 ms, both heights at
+once. Another hash, or no header in time, refuses the match. A full match on original evidence
+supplied entirely by other instances needs no third header and stays `verified`. `LassoCore.LogEvidence.on_dispute/0` holds the choice of the error;
+`:serve_marked` serves the answer unverified as for any other hold. A check that could not
+finish never becomes this error. The check has these limits. Two upstreams that name the same
+wrong block outweigh one honest one. With no dispute, an empty answer from an upstream that is
+behind passes as verified if the evidence source invented a block without matching logs. A
+same-source match stands when its cross-check gets no header.
+If the caller has gone, the runner releases the answer. Outside a hold, late, failed or unreadable evidence, a crash, or a full
+node leaves the answer's bytes unchanged and unverified. A matched answer skips missing-block
+recovery. Neither the check nor a gap in evidence reports to the answering upstream's breaker.
+Setting `:lasso, :log_evidence` to `false` also leaves a request already running unverified
+(`disabled`); its fetches finish for the cache. Each check emits `[:lasso, :rpc, :log_evidence]`
+with its verdict, reason, evidence basis and wait, and each evidence read emits
+`[:lasso, :rpc, :log_evidence, :read]` once, with its method and provider. The basis is
+`:same_source` when any block's evidence, fetched or cached, is credited to the answering
+upstream instance, `:independent` when it is all credited to others, and `:none` without
+evidence. `:independent` does not mean the block is canonical: two upstreams that invent the same
+block vouch for each other.
+The request keeps the verdict, basis and verified block hashes for client log metadata.
 
 ### Transport Implementations
 
@@ -1010,7 +1290,9 @@ failures say the same thing about each of them.
 
 ### State Machine
 
-- **:closed** → **:open**: After `failure_threshold` consecutive failures
+- **:closed** → **:open**: After `failure_threshold` counted failures since the
+  count was last cleared. A client success clears it; a system success clears it
+  only if no client request has failed since the last success
 - **:open** → **:half_open**: After `recovery_timeout`
 - **:half_open** → **:closed**: On one successful half-open attempt
 - **:half_open** → **:open**: On any counted failure, for the same
@@ -1119,6 +1401,41 @@ connection-class route with its lease free. Without head-poll closes, a recovere
 provider would stay out of service for as long as its peer stayed healthy, and on
 `/priority` the operator's first choice would not come back.
 
+System requests cannot hold a failing circuit closed, though. A closed breaker
+remembers whether a client request has failed since the last success. A client
+success clears the failure count and that mark. A system success, such as a head
+poll's, clears the mark and keeps the count if the mark was set; otherwise it
+clears the count too. Answering `eth_blockNumber` says little about whether the
+provider serves reads, so failed reads that keep arriving between polls reach the
+threshold however often polls succeed. Without the mark, a provider that answered
+every poll while failing every read would never open while fewer than the
+threshold's worth of reads fell between two polls. Once client failures stop, the
+second successful poll after the last one clears the count. So on an idle provider
+failed polls never add up across successful ones, and a failed poll cannot join
+failed reads from before the last two successful polls to open the circuit.
+
+When failed reads arrive less often than successful polls, an interval with no
+failed read clears the accumulated count at its closing poll. The circuit can
+still open if enough failures arrive before the next reset. In one-minute CI runs
+with a successful poll every second and a five-failure threshold for server
+errors, one failing read per second opened the circuit 10 times (50 failed reads).
+One failing read every 1.5 seconds produced 40 failed reads and no opens.
+
+The mark does not say which request failed. A backup that receives only the
+failovers of a request every provider fails, such as one returning -32603
+everywhere, gets no client success to clear its count, so while that request keeps
+arriving the backups can open together even though they serve other reads well.
+If the primary then fails as well, reads can go unserved while every route is
+open. Client reads do reach a half-open backup once no closed route is left, one at
+a time, and the first success closes it. In CI runs with good reads every 100 ms
+and that request every 300 ms, 10 or 11 good reads went unserved in the first
+second after the primary failed, all within one cooldown of the backups opening,
+and every read after that was served; with the same workload, main served them all.
+A backup that still receives only that request keeps reopening while it lasts.
+While that backup is open, other reads have one fewer failover route. The count is
+also shared across error types and methods, so a provider that keeps failing one
+method opens for all of them.
+
 One success is a thin signal, and a provider that answers it and then misbehaves
 makes the circuit flap:
 
@@ -1129,9 +1446,13 @@ makes the circuit flap:
   half-open route, the next attempt closes it again a cooldown later, so a cycle
   takes about one second; beside a healthy peer the cycle is the head poll
   interval, as below.
-- **Fails reads while head polls succeed.** A head poll that finds the circuit
-  half-open closes it, failed reads reopen it, and client requests skip the
-  half-open route until the next poll. If each successful head poll closes the
+- **Fails reads while head polls succeed.** While failed reads arrive between
+  every two polls, successful polls keep them counted and the circuit opens at the
+  threshold; when they arrive less often than polls, it opens late or not at
+  all, as above.
+  Once it is open, a head poll that finds the circuit half-open closes it, failed
+  reads reopen it, and client requests skip the half-open route until the next
+  poll. If each successful head poll closes the
   circuit and enough reads fail to reopen it before the next poll, the five-error
   threshold costs at least 25 failed attempts per minute at a 12-second interval
   (the default for an unknown block time), 60 at 5 seconds (the floor of the
