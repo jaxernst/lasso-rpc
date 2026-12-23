@@ -6,6 +6,7 @@ defmodule Lasso.Integration.LogQuorumTest do
   """
   use ExUnit.Case, async: false
 
+  alias Lasso.BlockSync.Registry
   alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.Providers
   alias Lasso.Test.CircuitBreakerHelper
@@ -55,6 +56,34 @@ defmodule Lasso.Integration.LogQuorumTest do
     defp reply(conn, request, result),
       do:
         send_resp(conn, 200, Jason.encode!(%{jsonrpc: "2.0", id: request["id"], result: result}))
+  end
+
+  defmodule SocketUpstream do
+    def init(req, opts), do: {:cowboy_websocket, req, opts}
+
+    def websocket_init(opts) do
+      send(opts[:observer], {:socket, opts[:name]})
+      {:ok, opts}
+    end
+
+    def websocket_handle({:text, raw}, opts) do
+      request = Jason.decode!(raw)
+
+      if request["method"] == "eth_getLogs",
+        do: send(opts[:observer], {:upstream, opts[:name], self()})
+
+      result =
+        case request["method"] do
+          "eth_chainId" -> "0x" <> Integer.to_string(opts[:chain], 16)
+          "eth_getLogs" -> opts[:logs]
+          "eth_subscribe" -> "0x1"
+          _other -> opts[:head]
+        end
+
+      {:reply, {:text, Jason.encode!(%{jsonrpc: "2.0", id: request["id"], result: result})}, opts}
+    end
+
+    def websocket_handle(_frame, opts), do: {:ok, opts}
   end
 
   setup do
@@ -300,6 +329,41 @@ defmodule Lasso.Integration.LogQuorumTest do
     assert_released(context)
   end
 
+  test "a WebSocket lane is refused a peer before one is sent", %{chain: chain} = context do
+    client = Application.get_env(:lasso, :ws_client_module)
+    on_exit(fn -> restore(:ws_client_module, client) end)
+    Application.put_env(:lasso, :ws_client_module, Lasso.RPC.Transport.WebSocket.Client)
+    add_upstreams(chain, [{"a", rows(), :ws}, {"b", rows()}])
+    assert_receive {:socket, "a"}, 5_000
+    socket = Providers.Catalog.lookup_instance_id("public", chain, "a")
+    await(fn -> Lasso.RPC.Transport.WebSocket.Connection.status(socket).connected end)
+
+    assert Jason.decode!(get_logs(chain))["result"] == rows()
+    assert calls() == %{"a" => 1}
+    assert {%{sends: 0}, %{reason: {:peer_refused, :lane_websocket}, peer: nil}} = report()
+    assert_released(context)
+  end
+
+  test "a peer missing the newest block's logs differs there, at the head", %{chain: chain} do
+    head = @to + 0x100
+    newest = rows([head - 99, head - 50, head])
+    add_upstreams(chain, [{"a", newest}, {"b", Enum.drop(newest, -1)}])
+
+    for name <- ["a", "b"],
+        do:
+          Registry.put_height(
+            chain,
+            Providers.Catalog.lookup_instance_id("public", chain, name),
+            head,
+            :http
+          )
+
+    get_logs(chain, %{filter() | "fromBlock" => hex(head - 99), "toBlock" => hex(head)})
+
+    assert {_, %{verdict: :disputed, lane: %{provider: "a"}} = report} = report()
+    assert [%{block: ^head, kind: {:only, :a}, behind_head: 0}] = report.differences
+  end
+
   defp report do
     assert_receive {:quorum, measurements, metadata}, 2_000
     {measurements, metadata}
@@ -347,8 +411,8 @@ defmodule Lasso.Integration.LogQuorumTest do
     end
   end
 
-  defp rows do
-    for n <- [@from, @from + 4, @from + 9] do
+  defp rows(numbers \\ [@from, @from + 4, @from + 9]) do
+    for n <- numbers do
       %{
         "address" => @address,
         "topics" => [],
@@ -402,8 +466,7 @@ defmodule Lasso.Integration.LogQuorumTest do
 
       ref = {__MODULE__, chain, name}
       opts = [chain: chain, name: name, logs: logs, head: hex(@to + 0x100), observer: self()]
-      {:ok, _} = Plug.Cowboy.http(Upstream, opts, ref: ref, port: 0)
-      on_exit(fn -> Plug.Cowboy.shutdown(ref) end)
+      config = listen(config, ref, opts, host.(name))
 
       assert {:ok, ^name} =
                Providers.add_provider(
@@ -412,12 +475,25 @@ defmodule Lasso.Integration.LogQuorumTest do
                  Map.merge(config, %{
                    id: name,
                    name: name,
-                   priority: priority,
-                   url: "http://#{host.(name)}:#{:ranch.get_port(ref)}"
+                   priority: priority
                  }),
                  validate: false
                )
     end
+  end
+
+  # A `:ws` upstream answers on a WebSocket only.
+  defp listen(:ws, ref, opts, host) do
+    dispatch = :cowboy_router.compile([{:_, [{"/", SocketUpstream, opts}]}])
+    {:ok, _} = :cowboy.start_clear(ref, [{:port, 0}], %{env: %{dispatch: dispatch}})
+    on_exit(fn -> :cowboy.stop_listener(ref) end)
+    %{ws_url: "ws://#{host}:#{:ranch.get_port(ref)}/"}
+  end
+
+  defp listen(config, ref, opts, host) do
+    {:ok, _} = Plug.Cowboy.http(Upstream, opts, ref: ref, port: 0)
+    on_exit(fn -> Plug.Cowboy.shutdown(ref) end)
+    Map.put(config, :url, "http://#{host}:#{:ranch.get_port(ref)}")
   end
 
   defp restore(key, nil), do: Application.delete_env(:lasso, key)
