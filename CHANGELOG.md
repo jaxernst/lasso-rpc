@@ -7,10 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-
-- The shipped public profile limits `base_pocket`'s log history on Base to what it reliably serves: `eth_getLogs` reads within 750 blocks of the head. Older log reads go to other providers.
-
 ## [0.15.0] - 2026-12-23
 
 ### Upgrade notes
@@ -118,6 +114,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A disabled method fails over to another provider: `Method X not allowed` and Nethermind's `is found but the namespace ... is disabled`, both under `-32600`, and `custom tracers are not allowed` under `-32602`. They were read as the client's invalid request or invalid params and stopped at the first provider. The method wording needs a namespaced method name, such as `debug_traceTransaction`, and under `-32600` a message that also says `invalid param` keeps its invalid-request meaning.
 - An `eth_getLogs` filter with no `address` that a provider refuses with `-32602` `invalid argument 0: missing required field 'address' for log filter` fails over to a provider that serves it, as one refused with `-32701` `Please specify an address in your request` already did. The `invalid argument` wording made it the client's invalid params, so it stopped at the first provider. When every provider refuses, the client gets the last refusal after up to three sends. Other argument errors, including a malformed address, still stop at the first provider.
 - A gateway's code `1` refusal, `no available upstreams to process a request. Cause - ...`, is classified by the causes it lists. It was unclassified, so only a request that is safe to replay failed over on it. When it names an upstream whose head is below the block, it reads as a block that provider has not reached, like `header not found`. When it names an upstream whose oldest retained data is above the block, it reads as a provider limit, and when every upstream it names, in a list under 200 bytes, refuses for `STATE`, it is also a pruned-state refusal, like geth's `missing trie node`. Nethermind's `-32002` `No state available for block N` is a pruned-state refusal too; it used to count as a server error against the provider's circuit breaker. A pruned-state refusal of a block below the qualified head leaves the read's send budget unspent, so an old state read can reach an archive behind several such providers, and repeated refusals teach the provider's state depth at the refused block, so later reads of that age try another provider first. The bound the gateway names is not learned, since it serves some blocks below it. Without a qualified head, these refusals keep the ordinary three-send cap.
+- The shipped public profile limits `base_pocket`'s log history on Base to what it reliably serves: `eth_getLogs` reads within 750 blocks of the head. Older log reads go to other providers.
 
 ## [0.14.0] - 2026-12-11
 
