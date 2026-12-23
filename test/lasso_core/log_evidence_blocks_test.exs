@@ -70,6 +70,19 @@ defmodule LassoCore.LogEvidenceBlocksTest do
         assert verdict(ctx, ctx.logs, nil) == :unproven
       end
 
+      test "a row's blockTimestamp is held to the header's", ctx do
+        stamped = fn value -> Enum.map(ctx.logs, &Map.put(&1, "blockTimestamp", value)) end
+        [first | rest] = stamped.(hex(ctx.block.timestamp))
+        wrong = Map.put(first, "blockTimestamp", hex(ctx.block.timestamp + 1))
+        forked = Enum.map([wrong | rest], &Map.put(&1, "blockHash", @fork))
+
+        assert verdict(ctx, [first | rest]) == :matched
+        assert verdict(ctx, [wrong | rest]) == :contradicted
+        assert verdict(ctx, Enum.map(ctx.logs, &Map.delete(&1, "blockTimestamp"))) == :matched
+        assert verdict(ctx, stamped.("0xzz")) == :unproven
+        assert verdict(ctx, forked) == :confirm
+      end
+
       test "a repeated or re-cased key makes the block unproven", ctx do
         [first | rest] = ctx.logs
 

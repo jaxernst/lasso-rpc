@@ -179,7 +179,8 @@ defmodule LassoCore.LogEvidence do
   One side's verdict on one block named inside a wide answer, given the block's evidence under
   `selector` and the side's rows in that block, or `:unreadable`. The answer's block bounds
   count as met. A contradiction stands on the receipts alone only when every one of the side's
-  rows names the evidence's hash; a side with no rows there, or rows naming another hash, is
+  rows names the evidence's hash, and then a row's `blockTimestamp` other than the header's
+  contradicts too, while one that cannot be read leaves the block `:unproven`; a side with no rows there, or rows naming another hash, is
   `:confirm`: contradicted only once a header read now by number, from a source other than the
   evidence's, names that hash. Late, missing or unreadable evidence, rows past the receipts or
   proven only by a bloom, and transaction hashes the receipts disagree with are `:unproven`.
@@ -190,13 +191,22 @@ defmodule LassoCore.LogEvidence do
 
   def proven(selector, evidence, filter, rows) do
     hash = evidence_hash(evidence)
+    named? = hash != nil and named_hash(rows) == hash
 
+    case named? and timestamps(rows, evidence_timestamp(evidence)) do
+      :unreadable -> :unproven
+      :other -> :contradicted
+      _same -> proven_receipts(selector, evidence, filter, rows, named?)
+    end
+  end
+
+  defp proven_receipts(selector, evidence, filter, rows, named?) do
     case judge([selector], %{selector => evidence}, filter, rows, :proven) do
       :matched ->
         :matched
 
       {:contradicted, _reason} ->
-        if hash != nil and named_hash(rows) == hash, do: :contradicted, else: :confirm
+        if named?, do: :contradicted, else: :confirm
 
       {:unverified, :different_block} ->
         :confirm
@@ -205,6 +215,34 @@ defmodule LassoCore.LogEvidence do
         :unproven
     end
   end
+
+  # Rows naming the evidence's block are held to its header's timestamp; a row without one says
+  # nothing about it.
+  defp timestamps(rows, timestamp) when is_integer(timestamp),
+    do: :lists.foldl(&row_timestamp(&1, &2, timestamp), :same, rows)
+
+  defp timestamps(_rows, _timestamp), do: :same
+
+  defp row_timestamp(_row, :unreadable, _timestamp), do: :unreadable
+
+  defp row_timestamp(row, acc, timestamp) do
+    case Map.get(row, "blockTimestamp") do
+      nil ->
+        acc
+
+      value ->
+        case quantity(value) do
+          {:ok, ^timestamp} -> acc
+          {:ok, _other} -> :other
+          :error -> :unreadable
+        end
+    end
+  end
+
+  defp evidence_timestamp({kind, %{timestamp: timestamp}}) when kind in [:verified, :ruled_out],
+    do: timestamp
+
+  defp evidence_timestamp(_evidence), do: nil
 
   @doc "The block hash every one of these rows names, or `nil`."
   @spec named_hash([map()]) :: <<_::256>> | nil
