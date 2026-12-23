@@ -120,7 +120,7 @@ chains:
 
     monitoring:
       probe_interval_ms: 5000
-      lag_alert_threshold_blocks: 5
+      lag_alert_threshold_blocks: 20
 
     websocket:
       subscribe_new_heads: true
