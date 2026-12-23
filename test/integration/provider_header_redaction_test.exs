@@ -168,6 +168,7 @@ defmodule Lasso.ProviderHeaderRedactionTest do
 
     assert log =~ "holder crashed"
     assert log =~ ctx.provider_id
+    assert log =~ "x-provider-secret"
     refute_secrets(log, ctx.secrets)
   end
 
@@ -178,6 +179,7 @@ defmodule Lasso.ProviderHeaderRedactionTest do
 
     assert log =~ "fleet_updated"
     assert log =~ ctx.provider_id
+    assert log =~ "x-provider-secret"
     refute_secrets(log, ctx.secrets)
   end
 

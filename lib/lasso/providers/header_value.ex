@@ -12,8 +12,9 @@ defmodule Lasso.Providers.HeaderValue do
 
   @type t :: %__MODULE__{value: String.t()}
 
-  @spec redact([{String.t(), String.t() | t()}]) :: [{String.t(), t()}]
-  def redact(headers), do: Enum.map(headers, fn {name, value} -> {name, wrap(value)} end)
+  @spec redact([{String.t(), String.t()}]) :: [{String.t(), t()}]
+  def redact(headers),
+    do: Enum.map(headers, fn {name, value} -> {name, %__MODULE__{value: value}} end)
 
   @spec reveal([{term(), term()}]) :: [{term(), term()}]
   def reveal(headers) do
@@ -22,9 +23,6 @@ defmodule Lasso.Providers.HeaderValue do
       header -> header
     end)
   end
-
-  defp wrap(%__MODULE__{} = value), do: value
-  defp wrap(value), do: %__MODULE__{value: value}
 
   defimpl Inspect do
     def inspect(_value, _opts), do: "[redacted]"

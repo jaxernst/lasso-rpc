@@ -18,6 +18,7 @@ defmodule Lasso.Providers.InstanceId do
   """
 
   alias Lasso.Config.ChainConfig.Provider
+  alias Lasso.Providers.HeaderValue
 
   @type sharing_mode :: :auto | :isolated
 
@@ -158,6 +159,8 @@ defmodule Lasso.Providers.InstanceId do
   def optional_normalize_url(_), do: nil
 
   # Private helpers
+
+  defp canonical_auth_value(%HeaderValue{value: value}), do: canonical_auth_value(value)
 
   defp canonical_auth_value(value) when is_map(value) do
     value
