@@ -7,9 +7,10 @@ pass installation checks. A green build alone is not distribution verification.
 ## Prepare and verify the source release
 
 1. Start from a clean checkout; review the changes since the previous release.
-2. Update `mix.exs`, the README version badge, the default image tag in
-   `deployment/compose.release.yml`, and the changelog/version comparison links
-   together. Describe any configuration or storage compatibility changes.
+2. Update `mix.exs`, the default image tag in `deployment/compose.release.yml`,
+   and the changelog/version comparison links together. Describe any
+   configuration or storage compatibility changes. Leave the README's version
+   badge and download links on the previous release; they move after publication.
 3. Review public setup, API, configuration, deployment, and security guidance.
    Keep private operational material, credentials, `.env` files, local data, and
    generated build artifacts out of the commit.
@@ -84,6 +85,11 @@ Retain this report alongside the native distribution evidence. It records the
 resolved download URL, recipe hash, installed image ID, health and per-chain
 responses. A failure after publication requires investigation before announcing
 the release; it does not rewrite an immutable image version.
+
+Once that report passes and the standalone archives are attached, open a PR that
+moves the README's version badge, Quick Start `compose.yml` URL and standalone
+archive links to the new version. Until then they name the previous release, so
+every download a reader copies from `main` exists.
 
 A release containing `publish-container.yml` starts container publication when
 published. To publish an existing source release, or retry explicitly:
