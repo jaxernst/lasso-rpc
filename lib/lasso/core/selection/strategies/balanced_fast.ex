@@ -11,6 +11,10 @@ defmodule Lasso.RPC.Strategies.BalancedFast do
   sharper exponent. Exponential-race keys produce a correct weighted permutation without a
   weight floor or hidden success-rate multiplier.
 
+  While an upstream of the chain has refused for capacity in the last 10 seconds, upstreams
+  within four times the quickest mean weigh the same and slower ones almost nothing, so reads
+  spread evenly over the quick providers that are not resting.
+
   An upstream is stale when it has no current latency evidence: none yet, or only expired
   evidence. Stale upstreams follow the measured ones in their group in random order, and client
   reads do not measure them while a measured upstream answers. `hedge_target/2` offers one
@@ -21,11 +25,14 @@ defmodule Lasso.RPC.Strategies.BalancedFast do
 
   @behaviour Lasso.RPC.Strategy
 
+  alias Lasso.Providers.InstanceState
   alias Lasso.RPC.{RoutingEvidence, StrategyContext}
   alias LassoCore.Rank
   require Lasso.RPC.Selection.ReplayProbe, as: ReplayProbe
 
   @default_beta 3.0
+  @spread_ms 10_000
+  @spread_beta 10.0
 
   @impl true
   def prepare_context(_profile, chain_id, _method, timeout) do
@@ -34,7 +41,11 @@ defmodule Lasso.RPC.Strategies.BalancedFast do
 
   @impl true
   def rank_channels(channels, _method, ctx, profile, chain_id) do
-    beta = Application.get_env(:lasso, :balanced_fast_beta, @default_beta)
+    beta =
+      if InstanceState.refused_within?(profile, chain_id, @spread_ms),
+        do: :spread,
+        else: Application.get_env(:lasso, :balanced_fast_beta, @default_beta)
+
     rank(channels, ctx, profile, chain_id, :balanced_fast, beta)
   end
 
@@ -42,7 +53,8 @@ defmodule Lasso.RPC.Strategies.BalancedFast do
   Ranks channels by the weighted latency permutation at exponent `beta`, reporting an
   availability degradation under `strategy` when no channel is qualified.
   """
-  @spec rank([map()], StrategyContext.t(), binary(), pos_integer(), atom(), number()) :: [map()]
+  @spec rank([map()], StrategyContext.t(), binary(), pos_integer(), atom(), number() | :spread) ::
+          [map()]
   def rank(channels, ctx, profile, chain_id, strategy, beta) do
     summaries =
       ctx.routing_summaries ||
@@ -58,9 +70,21 @@ defmodule Lasso.RPC.Strategies.BalancedFast do
       )
     end
 
-    entries = Enum.map(channels, &evidence(summaries, &1))
+    [entries, beta] = spread(Enum.map(channels, &evidence(summaries, &1)), beta)
     ReplayProbe.rank(:by_latency, [entries, beta, uniforms(length(channels))])
   end
+
+  defp spread(entries, :spread) do
+    floor = 4 * Enum.min(for({_, _, {:measured, mean}} <- entries, do: mean), fn -> 0 end)
+    [Enum.map(entries, &level(&1, floor)), @spread_beta]
+  end
+
+  defp spread(entries, beta), do: [entries, beta]
+
+  defp level({channel, reliability, {:measured, mean}}, floor),
+    do: {channel, reliability, {:measured, max(mean, floor)}}
+
+  defp level(entry, _floor), do: entry
 
   @impl true
   def hedge_target([_first | _rest] = ranked, %{routing_summaries: summaries})

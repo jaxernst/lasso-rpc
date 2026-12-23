@@ -963,6 +963,7 @@ ProbeCoordinator implements exponential backoff for degraded instances to reduce
 
 - Scale-free relative latency weights with exponential-race permutation
 - Reliable upstreams are weighted on their mean latency, timeouts included; unmeasured ones follow, then unreliable ones
+- For 10 seconds after any upstream of the chain refuses for capacity, upstreams within four times the quickest mean weigh the same and slower ones almost nothing, so reads spread evenly over the quick providers that are not resting instead of crowding the fastest one until it refuses too
 
 **:priority**
 
