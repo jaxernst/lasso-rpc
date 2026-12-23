@@ -25,7 +25,7 @@ defmodule Lasso.Integration.RecasedReplyTest do
   # Each way of spelling a member that clients read differently.
   @spellings [
     {"a second result spelled Result", :beside},
-    {"a result spelled only Result", :alone},
+    {"a second result spelled with a long s", :long_s},
     {"a second id spelled ID", :id},
     {"an error spelled ERROR beside the result", :error}
   ]
@@ -61,7 +61,7 @@ defmodule Lasso.Integration.RecasedReplyTest do
       tail =
         case spelling do
           :beside -> ~s("result":#{Jason.encode!(result)},"Result":#{Jason.encode!(hidden)})
-          :alone -> ~s("Result":#{Jason.encode!(result)})
+          :long_s -> ~s("result":#{Jason.encode!(result)},"reſult":#{Jason.encode!(hidden)})
           :id -> ~s("ID":"other","result":#{Jason.encode!(result)})
           :error -> ~s("result":#{Jason.encode!(result)},"ERROR":{"code":-32000,"message":"x"})
         end

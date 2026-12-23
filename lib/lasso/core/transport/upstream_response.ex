@@ -505,7 +505,7 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
     candidate_id = candidate_id(fields)
 
     cond do
-      fields.jsonrpc_count != 1 or fields.recased? ->
+      fields.jsonrpc_count != 1 ->
         {:invalid, :invalid_envelope, candidate_id}
 
       fields.jsonrpc != "2.0" ->
@@ -513,6 +513,9 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
 
       fields.id_count == 0 and legacy_frame?(fields) ->
         {:legacy, legacy_kind(fields)}
+
+      fields.recased? ->
+        {:invalid, :invalid_envelope, candidate_id}
 
       fields.id_count != 1 ->
         {:invalid, :invalid_envelope, nil}
