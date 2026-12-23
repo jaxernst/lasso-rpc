@@ -16,20 +16,21 @@ defmodule LassoCore.Engine.Quorum do
 
   An unavailable comparison is told apart from a confirmed disagreement. The peer may be late,
   refused before sending, failed or without an answer; either answer may be unreadable; or an
-  operator may be unknown or the one that answered the lane. Then the lane's answer is served. An `:unread` block is no
-  disagreement, since the digest cannot tell whether its rows differ: when the proof is late or
-  inconclusive and every difference is `:unread`, the answer is served with the comparison
-  unavailable. An answer proven wrong is never served outside observation, so two contradicted
-  answers end in an error. Whether an unresolved disagreement returns an error or serves the
-  lane's answer marked is `on_dispute`: `:error` or `:serve_marked`. With `observe: true` the
-  lane's own reply is always served and the verdict is still computed. Waits and proofs end
-  50 ms before the request deadline.
+  operator may be unknown or the one that answered the lane. Then the lane's answer is served.
+  An `:unread` block is no disagreement, since the digest cannot tell whether its rows differ:
+  when the proof is late or inconclusive and every difference is `:unread`, the answer is
+  served with the comparison unavailable. An answer proven wrong is never served outside
+  observation, so two contradicted answers end in an error. Whether an unresolved disagreement
+  returns an error or serves the lane's answer marked is `on_dispute`: `:error` or
+  `:serve_marked`. With `observe: true` the lane's own reply is always served and the verdict
+  is still computed. Waits and proofs end 50 ms before the request deadline.
 
   Verdicts: `:agreed`; `:settled` when the proof contradicted only the other side and matched
   the served side on every differing block, or when every difference is `:unread` and the
-  proof matched both sides on all of them; `:other_disproven` when the proof contradicted only the other side but did not cover
-  every difference; `{:disputed, :both_disproven | :unsettled | :proof_late}`;
-  `{:unavailable, reason}`; and `:none` when there is no answer to settle.
+  proof matched both sides on all of them; `:other_disproven` when the proof contradicted only
+  the other side but did not cover every difference;
+  `{:disputed, :both_disproven | :unsettled | :proof_late}`; `{:unavailable, reason}`; and
+  `:none` when there is no answer to settle.
   """
 
   alias LassoCore.LogCompare
