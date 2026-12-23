@@ -2,7 +2,7 @@ defmodule Lasso.Integration.LogQuorumTest do
   @moduledoc """
   Wide `eth_getLogs` ranges under `:lasso, :log_quorum` set to `:observe`, served by local fake
   upstreams that count every logs call. The caller always gets what the lane alone would have
-  served, and every lease and response byte is back after each request.
+  served, when it would have, and every lease and response byte is back after each comparison.
   """
   use ExUnit.Case, async: false
 
@@ -17,6 +17,8 @@ defmodule Lasso.Integration.LogQuorumTest do
   @address "0x" <> String.duplicate("aa", 20)
   @from 0x1000
   @to 0x1009
+  @block_path Path.expand("../lasso_core/log_proof/arbitrum_535543687.json.gz", __DIR__)
+  @external_resource @block_path
 
   defmodule Upstream do
     import Plug.Conn
@@ -29,11 +31,18 @@ defmodule Lasso.Integration.LogQuorumTest do
       if request["method"] == "eth_getLogs",
         do: send(opts[:observer], {:upstream, opts[:name], self()})
 
-      case request["method"] do
-        "eth_chainId" -> reply(conn, request, "0x" <> Integer.to_string(opts[:chain], 16))
-        "eth_getLogs" -> logs(conn, request, opts[:logs])
+      case {request["method"], opts[:block]} do
+        {"eth_chainId", _} -> reply(conn, request, "0x" <> Integer.to_string(opts[:chain], 16))
+        {"eth_getLogs", _} -> logs(conn, request, opts[:logs])
+        {"eth_getBlockReceipts", %{} = block} -> evidence(conn, request, opts, block["receipts"])
+        {"eth_getBlockBy" <> _, %{} = block} -> evidence(conn, request, opts, block["header"])
         _other -> reply(conn, request, opts[:head])
       end
+    end
+
+    defp evidence(conn, request, opts, result) do
+      Process.sleep(opts[:evidence_ms] || 0)
+      reply(conn, request, result)
     end
 
     defp logs(conn, request, {:slow, ms, logs}) do
@@ -179,17 +188,8 @@ defmodule Lasso.Integration.LogQuorumTest do
     assert_released(context)
   end
 
-  test "an agreed comparison reports both sides, the wait and the peer's cost in one event and the Outcome",
-       %{chain: chain} do
-    callback = Application.get_env(:lasso, :outcome_callback)
-    on_exit(fn -> restore(:outcome_callback, callback) end)
-    test = self()
-
-    Application.put_env(:lasso, :outcome_callback, fn
-      %{method: "eth_getLogs"} = outcome -> send(test, {:outcome, outcome})
-      _outcome -> :ok
-    end)
-
+  test "an agreed comparison reports both sides, the wait and the peer's cost in one event",
+       %{chain: chain} = context do
     add_upstreams(chain, [{"a", rows()}, {"b", rows()}])
     body = get_logs(chain)
 
@@ -205,17 +205,10 @@ defmodule Lasso.Integration.LogQuorumTest do
     assert %{wait_us: wait} = measurements
     assert wait >= 0 and wait < 1_000_000
 
-    assert_receive {:outcome, outcome}, 1_000
-    assert outcome.log_quorum == Map.drop(report, [:chain_id, :profile])
-
     for hidden <- [@address, "localhost", "127.0.0.1", ":#{port(chain, "a")}"],
-        do: refute(inspect({measurements, report, outcome}) =~ hidden)
+        do: refute(inspect({measurements, report}) =~ hidden)
 
-    Application.put_env(:lasso, :log_quorum, :off)
-    get_logs(chain)
-    assert_receive {:outcome, outcome}, 1_000
-    refute Map.has_key?(outcome, :log_quorum)
-    refute_received {:quorum, _, _}
+    assert_released(context)
   end
 
   test "a lane that differs from its peer is still the answer", %{chain: chain} = context do
@@ -260,12 +253,80 @@ defmodule Lasso.Integration.LogQuorumTest do
     assert {get_logs(chain, narrow), calls()} == observed
   end
 
-  test "a chain without verify_logs full is never compared", %{chain: chain} = context do
-    :ok = put_chain(chain, "off")
-    add_upstreams(chain, [{"a", rows()}, {"b", rows()}])
+  for {name, setup} <- [
+        {"with the setting unset", :unset},
+        {"on a chain without verify_logs full", :verify_off}
+      ] do
+    test "nothing past the lane is called #{name}", %{chain: chain} = context do
+      if unquote(setup) == :unset,
+        do: Application.delete_env(:lasso, :log_quorum),
+        else: :ok = put_chain(chain, "off")
 
-    get_logs(chain)
-    assert calls() == %{"a" => 1}
+      add_upstreams(chain, [{"a", rows()}, {"b", rows()}])
+      tracer = trace_spawns()
+
+      get_logs(chain)
+      assert calls() == %{"a" => 1}
+      refute_received {:quorum, _, _}
+      assert spawned(tracer) == []
+      assert_released(context)
+    end
+  end
+
+  # Each row is the peer's behaviour; the lane answers rows at once in every row.
+  for {name, peer} <- [
+        {"agrees", :rows},
+        {"differs", :fewer},
+        {"errors", :server_error},
+        {"hangs", :hang}
+      ] do
+    test "the caller's answer and its time are the lane's own when the peer #{name}",
+         %{chain: chain} = context do
+      add_upstreams(chain, [{"a", rows()}, {"b", logs(unquote(peer))}])
+
+      Application.put_env(:lasso, :log_quorum, :off)
+      {alone_us, alone} = :timer.tc(fn -> get_logs(chain) end)
+      Application.put_env(:lasso, :log_quorum, :observe)
+      {observed_us, observed} = :timer.tc(fn -> get_logs(chain) end)
+
+      assert observed == alone
+      assert observed_us < alone_us + 150_000
+      assert {_, %{lane: %{provider: "a"}}} = report()
+      assert_released(context, :any)
+    end
+  end
+
+  test "a block one side left out is disproven for that side", %{chain: chain} = context do
+    block = block()
+    add_upstreams(chain, [{"a", block["logs"], fixture(block)}, {"b", [], fixture(block)}])
+
+    body = get_logs(chain, block_filter())
+    assert Jason.decode!(body)["result"] == block["logs"]
+
+    assert {_, %{verdict: :settled, disproven: ["b"]} = report} = report()
+
+    assert [%{block: number, kind: {:only, :a}, lane: :matched, peer: :contradicted}] =
+             report.differences
+
+    assert number == block_number()
+    assert_released(context)
+  end
+
+  test "a proof that runs out of time leaves the block unproven", %{chain: chain} = context do
+    block = block()
+    slow = Map.put(fixture(block), :evidence_ms, 800)
+    add_upstreams(chain, [{"a", block["logs"], slow}, {"b", [], slow}])
+
+    get_logs(chain, block_filter())
+
+    assert {%{wait_us: wait}, %{verdict: :disputed, reason: :unsettled, disproven: []} = report} =
+             report()
+
+    assert [%{lane: :unproven, peer: :unproven}] = report.differences
+    assert wait < 1_200_000
+
+    # Evidence reads still out at the deadline finish for the cache: a header, then receipts.
+    Process.sleep(1_500)
     assert_released(context)
   end
 
@@ -290,49 +351,44 @@ defmodule Lasso.Integration.LogQuorumTest do
     assert_released(context, 1)
   end
 
-  test "a helper that dies never fails the request", %{chain: chain} = context do
+  test "a peer helper that dies never fails the request", %{chain: chain} = context do
     add_upstreams(chain, [{"a", {:slow, 300, rows()}}, {"b", {:slow, 200, rows()}}])
     task = Task.async(fn -> get_logs(chain) end)
 
     assert_receive {:upstream, "b", _handler}, 1_000
-    Enum.each(helpers(), &Process.exit(&1, :kill))
+    Enum.each(helpers() -- watchers(), &Process.exit(&1, :kill))
 
     assert Jason.decode!(Task.await(task))["result"] == rows()
     assert {_, %{peer: %{provider: "b", result: :lost}}} = report()
     assert_released(context, :killed)
   end
 
-  test "a caller that leaves during the wait leaves nothing held", %{chain: chain} = context do
-    add_upstreams(chain, [{"a", rows()}, {"b", {:slow, 3_000, rows()}}])
+  test "a watcher that dies never fails the request", %{chain: chain} = context do
+    add_upstreams(chain, [{"a", {:slow, 300, rows()}}, {"b", {:slow, 200, rows()}}])
+    task = Task.async(fn -> get_logs(chain) end)
 
-    assert {:error, %Finch.TransportError{reason: :timeout}} = request(chain, filter(), 300)
-    assert_released(context, 1)
+    assert_receive {:upstream, "b", _handler}, 1_000
+    Enum.each(watchers(), &Process.exit(&1, :kill))
+
+    assert Jason.decode!(Task.await(task))["result"] == rows()
+    refute_receive {:quorum, _, _}, 200
+    assert_released(context, :killed)
   end
 
-  # A monitored caller owns the lane's accepted answer, so its exit returns those bytes too.
-  test "a caller that leaves during the wait takes the lane's answer bytes with it",
-       %{chain: chain} = context do
-    add_upstreams(chain, [{"a", rows()}, {"b", logs(:late)}])
-    caller = spawn(fn -> Process.sleep(:infinity) end)
-    spawn(fn -> Process.sleep(200) && Process.exit(caller, :kill) end)
-    scope = Lasso.Core.Request.ExecutionScope.monitored(self(), caller)
+  test "a request that ends before it serves leaves nothing held", %{chain: chain} = context do
+    add_upstreams(chain, [{"a", {:slow, 1_000, rows()}}, {"b", logs(:late)}])
     opts = %Lasso.RPC.RequestOptions{profile: "public", strategy: :priority, timeout_ms: 5_000}
 
-    assert {:error, error, _ctx} =
-             Lasso.RPC.RequestPipeline.execute_owned(
-               scope,
-               chain,
-               "eth_getLogs",
-               [filter()],
-               opts
-             )
+    request =
+      spawn(fn ->
+        Lasso.RPC.RequestPipeline.execute_via_channels(chain, "eth_getLogs", [filter()], opts)
+      end)
 
-    IO.inspect({error, UpstreamAdmission.stats()}, label: "RET")
-    Lasso.RPC.Response.Capacity.release(error, :served)
-    Process.sleep(300)
-    IO.inspect(UpstreamAdmission.stats(), label: "LATER")
-    assert {_, %{verdict: :none, peer: %{provider: "b", result: :cut}}} = report()
-    assert_released(context, 2)
+    assert_receive {:upstream, "b", _handler}, 1_000
+    Process.exit(request, :kill)
+
+    assert {_, %{reason: :lane_failed, peer: %{provider: "b", result: :cut}}} = report()
+    assert_released(context, :any)
   end
 
   test "the peer's provider capacity is released when its send ends, not when the lane does",
@@ -478,27 +534,24 @@ defmodule Lasso.Integration.LogQuorumTest do
     assert_released(context)
   end
 
-  # Each row is the first provider's behaviour, with the second answering rows, and either a
-  # short method timeout or both providers' tracked heights; the caller's status and bytes
-  # under observation are those without it.
-  for {name, first, condition} <- [
-        {"rows", :rows, nil},
-        {"no rows", :empty, nil},
-        {"a server error", :server_error, nil},
-        {"a range refusal", :range_refused, nil},
-        {"a timeout", :timeout, :short},
-        {"a rate limit", :rate_limited, nil},
-        {"an invalid reply", :invalid, nil},
-        {"rows from behind the head", :rows, {@to - 1, @to + 1}},
-        {"no rows from behind the head", :empty, {@to - 1, @to + 1}}
+  # Each row is the first provider's behaviour, with the second answering rows, the method
+  # timeout and any tracked heights; the caller's status and bytes under observation are those
+  # without it.
+  for {name, first, timeout, heights} <- [
+        {"rows", :rows, 5_000, []},
+        {"no rows", :empty, 5_000, []},
+        {"a server error", :server_error, 5_000, []},
+        {"a range refusal", :range_refused, 5_000, []},
+        {"a timeout", :timeout, 300, []},
+        {"a rate limit", :rate_limited, 5_000, []},
+        {"an invalid reply", :invalid, 5_000, []},
+        {"rows from behind the head", :rows, 5_000, [{"a", @to - 1}, {"b", @to + 1}]},
+        {"no rows from behind the head", :empty, 5_000, [{"a", @to - 1}, {"b", @to + 1}]}
       ] do
     test "observing leaves the reply unchanged when the first provider gives #{name}" do
-      condition = unquote(Macro.escape(condition))
       timeouts = Application.get_env(:lasso, :method_timeouts)
       on_exit(fn -> restore(:method_timeouts, timeouts) end)
-
-      if condition == :short,
-        do: Application.put_env(:lasso, :method_timeouts, %{"eth_getLogs" => 300})
+      Application.put_env(:lasso, :method_timeouts, %{"eth_getLogs" => unquote(timeout)})
 
       replies =
         for mode <- [:off, :observe] do
@@ -507,8 +560,7 @@ defmodule Lasso.Integration.LogQuorumTest do
           quiet = %{background_observations: false}
           add_upstreams(chain, [{"a", logs(unquote(first)), quiet}, {"b", rows(), quiet}])
 
-          if is_tuple(condition),
-            do: put_heights(chain, Enum.zip(["a", "b"], Tuple.to_list(condition)))
+          put_heights(chain, unquote(heights))
 
           {:ok, %{status: status, body: body}} = request(chain, filter(), 5_000)
           {status, body}
@@ -599,11 +651,48 @@ defmodule Lasso.Integration.LogQuorumTest do
 
   defp port(chain, name), do: :ranch.get_port({__MODULE__, chain, name})
 
-  defp helpers do
+  defp helpers, do: in_quorum(fn {module, _fun, _arity, _at} -> module == Lasso.RPC.LogQuorum end)
+
+  defp watchers,
+    do: in_quorum(fn frame -> match?({Lasso.RPC.LogQuorum, :await, _, _}, frame) end)
+
+  defp in_quorum(frame?) do
     for pid <- Process.list(),
         {:current_stacktrace, stack} <- [Process.info(pid, :current_stacktrace)],
-        Enum.any?(stack, &(elem(&1, 0) == Lasso.RPC.LogQuorum)),
+        Enum.any?(stack, frame?),
         do: pid
+  end
+
+  # Records each process that a process started from now on spawns into `Lasso.RPC.LogQuorum`.
+  defp trace_spawns do
+    tracer = spawn(fn -> collect([]) end)
+    :erlang.trace(:new_processes, true, [:procs, {:tracer, tracer}])
+    on_exit(fn -> :erlang.trace(:new_processes, false, [:procs]) end)
+    tracer
+  end
+
+  defp collect(spawned) do
+    receive do
+      {:trace, _parent, :spawn, pid, {:erlang, :apply, [fun, []]}} when is_function(fun) ->
+        module = Function.info(fun)[:module]
+        collect(if module == Lasso.RPC.LogQuorum, do: [pid | spawned], else: spawned)
+
+      {:trace, _parent, :spawn, pid, {Lasso.RPC.LogQuorum, _fun, _args}} ->
+        collect([pid | spawned])
+
+      {:spawned, to} ->
+        send(to, {:spawned, spawned})
+
+      _other ->
+        collect(spawned)
+    end
+  end
+
+  defp spawned(tracer) do
+    :erlang.trace(:new_processes, false, [:procs])
+    send(tracer, {:spawned, self()})
+    assert_receive {:spawned, spawned}, 1_000
+    spawned
   end
 
   # Every lease was released by its owner. Only an attempt cut off in flight, whose slot its
@@ -641,6 +730,8 @@ defmodule Lasso.Integration.LogQuorumTest do
   end
 
   defp logs(:rows), do: rows()
+  defp logs(:fewer), do: tl(rows())
+  defp logs(:hang), do: {:slow, 3_000, rows()}
   defp logs(:empty), do: []
   defp logs(:timeout), do: {:slow, 1_000, rows()}
   defp logs(:late), do: {:slow, 3_000, rows()}
@@ -666,6 +757,17 @@ defmodule Lasso.Integration.LogQuorumTest do
   end
 
   defp filter, do: %{"address" => @address, "fromBlock" => hex(@from), "toBlock" => hex(@to)}
+
+  defp block, do: @block_path |> File.read!() |> :zlib.gunzip() |> Jason.decode!()
+
+  defp block_number,
+    do: String.to_integer(String.trim_leading(block()["header"]["number"], "0x"), 16)
+
+  # Upstreams serving the block's header and receipts, with their head past it.
+  defp fixture(block), do: %{block: block, head: block_number() + 0x100}
+
+  defp block_filter,
+    do: %{"fromBlock" => hex(block_number() - 2), "toBlock" => hex(block_number())}
 
   defp get_logs(chain, filter \\ filter()) do
     {:ok, response} = request(chain, filter, 5_000)
@@ -715,7 +817,15 @@ defmodule Lasso.Integration.LogQuorumTest do
         end
 
       ref = {__MODULE__, chain, name}
-      opts = [chain: chain, name: name, logs: logs, head: hex(@to + 0x100), observer: self()]
+
+      {served, config} =
+        if is_map(config),
+          do: Map.split(config, [:block, :evidence_ms, :head]),
+          else: {%{}, config}
+
+      head = hex(Map.get(served, :head, @to + 0x100))
+      opts = [chain: chain, name: name, logs: logs, head: head, observer: self()]
+      opts = opts ++ Map.to_list(Map.delete(served, :head))
       config = listen(config, ref, opts, host.(name))
 
       assert {:ok, ^name} =

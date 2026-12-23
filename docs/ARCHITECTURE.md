@@ -751,8 +751,8 @@ holds a log reorganized away.
 ### Log answer comparison
 
 `LassoCore.LogCompare` says where two `eth_getLogs` answers to the same numeric range differ,
-block by block, without either answer's rows. Nothing on the request path calls it yet. Asked
-for it, the envelope decoder's pass that folds rows into the filter summary also folds them
+block by block, without either answer's rows. Only the
+[observation](#log-answer-observation) calls it, after the client has its answer. Asked for it, the envelope decoder's pass that folds rows into the filter summary also folds them
 into one entry per block (`Lasso.Core.Transport.LogBlocks`): its number, the 32 bytes of its
 hash, its `blockTimestamp`, its row count and a SHA-256 over its rows in order. A row
 contributes `logIndex` and `transactionIndex` as integers, `address`, `topics`, `data` and
@@ -772,6 +772,29 @@ cannot hide a difference. A side is cut short when it is a per-block prefix of t
 comparison never says which side is right; proving the differing blocks
 ([Log proofs](#log-proofs)) does. Rows outside the range are the filter check's to catch: an
 answer is compared only after passing it, and one that fails it is a failed attempt.
+
+### Log answer observation
+
+With `:lasso, :log_quorum` set to `:observe`, a client's numeric `eth_getLogs` range of three
+or more blocks, on a chain whose profile sets `verify_logs: full`, also goes to one peer, and
+the two answers are compared once the client has its own (`Lasso.RPC.LogQuorum`). The runner
+starts a watcher process beside the lane's first send and, as it finishes, sends it the
+attempt it served in one message. It never waits for the watcher and never hears from it, so
+the client's answer, its time, its deadline and its send budget are those without the
+comparison. The watcher's helper takes the next candidate the lane would not demote for the
+method that `LassoCore.Engine.Quorum.eligible?/2` admits (another provider of a known operator
+other than the lane's, over HTTP, without a declared request budget) through a closed circuit.
+It sends on a budget and deadline of its own and holds provider capacity only for its send. No
+peer is sent from a WebSocket lane, or while response bytes or attempts in flight are over half
+the node's limits. The watcher digests both answers and lets `Quorum` decide: it waits at most
+500 ms after the client's answer for the peer, and has `LogEvidence.prove/5` read up to eight
+differing blocks within 500 ms more. The peer's breaker and knowledge effects are an ordinary
+attempt's; a peer cut off by the wait records none. One `[:lasso, :rpc, :log_quorum]` event
+reports the verdict, both providers, each difference with the proof's result for each side,
+the providers disproven, the wait and the peer's time and bytes, never hosts, filters or rows.
+After the client has its answer, the watcher holds its process, the served answer's bytes and
+the peer's for about 1.1 s at most; the peer's bytes count against the node's response limit
+until then, the served answer's do not.
 
 ### Log evidence check
 

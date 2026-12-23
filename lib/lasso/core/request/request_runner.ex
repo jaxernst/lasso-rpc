@@ -5,8 +5,6 @@ defmodule Lasso.RPC.RequestRunner do
 
   alias Lasso.JSONRPC.Error, as: JError
 
-  alias Lasso.Core.Request.ExecutionScope
-
   alias Lasso.RPC.{
     Channel,
     ExecutionEnding,
@@ -64,22 +62,12 @@ defmodule Lasso.RPC.RequestRunner do
       dispatched_error: SignedSend.dispatched_error(ctx)
     }
 
-    {policy, start, ctx, quorum} =
-      case LogQuorum.engage(ctx, policy) do
-        nil ->
-          {policy, {:start, %{}, [], %{}}, ctx, nil}
-
-        {policy, start, ctx} ->
-          quorum = %{pending: nil, peer: nil, proof: nil, seen: nil, reserved: false}
-          {policy, start, ctx, quorum}
-      end
-
     engine = Engine.new(policy, %{deadline_us: RequestContext.deadline_us(ctx)})
 
     state = %{
       walk: %{walk | ctx: ctx},
       engine: engine,
-      quorum: quorum,
+      watcher: if(LogQuorum.observed?(ctx), do: :pending),
       attempts: %{},
       capacity_adapter: ProviderCapacity.configured(),
       fallback: nil,
@@ -89,7 +77,7 @@ defmodule Lasso.RPC.RequestRunner do
       bypass?: false
     }
 
-    result = step(state, start)
+    result = step(state, {:start, %{}, [], %{}})
     StaleHedge.maybe_start(remaining, result)
     result
   end
@@ -101,9 +89,6 @@ defmodule Lasso.RPC.RequestRunner do
     {engine, commands} = Engine.step(state.engine, event, now, div(now, 1_000))
     execute_commands(commands, %{state | engine: engine})
   end
-
-  defp execute_commands(commands, %{quorum: %{}} = state),
-    do: quorum_commands(commands, nil, state)
 
   defp execute_commands([command], state), do: execute(command, state)
 
@@ -160,8 +145,13 @@ defmodule Lasso.RPC.RequestRunner do
       :telemetry.execute([:lasso, :rpc, :runner_send_mismatch], %{count: 1}, metadata)
     end
 
-    finish(reply, ending, state)
+    result = finish(reply, ending, state)
+    :ok = LogQuorum.served(state.watcher, served(reply, result, state.attempts))
+    result
   end
+
+  defp served({:attempt, id}, {:ok, _answer, _ctx}, attempts), do: Map.get(attempts, id)
+  defp served(_reply, _result, _attempts), do: nil
 
   defp action(%{walk: walk} = state, {:next, :demote}),
     do: %{state | walk: Shell.effect(:demote, walk)}
@@ -326,9 +316,8 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp send_attempt(state, id, binding, lease) do
-    %{walk: walk} = state = state |> open_peer() |> start_evidence()
+    %{walk: walk} = state = state |> watch() |> start_evidence()
     {observed, report, walk} = dispatch(walk, lease)
-    state = if state.quorum, do: put_in(state.quorum[:lane_at], now_us()), else: state
     ctx = RequestContext.runner_report(walk.ctx, observed.certainty, report.refused_vendor_groups)
 
     ctx =
@@ -440,20 +429,9 @@ defmodule Lasso.RPC.RequestRunner do
       step(%{state | walk: walk}, {:abort, :caller_gone})
     else
       result =
-        cond do
-          state.quorum && report.recovery ->
-            {:missing_block, route, report.answer, report.recovery,
-             LogQuorum.facts(walk.attempt, walk.channel)}
-
-          state.quorum ->
-            {:ok, route, LogQuorum.facts(walk.attempt, walk.channel)}
-
-          report.recovery ->
-            {:missing_block, route, report.answer, report.recovery}
-
-          true ->
-            {:ok, route}
-        end
+        if report.recovery,
+          do: {:missing_block, route, report.answer, report.recovery},
+          else: {:ok, route}
 
       step(alternate_null(state, report.answer), {:result, id, result})
     end
@@ -1081,133 +1059,9 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp retire_runner_error(walk, attempts), do: {walk, attempts}
 
-  # Under quorum a command list can hold side work beside the lane's one dispatch or the finish.
-  # Side work is started first; the lane's dispatch or the finish then runs as it does alone.
-  defp quorum_commands([], nil, %{quorum: %{pending: id} = quorum} = state) when is_integer(id),
-    do:
-      step(
-        %{state | quorum: %{quorum | pending: nil}},
-        {:result, id, {:predispatch, :peer, :lane_unsent, nil}}
-      )
+  # The comparison's watcher starts beside the lane's first send and is never waited for.
+  defp watch(%{watcher: :pending, walk: walk} = state),
+    do: %{state | watcher: LogQuorum.watch(walk, state.capacity_adapter)}
 
-  defp quorum_commands([], nil, state), do: await(state)
-
-  # The peer's reservation is the Engine's, never the lane's ledger, so the ledger check counts
-  # the lane's sends alone.
-  defp quorum_commands([], {:finish, %{log_quorum: verdict} = outcome}, state) do
-    %{quorum: quorum, walk: walk, engine: engine} = state
-    :ok = Capacity.release(quorum[:held], :log_quorum_unserved)
-    wait_us = max(now_us() - Map.get(quorum, :lane_at, now_us()), 0)
-    differences = Engine.quorum_report(engine)
-    report = LogQuorum.report(verdict, differences, walk.channel, quorum.seen, walk.ctx, wait_us)
-    walk = %{walk | ctx: %{walk.ctx | log_quorum: report}}
-    outcome = %{outcome | sends: outcome.sends - if(quorum.reserved, do: 1, else: 0)}
-    execute({:finish, outcome}, %{state | walk: walk, quorum: Map.delete(quorum, :held)})
-  end
-
-  defp quorum_commands([], command, state), do: execute(command, state)
-
-  defp quorum_commands([{:dispatch, id, :quorum, :peer, :request, _} | rest], next, state),
-    do: quorum_commands(rest, next, put_in(state.quorum.pending, id))
-
-  defp quorum_commands([{:dispatch, id, :evidence, :none, wire, _until} | rest], next, state) do
-    {:log_proof, _blocks} = wire
-    helper = LogQuorum.start(fn _guard, _note -> {:log_proof, %{lane: [], peer: []}} end)
-    quorum_commands(rest, next, put_in(state.quorum.proof, Map.put(helper, :id, id)))
-  end
-
-  defp quorum_commands([{:timer, at} | rest], next, state),
-    do: quorum_commands(rest, next, put_in(state.quorum[:timer], at))
-
-  defp quorum_commands([{:cancel, id, _reason} | rest], next, state),
-    do: quorum_commands(rest, next, cancel_side(state, id))
-
-  defp quorum_commands([command | rest], nil, state), do: quorum_commands(rest, command, state)
-
-  defp cancel_side(%{quorum: %{peer: %{id: id} = peer} = quorum} = state, id) do
-    :ok = LogQuorum.cancel(peer.helper)
-    seen = LogQuorum.seen(peer[:channel], :cut, now_us() - peer.sent_at, nil)
-    %{state | quorum: %{quorum | peer: nil, seen: seen}}
-  end
-
-  defp cancel_side(%{quorum: %{proof: %{id: id} = proof} = quorum} = state, id) do
-    :ok = LogQuorum.cancel(proof)
-    %{state | quorum: %{quorum | proof: nil}}
-  end
-
-  defp cancel_side(state, _lane_id), do: state
-
-  # The peer starts beside the lane's first send and leaves the lane's walk as it was.
-  defp open_peer(%{quorum: %{pending: id} = quorum, walk: walk} = state) when is_integer(id) do
-    peer = %{helper: LogQuorum.open(walk, state.capacity_adapter), id: id, sent_at: now_us()}
-    %{state | quorum: %{quorum | pending: nil, peer: peer, reserved: true}}
-  end
-
-  defp open_peer(state), do: state
-
-  # The lane has nothing in flight: wait for a side result, the caller, the timer or the deadline.
-  defp await(%{quorum: quorum, walk: walk, engine: %{deadline_us: deadline}} = state) do
-    at = min(Map.get(quorum, :timer, deadline), deadline)
-    wait_ms = max(div(at - System.monotonic_time(:microsecond) + 999, 1_000), 0)
-    {peer_ref, peer_monitor} = refs(quorum.peer && quorum.peer.helper)
-    {proof_ref, proof_monitor} = refs(quorum.proof)
-    caller = ExecutionScope.caller_monitor(walk.guard) || make_ref()
-
-    receive do
-      {:chose, ^peer_ref, channel} -> await(put_in(state.quorum.peer[:channel], channel))
-      {^peer_ref, outcome} -> peer_result(state, LogQuorum.take(quorum.peer.helper, outcome))
-      {:DOWN, ^peer_monitor, :process, _pid, _reason} -> peer_result(state, :lost)
-      {^proof_ref, result} -> proof_result(state, result)
-      {:DOWN, ^proof_monitor, :process, _pid, _reason} -> proof_result(state, :lost)
-      {:DOWN, ^caller, :process, _pid, _reason} -> step(state, {:abort, :caller_gone})
-    after
-      wait_ms -> step(%{state | quorum: Map.delete(quorum, :timer)}, :timeout)
-    end
-  end
-
-  defp now_us, do: System.monotonic_time(:microsecond)
-
-  defp refs(%{ref: ref, monitor: monitor}), do: {ref, monitor}
-  defp refs(_none), do: {make_ref(), make_ref()}
-
-  # Every effect of the peer's outcome runs here, in the request process, from its own fact.
-  defp peer_result(%{quorum: %{peer: peer} = quorum} = state, taken) do
-    quorum = %{quorum | peer: nil}
-
-    case taken do
-      {:ok, {:sent, outcome, walk}} ->
-        {observed, report, settled} = Shell.settle_attempt(outcome, walk)
-        event = LogQuorum.event(observed, report, settled, outcome)
-        held = if elem(event, 0) == :ok, do: outcome
-        us = round(Ending.latency_ms(observed.ending) * 1_000)
-        seen = LogQuorum.seen(walk.channel, event, us, settled.attempt)
-        quorum = Map.merge(quorum, %{held: held, seen: seen})
-        step(%{state | quorum: quorum}, {:result, peer.id, event})
-
-      {:ok, {:refused, reason}} ->
-        quorum = %{quorum | reserved: false}
-        step(%{state | quorum: quorum}, {:result, peer.id, {:predispatch, :peer, reason, nil}})
-
-      :lost ->
-        event = {:failure, :none, :internal_error, :terminal, %{}}
-
-        quorum = %{
-          quorum
-          | seen: LogQuorum.seen(peer[:channel], :lost, now_us() - peer.sent_at, nil)
-        }
-
-        step(%{state | quorum: quorum}, {:result, peer.id, event})
-    end
-  end
-
-  # A proof that crashed proves nothing, which leaves the difference unsettled.
-  defp proof_result(%{quorum: %{proof: proof} = quorum} = state, result) do
-    proved =
-      case result != :lost and LogQuorum.take(proof, result) do
-        {:ok, {:log_proof, %{lane: _, peer: _}} = proved} -> proved
-        _lost -> {:log_proof, %{lane: [], peer: []}}
-      end
-
-    step(%{state | quorum: %{quorum | proof: nil}}, {:result, proof.id, proved})
-  end
+  defp watch(state), do: state
 end
