@@ -45,6 +45,8 @@ defmodule Lasso.RPC.LocalHeadHoldTest do
   test "a 12 s chain holds once four headers sit one slot apart", %{chain: chain} do
     :ok = ChainHelper.put_chain("public", chain, %{head_policy: "local", block_time_ms: 2_000})
     schedule = schedule(12_000, 40_000)
+    into_slot = rem(System.system_time(:millisecond) - schedule.t0, schedule.slot)
+    Process.sleep(schedule.slot - into_slot + 400)
 
     for catch_up <- [36_000, 24_000, 12_000] do
       start(schedule, [{"a", catch_up}, {"b", catch_up}, {"c", catch_up}])
