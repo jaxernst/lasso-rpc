@@ -160,6 +160,18 @@ defmodule Lasso.HeadPollLeftoverFailuresTest do
     refute_receive {:opened, _name}, 500
   end
 
+  @tag upstreams: ["a"], polled: ["a"]
+  test "polls that fail every other time open no circuit on an idle provider", ctx do
+    flush_hits()
+
+    for _ <- 1..6 do
+      Agent.update(ctx.modes, &Map.put(&1, {:fail_poll, "a"}, true))
+      await_polls(["a"], 2)
+    end
+
+    refute_receive {:opened, _name}, 500
+  end
+
   defp await_polls(names, count) do
     for name <- names, _ <- 1..count do
       assert_receive {:hit, ^name, "eth_blockNumber"}, @poll_ms * 3
