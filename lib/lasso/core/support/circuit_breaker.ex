@@ -27,10 +27,9 @@ defmodule Lasso.Core.Support.CircuitBreaker do
   failure of a half-open attempt reopens the circuit for the same cooldown, so a
   provider that stays down takes at most one half-open attempt per cooldown from
   this breaker. A half-open attempt that times out is neutral and gives the lease
-  back. It also drops a connection-failure open's mark, as does an open requested by
-  the probe coordinator: a refused connection says nothing about how the provider
-  behaves once connected, so the circuit stops keeping its normal priority while
-  half-open.
+  back. It also drops a connection-failure open's mark: a refused connection says
+  nothing about how the provider behaves once connected, so the circuit stops
+  keeping its normal priority while half-open.
 
   ## Snapshot Write-Through
 
@@ -764,7 +763,6 @@ defmodule Lasso.Core.Support.CircuitBreaker do
       | state: :open,
         last_failure_time: now,
         inflight_count: 0,
-        opened_by_category: nil,
         recovery_timer_ref: timer_ref,
         recovery_timer_gen: new_gen,
         transition_generation: state.transition_generation + 1,

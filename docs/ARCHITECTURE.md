@@ -1010,9 +1010,10 @@ circuit after three failures. While a connection-class circuit is half-open with
 its lease free, the route keeps its normal priority position, so ordinary requests
 can recover it even with background observations disabled. A refused connection
 says nothing about how the provider behaves once connected, so a half-open trial
-that connects and times out ends that priority, and so does an open the probe
-coordinator requests. The route then ranks like any other half-open route, behind
-closed peers, until a success closes the circuit. Rate limits never open a
+that connects and times out ends that priority. The route then ranks like any
+other half-open route, behind closed peers, until a success closes the circuit.
+An open the probe coordinator requests keeps the mark, so gap filling still
+retries that provider for a backfill it refused. Rate limits never open a
 circuit. Until its `Retry-After` expires, a rate-limited
 provider ranks after every provider that is not rate-limited, and it still serves
 when no other route remains.
