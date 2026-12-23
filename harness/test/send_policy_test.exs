@@ -669,7 +669,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
       assert data["error_type"] == "transaction_provider_unavailable"
       assert data["retryable"] == true
       assert data["upstream_attempts"] == 0
-      refute Map.has_key?(data, "retry_after_ms")
+      assert data["retry_after_ms"] > 0
       assert data["route"] == metadata(relay, false)
       assert ledger(fleets, before, @send) == []
     end)

@@ -245,22 +245,15 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
 
     error =
       if transaction_provider_unavailable? do
-        # A local refusal, such as a spent request budget, reports no attempts and no retry
-        # time, because its refill time is not a circuit recovery.
-        data =
-          case {error.category, TransactionOutcome.data_map(error.data)} do
-            {:local_capacity_rejection, data} ->
-              data |> Map.delete(:retry_after_ms) |> Map.put(:upstream_attempts, 0)
-
-            {_category, data} ->
-              data
-          end
-
         %{
           error
           | code: -32_000,
             retriable?: true,
-            data: Map.merge(data, %{reason: :transaction_providers_unavailable})
+            data:
+              Map.merge(TransactionOutcome.data_map(error.data), %{
+                reason: :transaction_providers_unavailable,
+                upstream_attempts: 0
+              })
         }
       else
         error
