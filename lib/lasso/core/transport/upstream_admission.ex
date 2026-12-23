@@ -123,7 +123,7 @@ defmodule Lasso.Core.Transport.UpstreamAdmission do
   def admit_budget(nil, _transport), do: :ok
 
   def admit_budget(bucket, transport) do
-    result = debit_budget(bucket)
+    result = with {:ok, 0} <- debit_budget(bucket, 0), do: :ok
     event = if result == :ok, do: :accepted, else: :rejected
     :atomics.add(bucket.counters, if(result == :ok, do: 2, else: 3), 1)
 
@@ -134,6 +134,20 @@ defmodule Lasso.Core.Transport.UpstreamAdmission do
     })
 
     result
+  end
+
+  @doc """
+  Books the budget's next free send when it falls due within `max_wait_ms` and returns the
+  milliseconds until it does. Each booking moves the schedule, so waiters get distinct times.
+  """
+  @spec book_budget(budget() | nil, integer()) :: {:ok, non_neg_integer()} | :none
+  def book_budget(bucket, max_wait_ms) do
+    with %{} <- bucket, {:ok, wait_us} <- debit_budget(bucket, max(max_wait_ms, 0) * 1_000) do
+      :atomics.add(bucket.counters, 2, 1)
+      {:ok, div(wait_us + 999, 1_000)}
+    else
+      _no_booking -> :none
+    end
   end
 
   @spec budget_stats(budget() | nil) :: map() | nil
@@ -149,20 +163,21 @@ defmodule Lasso.Core.Transport.UpstreamAdmission do
   # The bucket is a virtual schedule: it holds when the next token is due, which is continuous
   # refill capped at `burst` with a send admitted once a whole token has accrued. A send moves
   # the schedule one interval later and is refused when that would run more than `burst`
-  # intervals ahead.
-  defp debit_budget(bucket) do
+  # intervals ahead, or more than `burst` intervals plus `allowance_us` for a send that waits
+  # until its time is due.
+  defp debit_budget(bucket, allowance_us) do
     now = System.monotonic_time(:microsecond)
     previous = :atomics.get(bucket.counters, 1)
     interval = ceil(1_000_000 / bucket.config.requests_per_second)
     next = max(previous, now) + interval
     excess = next - now - bucket.config.burst * interval
 
-    if excess > 0 do
+    if excess > allowance_us do
       {:error, {:upstream_request_budget_exhausted, div(excess + 999, 1_000)}}
     else
       case :atomics.compare_exchange(bucket.counters, 1, previous, next) do
-        :ok -> :ok
-        _changed -> debit_budget(bucket)
+        :ok -> {:ok, max(excess, 0)}
+        _changed -> debit_budget(bucket, allowance_us)
       end
     end
   end

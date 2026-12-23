@@ -88,8 +88,7 @@ defmodule Lasso.UpstreamRequestBudgetTest do
     refute_receive {:event, [:lasso, :circuit_breaker, :open], _, _}, 20
 
     # Provider overrides leave only the metered route eligible.
-    bodies = for _ <- 1..5, do: rpc("testnet", "eth_getBalance", "provider/metered/")
-    error = Enum.find(bodies, &Map.has_key?(&1, "error"))
+    error = refused("testnet")
     assert error["error"]["code"] == -32005
     assert error["error"]["data"]["reason"] == "upstream_request_budget_exhausted"
     assert error["error"]["data"]["retry_after_ms"] > 0
@@ -106,12 +105,12 @@ defmodule Lasso.UpstreamRequestBudgetTest do
 
     # An unchanged reload cannot grant another burst; an omitted reference inherits.
     assert :ok = Commands.reload()
-    assert rpc("public", "eth_getBalance", "provider/metered/")["error"]["code"] == -32005
+    assert refused("public")["error"]["code"] == -32005
 
     publish(ctx, %{requests_per_second: 1, burst: 2}, false)
     assert rpc("public", "eth_getBalance", "provider/metered/")["result"]
     assert rpc("testnet", "eth_getBalance", "provider/metered/")["result"]
-    assert rpc("public", "eth_getBalance", "provider/metered/")["error"]["code"] == -32005
+    assert refused("public")["error"]["code"] == -32005
   end
 
   test "WebSocket requests and subscriptions share the HTTP bucket; conflicting file budgets reject reload",
@@ -138,11 +137,11 @@ defmodule Lasso.UpstreamRequestBudgetTest do
     calls = rpc_calls(ctx.limited)
     assert Enum.any?(calls, &(&1.transport == :ws and &1.request["method"] == "eth_subscribe"))
     assert length(calls) <= 6 + div(System.monotonic_time(:millisecond) - started, 1_000)
-    assert rpc("testnet", "eth_getBalance", "provider/metered/")["error"]["code"] == -32005
+    assert refused("testnet")["error"]["code"] == -32005
 
     write_profile(ctx, "testnet", %{requests_per_second: 2}, false, true)
     assert {:error, _} = Commands.reload()
-    assert rpc("public", "eth_getBalance", "provider/metered/")["error"]["code"] == -32005
+    assert refused("public")["error"]["code"] == -32005
   end
 
   defp discard_budget_refusals do
@@ -152,6 +151,20 @@ defmodule Lasso.UpstreamRequestBudgetTest do
     after
       0 -> :ok
     end
+  end
+
+  # A read waits up to 1 s for the budget's next send, so two at once are needed to outrun it.
+  defp refused(profile) do
+    [first, second] =
+      Task.await_many(
+        for(
+          _ <- 1..2,
+          do: Task.async(fn -> rpc(profile, "eth_getBalance", "provider/metered/") end)
+        ),
+        5_000
+      )
+
+    if Map.has_key?(first, "error"), do: first, else: second
   end
 
   defp rpc(profile, method, route \\ "priority/") do

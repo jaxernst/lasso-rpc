@@ -50,7 +50,9 @@ defmodule Lasso.RPC.RequestRunner do
       capacity_adapter: ProviderCapacity.configured(),
       fallback: nil,
       recovery: nil,
-      bypass?: false
+      bypass?: false,
+      budget_held: [],
+      ruled_out?: false
     }
 
     result = step(state, {:start, %{}, [], %{}})
@@ -182,9 +184,25 @@ defmodule Lasso.RPC.RequestRunner do
 
       {nil, rest, ctx, held} ->
         state = %{state | walk: %{walk | ctx: ctx, source: rest, passed_over: held}}
-        retry = if held == [], do: nil, else: :passed_over
-        refuse(state, id, binding, :no_candidate, retry)
+
+        if wait_for_budget?(state, rest, held) do
+          until_us = System.monotonic_time(:microsecond) + 1_000_000
+          walk = Map.merge(state.walk, %{source: state.budget_held, budget_wait: until_us})
+          candidate(%{state | walk: walk, budget_held: []}, id, binding)
+        else
+          retry = if held == [], do: nil, else: :passed_over
+          refuse(state, id, binding, :no_candidate, retry)
+        end
     end
+  end
+
+  # Once the walk runs out, the routes refused only by Lasso's own request budgets are offered
+  # again, each attempt allowed to wait up to 1 s in total for its budget's next free send. Any
+  # other reason a route was passed over or skipped ends the walk as before.
+  defp wait_for_budget?(state, rest, held) do
+    state.budget_held != [] and is_nil(state.walk[:budget_wait]) and
+      not state.ruled_out? and held == [] and state.engine.budget_retry_at_us != :other and
+      not match?(%{effect_context: %{selection_rejection_count: count}} when count > 0, rest)
   end
 
   defp gate(%{walk: %{ctx: ctx, channel: channel, rest: rest}} = state, id, binding) do
@@ -320,6 +338,7 @@ defmodule Lasso.RPC.RequestRunner do
         case report.refusal do
           {:refused, delay, elapsed} ->
             ctx = RequestContext.runner_refusal(state.walk.ctx, walk.channel, delay, elapsed)
+            state = %{state | budget_held: state.budget_held ++ [walk.channel]}
 
             refuse(
               %{state | walk: %{state.walk | ctx: ctx}},
@@ -547,7 +566,7 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp skipped(%{walk: %{ctx: %{request: request}}} = state, reason \\ nil),
     do:
-      request(state, %{
+      request(%{state | ruled_out?: true}, %{
         request
         | retries: request.retries + 1,
           terminal_reason: reason || request.terminal_reason
