@@ -7,9 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed
+### Fixed
 
-- On Base, the shipped public profile no longer sends `base_pocket` `eth_getLogs` reads more than 750 blocks behind the head. Those go to Tenderly, Sentio and dRPC, whose deeper log history we have checked. Its other reads are unchanged.
+- The shipped public profile limits `base_pocket`'s log history on Base to what it reliably serves: `eth_getLogs` reads within 750 blocks of the head. Older log reads go to other providers.
 
 ## [0.15.0] - 2026-12-23
 
