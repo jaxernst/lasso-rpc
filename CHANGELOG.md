@@ -38,16 +38,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Six more shipped endpoints declare the `eth_getLogs` range their own errors state: PublicNode on Base (50,000 blocks, up from 42,496), Tenderly on Optimism (9,000) and Unichain (18,000), QuickNode on World Chain (10,000), thirdweb on Arbitrum (1,000) and Base's own Sepolia endpoint (200). The private-sends example declares how far back PublicNode serves logs.
 - `arbitrum_blast` in the shipped public profile declares the 10-block `eth_getLogs` range its own error states, so Lasso no longer sends it wider reads that it refuses.
 
+### Removed
+
+- `ethereum_llamarpc`, `robinhood_globalstake` and `arbitrum_tenderly` are no longer in the shipped public profile, because they no longer serve keyless requests. On Arbitrum, a recent `eth_getLogs` range over 3,000 blocks now gets `log_range_too_large` with the largest range Lasso can serve, without an upstream call, instead of reaching an endpoint that refuses it.
+
 ## [0.15.1] - 2026-12-23
 
 ### Fixed
 
 - **Wide log reads on Base work again.** In 0.15.0 no endpoint in the shipped public profile accepted an `eth_getLogs` range over 976 blocks on Base, about three minutes, so Lasso refused it with `log_range_too_large`. PublicNode now serves them, and so does Tenderly up to 10,000 blocks. Ranges over 42,496 blocks are still refused.
 - **Free endpoints' log limits.** Several shipped endpoints now accept much narrower `eth_getLogs` ranges than their settings said, so a wide read spent a call on a refusal before moving on. dRPC goes to 100 blocks on Ethereum, Arbitrum and three testnets (was 10,000), Nodies to 50 (was 500, or unset on Arbitrum) and Sentio to 100 (was 256). PublicNode now serves `eth_getLogs` on Ethereum, Base, Optimism and Unichain, and Flashbots on Ethereum, where the shipped profile had logs switched off. The Chainstack example follows for dRPC and PublicNode, and its Base list gains PublicNode and Tenderly with the same settings as the public profile.
-
-### Removed
-
-- `ethereum_llamarpc`, `robinhood_globalstake` and `arbitrum_tenderly` are no longer in the shipped public profile, because they no longer serve keyless requests.
 
 ## [0.15.0] - 2026-12-23
 
