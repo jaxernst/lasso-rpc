@@ -53,6 +53,8 @@ defmodule Lasso.RPC.LogEvidence do
   @route_ms 2_000
   @delivery_reserve_us 50_000
   @max_fetches 32
+  @max_proof_fetches 8
+  @proof_poll_ms 5
   @lookahead 3
   @decoders %{null: nil, object_finish: &__MODULE__.__object_finish__/2}
   @receipts_heap_words 262_144
@@ -247,7 +249,8 @@ defmodule Lasso.RPC.LogEvidence do
   the same fetch, cache and route order as a covered answer; a fetch this starts reads both
   sides' own upstreams last. A side the evidence's block leaves out is `:contradicted` only on its own upstream's
   header, unless a header from a third upstream names another hash in time. `facts.own_source` names,
-  per side, the blocks whose evidence came from that side's own upstream. A by-number block
+  per side, the blocks whose evidence came from that side's own upstream, and `facts.missing` the
+  blocks that side's own upstream answered with no block, so has not reached. A by-number block
   whose evidence came from a liar's sibling can leave that liar `:matched` when the other
   side's header fails; that changes the label of a settled answer, never the answer served.
   Without `verify_logs: full` every block is `:unproven` and nothing is read.
@@ -279,7 +282,8 @@ defmodule Lasso.RPC.LogEvidence do
     candidates = {lane, evidence_routes(ctx, [])}
     scope = {ctx.chain_id, lane.profile}
     selected = Enum.uniq(Map.values(selectors))
-    plan = begin(scope, selected, criteria, candidates, share(ctx), Map.values(owners))
+    slots = {:proof, deadline_us}
+    plan = begin(scope, selected, criteria, candidates, share(ctx), Map.values(owners), slots)
 
     plan =
       try do
@@ -298,8 +302,8 @@ defmodule Lasso.RPC.LogEvidence do
         {side, for(n <- numbers, plan.sources[selectors[n]] == instance, do: n)}
       end)
 
-    confirmed = confirm_sides(plan, {sides, rows}, verdicts, selectors, deadline_us)
-    {:log_proof, Map.put(confirmed, :facts, %{own_source: own})}
+    {confirmed, missing} = confirm_sides(plan, {sides, rows}, verdicts, selectors, deadline_us)
+    {:log_proof, Map.put(confirmed, :facts, %{own_source: own, missing: missing})}
   rescue
     error ->
       Logger.warning("Log block proof failed: #{Exception.message(error)}")
@@ -336,7 +340,8 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp unproven(blocks) do
     verdicts = for _block <- blocks, do: :unproven
-    {:log_proof, %{lane: verdicts, peer: verdicts, facts: %{own_source: %{lane: [], peer: []}}}}
+    none = %{lane: [], peer: []}
+    {:log_proof, %{lane: verdicts, peer: verdicts, facts: %{own_source: none, missing: none}}}
   end
 
   defp selector(number, :fork, _rows), do: {:number, number}
@@ -399,12 +404,25 @@ defmodule Lasso.RPC.LogEvidence do
 
     moved = for {{_side, n, :own}, :other} <- outcomes, do: n
 
-    Map.new(verdicts, fn {side, by} ->
-      {side,
-       for {n, verdict} <- by do
-         after_header(verdict, outcomes[{side, n, :own}], outcomes[{side, n, :third}], n in moved)
-       end}
-    end)
+    confirmed =
+      Map.new(verdicts, fn {side, by} ->
+        {side,
+         for {n, verdict} <- by do
+           after_header(
+             verdict,
+             outcomes[{side, n, :own}],
+             outcomes[{side, n, :third}],
+             n in moved
+           )
+         end}
+      end)
+
+    missing =
+      Map.new(verdicts, fn {side, _by} ->
+        {side, for({{^side, n, :own}, :absent} <- outcomes, do: n) |> Enum.sort()}
+      end)
+
+    {confirmed, missing}
   end
 
   defp after_header(:confirm, :same, third, _moved?) when third != :other, do: :contradicted
@@ -429,19 +447,19 @@ defmodule Lasso.RPC.LogEvidence do
   # A header read outside any fetch holds one of the node's fetch slots until it ends; with none
   # free it is not read.
   defp counted_header(route, plan, n, until_us) do
-    if claim_fetch() do
+    if claim_fetch(plan.slots) do
       timeout_ms = max(div(until_us - now_us(), 1_000), 1)
       chain_id = elem(plan.scope, 0)
 
-      read = fn -> exit({:evidence, counted_read(route, chain_id, n, timeout_ms)}) end
+      read = fn -> exit({:evidence, counted_read(route, chain_id, n, timeout_ms, plan.slots)}) end
       :erlang.spawn_opt(read, [:monitor])
     end
   end
 
-  defp counted_read(route, chain_id, n, timeout_ms) do
+  defp counted_read(route, chain_id, n, timeout_ms, slots) do
     proven_read(route, chain_id, :header, {:number, n}, timeout_ms, nil)
   after
-    release_fetch()
+    release_fetch(slots)
   end
 
   # A read still out at the deadline finishes on its own.
@@ -451,7 +469,7 @@ defmodule Lasso.RPC.LogEvidence do
     receive do
       {:DOWN, ref, :process, _pid, reason} when is_map_key(reads, ref) ->
         {{{_side, n, _role} = key, hash}, reads} = Map.pop(reads, ref)
-        outcome = header_outcome(read_result(reason), {:number, n}, hash)
+        outcome = own_outcome(read_result(reason), {:number, n}, hash)
         collect_headers(reads, Map.put(outcomes, key, outcome), until_us)
     after
       max(div(until_us - now_us(), 1_000), 0) -> outcomes
@@ -465,10 +483,13 @@ defmodule Lasso.RPC.LogEvidence do
       {opts.provider_override, opts.failover_on_override, opts.transport || :http,
        Enum.sort(opts.exclude_providers || [])}
 
-  defp begin({chain_id, _profile} = scope, selectors, filter, candidates, share, last \\ []) do
+  defp begin(scope, selectors, filter, candidates, share, last \\ [], slots \\ :client)
+
+  defp begin({chain_id, _profile} = scope, selectors, filter, candidates, share, last, slots) do
     plan = %{
       scope: scope,
       share: share,
+      slots: slots,
       only: nil,
       conflict: nil,
       disagreed: false,
@@ -551,10 +572,10 @@ defmodule Lasso.RPC.LogEvidence do
         end
 
       nil ->
-        if claim_fetch() do
-          %{scope: scope, candidates: candidates} = plan
+        if claim_fetch(plan.slots) do
+          %{scope: scope, candidates: candidates, slots: slots} = plan
           reads = {spares(selector, head), last, plan.only}
-          pid = spawn(fn -> own(scope, identity, subscriber, candidates, reads) end)
+          pid = spawn(fn -> own(scope, identity, subscriber, candidates, reads, slots) end)
           watch(plan, pid, selector)
         else
           put_result(plan, selector, {:unverified, :evidence_busy})
@@ -670,7 +691,7 @@ defmodule Lasso.RPC.LogEvidence do
   # block still reaches the cache, and it releases its claim and the node's fetch slot exactly
   # once. A claim whose owner died is taken over by the next request that finds it. A process
   # that loses the claim to another hands that one its subscriber and ends with it.
-  defp own(scope, {selector, fetch_scope} = identity, subscriber, candidates, reads) do
+  defp own(scope, {selector, fetch_scope} = identity, subscriber, candidates, reads, slots) do
     claim = {{scope, :claim, selector, fetch_scope}, self(), now_us()}
 
     if :ets.insert_new(@table, claim) do
@@ -690,7 +711,7 @@ defmodule Lasso.RPC.LogEvidence do
       end
     end
   after
-    release_fetch()
+    release_fetch(slots)
   end
 
   defp run(claim, {scope, selector}, subscriber, candidates, reads) do
@@ -1166,6 +1187,10 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp header_outcome(read, selector, hash), do: outcome(read_hash(read, selector), hash)
 
+  # An upstream that answers its own header read with no block has not reached that block.
+  defp own_outcome({:error, :evidence_unavailable}, _selector, _hash), do: :absent
+  defp own_outcome(read, selector, hash), do: header_outcome(read, selector, hash)
+
   # The hash of the verified header a read returned for the block `selector` names, or `nil`.
   defp read_hash(read, selector) do
     with {:ok, json} <- read,
@@ -1369,21 +1394,36 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp budgeted?(_config), do: false
 
-  defp claim_fetch do
-    count = :ets.update_counter(@table, :fetches, {2, 1}, {:fetches, 0})
+  # A wide answer's proof holds at most `@max_proof_fetches` of the node's fetch slots, so the
+  # checks of one- and two-block answers always have the rest. Without a free slot a proof waits
+  # for one until its own deadline.
+  defp claim_fetch(:client), do: claim(:fetches, @max_fetches)
 
-    if count > @max_fetches do
-      release_fetch()
-      false
-    else
-      true
+  defp claim_fetch({:proof, until_us} = slots) do
+    cond do
+      claim(:proof_fetches, @max_proof_fetches) and claim_or_release(:fetches) -> true
+      now_us() + @proof_poll_ms * 1_000 >= until_us -> false
+      true -> Process.sleep(@proof_poll_ms) && claim_fetch(slots)
     end
+  end
+
+  defp claim_or_release(:fetches) do
+    claim(:fetches, @max_fetches) or (release(:proof_fetches) && false)
+  end
+
+  defp claim(key, limit) do
+    if :ets.update_counter(@table, key, {2, 1}, {key, 0}) > limit,
+      do: release(key) && false,
+      else: true
   rescue
     ArgumentError -> false
   end
 
-  defp release_fetch do
-    :ets.update_counter(@table, :fetches, {2, -1, 0, 0}, {:fetches, 0})
+  defp release_fetch(:client), do: release(:fetches)
+  defp release_fetch({:proof, _until_us}), do: release(:proof_fetches) && release(:fetches)
+
+  defp release(key) do
+    :ets.update_counter(@table, key, {2, -1, 0, 0}, {key, 0})
     :ok
   rescue
     ArgumentError -> :ok

@@ -80,6 +80,11 @@ defmodule Lasso.RPC.RequestOutcome do
 
   def put_log_evidence(outcome, _status, _finding, _verify_logs), do: outcome
 
+  @doc "Records how a wide `eth_getLogs` answer was compared with a second operator's, when it was."
+  @spec put_log_quorum(Outcome.t(), map() | nil) :: Outcome.t()
+  def put_log_quorum(outcome, nil), do: outcome
+  def put_log_quorum(outcome, comparison), do: Map.put(outcome, :log_quorum, comparison)
+
   @doc """
   The Outcome client metadata describes once the reply callback has run. A rewritten
   `eth_getLogs` result is one no check reached, and a rewritten error is no answer at all.

@@ -136,6 +136,19 @@ defmodule Lasso.Core.Transport.UpstreamAdmission do
     result
   end
 
+  @doc """
+  Whether one send now would leave at least half of the bucket's burst for other sends. It
+  reads the schedule without spending from it.
+  """
+  @spec budget_room?(budget()) :: boolean()
+  def budget_room?(%{config: %{requests_per_second: rate, burst: burst}, counters: counters}) do
+    now = System.monotonic_time(:microsecond)
+    interval = ceil(1_000_000 / rate)
+    next = max(:atomics.get(counters, 1), now) + interval
+    committed = div(next - now + interval - 1, interval)
+    (burst - committed) * 2 >= burst
+  end
+
   @spec budget_stats(budget() | nil) :: map() | nil
   def budget_stats(nil), do: nil
 

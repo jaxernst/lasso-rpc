@@ -6,11 +6,12 @@ defmodule Lasso.Integration.LogQuorumTest do
   """
   use ExUnit.Case, async: false
 
-  alias Lasso.BlockSync.Registry
+  import Lasso.Test.LogUpstreams
+
   alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.Providers
   alias Lasso.Test.CircuitBreakerHelper
-  alias Lasso.Testing.ChainHelper
+  alias Lasso.Test.LogUpstreams.Lease
 
   @moduletag :integration
 
@@ -20,125 +21,17 @@ defmodule Lasso.Integration.LogQuorumTest do
   @block_path Path.expand("../lasso_core/log_proof/arbitrum_535543687.json.gz", __DIR__)
   @external_resource @block_path
 
-  defmodule Upstream do
-    import Plug.Conn
-    def init(opts), do: opts
-
-    def call(conn, opts) do
-      {:ok, body, conn} = read_body(conn)
-      request = Jason.decode!(body)
-
-      if request["method"] == "eth_getLogs",
-        do: send(opts[:observer], {:upstream, opts[:name], self()})
-
-      case {request["method"], opts[:block]} do
-        {"eth_chainId", _} -> reply(conn, request, "0x" <> Integer.to_string(opts[:chain], 16))
-        {"eth_getLogs", _} -> logs(conn, request, opts[:logs])
-        {"eth_getBlockReceipts", %{} = block} -> evidence(conn, request, opts, block["receipts"])
-        {"eth_getBlockBy" <> _, %{} = block} -> evidence(conn, request, opts, block["header"])
-        _other -> reply(conn, request, opts[:head])
-      end
-    end
-
-    defp evidence(conn, request, opts, result) do
-      Process.sleep(opts[:evidence_ms] || 0)
-      reply(conn, request, result)
-    end
-
-    defp logs(conn, request, {:slow, ms, logs}) do
-      Process.sleep(ms)
-      logs(conn, request, logs)
-    end
-
-    # Sends the head of the reply, then never the rest.
-    defp logs(conn, request, {:cut, logs}) do
-      body = Jason.encode!(%{jsonrpc: "2.0", id: request["id"], result: logs})
-      conn = send_chunked(conn, 200)
-      {:ok, conn} = chunk(conn, binary_part(body, 0, div(byte_size(body), 2)))
-      Process.sleep(5_000)
-      conn
-    end
-
-    defp logs(conn, request, {:sequence, counter, behaviours}) do
-      :counters.add(counter, 1, 1)
-      index = min(:counters.get(counter, 1), length(behaviours)) - 1
-      logs(conn, request, Enum.at(behaviours, index))
-    end
-
-    defp logs(conn, _request, :server_error), do: send_resp(conn, 500, "unavailable")
-    defp logs(conn, _request, :rate_limited), do: send_resp(conn, 429, "slow down")
-    defp logs(conn, _request, :invalid), do: send_resp(conn, 200, "not json")
-
-    defp logs(conn, request, {:error, code, message}),
-      do:
-        send_resp(
-          conn,
-          200,
-          Jason.encode!(%{
-            jsonrpc: "2.0",
-            id: request["id"],
-            error: %{code: code, message: message}
-          })
-        )
-
-    defp logs(conn, request, logs), do: reply(conn, request, logs)
-
-    defp reply(conn, request, result),
-      do:
-        send_resp(conn, 200, Jason.encode!(%{jsonrpc: "2.0", id: request["id"], result: result}))
-  end
-
-  defmodule SocketUpstream do
-    def init(req, opts), do: {:cowboy_websocket, req, opts}
-
-    def websocket_init(opts) do
-      send(opts[:observer], {:socket, opts[:name]})
-      {:ok, opts}
-    end
-
-    def websocket_handle({:text, raw}, opts) do
-      request = Jason.decode!(raw)
-
-      if request["method"] == "eth_getLogs",
-        do: send(opts[:observer], {:upstream, opts[:name], self()})
-
-      result =
-        case request["method"] do
-          "eth_chainId" -> "0x" <> Integer.to_string(opts[:chain], 16)
-          "eth_getLogs" -> opts[:logs]
-          "eth_subscribe" -> "0x1"
-          _other -> opts[:head]
-        end
-
-      {:reply, {:text, Jason.encode!(%{jsonrpc: "2.0", id: request["id"], result: result})}, opts}
-    end
-
-    def websocket_handle(_frame, opts), do: {:ok, opts}
-  end
-
-  defmodule Lease do
-    @moduledoc "Provider capacity that tells the test when each instance's lease is released."
-    @behaviour Lasso.RPC.ProviderCapacity
-
-    @impl true
-    def acquire(_kind, %{target: target}), do: {:ok, elem(target, 1)}
-
-    @impl true
-    def release(instance) do
-      send(:persistent_term.get(__MODULE__), {:lease_released, instance})
-      :ok
-    end
-  end
-
   setup do
     previous = Application.get_env(:lasso, :http_client)
     setting = Application.get_env(:lasso, :log_quorum)
+    evidence = Application.get_env(:lasso, :log_evidence)
     Application.put_env(:lasso, :http_client, Lasso.RPC.Transport.HTTP.Client.Finch)
     Application.put_env(:lasso, :log_quorum, :observe)
 
     on_exit(fn ->
       Application.put_env(:lasso, :http_client, previous)
       restore(:log_quorum, setting)
+      restore(:log_evidence, evidence)
       Providers.Catalog.build_from_config()
     end)
 
@@ -200,7 +93,7 @@ defmodule Lasso.Integration.LogQuorumTest do
     observed = get_logs(chain)
     assert calls() == %{"a" => 1, "b" => 1}
 
-    Application.put_env(:lasso, :log_quorum, :off)
+    Application.put_env(:lasso, :log_evidence, false)
     assert get_logs(chain) == observed
     assert calls() == %{"a" => 1}
     assert_released(context)
@@ -268,28 +161,21 @@ defmodule Lasso.Integration.LogQuorumTest do
     narrow = %{filter() | "toBlock" => hex(@from + 1)}
 
     observed = {get_logs(chain, narrow), calls()}
-    Application.put_env(:lasso, :log_quorum, :off)
+    Application.put_env(:lasso, :log_evidence, false)
     assert {get_logs(chain, narrow), calls()} == observed
   end
 
-  for {name, setup} <- [
-        {"with the setting unset", :unset},
-        {"on a chain without verify_logs full", :verify_off}
-      ] do
-    test "nothing past the lane is called #{name}", %{chain: chain} = context do
-      if unquote(setup) == :unset,
-        do: Application.delete_env(:lasso, :log_quorum),
-        else: :ok = put_chain(chain, "off")
+  test "nothing past the lane is called on a chain without verify_logs full",
+       %{chain: chain} = context do
+    :ok = put_chain(chain, "off")
+    add_upstreams(chain, [{"a", rows()}, {"b", rows()}])
+    tracer = trace_spawns()
 
-      add_upstreams(chain, [{"a", rows()}, {"b", rows()}])
-      tracer = trace_spawns()
-
-      get_logs(chain)
-      assert calls() == %{"a" => 1}
-      refute_received {:quorum, _, _}
-      assert spawned(tracer) == []
-      assert_released(context)
-    end
+    get_logs(chain)
+    assert calls() == %{"a" => 1}
+    refute_received {:quorum, _, _}
+    assert spawned(tracer) == []
+    assert_released(context)
   end
 
   # Each row is the peer's behaviour; the lane answers rows at once in every row.
@@ -303,9 +189,9 @@ defmodule Lasso.Integration.LogQuorumTest do
          %{chain: chain} = context do
       add_upstreams(chain, [{"a", rows()}, {"b", logs(unquote(peer))}])
 
-      Application.put_env(:lasso, :log_quorum, :off)
+      Application.put_env(:lasso, :log_evidence, false)
       {alone_us, alone} = :timer.tc(fn -> get_logs(chain) end)
-      Application.put_env(:lasso, :log_quorum, :observe)
+      Application.put_env(:lasso, :log_evidence, true)
       {observed_us, observed} = :timer.tc(fn -> get_logs(chain) end)
 
       assert observed == alone
@@ -557,9 +443,9 @@ defmodule Lasso.Integration.LogQuorumTest do
       Application.put_env(:lasso, :method_timeouts, %{"eth_getLogs" => unquote(timeout)})
 
       replies =
-        for mode <- [:off, :observe] do
-          Application.put_env(:lasso, :log_quorum, mode)
+        for level <- ["off", "full"] do
           chain = new_chain()
+          :ok = put_chain(chain, level)
           quiet = %{background_observations: false}
           add_upstreams(chain, [{"a", logs(unquote(first)), quiet}, {"b", rows(), quiet}])
 
@@ -664,7 +550,7 @@ defmodule Lasso.Integration.LogQuorumTest do
       refute_received {:attempt, "b"}
       calls()
 
-      Application.put_env(:lasso, :log_quorum, :off)
+      Application.put_env(:lasso, :log_evidence, false)
       assert Jason.decode!(get_logs(chain))["result"] == rows()
       assert calls() == %{"a" => 1, "b" => 1}
       assert_released(context)
@@ -772,21 +658,8 @@ defmodule Lasso.Integration.LogQuorumTest do
     assert_released(context)
   end
 
-  defp sequence(behaviours), do: {:sequence, :counters.new(1, []), Enum.map(behaviours, &logs/1)}
-
   defp drop_attempts({:messages, messages}),
     do: {:messages, Enum.reject(messages, &match?({:attempt, _}, &1))}
-
-  defp put_heights(chain, heights) do
-    for {name, height} <- heights,
-        do:
-          Registry.put_height(
-            chain,
-            Providers.Catalog.lookup_instance_id("public", chain, name),
-            height,
-            :http
-          )
-  end
 
   # The next comparison's event, with the peer sends counted since the last one.
   defp report do
@@ -802,46 +675,6 @@ defmodule Lasso.Integration.LogQuorumTest do
     end
   end
 
-  defp port(chain, name), do: :ranch.get_port({__MODULE__, chain, name})
-
-  defp helpers, do: labeled(&match?({Lasso.RPC.LogQuorum, _role}, &1))
-  defp watchers, do: labeled(&(&1 == {Lasso.RPC.LogQuorum, :watcher}))
-  defp peers, do: labeled(&(&1 == {Lasso.RPC.LogQuorum, :peer}))
-
-  defp labeled(label?), do: for(pid <- Process.list(), label?.(:proc_lib.get_label(pid)), do: pid)
-
-  # Records each process that a process started from now on spawns into `Lasso.RPC.LogQuorum`.
-  defp trace_spawns do
-    tracer = spawn(fn -> collect([]) end)
-    :erlang.trace(:new_processes, true, [:procs, {:tracer, tracer}])
-    on_exit(fn -> :erlang.trace(:new_processes, false, [:procs]) end)
-    tracer
-  end
-
-  defp collect(spawned) do
-    receive do
-      {:trace, _parent, :spawn, pid, {:erlang, :apply, [fun, []]}} when is_function(fun) ->
-        module = Function.info(fun)[:module]
-        collect(if module == Lasso.RPC.LogQuorum, do: [pid | spawned], else: spawned)
-
-      {:trace, _parent, :spawn, pid, {Lasso.RPC.LogQuorum, _fun, _args}} ->
-        collect([pid | spawned])
-
-      {:spawned, to} ->
-        send(to, {:spawned, spawned})
-
-      _other ->
-        collect(spawned)
-    end
-  end
-
-  defp spawned(tracer) do
-    :erlang.trace(:new_processes, false, [:procs])
-    send(tracer, {:spawned, self()})
-    assert_receive {:spawned, spawned}, 1_000
-    spawned
-  end
-
   # Every lease was released by its owner. Only an attempt cut off in flight, whose slot its
   # transport held, is reclaimed after that transport exits; `cut` counts them, or is `:killed`
   # when the test killed a helper itself and `:any` when a peer may or may not be in flight.
@@ -854,157 +687,4 @@ defmodule Lasso.Integration.LogQuorumTest do
     if cut not in [:killed, :any],
       do: assert(UpstreamAdmission.stats().reclaimed == reclaimed + cut)
   end
-
-  defp await(check, attempts \\ 50) do
-    cond do
-      check.() -> :ok
-      attempts == 0 -> flunk("not released: #{inspect(UpstreamAdmission.stats())}")
-      true -> Process.sleep(20) && await(check, attempts - 1)
-    end
-  end
-
-  defp calls do
-    Process.sleep(100)
-    drain(%{})
-  end
-
-  defp drain(acc) do
-    receive do
-      {:upstream, name, _handler} -> drain(Map.update(acc, name, 1, &(&1 + 1)))
-    after
-      0 -> acc
-    end
-  end
-
-  defp logs(:rows), do: rows()
-  defp logs(:fewer), do: tl(rows())
-  defp logs(:hang), do: {:slow, 3_000, rows()}
-  defp logs(:empty), do: []
-  defp logs(:timeout), do: {:slow, 1_000, rows()}
-  defp logs(:late), do: {:slow, 3_000, rows()}
-  defp logs(:range_refused), do: {:error, -32_005, "query returned more than 10000 results"}
-  defp logs(:invalid_params), do: {:error, -32_602, "invalid params"}
-  defp logs(:slow_invalid_params), do: {:slow, 300, logs(:invalid_params)}
-  defp logs(behaviour), do: behaviour
-
-  defp rows(numbers \\ [@from, @from + 4, @from + 9]) do
-    for n <- numbers do
-      %{
-        "address" => @address,
-        "topics" => [],
-        "data" => "0x",
-        "blockNumber" => hex(n),
-        "blockHash" => "0x" <> String.duplicate(Integer.to_string(rem(n, 10)), 64),
-        "transactionHash" => "0x" <> String.duplicate("bb", 32),
-        "transactionIndex" => "0x0",
-        "logIndex" => "0x0",
-        "removed" => false
-      }
-    end
-  end
-
-  defp filter, do: %{"address" => @address, "fromBlock" => hex(@from), "toBlock" => hex(@to)}
-
-  defp block, do: @block_path |> File.read!() |> :zlib.gunzip() |> Jason.decode!()
-
-  defp block_number,
-    do: String.to_integer(String.trim_leading(block()["header"]["number"], "0x"), 16)
-
-  # Upstreams serving the block's header and receipts, with their head past it.
-  defp fixture(block), do: %{block: block, head: block_number() + 0x100}
-
-  defp block_filter,
-    do: %{"fromBlock" => hex(block_number() - 2), "toBlock" => hex(block_number())}
-
-  defp get_logs(chain, filter \\ filter()) do
-    {:ok, response} = request(chain, filter, 5_000)
-    assert response.status == 200
-    response.body
-  end
-
-  defp request(chain, filter, timeout, path \\ nil) do
-    port = LassoWeb.Endpoint.config(:http)[:port]
-    request = %{jsonrpc: "2.0", id: 1, method: "eth_getLogs", params: [filter]}
-
-    Finch.build(
-      :post,
-      "http://127.0.0.1:#{port}#{path || "/rpc/priority/#{chain}"}",
-      [{"content-type", "application/json"}],
-      Jason.encode!(request)
-    )
-    |> Finch.request(Lasso.Finch, receive_timeout: timeout)
-  end
-
-  defp new_chain do
-    chain = 760_000_000 + rem(System.unique_integer([:positive]), 100_000_000)
-
-    on_exit(fn ->
-      Lasso.ProfileChainSupervisor.stop_profile_chain("public", chain)
-      ChainHelper.remove_chain("public", chain)
-    end)
-
-    :ok = put_chain(chain, "full")
-    chain
-  end
-
-  defp put_chain(chain, level),
-    do:
-      ChainHelper.put_chain("public", chain, %{
-        display_name: "Log quorum",
-        providers: [],
-        verify_logs: level
-      })
-
-  defp add_upstreams(chain, upstreams, host \\ fn _name -> "localhost" end) do
-    for {upstream, priority} <- Enum.with_index(upstreams, 1) do
-      {name, logs, config} =
-        case upstream do
-          {name, logs} -> {name, logs, %{}}
-          upstream -> upstream
-        end
-
-      ref = {__MODULE__, chain, name}
-
-      {served, config} =
-        if is_map(config),
-          do: Map.split(config, [:block, :evidence_ms, :head]),
-          else: {%{}, config}
-
-      head = hex(Map.get(served, :head, @to + 0x100))
-      opts = [chain: chain, name: name, logs: logs, head: head, observer: self()]
-      opts = opts ++ Map.to_list(Map.delete(served, :head))
-      config = listen(config, ref, opts, host.(name))
-
-      assert {:ok, ^name} =
-               Providers.add_provider(
-                 "public",
-                 chain,
-                 Map.merge(config, %{
-                   id: name,
-                   name: name,
-                   priority: priority
-                 }),
-                 validate: false
-               )
-    end
-  end
-
-  # A `:ws` upstream answers on a WebSocket only.
-  defp listen(:ws, ref, opts, host) do
-    dispatch = :cowboy_router.compile([{:_, [{"/", SocketUpstream, opts}]}])
-    {:ok, _} = :cowboy.start_clear(ref, [{:port, 0}], %{env: %{dispatch: dispatch}})
-    on_exit(fn -> :cowboy.stop_listener(ref) end)
-    %{ws_url: "ws://#{host}:#{:ranch.get_port(ref)}/"}
-  end
-
-  defp listen(config, ref, opts, host) do
-    {:ok, _} = Plug.Cowboy.http(Upstream, opts, ref: ref, port: 0)
-    on_exit(fn -> Plug.Cowboy.shutdown(ref) end)
-    Map.put(config, :url, "http://#{host}:#{:ranch.get_port(ref)}")
-  end
-
-  defp restore(key, nil), do: Application.delete_env(:lasso, key)
-  defp restore(key, value), do: Application.put_env(:lasso, key, value)
-
-  defp hex(n), do: "0x" <> String.downcase(Integer.to_string(n, 16))
 end

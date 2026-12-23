@@ -36,7 +36,10 @@ defmodule Lasso.RPC.Observability do
       transport: to_string(facts[:transport] || facts[:ingress_transport]),
       candidate_providers: format_candidate_providers(facts[:candidate_providers]),
       circuit_breaker_state: to_string(facts[:circuit_breaker_state] || :unknown),
-      log_check: log_check(facts[:log_filter_check], facts[:log_evidence], facts[:verify_logs])
+      log_check:
+        facts[:log_filter_check]
+        |> log_check(facts[:log_evidence], facts[:verify_logs])
+        |> comparison(facts[:log_quorum])
     })
     |> Enum.reject(fn {_key, value} -> is_nil(value) end)
     |> Map.new()
@@ -88,6 +91,21 @@ defmodule Lasso.RPC.Observability do
         base
     end
   end
+
+  # How a wide answer compares with a second operator's: `compared` when the two agreed,
+  # `settled` when they differed and proof decided every differing block, `other_disproven` when
+  # proof disproved the other side but left some differing block unproven, or `not_compared` with
+  # the reason. Agreement is not proof, so completeness and contents stay as the check left them.
+  defp comparison(nil, _comparison), do: nil
+  defp comparison(log_check, nil), do: log_check
+
+  defp comparison(log_check, comparison),
+    do:
+      Map.put(
+        log_check,
+        :comparison,
+        Map.reject(comparison, fn {_key, value} -> is_nil(value) end)
+      )
 
   defp format_candidate_providers(providers) when is_list(providers), do: providers
   defp format_candidate_providers(_), do: []

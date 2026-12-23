@@ -17,6 +17,7 @@ defmodule Lasso.RPC.LogQuorum do
   """
 
   require Logger
+  require LassoCore.Ending
 
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Transport.{UpstreamAdmission, UpstreamResponse}
@@ -50,18 +51,35 @@ defmodule Lasso.RPC.LogQuorum do
 
   @doc "Whether a request is one the comparison observes."
   @spec observed?(map()) :: boolean()
-  def observed?(%{method: "eth_getLogs"} = ctx) do
-    with :observe <- Application.get_env(:lasso, :log_quorum, :off),
-         %{request_origin: :client, provider_override: nil, batch_item?: false} <- ctx.opts,
+  def observed?(ctx),
+    do: Application.get_env(:lasso, :log_quorum, :off) == :observe and wide(ctx) != nil
+
+  @doc """
+  The range a request's comparison settles inside the request, or nil: a wide range on a
+  `verify_logs: full` chain while the node does not only observe.
+  """
+  @spec engaged(map()) :: {non_neg_integer(), non_neg_integer()} | nil
+  def engaged(ctx),
+    do: if(Application.get_env(:lasso, :log_quorum, :off) != :observe, do: wide(ctx))
+
+  # A client's numeric `eth_getLogs` range of three or more blocks, not pinned to a provider
+  # nor part of a batch, on a chain whose profile checks logs in full.
+  defp wide(%{method: "eth_getLogs"} = ctx) do
+    with %{request_origin: :client, provider_override: nil, batch_item?: false} <- ctx.opts,
          true <- LogEvidence.enabled?() and LogEvidence.level(ctx) == "full",
          {from, to} when to - from >= 2 <- range(ctx) do
-      true
+      {from, to}
     else
-      _unobserved -> false
+      _narrow -> nil
     end
   end
 
-  def observed?(_ctx), do: false
+  defp wide(_ctx), do: nil
+
+  @doc "The settlement a request's comparison runs under."
+  @spec settings() :: Quorum.settings()
+  def settings,
+    do: %{@settings | on_dispute: LassoCore.LogEvidence.on_dispute(), observe: false}
 
   defp range(%{prepared_request: %{log_filter: %{block: {:range, from, to}}}})
        when is_integer(from) and is_integer(to),
@@ -248,7 +266,11 @@ defmodule Lasso.RPC.LogQuorum do
 
   defp compare(%{lane: {_, %Success{} = lane}, peer: {channel, %Success{} = peer, _}} = state) do
     quorum = lane_answer(state, blocks(lane))
-    %{state | quorum: Quorum.peer(quorum, {:answer, 2, blocks(peer), operator(channel), :unknown})}
+
+    %{
+      state
+      | quorum: Quorum.peer(quorum, {:answer, 2, blocks(peer), operator(channel), :unknown})
+    }
   end
 
   defp compare(state), do: state
@@ -420,7 +442,7 @@ defmodule Lasso.RPC.LogQuorum do
 
     with :ok <- check(UpstreamAdmission.half_free?(), :node_busy),
          :ok <- check(lane.transport == :http, :lane_websocket),
-         {:ok, channel, peer_rest} <- pick(rest, ctx, candidate(lane), to, @peer_tries, :no_peer),
+         {:ok, channel, peer_rest} <- pick(rest, ctx, candidate(lane), to, :observe),
          :ok <- note.(channel),
          peer = %{
            walk
@@ -452,40 +474,259 @@ defmodule Lasso.RPC.LogQuorum do
   defp check(true, _reason), do: :ok
   defp check(false, reason), do: {:refused, reason}
 
-  defp candidate(channel),
+  @doc """
+  Starts a request's own peer beside the lane's candidate. The peer is chosen, admitted,
+  reserved in the request's budget one send past the lane's limit, and given provider capacity
+  in the request process. Only its transport runs, in a monitored and never-linked helper whose
+  attempt stops when the request ends; the helper hands its answer's bytes to the request
+  before it reports `{ref, outcome}`. Returns the running peer and the request context holding
+  its reservation, or the refusal with the context as it was.
+  """
+  @spec start_peer(map(), module() | nil) ::
+          {:ok, map(), RequestContext.t()} | {:refused, term(), RequestContext.t()}
+  def start_peer(%{channel: lane, rest: rest, ctx: ctx} = walk, adapter) do
+    {_from, to} = range(ctx)
+
+    with :ok <- check(UpstreamAdmission.half_free?(), :node_busy),
+         :ok <- check(lane.transport == :http, :lane_websocket),
+         {:ok, channel, peer_rest} <- pick(rest, ctx, candidate(lane, :full), to, :full),
+         peer = %{walk | channel: channel, source: peer_rest, rest: peer_rest, passed_over: []},
+         {:ok, peer} <- admit(peer),
+         {:ok, peer, deadline} <- reserve_peer(peer),
+         {:ok, lease} <- peer_capacity(adapter, peer),
+         {:ok, peer} <- activate(peer, deadline, lease) do
+      {:ok, spawn_peer(peer, lease), %{ctx | request: peer.ctx.request}}
+    else
+      {:refused, reason} -> {:refused, reason, ctx}
+    end
+  end
+
+  defp reserve_peer(%{ctx: %{request: %{budget: budget} = request} = ctx} = peer) do
+    budget = %{budget | dispatch_limit: budget.dispatch_limit + 1}
+
+    with {:ok, {instance, transport}, now, fallback} <- Shell.reservation(peer),
+         {:ok, budget} <- Budget.admit_candidate(budget, now),
+         {:ok, budget, timeout} <-
+           Budget.reserve_dispatch(budget, instance, transport, now, fallback) do
+      ctx = %{ctx | request: %{request | budget: budget}}
+      {:ok, %{peer | ctx: ctx}, Budget.attempt_deadline_us(budget, now, timeout)}
+    else
+      _refused -> {:refused, :peer_budget}
+    end
+  end
+
+  defp peer_capacity(adapter, peer) do
+    case Shell.dispatch_capacity(adapter, peer) do
+      {:ok, lease} -> {:ok, lease}
+      _denied -> {:refused, :provider_capacity}
+    end
+  end
+
+  defp spawn_peer(%{ctx: ctx} = peer, lease) do
+    owner = self()
+    ref = make_ref()
+
+    {pid, monitor} =
+      spawn_monitor(fn ->
+        Process.set_label({__MODULE__, :peer})
+
+        run(fn ->
+          guard = ExecutionScope.open(ExecutionScope.monitored(self(), owner))
+          event = %{chain_id: ctx.chain_id}
+          :telemetry.execute([:lasso, :rpc, :log_quorum, :send], %{count: 1}, event)
+          outcome = Shell.run_attempt(%{peer | guard: guard})
+          _handed = Capacity.transfer(outcome, owner)
+          send(owner, {ref, outcome})
+        end)
+      end)
+
+    %{pid: pid, monitor: monitor, ref: ref, walk: peer, lease: lease}
+  end
+
+  @doc """
+  Settles a peer's outcome in the request process as a client attempt: its breaker,
+  projections, provider knowledge and the request's ledger hear it as they would any attempt.
+  """
+  @spec settle_peer(map(), map(), RequestContext.t()) :: {map(), map(), map()}
+  def settle_peer(outcome, %{walk: walk, lease: lease}, ctx) do
+    ProviderCapacity.release(lease)
+    lane = Map.take(ctx, [:selected_provider, :circuit_breaker_state])
+    peer = Map.take(walk.ctx, [:selected_provider, :circuit_breaker_state])
+    {observed, report, walk} = Shell.settle_attempt(outcome, %{walk | ctx: Map.merge(ctx, peer)})
+
+    credential =
+      if match?(Ending.response(kind: :success), observed.ending),
+        do: :credential_answered,
+        else: :no_credential_answer
+
+    walk = Shell.effect({:commit_attempt, credential}, walk)
+    {observed, report, %{walk | ctx: Map.merge(walk.ctx, lane)}}
+  end
+
+  @doc """
+  Stops a peer still sending: its helper is ended, an answer it already handed over is let go,
+  and its provider capacity is released. A lost send is a cancelled loser, so nothing reports
+  it to the breaker.
+  """
+  @spec stop_peer(map()) :: :ok
+  def stop_peer(%{pid: pid, monitor: monitor, ref: ref, lease: lease}) do
+    Process.exit(pid, :kill)
+
+    receive do
+      {:DOWN, ^monitor, :process, _pid, _reason} -> :ok
+    end
+
+    receive do
+      {^ref, outcome} -> Capacity.release(outcome, :log_quorum_cut)
+    after
+      0 -> :ok
+    end
+
+    ProviderCapacity.release(lease)
+  end
+
+  @doc """
+  What the Engine settles an accepted answer on: the block digests of an answer that matched
+  its filter, read again from its bytes, its operator and the provider's tracked head. An
+  answer over `:log_quorum_max_bytes` carries no digests, so it reads as unreadable.
+  """
+  @spec facts(map(), RequestContext.t()) :: map()
+  def facts(%{decision: {:ok, %Success{} = success}, channel: %Channel{} = channel}, ctx) do
+    check =
+      if is_binary(success.raw_bytes) and not large?(success.raw_bytes),
+        do: {:matched, blocks(success)},
+        else: :unchecked
+
+    facts = %{operator: operator(channel), head: tracked(ctx.chain_id, channel)}
+    if check == {:matched, :unreadable}, do: facts, else: Map.put(facts, :log_check, check)
+  end
+
+  def facts(_attempt, _ctx), do: %{}
+
+  defp tracked(chain_id, %Channel{instance_id: instance}) when is_binary(instance) do
+    case ChainState.provider_height(chain_id, instance) do
+      {:ok, height, _at} -> height
+      _unknown -> nil
+    end
+  end
+
+  defp tracked(_chain_id, _channel), do: nil
+
+  @doc "The error a request returns when two operators' answers differ and no proof settles it."
+  @spec dispute_error() :: Lasso.JSONRPC.Error.t()
+  def dispute_error,
+    do:
+      Lasso.JSONRPC.Error.new(-32_000, "Upstreams disagree about these logs, retry",
+        data: %{reason: :sources_disagree},
+        category: :provider_error,
+        retriable?: true,
+        breaker_penalty?: false
+      )
+
+  @doc """
+  The Outcome's account of a request's comparison: its status, why it was not compared, from
+  which block a behind side's tail went uncompared, the peer, and how many differing blocks
+  the proof decided.
+  """
+  @spec outcome(term(), map(), map()) :: map()
+  def outcome(verdict, engine_quorum, %{peer: peer}) do
+    differences = Quorum.report(engine_quorum)
+    proven = Enum.count(differences, fn {_n, _kind, {lane, _peer}} -> lane != :unasked end)
+    {status, reason, from} = status(verdict)
+
+    %{
+      status: status,
+      reason: reason,
+      not_compared_from: from,
+      peer: peer_provider(peer),
+      differing_blocks: if(differences != [], do: length(differences)),
+      proven_blocks: if(differences != [], do: proven)
+    }
+  end
+
+  defp status(:agreed), do: {:compared, nil, nil}
+  defp status(:settled), do: {:settled, nil, nil}
+  defp status(:other_disproven), do: {:other_disproven, nil, nil}
+  defp status({:behind, from}), do: {:compared, nil, from}
+  defp status({:unavailable, {:behind, from}}), do: {:not_compared, :behind, from}
+  defp status({:unavailable, {:peer_refused, reason}}), do: {:not_compared, flat(reason), nil}
+  defp status({:unavailable, reason}), do: {:not_compared, flat(reason), nil}
+  defp status({:disputed, reason}), do: {:disputed, reason, nil}
+  defp status(_none), do: {:not_compared, :no_answer, nil}
+
+  defp flat(reason) when is_atom(reason), do: reason
+  defp flat({:route, {:attempt_refused, reason}}), do: reason
+  defp flat({_scope, reason}) when is_atom(reason), do: reason
+  defp flat(_reason), do: :peer_refused
+
+  defp peer_provider({:running, _id, %{walk: %{channel: channel}}}), do: channel.provider_id
+  defp peer_provider({_tag, _id, %Channel{} = channel}), do: channel.provider_id
+  defp peer_provider(_peer), do: nil
+
+  defp candidate(channel, mode \\ :observe),
     do: %{
       provider: channel.provider_id,
       operator: operator(channel),
       transport: channel.transport,
-      budget: budget(channel.template_provider_config)
+      budget: budget(channel, mode)
     }
 
-  defp budget(%{} = config),
-    do: if(Map.get(config, :request_budget, config["request_budget"]), do: :declared, else: :none)
+  # A declared request budget keeps a provider out of observation. A request's own comparison
+  # may spend one of its calls when that leaves at least half its burst for ordinary requests.
+  defp budget(%Channel{template_provider_config: config} = channel, mode) when is_map(config) do
+    bucket = bucket(channel)
 
-  defp budget(_config), do: :none
+    cond do
+      is_nil(Map.get(config, :request_budget, config["request_budget"])) -> :none
+      mode == :full and bucket != nil and UpstreamAdmission.budget_room?(bucket) -> :none
+      true -> :declared
+    end
+  end
 
-  defp pick(%CandidateCursor{} = cursor, ctx, lane, to, tries, refusal) when tries > 0 do
+  defp budget(_channel, _mode), do: :none
+
+  defp bucket(%Channel{raw_channel: %{request_config: %{request_budget_handle: bucket}}}),
+    do: bucket
+
+  defp bucket(_channel), do: nil
+
+  # Observation passes over a candidate whose tracked head is below the range's end; a request's
+  # own comparison only prefers one that has reached it.
+  defp pick(source, ctx, lane, to, mode),
+    do: next_peer(source, {ctx, lane, to, mode}, @peer_tries, :no_peer, nil)
+
+  defp next_peer(
+         %CandidateCursor{} = cursor,
+         {ctx, lane, to, mode} = wanted,
+         tries,
+         refusal,
+         behind
+       )
+       when tries > 0 do
     case CandidateCursor.next_with_evidence(cursor) do
       {:ok, channel, rest} ->
         cond do
-          not Quorum.eligible?(lane, candidate(channel)) or
+          not Quorum.eligible?(lane, candidate(channel, mode)) or
               Shell.learned_method_refused?(ctx, channel) ->
-            pick(rest, ctx, lane, to, tries - 1, refusal)
+            next_peer(rest, wanted, tries - 1, refusal, behind)
 
           behind?(head(ctx.chain_id, channel, to)) ->
-            pick(rest, ctx, lane, to, tries - 1, :behind)
+            next_peer(rest, wanted, tries - 1, :behind, behind || {channel, rest})
 
           true ->
             {:ok, channel, rest}
         end
 
       _done_or_stale ->
-        {:refused, refusal}
+        passed(refusal, behind, mode)
     end
   end
 
-  defp pick(_source, _ctx, _lane, _to, _tries, refusal), do: {:refused, refusal}
+  defp next_peer(_source, {_ctx, _lane, _to, mode}, _tries, refusal, behind),
+    do: passed(refusal, behind, mode)
+
+  defp passed(_refusal, {channel, rest}, :full), do: {:ok, channel, rest}
+  defp passed(refusal, _behind, _mode), do: {:refused, refusal}
 
   defp behind?(head), do: is_integer(head) and head < 0
 
