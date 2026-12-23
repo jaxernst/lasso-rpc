@@ -169,6 +169,8 @@ defmodule Lasso.Observability.PrometheusMetricsTest do
           {:compared, nil},
           {:not_compared, :peer_late},
           {:disputed, :unsettled},
+          {:compared, :behind},
+          {:not_compared, :same_operator},
           {:not_compared, "https://secret/key"}
         ],
         do:
@@ -190,7 +192,9 @@ defmodule Lasso.Observability.PrometheusMetricsTest do
       line |> String.split(" ") |> List.last() |> String.to_integer()
     end
 
-    assert length(lines) == 4
+    assert length(lines) == 6
+    assert count.(~s(outcome="compared",reason="behind")) == 1
+    assert count.(~s(outcome="not_compared",reason="same_operator")) == 1
     assert count.(~s(outcome="compared",reason="none")) == 2
     assert count.(~s(outcome="not_compared",reason="peer_late")) == 1
     assert count.(~s(outcome="disputed",reason="unsettled")) == 1

@@ -778,8 +778,8 @@ answer is compared only after passing it, and one that fails it is a failed atte
 ### Wide log answer settlement
 
 On a chain whose profile sets `verify_logs: full`, a client's unpinned, non-batch numeric
-`eth_getLogs` range of three or more blocks is compared with one provider of another operator
-before it is served, unless `:lasso, :log_quorum` is `:observe` ([Log answer
+`eth_getLogs` range of three or more blocks gets an attempted comparison with a provider
+inferred to have a different operator before it is served, unless `:lasso, :log_quorum` is `:observe` ([Log answer
 observation](#log-answer-observation)) or `:lasso, :log_evidence` is `false`. The runner runs
 `LassoCore.Engine` with its `{:log_quorum, settings}` policy: beside the lane's first send it
 starts a peer that repeats the client's request in a monitored helper, on a send reserved
@@ -787,13 +787,15 @@ beyond the lane's allowance, and waits for both answers in the request process.
 
 The peer is the next candidate `LassoCore.Engine.Quorum.eligible?/2` admits, as for
 observation, with two differences: a provider with a declared request budget may be the peer
-when it can take a call now and at least half its burst stays free, and a candidate whose
+when it can take a call now and at least half its burst stays free, a floor its send's debit
+enforces atomically on the shared bucket, and a candidate whose
 tracked head is below the range's end is taken only when no other is. It must pass the same
 circuit, history and block range limits ordinary routing applies, and get a send reservation
 and provider capacity; a candidate that fails one is passed over for the next, up to 16
 candidates, and only the one chosen is sent to. Digests come from the HTTP transport's own
-read, so `:lasso, :log_quorum_max_bytes` does not apply; the ordinary response limit and the
-half-of-in-flight-bytes gate bound the peer's held answer. No peer is sent from a
+read; `:lasso, :log_quorum_max_bytes` does not apply to an answer whose digests the HTTP decoder
+supplied, and limits only the fallback parse of one without them. The ordinary response limit
+and the half-of-in-flight-bytes gate bound the peer's held answer. No peer is sent from a
 WebSocket lane or while the node's attempts or response bytes in flight are over half its
 limits.
 
@@ -805,31 +807,39 @@ and wait for a free one until the proof's own deadline. The side the proof did n
 is served, from whichever provider sent it. Two contradicted answers, or a difference no proof
 settles in time, end in a retryable `-32000` error with reason `sources_disagree`. Merged
 answers are never served. A comparison that could not happen (no eligible peer, a peer that is
-late, refused or failed, an answer over `:lasso, :log_quorum_max_bytes`, a lane that failed
-while the peer answered) never fails the request:
+late, refused or failed, a lane that failed while the peer answered) never fails the request:
 the answer at hand is served.
 
-A side whose only difference is a missing tail is behind rather than in dispute when its own
-provider lacks the first missing block: its tracked head is below it, or its own header read in
-the proof found no such block. The longer answer is then served, from whichever side, when the
-proof matched it on that block, and marked `settled` when the proof also contradicted the
-shorter answer on every differing block; otherwise the lane's answer is served. A longer answer
-the proof contradicted anywhere is never served: when it is the peer's, the behind lane's answer
-is served marked not compared from the first block it lacks, and when it is the lane's, the
-request ends in the dispute error.
+A contradicted answer is ruled out before lag is considered: two contradicted answers end in the
+dispute error, and one is never served, whichever side is short. A side whose only difference
+is a missing tail is then behind rather than in dispute when its own provider lacks the first
+missing block: its own header read in the proof found no such block, or the tracked head of the
+instance that answered, fresh by its observation's own window, is below it. A header read
+showing that provider reached the block rules lag out whatever its head says, and a failed or
+missing lookup shows nothing. A tracked head or a null header is evidence of lag, not proof that
+any block is canonical. Between two answers the proof contradicted nowhere, the longer is served
+when the proof matched it on the first block the shorter lacks, and the lane's otherwise; a
+match there supports serving the longer answer but proves nothing about the rest of its tail.
+When the shorter answer is contradicted, the longer is served, marked `settled` when the proof
+matched it on every differing block. When the longer is contradicted, the behind lane's answer
+is served marked not compared from the first block it lacks, but a contradicted longer lane
+leaves only the peer's known-incomplete answer, so the request ends in the dispute error.
 
 `log_check.comparison` in client metadata says what happened: `status` is `compared` (two
-operators agreed, or the shorter side was behind, with `not_compared_from` naming the first
-block the shorter side lacked), `settled` (proof decided every differing block),
+operators agreed, or, with `reason` `behind`, the shorter side was behind, with
+`not_compared_from` naming the first block it lacked), `settled` (proof decided every differing block),
 `other_disproven` (served because the other side was disproven, with some differing block left
 unproven) or `not_compared` with a `reason`; `peer` names the peer's provider, and
 `differing_blocks` and `proven_blocks` count blocks. Each such request also emits one
 `[:lasso, :rpc, :log_quorum, :outcome]` event with the chain, the `status` as `outcome` and the
 `reason`, which `lasso_rpc_log_comparisons_total` counts; it names no provider, host or filter.
-Agreement is not proof: completeness and
-contents stay `unverified` for these ranges. The peer's outcome leaves breakers and provider
-knowledge as observation does, and every lease, slot and response byte either side held is
-released when the request ends.
+A reply the host rewrites carries no `comparison`, though the event still counts it.
+Agreement is not proof: completeness and contents stay `unverified` for these ranges. The
+runner settles a completed peer as a client attempt and records its normal routing effects. A
+cancelled peer contributes no breaker outcome, and a peer whose helper ends without reporting
+releases its capacity. Every lease, slot and response byte either side held is released when
+the request ends. The proof reads the answers the Engine compared, including a lane answer
+missing-block recovery restored.
 
 ### Log answer observation
 
