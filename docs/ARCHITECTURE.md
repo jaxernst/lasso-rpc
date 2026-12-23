@@ -748,6 +748,31 @@ keys, upper-case hex digits and leading zeros in quantities read alike everywher
 judged as written. A row marked `removed: true` is altered, since an `eth_getLogs` answer never
 holds a log reorganized away.
 
+### Log answer comparison
+
+`LassoCore.LogCompare` says where two `eth_getLogs` answers to the same numeric range differ,
+block by block, without either answer's rows. Nothing on the request path calls it yet. Asked
+for it, the envelope decoder's pass that folds rows into the filter summary also folds them
+into one entry per block (`Lasso.Core.Transport.LogBlocks`): its number, the 32 bytes of its
+hash, its `blockTimestamp`, its row count and a SHA-256 over its rows in order. A row
+contributes `logIndex` and `transactionIndex` as integers, `address`, `topics`, `data` and
+`transactionHash` as lower-case hex, and `removed` only when true; other keys and key order are
+left out. For otherwise comparable entries with the same block hash, different timestamps count
+as a content difference when both sides supply one. Each is read as seconds first: a value
+above 99,999,999,999 is in milliseconds and keeps its whole seconds. A timestamp omitted by one
+side does not by itself make the entries differ. Unasked, the pass computes nothing more than
+before.
+
+`compare/3` takes both lists and the range the request named. Within it, a block is
+`:content` (same hash, other rows), `:fork` (another hash), `{:only, side}`, `:order` (out of
+ascending order or given twice) or `:unread`. A row spelling the digest does not read, such as
+a case variant of a field name, a repeated key, a quantity that is no hex string or has
+leading zeros, or more than four topics, makes its block `:unread`, never equal, so it can cost a proof of that block but
+cannot hide a difference. A side is cut short when it is a per-block prefix of the other. The
+comparison never says which side is right; proving the differing blocks
+([Log proofs](#log-proofs)) does. Rows outside the range are the filter check's to catch: an
+answer is compared only after passing it, and one that fails it is a failed attempt.
+
 ### Log evidence check
 
 The check is opt-in per chain of a profile: it runs only when the chain of the profile a
