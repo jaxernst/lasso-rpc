@@ -64,6 +64,7 @@ defmodule Lasso.Supervisor do
     ])
 
     Lasso.RPC.StaleHedge.create_table!()
+    Lasso.RPC.LogEvidence.create_table!()
     CircuitBreakerStorage.create_tables!()
     Lasso.RPC.HeadPolicy.create_table!()
     Lasso.RPC.HeadRecovery.create_table!()

@@ -67,7 +67,7 @@ defmodule Lasso.RPC.RequestOptions do
           actor_scope: term(),
           estimated_cu: non_neg_integer() | nil,
           observation_activity:
-            :head | :diagnostic_head | :diagnostic_identity | :revalidation | nil,
+            :head | :diagnostic_head | :diagnostic_identity | :revalidation | :log_evidence | nil,
           capability_revalidation: Lasso.RPC.ProviderKnowledge.Revalidation.t() | nil,
           request_context: any() | nil,
           plug_start_time: integer() | nil
@@ -137,7 +137,13 @@ defmodule Lasso.RPC.RequestOptions do
   defp validate_observation_activity(nil, _origin), do: :ok
 
   defp validate_observation_activity(activity, :system)
-       when activity in [:head, :diagnostic_head, :diagnostic_identity, :revalidation],
+       when activity in [
+              :head,
+              :diagnostic_head,
+              :diagnostic_identity,
+              :revalidation,
+              :log_evidence
+            ],
        do: :ok
 
   defp validate_observation_activity(_, _), do: {:error, "Invalid observation activity"}
