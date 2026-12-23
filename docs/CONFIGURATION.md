@@ -584,6 +584,23 @@ config :lasso, :circuit_breaker,
 
 Circuit settings take effect when provider instances start; restart Lasso after changing application configuration. YAML reload does not restart existing circuit breakers.
 
+### Head recovery scan
+
+For an embedding host only, typically a test harness that drives head
+observations itself:
+
+```elixir
+config :lasso, Lasso.RPC.HeadRecovery, scan: false
+```
+
+With the scan off, this node never copies its accepted floors into the
+recovered-heads table or broadcasts them. Peers stop receiving this node's
+heights, a restarting peer's repair request goes unanswered, and stale hints are
+never pruned. The node still merges hints broadcast by peers. Nothing hangs:
+local head policy only loses the recovered height it would otherwise prefer.
+Logs, telemetry and diagnostics do not report that the scan is off. The default
+is `scan: true`; any other value fails startup.
+
 ### Default Strategy
 
 Routes that name no strategy, such as `/rpc/:chain` and `/ws/rpc/:chain`, use `:balanced_fast`. To change the node-wide default:
