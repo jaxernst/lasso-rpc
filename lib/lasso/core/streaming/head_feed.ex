@@ -6,7 +6,8 @@ defmodule Lasso.Core.Streaming.HeadFeed do
   stops sending, or whose heads fall behind the chain's `Lasso.BlockSync.Round`, is compared
   with the blocks the other providers report at that moment. A provider that answers ahead still
   has to deliver a head that is ahead before the feed moves to it, since a provider can answer
-  requests while its feed is silent, or report a height it doesn't have.
+  requests while its feed is silent, or report a height it doesn't have. The feed keeps its own
+  provider throughout, so a check that finds nothing better changes nothing.
 
   Each socket's `InstanceSubscriptionManager` marks it when its feed goes quiet and clears the
   mark when a head arrives. A recently quiet provider is tried after the others.
@@ -97,53 +98,47 @@ defmodule Lasso.Core.Streaming.HeadFeed do
   end
 
   @doc """
-  The providers worth trying, in order, given the last block the feed `delivered`.
+  The providers worth trying, in order, given the newest head the feed sent.
 
   When providers answer a quiet feed and none is ahead, there are none, because the chain has
-  paused. When nobody answers, or nothing has been delivered to compare with, all are.
+  paused. When nobody answers, or the feed never sent a head to compare with, all are.
   """
   @spec candidates(
           trigger(),
           [{term(), non_neg_integer() | nil}],
           non_neg_integer() | nil,
           limits()
-        ) ::
-          [term()]
-  def candidates(trigger, answers, delivered, limits) do
+        ) :: [term()]
+  def candidates(trigger, answers, last_head, limits) do
     {answered, unanswered} = Enum.split_with(answers, fn {_provider, height} -> height end)
 
-    answered =
-      answered
-      |> Enum.filter(fn {_, height} -> takes_over?(trigger, height, delivered, limits) end)
-      |> Enum.sort_by(fn {_, height} -> beyond_replay?(height, delivered, limits) end)
+    ahead =
+      Enum.filter(answered, fn {_, height} -> ahead?(trigger, height, last_head, limits) end)
 
     unanswered =
-      if trigger == :quiet and (is_nil(delivered) or length(unanswered) == length(answers)),
+      if trigger == :quiet and (is_nil(last_head) or answered == []),
         do: unanswered,
         else: []
 
-    Enum.map(answered ++ unanswered, &elem(&1, 0))
+    Enum.map(ahead ++ unanswered, &elem(&1, 0))
   end
 
   @doc """
-  Whether a provider at `height` should take over a feed that last delivered `delivered`.
+  Whether a provider at `height` should take over a feed whose newest head is `last_head`.
 
   Any newer block will do for a quiet feed. A feed that still sends heads is replaced only by one
-  at least `max_lag` ahead, and only while the blocks between them can be replayed, because
-  otherwise the move would end a stream that works.
+  at least `max_lag` ahead. Neither moves when the blocks between them are too many to replay,
+  because the move would end the stream.
   """
-  @spec takes_over?(trigger(), non_neg_integer(), non_neg_integer() | nil, limits()) :: boolean()
-  def takes_over?(:quiet, height, delivered, _limits),
-    do: is_nil(delivered) or height > delivered
+  @spec ahead?(trigger(), non_neg_integer(), non_neg_integer() | nil, limits()) :: boolean()
+  def ahead?(:quiet, _height, nil, _limits), do: true
+  def ahead?(:behind, _height, nil, _limits), do: false
+  def ahead?(:behind, _height, _last_head, %{max_lag: nil}), do: false
 
-  def takes_over?(:behind, height, delivered, %{max_lag: max_lag} = limits)
-      when is_integer(delivered) and is_integer(max_lag),
-      do: height - delivered >= max_lag and not beyond_replay?(height, delivered, limits)
-
-  def takes_over?(:behind, _height, _delivered, _limits), do: false
-
-  defp beyond_replay?(height, delivered, %{replay: replay}),
-    do: is_integer(delivered) and height - delivered > replay
+  def ahead?(trigger, height, last_head, %{max_lag: max_lag, replay: replay}) do
+    lead = if trigger == :behind, do: max_lag, else: 1
+    (height - last_head) in lead..replay//1
+  end
 
   @doc """
   Subscribes the calling process to a provider's feed and returns the first head it sends. The
@@ -157,7 +152,6 @@ defmodule Lasso.Core.Streaming.HeadFeed do
       ) do
     key = {:newHeads}
     member = {self(), key, {channel.profile, channel.chain_id, provider_id, instance_id}}
-    generation = ConfigStore.route_generation()
     :ok = InstanceSubscriptionRegistry.register_consumer(instance_id, key)
 
     try do
@@ -166,12 +160,18 @@ defmodule Lasso.Core.Streaming.HeadFeed do
                instance_id,
                key,
                member,
-               generation,
+               ConfigStore.route_generation(),
                @subscribe_timeout_ms
              ),
            do: await_head(instance_id, System.monotonic_time(:millisecond) + timeout_ms)
     after
-      InstanceSubscriptionManager.release(instance_id, key, provider_id, generation)
+      InstanceSubscriptionManager.release(
+        instance_id,
+        key,
+        provider_id,
+        ConfigStore.route_generation()
+      )
+
       InstanceSubscriptionRegistry.unregister_consumer(instance_id, key)
     end
   end

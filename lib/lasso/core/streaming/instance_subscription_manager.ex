@@ -420,9 +420,6 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
       %{staleness_timer_ref: current_ref} when current_ref != timer_ref ->
         {:noreply, state}
 
-      %{marked_for_teardown_at: teardown_at} when not is_nil(teardown_at) ->
-        {:noreply, state}
-
       sub_info ->
         handle_stale_subscription(state, sub_key, sub_info)
     end

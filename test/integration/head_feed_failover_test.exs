@@ -29,6 +29,7 @@ defmodule Lasso.HeadFeedFailoverTest do
     assert_head(wire, subscription, 100)
 
     resumed = upstream_subscription(a)
+    Eventually.assert_eventually(fn -> is_nil(feed_check(chain)) end)
     set_head([a, b], 101)
     Fleet.notify(resumed, header(101))
     assert_head(wire, subscription, 101)
@@ -60,12 +61,7 @@ defmodule Lasso.HeadFeedFailoverTest do
     upstream_subscription(a)
     live = upstream_subscription(b)
     Fleet.notify(live, header(101))
-    pool = GenServer.whereis(UpstreamSubscriptionPool.via("public", chain))
-
-    Eventually.assert_eventually(fn ->
-      :sys.get_state(pool).keys[{:newHeads}].primary_provider_id == b.name
-    end)
-
+    assert_moved(chain, b)
     Fleet.notify(live, header(102))
     assert_head(wire, subscription, 102)
     Rpc.close!(wire)
@@ -101,34 +97,68 @@ defmodule Lasso.HeadFeedFailoverTest do
     Rpc.close!(wire)
   end
 
-  test "a feed that goes quiet as its resubscription completes is still checked", %{
-    chain: chain
-  } do
-    [a, b] = fleets(chain, ["a", "b"], head: 100)
+  test "a quiet feed is resubscribed without waiting for the check", %{chain: chain} do
+    [a, b] = fleets(chain, ["a", "b"], head: 100, timeout_ms: 1_000)
     {wire, subscription} = subscribe(chain)
     Fleet.notify(upstream_subscription(a), header(100))
     assert_head(wire, subscription, 100)
 
-    Fleet.script(a, "eth_subscribe", [{:hold, :resubscribe}], {:answer, "resubscribed"})
-    upstream_subscription(a)
-    Fleet.script(b, "eth_blockNumber", [{:hold, :answer}], {:answer, hex(100)})
-    pool = GenServer.whereis(UpstreamSubscriptionPool.via("public", chain))
-    stale = {:instance_subscription_invalidated, instance(chain, a), {:newHeads}}
-    send(pool, Tuple.insert_at(stale, 3, :subscription_stale))
-    :sys.get_state(pool)
-    :ok = Fleet.release(a, :resubscribe, {:answer, "resubscribed"})
-
-    Eventually.assert_eventually(fn ->
-      is_nil(:sys.get_state(pool).keys[{:newHeads}].resubscribe_pid)
-    end)
-
-    Fleet.release(b, :answer, {:answer, hex(101)})
     set_head([a, b], 101)
-    Fleet.notify(upstream_subscription(b), header(101))
+    upstream_subscription(b)
+    assert feed_check(chain)
+    resumed = upstream_subscription(a)
     assert_head(wire, subscription, 101)
+    Fleet.notify(resumed, header(102))
+    assert_head(wire, subscription, 102)
+    assert feed_check(chain)
+    Rpc.close!(wire)
+  end
+
+  test "a feed that recovers during its check keeps its provider", %{chain: chain} do
+    [a, b] = fleets(chain, ["a", "b"], head: 100, timeout_ms: 1_000)
+    {wire, subscription} = subscribe(chain)
+    Fleet.notify(upstream_subscription(a), header(100))
+    assert_head(wire, subscription, 100)
+
+    set_head([a, b], 101)
+    better = upstream_subscription(b)
+    Fleet.notify(upstream_subscription(a), header(101))
+    assert_head(wire, subscription, 101)
+    Eventually.assert_eventually(fn -> pool_entry(chain).last_head == 101 end)
+    Fleet.notify(better, header(102))
+    Eventually.assert_eventually(fn -> is_nil(feed_check(chain)) end)
+    assert pool_entry(chain).primary_provider_id == a.name
+    Rpc.close!(wire)
+  end
+
+  test "a move replays through the provider being left", %{chain: chain} do
+    [a, b] = fleets(chain, ["a", "b"], head: 100, ws_only: ["b"])
+    {wire, subscription} = subscribe(chain)
+    Fleet.notify(upstream_subscription(a), header(100))
+    assert_head(wire, subscription, 100)
+
+    set_head([a, b], 101)
+    live = upstream_subscription(b)
+    Fleet.notify(live, header(101))
+    assert_head(wire, subscription, 101)
+    assert_moved(chain, b)
+    Fleet.notify(live, header(102))
+    assert_head(wire, subscription, 102)
+    Rpc.close!(wire)
+  end
+
+  test "a subscription left idle by a check is dropped when it goes quiet", %{chain: chain} do
+    [a, b] = fleets(chain, ["a", "b"], head: 100, timeout_ms: 300)
+    {wire, subscription} = subscribe(chain)
+    Fleet.notify(upstream_subscription(a), header(100))
+    assert_head(wire, subscription, 100)
+
+    set_head([b], 101)
+    Fleet.notify(upstream_subscription(b), header(100))
+    Eventually.assert_eventually(fn -> is_nil(feed_check(chain)) end)
 
     Eventually.assert_eventually(fn ->
-      :sys.get_state(pool).keys[{:newHeads}].primary_provider_id == b.name
+      InstanceSubscriptionManager.get_status(instance(chain, b)).active_subscriptions == %{}
     end)
 
     Rpc.close!(wire)
@@ -216,7 +246,36 @@ defmodule Lasso.HeadFeedFailoverTest do
 
     test "keeps its provider when the blocks between can't be replayed", %{chain: chain} do
       assert_kept(chain, head: 1_100)
-      assert_kept(chain + 1, head: 106, ws_only: true)
+    end
+
+    test "keeps its provider when no provider has HTTP", %{chain: chain} do
+      chain
+      |> fleets(["a", "b"], lagging(head: 106, ws_only: ["a", "b"]))
+      |> assert_unreplayable(chain)
+    end
+
+    test "keeps its provider when HTTP doesn't serve the missed blocks", %{chain: chain} do
+      [a, b] = fleets(chain, ["a", "b"], lagging(head: 106))
+
+      for fleet <- [a, b],
+          do: Fleet.script(fleet, "eth_getBlockByNumber", [], {:error, -32_000, "not found"})
+
+      assert_unreplayable([a, b], chain)
+    end
+
+    test "moves when only its own provider can replay", %{chain: chain} do
+      [a, b] = fleets(chain, ["a", "b"], lagging(head: 106))
+      Fleet.script(b, "eth_getBlockByNumber", [], {:error, -32_000, "not found"})
+      {wire, subscription} = subscribe(chain)
+      source = upstream_subscription(a)
+      Fleet.notify(source, header(100))
+      assert_head(wire, subscription, 100)
+      put_lag(chain, a, 6)
+      Fleet.notify(source, header(101))
+      Fleet.notify(upstream_subscription(b), header(106))
+      for height <- 101..106, do: assert_head(wire, subscription, height)
+      assert_moved(chain, b)
+      Rpc.close!(wire)
     end
 
     test "keeps its provider when the other's feed is no further ahead", %{chain: chain} do
@@ -247,13 +306,11 @@ defmodule Lasso.HeadFeedFailoverTest do
       Fleet.notify(source, header(100))
       assert_head(wire, subscription, 100)
 
-      pool = GenServer.whereis(UpstreamSubscriptionPool.via("public", chain))
-
       Eventually.assert_eventually(
         fn ->
           Fleet.notify(source, header(100))
           Fleet.notify(live, header(106))
-          :sys.get_state(pool).keys[{:newHeads}].primary_provider_id == b.name
+          pool_entry(chain).primary_provider_id == b.name
         end,
         timeout: 20_000,
         interval: 200
@@ -277,13 +334,27 @@ defmodule Lasso.HeadFeedFailoverTest do
     put_lag(chain, a, 6)
     Fleet.notify(source, header(101))
     assert_head(wire, subscription, 101)
-    pool = GenServer.whereis(UpstreamSubscriptionPool.via("public", chain))
 
     Eventually.assert_eventually(fn ->
-      entry = :sys.get_state(pool).keys[{:newHeads}]
-      entry.lag_round > 0 and is_nil(entry.feed_check)
+      entry = pool_entry(chain)
+      entry.lag_checked_at && is_nil(entry.feed_check)
     end)
 
+    Fleet.notify(source, header(102))
+    assert_head(wire, subscription, 102)
+    Rpc.close!(wire)
+  end
+
+  defp assert_unreplayable([a, b], chain) do
+    {wire, subscription} = subscribe(chain)
+    source = upstream_subscription(a)
+    Fleet.notify(source, header(100))
+    assert_head(wire, subscription, 100)
+    put_lag(chain, a, 6)
+    Fleet.notify(source, header(101))
+    assert_head(wire, subscription, 101)
+    Fleet.notify(upstream_subscription(b), header(107))
+    Eventually.assert_eventually(fn -> is_nil(feed_check(chain)) end)
     Fleet.notify(source, header(102))
     assert_head(wire, subscription, 102)
     Rpc.close!(wire)
@@ -330,7 +401,7 @@ defmodule Lasso.HeadFeedFailoverTest do
     for {fleet, priority} <- Enum.with_index(fleets, 1) do
       config = %{
         id: fleet.name,
-        url: if(opts[:ws_only], do: nil, else: fleet.url),
+        url: unless(hd(String.split(fleet.name, "-")) in (opts[:ws_only] || []), do: fleet.url),
         ws_url: fleet.ws_url,
         priority: priority,
         subscribe_new_heads: true,
@@ -347,6 +418,19 @@ defmodule Lasso.HeadFeedFailoverTest do
     end
 
     fleets
+  end
+
+  defp pool_entry(chain) do
+    pool = GenServer.whereis(UpstreamSubscriptionPool.via("public", chain))
+    :sys.get_state(pool).keys[{:newHeads}]
+  end
+
+  defp feed_check(chain), do: pool_entry(chain).feed_check
+
+  defp assert_moved(chain, fleet) do
+    Eventually.assert_eventually(fn ->
+      pool_entry(chain).primary_provider_id == fleet.name
+    end)
   end
 
   defp set_head(fleets, height) do

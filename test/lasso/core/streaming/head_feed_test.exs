@@ -14,15 +14,15 @@ defmodule Lasso.Core.Streaming.HeadFeedTest do
       assert quiet([{"b", 100}, {"c", nil}, {"d", 98}], 100) == []
     end
 
-    test "put a height too far ahead to replay last" do
-      assert quiet([{"b", 9_000_000}, {"c", 101}], 100) == ["c", "b"]
+    test "leave out a height too far ahead to replay" do
+      assert quiet([{"b", 9_000_000}, {"c", 101}], 100) == ["c"]
     end
 
     test "are all of them when nobody answers" do
       assert quiet([{"b", nil}, {"c", nil}], 100) == ["b", "c"]
     end
 
-    test "start with those that answered when nothing has been delivered" do
+    test "start with those that answered when the feed never sent a head" do
       assert quiet([{"b", nil}, {"c", 100}], nil) == ["c", "b"]
     end
   end
@@ -39,6 +39,6 @@ defmodule Lasso.Core.Streaming.HeadFeedTest do
     end
   end
 
-  defp quiet(answers, delivered), do: HeadFeed.candidates(:quiet, answers, delivered, @limits)
-  defp behind(answers, delivered), do: HeadFeed.candidates(:behind, answers, delivered, @limits)
+  defp quiet(answers, last_head), do: HeadFeed.candidates(:quiet, answers, last_head, @limits)
+  defp behind(answers, last_head), do: HeadFeed.candidates(:behind, answers, last_head, @limits)
 end

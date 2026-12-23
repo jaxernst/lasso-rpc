@@ -87,13 +87,13 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     GenServer.cast(via(profile, chain_id, key), {:upstream_established, provider_id})
   end
 
-  @doc "The last block delivered to the stream's clients, or nil before the first."
-  @spec last_delivered_block(String.t(), pos_integer(), term()) :: non_neg_integer() | nil
-  def last_delivered_block(profile, chain_id, key) do
-    GenServer.call(via(profile, chain_id, key), :last_delivered_block, 1_000)
-  catch
-    :exit, _reason -> nil
-  end
+  @doc """
+  Moves the stream to a better provider while its current one still works. The current provider
+  isn't counted as failed, so it can replay the missed blocks and take the stream back.
+  """
+  @spec move(String.t(), pos_integer(), term(), String.t()) :: :ok
+  def move(profile, chain_id, key, provider_id),
+    do: GenServer.cast(via(profile, chain_id, key), {:move, provider_id})
 
   # GenServer callbacks
 
@@ -188,10 +188,6 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
   end
 
   @impl true
-  def handle_call(:last_delivered_block, _from, state),
-    do: {:reply, continuity_marker(state), state}
-
-  @impl true
   def handle_cast({:stream_ingress, token, message}, state) do
     Ingress.consume(token, fn -> handle_cast(message, state) end)
   end
@@ -265,6 +261,20 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
           provider_id: failed_id
         )
 
+        {:noreply, state}
+    end
+  end
+
+  # A move that arrives during a recovery waits for it to finish.
+  def handle_cast({:move, provider_id}, state) do
+    case state.failover_status do
+      :active ->
+        initiate_failover(state, nil, provider_id)
+
+      status when status in [:switching, :backfilling] ->
+        {:noreply, put_in(state.failover_context[:move_to], provider_id)}
+
+      :degraded ->
         {:noreply, state}
     end
   end
@@ -1169,7 +1179,10 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
           duration_ms
         )
 
-        {:noreply, final_state}
+        case state.failover_context do
+          %{move_to: next} when next != provider_id -> initiate_failover(final_state, nil, next)
+          _settled -> {:noreply, final_state}
+        end
 
       # Replay through the gap's top fills the missing heights by number, as replay through the
       # boundary does, without spending a recovery attempt.
