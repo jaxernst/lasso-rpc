@@ -42,23 +42,6 @@ defmodule Lasso.RPC.HeadRecoveryTest do
     assert HeadRecovery.read(@key, :recovery_hints_b).height == 100
   end
 
-  test "a node with its scan off shares no floor until the scan runs" do
-    worker(:a, fn key -> key == @key end, 10, false)
-    worker(:b)
-    :ets.insert(:recovery_floors_a, {@key, 100, hash(100), make_ref()})
-
-    Process.sleep(200)
-    assert HeadRecovery.read(@key, :recovery_hints_a) == nil
-    assert HeadRecovery.read(@key, :recovery_hints_b) == nil
-
-    stop_supervised!(:recovery_worker_a)
-    worker(:a)
-
-    eventually(fn ->
-      HeadRecovery.read(@key, :recovery_hints_b) == %{height: 100, hash: hash(100)}
-    end)
-  end
-
   test "periodic repair recovers an update missed while the receiver was unsubscribed" do
     worker(:a)
     b = worker(:b)
@@ -176,7 +159,7 @@ defmodule Lasso.RPC.HeadRecoveryTest do
     eventually(fn -> :ets.info(:recovery_hints_b, :size) == 200 end)
   end
 
-  defp worker(which, local? \\ fn key -> key == @key end, interval \\ 10, scan \\ true) do
+  defp worker(which, local? \\ fn key -> key == @key end, interval \\ 10) do
     {name, floors, hints} =
       case which do
         :a -> {:recovery_worker_a, :recovery_floors_a, :recovery_hints_a}
@@ -192,8 +175,7 @@ defmodule Lasso.RPC.HeadRecoveryTest do
          table: hints,
          pubsub: @pubsub,
          local?: local?,
-         interval_ms: interval,
-         scan: scan},
+         interval_ms: interval},
         id: name
       )
     )
