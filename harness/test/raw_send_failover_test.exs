@@ -107,6 +107,28 @@ defmodule Lasso.Test.Harness.RawSendFailoverTest do
       assert sends == []
       assert lookups == []
     end)
+
+    journey(2, fn tenant, [primary, spent] = fleets ->
+      spend_budgets!(tenant, fleets, [spent])
+      Fleet.script(primary, @send, [], {:error, -32_000, "internal server error"})
+
+      {body, sends, lookups} = submit(tenant, fleets)
+      refute body["error"]["data"]["reason"] == "upstream_request_budget_exhausted", inspect(body)
+      assert body["error"]["data"]["upstream_attempts"] == 1
+      assert_sends(sends, [primary.name])
+      assert_lookup(lookups, primary.name)
+    end)
+
+    journey(2, fn tenant, [spent, other] = fleets ->
+      spend_budgets!(tenant, fleets, [spent])
+      Fleet.script(other, @send, [], {:error, -32_000, "nonce too low"})
+
+      {body, sends, lookups} = submit(tenant, fleets)
+      assert %{"message" => "nonce too low", "data" => data} = body["error"], inspect(body)
+      assert data["next_action"] == @stop
+      assert_sends(sends, [other.name])
+      assert_lookup(lookups, other.name)
+    end)
   end
 
   test "a plaintext stop-list rejection in an HTTP 500 body stops at the first upstream" do
