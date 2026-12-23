@@ -9,11 +9,6 @@ defmodule Lasso.TwoProviderWsFailoverTest do
     assert_continuity(context)
   end
 
-  @tag quiet_primary: true
-  test "newHeads moves to the other provider when a connected one stops sending", context do
-    assert_continuity(context)
-  end
-
   @tag stalled_replacement: true
   test "independent HTTP backfill survives a replacement with unresponsive HTTP", context do
     assert_continuity(context)
@@ -107,15 +102,10 @@ defmodule Lasso.TwoProviderWsFailoverTest do
       )
     end
 
-    websocket =
-      if context[:quiet_primary],
-        do: %{subscribe_new_heads: true, new_heads_timeout_ms: 500},
-        else: %{subscribe_new_heads: true}
-
     assert :ok =
              ChainHelper.put_chain("public", chain, %{
                block_time_ms: 1_000,
-               websocket: websocket,
+               websocket: %{subscribe_new_heads: true},
                providers: []
              })
 
@@ -225,7 +215,7 @@ defmodule Lasso.TwoProviderWsFailoverTest do
         if context[:refused_replacement],
           do: Fleet.script(http, "eth_blockNumber", [{:hold, :replay_head}], {:answer, hex(102)})
 
-        unless context[:quiet_primary], do: Fleet.stop(a)
+        Fleet.stop(a)
 
         b_pid = b.pid
 

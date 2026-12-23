@@ -4,22 +4,39 @@ defmodule Lasso.Core.Streaming.HeadFeed do
 
   Silence alone doesn't show that a provider failed: the chain may have paused. So a feed that
   stops sending, or whose heads fall behind the chain's `Lasso.BlockSync.Round`, is compared
-  with the blocks the other providers report at that moment.
+  with the blocks the other providers report at that moment. A provider that answers ahead still
+  has to deliver a head that is ahead before the feed moves to it, since a provider can answer
+  requests while its feed is silent, or report a height it doesn't have.
 
   Each socket's `InstanceSubscriptionManager` marks it when its feed goes quiet and clears the
-  mark when a head arrives. A recently quiet provider is chosen after the others, because it
-  can answer requests correctly while its feed is still silent.
+  mark when a head arrives. A recently quiet provider is tried after the others.
   """
 
+  alias Lasso.Config.ConfigStore
+
+  alias Lasso.Core.Streaming.{
+    Ingress,
+    InstanceSubscriptionManager,
+    InstanceSubscriptionRegistry
+  }
+
   alias Lasso.Core.Support.GapFiller
+  alias Lasso.JSONRPC.Quantity
   alias Lasso.Providers.Catalog
   alias Lasso.RPC.Channel
 
   @table :lasso_instance_state
   @quiet_memory_ms 300_000
   @answer_timeout_ms 2_000
+  @subscribe_timeout_ms 4_000
 
-  @type answer :: {String.t(), non_neg_integer() | nil}
+  @type trigger :: :quiet | :behind
+
+  @typedoc """
+  `max_lag` is the most blocks a feed may fall behind, or nil when the chain's block time is
+  unknown. `replay` is the most blocks a move can replay.
+  """
+  @type limits :: %{max_lag: pos_integer() | nil, replay: pos_integer()}
 
   @doc "Records that a socket's feed went quiet."
   @spec mark_quiet(String.t()) :: :ok
@@ -57,7 +74,8 @@ defmodule Lasso.Core.Streaming.HeadFeed do
   end
 
   @doc "Asks each channel's provider for its latest block, in parallel, keeping their order."
-  @spec latest_blocks([Channel.t()], GapFiller.Plan.requester()) :: [answer()]
+  @spec latest_blocks([Channel.t()], GapFiller.Plan.requester()) ::
+          [{Channel.t(), non_neg_integer() | nil}]
   def latest_blocks(channels, requester) do
     channels
     |> Task.async_stream(
@@ -73,48 +91,114 @@ defmodule Lasso.Core.Streaming.HeadFeed do
       on_timeout: :kill_task
     )
     |> Enum.zip_with(channels, fn
-      {:ok, {:ok, height}}, channel -> {channel.provider_id, height}
-      _no_answer, channel -> {channel.provider_id, nil}
+      {:ok, {:ok, height}}, channel -> {channel, height}
+      _no_answer, channel -> {channel, nil}
     end)
   end
 
   @doc """
-  Chooses the provider that should take over the feed, or `:stay`. `delivered` is the last block
-  the feed delivered, and `max_lag` the most blocks a feed may fall behind, or nil when the
-  chain's block time is unknown.
+  The providers worth trying, in order, given the last block the feed `delivered`.
 
-  A quiet feed moves to the first provider ahead of it. It stays when providers answer but none
-  is ahead, because the chain has paused. When no provider answers, or nothing has been
-  delivered to compare with, silence is the only evidence and the feed moves to the next one. A
-  feed that still sends heads moves only when an answer confirms how far behind it is.
+  When providers answer a quiet feed and none is ahead, there are none, because the chain has
+  paused. When nobody answers, or nothing has been delivered to compare with, all are.
   """
-  @spec choose(:quiet | :behind, [answer()], non_neg_integer() | nil, pos_integer() | nil) ::
-          {:move, String.t()} | :stay
-  def choose(_trigger, [], _delivered, _max_lag), do: :stay
+  @spec candidates(
+          trigger(),
+          [{term(), non_neg_integer() | nil}],
+          non_neg_integer() | nil,
+          limits()
+        ) ::
+          [term()]
+  def candidates(trigger, answers, delivered, limits) do
+    {answered, unanswered} = Enum.split_with(answers, fn {_provider, height} -> height end)
 
-  def choose(:quiet, answers, delivered, max_lag) do
-    case current(answers, max_lag) do
-      [] -> move_to_first(answers)
-      current when is_nil(delivered) -> move_to_first(current)
-      current -> current |> ahead(delivered + 1) |> move_to_first()
+    answered =
+      answered
+      |> Enum.filter(fn {_, height} -> takes_over?(trigger, height, delivered, limits) end)
+      |> Enum.sort_by(fn {_, height} -> beyond_replay?(height, delivered, limits) end)
+
+    unanswered =
+      if trigger == :quiet and (is_nil(delivered) or length(unanswered) == length(answers)),
+        do: unanswered,
+        else: []
+
+    Enum.map(answered ++ unanswered, &elem(&1, 0))
+  end
+
+  @doc """
+  Whether a provider at `height` should take over a feed that last delivered `delivered`.
+
+  Any newer block will do for a quiet feed. A feed that still sends heads is replaced only by one
+  at least `max_lag` ahead, and only while the blocks between them can be replayed, because
+  otherwise the move would end a stream that works.
+  """
+  @spec takes_over?(trigger(), non_neg_integer(), non_neg_integer() | nil, limits()) :: boolean()
+  def takes_over?(:quiet, height, delivered, _limits),
+    do: is_nil(delivered) or height > delivered
+
+  def takes_over?(:behind, height, delivered, %{max_lag: max_lag} = limits)
+      when is_integer(delivered) and is_integer(max_lag),
+      do: height - delivered >= max_lag and not beyond_replay?(height, delivered, limits)
+
+  def takes_over?(:behind, _height, _delivered, _limits), do: false
+
+  defp beyond_replay?(height, delivered, %{replay: replay}),
+    do: is_integer(delivered) and height - delivered > replay
+
+  @doc """
+  Subscribes the calling process to a provider's feed and returns the first head it sends. The
+  subscription stays open after the release for the manager's grace period, so a stream that
+  moves there next takes it over.
+  """
+  @spec first_head(Channel.t(), pos_integer()) :: {:ok, non_neg_integer()} | {:error, term()}
+  def first_head(
+        %Channel{instance_id: instance_id, provider_id: provider_id} = channel,
+        timeout_ms
+      ) do
+    key = {:newHeads}
+    member = {self(), key, {channel.profile, channel.chain_id, provider_id, instance_id}}
+    generation = ConfigStore.route_generation()
+    :ok = InstanceSubscriptionRegistry.register_consumer(instance_id, key)
+
+    try do
+      with {:ok, _status} <-
+             InstanceSubscriptionManager.acquire(
+               instance_id,
+               key,
+               member,
+               generation,
+               @subscribe_timeout_ms
+             ),
+           do: await_head(instance_id, System.monotonic_time(:millisecond) + timeout_ms)
+    after
+      InstanceSubscriptionManager.release(instance_id, key, provider_id, generation)
+      InstanceSubscriptionRegistry.unregister_consumer(instance_id, key)
     end
   end
 
-  def choose(:behind, _answers, delivered, max_lag) when is_nil(delivered) or is_nil(max_lag),
-    do: :stay
+  defp await_head(instance_id, deadline_ms) do
+    receive do
+      {:stream_ingress, token, message} ->
+        with :ignored <- Ingress.consume(token, fn -> head(message, instance_id) end),
+             do: await_head(instance_id, deadline_ms)
 
-  def choose(:behind, answers, delivered, max_lag),
-    do: answers |> current(max_lag) |> ahead(delivered + max_lag) |> move_to_first()
-
-  # A provider that is itself too far behind the highest answer can't take over.
-  defp current(answers, max_lag) do
-    answered = Enum.reject(answers, fn {_provider, height} -> is_nil(height) end)
-    highest = answered |> Enum.map(&elem(&1, 1)) |> Enum.max(fn -> 0 end)
-    Enum.filter(answered, fn {_, height} -> is_nil(max_lag) or highest - height < max_lag end)
+      invalidated
+      when elem(invalidated, 0) == :instance_subscription_invalidated and
+             elem(invalidated, 1) == instance_id ->
+        {:error, elem(invalidated, 3)}
+    after
+      max(deadline_ms - System.monotonic_time(:millisecond), 0) -> {:error, :quiet}
+    end
   end
 
-  defp ahead(answers, height), do: Enum.filter(answers, &(elem(&1, 1) >= height))
+  defp head({:instance_subscription_event, instance_id, {:newHeads}, head, _at}, instance_id) do
+    with %{"number" => number} <- head,
+         {:ok, height} <- Quantity.decode(number) do
+      {:ok, height}
+    else
+      _invalid -> :ignored
+    end
+  end
 
-  defp move_to_first([{provider, _height} | _rest]), do: {:move, provider}
-  defp move_to_first([]), do: :stay
+  defp head(_message, _instance_id), do: :ignored
 end

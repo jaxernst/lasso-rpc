@@ -20,7 +20,6 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
   alias Lasso.Config.ConfigStore
   alias Lasso.Events.{Provider, Subscription}
   alias Lasso.JSONRPC.Error, as: JError
-
   alias Lasso.Providers.HeadEvidence
 
   alias Lasso.RPC.{
@@ -354,7 +353,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
           resubscribe_provider_id: nil,
           resubscribe_instance_id: nil,
           lag_round: 0,
-          feed_check_ref: nil
+          feed_check: nil
         }
 
         %{state | keys: Map.put(state.keys, pool_key, entry)}
@@ -847,7 +846,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
         establishment_attempt_instance_id: nil,
         establishment_attempt_exclusions: [],
         lag_round: 0,
-        feed_check_ref: nil
+        feed_check: nil
     }
 
     state = ensure_coordinator_monitored(state, pool_key)
@@ -1075,8 +1074,8 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
 
   def handle_info({{:feed_checked, pool_key, trigger}, ref, :process, _pid, reason}, state) do
     case state.keys[pool_key] do
-      %{feed_check_ref: ^ref, status: :active} = entry ->
-        state = put_in(state.keys[pool_key].feed_check_ref, nil)
+      %{feed_check: %{ref: ^ref}, status: :active} = entry ->
+        state = put_in(state.keys[pool_key].feed_check, nil)
         {:noreply, settle_feed_check(state, pool_key, entry.primary_provider_id, trigger, reason)}
 
       _superseded ->
@@ -1599,8 +1598,8 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
 
   # Internal helpers
 
-  # A head round measures a feed directly, because the feed's provider answers it with the
-  # newest head the feed delivered. Each round's lag is considered once.
+  # An observed provider answers a head round with the newest head this feed delivered, so the
+  # round's lag is the feed's. Each round is considered once.
   defp check_feed_lag(state, instance_id, {:newHeads}) do
     with {:ok, _snapshot, plan} <-
            Selection.capture(state.profile, state.chain_id, state.profile_admission),
@@ -1608,7 +1607,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
            BlockSyncRegistry.get_head_lags(plan.head_scope) do
       for {pool_key, %{status: :active, instance_id: ^instance_id} = entry} <- state.keys,
           entry.subscription_key == {:newHeads} and round > entry.lag_round,
-          is_nil(entry.feed_check_ref) and is_nil(entry.resubscribe_pid),
+          is_nil(entry.feed_check) and is_nil(entry.resubscribe_pid),
           reduce: state do
         acc ->
           acc = put_in(acc.keys[pool_key].lag_round, round)
@@ -1639,22 +1638,49 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
         monitor: [tag: {:feed_checked, pool_key, trigger}]
       )
 
-    put_in(state.keys[pool_key].feed_check_ref, ref)
+    put_in(state.keys[pool_key].feed_check, %{ref: ref, instance_id: entry.instance_id})
   end
 
-  defp decide_feed(_state, _pool_key, [], _trigger), do: :stay
+  # A feed can go quiet before the pool learns that its subscription was confirmed, so a check
+  # of the confirmed provider stands.
+  defp feed_check_on(%{feed_check: %{instance_id: instance_id} = check}, instance_id), do: check
+  defp feed_check_on(_entry, _instance_id), do: nil
 
   defp decide_feed(state, pool_key, channels, trigger) do
-    answers =
-      HeadFeed.latest_blocks(channels, fn scope, chain, method, params, opts ->
-        RequestPipeline.execute_owned(scope, chain, method, params, %{
-          opts
-          | profile_admission: state.profile_admission
-        })
-      end)
-
+    limits = %{max_lag: max_lag(state), replay: state.max_backfill_blocks}
     delivered = StreamCoordinator.last_delivered_block(state.profile, state.chain_id, pool_key)
-    HeadFeed.choose(trigger, answers, delivered, max_lag(state))
+
+    if channels != [] and (trigger == :quiet or replay_source?(state)) do
+      channels
+      |> HeadFeed.latest_blocks(&request_block(state, &1, &2, &3, &4, &5))
+      |> then(&HeadFeed.candidates(trigger, &1, delivered, limits))
+      |> Enum.find_value(:stay, fn channel ->
+        with {:ok, height} <- HeadFeed.first_head(channel, new_heads_timeout_ms(state)),
+             delivered =
+               StreamCoordinator.last_delivered_block(state.profile, state.chain_id, pool_key),
+             true <- HeadFeed.takes_over?(trigger, height, delivered, limits) do
+          {:move, channel.provider_id}
+        else
+          _not_ahead -> nil
+        end
+      end)
+    else
+      :stay
+    end
+  end
+
+  defp request_block(state, scope, chain_id, method, params, opts) do
+    opts = %{opts | profile_admission: state.profile_admission}
+    RequestPipeline.execute_owned(scope, chain_id, method, params, opts)
+  end
+
+  # Replay reads the missed blocks over HTTP.
+  defp replay_source?(state) do
+    Selection.select_channels(state.profile, state.chain_id, "eth_getBlockByNumber",
+      profile_admission: state.profile_admission,
+      transport: :http,
+      limit: 1
+    ) != []
   end
 
   # A quiet feed's subscription has ended, so staying means subscribing again. A feed that fell
@@ -1680,13 +1706,20 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
   # The blocks the chain produces in the time a feed may stay quiet, or nil when nobody states
   # the chain's block time.
   defp max_lag(state) do
-    with {:ok, %{block_time_ms: configured, websocket: %{new_heads_timeout_ms: timeout_ms}}} <-
+    with {:ok, %{block_time_ms: configured}} <-
            ConfigStore.get_chain(state.profile, state.chain_id),
          {source, block_time_ms} when source != :default <-
            HeadEvidence.block_time_ms(state.chain_id, configured) do
-      max(div(timeout_ms, block_time_ms), 1)
+      max(div(new_heads_timeout_ms(state), block_time_ms), 1)
     else
       _unknown -> nil
+    end
+  end
+
+  defp new_heads_timeout_ms(state) do
+    case ConfigStore.get_chain(state.profile, state.chain_id) do
+      {:ok, %{websocket: %{new_heads_timeout_ms: timeout_ms}}} -> timeout_ms
+      _withdrawn -> @establishment_timeout_ms
     end
   end
 
@@ -2111,7 +2144,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
         instance_id: new_instance_id,
         status: :active,
         lag_round: 0,
-        feed_check_ref: nil
+        feed_check: feed_check_on(entry, new_instance_id)
       })
       |> Map.merge(transition_fields)
 

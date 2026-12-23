@@ -3,47 +3,42 @@ defmodule Lasso.Core.Streaming.HeadFeedTest do
 
   alias Lasso.Core.Streaming.HeadFeed
 
-  describe "a quiet feed" do
-    test "moves to the first provider ahead of it" do
-      assert HeadFeed.choose(:quiet, [{"b", 100}, {"c", 103}, {"d", 104}], 100, 5) ==
-               {:move, "c"}
+  @limits %{max_lag: 5, replay: 50}
+
+  describe "candidates for a quiet feed" do
+    test "are the providers ahead of it, in order" do
+      assert quiet([{"b", 100}, {"c", 103}, {"d", 101}], 100) == ["c", "d"]
     end
 
-    test "stays when providers answer and none is ahead" do
-      assert HeadFeed.choose(:quiet, [{"b", 100}, {"c", nil}, {"d", 98}], 100, 5) == :stay
+    test "are none when providers answer and none is ahead" do
+      assert quiet([{"b", 100}, {"c", nil}, {"d", 98}], 100) == []
     end
 
-    test "skips a provider that is itself too far behind" do
-      assert HeadFeed.choose(:quiet, [{"b", 101}, {"c", 150}], 100, 5) == {:move, "c"}
+    test "put a height too far ahead to replay last" do
+      assert quiet([{"b", 9_000_000}, {"c", 101}], 100) == ["c", "b"]
     end
 
-    test "moves on when nobody answers" do
-      assert HeadFeed.choose(:quiet, [{"b", nil}, {"c", nil}], 100, 5) == {:move, "b"}
+    test "are all of them when nobody answers" do
+      assert quiet([{"b", nil}, {"c", nil}], 100) == ["b", "c"]
     end
 
-    test "prefers a provider that answered when it has delivered nothing" do
-      assert HeadFeed.choose(:quiet, [{"b", nil}, {"c", 100}], nil, 5) == {:move, "c"}
-    end
-
-    test "compares heights without a known block time" do
-      assert HeadFeed.choose(:quiet, [{"b", 101}, {"c", 150}], 100, nil) == {:move, "b"}
-    end
-
-    test "stays when there is no other provider" do
-      assert HeadFeed.choose(:quiet, [], 100, 5) == :stay
+    test "start with those that answered when nothing has been delivered" do
+      assert quiet([{"b", nil}, {"c", 100}], nil) == ["c", "b"]
     end
   end
 
-  describe "a feed that fell behind" do
-    test "moves only to a provider that far ahead" do
-      assert HeadFeed.choose(:behind, [{"b", 104}, {"c", 105}], 100, 5) == {:move, "c"}
-      assert HeadFeed.choose(:behind, [{"b", 104}, {"c", 104}], 100, 5) == :stay
+  describe "candidates for a feed that fell behind" do
+    test "are at least the allowed lag ahead and within replay" do
+      assert behind([{"b", 104}, {"c", 105}, {"d", 150}, {"e", 151}], 100) == ["c", "d"]
     end
 
-    test "stays without a comparison" do
-      assert HeadFeed.choose(:behind, [{"b", nil}], 100, 5) == :stay
-      assert HeadFeed.choose(:behind, [{"b", 150}], nil, 5) == :stay
-      assert HeadFeed.choose(:behind, [{"b", 150}], 100, nil) == :stay
+    test "are none without a comparison" do
+      assert behind([{"b", nil}], 100) == []
+      assert behind([{"b", 120}], nil) == []
+      assert HeadFeed.candidates(:behind, [{"b", 120}], 100, %{@limits | max_lag: nil}) == []
     end
   end
+
+  defp quiet(answers, delivered), do: HeadFeed.candidates(:quiet, answers, delivered, @limits)
+  defp behind(answers, delivered), do: HeadFeed.candidates(:behind, answers, delivered, @limits)
 end

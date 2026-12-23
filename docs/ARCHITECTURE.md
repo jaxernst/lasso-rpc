@@ -749,17 +749,22 @@ A connected provider can stop sending heads, or keep sending old ones. `new_head
 bounds both. `Lasso.Core.Streaming.HeadFeed` decides what happens next:
 
 - **Quiet for the timeout.** Lasso asks the stream's other WebSocket providers for
-  `eth_blockNumber` in parallel, for at most 2 seconds. The stream moves to the first one ahead
-  of its last delivered block, in priority order, skipping any that is itself the timeout behind
-  the highest answer. If providers answer and none is ahead, the chain has paused, so the stream
-  resubscribes on its provider. If nobody answers, or no head was ever delivered, it moves to
-  the next provider.
-- **Behind by the timeout's worth of blocks.** The head round's lag starts the same question.
-  The stream moves only to a provider whose answer is at least that far ahead of it. This needs
-  two providers with background observation, and a block time from the profile or from Lasso.
+  `eth_blockNumber` in parallel, for at most 2 seconds. If providers answer and none is ahead of
+  the last delivered block, the chain has paused, so the stream resubscribes on its provider.
+  Otherwise Lasso tries the providers that are ahead, in priority order. If nobody answers, or
+  no head was ever delivered, it tries all of them.
+- **Behind by the timeout's worth of blocks.** The head round's lag starts the same question,
+  while the stream keeps its feed. Only providers at least that far ahead are tried, and only
+  when the blocks between them can be replayed over HTTP. This needs two providers with
+  background observation, and a block time from the profile or from Lasso.
 
-Providers with an open circuit or resting for a rate limit are neither asked nor chosen. A
-provider whose feed went quiet in the last five minutes is chosen after the others until it
+Trying a provider means subscribing to its feed beside the stream. The stream moves only once
+that feed delivers a head that is ahead, so a provider that refuses the subscription, stays
+silent or reports a height it doesn't have leaves the stream where it was. Each try lasts at
+most the timeout.
+
+Providers with an open circuit or resting for a rate limit are neither asked nor tried. A
+provider whose feed went quiet in the last five minutes is tried after the others until it
 sends a head. A subscription pinned to one provider stays on it, and a stream doesn't return to
 its earlier provider when that one recovers. `logs` subscriptions have no quiet check.
 
