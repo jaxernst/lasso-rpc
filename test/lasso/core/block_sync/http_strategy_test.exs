@@ -107,7 +107,9 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategyTest do
     HttpStrategy.stop(state)
   end
 
-  test "only a dispatched poll reports its completion", %{instance_id: instance_id} do
+  test "only a dispatched poll reports its completion, with the error's category", %{
+    instance_id: instance_id
+  } do
     test_pid = self()
     handler = "poll-completed-#{instance_id}"
 
@@ -123,16 +125,23 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategyTest do
 
     on_exit(fn -> :telemetry.detach(handler) end)
 
-    outcomes = [
-      fn -> {:error, :local_refusal} end,
+    dispatched = fn result ->
       fn ->
         %HttpStrategy.PollOutcome{
-          result: {:ok, 7},
+          result: result,
           completed_at_us: System.monotonic_time(:microsecond),
           observed_at_ms: System.system_time(:millisecond),
           dispatched: true
         }
       end
+    end
+
+    # A refused dial and a deadline spent before dispatch reach no upstream.
+    outcomes = [
+      fn -> {:error, :local_refusal} end,
+      fn -> {:error, :deadline_exhausted} end,
+      dispatched.({:ok, 7}),
+      dispatched.({:error, Lasso.JSONRPC.Error.new(-32_005, "Rate limit", category: :rate_limit)})
     ]
 
     runner = fn _plan ->
@@ -172,6 +181,10 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategyTest do
                     }}
 
     assert duration_ms >= 0
+
+    assert_receive {:poll_completed, _,
+                    %{instance_id: ^instance_id, outcome: :error, error_category: :rate_limit}}
+
     refute_received {:poll_completed, _, _}
     HttpStrategy.stop(state)
   end
