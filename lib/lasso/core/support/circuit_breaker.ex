@@ -464,11 +464,11 @@ defmodule Lasso.Core.Support.CircuitBreaker do
   end
 
   @doc """
-  Manually opens the circuit breaker.
+  Manually opens the circuit breaker, for its recovery timeout or for `recovery_ms`.
   """
-  @spec open(breaker_id()) :: :ok
-  def open(breaker_id) do
-    GenServer.cast(via_name(breaker_id), :open)
+  @spec open(breaker_id(), pos_integer() | nil) :: :ok
+  def open(breaker_id, recovery_ms \\ nil) do
+    GenServer.cast(via_name(breaker_id), {:open, recovery_ms})
   end
 
   @doc """
@@ -796,9 +796,9 @@ defmodule Lasso.Core.Support.CircuitBreaker do
   end
 
   @impl true
-  def handle_cast(:open, state) do
+  def handle_cast({:open, recovery_ms}, state) do
     cancel_recovery_timer(state.recovery_timer_ref)
-    delay = state.recovery_timeout
+    delay = recovery_ms || state.recovery_timeout
     delay_with_jitter = add_jitter(delay)
     new_gen = state.recovery_timer_gen + 1
     now = System.monotonic_time(:millisecond)

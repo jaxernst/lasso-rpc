@@ -3,7 +3,9 @@ defmodule Lasso.RPC.RequestRunner do
   require Logger
   require LassoCore.Ending
 
+  alias Lasso.Config.MethodPolicy
   alias Lasso.JSONRPC.Error, as: JError
+  alias Lasso.Providers.ProbeCoordinator
 
   alias Lasso.RPC.{
     Channel,
@@ -72,7 +74,8 @@ defmodule Lasso.RPC.RequestRunner do
       recovery: nil,
       evidence: nil,
       held_logs: nil,
-      bypass?: false
+      bypass?: false,
+      hung: []
     }
 
     result = step(state, {:start, %{}, [], %{}})
@@ -385,6 +388,7 @@ defmodule Lasso.RPC.RequestRunner do
       true ->
         {attempt, translation} = failure(walk, observed, report.details)
         refused? = history_refusal?(walk.ctx, observed, report.details)
+        state = note_hang(state, observed)
 
         {state, evidence} =
           if match?(Ending.deadline(dispatch_certainty: :not_dispatched), observed.ending) do
@@ -412,6 +416,8 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp accepted(%{walk: walk} = state, id, route, observed, report) do
+    for {chain_id, id, read} <- state.hung, id != walk.channel.instance_id,
+        do: ProbeCoordinator.probe_read(chain_id, id, read)
     state = record(state, observed, %{outcome: :success, category: nil, code: nil})
     state = %{state | attempts: Map.put(state.attempts, id, walk.attempt)}
 
@@ -739,6 +745,16 @@ defmodule Lasso.RPC.RequestRunner do
       exhaustion_category:
         if(Map.has_key?(translation, :range_cap), do: :log_range_limit, else: category)
     })
+  end
+
+  defp note_hang(%{walk: %{ctx: ctx, channel: channel}} = state, observed) do
+    if match?(Ending.deadline(dispatch_certainty: :dispatched), observed.ending) and
+         channel.transport == :http and RequestContext.execution_safety(ctx) == :replay_safe do
+      read = {ctx.method, ctx.params, MethodPolicy.timeout_for(ctx.method)}
+      %{state | hung: [{channel.chain_id, channel.instance_id, read} | state.hung]}
+    else
+      state
+    end
   end
 
   defp record(%{walk: walk} = state, observed, attempt),

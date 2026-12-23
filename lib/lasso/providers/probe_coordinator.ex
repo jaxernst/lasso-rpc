@@ -22,6 +22,9 @@ defmodule Lasso.Providers.ProbeCoordinator do
     interval, at least 2s and at most 60s; a scheduled probe or a failure starts no such wait
   - Two consecutive probe timeouts open the instance's HTTP circuit; probes never
     close a circuit or count toward its probation
+  - An instance that timed out on a read another instance answered is probed with that read,
+    replayed with its method's timeout, until the replay answers. Two replay timeouts in a row
+    hold its HTTP circuit open, and only a replay's answer closes it
   - A probe refused locally before it is sent stays due
 
   ## ETS Write Partitioning
@@ -53,6 +56,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
   @jitter_percent 0.2
   @probe_timeouts_to_open 2
   @max_due_spacing_ms 60_000
+  @read_hold_ms 60_000
 
   @type instance_state :: %{
           instance_id: String.t(),
@@ -63,7 +67,8 @@ defmodule Lasso.Providers.ProbeCoordinator do
           cached_at: integer() | nil,
           probe_ref: reference() | nil,
           probe_timeouts: non_neg_integer(),
-          due_sent_monotonic: integer() | nil
+          due_sent_monotonic: integer() | nil,
+          read: {String.t(), term(), pos_integer()} | nil
         }
 
   defstruct [
@@ -110,6 +115,10 @@ defmodule Lasso.Providers.ProbeCoordinator do
   def probe_identity_soon(chain_id, instance_id),
     do: GenServer.cast(via_name(chain_id), {:probe_identity_soon, instance_id})
 
+  @doc "As `probe_soon/2`, probing with `{method, params, timeout_ms}` until it answers."
+  def probe_read(chain_id, instance_id, read),
+    do: GenServer.cast(via_name(chain_id), {:probe_read, instance_id, read})
+
   @impl true
   def init(chain_id) do
     state = %__MODULE__{chain_id: chain_id, last_reload_at: System.monotonic_time(:millisecond)}
@@ -133,6 +142,12 @@ defmodule Lasso.Providers.ProbeCoordinator do
   def handle_cast({:probe_soon, instance_id}, state) do
     due = if instance_id in state.due, do: state.due, else: state.due ++ [instance_id]
     {:noreply, %{state | due: due}}
+  end
+
+  def handle_cast({:probe_read, instance_id, read}, state) do
+    set = fn inst -> if inst.probe_ref, do: inst, else: %{inst | read: inst.read || read} end
+    instances = Map.replace_lazy(state.instances, instance_id, set)
+    handle_cast({:probe_soon, instance_id}, %{state | instances: instances})
   end
 
   def handle_cast({:probe_identity_soon, instance_id}, state) do
@@ -196,6 +211,9 @@ defmodule Lasso.Providers.ProbeCoordinator do
             {:auth_failed, _status} ->
               %{inst | current_backoff_ms: @auth_backoff_ms}
 
+            {:failure, _reason} when inst.read != nil ->
+              inst
+
             {:failure, _reason} ->
               new_failures = inst.consecutive_failures + 1
               backoff = compute_backoff(new_failures)
@@ -206,19 +224,24 @@ defmodule Lasso.Providers.ProbeCoordinator do
           updated
           | probe_ref: nil,
             probe_timeouts: probe_timeouts(inst, result),
-            due_sent_monotonic: due_wait_from(inst, result)
+            due_sent_monotonic: due_wait_from(inst, result),
+            read: if(timeout?(result) or result == :refused, do: inst.read)
         }
 
         # The breaker's own state, not the routing view: a restarted breaker reads as half-open
-        # to routing while it stays open with its recovery deadline.
-        if updated.probe_timeouts >= @probe_timeouts_to_open and timeout?(result) and
-             not match?({:ok, %{state: :open}}, Snapshot.lookup({instance_id, :http})),
-           do: CircuitBreaker.open({instance_id, :http})
+        # to routing while it stays open with its recovery deadline. A replayed read's timeouts
+        # renew the hold instead, so nothing but its answer ends it.
+        breaker = {instance_id, :http}
+        open? = match?({:ok, %{state: :open}}, Snapshot.lookup(breaker))
+        streak? = updated.probe_timeouts >= @probe_timeouts_to_open and timeout?(result)
+        if inst.read && result == :success && open?, do: CircuitBreaker.close(breaker)
+        if streak? and (inst.read || not open?), do: CircuitBreaker.open(breaker, inst.read && @read_hold_ms)
 
         state =
           state
           |> Map.put(:instances, Map.put(state.instances, instance_id, updated))
           |> requeue_refused(instance_id, result)
+          |> Map.update!(:due, &if(updated.read, do: List.delete(&1, instance_id) ++ [instance_id], else: &1))
           |> maybe_clear_restart_count(result)
 
         {:noreply, state}
@@ -280,7 +303,8 @@ defmodule Lasso.Providers.ProbeCoordinator do
               cached_at: nil,
               probe_ref: nil,
               probe_timeouts: 0,
-              due_sent_monotonic: nil
+              due_sent_monotonic: nil,
+              read: nil
             }
 
         {id, inst_state}
@@ -456,7 +480,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
 
         task =
           Task.Supervisor.async_nolink(Lasso.TaskSupervisor, fn ->
-            do_http_probe(instance_id, url, chain_id, headers, observation)
+            do_http_probe(instance_id, url, chain_id, headers, observation, inst.read)
           end)
 
         mark_probe_attempt(state, instance_id, %{inst | probe_ref: task.ref}, now)
@@ -479,9 +503,9 @@ defmodule Lasso.Providers.ProbeCoordinator do
     %{state | instances: Map.put(state.instances, instance_id, updated_inst)}
   end
 
-  defp do_http_probe(instance_id, url, chain_id, headers, observation) do
-    body =
-      Jason.encode!(%{"jsonrpc" => "2.0", "method" => "eth_chainId", "params" => [], "id" => 1})
+  defp do_http_probe(instance_id, url, chain_id, headers, observation, read) do
+    {method, params, timeout_ms} = read || {"eth_chainId", [], @default_timeout_ms}
+    body = Jason.encode!(%{"jsonrpc" => "2.0", "method" => method, "params" => params, "id" => 1})
 
     request = Finch.build(:post, url, headers, body)
 
@@ -490,7 +514,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
         BoundedHTTP.bounded_request(
           request,
           [
-            receive_timeout: @default_timeout_ms,
+            receive_timeout: timeout_ms,
             upstream_instance_id: instance_id,
             request_budget:
               case Catalog.get_instance(instance_id) do
@@ -498,7 +522,10 @@ defmodule Lasso.Providers.ProbeCoordinator do
                 _ -> nil
               end
           ],
-          &handle_probe_response_with_cooldown(&1, instance_id, chain_id, observation)
+          &if(read,
+            do: {instance_id, read_result(&1)},
+            else: handle_probe_response_with_cooldown(&1, instance_id, chain_id, observation)
+          )
         )
       end)
 
@@ -510,6 +537,9 @@ defmodule Lasso.Providers.ProbeCoordinator do
       {:error, _refused} -> {instance_id, :refused}
     end
   end
+
+  defp read_result({:ok, %{status: status}}) when status in 200..299, do: :success
+  defp read_result(response), do: {:failure, elem(response, 1)}
 
   defp handle_probe_response_with_cooldown(response, instance_id, chain_id, observation) do
     result = handle_http_probe_response(response, instance_id, chain_id, observation)
