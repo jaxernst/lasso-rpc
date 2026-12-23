@@ -4,10 +4,12 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
   the runner, the candidate cursor, the request budget and the dispatch capacity gate, over the
   fleets `Lasso.Test.HedgeFleet` draws for the Engine search, with each breaker cooldown.
 
-  Each candidate becomes a mock provider that replies after the candidate's delay, with its head
-  planted in the block registry and given to its head probe, or with a head probe that fails
-  when its head is unknown. A block reaches a provider at one moment: the registry moves its
-  head, and from then on its probe and its calls see the block. An open circuit becomes a
+  Each candidate becomes a mock provider that replies after the candidate's delay, with errors
+  as the HTTP transport makes them of a JSON-RPC error body. Its head is planted in the block
+  registry as observed 100 ms before the read and given to its head probe, or its head probe
+  fails when its head is unknown. A head that moves during the read moves at one moment: the
+  registry takes the new head, and from then on its probe and its calls see it. Each read starts
+  with every provider's HTTP channel open, as on a running node. An open circuit becomes a
   breaker opened before the read, with the time it clears as the breaker's recovery, so it
   half-opens during the read. Breakers share one recovery, so a read opens either the first
   circuit that clears or every one that stays open, and any other refusal becomes dispatch
@@ -155,6 +157,10 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
     runs = inspect(%{serial: serial, hedged: hedged, simulated: simulated}, limit: :infinity)
 
     assert serial.answered == 3, runs
+    assert Enum.map(serial.calls, &elem(&1, 0)) == [0, 3], runs
+    assert Enum.map(serial.denied, &elem(&1, 0)) == [2], runs
+    assert [0, 1 | _later] = Enum.map(hedged.calls, &elem(&1, 0)), runs
+    assert Enum.any?(hedged.denied, &match?({2, _at}, &1)), runs
     assert hedged.answered == serial.answered, runs
   end
 

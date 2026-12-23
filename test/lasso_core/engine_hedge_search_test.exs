@@ -81,13 +81,41 @@ defmodule LassoCore.EngineHedgeSearchTest do
     serial = EngineSimulation.run(@serial, @deadline, fleet, HedgeFleet.walk())
     assert HedgeFleet.served(fleet, serial) == {:answer, 3}, inspect(serial.log, limit: :infinity)
     assert Enum.map(serial.sends, &elem(&1, 1)) == [0, 3]
+    assert {769, {:refused, 2}} in serial.log
 
     for policy <- [@within_cap, @spare] do
       hedged = EngineSimulation.run(policy, @deadline, fleet, HedgeFleet.walk(hedge_after: 200))
       log = inspect(hedged.log, limit: :infinity)
+      assert [{_primary, 0}, {_hedge, 1} | _] = hedged.sends
+      assert {769, {:refused, 2}} in hedged.log, log
       assert HedgeFleet.served(fleet, hedged) == {:answer, 3}, log
     end
   end
+
+  # Two upstreams serve both transports; the first hangs on each. The serial walk's retry after
+  # the first send's cut-off takes the hung upstream's other transport and the deadline ends
+  # the read. The hedge waits rather than race the hung instance, and the retry's own hedge
+  # point sends to the second upstream.
+  test "a hedged read reaches the second upstream when the first hangs on both transports" do
+    hang = fn route ->
+      %{HedgeFleet.turn(route, {:ok, route}, 0, :open) | kind: :hang, result: :hang, instance: 0}
+    end
+
+    answer = fn route -> %{HedgeFleet.turn(route, {:ok, route}, 2, :open) | instance: 1} end
+    fleet = [hang.(0), hang.(1), answer.(2), answer.(3)]
+
+    serial = EngineSimulation.run(@serial, @deadline, fleet, HedgeFleet.walk())
+    assert HedgeFleet.served(fleet, serial) == :error
+    assert [{0, 0}, {1_200, 1}] = sent(serial)
+
+    hedged =
+      EngineSimulation.run(@within_cap, @deadline, fleet, HedgeFleet.walk(hedge_after: 200))
+
+    assert HedgeFleet.served(fleet, hedged) == {:answer, 2}, inspect(hedged.log, limit: :infinity)
+    assert [{0, 0}, {1_200, 1}, {1_400, 2}] = sent(hedged)
+  end
+
+  defp sent(run), do: for({at, {:sent, _id, route}} <- run.log, do: {at, route})
 
   defp search(seed, cooldown) do
     %{fleet: fleet, hedge_after: hedge_after, spare?: spare?} = HedgeFleet.draw(seed, cooldown)

@@ -8,6 +8,8 @@ defmodule Lasso.Test.HedgeFleet do
   reverts, returns a definitive error or gets the block during the read, after a random delay,
   with its head known as reached, one block short, two blocks short or not at all. Only a head
   two short counts as below the block, since the runner credits an observation with a block.
+  Any other candidate's head may move during the read without changing its reply: an unknown
+  head to the block or two short of it, and a head short of the block to the block.
   A candidate's circuit may be open, a send-time refusal may clear during the read, or its
   quota may refuse it, and two candidates may share an upstream instance. With the `:short`
   cooldown an open circuit clears during the read; with `:default` it stays open.
@@ -50,11 +52,12 @@ defmodule Lasso.Test.HedgeFleet do
   end
 
   @doc """
-  A steer that reaches a refusal beside a hung hedge. The first candidate has no known head and
-  finds the block missing at 769 ms; the others start below the block, so the hedge goes to the
-  second, which hangs. The block reaches the third and fourth at 102 ms. The third is refused
-  until 938 ms and reverts 750 ms after it is sent. The missing block steers the serial walk past
-  the second to the third, which it drops as refused, and the fourth answers at 984 ms.
+  A steer that reaches a refusal beside a hung hedge. The first two candidates have no known
+  head, so the hedge goes to the second, which hangs. Its head is seen two blocks short at
+  300 ms, and the first finds the block missing at 769 ms. The block reaches the third and
+  fourth at 102 ms. The third is refused until 938 ms and reverts 750 ms after it is sent. The
+  missing block steers the serial walk past the second to the third, which it drops as refused,
+  and the fourth answers at 984 ms.
   """
   def steer_to_refusal do
     blocked = {:blocked_until, 938, {:route, :walk_on}}
@@ -62,7 +65,8 @@ defmodule Lasso.Test.HedgeFleet do
 
     [
       turn(0, missing(0), 769, :open),
-      %{turn(1, {:ok, 1}, 0, :open) | kind: :hang, result: :hang, head: @height - 1},
+      %{turn(1, {:ok, 1}, 0, :open) | kind: :hang, result: :hang}
+      |> Map.put(:catchup, {300, @height - 2, :hang}),
       %{turn(2, revert, 750, blocked) | kind: :revert, head: @height - 1}
       |> Map.put(:catchup, {102, @height, revert}),
       %{turn(3, missing(3), 215, :open) | kind: :catchup, head: @height - 1}
@@ -175,12 +179,31 @@ defmodule Lasso.Test.HedgeFleet do
     upstream =
       if kind == :catchup,
         do: Map.put(%{upstream | head: @height - :rand.uniform(2)}, :catchup, catchup(route)),
-        else: upstream
+        else: moves(upstream)
 
     gate(upstream, pick(@gates), cooldown)
   end
 
   defp catchup(route), do: {:rand.uniform(1_200), @height, {:ok, route}}
+
+  # A head seen to move during the read without changing the reply: an unknown head may turn
+  # out two blocks short, and a head short of the block may reach it.
+  defp moves(%{kind: :missing} = upstream), do: upstream
+
+  defp moves(%{head: head, result: result} = upstream) do
+    case {:rand.uniform(5), head} do
+      {1, nil} ->
+        Map.put(upstream, :catchup, {:rand.uniform(1_200), seen(), result})
+
+      {1, head} when head < @height ->
+        Map.put(upstream, :catchup, {:rand.uniform(1_200), @height, result})
+
+      _no_move ->
+        upstream
+    end
+  end
+
+  defp seen, do: Enum.random([@height - 2, @height])
 
   defp gate(upstream, :open, _cooldown), do: upstream
 
