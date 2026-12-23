@@ -28,7 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- For every method and profile, an upstream reply that spells an envelope member another way, such as `Result` for `result`, is an invalid upstream response, as a repeated member already was. Case-insensitive clients would read it as that member, so Lasso tries another upstream.
+- For every method and profile, an upstream reply that spells an envelope member another way, such as `Result` for `result`, is an invalid upstream response, as a repeated member already was. Case-insensitive clients would read it as that member.
 - `lasso_provider_head_observed` is 1 while the provider has a fresh head observation on any transport. It used to be 1 only while a head lag sample existed, so the live peer of an upstream that stopped answering read 0 alongside it, and a profile with one upstream always read 0. A rule on `lasso_provider_head_observed == 0` now fires only for the provider whose own observation went stale.
 - With `head_policy` on and `block_time_ms` unset on a chain Lasso ships, the floor lifetime now follows the shipped block time: on Arbitrum One it goes from 14 s to 2.25 s. Set `block_time_ms` to choose the lifetime yourself.
 - `ChainRegistry` block times now match the shipped profile, so BNB Smart Chain reads 450 instead of 3000 and Tempo 540 instead of 500. Registry chains Lasso does not ship keep their values, which never affect routing.

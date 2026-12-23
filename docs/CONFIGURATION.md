@@ -91,9 +91,9 @@ contradicts the answer, Lasso rejects that answer and tries another eligible ups
 every answer is rejected, the client gets a retryable `-32000` error,
 `Upstream logs contradict block evidence`.
 
-The evidence reads are extra calls that count against your own provider plans: usually a header
-and the block's receipts for each block Lasso doesn't already hold, and up to twice that when
-the first source fails. They go to any provider the profile lets serve `eth_getBlockByNumber`,
+Evidence reads count against your provider plans. An uncached block usually costs one header
+read and, if needed, one receipts read. A failed fetch can try a second source. Confirming a
+block hash or rechecking evidence can add calls. The reads go to any provider the profile lets serve `eth_getBlockByNumber`,
 `eth_getBlockByHash` and `eth_getBlockReceipts`, also one it never asks for logs, but never to a
 provider with a `request_budget`.
 
