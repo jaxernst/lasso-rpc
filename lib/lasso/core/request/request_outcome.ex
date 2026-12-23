@@ -52,15 +52,16 @@ defmodule Lasso.RPC.RequestOutcome do
   @doc """
   Records the `verify_logs` level a served `eth_getLogs` answer was checked at and what block
   evidence established for it, from the request's finding, with the checked block hashes as hex.
-  An answer no check reached has no finding, which reads as unverified.
+  A request no check started has no level and no finding, so its Outcome is as without the check.
   """
   @spec put_log_evidence(
           Outcome.t(),
           :ok | :error,
           LassoCore.LogEvidence.finding() | nil,
-          String.t()
+          String.t() | nil
         ) :: Outcome.t()
-  def put_log_evidence(%{method: "eth_getLogs"} = outcome, status, finding, verify_logs) do
+  def put_log_evidence(%{method: "eth_getLogs"} = outcome, status, finding, verify_logs)
+      when is_binary(verify_logs) do
     outcome = Map.put(outcome, :verify_logs, verify_logs)
 
     case {status, finding} do

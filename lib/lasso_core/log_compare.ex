@@ -116,11 +116,21 @@ defmodule LassoCore.LogCompare do
       hash_a != hash_b or hash_a == :unreadable -> :unread
       digest_a == :unreadable or digest_b == :unreadable -> :unread
       time_a == :unreadable or time_b == :unreadable -> :unread
-      is_integer(time_a) and is_integer(time_b) and time_a != time_b -> :content
+      not same_time?(time_a, time_b) -> :content
       count_a == count_b and digest_a == digest_b -> :same
       true -> :content
     end
   end
+
+  @doc """
+  Whether two `blockTimestamp` values are the same time: equal, one side missing, or one exactly
+  1,000 times the other, the same time in milliseconds.
+  """
+  @spec same_time?(timestamp(), timestamp()) :: boolean()
+  def same_time?(time_a, time_b) when is_integer(time_a) and is_integer(time_b),
+    do: time_a == time_b or time_a == time_b * 1_000 or time_b == time_a * 1_000
+
+  def same_time?(_time_a, _time_b), do: true
 
   defp cut_short(differences, indexed_a, indexed_b) do
     cond do

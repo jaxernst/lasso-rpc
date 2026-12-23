@@ -151,8 +151,6 @@ defmodule Lasso.RPC.Response.Success do
 
   defp skip_ascii_ws(rest), do: rest
 
-  @result_decoders %{null: nil, object_finish: &__MODULE__.__object_finish__/2}
-
   @doc """
   Decode the result field from raw bytes.
 
@@ -169,38 +167,15 @@ defmodule Lasso.RPC.Response.Success do
 
   - Forwarding responses to clients (use raw_bytes)
   - Building batch responses (use raw_bytes)
-
-  A validated response's result is decoded on its own from where the envelope check found it.
-  The last of a repeated key's values is kept, as clients keep it, so a check on the decoded
-  result judges what the client reads.
   """
   @spec decode_result(t()) :: {:ok, term()} | {:error, term()}
-  def decode_result(%__MODULE__{raw_bytes: bytes, result_offset: offset})
-      when is_integer(offset) and offset >= 0 and offset < byte_size(bytes) do
-    value = binary_part(bytes, offset, byte_size(bytes) - offset)
-    {result, :ok, _envelope_rest} = :json.decode(value, :ok, @result_decoders)
-    {:ok, result}
-  rescue
-    error -> {:error, {:decode_failed, error}}
+  def decode_result(%__MODULE__{raw_bytes: raw_bytes}) do
+    case Jason.decode(raw_bytes) do
+      {:ok, %{"result" => result}} -> {:ok, result}
+      {:ok, _} -> {:error, :no_result_field}
+      {:error, reason} -> {:error, {:decode_failed, reason}}
+    end
   end
-
-  def decode_result(%__MODULE__{raw_bytes: raw_bytes}) when is_binary(raw_bytes) do
-    {envelope, :ok, rest} = :json.decode(raw_bytes, :ok, @result_decoders)
-    if json_whitespace?(rest), do: result(envelope), else: {:error, {:decode_failed, :trailing}}
-  rescue
-    error -> {:error, {:decode_failed, error}}
-  end
-
-  defp result(%{"result" => result}), do: {:ok, result}
-  defp result(_envelope), do: {:error, :no_result_field}
-
-  defp json_whitespace?(<<char, rest::binary>>) when char in [9, 10, 13, 32],
-    do: json_whitespace?(rest)
-
-  defp json_whitespace?(rest), do: rest == ""
-
-  @doc false
-  def __object_finish__(members, old), do: {:maps.from_list(:lists.reverse(members)), old}
 
   @doc """
   Get the byte size of the raw response.

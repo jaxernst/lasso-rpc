@@ -125,12 +125,13 @@ defmodule Lasso.RPC.LogQuorum do
       provider: channel.provider_id,
       operator: operator(channel),
       transport: channel.transport,
-      budget:
-        if(UpstreamAdmission.declared?(channel.template_provider_config),
-          do: :declared,
-          else: :none
-        )
+      budget: budget(channel.template_provider_config)
     }
+
+  defp budget(%{} = config),
+    do: if(Map.get(config, :request_budget, config["request_budget"]), do: :declared, else: :none)
+
+  defp budget(_config), do: :none
 
   defp pick(%CandidateCursor{} = cursor, lane, tries) when tries > 0 do
     case CandidateCursor.next_with_evidence(cursor) do
