@@ -172,7 +172,7 @@ defmodule Lasso.Harness.UpstreamTlsTrustTest do
 
     for {path, reason} <- [
           {empty, ""},
-          {Path.join(tmp_dir, "missing.pem"), ""},
+          {Path.join(tmp_dir, "missing.pem"), "loading them failed with enoent"},
           {directory, "no root certificates found"}
         ] do
       boot = """

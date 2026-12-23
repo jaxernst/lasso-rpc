@@ -118,6 +118,9 @@ defmodule Lasso.Supervisor do
   defp trust_store_failure(%FunctionClauseError{module: :pubkey_os_cacerts}),
     do: "no root certificates found"
 
+  defp trust_store_failure(%ErlangError{original: {:failed_load_cacerts, reason}}),
+    do: "loading them failed with #{reason}"
+
   defp trust_store_failure(error), do: Exception.message(error)
 
   defp engine_children do
