@@ -89,7 +89,14 @@ defmodule Lasso.Core.Transport.UpstreamResponseTest do
       {~s({"jsonrpc":"2.0","method":"notice","params":[]}), :unexpected_notification},
       {~s([{"jsonrpc":"2.0","id":"internal","result":1}]), :unexpected_batch},
       {~s({"jsonrpc":"2.0","id":"internal","result":1} trailing), :invalid_json},
-      {~s({"jsonrpc":"2.0","id":"internal","result":1,"error":{}}), :invalid_envelope}
+      {~s({"jsonrpc":"2.0","id":"internal","result":1,"error":{}}), :invalid_envelope},
+      {~s({"jsonrpc":"2.0","id":"internal","result":1,"result":2}), :invalid_envelope},
+      {~s({"jsonrpc":"2.0","id":"internal","result":1,"Result":2}), :invalid_envelope},
+      {~s({"jsonrpc":"2.0","id":"internal","Result":1}), :invalid_envelope},
+      {~s({"jsonrpc":"2.0","id":"internal","ID":"other","result":1}), :invalid_envelope},
+      {~s({"jsonrpc":"2.0","id":"internal","result":1,"ERROR":{}}), :invalid_envelope},
+      {~s({"jsonrpc":"2.0","id":"internal","re\u017fult":1}), :invalid_envelope},
+      {~s({"Jsonrpc":"2.0","jsonrpc":"2.0","id":"internal","result":1}), :invalid_envelope}
     ]
 
     for {raw, reason} <- vectors do

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- An upstream reply whose envelope spells `jsonrpc`, `id`, `result`, `error` or `method` in another case, such as `Result` beside `result` or `ID` alone, is refused as an invalid envelope over HTTP and WebSocket, and the request fails over to another provider. Before, a reply carrying both `result` and `Result` could be served with either value.
+
 ## [0.15.0] - 2026-12-23
 
 ### Upgrade notes
