@@ -65,8 +65,10 @@ defmodule LassoCore.Engine do
   checked carries none and reads as unreadable, and one that failed the check is a failure. A
   lane answer that missing-block recovery may replace carries the same facts as a fifth element,
   `{:missing_block, route, answer, evidence, facts}`, and recovery runs as it does alone; the
-  answer settled is the one recovery serves, with the ending it would have had. A peer refused before sending returns its
-  reservation. `LassoCore.Engine.Quorum` decides settlement from the held answers, and a
+  answer settled is the one recovery serves, with the ending it would have had. A cancelled lane
+  attempt is never an answer to settle: the lane ends with the reply it would have had alone,
+  unless it restores an original answer, which is still settled. A peer refused before sending
+  returns its reservation. `LassoCore.Engine.Quorum` decides settlement from the held answers, and a
   difference sends one proof, `{:dispatch, id, :evidence, :none, {:log_proof, blocks}, until}`,
   which spends no send and reports `{:log_proof, %{lane: [verdict], peer: [verdict]}}`. A wait
   emits `{:timer, at_us}`, which replaces any earlier timer; the runner delivers `:timeout` at
@@ -287,6 +289,10 @@ defmodule LassoCore.Engine do
 
   defp record(state, id, {:ok, _route}, _now_us),
     do: finish(state, {:attempt, id}, :winner)
+
+  # A cancelled attempt is never an answer to compare, so the lane ends as it would alone.
+  defp record(%{quorum: %{lane: :open}} = state, id, :cancelled, _now_us),
+    do: unanswered(state, {:attempt, id}, :winner)
 
   defp record(state, id, :cancelled, _now_us),
     do: finish(state, {:attempt, id}, :winner)
@@ -569,24 +575,27 @@ defmodule LassoCore.Engine do
   defp choose_error(_state, reason), do: {:local, reason}
 
   # Under quorum the lane's own end goes to settlement first; the caller leaving ends everything.
-  defp finish(%{quorum: %{lane: :open}, now_us: now_us, sends: sends} = state, reply, reason)
+  defp finish(%{quorum: %{lane: :open}, now_us: now_us} = state, {:attempt, id} = reply, reason)
        when reason not in [:caller, :revoked] do
-    {cancel, ending} = ending(state, reply, reason)
-
-    case reply do
-      {:attempt, id} ->
-        facts = Map.get(Map.get(state, :lane_facts), id, %{})
-        conclude(state, answer(id, facts), ending, now_us)
-
-      _error ->
-        failed = %{reply: reply, cancel: cancel, ending: ending, sent: sends > 0}
-        conclude(state, {:failed, failed}, ending, now_us)
-    end
+    {_cancel, ending} = ending(state, reply, reason)
+    facts = Map.get(Map.get(state, :lane_facts), id, %{})
+    conclude(state, answer(id, facts), ending, now_us)
   end
+
+  defp finish(%{quorum: %{lane: :open}} = state, reply, reason)
+       when reason not in [:caller, :revoked],
+       do: unanswered(state, reply, reason)
 
   defp finish(state, reply, reason) do
     {cancel, ending} = ending(state, reply, reason)
     close(state, reply, cancel, ending, :none)
+  end
+
+  # A lane that ends without an answer to compare goes to settlement with its own reply.
+  defp unanswered(%{now_us: now_us, sends: sends} = state, reply, reason) do
+    {cancel, ending} = ending(state, reply, reason)
+    failed = %{reply: reply, cancel: cancel, ending: ending, sent: sends > 0}
+    conclude(state, {:failed, failed}, ending, now_us)
   end
 
   defp ending(%{method_rejected: rejected}, reply, reason) do
