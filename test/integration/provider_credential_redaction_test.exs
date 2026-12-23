@@ -89,6 +89,8 @@ defmodule Lasso.ProviderCredentialRedactionTest do
     values = %{
       header: "header-value-#{unique}",
       api_key: "key-value-#{unique}",
+      auth_header: "auth-header-value-#{unique}",
+      credentials: "credentials-value-#{unique}",
       path: "path-value-#{unique}",
       query: "query-value-#{unique}",
       user: "user-value-#{unique}",
@@ -138,6 +140,8 @@ defmodule Lasso.ProviderCredentialRedactionTest do
         ws_url: "ws://127.0.0.1:#{:ranch.get_port(ws_ref)}#{target}",
         api_key: values.api_key,
         headers: %{"x-provider-secret" => values.header},
+        auth_headers: %{"x-provider-auth" => values.auth_header},
+        credentials: values.credentials,
         background_observations: false
       },
       %{
@@ -216,18 +220,16 @@ defmodule Lasso.ProviderCredentialRedactionTest do
     assert log =~ "chain_id: #{chain}"
   end
 
-  for {label, field} <- [{"path", :path}, {"query", :query}] do
-    @field field
-    test "a crash report of a process holding an HTTP channel omits the #{label} credential",
-         %{chain: chain} = ctx do
-      {:ok, pid} = GenServer.start(Holder, plan_channel(chain, ctx.provider_id))
+  test "a crash report of a process holding HTTP channels omits credential values", ctx do
+    channels = [plan_channel(ctx.chain, ctx.provider_id), plan_channel(ctx.chain, ctx.basic_id)]
+    {:ok, pid} = GenServer.start(Holder, channels)
 
-      log = crash_log(pid, fn -> GenServer.cast(pid, :crash) end)
+    log = crash_log(pid, fn -> GenServer.cast(pid, :crash) end)
 
-      refute log =~ Map.fetch!(ctx.values, @field)
-      assert log =~ "holder crashed"
-      assert log =~ ctx.provider_id
-    end
+    refute_secrets(log, ctx.secrets)
+    assert log =~ "holder crashed"
+    assert log =~ ctx.provider_id
+    assert log =~ ctx.basic_id
   end
 
   test "inspecting provider carriers omits credential values", %{chain: chain} = ctx do

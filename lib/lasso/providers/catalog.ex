@@ -85,15 +85,16 @@ defmodule Lasso.Providers.Catalog do
 
     %{
       provider
-      | config: Map.put(config, :learning_subjects, {plan.profile, plan.chain_id, subjects})
+      | config: %{config | learning_subjects: {plan.profile, plan.chain_id, subjects}}
     }
   end
 
   defp attach_budget(config, buckets),
-    do:
+    do: %{
       config
-      |> Map.delete(:request_budget_identity)
-      |> Map.put(:request_budget_handle, Map.get(buckets, config.request_budget_identity))
+      | request_budget_identity: nil,
+        request_budget_handle: Map.get(buckets, config.request_budget_identity)
+    }
 
   @doc false
   @spec get_routing_plan(snapshot(), String.t(), pos_integer()) ::

@@ -14,8 +14,8 @@ defmodule Lasso.RPC.Channel do
   - Cached capabilities
   - Health status
 
-  Inspect omits the transport channel and template config, which hold the provider's
-  endpoint, headers and prepared request.
+  Inspect omits the transport channel's prepared request and the template config, which hold
+  the provider's endpoint and headers.
   """
 
   @type t :: %__MODULE__{
