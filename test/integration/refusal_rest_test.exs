@@ -77,6 +77,25 @@ defmodule Lasso.RefusalRestTest do
       })
     end
 
+    defp answer(conn, request, _name, {:spent_402, id}) do
+      body = %{
+        jsonrpc: "2.0",
+        id: reply_id(id, request),
+        error: %{
+          code: 402,
+          event: -33_000,
+          message: "Payment Required",
+          details: "You have reached your daily credit limit."
+        }
+      }
+
+      send_resp(conn, 402, Jason.encode!(body))
+    end
+
+    defp reply_id(:fixed, _request), do: 1
+    defp reply_id(:null, _request), do: nil
+    defp reply_id(:same, request), do: request["id"]
+
     defp answer(name), do: %{"first" => "0x1", "second" => "0x2", "third" => "0x3"}[name]
 
     defp reply(conn, status, request, payload),
@@ -103,7 +122,7 @@ defmodule Lasso.RefusalRestTest do
     %{modes: modes, base: "http://127.0.0.1:#{:ranch.get_port(ref)}"}
   end
 
-  defp chain(base, names) do
+  defp chain(base, names, settings \\ %{}) do
     chain = 720_000_000 + rem(System.unique_integer([:positive]), 100_000_000)
 
     on_exit(fn ->
@@ -112,7 +131,12 @@ defmodule Lasso.RefusalRestTest do
       Providers.Catalog.build_from_config()
     end)
 
-    :ok = ChainHelper.put_chain("public", chain, %{display_name: "Refusals", providers: []})
+    :ok =
+      ChainHelper.put_chain(
+        "public",
+        chain,
+        Map.merge(%{display_name: "Refusals", providers: []}, settings)
+      )
 
     for {name, priority} <- Enum.with_index(names, 1) do
       provider = %{id: name, name: name, priority: priority, url: "#{base}/#{name}/#{chain}"}
@@ -179,6 +203,19 @@ defmodule Lasso.RefusalRestTest do
     end
   end
 
+  describe "a head check" do
+    test "waits out a stated wait before it checks again", ctx do
+      set(ctx.modes, {"first", :head}, {:header_wait, "9"})
+      chain = chain(ctx.base, ["first"], %{block_time_ms: 1_000})
+      chain_name = Integer.to_string(chain)
+      assert_receive {:head, "first", ^chain_name}, 15_000
+      set(ctx.modes, {"first", :head}, :head)
+
+      refute_receive {:head, "first", ^chain_name}, 7_500
+      assert_receive {:head, "first", ^chain_name}, 8_000
+    end
+  end
+
   describe "a used-up month" do
     test "is asked once, not again, and an answer as a last resort brings it back", ctx do
       for mode <- [:spent, :spent_in_200, :spent_at_503] do
@@ -216,6 +253,42 @@ defmodule Lasso.RefusalRestTest do
 
       for _ <- 1..5, do: assert(answered_by(chain) == "second")
       assert drain(chain, "first") == []
+    end
+  end
+
+  describe "a generic used-up 402 body" do
+    test "rests the provider whatever id it carries", ctx do
+      for id <- [:fixed, :null, :same] do
+        chain = chain(ctx.base, ["first", "second"])
+        set(ctx.modes, "first", {:spent_402, id})
+
+        for _ <- 1..20, do: assert(answered_by(chain) == "second")
+        assert [_] = drain(chain, "first")
+      end
+    end
+
+    test "seen by a head check rests the provider for client reads too", ctx do
+      chain = chain(ctx.base, ["first", "second"])
+      chain_name = Integer.to_string(chain)
+      assert_receive {:head, "first", ^chain_name}, 15_000
+      assert answered_by(chain) == "first"
+      assert [_] = drain(chain, "first")
+
+      set(ctx.modes, {"first", :head}, {:spent_402, :fixed})
+      flush_heads("first", chain_name)
+      assert_receive {:head, "first", ^chain_name}, 15_000
+      Process.sleep(200)
+
+      for _ <- 1..5, do: assert(answered_by(chain) == "second")
+      assert drain(chain, "first") == []
+    end
+
+    test "from the only provider is asked on every read and returned as an error", ctx do
+      chain = chain(ctx.base, ["first"])
+      set(ctx.modes, "first", {:spent_402, :fixed})
+
+      for _ <- 1..5, do: assert(%{"error" => %{}} = answered_by(chain))
+      assert length(drain(chain, "first")) == 5
     end
   end
 
@@ -294,7 +367,7 @@ defmodule Lasso.RefusalRestTest do
 
     request = %{
       jsonrpc: "2.0",
-      id: 1,
+      id: 42,
       method: "eth_getBalance",
       params: ["0x0000000000000000000000000000000000000001", "latest"]
     }
