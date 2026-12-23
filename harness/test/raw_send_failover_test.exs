@@ -9,6 +9,7 @@ defmodule Lasso.Test.Harness.RawSendFailoverTest do
   @send "eth_sendRawTransaction"
   @lookup "eth_getTransactionByHash"
   @raw "0x02f86c0180843b9aca0082520894111111111111111111111111111111111111111180c0"
+  @address "0x0000000000000000000000000000000000000001"
   @retry "It is safe to resend the same signed transaction."
   @stop "Check this transaction's hash for a receipt before signing a new one, then address the cause in the error message before retrying."
 
@@ -80,6 +81,32 @@ defmodule Lasso.Test.Harness.RawSendFailoverTest do
         assert lookups == []
       end)
     end
+  end
+
+  test "a send Lasso's own budget refuses is never sent there and spends no try" do
+    journey(4, fn tenant, [spent, second, third, fourth] = fleets ->
+      spend_budgets!(tenant, fleets, [spent])
+      Fleet.script(second, @send, [], {:error, -32_000, "replacement transaction underpriced"})
+      Fleet.script(third, @send, [], {:error, -32_000, "replacement transaction underpriced"})
+      Fleet.script(fourth, @send, [], {:answer, hash()})
+
+      {body, sends, lookups} = submit(tenant, fleets)
+      assert body["result"] == hash(), inspect(body)
+      assert_sends(sends, [second.name, third.name, fourth.name])
+      assert lookups == []
+    end)
+
+    journey(2, fn tenant, fleets ->
+      spend_budgets!(tenant, fleets, fleets)
+
+      {body, sends, lookups} = submit(tenant, fleets)
+      assert %{"code" => -32_005, "data" => data} = body["error"], inspect(body)
+      assert data["reason"] == "upstream_request_budget_exhausted"
+      assert data["retry_after_ms"] > 0
+      assert_retry(body)
+      assert sends == []
+      assert lookups == []
+    end)
   end
 
   test "a plaintext stop-list rejection in an HTTP 500 body stops at the first upstream" do
@@ -294,6 +321,17 @@ defmodule Lasso.Test.Harness.RawSendFailoverTest do
         assert_sends(sends, [primary.name, backup.name])
         assert_lookups(lookups, [primary.name, backup.name])
       end)
+    end
+  end
+
+  defp spend_budgets!(tenant, fleets, spent) do
+    budget = %{"request_budget" => %{"requests_per_second" => 0.0833, "burst" => 1}}
+    Tenant.replace!(tenant, fleets, providers: Map.new(spent, &{&1.name, budget}))
+
+    for fleet <- spent do
+      Fleet.script(fleet, "eth_getBalance", [], {:answer, "0x42"})
+      pinned = %{rpc_url: tenant.rpc_url <> "?provider=" <> fleet.name}
+      assert Rpc.call(pinned, "eth_getBalance", [@address, "latest"]).body["result"] == "0x42"
     end
   end
 
