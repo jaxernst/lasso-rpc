@@ -895,7 +895,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp admit_breaker(%{channel: %Channel{instance_id: instance_id} = channel, ctx: ctx} = walk)
        when is_binary(instance_id) do
-    case CircuitBreaker.admit(breaker_id(channel), RequestContext.deadline_us(ctx)) do
+    case admit_circuit(breaker_id(channel), ctx) do
       {:ok, receipt} ->
         {:ok, %{walk | receipt: receipt}}
 
@@ -913,6 +913,13 @@ defmodule Lasso.RPC.RequestPipeline do
 
     {:error, :unidentified}
   end
+
+  # A log evidence read reports as neutral, so it cannot settle a half-open circuit; that trial
+  # stays free for a request that can.
+  defp admit_circuit(id, %{opts: %{observation_activity: :log_evidence}} = ctx),
+    do: CircuitBreaker.admit_closed(id, RequestContext.deadline_us(ctx))
+
+  defp admit_circuit(id, ctx), do: CircuitBreaker.admit(id, RequestContext.deadline_us(ctx))
 
   defp breaker_id(%Channel{transport: :ws, raw_channel: %{socket_id: socket_id}}),
     do: {socket_id, :ws}

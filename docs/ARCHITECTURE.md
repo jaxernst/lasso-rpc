@@ -838,9 +838,9 @@ header read. One route's reads get at most 2 s together, so a fetch holds its sl
 4 s at worst, and reads still out on the first route are stopped when the fetch moves on. The
 fetch reads the header first, as a system request pinned to its route, outside the request's
 send budget, with the `:log_evidence` observation activity, which reports to the route's breaker
-as neutral and asks for no probe. The fetch's routes come from a selection that leaves out
-half-open circuits, so a recovering provider's half-open attempt is left to a request that can
-settle it. A verified header counts only for the block the request names,
+as neutral and asks for no probe. Every evidence read is admitted only through a closed, healthy
+circuit, so none takes a recovering provider's half-open attempt from a request that could settle
+it. A verified header counts only for the block the request names,
 by hash or number, and only then is its bloom read. Receipts are read, by the header's hash so
 that they are that block's even if the upstream moves to another at its height, once the header
 shows that any waiting filter's bloom admits the block, unless the node already holds a verified block
@@ -856,12 +856,12 @@ upstream, chose the hash. The cache lives in
 `Lasso.RPC.LogEvidence.Cache`, which stores each entry encoded with `term_to_binary` and counts
 its size, so the bound covers the memory held; decoded, a response's strings can be slices of
 the whole response. A match on a block the answering upstream supplied, for this request or an
-earlier attempt of it, stands as `same_source`. When that block was named by number, one header
-at that number is read, within the same wait, from a route that is neither the answering one
-nor the block's source; another hash there makes the answer `sources_disagree`, held as above.
-The headers for both blocks of a range are read at once. A route whose reads failed in the last
-five minutes is not asked, since every such match would wait on it, and no header in time
-leaves the match standing. The basis records which instance the evidence is
+earlier attempt of it, stands as `same_source`. For each numbered block credited to the
+answering instance, Lasso attempts a header read from another eligible instance within the
+remaining wait. A different verified hash at that height records `sources_disagree`. If no
+confirming header arrives, the match stays `same_source`. The headers for both blocks of a
+range are read at once, and a route whose reads failed in the last five minutes is not asked,
+since every such match would wait on it. The basis records which instance the evidence is
 credited to, not every one that agreed with it. Pins and exclusions scope only the fetches a
 request starts: a pinned request can join a fetch that another of its profile's routes started.
 
