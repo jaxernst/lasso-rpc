@@ -90,6 +90,13 @@ provider's HTTP and WebSocket dispatch even while its circuits are closed; reque
 can fail over to another eligible route.
 A later matching probe clears the identity rejection without resetting circuit
 state. Transport errors, rate limits, and JSON-RPC errors cannot clear it.
+While a provider is rejected, Lasso rechecks its identity every 5 minutes, or at
+its `chain_identity_interval_ms` when that is shorter. This one check runs even
+when periodic identity probes are off (`background_observations: false`, a
+reserved provider or a small request budget): a refused provider sends nothing,
+so no timed-out request would ask for a probe, and without the recheck the
+refusal could not end. It costs at most about 290 `eth_chainId` calls a day per
+rejected provider.
 
 Identity observations are local to the physical endpoint (chain, URLs, and
 authentication). Rejection survives unrelated configuration changes; stale probe
@@ -109,9 +116,10 @@ chain sets the mark the other is measured against, so Lasso treats the right
 provider as behind and can send `latest` reads to the wrong chain. With three or
 more, a head more than the agreement band (at most 20 blocks) above their lower
 median cannot set the mark. A rejection stops the provider's HTTP and WebSocket
-reads, its HTTP head polls and its `newHeads` head's part in head rounds, and a new
-upstream subscription starts on another provider. Subscriptions already running on
-the provider stay there until they fail over for another reason. The harm can
+reads and its HTTP head polls, keeps its `newHeads` head out of head rounds and the
+head snapshot, and starts a new upstream subscription on another provider.
+Subscriptions already running on the provider stay there, and a subscription's
+failover can still choose it. The harm can
 outlast the window: a client that read the wrong chain's higher `latest` may keep
 waiting for that height after the provider is rejected, until the client
 restarts. A shorter `chain_identity_interval_ms` narrows the scheduled window at
