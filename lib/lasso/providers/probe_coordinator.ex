@@ -23,7 +23,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
   - Two consecutive probe timeouts open the instance's HTTP circuit; probes never
     close a circuit or count toward its probation
   - An instance that timed out on a read another instance answered is probed with that read,
-    replayed with its method's timeout, until the replay answers. Two replay timeouts in a row
+    replayed with its method's timeout, until the replay answers. That timeout and a replay's
     hold its HTTP circuit open, and only a replay's answer closes it
   - A probe refused locally before it is sent stays due
 
@@ -145,7 +145,14 @@ defmodule Lasso.Providers.ProbeCoordinator do
   end
 
   def handle_cast({:probe_read, instance_id, read}, state) do
-    set = fn inst -> if inst.probe_ref, do: inst, else: %{inst | read: inst.read || read} end
+    set = fn
+      %{probe_ref: nil} = inst ->
+        %{inst | read: inst.read || read, probe_timeouts: max(inst.probe_timeouts, 1)}
+
+      inst ->
+        inst
+    end
+
     instances = Map.replace_lazy(state.instances, instance_id, set)
     handle_cast({:probe_soon, instance_id}, %{state | instances: instances})
   end
