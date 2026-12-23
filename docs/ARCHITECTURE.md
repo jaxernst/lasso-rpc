@@ -778,20 +778,25 @@ answer is compared only after passing it, and one that fails it is a failed atte
 With `:lasso, :log_quorum` set to `:observe`, a client's numeric `eth_getLogs` range of three
 or more blocks, on a chain whose profile sets `verify_logs: full`, is observed by a watcher
 process (`Lasso.RPC.LogQuorum`). For an eligible, unpinned, non-batch request, the watcher may
-send one additional HTTP read. The serial walk keeps its deadline, send allowance and
+send one additional `eth_getLogs`, over HTTP, and when the answers differ, a proof's header and
+receipts reads. The serial walk keeps its deadline, send allowance and
 reply-selection rules. At finish the runner hands the watcher the selected attempt and returns
 without waiting for comparison or proof. The runner starts the watcher beside the lane's first
-send while fewer than `:lasso, :log_quorum_max` comparisons (default 4) run on the node;
-otherwise it starts none, and `[:lasso, :rpc, :log_quorum, :full]` counts one.
+send while fewer than `:lasso, :log_quorum_max` comparisons (default 2) run on the node;
+otherwise it starts none, and `[:lasso, :rpc, :log_quorum, :full]` counts one. Two proofs of
+eight blocks take at most half of the node's evidence fetch slots, which clients' own checks
+share.
 
 Peer traffic uses shared capacity: the peer's send takes a provider capacity lease, an attempt
 slot and response bytes from the limits client requests use. The peer's outcome leaves breakers
 and provider knowledge as they were: its breaker hears a neutral outcome, and it asks for no
-probe and records no latency sample, attempt event, head-policy refusal or learned refusal.
+probe and records no latency sample, attempt event, head-policy refusal or learned refusal. A
+proof's reads are the evidence check's, with its effects: a rate limit on one is recorded for
+its provider.
 The watcher's helper takes the next candidate the lane would not demote for the method that
 `LassoCore.Engine.Quorum.eligible?/2` admits (another provider of a known operator other than
-the lane's, over HTTP, without a declared request budget) and whose tracked head is not below
-the range's end, through a closed circuit. An operator is inferred from a known vendor or the
+the lane's, over HTTP, without a declared request budget) and whose tracked head, when
+known, is not below the range's end, through a closed circuit. An operator is inferred from a known vendor or the
 endpoint's host, and separate hostnames alone don't establish separate operators. The peer
 sends on a budget and deadline of its own and holds provider capacity only for its send. No
 peer is sent from a WebSocket lane, or while response bytes or attempts in flight are over half
@@ -807,9 +812,9 @@ its capacity when its send ends. One `[:lasso, :rpc, :log_quorum]` event reports
 and reason (`too_large` among them, and `{:peer_refused, :behind}` for a peer whose tracked
 head is below the range's end), both providers with each one's tracked head relative to the
 range's end or `:unknown`, each difference with the proof's result for each side, the
-providers disproven, the wait, the peer's time and bytes and `sends`, the peer dispatches that
-started. It names no hosts, filters or rows. Proof reads share `LogEvidence`'s fetches, so the
-event doesn't count them.
+providers disproven, the wait, and the peer's time and bytes. It names no hosts, filters or rows. Each
+peer dispatch counts one `[:lasso, :rpc, :log_quorum, :send]` as it starts. Proof reads share
+`LogEvidence`'s fetches, so the event doesn't count them.
 
 ### Log evidence check
 

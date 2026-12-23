@@ -9,9 +9,11 @@ defmodule Lasso.RPC.LogQuorum do
   has `LogEvidence.prove/5` read the blocks that differ and reports the verdict. The runner
   never waits for the watcher or hears from it.
 
-  The peer's outcome leaves breakers, probes, rankings and provider knowledge as they were: a
-  send no client asked for does not change where clients go. At most `:log_quorum_max`
-  comparisons (default 4) run on a node at once, and an answer over `:log_quorum_max_bytes`
+  The peer's outcome leaves breakers, probes, rankings and provider knowledge as they were. A
+  proof's header and receipts reads are `LogEvidence`'s, with the effects they have for a client's
+  own check: a rate limit on one is recorded for its provider. At most `:log_quorum_max`
+  comparisons (default 2) run on a node at once, which leaves half of the node's evidence fetch
+  slots to clients' checks, and an answer over `:log_quorum_max_bytes`
   (default 4 MiB) is not compared.
   """
 
@@ -115,7 +117,7 @@ defmodule Lasso.RPC.LogQuorum do
     end
   end
 
-  defp full?, do: :ets.info(@table, :size) > Application.get_env(:lasso, :log_quorum_max, 4)
+  defp full?, do: :ets.info(@table, :size) > Application.get_env(:lasso, :log_quorum_max, 2)
 
   defp swept_full? do
     for {slot, pid} <- :ets.tab2list(@table),
@@ -162,7 +164,6 @@ defmodule Lasso.RPC.LogQuorum do
       request: Process.monitor(request),
       helper: open(own_budget(walk), adapter),
       sent_at: now_us(),
-      sent: false,
       chosen: nil,
       ctx: ctx,
       lane: nil,
@@ -196,9 +197,6 @@ defmodule Lasso.RPC.LogQuorum do
       {:chose, ^ref, channel} ->
         await(%{state | chosen: channel})
 
-      {:sending, ^ref} ->
-        await(%{state | sent: true})
-
       {^ref, result} ->
         Process.demonitor(helper, [:flush])
         state |> peer(result) |> next()
@@ -213,7 +211,6 @@ defmodule Lasso.RPC.LogQuorum do
   defp refs(%{ref: ref, monitor: monitor}), do: {ref, monitor}
   defp refs(nil), do: {make_ref(), make_ref()}
 
-  defp wait_ms(nil), do: :infinity
   defp wait_ms(until), do: max(div(until - now_us() + 999, 1_000), 0)
 
   # Past the request's own deadline without a handoff, the lane counts as failed.
@@ -345,8 +342,7 @@ defmodule Lasso.RPC.LogQuorum do
 
     wait_us = if state.served_at, do: now - state.served_at, else: 0
     lane = with {channel, _answer} <- state.lane, do: channel
-    sends = if state.sent, do: 1, else: 0
-    report(verdict, Quorum.report(state.quorum), lane, seen, state.ctx, wait_us, sends)
+    report(verdict, Quorum.report(state.quorum), lane, seen, state.ctx, wait_us)
   end
 
   defp drain(%{ref: ref, monitor: monitor}) do
@@ -416,8 +412,8 @@ defmodule Lasso.RPC.LogQuorum do
   # The helper takes the next candidate `Quorum.eligible?/2` admits that the lane would not
   # demote for this method and whose tracked head isn't below the range's end, through a closed
   # circuit, the peer's own send budget and provider capacity, and holds that capacity only for
-  # its send. It notes the channel it chose and the moment it sends, and reports
-  # `{:sent, outcome, walk}` or `{:refused, reason}`.
+  # its send. It notes the channel it chose, counts one `[:lasso, :rpc, :log_quorum, :send]` as it
+  # sends, and reports `{:sent, outcome, walk}` or `{:refused, reason}`.
   defp open(walk, adapter), do: start(&send_peer(walk, adapter, &1, &2))
 
   defp send_peer(%{channel: lane, rest: rest, ctx: ctx} = walk, adapter, guard, note) do
@@ -426,7 +422,7 @@ defmodule Lasso.RPC.LogQuorum do
     with :ok <- check(UpstreamAdmission.half_free?(), :node_busy),
          :ok <- check(lane.transport == :http, :lane_websocket),
          {:ok, channel, peer_rest} <- pick(rest, ctx, candidate(lane), to, @peer_tries, :no_peer),
-         :ok <- note.({:chose, channel}),
+         :ok <- note.(channel),
          peer = %{
            walk
            | channel: channel,
@@ -441,7 +437,10 @@ defmodule Lasso.RPC.LogQuorum do
          {:ok, peer} <- activate(peer, deadline, lease) do
       outcome =
         try do
-          :ok = note.(:sending)
+          :telemetry.execute([:lasso, :rpc, :log_quorum, :send], %{count: 1}, %{
+            chain_id: ctx.chain_id
+          })
+
           Shell.run_attempt(peer)
         after
           ProviderCapacity.release(lease)
@@ -542,8 +541,8 @@ defmodule Lasso.RPC.LogQuorum do
 
   # Runs `fun` in a monitored, never-linked helper guarded by the watcher, so its attempt stops
   # once the watcher is gone. Nothing signals the helper, so its capacity lease is always
-  # released. `fun` gets the guard and a function that sends `{:chose, ref, channel}` or
-  # `{:sending, ref}` ahead of the result `{ref, result}`; a helper that fails reports `:lost`.
+  # released. `fun` gets the guard and a function that sends `{:chose, ref, channel}` ahead of the
+  # result `{ref, result}`; a helper that fails reports `:lost`.
   defp start(fun) do
     owner = self()
     ref = make_ref()
@@ -553,10 +552,7 @@ defmodule Lasso.RPC.LogQuorum do
         Process.set_label({__MODULE__, :peer})
         guard = ExecutionScope.open(ExecutionScope.monitored(self(), owner))
 
-        note = fn
-          {:chose, channel} -> send(owner, {:chose, ref, channel}) && :ok
-          :sending -> send(owner, {:sending, ref}) && :ok
-        end
+        note = fn channel -> send(owner, {:chose, ref, channel}) && :ok end
 
         result =
           case run(fn -> fun.(guard, note) end) do
@@ -589,11 +585,10 @@ defmodule Lasso.RPC.LogQuorum do
   @doc """
   Reports a finished comparison as one `[:lasso, :rpc, :log_quorum]` event. It names
   providers, known vendors and block numbers, never hosts, filter contents, addresses or answer
-  rows. `sends` counts the peer dispatches that started.
+  rows.
   """
-  @spec report(term(), list(), Channel.t() | nil, map() | nil, map(), non_neg_integer(), 0 | 1) ::
-          :ok
-  def report(verdict, differences, lane, peer, ctx, wait_us, sends) do
+  @spec report(term(), list(), Channel.t() | nil, map() | nil, map(), non_neg_integer()) :: :ok
+  def report(verdict, differences, lane, peer, ctx, wait_us) do
     {verdict, reason} = split(verdict)
     head = if differences != [], do: consensus(ctx.chain_id)
 
@@ -629,8 +624,7 @@ defmodule Lasso.RPC.LogQuorum do
       count: 1,
       wait_us: wait_us,
       peer_us: (peer && peer.us) || 0,
-      peer_bytes: (peer && peer.bytes) || 0,
-      sends: sends
+      peer_bytes: (peer && peer.bytes) || 0
     }
 
     metadata = Map.merge(report, %{chain_id: ctx.chain_id, profile: ctx.effective_profile})

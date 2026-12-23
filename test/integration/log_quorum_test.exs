@@ -165,6 +165,15 @@ defmodule Lasso.Integration.LogQuorumTest do
     )
 
     :telemetry.attach(
+      "#{handler}-send",
+      [:lasso, :rpc, :log_quorum, :send],
+      fn _event, _measurements, metadata, _ ->
+        if metadata.chain_id == chain, do: send(test, :peer_send)
+      end,
+      nil
+    )
+
+    :telemetry.attach(
       "#{handler}-ledger",
       [:lasso, :rpc, :runner_send_mismatch],
       fn _event, _measurements, metadata, _ -> send(test, {:send_mismatch, metadata}) end,
@@ -174,6 +183,7 @@ defmodule Lasso.Integration.LogQuorumTest do
     on_exit(fn ->
       :telemetry.detach(handler)
       :telemetry.detach("#{handler}-report")
+      :telemetry.detach("#{handler}-send")
       :telemetry.detach("#{handler}-ledger")
     end)
 
@@ -778,9 +788,18 @@ defmodule Lasso.Integration.LogQuorumTest do
           )
   end
 
+  # The next comparison's event, with the peer sends counted since the last one.
   defp report do
     assert_receive {:quorum, measurements, metadata}, 2_000
-    {measurements, metadata}
+    {Map.put(measurements, :sends, sends(0)), metadata}
+  end
+
+  defp sends(count) do
+    receive do
+      :peer_send -> sends(count + 1)
+    after
+      0 -> count
+    end
   end
 
   defp port(chain, name), do: :ranch.get_port({__MODULE__, chain, name})
