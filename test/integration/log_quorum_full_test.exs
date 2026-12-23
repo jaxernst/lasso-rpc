@@ -53,6 +53,38 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert_released(context)
     end
 
+    test "a peer helper killed mid-send serves the lane and releases the peer's capacity",
+         %{chain: chain} = context do
+      capacity = Application.get_env(:lasso, :provider_capacity)
+      on_exit(fn -> Application.put_env(:lasso, :provider_capacity, capacity) end)
+      :persistent_term.put(Lasso.Test.LogUpstreams.Lease, self())
+      on_exit(fn -> :persistent_term.erase(Lasso.Test.LogUpstreams.Lease) end)
+      quiet = %{background_observations: false}
+
+      add_upstreams(chain, [
+        {"a", {:slow, 300, rows()}, quiet},
+        {"b", {:slow, 200, rows()}, quiet}
+      ])
+
+      peer = Lasso.Providers.Catalog.lookup_instance_id("public", chain, "b")
+      Application.put_env(:lasso, :provider_capacity, Lasso.Test.LogUpstreams.Lease)
+
+      path = "/rpc/priority/#{chain}?include_meta=body"
+      task = Task.async(fn -> request(chain, filter(), 5_000, path) end)
+      assert_receive {:upstream, "b", _handler}, 1_000
+      Enum.each(peers(), &Process.exit(&1, :kill))
+
+      assert {:ok, response} = Task.await(task)
+      assert %{"result" => result, "lasso_meta" => meta} = Jason.decode!(response.body)
+      assert result == rows()
+
+      assert %{"status" => "not_compared", "reason" => "peer_failed"} =
+               meta["log_check"]["comparison"]
+
+      assert_receive {:lease_released, ^peer}, 1_000
+      assert_released(context, :killed)
+    end
+
     test "that differ with nothing to prove it end in a retryable error",
          %{chain: chain} = context do
       add_upstreams(chain, [{"a", rows()}, {"b", tl(rows())}])

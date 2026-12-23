@@ -1209,6 +1209,7 @@ defmodule Lasso.RPC.RequestRunner do
         peer_answered(state, id, peer, outcome)
 
       {:DOWN, ^monitor, :process, _pid, _reason} ->
+        :ok = LogQuorum.lose_peer(peer)
         state = put_in(state.quorum.peer, {:lost, id, peer.walk.channel})
         step(state, {:result, id, {:failure, nil, :network_error, :fallback, %{}}})
     after

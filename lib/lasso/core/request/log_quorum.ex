@@ -629,6 +629,10 @@ defmodule Lasso.RPC.LogQuorum do
     ProviderCapacity.release(lease)
   end
 
+  @doc "Releases the provider capacity of a peer whose helper ended without reporting."
+  @spec lose_peer(map()) :: :ok
+  def lose_peer(%{lease: lease}), do: ProviderCapacity.release(lease)
+
   @doc """
   What the Engine settles an accepted answer on: the block digests of an answer that matched
   its filter, read again from its bytes, its operator and the provider's tracked head while it
