@@ -3,7 +3,9 @@ defmodule Lasso.RPC.RequestRunner do
   require Logger
   require LassoCore.Ending
 
+  alias Lasso.Core.Request.ExecutionScope
   alias Lasso.JSONRPC.Error, as: JError
+  alias Lasso.Providers.InstanceState
 
   alias Lasso.RPC.{
     Channel,
@@ -19,6 +21,9 @@ defmodule Lasso.RPC.RequestRunner do
   alias Lasso.RPC.RequestPipeline, as: Shell
   alias Lasso.RPC.Response.Capacity
   alias LassoCore.{Budget, Classify, Ending, Engine, Request}
+
+  @http_client %{request_origin: :client, ingress_transport: :http}
+  @longest_wait_ms 2_000
 
   def run(walk) do
     case Shell.prepare(walk) do
@@ -50,7 +55,9 @@ defmodule Lasso.RPC.RequestRunner do
       capacity_adapter: ProviderCapacity.configured(),
       fallback: nil,
       recovery: nil,
-      bypass?: false
+      bypass?: false,
+      rest_ends_ms: nil,
+      final?: false
     }
 
     result = step(state, {:start, %{}, [], %{}})
@@ -182,8 +189,65 @@ defmodule Lasso.RPC.RequestRunner do
 
       {nil, rest, ctx, held} ->
         state = %{state | walk: %{walk | ctx: ctx, source: rest, passed_over: held}}
-        retry = if held == [], do: nil, else: :passed_over
-        refuse(state, id, binding, :no_candidate, retry)
+
+        case (held == [] and state.rest_ends_ms) && waits?(state) && wake(state) do
+          %{} = state ->
+            candidate(state, id, binding)
+
+          :caller_gone ->
+            refuse(state, id, binding, {:request, :caller_abandoned})
+
+          _today ->
+            retry = if held == [], do: nil, else: :passed_over
+            refuse(state, id, binding, :no_candidate, retry)
+        end
+    end
+  end
+
+  # While a replay-safe HTTP read may still wait, a provider resting after refusing it is passed
+  # over without a send. Once no other provider is left, the read sleeps until a random time
+  # between the soonest end of those rests and the end of its wait, so sleepers spread out
+  # instead of meeting a provider together, and then chooses again. When no rest ends within
+  # the wait, the read makes the final pass at once, sending as it would have without waiting.
+  defp wake(%{rest_ends_ms: ends, walk: %{ctx: ctx} = walk} = state) do
+    until = div(ctx.started_at_us, 1_000) + @longest_wait_ms
+    state = %{state | rest_ends_ms: nil, final?: ends >= until}
+
+    if state.final? or asleep(ends + :rand.uniform() * (until - ends), walk.guard) do
+      {_selected, %{source: {selected, rest}} = walk} = Shell.select_channels(state.walk)
+      %{state | walk: %{walk | source: if(selected, do: {selected, rest}, else: rest)}}
+    else
+      :caller_gone
+    end
+  end
+
+  defp asleep(at_ms, guard) do
+    caller = ExecutionScope.caller_monitor(guard)
+
+    receive do
+      {:DOWN, ^caller, :process, _pid, _reason} = down -> send(self(), down) && false
+    after
+      max(round(at_ms) - System.monotonic_time(:millisecond), 0) -> true
+    end
+  end
+
+  # A read may wait while every send it made was refused as too many requests and a send is left
+  # after the next one for its final pass.
+  defp waits?(%{final?: false, walk: %{ctx: ctx}, engine: engine, attempts: attempts}) do
+    match?(%{opts: @http_client, request: %{budget: %{execution_safety: :replay_safe}}}, ctx) and
+      engine.sends < engine.max_sends and
+      Enum.all?(Map.values(attempts), &match?(%{error: %{category: :rate_limit}}, &1))
+  end
+
+  defp waits?(_state), do: false
+
+  defp rest_ends_ms(%{walk: %{channel: channel}, rest_ends_ms: ends} = state) do
+    with true <- waits?(state),
+         %{rate_limited: true, expiry_ms: expiry} <-
+           InstanceState.read_rate_limit(channel.instance_id, channel.transport) do
+      min(expiry, ends || expiry)
+    else
+      _no_wait -> nil
     end
   end
 
@@ -193,10 +257,17 @@ defmodule Lasso.RPC.RequestRunner do
          not Enum.all?(rest, &Shell.learned_method_refused?(ctx, &1)) do
       refuse(state, id, binding, {:route, :demote})
     else
-      case Budget.admit_candidate(ctx.request.budget, RequestContext.since_start_us(ctx)) do
-        {:ok, budget} -> validate(request(state, %{ctx.request | budget: budget}), id, binding)
-        {:error, reason} -> refuse(state, id, binding, {:request, reason})
+      case rest_ends_ms(state) do
+        nil -> admit(state, id, binding)
+        ends -> refuse(%{state | rest_ends_ms: ends}, id, binding, {:route, :walk_on})
       end
+    end
+  end
+
+  defp admit(%{walk: %{ctx: ctx}} = state, id, binding) do
+    case Budget.admit_candidate(ctx.request.budget, RequestContext.since_start_us(ctx)) do
+      {:ok, budget} -> validate(request(state, %{ctx.request | budget: budget}), id, binding)
+      {:error, reason} -> refuse(state, id, binding, {:request, reason})
     end
   end
 
