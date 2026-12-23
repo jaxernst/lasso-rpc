@@ -991,19 +991,18 @@ failures say the same thing about each of them.
   request or head poll that times out asks for an HTTP `eth_chainId` probe. Two
   consecutive probe timeouts for the same upstream instance open its HTTP circuit.
 
-The cooldown is `recovery_timeout`, 1 second by default, plus up to 5% jitter. It
-is the same after every open and every failed half-open attempt. Half-open admits
-one attempt at a time under its lease, from a client request or a head poll, so a
-provider that keeps failing takes about one attempt per cooldown from each breaker
-on each node, and one breaker serves every profile that shares the upstream. When
-every candidate's circuit is open, the request is refused with the shortest
-remaining cooldown; the next request after it expires makes the half-open attempt,
-so the next eligible request after the cooldown can test recovery.
-An open that interrupts a half-open attempt, such as a probe timeout, drops that
-attempt's report as stale, and its lease gives way to the next half-open attempt.
-The interrupted attempt still runs to its own deadline, so the upstream can see
-more than one attempt in flight for that long, and only the newest one's report
-counts.
+The cooldown is `recovery_timeout`, 1 second by default, plus up to 5% jitter.
+Every open starts the same cooldown. Half-open admits one leased attempt at a
+time, from a client request or a head poll. If each trial promptly returns a
+counted failure, the provider receives about one trial per cooldown per node and
+circuit. Profiles that share the upstream share the breaker. When every
+candidate's circuit is open, the request is refused with the shortest remaining
+cooldown; the next request after it expires makes the half-open attempt, so the
+next eligible request after the cooldown can test recovery. An open that
+interrupts a half-open attempt, such as a probe timeout, drops that attempt's
+report as stale, and its lease gives way to the next half-open attempt. The
+interrupted attempt still runs to its own deadline, so the upstream can see more
+than one attempt in flight for that long, and only the newest one's report counts.
 
 Proven pre-send HTTP connection failures, a connect timeout included, open the
 circuit after three failures. While a connection-class circuit is half-open with
@@ -1030,68 +1029,58 @@ reaches the breaker. Routed request outcomes drive circuit recovery, and those
 include head polls and the other system requests sent through the request
 pipeline.
 
-A half-open attempt's timeout is neutral too. It gives the lease back without
-reopening the circuit, so the circuit stays half-open for the next success from
-any caller to close. When a request tries a closed peer first, it can reach the
-half-open route with too little time left for a working provider to answer.
-Counting that timeout let callers whose budget was too short win trial after
-trial, each reopening the circuit for another cooldown, while the head poll that
-would have closed it kept losing the race for the lease. A hung provider's
-circuit opens through its own probes instead: a half-open timeout asks for a
-probe like any other request timeout, and two probe timeouts in a row open the
-circuit.
+A request can reach a half-open provider with little time left after trying a
+closed peer. Counting that timeout previously let short-budget callers repeatedly
+reopen a working provider's circuit before a head poll could take the lease. A
+request timeout now releases the lease so another caller or poll can try.
 
-The known cost falls on a provider that hangs on reads and on its own probes and
-polls, on a route with no closed peer. It is half-open most of the time, and
-between probe timeouts the lease admits one caller after another, so on each
-node and circuit about one request is nearly always waiting out its whole attempt
-budget B there, up to 60,000 / B callers a minute. Counting half-open timeouts
-admitted about one per budget and cooldown, 60,000 / (B + 1,000) a minute with
-the default cooldown: at a 3 second budget that is about 15 against up to 20, and
-at 150 ms about 52 against up to 400. A longer cooldown would refuse those
-requests at once. Beside a closed peer the half-open route ranks behind it, and
-neither rule makes callers wait there.
+With steady demand and no other eligible route, a provider that accepts reads and
+then hangs can keep one caller per node and circuit waiting through its attempt
+budget. For a fixed budget of B milliseconds, the half-open lease can admit about
+60,000 / B such callers per minute while the circuit stays half-open. When each
+timeout reopened the circuit, the corresponding rate was about
+60,000 / (B + 1,000), ignoring default cooldown jitter. At 3 seconds those rates are about 20
+and 15 callers a minute. At 150 milliseconds they are about 400 and 52. Time spent
+open after probe failures reduces the rate. A closed peer that ranks first and
+answers the request spares that caller the wait.
 
-A provider whose probes answer while its reads hang pays the same cost for
-longer. Once counted failures open its circuit, nothing reopens it, so it stays
-half-open and admits one waiting caller after another, where counting half-open
-timeouts kept it open for a cooldown after each wait: about a quarter of the time
-at a 3 second budget and most of the time at 150 ms. With no peer that is about a
-third more waiting callers at 3 seconds and about 7.6 times as many at 150 ms. If
-its circuit is closed when its reads start to hang, it stays closed under either
-rule, because read timeouts are neutral and the answered probes end each
-probe-timeout streak.
+If the HTTP circuit opened on server errors and the provider then answers probes
+but hangs on reads, successful probes clear the probe-timeout count. If there is
+no successful trial, including a head poll, and no further counted failure, the
+circuit stays half-open. Under the previous rule the cooldown occupied about a
+quarter of each wait-and-cooldown cycle at 3 seconds and most of it at 150
+milliseconds. With no peer, the neutral rule can therefore admit about a third
+more waiting callers at 3 seconds and about 7.7 times as many at 150 milliseconds,
+ignoring jitter. If the reads start hanging while the circuit is closed, read
+timeouts alone leave it closed under either rule.
 
-The probe path has limits. The coordinator probes only an instance that an
-observation policy references and that is not rate-limited, so a hung instance
-outside those stays half-open until a counted failure reopens it. Probes open
-only HTTP circuits: a half-open WebSocket circuit whose live socket hangs is not
-reopened, and on a profile with no other route one caller at a time waits on it
-until the socket closes. Each probe waits out its own 5 second timeout, so at
-best, under steady traffic, a provider that hangs completely, probes included,
-opens about 10 to 12 seconds after its first request timeout. That first timeout
-itself comes up to one attempt budget after the hang starts. Backoff from earlier
-probe failures that were not timeouts can hold the first probe back by up to
-36 seconds, and after a successful due probe the next due probe waits up to 60
-seconds. The open does not take the provider out for long: the circuit is half-open
-again about a second later, and later probes back off until they are 24 to 36
-seconds apart, so it reopens on each probe timeout and in between admits callers
-as above.
+On HTTP, under steady traffic with probes eligible and no prior timeout on record,
+two unanswered probes can open a fully hung provider's circuit in about 10 to 12
+seconds after the first request timeout. The request may already have spent its
+attempt budget before asking for a probe. Probe timing has no fixed worst case.
+Ordinary failure backoff can delay the next probe by up to 36 seconds, an
+authentication refusal sets a 120-second backoff, and an HTTP rate limit can defer
+probes until its cooldown expires. A successful request-triggered probe can also
+space the next such probe up to 60 seconds from its start. A probe needs an
+observation-policy reference and admission. With the default recovery timeout, the
+circuit becomes eligible for another trial about a second after each open.
 
-One successful half-open attempt closes the circuit, whatever opened it. The lease
-admits one attempt at a time for every profile that shares the breaker, and
-attempts come from callers with different budgets. A rule that needed two
-successes in a row would let any attempt whose budget cannot fit a recovered but
-slow provider reopen the circuit and start the count again, so that provider
-would stay out of service for as long as short-budget callers kept arriving.
-A short-budget trial that times out holds the lease only for its attempt, and
-once a trial succeeds the circuit closes. The cost falls on callers whose budget is
-shorter than that provider's latency: once the circuit is closed, such a caller
-spends its attempt's share of the budget there and fails unless another provider
-answers in time, where an open circuit would have refused it at once.
-Closed-state timeouts are neutral, so those callers do not reopen the circuit. The
-probe coordinator's `eth_chainId` success still never closes a circuit, because
-that answer says little about whether the provider can serve reads.
+The coordinator's probes open only the upstream instance's HTTP circuit. If a live
+WebSocket hangs while its circuit is half-open, request timeouts leave it
+half-open. On a profile with no other eligible route, one leased request at a time
+can wait out its attempt budget on that socket.
+
+One successful half-open attempt closes the circuit, whatever opened it. Profiles
+share the trial lease, and callers have different budgets. A trial whose budget
+expires releases the lease. The first trial that succeeds closes the circuit, so a
+recovered provider can serve ordinary traffic immediately after that success. The
+cost falls on callers whose budget is shorter than that provider's latency: once
+the circuit is closed, such a caller spends its attempt's share of the budget
+there and fails unless another provider answers in time, where an open circuit
+would have refused it at once. Closed-state timeouts are neutral, so those callers
+do not reopen the circuit. The probe coordinator's `eth_chainId` success still
+never closes a circuit, because that answer says little about whether the provider
+can serve reads.
 
 System requests must still close a circuit. While a peer's circuit is closed and
 not rate-limited, a half-open HTTP route ranks behind it
