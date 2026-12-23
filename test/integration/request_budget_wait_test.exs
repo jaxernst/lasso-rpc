@@ -157,8 +157,9 @@ defmodule Lasso.RequestBudgetWaitTest do
   test "200 waiting reads finish in the time the budget allows and none is starved", ctx do
     publish(ctx, [%{requests_per_second: 200, burst: 20}])
 
+    # Arrivals spread over 0.2 s keep the reads under the node's per-upstream connection limit.
     started = System.monotonic_time(:millisecond)
-    replies = concurrently(200)
+    replies = paced(200, 1_000)
     elapsed = System.monotonic_time(:millisecond) - started
 
     assert Enum.all?(replies, &(&1.body["result"] == "0x10")), inspect(errors(replies))
