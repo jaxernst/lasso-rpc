@@ -1,0 +1,74 @@
+# Throwaway: checks that a commit's prod release builds and starts with a file profile.
+name: Scratch release smoke
+
+on:
+  push:
+    branches: [scratch/rig-release-smoke]
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: release ${{ matrix.ref }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [c23e10571e1d644ed0c3a64e9d5bd803d45543e7, d368688d7f864a586a7f4cf274bb17f313bba607, v0.14.0]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          fetch-depth: 0
+      - uses: erlef/setup-beam@v1
+        with:
+          elixir-version: "1.18.4"
+          otp-version: "28.0.4"
+          version-type: strict
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: build release as the rig's run.sh does
+        env:
+          MIX_ENV: prod
+        run: |
+          mix local.hex --force --if-missing
+          mix local.rebar --force --if-missing
+          mix deps.get --only prod
+          mix compile
+          mix assets.setup
+          mix assets.deploy
+          mix release --overwrite
+      - name: start with a file profile and two mock upstreams
+        run: |
+          data=$RUNNER_TEMP/data
+          mkdir -p $data/config/profiles $data/benchmark_snapshots
+          cat > $RUNNER_TEMP/mock.mjs <<'JS'
+          import {createServer} from 'node:http'
+          for (const port of [45311, 45312]) createServer(async (req, res) => {
+            let body = ''; for await (const c of req) body += c
+            const b = JSON.parse(body), one = ({id, method}) => ({jsonrpc: '2.0', id,
+              result: method === 'eth_chainId' ? '0x89' : method === 'net_version' ? '137' : '0x10'})
+            res.setHeader('content-type', 'application/json')
+            res.end(JSON.stringify(Array.isArray(b) ? b.map(one) : one(b)))
+          }).listen(port, '127.0.0.1')
+          JS
+          node $RUNNER_TEMP/mock.mjs &
+          printf '%s\n' '---' 'name: Public RPC' 'slug: public' '---' 'chains:' '  polygon:' \
+            '    chain_id: 137' '    block_time_ms: 2000' '    providers:' \
+            '      - id: "up1"' '        url: "http://127.0.0.1:45311"' \
+            '      - id: "up2"' '        url: "http://127.0.0.1:45312"' > $data/config/profiles/public.yml
+          cd $data
+          env -i PATH=$PATH HOME=$data LANG=en_US.UTF-8 PORT=45310 LASSO_DATA_DIR=$data \
+            RELEASE_DISTRIBUTION=none PHX_SERVER=true ERL_AFLAGS='+S 3:3' \
+            $GITHUB_WORKSPACE/_build/prod/rel/lasso/bin/lasso start > $RUNNER_TEMP/lasso.log 2>&1 &
+          for i in $(seq 1 180); do curl -fsS http://127.0.0.1:45310/api/health && break; sleep 1; done
+          sleep 5
+          curl -fsS -H 'content-type: application/json' \
+            -d '{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","latest"]}' \
+            http://127.0.0.1:45310/rpc/polygon | tee $RUNNER_TEMP/answer.json
+          grep -q '"result"' $RUNNER_TEMP/answer.json
+      - if: always()
+        run: tail -60 $RUNNER_TEMP/lasso.log || true
