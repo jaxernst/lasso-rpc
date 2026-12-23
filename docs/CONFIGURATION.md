@@ -85,17 +85,27 @@ chains:
 The configured `chain_id` is the expected identity of every provider on that
 chain. A background HTTP `eth_chainId` probe that returns a readable, different
 chain ID rejects the provider. An empty, null or malformed answer is an ordinary
-probe failure and leaves identity as it was. Once observed, a rejection blocks HTTP dispatch even while the
-provider's circuit is closed; requests can fail over to another eligible route.
+probe failure and leaves identity as it was. Once observed, a rejection blocks the
+provider's HTTP and WebSocket dispatch even while its circuits are closed; requests
+can fail over to another eligible route.
 A later matching probe clears the identity rejection without resetting circuit
 state. Transport errors, rate limits, and JSON-RPC errors cannot clear it.
+While a provider is rejected, Lasso rechecks its identity every 5 minutes, or at
+its `chain_identity_interval_ms` when that is shorter. This one check runs even
+when periodic identity probes are off (`background_observations: false`, a
+reserved provider or a small request budget): a refused provider sends nothing,
+so no timed-out request would ask for a probe, and without the recheck the
+refusal could not end. It costs at most about 290 `eth_chainId` calls a day per
+rejected provider.
 
 Identity observations are local to the physical endpoint (chain, URLs, and
 authentication). Rejection survives unrelated configuration changes; stale probe
 completions cannot clear it. A changed or newly configured endpoint has no identity
 verdict and keeps normal admission behavior until observed. This is protection
 against observed misconfiguration, not mandatory verification before first use.
-HTTP observations do not establish the identity of a separate WebSocket URL.
+The probe runs over HTTP, and its rejection also refuses a separate WebSocket URL
+that serves the right chain, since a refused read is safer than a wrong answer. A
+matching HTTP probe does not verify a separate WebSocket URL.
 
 A provider that switches to a different chain while Lasso is running is caught
 at its next identity probe: the scheduled one every `chain_identity_interval_ms`
@@ -105,8 +115,11 @@ like any other. In a profile with two head-observing upstreams, a taller wrong
 chain sets the mark the other is measured against, so Lasso treats the right
 provider as behind and can send `latest` reads to the wrong chain. With three or
 more, a head more than the agreement band (at most 20 blocks) above their lower
-median cannot set the mark. A rejection stops only the provider's HTTP route and
-HTTP head polls; a WebSocket route and its `newHeads` head carry on. The harm can
+median cannot set the mark. A rejection stops the provider's HTTP and WebSocket
+reads and its HTTP head polls, keeps its `newHeads` head out of head rounds and the
+head snapshot, and starts a new upstream subscription on another provider.
+Subscriptions already running on the provider stay there, and a subscription's
+failover can still choose it. The harm can
 outlast the window: a client that read the wrong chain's higher `latest` may keep
 waiting for that height after the provider is rejected, until the client
 restarts. A shorter `chain_identity_interval_ms` narrows the scheduled window at
