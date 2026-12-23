@@ -921,7 +921,7 @@ defmodule Lasso.RPC.RequestPipeline do
         channel.profile,
         [channel],
         ctx.chain_id,
-        origin_workload_key(ctx)
+        Workload.for_request(ctx.opts.request_origin, ctx.method)
       )
 
     case Map.get(summaries, {channel.instance_id, channel.transport}) do
