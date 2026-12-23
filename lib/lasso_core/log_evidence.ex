@@ -3,7 +3,7 @@ defmodule LassoCore.LogEvidence do
   Which `eth_getLogs` answers are checked against block evidence, and the verdict on one.
 
   A request is covered when its filter names one block by hash, or a numeric range of at most
-  `max_span/0` blocks, and `LassoCore.LogProof` can read its criteria. Every other request is
+  two blocks, and `LassoCore.LogProof` can read its criteria. Every other request is
   served as before with an unverified reason.
 
   Evidence for a requested block is a block `LassoCore.LogProof` verified, a verified header
@@ -53,10 +53,6 @@ defmodule LassoCore.LogEvidence do
           basis: basis(),
           blocks: [<<_::256>>]
         }
-
-  @doc "The most blocks a numeric range may span and still be checked."
-  @spec max_span() :: pos_integer()
-  def max_span, do: @max_span
 
   @doc """
   The blocks a logs request's params name, or why it is not checked. `LogProof.span/1` reads
@@ -312,6 +308,20 @@ defmodule LassoCore.LogEvidence do
 
   defp convicted({:unverified, :different_block}), do: {:contradicted, :different_block}
   defp convicted(verdict), do: verdict
+
+  @doc """
+  What a request gets when the answer it held is all that is left: `:error`, a retryable error,
+  when upstreams disagree about a block and none of the others settled it, otherwise
+  `:serve_marked`, the held answer marked unverified. A check that could not finish is always
+  served, and `on_dispute` names what a dispute gets.
+  """
+  @spec held(finding(), :error | :serve_marked) :: :error | :serve_marked
+  def held(%{verdict: {:unverified, :sources_disagree}}, :error), do: :error
+  def held(_finding, _on_dispute), do: :serve_marked
+
+  @doc "What a request whose upstreams disagree about a block gets, as `held/2` reads it."
+  @spec on_dispute() :: :error | :serve_marked
+  def on_dispute, do: :error
 
   # The rows the evidence commits, and why any other row leaves the answer unverified: a block
   # proven only by its header's bloom commits no row, and verified receipts commit none past

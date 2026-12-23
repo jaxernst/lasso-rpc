@@ -427,8 +427,7 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   # A logs answer is judged against its block evidence before the request accepts it. A matched
-  # answer needs no missing-block recovery; a contradicted one fails over. When the request has no
-  # head policy and no null recovery, an answer whose own header did not confirm the evidence's
+  # answer needs no missing-block recovery; a contradicted one fails over. An answer whose own header did not confirm the evidence's
   # block, that names other transaction hashes, or with a row the proof cannot read, is held while
   # the request's other candidates are tried. It gives way to an alternate that matches the
   # evidence or holds every log it has, or that was not checked. When two upstreams disagree, only
@@ -465,8 +464,8 @@ defmodule Lasso.RPC.RequestRunner do
       {nil, {_, _}, _verdict} -> {state, report}
       {nil, nil, {:contradicted, reason}} -> {:contradicted, reason, state}
       {nil, nil, :matched} -> {state, %{report | recovery: nil}}
-      {nil, nil, {:unverified, reason}} when reason in @held -> gap(state, report)
-      {nil, nil, @beyond} -> gap(state, report)
+      {nil, nil, {:unverified, reason}} when reason in @held -> {:gap, state}
+      {nil, nil, @beyond} -> {:gap, state}
       {nil, nil, _unverified} -> {state, report}
     end
   end
@@ -484,11 +483,6 @@ defmodule Lasso.RPC.RequestRunner do
     do: {:contradicted, :sources_disagree, state}
 
   defp past(_held, %{verdict: {_tag, reason}}, state, _report), do: {:contradicted, reason, state}
-
-  defp gap(%{walk: %{ctx: %{head_policy: nil, null_recovery: nil}}} = state, _report),
-    do: {:gap, state}
-
-  defp gap(state, report), do: {state, report}
 
   # The original answer stays unreleased, with its finding, until an alternate replaces it or
   # the request ends and serves it.
@@ -759,8 +753,9 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp alternate_failed(state, _attempt), do: state
 
-  # A held logs answer is released when an alternate that matched the evidence replaces it, and
-  # served unverified to a live caller however else the request ends.
+  # A held logs answer is released when an alternate that matched the evidence replaces it.
+  # However else the request ends, a live caller gets it unverified, or the dispute error when
+  # upstreams still disagree about its block.
   defp finish({:attempt, id}, ending, %{held_logs: %{attempt: original}, walk: walk} = state) do
     released =
       Shell.effect({:release_answer, :qualified, :log_gap_replaced}, %{walk | attempt: original})
@@ -772,11 +767,16 @@ defmodule Lasso.RPC.RequestRunner do
   defp finish(reply, _ending, %{held_logs: %{attempt: original, finding: finding}, walk: walk}) do
     walk = %{walk | attempt: original, ctx: %{walk.ctx | log_evidence: finding}}
 
-    if reply == {:stopped, :caller_gone} or caller_gone?(walk) do
-      walk = Shell.effect({:release_answer, :qualified, :caller_abandoned}, walk)
-      Shell.finish({:stop, :caller_abandoned}, walk)
-    else
-      Shell.finish(:serve_success, walk)
+    cond do
+      reply == {:stopped, :caller_gone} or caller_gone?(walk) ->
+        walk = Shell.effect({:release_answer, :qualified, :caller_abandoned}, walk)
+        Shell.finish({:stop, :caller_abandoned}, walk)
+
+      LassoCore.LogEvidence.held(finding, LogEvidence.on_dispute()) == :error ->
+        disputed(reply, walk)
+
+      true ->
+        Shell.finish(:serve_success, walk)
     end
   end
 
@@ -912,6 +912,24 @@ defmodule Lasso.RPC.RequestRunner do
 
     fallback? = fallback? and ending != :dispatch_budget_exhausted
     Shell.finish({:held, attempt, retry, fallback?}, %{ctx: ctx})
+  end
+
+  defp disputed(reply, walk) do
+    walk = Shell.effect({:release_answer, :qualified, :log_dispute}, walk)
+    %{ctx: ctx} = Shell.effect(:log_exhaustion, walk)
+    cause = RequestContext.terminal_reason(ctx) || :providers_exhausted
+    ctx = RequestContext.put_terminal_reason(ctx, cause)
+    ctx = %{ctx | log_evidence: Map.put(ctx.log_evidence, :dispute, true)}
+
+    retry =
+      case reply do
+        {:held, _id, retry} -> retry
+        _other -> :as_is
+      end
+
+    :ok = LogEvidence.disputed(walk.attempt.channel, ctx.chain_id)
+    error = LogEvidence.dispute_error(walk.attempt.channel)
+    Shell.finish({:return_local_error, retry}, %{ctx: ctx, local: error})
   end
 
   # The held original is served after its alternate, unless the caller has left.
