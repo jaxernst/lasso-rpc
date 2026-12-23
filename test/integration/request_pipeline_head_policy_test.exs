@@ -158,6 +158,8 @@ defmodule Lasso.RPC.RequestPipelineHeadPolicyTest do
 
     assert_receive {:refused, ^handler, %{count: 1},
                     %{reason: ^reason, mode: "local", profile: "public", chain_id: ^chain_id}}
+
+    refute_receive {:refused, ^handler, _, %{chain_id: ^chain_id}}
   end
 
   test "the floor provider can revise its hash at the accepted height", %{
