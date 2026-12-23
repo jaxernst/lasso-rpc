@@ -165,6 +165,10 @@ defmodule LassoCore.Classify do
   # Erigon rpc/jsonrpc/eth_receipts.go, v3.1 to v3.3.
   @pruned_old_data ~r/\Aold data not available due to pruning\z/
 
+  # A node behind the requested block that names both heights. The latest block it names must be
+  # lower than the requested one.
+  @beyond_node_latest ~r/\A\s*block (\d{1,20}) is beyond the latest block (\d{1,20}) of this node, retry later\.?\s*\z/
+
   @definitive_rate_limit_patterns [
     "chain is not available on free plan"
   ]
@@ -270,7 +274,8 @@ defmodule LassoCore.Classify do
     "unsupported block number",
     "block range extends beyond current head block",
     # A gateway's code 1 when no upstream behind it has reached the block
-    :upstream_height_below
+    :upstream_height_below,
+    :beyond_node_latest
   ]
 
   @capability_violation_patterns [
@@ -741,7 +746,9 @@ defmodule LassoCore.Classify do
   @doc """
   The static classification of an error before any provider rule: its category, the path
   that chose it and the constraint it claims. An HTTP 401 or 403 turns a definitive
-  invalid-request or parse-error code into a credential refusal.
+  invalid-request or parse-error code into a credential refusal. An HTTP 502, 503 or 504 turns
+  an otherwise unclassified server error into a server error that a provider rule may still
+  override.
   """
   @spec baseline(integer() | nil, term(), term(), term(), term()) ::
           {atom(), atom(), constraint_claim()}
@@ -827,6 +834,10 @@ defmodule LassoCore.Classify do
   defp status_baseline(status, message, category, :definitive_code)
        when status in [401, 403] and category in [:invalid_request, :parse_error],
        do: {credential_refusal_category(message), :http_status}
+
+  defp status_baseline(status, _message, :unclassified_server_error, :code_based)
+       when status in [502, 503, 504],
+       do: {:server_error, :gateway_status}
 
   defp status_baseline(_status, _message, category, path), do: {category, path}
 
@@ -951,6 +962,13 @@ defmodule LassoCore.Classify do
 
   defp pattern_matches?(message, :upstream_height_below),
     do: Regex.match?(~r/\bupstream height \d+ is less than \d+/, message)
+
+  defp pattern_matches?(message, :beyond_node_latest) do
+    case Regex.run(@beyond_node_latest, message, capture: :all_but_first) do
+      [requested, latest] -> String.to_integer(requested) > String.to_integer(latest)
+      _no_match -> false
+    end
+  end
 
   defp pattern_matches?(message, :upstream_lower_bound_above),
     do: Regex.match?(~r/\bupstream lower height \d+ of type [a-z]+ is greater than \d+/, message)

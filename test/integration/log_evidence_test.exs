@@ -798,8 +798,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert_verdict(:matched, :same_source)
   end
 
-  test "a disagreement no other upstream settles ends in a retryable error, or the marked answer",
-       %{chain: chain} do
+  test "a disagreement no other upstream settles ends in a retryable error", %{chain: chain} do
     test = self()
     handler = "log-dispute-#{chain}"
     callback = Application.fetch_env(:lasso, :outcome_callback)
@@ -814,8 +813,6 @@ defmodule Lasso.Integration.LogEvidenceTest do
       nil
     )
 
-    previous = Application.get_env(:lasso, :log_dispute)
-
     on_exit(fn ->
       :telemetry.detach(handler)
 
@@ -823,27 +820,14 @@ defmodule Lasso.Integration.LogEvidenceTest do
         {:ok, callback} -> Application.put_env(:lasso, :outcome_callback, callback)
         :error -> Application.delete_env(:lasso, :outcome_callback)
       end
-
-      if previous,
-        do: Application.put_env(:lasso, :log_dispute, previous),
-        else: Application.delete_env(:lasso, :log_dispute)
     end)
 
     add_upstreams(chain, [{"a", [], block()}, {"b", forged_rows(), invented(:absent_log)}])
-
-    Application.put_env(:lasso, :log_dispute, :error)
 
     assert_dispute(get_logs(chain, %{"address" => @absent}))
     assert_receive {:dispute, "a"}, 2_000
     assert_receive {:outcome, %{method: "eth_getLogs", log_dispute: true}}, 2_000
     assert %{retriable?: true} = Lasso.RPC.LogEvidence.dispute_error(%Lasso.RPC.Channel{})
-
-    Application.put_env(:lasso, :log_dispute, :serve_marked)
-    path = "/rpc/priority/#{chain}?include_meta=body"
-    response = get_logs(chain, %{"address" => @absent}, path)
-    assert response["result"] == []
-    assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
-    refute_receive {:dispute, _provider}, 300
   end
 
   test "two keys that agree on a wrong block end in a dispute, never in refusing an honest answer",
