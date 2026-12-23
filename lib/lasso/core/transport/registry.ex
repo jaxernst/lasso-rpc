@@ -881,7 +881,8 @@ defmodule Lasso.RPC.TransportRegistry do
     :api_key,
     :headers,
     :auth_headers,
-    :identity_config
+    :identity_config,
+    :request_budget
   ]
   @template_provider_keys @template_provider_keys ++
                             Enum.map(@template_provider_keys, &Atom.to_string/1)
