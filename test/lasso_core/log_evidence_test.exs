@@ -268,48 +268,19 @@ defmodule LassoCore.LogEvidenceTest do
 
   describe "source_order/3" do
     @now 1_000_000_000
-    @stale @now - 300_000_001
-    @old @now - 3_600_000_001
 
     for {label, routes, expected} <- [
-          {"unknown independent routes in request order, the answering one last",
+          {"other routes in the given order, the answering one last",
            [{"b", nil}, {"c", nil}, {"a", nil}], ~w(b c a)},
-          {"a quick independent route before the answering one",
-           [{"b", {60, @now}}, {"a", {20, @now}}], ~w(b a)},
-          {"an unknown answering route before a slow independent one",
-           [{"b", {700, @now}}, {"a", nil}], ~w(a b)},
-          {"a quick third before a slow second",
-           [{"b", {700, @now}}, {"c", {40, @now}}, {"a", nil}], ~w(c a b)},
-          {"the fastest known route when no independent one is quick",
-           [{"b", {900, @now}}, {"c", {400, @now}}, {"a", {600, @now}}], ~w(c a b)},
-          {"a slow time older than five minutes as unknown", [{"b", {700, @stale}}, {"a", nil}],
-           ~w(b a)},
-          {"a quick time older than five minutes as still quick",
-           [{"b", nil}, {"c", {60, @stale}}, {"a", nil}], ~w(c b a)},
-          {"a quick time older than an hour as unknown",
-           [{"b", nil}, {"c", {60, @old}}, {"a", nil}], ~w(b c a)},
-          {"a route at 200 ms as quick", [{"b", {200, @now}}, {"a", nil}], ~w(b a)},
-          {"a quicker answering route before one at 250 ms",
-           [{"b", {250, @now}}, {"a", {50, @now}}], ~w(a b)},
-          {"routes within twice the quickest one's time in request order",
-           [{"b", {160, @now}}, {"c", {80, @now}}, {"a", nil}], ~w(b c a)},
-          {"a quick route over twice the quickest one's time after it, before an unknown one",
-           [{"b", {180, @now}}, {"d", nil}, {"e", {240, @now}}, {"c", {80, @now}}, {"a", nil}],
-           ~w(c b d a e)},
-          {"routes under 50 ms in request order",
-           [{"b", {50, @now}}, {"c", {4, @now}}, {"a", nil}], ~w(b c a)},
-          {"a known quick route before an unknown one",
-           [{"b", nil}, {"c", {40, @now}}, {"a", nil}], ~w(c b a)},
-          {"a failed route after a slow one",
-           [{"b", {:failed, @now}}, {"c", {1_900, @now}}, {"a", nil}], ~w(a c b)},
-          {"a failed answering route last", [{"b", {700, @now}}, {"a", {:failed, @now}}],
-           ~w(b a)},
-          {"a failure older than five minutes as unknown", [{"b", {:failed, @stale}}, {"a", nil}],
-           ~w(b a)},
-          {"a lapsed route after a slow one",
-           [{"b", {:lapsed, @now}}, {"c", {1_900, @now}}, {"a", nil}], ~w(a c b)},
-          {"a lapse older than 30 s as unknown",
-           [{"b", {:lapsed, @now - 30_000_001}}, {"c", {700, @now}}, {"a", nil}], ~w(b a c)}
+          {"the answering route first in the list still last", [{"a", nil}, {"b", nil}], ~w(b a)},
+          {"a route that failed after the answering one", [{"b", @now}, {"c", nil}, {"a", nil}],
+           ~w(c a b)},
+          {"failed routes last in the given order, the answering one among them",
+           [{"a", @now}, {"c", @now - 1}, {"b", nil}], ~w(b a c)},
+          {"a failure five minutes old as failed", [{"b", @now - 300_000_000}, {"a", nil}],
+           ~w(a b)},
+          {"a failure older than five minutes as forgotten",
+           [{"b", @now - 300_000_001}, {"a", nil}], ~w(b a)}
         ] do
       test "puts #{label}" do
         assert LogEvidence.source_order(unquote(Macro.escape(routes)), "a", @now) ==
@@ -318,80 +289,32 @@ defmodule LassoCore.LogEvidenceTest do
     end
   end
 
-  describe "speed/3" do
-    for {label, evidence, receipts, ms, expected} <- [
-          {"a whole block's time", {:verified, %{}}, true, 20, 20},
-          {"a slow whole block's time", {:verified, %{}}, true, 700, 700},
-          {"no time for a quick header alone", {:header, %{}}, false, 20, nil},
-          {"a slow header's time", {:header, %{}}, false, 700, 700},
-          {"a header's time over 200 ms", {:header, %{}}, false, 250, 250},
-          {"no time for a held block read quickly", {:verified, %{}}, false, 20, nil},
-          {"no time for a quick route out of time", {:unverified, :evidence_late}, false, 20,
-           nil},
-          {"no time for a quick null", {:unverified, :evidence_unavailable}, false, 20, nil},
-          {"a failure for an error answer", {:unverified, :evidence_error}, true, 20, :failed},
-          {"a failure for an unreadable answer", {:unverified, :unreadable_evidence}, false, 20,
-           :failed},
-          {"a failure for a header of another block", {:unverified, :evidence_mismatch}, false,
-           20, :failed},
-          {"a failure for a header that does not hash to itself",
-           {:unverified, :header_hash_mismatch}, false, 20, :failed},
-          {"a failure for receipts that do not rebuild the root",
-           {:unverified, :receipts_root_mismatch}, true, 20, :failed},
-          {"nothing for a local refusal, however slow", {:unverified, :evidence_busy}, true,
-           1_900, nil},
-          {"nothing for a crashed read", {:unverified, :evidence_failed}, true, 1_900, nil},
-          {"no failure for a format Lasso cannot read", {:unverified, :unknown_receipt_type},
-           true, 20, nil}
+  describe "failed?/2" do
+    for {label, evidence, in_time, expected} <- [
+          {"a whole block in time is no failure", {:verified, %{}}, true, false},
+          {"a header in time is no failure", {:header, %{}}, true, false},
+          {"a bloom's header in time is no failure", {:ruled_out, %{}}, true, false},
+          {"a whole block after the wait is a failure", {:verified, %{}}, false, true},
+          {"reads past the route's time are a failure", {:unverified, :evidence_late}, false,
+           true},
+          {"an error answer is a failure", {:unverified, :evidence_error}, true, true},
+          {"an unreadable answer is a failure", {:unverified, :unreadable_evidence}, true, true},
+          {"a header of another block is a failure", {:unverified, :evidence_mismatch}, true,
+           true},
+          {"a header that does not hash to itself is a failure",
+           {:unverified, :header_hash_mismatch}, true, true},
+          {"receipts that do not rebuild the root are a failure",
+           {:unverified, :receipts_root_mismatch}, true, true},
+          {"a block not there yet says nothing", {:unverified, :evidence_unavailable}, true, nil},
+          {"a local refusal says nothing", {:unverified, :evidence_busy}, false, nil},
+          {"a crashed read says nothing", {:unverified, :evidence_failed}, false, nil},
+          {"a format Lasso cannot read says nothing", {:unverified, :unknown_receipt_type}, true,
+           nil}
         ] do
-      test "keeps #{label}" do
-        assert LogEvidence.speed(
-                 unquote(Macro.escape(evidence)),
-                 unquote(receipts),
-                 unquote(ms)
-               ) == unquote(expected)
+      test unquote(label) do
+        assert LogEvidence.failed?(unquote(Macro.escape(evidence)), unquote(in_time)) ==
+                 unquote(expected)
       end
-    end
-  end
-
-  describe "kept_time/3" do
-    @now 1_000_000_000
-    @old @now - 3_600_000_001
-
-    for {label, reads, expected} <- [
-          {"a first slow time as it is", [700], 700},
-          {"a quick route quick after one slow read", [20, 847], 50},
-          {"a slow route slow after one lucky read", [300, 19], 159},
-          {"a really slow route slow after a few reads", [20, 900, 900, 900, 900], 400},
-          {"a route kept at 0 ms slow after a few slow reads", [0, 900, 900, 900, 900], 400},
-          {"a route quicker after a run of quick reads", [700, 20, 20, 20], 105},
-          {"a first failure as failed", [:failed], :failed},
-          {"a timed route's failure as a lapse", [20, :failed], :lapsed},
-          {"a slow route's failure as a lapse", [700, :failed], :lapsed},
-          {"failures at once as one lapse", [20, :failed, :failed], :lapsed},
-          {"a time after a failure as it is", [:failed, 700], 700},
-          {"a time after a lapse as it is", [20, :failed, 700], 700}
-        ] do
-      test "keeps #{label}" do
-        kept =
-          Enum.reduce(unquote(reads), nil, fn ms, last ->
-            {LogEvidence.kept_time(last, ms, @now), @now}
-          end)
-
-        assert elem(kept, 0) == unquote(expected)
-      end
-    end
-
-    test "keeps a read as it is once a quick time is an hour old or a slow one five minutes" do
-      stale = @now - 300_000_001
-      assert LogEvidence.kept_time({20, stale}, 847, @now) == 50
-      assert LogEvidence.kept_time({20, @old}, 847, @now) == 847
-      assert LogEvidence.kept_time({700, stale}, 20, @now) == 20
-    end
-
-    test "keeps a failure after a lapse's 30 s as failed" do
-      assert LogEvidence.kept_time({:lapsed, @now - 30_000_000}, :failed, @now) == :lapsed
-      assert LogEvidence.kept_time({:lapsed, @now - 30_000_001}, :failed, @now) == :failed
     end
   end
 
@@ -402,17 +325,6 @@ defmodule LassoCore.LogEvidenceTest do
     assert LogEvidence.vouched({"h", :same, now - 5_000_001}, "h", now) == nil
     assert LogEvidence.vouched({"h", :same, now}, "other", now) == nil
     assert LogEvidence.vouched(nil, "h", now) == nil
-  end
-
-  test "spare?/2 reads a second route unless every route's last read failed" do
-    now = 1_000_000_000
-    stale = now - 300_000_001
-    assert LogEvidence.spare?([{"b", {:failed, now}}, {"a", nil}], now)
-    assert LogEvidence.spare?([{"b", {:failed, now}}, {"a", {:failed, stale}}], now)
-    assert LogEvidence.spare?([{"b", {:failed, now}}, {"a", {700, now}}], now)
-    refute LogEvidence.spare?([{"b", {:failed, now}}, {"a", {:failed, now}}], now)
-    refute LogEvidence.spare?([{"b", {:lapsed, now}}, {"a", {:failed, now}}], now)
-    assert LogEvidence.spare?([{"b", {:lapsed, now - 30_000_001}}, {"a", {:failed, now}}], now)
   end
 
   test "settled?/2 waits for every requested block", ctx do

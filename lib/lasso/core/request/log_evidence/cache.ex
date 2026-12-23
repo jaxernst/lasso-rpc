@@ -92,21 +92,12 @@ defmodule Lasso.RPC.LogEvidence.Cache do
     ArgumentError -> :ok
   end
 
-  @doc "Keeps a verified block, and its height for `verified_at?/2`; any other evidence is ignored."
+  @doc "Keeps a verified block; any other evidence is ignored."
   @spec put_block(pos_integer(), term(), term()) :: :ok
-  def put_block(chain_id, {:verified, %{hash: hash, number: number} = block}, source) do
-    put({chain_id, :verified, number}, true)
-    put({chain_id, :block, hash}, {source, block})
-  end
+  def put_block(chain_id, {:verified, %{hash: hash} = block}, source),
+    do: put({chain_id, :block, hash}, {source, block})
 
   def put_block(_chain_id, _evidence, _source), do: :ok
-
-  @doc "Whether the node verified a block at the selector's height for any profile of the chain."
-  @spec verified_at?(pos_integer(), LassoCore.LogEvidence.selector()) :: boolean()
-  def verified_at?(chain_id, {:number, number}),
-    do: lookup({chain_id, :verified, number}) != :none
-
-  def verified_at?(_chain_id, {:hash, _hash}), do: false
 
   # The header is decoded only when the block is missing.
   defp by_hash(chain_id, hash) do

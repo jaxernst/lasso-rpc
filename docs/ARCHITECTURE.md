@@ -777,49 +777,27 @@ declared history. So an upstream the profile never asks for logs can still suppl
 selection uses HTTP unless the request pins a transport, so a provider reachable only over
 WebSocket supplies evidence only as the answering route, and a socket that is down is not asked
 for on each fetch. It ranks with `:priority` for a priority request and as load balancing
-otherwise, since source speed decides the order. A read is pinned to the channel the selection
+otherwise, which spreads the reads. A read is pinned to the channel the selection
 chose and can only be refused, never moved to another provider. A profile whose routes leave no
 provider for all three methods gets no evidence. A request pinned to a provider takes its next
 three candidates instead, so a strict pin reads only its provider. The attempt's own route is
 added when the narrowed capture still holds its instance, one route per upstream instance,
-opening a channel no request has used yet for at most 500 ms, and the fetch orders them by each
-instance's kept evidence time in the profile (`LassoCore.LogEvidence.source_order/3`). Other
-instances that took at most 200 ms come first: those within twice the quickest one's time, or 50
-ms, in the selection's order, so instances about as quick share the reads, then the others,
-fastest first. A time of at most 200 ms counts for an hour; a slower one or a failure counts for
-five minutes, and a failure of an instance that had a time counts for 30 s. Instances with no
-time that counts follow in the selection's order, so an untimed instance is tried only while no
-quick one is known; then the rest, fastest first, with an untimed answering route before any
-route known to be slow. A completed header and receipts read records its time; a header alone, a
-block the node already held, evidence that does not verify, or a route out of time records its
-time only when it is over 200 ms, since receipts are the slow part. No single read decides an
-instance's kept time: a slower read at most doubles it, or raises it to 50 ms, and a quicker one
-moves it halfway, so one slow read does not shelve a quick source and one lucky read does not
-promote a slow one; a first read, or one after a failure or once the kept time has expired, is
-kept as read (`LassoCore.LogEvidence.kept_time/3`). A read the upstream answers with an error
-(an HTTP error, a 429 or a method refusal among them), with something unreadable, with a header
-for another block, or with evidence that does not hash to what it claims records a failure,
-which puts the instance after every other until the failure expires
-(`LassoCore.LogEvidence.speed/3`). A method refusal learned from client traffic never covers
-these reads, since a refusal for a fixed block cannot show the method fails at head. A header
-for another block is the upstream's fault even across a fork, as an honest node answers a number
-with its block at that number. Lasso's own refusal of a read (its capacity or response byte
-budget), a read that never left the node, a crash of the read's process and evidence in a format
-Lasso cannot read record nothing. When every route's last read failed, as on a chain whose
-receipts never verify, a fetch reads one route and no second, so a cold block costs one header
-and one receipts read and the answer is served unverified. A slow time or a failure stays five
-minutes, since a cold connection or a rate limit passes, so a slow independent source costs the
-full wait at most about once every five minutes. A failure after a recorded time puts the source
-last for only 30 s after the latest failure, since a quick source's rate limit usually passes
-sooner, and while it is last, blocks that only it serves quickly, such as older ones, wait on
-slower sources. Another failure within that window restarts it. A failure after the window
-expires, with no fresh time, puts it last for five minutes. A quick source refreshes its time
-whenever it is read. In a profile whose only independent sources are slow, answers are judged
-`same_source` against the answering route's own evidence for those five minutes, unless the
-answering route is itself slower. Until
-its time expires, blocks that need only a header are read elsewhere too, and when no other
-instance is quick they read the answering route's own evidence, which judges its answer
-`same_source` and a later candidate's answer independently.
+opening a channel no request has used yet for at most 500 ms, and the fetch reads the other
+instances in the selection's order, then the answering route, and last, in the same order, every
+instance whose reads failed in the profile within five minutes
+(`LassoCore.LogEvidence.source_order/3`). Reads fail when the upstream answers with an error (an
+HTTP error, a 429 or a method refusal among them), with something unreadable, with a header for
+another block, or with evidence that does not hash to what it claims, when they run out of the
+route's time, or when they end after the request's 500 ms wait (`LassoCore.LogEvidence.failed?/2`);
+reads that end within the wait clear the record. Some free providers fail every evidence read,
+and without the record they would take a fetch's two routes on every block. A method refusal
+learned from client traffic never covers these reads, since a refusal for a fixed block cannot
+show the method fails at head. A header for another block is the upstream's fault even across a
+fork, as an honest node answers a number with its block at that number. Lasso's own refusal of a
+read (its capacity or response byte budget), a read that never left the node, a crash of the
+read's process, a block the upstream does not have yet and evidence in a format Lasso cannot read
+change nothing. When every route has failed, the order stays as selected and the fetch still
+reads two.
 
 The fetch skips a route that refuses `eth_getBlockByNumber`, `eth_getBlockByHash` or
 `eth_getBlockReceipts`, by declaration or as
@@ -840,17 +818,6 @@ by hash or number, and only then is its bloom read. Receipts are read, by the he
 that they are that block's even if the upstream moves to another at its height, once the header
 shows that any waiting filter's bloom admits the block, unless the node already holds a verified block
 under the header's hash, which is then used and credited to the route that named the hash.
-On a chain whose last receipts read returned at least 128 KB, a fetch for a block at or below
-the consensus height whose header the node does not hold, at a height where the node holds no
-block verified for any profile, reads the receipts beside the header, by the same number or
-hash, and the read's process waits for the header to prove them, holding their bytes within the
-response byte budget until then. Receipts
-read by number that do not rebuild the header's root may be another block's at that height, so
-they are read once more by the header's hash on the same route, and only that second mismatch
-counts against it. When no waiting filter's bloom admits the block, the fetch ends with the
-header and stops the receipts read. Large receipts are where reading them after the header
-costs the most time, and where they are small the extra read for a block its bloom rules out
-would cost more calls than the time it saves.
 Evidence is credited to the route that supplied it when it arrives. A node runs at most 32
 fetches. Verified headers and blocks are cached by hash, shared by the chain's profiles, and
 evicted oldest first past 64 MB for the node. A header proves only its own hash, so the hint
@@ -863,7 +830,7 @@ holds, since the caller, not an upstream, chose the hash. The cache lives in
 its size, so the bound covers the memory held; decoded, a response's strings can be slices of
 the whole response. A request uses a cached block only when it names the hash or its own
 profile's hint does. When the profile's hint led to a block the answering upstream supplied
-itself, a match on it waits for one header at that number from the quickest other route, as
+itself, a match on it waits for one header at that number from the first other route, as
 evidence reads order them, within the same wait: a header naming another hash holds the answer
 (`sources_disagree`) with the block, its source and the hint kept, so only a match on another
 upstream's evidence replaces it. A header naming the block only guards against a block the
@@ -894,7 +861,7 @@ against every requested block. Evidence for a numbered block never convicts an a
 source's word alone when the answer names no row in that block, or names another block there.
 At any height, such an answer is convicted only when one header read during the request reports
 the evidence's hash. That header comes from the answering upstream, whose own block then shows
-its answer wrong, or, when its route cannot be used, from the quickest route, as evidence reads
+its answer wrong, or, when its route cannot be used, from the first route, as evidence reads
 order them, that is neither the answering upstream nor the evidence's source. The read gets
 the rest of the answer's wait. A header naming another hash leaves the answer unverified
 (`sources_disagree`), never becomes the profile's hint, and drops the hint at its height; no
@@ -906,8 +873,8 @@ same wait, as any fetch the request starts (one header read by number, then its 
 hash when the filter's bloom admits the block and the node does not already hold it, and the
 same from one spare route if that one fails), and the answer is judged again against it with
 its bloom-only rows and header confirmation as before, but never a second fetch. Routes are
-asked in speed order, except that the upstream that supplied the replaced block and then the
-answering upstream are asked last: a quick liar would only repeat the block it planted, and the
+asked in the usual order, except that the upstream that supplied the replaced block and then the
+answering upstream are asked last: a liar would only repeat the block it planted, and the
 answering upstream's own block never counts here, since it already named that block and would only
 vouch for itself. The new evidence names its source and stays for the request's alternates only
 when it settles the answer. Without another source's proven evidence in time, or when the answer

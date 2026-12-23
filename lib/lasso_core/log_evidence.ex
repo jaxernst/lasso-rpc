@@ -22,19 +22,16 @@ defmodule LassoCore.LogEvidence do
   alias LassoCore.LogProof
 
   @max_span 2
-  @quick_ms 200
-  @alike_ms 50
-  @quick_ttl_us 3_600_000_000
-  @retry_ttl_us 300_000_000
-  @lapse_ttl_us 30_000_000
+  @failed_ttl_us 300_000_000
   # What another route's header said of a block stands this long, so a block costs about one
   # header per interval and a reorg leaves a match on the replaced block standing no longer.
   @vouch_ttl_us 5_000_000
 
-  # The upstream's own doing: an error answer, an unreadable one, a header for another block,
-  # or evidence that does not hash to what it claims. A format Lasso cannot read fails on every
-  # source and is not one source's fault.
-  @source_faults [
+  # The route's own doing: an error answer, an unreadable one, a header for another block,
+  # evidence that does not hash to what it claims, or reads that outlast the route's time. A
+  # format Lasso cannot read fails on every source and is not one source's fault.
+  @route_faults [
+    :evidence_late,
     :evidence_error,
     :unreadable_evidence,
     :evidence_mismatch,
@@ -44,8 +41,6 @@ defmodule LassoCore.LogEvidence do
     :malformed_receipts,
     :receipts_root_mismatch
   ]
-  # Lasso's own refusal of the read, or a crash of the process reading it.
-  @local [:evidence_busy, :evidence_failed]
 
   @type selector :: {:hash, <<_::256>>} | {:number, non_neg_integer()}
   @type evidence ::
@@ -100,110 +95,35 @@ defmodule LassoCore.LogEvidence do
   def names?(_selector, _header), do: false
 
   @doc """
-  The order a fetch reads evidence routes in. Each route comes as its instance with its kept time
-  from `kept_time/3`, `:failed` or `:lapsed`, and when it was taken, `{ms, at_us}`, or `nil`. A
-  time of at most 200 ms counts for an hour; a slower one or a failure counts for five minutes,
-  since a cold connection or a rate limit passes, and a lapse, a timed route's first failure, for
-  30 s, since a good source's rate limit is brief; older entries count as unknown. Quick routes
-  other than the answering one come first: those within twice the quickest one's time, or 50 ms,
-  in the given order, so routes about as quick share the reads, then the others, fastest first.
-  Unknown routes follow in the given order, so one is tried only while no quick one is known; then
-  the rest, fastest first, an unknown answering route before any known slow one, and failed routes
-  last.
+  The order a fetch reads evidence routes in, each route given as its instance with when its last
+  read failed, or `nil`: the routes other than the answering one in the given order, then the
+  answering one, then every route that failed within five minutes, in the given order. Some
+  upstreams fail every evidence read, so without this they would take a fetch's two routes again
+  and again.
   """
-  @spec source_order(
-          [{term(), {non_neg_integer() | :failed | :lapsed, integer()} | nil}],
-          term(),
-          integer()
-        ) :: [term()]
+  @spec source_order([{term(), integer() | nil}], term(), integer()) :: [term()]
   def source_order(routes, answering, now_us) do
-    timed = :lists.map(fn {id, last} -> {id, recent(last, now_us)} end, routes)
-    quick = in_tier(timed, answering, :quick)
-    quickest = :lists.foldl(fn {_id, ms}, least -> min(ms, least) end, @quick_ms, quick)
-    alike_ms = max(2 * quickest, @alike_ms)
-    alike = :lists.filter(fn {_id, ms} -> ms <= alike_ms end, quick)
-    slower = :lists.filter(fn {_id, ms} -> ms > alike_ms end, quick)
-    unknown = in_tier(timed, answering, :unknown)
-    rest = :lists.sort(&faster?/2, in_tier(timed, answering, :rest))
-    order = alike ++ :lists.sort(&faster?/2, slower) ++ unknown ++ rest
-    :lists.map(fn {id, _ms} -> id end, order)
+    {failed, usable} =
+      :lists.partition(fn {_id, at_us} -> failed_since?(at_us, now_us) end, routes)
+
+    {own, others} = :lists.partition(fn {id, _at_us} -> id == answering end, usable)
+    :lists.map(fn {id, _at_us} -> id end, others ++ own ++ failed)
   end
 
-  @doc """
-  Whether a fetch over these routes, timed as for `source_order/3`, may read a second one: not
-  when every route's last read failed recently, as on a chain whose evidence no
-  source can prove, where a second route would cost two more reads for the same failure.
-  """
-  @spec spare?([{term(), {non_neg_integer() | :failed | :lapsed, integer()} | nil}], integer()) ::
-          boolean()
-  def spare?(routes, now_us),
-    do: :lists.any(fn {_id, last} -> recent(last, now_us) != :failed end, routes)
-
-  defp in_tier(routes, answering, tier),
-    do: :lists.filter(fn route -> tier(route, answering) == tier end, routes)
-
-  defp recent({:lapsed, at_us}, now_us) when now_us - at_us <= @lapse_ttl_us, do: :failed
-  defp recent({:lapsed, _at_us}, _now_us), do: nil
-
-  defp recent({ms, at_us}, now_us)
-       when is_integer(ms) and ms <= @quick_ms and now_us - at_us <= @quick_ttl_us,
-       do: ms
-
-  defp recent({ms, at_us}, now_us) when now_us - at_us <= @retry_ttl_us, do: ms
-  defp recent(_last, _now_us), do: nil
-
-  defp tier({answering, _ms}, answering), do: :rest
-  defp tier({_id, nil}, _answering), do: :unknown
-  defp tier({_id, ms}, _answering) when is_integer(ms) and ms <= @quick_ms, do: :quick
-  defp tier(_route, _answering), do: :rest
-
-  defp faster?({_id, ms}, {_other, other_ms}), do: rank(ms) <= rank(other_ms)
-
-  defp rank(:failed), do: {1, 0}
-  defp rank(ms), do: {0, ms || 0}
+  defp failed_since?(at_us, now_us), do: is_integer(at_us) and now_us - at_us <= @failed_ttl_us
 
   @doc """
-  What a route's evidence read leaves on record, given how it ended, whether the route read
-  receipts, and the time it took: a whole block's time; `:failed` when the upstream answered
-  with an error, something unreadable, or evidence that does not verify; nothing when Lasso
-  itself refused or lost the read; otherwise, for a header alone or a route out of time, only a
-  time that already shows the route slow, since receipts are the slow part.
+  Whether a route's evidence reads count as failed for `source_order/3`, given how they ended and
+  whether they ended within the request's wait: `true` when the upstream answered with an error,
+  something unreadable or evidence that does not verify, when the reads outlasted the route's
+  time, or when evidence came after the wait; `false` for evidence within the wait; `nil` when
+  Lasso itself refused or lost the read, or the block has no evidence there yet, which says
+  nothing about the route.
   """
-  @spec speed(evidence() | {:header, term()}, boolean(), non_neg_integer()) ::
-          non_neg_integer() | :failed | nil
-  def speed({:verified, _block}, true, ms), do: ms
-  def speed({:unverified, reason}, _receipts, _ms) when reason in @source_faults, do: :failed
-  def speed({:unverified, reason}, _receipts, _ms) when reason in @local, do: nil
-  def speed(_partial, _receipts, ms) when ms > @quick_ms, do: ms
-  def speed(_partial, _receipts, _ms), do: nil
-
-  @doc """
-  The time a route keeps after a read `speed/3` timed, given its entry as `source_order/3` takes
-  it, so that no single read decides its place: a slower read at most doubles the kept time, or
-  raises it to 50 ms, and a quicker one moves it halfway. A first read, or one after a failure or
-  once the kept time has expired, is kept as read. A failure is kept as `:lapsed` when the route
-  had a time or a lapse that still counts, as when one rate limit fails several reads at once, and
-  as `:failed` otherwise, so a timed route is put last for five minutes only when it fails again
-  after its 30 s.
-  """
-  @spec kept_time(
-          {non_neg_integer() | :failed | :lapsed, integer()} | nil,
-          non_neg_integer() | :failed,
-          integer()
-        ) :: non_neg_integer() | :failed | :lapsed
-  def kept_time(last, ms, now_us) when is_integer(ms) do
-    case recent(last, now_us) do
-      kept when is_integer(kept) and ms > kept -> min(ms, max(2 * kept, @alike_ms))
-      kept when is_integer(kept) -> div(kept + ms, 2)
-      _first -> ms
-    end
-  end
-
-  def kept_time({:lapsed, at_us}, :failed, now_us) when now_us - at_us <= @lapse_ttl_us,
-    do: :lapsed
-
-  def kept_time(last, :failed, now_us),
-    do: if(is_integer(recent(last, now_us)), do: :lapsed, else: :failed)
+  @spec failed?(evidence() | {:header, term()}, boolean()) :: boolean() | nil
+  def failed?({:unverified, reason}, _in_time) when reason in @route_faults, do: true
+  def failed?({:unverified, _reason}, _in_time), do: nil
+  def failed?(_evidence, in_time), do: not in_time
 
   @doc """
   What another route's header said of the block with this hash, `:same`, `:other` or `:none`, as
