@@ -62,7 +62,10 @@ defmodule LassoCore.Engine do
   `{:dispatch, id, :quorum, :peer, :request, deadline}`. The runner resolves `:peer` and
   reports an accepted answer as `{:ok, route, %{log_check: {:matched, blocks}, operator: operator}}`:
   its block digests travel only inside a filter check that matched, so an answer that was not
-  checked carries none and reads as unreadable, and one that failed the check is a failure. A peer refused before sending returns its
+  checked carries none and reads as unreadable, and one that failed the check is a failure. A
+  lane answer that missing-block recovery may replace carries the same facts as a fifth element,
+  `{:missing_block, route, answer, evidence, facts}`, and recovery runs as it does alone; the
+  answer settled is the one recovery serves, with the ending it would have had. A peer refused before sending returns its
   reservation. `LassoCore.Engine.Quorum` decides settlement from the held answers, and a
   difference sends one proof, `{:dispatch, id, :evidence, :none, {:log_proof, blocks}, until}`,
   which spends no send and reports `{:log_proof, %{lane: [verdict], peer: [verdict]}}`. A wait
@@ -100,6 +103,7 @@ defmodule LassoCore.Engine do
     state = new(%{policy | settle: :first_accepted}, clock)
 
     %{state | quorum: Quorum.new(settings)}
+    |> Map.put(:lane_facts, %{})
     |> Map.put(:timer_at, :none)
     |> Map.put(:now_us, 0)
   end
@@ -204,6 +208,21 @@ defmodule LassoCore.Engine do
     state = %{state | head_policy_error: id, method_rejected: false}
     advance(%{state | binding: {:next, :discard_passed_over}}, now_us)
   end
+
+  # Under quorum a lane answer that recovery may replace keeps its facts for settlement.
+  defp record(
+         %{quorum: %{}, lane_facts: known} = state,
+         id,
+         {:missing_block, route, answer, evidence, facts},
+         now
+       ),
+       do:
+         record(
+           %{state | lane_facts: Map.put(known, id, facts)},
+           id,
+           {:missing_block, route, answer, evidence},
+           now
+         )
 
   defp record(
          %{original: original} = state,
@@ -561,11 +580,12 @@ defmodule LassoCore.Engine do
 
     case reply do
       {:attempt, id} ->
-        conclude(state, answer(id, %{}), now_us)
+        facts = Map.get(Map.get(state, :lane_facts), id, %{})
+        conclude(state, answer(id, facts), ending, now_us)
 
       _error ->
         failed = %{reply: reply, cancel: cancel, ending: ending, sent: sends > 0}
-        conclude(state, {:failed, failed}, now_us)
+        conclude(state, {:failed, failed}, ending, now_us)
     end
   end
 
@@ -657,8 +677,17 @@ defmodule LassoCore.Engine do
     {:answer, id, blocks, operator}
   end
 
-  defp conclude(%{quorum: quorum, deadline_us: deadline} = state, lane, now_us),
-    do: settle_quorum(%{state | quorum: Quorum.lane(quorum, lane, now_us, deadline)}, now_us)
+  defp conclude(
+         %{quorum: quorum, deadline_us: deadline} = state,
+         lane,
+         ending \\ :winner,
+         now_us
+       ),
+       do:
+         settle_quorum(
+           %{state | quorum: Quorum.lane(quorum, lane, ending, now_us, deadline)},
+           now_us
+         )
 
   defp settle_quorum(%{quorum: quorum, deadline_us: deadline} = state, now_us) do
     {quorum, action} = Quorum.decide(quorum, now_us, deadline)

@@ -23,7 +23,9 @@ defmodule LassoCore.Engine.Quorum do
   observation, so two contradicted answers end in an error. Whether an unresolved disagreement
   returns an error or serves the lane's answer marked is `on_dispute`: `:error` or
   `:serve_marked`. With `observe: true` the lane's own reply is always served and the verdict
-  is still computed. Waits and proofs end 50 ms before the request deadline.
+  is still computed; the reply and its time differ from the lane alone only by the wait after
+  an accepted answer, so a lane error ends the request at once with `{:unavailable, :lane_failed}`.
+  Waits and proofs end 50 ms before the request deadline.
 
   Verdicts: `:agreed`; `:settled` when the proof contradicted only the other side and matched
   the served side on every differing block, or when every difference is `:unread` and the
@@ -68,7 +70,8 @@ defmodule LassoCore.Engine.Quorum do
       peer: {:unavailable, :not_sent},
       wait_until_us: :none,
       compared: :none,
-      proof: :none
+      proof: :none,
+      ending: :winner
     }
   end
 
@@ -91,17 +94,27 @@ defmodule LassoCore.Engine.Quorum do
   @spec start(map(), {non_neg_integer(), non_neg_integer()}) :: map()
   def start(quorum, range), do: %{quorum | range: range}
 
-  @doc "The lane's accepted answer or its chosen error. A held answer starts the peer's wait."
-  @spec lane(map(), answer() | failed(), integer(), integer()) :: map()
+  @doc """
+  The lane's accepted answer, with the ending serving it would have alone, or its chosen error.
+  A held answer starts the peer's wait.
+  """
+  @spec lane(map(), answer() | failed(), term(), integer(), integer()) :: map()
   def lane(
         %{settings: %{wait_us: wait}} = quorum,
         {:answer, _, _, _} = answer,
+        ending,
         now_us,
         deadline_us
       ),
-      do: %{quorum | lane: answer, wait_until_us: min(now_us + wait, deadline_us - @margin_us)}
+      do: %{
+        quorum
+        | lane: answer,
+          ending: ending,
+          wait_until_us: min(now_us + wait, deadline_us - @margin_us)
+      }
 
-  def lane(quorum, {:failed, _} = failed, _now_us, _deadline_us), do: %{quorum | lane: failed}
+  def lane(quorum, {:failed, _} = failed, _ending, _now_us, _deadline_us),
+    do: %{quorum | lane: failed}
 
   @spec peer(map(), peer()) :: map()
   def peer(quorum, peer), do: %{quorum | peer: peer}
@@ -145,6 +158,9 @@ defmodule LassoCore.Engine.Quorum do
   @doc "What the Engine does next."
   @spec decide(map(), integer(), integer()) :: {map(), action()}
   def decide(%{lane: :open} = quorum, _now_us, _deadline_us), do: {quorum, :hold}
+
+  def decide(%{lane: {:failed, %{cancel: cancel}}, settings: %{observe: true}} = quorum, _, _),
+    do: {quorum, own(quorum, cancel, {:unavailable, :lane_failed})}
 
   def decide(%{lane: {:failed, lane}, peer: peer} = quorum, now_us, deadline_us) do
     %{cancel: cancel, ending: ending, sent: sent} = lane
@@ -309,8 +325,8 @@ defmodule LassoCore.Engine.Quorum do
     do: {:finish, reply, cancel, ending, verdict}
 
   # The lane's own reply: its accepted answer, or the error its walk chose.
-  defp own(%{lane: {:answer, id, _, _}}, cancel, verdict),
-    do: {:finish, {:attempt, id}, cancel, :winner, verdict}
+  defp own(%{lane: {:answer, id, _, _}, ending: ending}, cancel, verdict),
+    do: {:finish, {:attempt, id}, cancel, ending, verdict}
 
   defp own(%{lane: {:failed, %{reply: reply, ending: ending}}}, cancel, verdict),
     do: {:finish, reply, cancel, ending, verdict}
