@@ -203,13 +203,27 @@ fact: code, redacted reason, recovery disposition, observation time, and whether
 reconnection was scheduled at that close. It survives reconnection and resets
 when the connection owner is replaced.
 
-Protocol and authentication refusals park the connection. Codes 1013 and 4429,
-whatever their reason, and capacity-marked codes 1003/1008 and 3000 or above,
-such as 4008 "Too many connections", use the existing 60-second delay; other
-recoverable closes use the ordinary reconnect backoff, the same whether or not
-the circuit is open. An oversized message remains nonretryable as an RPC but
-allows future WebSocket traffic to reconnect. Logs and telemetry use the same
-bounded, redacted reason.
+Protocol and authentication refusals park the connection. A close that asks
+Lasso to slow down waits the existing 60-second delay before reconnecting. That
+is code 1013; code 4429 with any reason, an empty one included, unless the
+reason is an authentication refusal; and codes 1003, 1008 and 3000 or above
+whose reason mentions a rate limit, "too many", a connection limit, capacity,
+overload or throttling, in any case. An authentication refusal is a reason that
+says unauthorized, forbidden, authentication, authorization or auth failed,
+denied, rejected or required, an invalid or expired API key or token, or access
+denied. It parks the connection even when the reason also names a capacity
+limit, such as 4008 "Unauthorized: too many connections". Other recoverable
+closes use the ordinary reconnect backoff, whose first reconnect is immediate,
+the same whether or not the circuit is open. An oversized message remains
+nonretryable as an RPC but allows future WebSocket traffic to reconnect. Logs
+and telemetry use the same bounded, redacted reason.
+
+A socket waiting out a slow-down close comes back after about 60 seconds. Until
+then, Lasso moves each subscription on it to another WebSocket provider for the
+chain if there is one. If there is none, Lasso retries the same provider for 30
+seconds and then closes each client WebSocket subscribed through it with code
+1011 "Lasso subscription continuity exhausted", before the socket returns; the
+client has to reconnect and subscribe again.
 
 ## Block freshness
 

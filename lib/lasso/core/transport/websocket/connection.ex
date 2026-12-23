@@ -16,9 +16,10 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   Remote closes retain bounded, redacted `last_close` evidence in connection and
   instance WS status across recovery. Connection recovery is separate from RPC
-  retry eligibility: protocol/authentication refusals park; codes 1013 and 4429
-  and capacity-marked codes 1003/1008 use existing rate-limit backoff. An oversized
-  message does not park unrelated future requests. Generic policy refusal
+  retry eligibility: protocol/authentication refusals park; code 1013, code 4429
+  and capacity-marked codes 1003/1008 and 3000 or above use existing rate-limit
+  backoff. A 4429 whose reason is an authentication refusal still parks. An
+  oversized message does not park unrelated future requests. Generic policy refusal
   remains terminal unless the peer explicitly identifies a recoverable capacity limit.
 
   ## Telemetry Events
@@ -2042,7 +2043,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   defp schedule_close_recovery(state, :reconnect),
     do: schedule_reconnect(state)
 
-  defp close_recovery(code, _reason) when code in [1013, 4429], do: :rate_limited
+  defp close_recovery(1013, _reason), do: :rate_limited
 
   defp close_recovery(code, reason) when code in [1003, 1008] do
     cond do
@@ -2057,7 +2058,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   defp close_recovery(code, reason) when code >= 3000 do
     cond do
       authentication_close?(reason) -> :terminal
-      capacity_close?(reason) -> :rate_limited
+      code == 4429 or capacity_close?(reason) -> :rate_limited
       true -> :reconnect
     end
   end
