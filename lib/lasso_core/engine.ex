@@ -192,11 +192,6 @@ defmodule LassoCore.Engine do
   def step(state, {:abort, {:revoked, _} = reason}, _now_us, _now_ms),
     do: finish(state, {:stopped, reason}, :revoked)
 
-  @doc "Under quorum, what settlement found, from `LassoCore.Engine.Quorum.report/1`."
-  @spec quorum_report(map()) :: list()
-  def quorum_report(%{quorum: %{} = quorum}), do: Quorum.report(quorum)
-  def quorum_report(_state), do: []
-
   defp record(state, _id, {:rejected_stale, _, :stop}, _now_us),
     do: finish(state, {:local, :head_policy}, :winner)
 
