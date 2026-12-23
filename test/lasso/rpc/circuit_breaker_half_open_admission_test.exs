@@ -98,7 +98,15 @@ defmodule Lasso.RPC.CircuitBreakerHalfOpenAdmissionTest do
       )
 
     fact = AttemptTerminal.Response.new(identity, :success, 10)
-    assert :ok = CircuitBreaker.report_canonical(receipt, fact, ExecutionProjector.project(fact))
+
+    assert :ok =
+             CircuitBreaker.report_canonical(
+               receipt,
+               fact,
+               ExecutionProjector.project(fact),
+               :client
+             )
+
     await_no_lease(id)
 
     assert %{state: :half_open, inflight_count: 0, failure_count: 0} =
@@ -150,7 +158,7 @@ defmodule Lasso.RPC.CircuitBreakerHalfOpenAdmissionTest do
     assert projection.breaker_effect == :none
     assert projection.evidence_qualification == :neutral
     assert fact.kind == :success
-    assert :ok = CircuitBreaker.report_canonical(receipt, fact, projection)
+    assert :ok = CircuitBreaker.report_canonical(receipt, fact, projection, :client)
     await_no_lease(id)
 
     assert %{state: :half_open, inflight_count: 0, failure_count: 0} =

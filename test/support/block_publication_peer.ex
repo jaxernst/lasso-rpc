@@ -18,6 +18,7 @@ defmodule Lasso.Test.BlockPublicationPeer do
     def changes(revisions) do
       Lasso.Test.BlockPublicationPeer.observe({:journal_changes, node(), Map.keys(revisions)})
 
+      Process.sleep(:persistent_term.get({__MODULE__, :changes_delay_ms}, 0))
       blocked = :persistent_term.get({__MODULE__, :blocked_changes}, nil)
 
       revisions =
@@ -128,6 +129,8 @@ defmodule Lasso.Test.BlockPublicationPeer do
     :ok
   end
 
+  def delay_changes(delay_ms), do: :persistent_term.put({Journal, :changes_delay_ms}, delay_ms)
+
   def changes_available(value), do: :persistent_term.put({Journal, :changes_available}, value)
 
   def journal_available(value), do: :persistent_term.put({Journal, :available}, value)
@@ -135,7 +138,8 @@ defmodule Lasso.Test.BlockPublicationPeer do
   def block_history(keys, owner),
     do: :persistent_term.put({Journal, :blocked_history}, {Map.from_keys(keys, true), owner})
 
-  def configure(member, members, key, node_id \\ nil) do
+  def configure(member, members, key, opts \\ []) do
+    {node_id, opts} = Keyword.pop(opts, :node_id)
     Application.put_env(:lasso, :node_id, node_id || member)
     :persistent_term.put({Lasso.Cluster.Topology, :self_node_id}, node_id || member)
     set_height(key, 100)
@@ -144,8 +148,16 @@ defmodule Lasso.Test.BlockPublicationPeer do
     Application.put_env(
       :lasso,
       :block_publication,
-      [members: members, journal: Journal, probe: __MODULE__, interval_ms: 100] ++
-        if(node_id, do: [member: member], else: [])
+      Keyword.merge(
+        [
+          members: members,
+          journal: Journal,
+          probe: __MODULE__,
+          interval_ms: 100,
+          reconcile_interval_ms: 60_000
+        ] ++ if(node_id, do: [member: member], else: []),
+        opts
+      )
     )
 
     {:ok, _} = Supervisor.restart_child(Lasso.Supervisor, Lasso.BlockPublication.Supervisor)
