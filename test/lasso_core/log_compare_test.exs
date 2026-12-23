@@ -68,6 +68,8 @@ defmodule LassoCore.LogCompareTest do
      [block(150, hash: :missing)], :agree},
     {"another timestamp on both sides differs in content", blocks([100, 150]),
      [block(100), block(150, timestamp: 1)], {:differ, [{150, :content}], :none}},
+    {"a fork wins over another timestamp", [block(150)],
+     [block(150, hash: "0xother", timestamp: 1)], {:differ, [{150, :fork}], :none}},
     {"a timestamp on one side only is equal", blocks([100, 150]),
      [block(100), block(150, timestamp: :missing)], :agree},
     {"an unreadable timestamp is unread", blocks([100, 150]),
