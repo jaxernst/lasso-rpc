@@ -86,6 +86,12 @@ defmodule Lasso.Harness.SideRequestTest do
   end
 
   test "a send never takes a side request" do
+    # The test config cuts a send's first attempt at 300 ms; a longer cut leaves the side
+    # request's 200 ms wait clear of the walk's own failover.
+    timeouts = Application.get_env(:lasso, :method_timeouts)
+    Application.put_env(:lasso, :method_timeouts, %{"eth_sendRawTransaction" => 10_000})
+    on_exit(fn -> Application.put_env(:lasso, :method_timeouts, timeouts) end)
+
     with_fleets(["send-a", "send-b"], fn [first, second] = fleets, tenant ->
       warm(tenant, fleets, {"eth_sendRawTransaction", [@raw]}, "priority", first, 1)
       Fleet.script(first, "eth_sendRawTransaction", [], hung())

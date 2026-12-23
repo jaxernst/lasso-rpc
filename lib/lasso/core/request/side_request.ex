@@ -26,7 +26,7 @@ defmodule Lasso.RPC.SideRequest do
   @doc "Starts the side request for a walk's first send when the read and its routes allow one."
   @spec maybe_start(map()) :: :ok
   def maybe_start(%{ctx: ctx, channel: channel, rest: %CandidateCursor{} = rest}) do
-    with 0 <- RequestContext.dispatch_count(ctx),
+    with 1 <- RequestContext.dispatch_count(ctx),
          %{provider_override: nil, captured_channel: nil} <- ctx.opts,
          nil <- Process.get(@key),
          {:some, after_ms} <- timing(ctx, channel),
