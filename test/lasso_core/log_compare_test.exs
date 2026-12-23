@@ -75,8 +75,17 @@ defmodule LassoCore.LogCompareTest do
     {"a timestamp in milliseconds on this side is equal",
      [block(100, timestamp: (1_700_000_000 + 100) * 1_000), block(150)], blocks([100, 150]),
      :agree},
-    {"a timestamp a millisecond off the other's in milliseconds differs", blocks([100, 150]),
-     [block(100), block(150, timestamp: (1_700_000_000 + 150) * 1_000 + 1)],
+    {"a timestamp in milliseconds with a fraction of the second is equal", blocks([100, 150]),
+     [block(100), block(150, timestamp: (1_700_000_000 + 150) * 1_000 + 999)], :agree},
+    {"a timestamp a second off the other's in milliseconds differs", blocks([100, 150]),
+     [block(100), block(150, timestamp: (1_700_000_000 + 151) * 1_000)],
+     {:differ, [{150, :content}], :none}},
+    {"a timestamp 1,000 times too small differs", blocks([100, 150]),
+     [block(100), block(150, timestamp: div(1_700_000_000 + 150, 1_000))],
+     {:differ, [{150, :content}], :none}},
+    {"a timestamp in microseconds beside one in milliseconds differs",
+     [block(100), block(150, timestamp: (1_700_000_000 + 150) * 1_000)],
+     [block(100), block(150, timestamp: (1_700_000_000 + 150) * 1_000_000)],
      {:differ, [{150, :content}], :none}},
     {"a timestamp on one side only is equal", blocks([100, 150]),
      [block(100), block(150, timestamp: :missing)], :agree},
@@ -98,6 +107,21 @@ defmodule LassoCore.LogCompareTest do
     test name do
       assert LogCompare.compare(@a, @b, @range) == @expected
     end
+  end
+
+  test "a timestamp reads as seconds, from milliseconds above 99,999,999,999" do
+    for {value, seconds} <- [
+          {1_700_000_150, 1_700_000_150},
+          {1_700_000_150_000, 1_700_000_150},
+          {1_700_000_150_999, 1_700_000_150},
+          {99_999_999_999, 99_999_999_999},
+          {100_000_000_000, 100_000_000},
+          {1_700_000, 1_700_000},
+          {1_700_000_150_000_000, 1_700_000_150_000},
+          {:missing, :missing},
+          {:unreadable, :unreadable}
+        ],
+        do: assert(LogCompare.seconds(value) == seconds, inspect(value))
   end
 
   test "swapping the sides swaps every side in the result" do
