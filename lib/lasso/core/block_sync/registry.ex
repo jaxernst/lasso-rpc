@@ -683,8 +683,8 @@ defmodule Lasso.BlockSync.Registry do
 
     rows =
       for instance <- scope.instance_ids,
-          ChainIdentity.check(instance, :http) == :ok,
           transport <- [:http, :ws],
+          transport == :http or ChainIdentity.check(instance, :ws) == :ok,
           {_key, value} <-
             :ets.lookup(@table, {:head_observation, scope.chain_id, instance, transport}),
           do: observation_and_cadence(value)
