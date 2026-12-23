@@ -819,7 +819,13 @@ defmodule Lasso.RPC.RequestPipeline do
 
     _projection_result =
       AttemptProjection.process(
-        AttemptProjection.new(outcome.fact, channel.provider_id, ctx.method, qualification),
+        AttemptProjection.new(
+          outcome.fact,
+          channel.provider_id,
+          ctx.method,
+          qualification,
+          attempt_window_us(timeout_ms)
+        ),
         Lasso.ExecutionProjectionDispatcher,
         channel.instance_id
       )
@@ -1419,6 +1425,11 @@ defmodule Lasso.RPC.RequestPipeline do
 
     {timeout_ms, knowledge_dispatch}
   end
+
+  defp attempt_window_us(timeout_ms) when is_integer(timeout_ms) and timeout_ms > 0,
+    do: timeout_ms * 1_000
+
+  defp attempt_window_us(_timeout_ms), do: nil
 
   defp run_owned_attempt(channel, ctx, walk, timeout_ms) do
     %{identity: identity, attempt_deadline_us: attempt_deadline_us, guard: caller_guard} = walk

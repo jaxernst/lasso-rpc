@@ -117,27 +117,78 @@ defmodule Lasso.Harness.SideRequestTest do
   end
 
   @tag :slow_route
-  @tag timeout: 600_000
+  @tag timeout: 900_000
   test "beside main: a heavy-tailed upstream, slow one read in ten, on three routes" do
     # About 50 ms on average: 10 ms, with every tenth read at 400 ms, well within the cut.
     tail = fn n -> after_ms(if rem(n, 10) == 0, do: 400, else: 10) end
     steady = fn _n -> after_ms(20) end
-    matrix("heavy tail", [{"peer-a", steady}, {"tail", tail}, {"peer-b", steady}], 600)
+    plan = [{"peer-a", steady}, {"tail", tail}, {"peer-b", steady}]
+    matrix("heavy tail", plan, 600, [{"balanced-fast", 3}, {"fastest", 1}, {"load-balanced", 1}])
   end
 
   @tag :slow_route
-  @tag timeout: 600_000
+  @tag timeout: 900_000
   test "beside main: an upstream that hangs one read in ten, on three routes" do
     flaky = fn n -> if rem(n, 10) == 0, do: {:hold, make_ref()}, else: after_ms(20) end
     steady = fn _n -> after_ms(20) end
-    matrix("flaky", [{"peer-a", steady}, {"flaky", flaky}, {"peer-b", steady}], 600)
+    plan = [{"peer-a", steady}, {"flaky", flaky}, {"peer-b", steady}]
+    matrix("flaky", plan, 600, [{"balanced-fast", 3}, {"fastest", 1}, {"load-balanced", 1}])
   end
 
   @tag :slow_route
   @tag timeout: 300_000
   test "beside main: three healthy upstreams on three routes" do
     steady = fn _n -> after_ms(20) end
-    matrix("healthy", [{"peer-a", steady}, {"peer-b", steady}, {"peer-c", steady}], 200)
+    plan = [{"peer-a", steady}, {"peer-b", steady}, {"peer-c", steady}]
+    matrix("healthy", plan, 200, [{"balanced-fast", 1}, {"fastest", 1}, {"load-balanced", 1}])
+  end
+
+  # The rows tagged :lifetime run past the five-minute evidence lifetime, one read a second.
+  @tag :lifetime
+  @tag timeout: 1_800_000
+  test "beside main: the first upstream slows from 50 ms to a steady 300 ms" do
+    lost =
+      for strategy <- ["priority", "balanced-fast"] do
+        with_fleets(["slows-first", "slows-next"], fn [first, _] = fleets, tenant ->
+          Fleet.script(first, "eth_getBalance", [], after_ms(50))
+          warm(tenant, fleets, @balance, strategy, if(strategy == "priority", do: first), 10)
+          Fleet.script(first, "eth_getBalance", [], after_ms(300))
+          reads = paced(tenant, fleets, strategy, 330_000)
+          uncut = Enum.find(reads, fn {_at, _response, sends, _ms} -> sends == [first.name] end)
+          doubled = Enum.filter(reads, fn {_at, _response, sends, _ms} -> length(sends) > 1 end)
+
+          IO.puts(
+            "slowdown #{strategy}: #{paced_summary(reads)}, " <>
+              "#{length(doubled)} reads sent twice, the last at " <>
+              "#{inspect(doubled |> List.last() |> at_s())} s, first uncut read to the slowed " <>
+              "upstream at #{inspect(at_s(uncut))} s, #{evidence(tenant, first)}"
+          )
+
+          unanswered(reads)
+        end)
+      end
+
+    assert lost == [0, 0]
+  end
+
+  @tag :lifetime
+  @tag timeout: 1_800_000
+  test "beside main: a hang on /priority longer than the evidence lifetime" do
+    with_fleets(["long-hung", "long-next"], fn [first, _] = fleets, tenant ->
+      warm(tenant, fleets, @balance, "priority", first)
+      Fleet.script(first, "eth_getBalance", [], hung())
+      reads = paced(tenant, fleets, "priority", 360_000)
+      waits = Enum.map(reads, fn {at, _response, _sends, ms} -> {div(at, 1_000), ms} end)
+      slow = Enum.find(reads, fn {_at, _response, _sends, ms} -> ms >= 1_000 end)
+
+      IO.puts(
+        "long hang priority: #{paced_summary(reads)}, first read over 1 s at " <>
+          "#{inspect(at_s(slow))} s, hung upstream #{evidence(tenant, first)}"
+      )
+
+      IO.puts("long hang priority: {second, wait ms} #{inspect(waits, limit: :infinity)}")
+      assert unanswered(reads) == 0
+    end)
   end
 
   test "a send never takes a side request" do
@@ -304,21 +355,55 @@ defmodule Lasso.Harness.SideRequestTest do
   defp hung, do: {:respond, fn _ -> {:hold, make_ref()} end}
   defp after_ms(ms), do: {:after, ms, {:answer, "0x10"}}
 
-  defp matrix(label, plan, count) do
+  defp matrix(label, plan, count, routes) do
     lost =
-      for strategy <- ["balanced-fast", "fastest", "load-balanced"] do
+      for {strategy, runs} <- routes, run <- 1..runs do
         with_fleets(Enum.map(plan, &elem(&1, 0)), fn fleets, tenant ->
           arrivals = :ets.new(:side_request_arrivals, [:ordered_set, :public])
+
           for {fleet, {_name, action}} <- Enum.zip(fleets, plan),
               do: counted(fleet, arrivals, action)
 
           reads = for _ <- 1..count, do: first_attempt(tenant, fleets, arrivals, strategy)
-          report("#{label} #{strategy}", fleets, reads, tenant)
+          report("#{label} #{strategy} run #{run}", fleets, reads, tenant)
         end)
       end
 
-    assert lost == [0, 0, 0]
+    assert Enum.all?(lost, &(&1 == 0))
   end
+
+  defp paced(tenant, fleets, strategy, for_ms) do
+    started = now()
+
+    Stream.repeatedly(fn ->
+      at = now() - started
+      {response, sends, ms} = timed(tenant, fleets, @balance, strategy)
+      Process.sleep(max(0, 1_000 - ms))
+      {at, response, sends, ms}
+    end)
+    |> Enum.take_while(fn {at, _response, _sends, _ms} -> at < for_ms end)
+  end
+
+  # Sends per read in each 30 s window, then client p50 and p99 over the whole run.
+  defp paced_summary(reads) do
+    windows =
+      reads
+      |> Enum.group_by(fn {at, _response, _sends, _ms} -> div(at, 30_000) * 30 end)
+      |> Enum.sort()
+      |> Enum.map_join(" ", fn {from, window} ->
+        sends = Enum.sum(Enum.map(window, &length(elem(&1, 2))))
+        "#{from}s:#{length(window)}/#{sends}"
+      end)
+
+    latencies = reads |> Enum.map(&elem(&1, 3)) |> Enum.sort()
+
+    "#{length(reads)} reads, reads/sends per 30 s #{windows}, " <>
+      "p50 #{percentile(latencies, 50)} ms, p99 #{percentile(latencies, 99)} ms"
+  end
+
+  defp unanswered(paced), do: Enum.count(paced, &(elem(&1, 1).body["result"] != "0x10"))
+  defp at_s(nil), do: nil
+  defp at_s({at, _response, _sends, _ms}), do: div(at, 1_000)
 
   # Each arrival is stamped in order, so a read's first attempt is its earliest arrival.
   defp counted(fleet, arrivals, action) do
@@ -376,6 +461,7 @@ defmodule Lasso.Harness.SideRequestTest do
     case AttemptProjection.route_state(scope, instance, :http, workload) do
       %{} = row ->
         "mean #{inspect(row.mean_latency_ms)} ms, " <>
+          "success mean #{inspect(Map.get(row, :success_latency_ms))} ms, " <>
           "#{row.consecutive_failures} failures in a row, #{row.total_failures} failures"
 
       nil ->

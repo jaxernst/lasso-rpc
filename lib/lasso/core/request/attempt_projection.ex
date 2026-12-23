@@ -35,7 +35,9 @@ defmodule Lasso.RPC.AttemptProjection do
     :recent_success_probability,
     :recent_failure_rate,
     :mean_latency_ms,
-    :successful_p95_latency_ms
+    :successful_p95_latency_ms,
+    :success_latency_ms,
+    :success_observed_at_us
   ]
   @latency_ewma_weight 8
   @reliability_ewma_weight 8
@@ -48,7 +50,7 @@ defmodule Lasso.RPC.AttemptProjection do
                                do: {strategy, workload}
 
   @enforce_keys [:version, :fact, :provider_id, :method, :emitted_at_us]
-  defstruct @enforce_keys ++ [qualification: :accepted]
+  defstruct @enforce_keys ++ [qualification: :accepted, attempt_window_us: nil]
 
   @type t :: %__MODULE__{
           version: 1,
@@ -56,7 +58,8 @@ defmodule Lasso.RPC.AttemptProjection do
           provider_id: binary(),
           method: binary(),
           emitted_at_us: integer(),
-          qualification: qualification()
+          qualification: qualification(),
+          attempt_window_us: pos_integer() | nil
         }
 
   @type qualification :: :accepted | :policy_rejected
@@ -77,12 +80,13 @@ defmodule Lasso.RPC.AttemptProjection do
           availability_degradations: map()
         }
 
-  @spec new(AttemptTerminal.t(), binary(), binary(), qualification()) :: t()
-  def new(fact, provider_id, method, qualification \\ :accepted) do
+  @spec new(AttemptTerminal.t(), binary(), binary(), qualification(), pos_integer() | nil) :: t()
+  def new(fact, provider_id, method, qualification \\ :accepted, attempt_window_us \\ nil) do
     %__MODULE__{
       version: @version,
       fact: fact,
       qualification: qualification,
+      attempt_window_us: attempt_window_us,
       provider_id: bounded(provider_id),
       method: bounded(method),
       emitted_at_us: System.monotonic_time(:microsecond)
@@ -340,6 +344,25 @@ defmodule Lasso.RPC.AttemptProjection do
            partition_state(row, workload),
          false <- routing_evidence_stale?(partition.observed_at_us, now_us) do
       rate
+    else
+      _other -> nil
+    end
+  rescue
+    ArgumentError -> nil
+  end
+
+  @doc """
+  The mean latency of a route's successful reads in a workload, or nil once its latest success
+  is older than the evidence lifetime. Timeouts and cut reads never enter it.
+  """
+  @spec success_latency_ms(scope_state(), binary(), :http | :ws, Workload.t(), integer()) ::
+          number() | nil
+  def success_latency_ms(scope, instance_id, transport, workload, now_us) do
+    with row when not is_nil(row) <- route_record(scope, instance_id, transport),
+         %{success_latency_ms: mean, success_observed_at_us: at} when is_number(mean) <-
+           partition_state(row, workload),
+         false <- routing_evidence_stale?(at, now_us) do
+      mean
     else
       _other -> nil
     end
@@ -748,6 +771,8 @@ defmodule Lasso.RPC.AttemptProjection do
         row
         | usable_successes: successes,
           mean_latency_ms: mean_latency(row.mean_latency_ms, latency_ms),
+          success_latency_ms: mean_latency(current_success(row, observed_at_us), latency_ms),
+          success_observed_at_us: observed_at_us,
           successful_p95_latency_ms: nil,
           recent_success_probability:
             recent_success_probability(row.recent_success_probability, 1.0),
@@ -800,6 +825,12 @@ defmodule Lasso.RPC.AttemptProjection do
   end
 
   defp apply_aggregate(row, %{kind: :neutral}), do: row
+
+  # A success mean whose latest success has expired starts over instead of blending in.
+  defp current_success(%{success_observed_at_us: at} = row, now_us) when is_integer(at),
+    do: if(routing_evidence_stale?(at, now_us), do: nil, else: row.success_latency_ms)
+
+  defp current_success(_row, _now_us), do: nil
 
   # Successes and timeouts count at the time they took, so a route that sometimes hangs pays for
   # the waits; a fast error or rate limit leaves the mean alone, since failing over from it is
@@ -858,6 +889,16 @@ defmodule Lasso.RPC.AttemptProjection do
   defp apply_latest_outcome(row, %{kind: :neutral}), do: row
 
   defp control_delta(%__MODULE__{qualification: :policy_rejected}), do: %{kind: :neutral}
+
+  # A read another upstream answered first counts as a timeout over its attempt's whole window,
+  # as if it had run to its cut.
+  defp control_delta(%__MODULE__{
+         fact: %AttemptTerminal.Cancelled{reason: :superseded, dispatch_certainty: :dispatched},
+         attempt_window_us: window_us
+       })
+       when is_integer(window_us),
+       do: timeout(window_us)
+
   defp control_delta(%__MODULE__{fact: fact}), do: control_delta(fact)
 
   defp control_delta(%AttemptTerminal.Response{kind: :success, io_duration_us: us}),
@@ -881,14 +922,6 @@ defmodule Lasso.RPC.AttemptProjection do
 
   defp control_delta(%AttemptTerminal.Deadline{dispatch_certainty: :dispatched} = fact),
     do: timeout(fact.censoring_boundary_us)
-
-  # A read that another upstream answered first counts as a timeout at the time it had waited,
-  # a lower bound on its latency.
-  defp control_delta(%AttemptTerminal.Cancelled{reason: :superseded} = fact) do
-    if fact.dispatch_certainty == :dispatched,
-      do: timeout(fact.censoring_boundary_us),
-      else: %{kind: :neutral}
-  end
 
   defp control_delta(_fact), do: %{kind: :neutral}
 
@@ -1271,7 +1304,9 @@ defmodule Lasso.RPC.AttemptProjection do
       recent_success_probability: nil,
       recent_failure_rate: nil,
       mean_latency_ms: nil,
-      successful_p95_latency_ms: nil
+      successful_p95_latency_ms: nil,
+      success_latency_ms: nil,
+      success_observed_at_us: nil
     }
   end
 
@@ -1879,6 +1914,8 @@ defmodule Lasso.RPC.AttemptProjection do
         event.provider_id == bounded(event.provider_id) and
         event.method == bounded(event.method) and
         is_integer(event.emitted_at_us) and is_struct(event.fact) and
+        (is_nil(event.attempt_window_us) or
+           (is_integer(event.attempt_window_us) and event.attempt_window_us > 0)) and
         (event.qualification == :accepted or
            (event.qualification == :policy_rejected and
               match?(%AttemptTerminal.Response{kind: :success}, event.fact)))

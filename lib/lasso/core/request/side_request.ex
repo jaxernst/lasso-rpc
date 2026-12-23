@@ -5,11 +5,12 @@ defmodule Lasso.RPC.SideRequest do
 
   The runner offers the read's first send; a read at a numbered block is left to missing-block
   recovery. `LassoCore.Request.side_after_ms/4` times the side request from the first route's
-  mean latency for the read's family. It runs in its own process as a read pinned to the next
-  distinct upstream in the cursor's order, through that route's own gates: its circuit, rate
-  limit, capacity lease and head policy, so a gate that refuses sends nothing. A success is
-  handed to the request's owner, which cancels the attempt it is waiting on as superseded, a
-  timeout at the time it had waited, stops the walk and answers with the side request's result.
+  mean latency over successful reads in the read's family, so the reads it cuts never lengthen
+  its own wait. It runs in its own process as a read pinned to the next distinct upstream in
+  the cursor's order, through that route's own gates: its circuit, rate limit, capacity lease
+  and head policy, so a gate that refuses sends nothing. A success is handed to the request's
+  owner, which cancels the attempt it is waiting on as superseded, a timeout over its whole
+  window, stops the walk and answers with the side request's result.
   A side request that fails answers nothing, and the walk goes on as if it had not been sent.
   When the walk answers first the side request is stopped: before its send nothing goes out,
   and after it the attempt is cancelled and its lease returned.
@@ -72,15 +73,11 @@ defmodule Lasso.RPC.SideRequest do
 
   defp timing(ctx, channel) do
     workload = Workload.for_request(ctx.opts.request_origin, ctx.method)
-
-    summaries =
-      AttemptProjection.batch_summaries(ctx.opts.profile, [channel], ctx.chain_id, workload)
-
-    mean_ms =
-      case Map.get(summaries, {channel.instance_id, channel.transport}) do
-        %{mean_latency_ms: mean} when is_number(mean) -> ceil(mean)
-        _unmeasured -> nil
-      end
+    scope = AttemptProjection.scope_state(ctx.opts.profile, ctx.chain_id)
+    now_us = System.monotonic_time(:microsecond)
+    %{instance_id: instance_id, transport: transport} = channel
+    mean = AttemptProjection.success_latency_ms(scope, instance_id, transport, workload, now_us)
+    mean_ms = if is_number(mean), do: ceil(mean)
 
     Request.side_after_ms(
       ctx.opts.request_origin,

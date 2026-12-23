@@ -392,7 +392,7 @@ defmodule Lasso.RPC.AttemptProjectionTest do
     assert recovered.probation_remaining == 0
   end
 
-  test "a superseded attempt fails in a row as a timeout at the time it had waited" do
+  test "a superseded attempt times out over its whole window and leaves the success mean" do
     generation = publish_routes(["projection-instance"])
 
     for stamp <- [100, 101] do
@@ -407,14 +407,17 @@ defmodule Lasso.RPC.AttemptProjectionTest do
     for stamp <- [102, 103] do
       assert :ok =
                AttemptProjection.apply_control(
-                 superseded_event(stamp, 200_000, "projection-instance", generation)
+                 superseded_event(stamp, 200_000, 1_200_000, "projection-instance", generation)
                )
     end
 
     row = route_row()
-    # Each 200 ms wait moves the mean an eighth of the way: 100, then 112.5, then 123.4375.
+    scope = AttemptProjection.scope_state(@profile, @chain_id)
+    # Each cut read counts its 1.2 s window, not its 200 ms wait: 100, then 237.5, then 357.8125.
     assert before.mean_latency_ms == 100.0
-    assert row.mean_latency_ms == 123.4375
+    assert row.mean_latency_ms == 357.8125
+    assert success_mean(scope, 1_000) == 100.0
+    assert success_mean(scope, 101 + 300_000_000) == nil
     assert row.consecutive_failures == 2
     assert row.total_failures == 2
     assert row.last_error_category == :timeout
@@ -1081,7 +1084,7 @@ defmodule Lasso.RPC.AttemptProjectionTest do
     %{AttemptProjection.new(fact, "provider", "eth_call") | emitted_at_us: emitted_at_us}
   end
 
-  defp superseded_event(emitted_at_us, boundary_us, instance_id, generation) do
+  defp superseded_event(emitted_at_us, boundary_us, window_us, instance_id, generation) do
     fact =
       AttemptTerminal.Cancelled.new(
         identity(instance_id, generation),
@@ -1090,8 +1093,12 @@ defmodule Lasso.RPC.AttemptProjectionTest do
         boundary_us
       )
 
-    %{AttemptProjection.new(fact, "provider", "eth_call") | emitted_at_us: emitted_at_us}
+    event = AttemptProjection.new(fact, "provider", "eth_call", :accepted, window_us)
+    %{event | emitted_at_us: emitted_at_us}
   end
+
+  defp success_mean(scope, now_us),
+    do: AttemptProjection.success_latency_ms(scope, "projection-instance", :http, :client, now_us)
 
   defp route_row do
     @profile
