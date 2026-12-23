@@ -921,6 +921,23 @@ defmodule Lasso.RPC.RequestPipeline do
     {:error, :unidentified}
   end
 
+  @doc "Admits a quorum peer's channel: its parameters, then a closed circuit only."
+  def admit_peer(%{ctx: ctx, channel: %Channel{instance_id: instance_id} = channel} = walk)
+      when is_binary(instance_id) do
+    %{"method" => method, "params" => params} = ctx.rpc_request
+
+    with {:params, :ok} <- {:params, AdapterFilter.validate_params(channel, method, params)},
+         {:ok, receipt} <-
+           CircuitBreaker.admit_closed(breaker_id(channel), RequestContext.deadline_us(ctx)) do
+      {:ok, %{walk | receipt: receipt}}
+    else
+      {:params, {:error, reason}} -> {:rejected, reason}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  def admit_peer(_walk), do: {:error, :unidentified}
+
   # A log evidence read reports as neutral, so it could not settle a half-open circuit. That
   # attempt stays free for a request that can.
   defp admit_circuit(id, %{opts: %{observation_activity: :log_evidence}} = ctx),

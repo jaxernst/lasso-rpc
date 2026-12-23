@@ -71,6 +71,22 @@ defmodule LassoCore.Engine.Quorum do
     }
   end
 
+  @doc """
+  Whether a candidate may be the peer of the lane's first candidate: another provider, run by
+  a known operator other than the lane's, over HTTP, and without a declared request budget,
+  whose sends are too scarce to spend on a comparison.
+  """
+  @spec eligible?(map(), map()) :: boolean()
+  def eligible?(%{provider: lane_provider, operator: lane_operator}, %{
+        provider: provider,
+        operator: operator,
+        transport: transport,
+        budget: budget
+      }),
+      do:
+        transport == :http and budget == :none and operator != nil and
+          provider != lane_provider and operator != lane_operator
+
   @spec start(map(), {non_neg_integer(), non_neg_integer()}) :: map()
   def start(quorum, range), do: %{quorum | range: range}
 

@@ -19,7 +19,7 @@ defmodule Lasso.RPC.Transports.HTTP do
   }
 
   alias Lasso.JSONRPC.Error, as: JError
-  alias Lasso.RPC.{ExecutionEnvelope, PreparedRequest}
+  alias Lasso.RPC.{ExecutionEnvelope, PreparedRequest, Response}
   alias Lasso.RPC.Response.Capacity
   alias Lasso.RPC.Transport.HTTP.Client, as: HttpClient
   alias LassoCore.Attempt.{Http, Reply}
@@ -100,7 +100,11 @@ defmodule Lasso.RPC.Transports.HTTP do
   @impl true
   def request_prepared(channel, %PreparedRequest{} = prepared, timeout) do
     perform_request(
-      Map.merge(channel, %{method: prepared.method, log_filter: prepared.log_filter}),
+      Map.merge(channel, %{
+        method: prepared.method,
+        log_filter: prepared.log_filter,
+        log_blocks: prepared.log_blocks
+      }),
       prepared.transport_id,
       prepared.client_id,
       timeout,
@@ -209,9 +213,17 @@ defmodule Lasso.RPC.Transports.HTTP do
     log_filter = Map.get(channel, :log_filter, :none)
 
     {validation, validated_at_us} =
-      case UpstreamResponse.parse_unary(raw_bytes, LassoCore.LogFilter.summary(log_filter)) do
+      case UpstreamResponse.parse_unary(
+             raw_bytes,
+             LassoCore.LogFilter.summary(log_filter),
+             Map.get(channel, :log_blocks, false)
+           ) do
         {:ok, validated} ->
-          reply = UpstreamResponse.finalize_unary(validated, raw_bytes, upstream_id, client_id)
+          reply =
+            validated
+            |> UpstreamResponse.finalize_unary(raw_bytes, upstream_id, client_id)
+            |> with_log_blocks(validated.log_blocks)
+
           validated_at_us = System.monotonic_time(:microsecond)
 
           checked =
@@ -243,6 +255,11 @@ defmodule Lasso.RPC.Transports.HTTP do
       validated_at_us: validated_at_us
     })
   end
+
+  defp with_log_blocks({:ok, %Response.Success{} = success}, blocks) when blocks != nil,
+    do: {:ok, %{success | log_blocks: blocks}}
+
+  defp with_log_blocks(reply, _blocks), do: reply
 
   defp commit_rejection_response({kind, _payload}, error, %{method: method}, context, started) do
     if Http.upstream_answer?(kind) and

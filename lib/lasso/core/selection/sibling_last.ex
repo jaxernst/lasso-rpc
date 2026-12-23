@@ -48,8 +48,10 @@ defmodule Lasso.RPC.Selection.SiblingLast do
     |> Rank.sibling_last(groups)
   end
 
-  defp vendor_group(%{template_provider_config: config, transport: transport})
-       when is_map(config) do
+  @doc "The known vendor whose host serves the channel's URL, or nil."
+  @spec vendor_group(map()) :: atom() | nil
+  def vendor_group(%{template_provider_config: config, transport: transport})
+      when is_map(config) do
     url =
       if transport == :ws,
         do: Map.get(config, :ws_url),
@@ -61,7 +63,7 @@ defmodule Lasso.RPC.Selection.SiblingLast do
     end
   end
 
-  defp vendor_group(_channel), do: nil
+  def vendor_group(_channel), do: nil
 
   @vendor_domains [
     {"alchemy.com", :alchemy},

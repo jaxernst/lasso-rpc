@@ -310,6 +310,18 @@ defmodule Lasso.Core.Transport.UpstreamAdmission do
     end
   end
 
+  @doc "Whether the response bytes in flight are at most half the node's limit."
+  @spec half_free?(GenServer.name()) :: boolean()
+  def half_free?(admission \\ __MODULE__) do
+    case configuration(admission) do
+      %{counters: counters, response_byte_limit: limit} ->
+        :atomics.get(counters, @response_bytes) * 2 <= limit
+
+      _missing ->
+        false
+    end
+  end
+
   @spec response_limit(GenServer.name()) :: pos_integer()
   def response_limit(admission \\ __MODULE__) do
     case configuration(admission) do
