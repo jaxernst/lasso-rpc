@@ -11,7 +11,8 @@ defmodule Lasso.Core.Support.CircuitBreaker.ControlRing do
   @needs_success_slot 2
 
   @type base_signal :: :success | {:failure, atom(), boolean()} | :neutral
-  @type signal :: base_signal() | {:route_generation, non_neg_integer(), base_signal()}
+  @type origin_signal :: base_signal() | {:system, base_signal()}
+  @type signal :: origin_signal() | {:route_generation, non_neg_integer(), origin_signal()}
 
   @spec capacity(term()) :: pos_integer()
   def capacity(value) when is_integer(value) and value > 0, do: min(value, @maximum_capacity)
@@ -144,6 +145,17 @@ defmodule Lasso.Core.Support.CircuitBreaker.ControlRing do
       :failure ->
         enqueue_failure(receipt, signal, owner_pid, capacity, wakeup, diagnostics, ring_ref)
 
+      :system_success ->
+        enqueue_system_success(
+          receipt,
+          signal,
+          owner_pid,
+          capacity,
+          wakeup,
+          diagnostics,
+          ring_ref
+        )
+
       :neutral ->
         :ok
     end
@@ -163,6 +175,24 @@ defmodule Lasso.Core.Support.CircuitBreaker.ControlRing do
       reserve_success(receipt, signal, owner_pid, wakeup, diagnostics, ring_ref)
     else
       :ok
+    end
+  end
+
+  # A system success takes an ordinary slot, so it never replaces a pending client success. A
+  # dropped one is a success drop, like a dropped client success, and does not degrade control.
+  defp enqueue_system_success(receipt, signal, owner_pid, capacity, wakeup, diagnostics, ring_ref) do
+    cond do
+      not success_required?(wakeup) ->
+        :ok
+
+      reserve(receipt, signal, capacity, ring_ref) == :ok ->
+        notify_once(owner_pid, receipt, wakeup)
+        :ok
+
+      true ->
+        :atomics.add(diagnostics, 2, 1)
+        notify_once(owner_pid, receipt, wakeup)
+        {:error, :saturated}
     end
   end
 
@@ -299,6 +329,11 @@ defmodule Lasso.Core.Support.CircuitBreaker.ControlRing do
 
           :failure ->
             reserve(receipt, signal, capacity, ring_ref)
+
+          :system_success ->
+            if success_required?(wakeup),
+              do: reserve(receipt, signal, capacity, ring_ref),
+              else: :ok
 
           :neutral ->
             :ok
@@ -580,6 +615,8 @@ defmodule Lasso.Core.Support.CircuitBreaker.ControlRing do
   end
 
   defp signal_kind({:route_generation, _generation, signal}), do: signal_kind(signal)
+  defp signal_kind({:system, :success}), do: :system_success
+  defp signal_kind({:system, signal}), do: signal_kind(signal)
 
   defp signal_kind({:failure, category, penalty?})
        when is_atom(category) and is_boolean(penalty?),
