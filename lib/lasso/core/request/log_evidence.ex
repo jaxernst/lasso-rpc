@@ -277,7 +277,7 @@ defmodule Lasso.RPC.LogEvidence do
          deadline_us
        ) do
     numbers = for {number, _kind} <- blocks, do: number
-    rows = block_rows(sides, numbers)
+    rows = block_rows(sides, numbers, deadline_us)
     selectors = Map.new(blocks, fn {number, kind} -> {number, selector(number, kind, rows)} end)
     owners = %{lane: lane.instance_id, peer: peer.instance_id}
     candidates = {lane, evidence_routes(ctx, [])}
@@ -315,25 +315,30 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   # Each side's rows are read in a process of its own whose heap is capped, so a hostile reply
-  # cannot grow the node; a side whose read outgrows it is unreadable.
-  defp block_rows(sides, numbers) do
+  # cannot grow the node; a side whose read outgrows it, or is not done by the deadline, is
+  # unreadable.
+  defp block_rows(sides, numbers, until_us) do
     heap = %{size: @rows_heap_words, kill: true, error_logger: false}
 
     sides
     |> Enum.map(fn {side, {_channel, raw}} ->
       {side,
-       :erlang.spawn_opt(fn -> exit({:rows, LogBlocks.rows(raw, numbers)}) end, [
-         :monitor,
-         max_heap_size: heap
-       ])}
+       :erlang.spawn_opt(fn -> rows_exit(raw, numbers) end, [:monitor, max_heap_size: heap])}
     end)
     |> Map.new(fn {side, {pid, ref}} ->
       receive do
         {:DOWN, ^ref, :process, ^pid, {:rows, rows}} -> {side, rows}
         {:DOWN, ^ref, :process, ^pid, _killed} -> {side, :unreadable}
+      after
+        max(div(until_us - now_us(), 1_000), 0) ->
+          Process.exit(pid, :kill)
+          Process.demonitor(ref, [:flush])
+          {side, :unreadable}
       end
     end)
   end
+
+  defp rows_exit(raw, numbers), do: exit({:rows, LogBlocks.rows(raw, numbers)})
 
   defp unproven(blocks) do
     verdicts = for _block <- blocks, do: :unproven
@@ -432,17 +437,14 @@ defmodule Lasso.RPC.LogEvidence do
       timeout_ms = max(div(until_us - now_us(), 1_000), 1)
       chain_id = elem(plan.scope, 0)
 
-      :erlang.spawn_opt(
-        fn ->
-          try do
-            read_exit(route, chain_id, :header, {:number, n}, timeout_ms, nil)
-          after
-            release_fetch()
-          end
-        end,
-        [:monitor]
-      )
+      :erlang.spawn_opt(fn -> counted_exit(route, chain_id, n, timeout_ms) end, [:monitor])
     end
+  end
+
+  defp counted_exit(route, chain_id, n, timeout_ms) do
+    read_exit(route, chain_id, :header, {:number, n}, timeout_ms, nil)
+  after
+    release_fetch()
   end
 
   # A read still out at the deadline finishes on its own.

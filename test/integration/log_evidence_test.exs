@@ -1989,6 +1989,17 @@ defmodule Lasso.Integration.LogEvidenceTest do
       end
     end
 
+    test "a side whose rows are not read by the deadline is unproven", %{chain: chain} do
+      add_upstreams(chain, [{"a", [], block()}, {"b", [], block()}, {"c", [], block()}])
+      row = ~s({"blockNumber":"0x1","data":"0x"},)
+      long = ~s({"jsonrpc":"2.0","id":1,"result":[) <> String.duplicate(row, 1_000_000) <> "{}]}"
+
+      assert {%{peer: [:unproven]}, ms} =
+               prove(chain, [{number(), {:only, :lane}}], 40, all_logs(), long)
+
+      assert ms < 150
+    end
+
     test "a side whose rows cannot be read within the heap cap is unproven", %{chain: chain} do
       add_upstreams(chain, [{"a", [], block()}, {"b", [], block()}, {"c", [], block()}])
       depth = 2_000_000
