@@ -866,6 +866,37 @@ defmodule Lasso.RPC.RequestPipeline do
      }, %{walk | ctx: ctx, attempt: %{attempt | decision: decision, projection: projection}}}
   end
 
+  @doc """
+  Settles an attempt sent only to observe, which no client asked for: its breaker hears a
+  neutral outcome, and no probe, attempt projection, head policy or provider knowledge records
+  it, so routing stays as the client requests left it.
+  """
+  @spec settle_observation(map(), map()) :: {map(), map(), map()}
+  def settle_observation(outcome, %{channel: channel, ctx: ctx} = walk) do
+    {:attempted, observed} = observe_attempt(outcome, channel, ctx)
+    {_timeout_ms, knowledge_dispatch} = walk.attempt
+    attempt = new_attempt(outcome, channel, knowledge_dispatch)
+
+    decision =
+      case outcome do
+        %{fact: %AttemptTerminal.Response{kind: :success}, result: {:ok, result, _io_ms}} ->
+          {:ok, result}
+
+        _failed ->
+          {:continue, nil}
+      end
+
+    qualification = Request.qualification(elem(decision, 0))
+    projection = ExecutionProjector.qualify(outcome.projection, qualification)
+    projection = %{projection | breaker_effect: :none}
+    _control_result = CircuitBreaker.report_canonical(walk.receipt, outcome.fact, projection)
+    {disposition, rejection} = disposition(decision)
+
+    {%{observed | breaker_effect: :none},
+     %{disposition: disposition, rejection: rejection, details: error_details(outcome)},
+     %{walk | attempt: %{attempt | decision: decision, projection: projection}}}
+  end
+
   # A log evidence read checks another request's answer. Its outcome says nothing the breaker
   # should act on, so it neither opens nor closes the route's breaker and asks for no probe.
   defp breaker_neutral(%{breaker_effect: _} = effect, %{
