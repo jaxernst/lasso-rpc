@@ -3,7 +3,7 @@
 # computed from the serial run: it answers first and ends the read, or it is dropped; a walk
 # that ends in a retryable failure waits for it within the deadline; a definitive error ends
 # the read at once. SIDE_FILTER=1 sends it only to a provider whose head has reached the block.
-# MODE=search runs the 20,000 seeds of one COOLDOWN; MODE=enum the exhaustive fleets.
+# SIDE_MODE=search runs the 20,000 seeds of one COOLDOWN; SIDE_MODE=enum the exhaustive fleets.
 alias Lasso.Test.{EngineSimulation, HedgeFleet}
 System.put_env("HEDGE_KNOWN_REACHED", "0")
 System.put_env("MOVE_ON_TIMEOUT", "0")
@@ -104,7 +104,7 @@ report = fn t, title ->
   IO.puts("lost cases: #{inspect(Enum.take(Map.get(t, :lost_cases, []), 10), limit: :infinity)}")
 end
 
-case System.get_env("MODE", "search") do
+case System.get_env("SIDE_MODE", "search") do
   "search" ->
     cd = String.to_existing_atom(System.get_env("COOLDOWN", "default"))
     t =
