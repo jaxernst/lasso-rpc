@@ -324,8 +324,8 @@ defmodule Lasso.RPC.LogEvidence do
 
     sides
     |> Enum.map(fn {side, {_channel, raw}} ->
-      {side,
-       :erlang.spawn_opt(fn -> rows_exit(raw, numbers) end, [:monitor, max_heap_size: heap])}
+      read = fn -> exit({:rows, LogBlocks.rows(raw, numbers)}) end
+      {side, :erlang.spawn_opt(read, [:monitor, max_heap_size: heap])}
     end)
     |> Map.new(fn {side, {pid, ref}} ->
       receive do
@@ -339,8 +339,6 @@ defmodule Lasso.RPC.LogEvidence do
       end
     end)
   end
-
-  defp rows_exit(raw, numbers), do: exit({:rows, LogBlocks.rows(raw, numbers)})
 
   defp unproven(blocks) do
     verdicts = for _block <- blocks, do: :unproven
@@ -439,12 +437,13 @@ defmodule Lasso.RPC.LogEvidence do
       timeout_ms = max(div(until_us - now_us(), 1_000), 1)
       chain_id = elem(plan.scope, 0)
 
-      :erlang.spawn_opt(fn -> counted_exit(route, chain_id, n, timeout_ms) end, [:monitor])
+      read = fn -> exit({:evidence, counted_read(route, chain_id, n, timeout_ms)}) end
+      :erlang.spawn_opt(read, [:monitor])
     end
   end
 
-  defp counted_exit(route, chain_id, n, timeout_ms) do
-    read_exit(route, chain_id, :header, {:number, n}, timeout_ms, nil)
+  defp counted_read(route, chain_id, n, timeout_ms) do
+    proven_read(route, chain_id, :header, {:number, n}, timeout_ms, nil)
   after
     release_fetch()
   end
@@ -854,15 +853,18 @@ defmodule Lasso.RPC.LogEvidence do
   # step through repeated collections.
   defp spawn_read(route, chain_id, kind, selector, timeout_ms, header \\ nil) do
     :erlang.spawn_opt(
-      fn -> read_exit(route, chain_id, kind, selector, timeout_ms, header) end,
+      fn ->
+        exit({:evidence, proven_read(route, chain_id, kind, selector, timeout_ms, header)})
+      end,
       [:monitor | heap(kind)]
     )
   end
 
-  defp read_exit(route, chain_id, kind, selector, timeout_ms, header) do
+  # Each spawned read ends in its own `exit/1`, which hands the result to its monitor.
+  defp proven_read(route, chain_id, kind, selector, timeout_ms, header) do
     {result, response} = read(route, chain_id, kind, selector, timeout_ms)
     if response, do: Success.release_capacity(response, :log_evidence)
-    exit({:evidence, prove(result, kind, header)})
+    prove(result, kind, header)
   end
 
   defp heap(:receipts), do: [min_heap_size: @receipts_heap_words]
