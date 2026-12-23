@@ -28,7 +28,11 @@ defmodule LassoCore.QuorumPeerVectorsTest do
 
     for {proof, report} <- [
           {:none, [{7, :content, {:unasked, :unasked}}, {9, {:only, :a}, {:unasked, :unasked}}]},
-          {{:done, [{9, {:only, :a}}], [:matched], [:contradicted], %{a: {[], []}, b: {[], []}}},
+          {{:done, [{9, {:only, :a}}], [:matched], [:contradicted],
+            %{
+              a: %{missing: [], reached: [], forked: [], own: []},
+              b: %{missing: [], reached: [], forked: [], own: []}
+            }},
            [{7, :content, {:unasked, :unasked}}, {9, {:only, :a}, {:matched, :contradicted}}]}
         ] do
       assert Quorum.report(%{compared: differ, proof: proof}) == report

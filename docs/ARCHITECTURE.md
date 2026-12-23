@@ -792,7 +792,10 @@ enforces atomically on the shared bucket, and a candidate whose
 tracked head is below the range's end is taken only when no other is. It must pass the same
 circuit, history and block range limits ordinary routing applies, and get a send reservation
 and provider capacity; a candidate that fails one is passed over for the next, up to 16
-candidates, and only the one chosen is sent to. Digests come from the HTTP transport's own
+candidates, and only the one chosen is sent to. Peer selection runs before the lane's send and
+reads only stored state: a candidate's circuit counts as closed only when its breaker has
+published it closed, so a breaker that is half-open or busy passes the candidate over and never
+delays the lane. Digests come from the HTTP transport's own
 read; `:lasso, :log_quorum_max_bytes` does not apply to an answer whose digests the HTTP decoder
 supplied, and limits only the fallback parse of one without them. The ordinary response limit
 and the half-of-in-flight-bytes gate bound the peer's held answer. No peer is sent from a
@@ -808,13 +811,18 @@ is served, from whichever provider sent it. Two contradicted answers, or a diffe
 settles in time, end in a retryable `-32000` error with reason `sources_disagree`. Merged
 answers are never served. A comparison that could not happen (no eligible peer, a peer that is
 late, refused or failed, a lane that failed while the peer answered) never fails the request:
-the answer at hand is served.
+the answer at hand is served. A lane error that Lasso returns at once without a comparison,
+such as invalid params, is returned at once and the peer is cancelled; when the lane fails in
+a way failover covers and runs out of candidates, the peer's answer is awaited until the
+request's wait ends and served.
 
 A contradicted answer is ruled out before lag is considered: two contradicted answers end in the
 dispute error, and one is never served, whichever side is short. A side whose only difference
 is a missing tail is then behind rather than in dispute when its own provider lacks the first
 missing block: its own header read in the proof found no such block, or the tracked head of the
-instance that answered, fresh by its observation's own window, is below it. A header read
+instance that answered, recorded with its observation time when that attempt was sent and
+fresh then by its observation's own window, is below it. Each answer keeps its own snapshot
+across failover and missing-block recovery. A header read
 showing that provider reached the block rules lag out whatever its head says, and a failed or
 missing lookup shows nothing. A tracked head or a null header is evidence of lag, not proof that
 any block is canonical. Between two answers the proof contradicted nowhere, the longer is served
@@ -825,9 +833,20 @@ matched it on every differing block. When the longer is contradicted, the behind
 is served marked not compared from the first block it lacks, but a contradicted longer lane
 leaves only the peer's known-incomplete answer, so the request ends in the dispute error.
 
+A proof can also settle a difference whose other side's own header read did not arrive in time.
+When neither answer is contradicted or behind, one is served `settled` with reason
+`header_unread` when the proof covered every observed difference, including any past its
+eight-block cap, matched that answer on every differing block with reads from an instance that
+answered neither side, and matched the other answer nowhere. Evidence from either answering
+instance does not count. The other side's own header naming a different block, or a different
+block hash in its rows, is fork evidence and keeps the dispute; a late, missing or unreadable
+own header does not. Two answers the proof both matched stay disputed. Completeness stays
+unverified.
+
 `log_check.comparison` in client metadata says what happened: `status` is `compared` (two
 operators agreed, or, with `reason` `behind`, the shorter side was behind, with
-`not_compared_from` naming the first block it lacked), `settled` (proof decided every differing block),
+`not_compared_from` naming the first block it lacked), `settled` (proof decided every differing block; reason `header_unread` when the other side's
+own header was not read in time),
 `other_disproven` (served because the other side was disproven, with some differing block left
 unproven) or `not_compared` with a `reason`; `peer` names the peer's provider, and
 `differing_blocks` and `proven_blocks` count blocks. Each such request also emits one

@@ -645,6 +645,20 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert_released(context, :any)
     end
 
+    test "that answers invalid params after the peer answered releases the peer's answer",
+         %{chain: chain} = context do
+      quiet = %{background_observations: false}
+
+      add_upstreams(chain, [
+        {"a", logs(:slow_invalid_params), quiet},
+        {"b", rows(), quiet}
+      ])
+
+      assert %{"error" => %{"code" => -32_602}} = meta(chain)
+      assert calls() == %{"a" => 1, "b" => 1}
+      assert_released(context)
+    end
+
     test "that is refused its range serves the peer and releases the lane's error bytes",
          %{chain: chain} = context do
       quiet = %{background_observations: false}
@@ -697,6 +711,36 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     assert_receive {:upstream, "b", _handler}, 1_000
     Process.exit(request, :kill)
     assert_released(context, :any)
+  end
+
+  for {name, lane, peer} <- [
+        {"they agree", :rows, :rows},
+        {"the peer is late", :rows, :late},
+        {"they differ", :rows, :fewer},
+        {"the lane fails", :server_error, :rows},
+        {"both fail", :server_error, :server_error},
+        {"the peer refuses the range", :rows, :range_refused}
+      ] do
+    test "the request process keeps no message after #{name}", %{chain: chain} = context do
+      quiet = %{background_observations: false}
+
+      add_upstreams(chain, [
+        {"a", logs(unquote(lane)), quiet},
+        {"b", logs(unquote(peer)), quiet}
+      ])
+
+      opts = %Lasso.RPC.RequestOptions{profile: "public", strategy: :priority, timeout_ms: 5_000}
+      test = self()
+
+      spawn(fn ->
+        Lasso.RPC.RequestPipeline.execute_via_channels(chain, "eth_getLogs", [filter()], opts)
+        Process.sleep(3_500)
+        send(test, {:mailbox, Process.info(self(), :messages)})
+      end)
+
+      assert_receive {:mailbox, {:messages, []}}, 10_000
+      assert_released(context, :any)
+    end
   end
 
   describe "without acting quorum" do

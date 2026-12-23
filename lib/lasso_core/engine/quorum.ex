@@ -25,11 +25,15 @@ defmodule LassoCore.Engine.Quorum do
   `:serve_marked`. With `observe: true` the lane's own reply is always served and the verdict
   is still computed; the reply and its time differ from the lane alone only by the wait after
   an accepted answer, so a lane error ends the request at once with `{:unavailable, :lane_failed}`.
-  Waits and proofs end 50 ms before the request deadline.
+  Waits and proofs end 50 ms before the request deadline. A lane error the lane alone would
+  return at once ends the request at once with that error and cancels the peer; after any other
+  lane failure the peer's answer is awaited until its deadline and served.
 
   Verdicts: `:agreed`; `:settled` when the proof contradicted only the other side and matched
   the served side on every differing block, or when every difference is `:unread` and the
-  proof matched both sides on all of them; `:other_disproven` when the proof contradicted only
+  proof matched both sides on all of them; `{:settled, :header_unread}` when the proof matched
+  one side on every differing block by reads of a third instance and found nothing for the
+  other side, whose own header read did not arrive in time; `:other_disproven` when the proof contradicted only
   the other side but did not cover every difference;
   `{:disputed, :both_disproven | :unsettled | :proof_late}`; `{:unavailable, reason}`; and
   `:none` when there is no answer to settle.
@@ -37,9 +41,16 @@ defmodule LassoCore.Engine.Quorum do
   A contradicted answer is ruled out before lag is considered: two contradicted answers end in an
   error, and one is never served outside observation, whichever side is short.
 
+  When neither side is contradicted and neither is behind, one side is still served, as
+  `{:settled, :header_unread}`, when the proof covered every observed difference, matched that
+  side on each differing block with evidence from an instance that answered neither side, and
+  matched the other side nowhere. Its own header read showing a different block, or a different
+  block hash in its rows, is fork evidence and keeps the dispute; a late or unreadable own
+  header does not. Two answers the proof both matched stay disputed.
+
   A side whose only difference is a missing tail, from block `from` on, is behind rather than in
   dispute when its own provider lacks `from`: its own header read in the proof found no such
-  block, or its tracked head, fresh when the answer arrived, is below it. A header read showing
+  block, or its tracked head, fresh when its attempt was sent, is below it. A header read showing
   the provider has reached `from` rules lag out whatever its head says. Between two answers the
   proof contradicted nowhere, the longer is served as `{:behind, from}` when the proof matched it
   on `from`, and the lane's answer as `{:unavailable, {:behind, from}}` otherwise. When the
