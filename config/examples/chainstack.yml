@@ -116,7 +116,7 @@ chains:
   base:
     chain_id: 8453
     name: "Base Mainnet"
-    block_time_ms: 2000
+    block_time_ms: 200
 
     monitoring:
       probe_interval_ms: 5000

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Base and Base Sepolia block time.** The shipped public profile and the Chainstack example set `block_time_ms` to 200, down from 2000, because both chains now make a block every 200 ms. Head comparison takes this value as the chain's real pace, so at 2000 it credited a tenth of the blocks an earlier answer had missed and could place a healthy upstream behind its peers. A subscription that moves to another upstream now recovers up to 150 missed blocks on Base, 30 seconds, instead of 100. If your own Base profile sets `block_time_ms: 2000`, change it to 200.
+
 ## [0.15.0] - 2026-12-23
 
 ### Upgrade notes
