@@ -54,3 +54,22 @@ jobs:
         with:
           name: side
           path: side.txt
+  slow-route-main:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup
+        with:
+          cache: test-harness
+      - run: |
+          git checkout da4d3f86b8001a7ae994bb63dff20442bc7d9e58 -- lib
+          rm lib/lasso/core/request/side_request.ex
+      - run: set -o pipefail; scripts/check --part harness harness/test/side_request_test.exs --only slow_route | tee slow-route-main.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: slow-route-main
+          path: slow-route-main.txt

@@ -3,19 +3,20 @@ defmodule Lasso.RPC.SideRequest do
   Sends one copy of a replay-safe client read to the next upstream when its first attempt is
   slow to answer, and lets the first success answer the client.
 
-  The runner offers the read's first send. `LassoCore.Request.side_after_ms/4` times the side
-  request from the first route's mean latency for the read's family. It runs in its own process
-  as a read pinned to the next distinct upstream in the cursor's order, through that route's own
-  gates: its circuit, rate limit, capacity lease and head policy, so a gate that refuses sends
-  nothing. A success is handed to the request's owner, which cancels the attempt it is waiting on
-  as superseded, stops the walk and answers with the side request's result. A side request that
-  fails answers nothing, and the walk goes on as if it had not been sent. When the walk answers
-  first the side request is stopped: before its send nothing goes out, and after it the attempt
-  is cancelled and its lease returned.
+  The runner offers the read's first send; a read at a numbered block is left to missing-block
+  recovery. `LassoCore.Request.side_after_ms/4` times the side request from the first route's
+  mean latency for the read's family. It runs in its own process as a read pinned to the next
+  distinct upstream in the cursor's order, through that route's own gates: its circuit, rate
+  limit, capacity lease and head policy, so a gate that refuses sends nothing. A success is
+  handed to the request's owner, which cancels the attempt it is waiting on as superseded, a
+  timeout without a latency sample, stops the walk and answers with the side request's result.
+  A side request that fails answers nothing, and the walk goes on as if it had not been sent.
+  When the walk answers first the side request is stopped: before its send nothing goes out,
+  and after it the attempt is cancelled and its lease returned.
   """
 
   alias Lasso.Core.Request.{ExecutionScope, RequestOwner}
-  alias Lasso.RPC.{AttemptProjection, RequestContext, RequestPipeline}
+  alias Lasso.RPC.{AttemptProjection, MissingBlock, RequestContext, RequestPipeline}
   alias Lasso.RPC.Response.{Capacity, Success}
   alias Lasso.RPC.RoutingEvidence.Workload
   alias Lasso.RPC.Selection.CandidateCursor
@@ -28,10 +29,10 @@ defmodule Lasso.RPC.SideRequest do
   def maybe_start(%{ctx: ctx, channel: channel, rest: %CandidateCursor{} = rest}) do
     with 1 <- RequestContext.dispatch_count(ctx),
          %{provider_override: nil, captured_channel: nil} <- ctx.opts,
+         nil <- MissingBlock.height(ctx),
          nil <- Process.get(@key),
-         {:some, after_ms} <- timing(ctx, channel),
-         {:ok, target} <- next_upstream(rest, channel.instance_id) do
-      Process.put(@key, start(ctx, target, after_ms))
+         {:some, after_ms} <- timing(ctx, channel) do
+      Process.put(@key, start(ctx, {rest, channel.instance_id}, after_ms))
     end
 
     :ok
@@ -90,24 +91,18 @@ defmodule Lasso.RPC.SideRequest do
   end
 
   defp next_upstream(cursor, instance_id) do
-    case CandidateCursor.next_cached(cursor) do
+    case CandidateCursor.next(cursor) do
       {:ok, %{instance_id: ^instance_id}, rest} -> next_upstream(rest, instance_id)
       {:ok, target, _rest} -> {:ok, target}
       _done -> :none
     end
   end
 
-  defp start(ctx, target, after_ms) do
+  defp start(ctx, {rest, instance_id}, after_ms) do
     owner = self()
     ref = make_ref()
     deadline_us = RequestContext.deadline_us(ctx)
-    opts = %{
-      ctx.opts
-      | provider_override: target.provider_id,
-        failover_on_override: false,
-        transport: target.transport
-    }
-    {chain_id, method, params} = {ctx.chain_id, ctx.method, ctx.params}
+    {chain_id, method, params, opts} = {ctx.chain_id, ctx.method, ctx.params, ctx.opts}
 
     {:ok, pid} =
       Task.start(fn ->
@@ -117,26 +112,37 @@ defmodule Lasso.RPC.SideRequest do
           {:DOWN, ^owner_ref, :process, _pid, _reason} -> :ok
         after
           after_ms ->
-            scope = ExecutionScope.local(self(), deadline_us)
+            # Opening the next route's channel can wait on a connect, so it happens here.
+            with {:ok, target} <- next_upstream(rest, instance_id) do
+              opts = %{
+                opts
+                | provider_override: target.provider_id,
+                  failover_on_override: false,
+                  transport: target.transport
+              }
 
-            case RequestPipeline.execute_owned(scope, chain_id, method, params, opts) do
-              {:ok, _response, _ctx} = answer ->
-                send(owner, {:request_owner_superseded, ref, answer})
-                # This process owns the answer's response bytes until the owner is done.
-                receive do
-                  {:DOWN, ^owner_ref, :process, _pid, _reason} -> :ok
-                after
-                  60_000 -> :ok
-                end
-
-              other ->
-                release(other)
+              scope = ExecutionScope.local(self(), deadline_us)
+              result = RequestPipeline.execute_owned(scope, chain_id, method, params, opts)
+              hand_over(result, owner, owner_ref, ref)
             end
         end
       end)
 
     {pid, ref}
   end
+
+  defp hand_over({:ok, _response, _ctx} = answer, owner, owner_ref, ref) do
+    send(owner, {:request_owner_superseded, ref, answer})
+
+    # This process owns the answer's response bytes until the owner is done.
+    receive do
+      {:DOWN, ^owner_ref, :process, _pid, _reason} -> :ok
+    after
+      60_000 -> :ok
+    end
+  end
+
+  defp hand_over(other, _owner, _owner_ref, _ref), do: release(other)
 
   defp release({:ok, %Success{} = response, _ctx}),
     do: Success.release_capacity(response, :side_request)

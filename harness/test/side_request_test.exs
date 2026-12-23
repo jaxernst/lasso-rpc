@@ -88,6 +88,25 @@ defmodule Lasso.Harness.SideRequestTest do
     end
   end
 
+  @tag :slow_route
+  @tag timeout: 60_000
+  test "an upstream three times slower than its peers, answering well within its wait" do
+    with_fleets(["steady-a", "steady-slow", "steady-c"], fn [_, slow, _] = fleets, tenant ->
+      for {fleet, ms} <- Enum.zip(fleets, [20, 60, 20]),
+          do: Fleet.script(fleet, "eth_getBalance", [], {:after, ms, {:answer, "0x10"}})
+
+      sends = for _ <- 1..60, do: elem(timed(tenant, fleets, @balance, "balanced-fast"), 1)
+      to_slow = Enum.count(sends, &(slow.name in &1))
+
+      IO.puts(
+        "slow route balanced-fast: 60 reads, #{to_slow} first sent to the slow upstream, " <>
+          "#{Enum.sum(Enum.map(sends, &length/1))} sends"
+      )
+
+      assert Enum.all?(sends, &(length(&1) == 1))
+    end)
+  end
+
   test "a send never takes a side request" do
     # The test config cuts a send's first attempt at 300 ms; a longer cut leaves the side
     # request's 200 ms wait clear of the walk's own failover.

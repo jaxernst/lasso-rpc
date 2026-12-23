@@ -392,6 +392,34 @@ defmodule Lasso.RPC.AttemptProjectionTest do
     assert recovered.probation_remaining == 0
   end
 
+  test "a superseded attempt fails in a row as a timeout without entering the mean" do
+    generation = publish_routes(["projection-instance"])
+
+    for stamp <- [100, 101] do
+      assert :ok =
+               AttemptProjection.apply_control(
+                 success_event_with_latency(stamp, 100_000, "projection-instance", generation)
+               )
+    end
+
+    before = route_row()
+
+    for stamp <- [102, 103] do
+      assert :ok =
+               AttemptProjection.apply_control(
+                 superseded_event(stamp, 1_200_000, "projection-instance", generation)
+               )
+    end
+
+    row = route_row()
+    assert before.mean_latency_ms == 100.0
+    assert row.mean_latency_ms == 100.0
+    assert row.consecutive_failures == 2
+    assert row.total_failures == 2
+    assert row.last_error_category == :timeout
+    assert row.recent_success_probability < before.recent_success_probability
+  end
+
   test "success summaries track recent latency without mislabeling a p95" do
     generation = publish_routes(["projection-instance"])
 
@@ -1044,12 +1072,30 @@ defmodule Lasso.RPC.AttemptProjectionTest do
     fact =
       AttemptTerminal.Cancelled.new(
         identity(instance_id, generation),
-        :superseded,
+        :caller_abandoned,
         :dispatched,
         10
       )
 
     %{AttemptProjection.new(fact, "provider", "eth_call") | emitted_at_us: emitted_at_us}
+  end
+
+  defp superseded_event(emitted_at_us, boundary_us, instance_id, generation) do
+    fact =
+      AttemptTerminal.Cancelled.new(
+        identity(instance_id, generation),
+        :superseded,
+        :dispatched,
+        boundary_us
+      )
+
+    %{AttemptProjection.new(fact, "provider", "eth_call") | emitted_at_us: emitted_at_us}
+  end
+
+  defp route_row do
+    @profile
+    |> AttemptProjection.scope_state(@chain_id)
+    |> AttemptProjection.route_state("projection-instance", :http)
   end
 
   defp success_event_with_latency(emitted_at_us, io_duration_us, instance_id, generation) do
