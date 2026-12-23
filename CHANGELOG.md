@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Opt-in client metadata for a successful `eth_getLogs` answer now includes `log_check`. Its `filter_match` field is `matched`, `partial` or `unverified`, taken from the check on the reply Lasso served; an answer the reply callback replaced is `unverified`. Its `completeness` and `log_contents` fields are `verified` only when the served answer matched verified block evidence, with `evidence_basis` (`independent` when other upstream instances, which may share an operator, supplied that evidence, or `same_source` when the answering upstream supplied any of it) and `checked_blocks`; `canonicality` is always `unverified`; `verify_logs` names the level the answer was checked at, `off` or `full`, so `unverified` reads as not asked for or as not checkable. The terminal Outcome records the served reply's verdict as `log_filter_check`.
 
+### Fixed
+
+- An upstream reply whose envelope spells `jsonrpc`, `id`, `result`, `error` or `method` in another case, such as `Result` beside `result` or `ID` alone, is refused as an invalid envelope over HTTP and WebSocket, and the request fails over to another provider. Before, a reply carrying both `result` and `Result` could be served with either value.
+
 ## [0.15.0] - 2026-12-23
 
 ### Upgrade notes
