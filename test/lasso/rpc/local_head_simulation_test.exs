@@ -49,6 +49,15 @@ defmodule Lasso.RPC.LocalHeadSimulationTest do
               providers:
                 feed(Enum.take(@honest, 2) ++ [%{id: "liar", lag: {50, 100}, kind: :liar}])
             }), []},
+           {"#{c} first provider shifts its timestamps",
+            at16.(c, %{
+              strategy: :priority,
+              providers:
+                feed([
+                  %{id: "shift", lag: {1_000, 1_020}, kind: {:shifted, 1_000}}
+                  | Enum.take(@honest, 2)
+                ])
+            }), []},
            {"#{c} wrong-chain provider of three",
             at16.(c, %{
               providers:

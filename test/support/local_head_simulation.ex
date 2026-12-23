@@ -141,6 +141,9 @@ defmodule Lasso.Testing.LocalHeadSimulation do
       p.kind == :liar and n + 1 < chain.count and is_nil(target) ->
         header(chain, 9, n + 1)
 
+      match?({:shifted, _}, p.kind) ->
+        exact(chain, 1, n, target, elem(p.kind, 1))
+
       p.kind == :wrong_chain ->
         exact(chain, 5, n, target, 1_000)
 
@@ -330,8 +333,9 @@ defmodule Lasso.Testing.LocalHeadSimulation do
     end
   end
 
-  defp read(:off, node, t, _now, providers, chain, _opts, rr) do
-    p = Enum.at(providers, rem(rr, length(providers)))
+  defp read(:off, node, t, _now, providers, chain, opts, rr) do
+    index = if opts[:strategy] == :priority, do: 0, else: rr
+    p = Enum.at(providers, rem(index, length(providers)))
 
     answer =
       case report(p, chain, t, nil) do
@@ -391,7 +395,8 @@ defmodule Lasso.Testing.LocalHeadSimulation do
 
     Enum.reduce_while(1..@attempts, {nil, false, 0, node, rr}, fn attempt,
                                                                   {_, _, calls, node, rr} ->
-      p = Enum.at(providers, rem(rr, length(providers)))
+      index = if opts[:strategy] == :priority, do: attempt - 1, else: rr
+      p = Enum.at(providers, rem(index, length(providers)))
       target = if attempt == 1, do: :none, else: Head.target(:retry, now, bounds)
       selector = if target == :none, do: nil, else: elem(target, 1)
       reported = report(p, chain, t, selector)
