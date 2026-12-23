@@ -67,6 +67,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An open dashboard follows the system fleet when its selected profile is withdrawn and when system profiles return.
 - Hosts on Telemetry.Metrics 1.x can depend on Lasso.
 - After a successful probe triggered by a request timeout, the upstream's next timeout-triggered identity probe waits its chain-identity interval, at least 2 s and at most 60 s. An upstream that answers probes while its reads keep timing out now gets about one such probe per interval instead of one every 2 s, so it receives fewer identity probes. Scheduled probes and probes after a failed probe keep their current timing.
+- On Base, the shipped public profile limits `base_pocket`'s `eth_getLogs` history to the last 750 blocks, what it reliably serves. Older log reads go to the Base providers with no declared log limit. Its other reads are unchanged.
 
 ### Removed
 
