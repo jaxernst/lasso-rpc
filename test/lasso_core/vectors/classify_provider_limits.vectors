@@ -1,0 +1,24 @@
+%% LassoCore.Classify: provider limits another upstream may not share. Each term after the first
+%% is {Function, Args, Result}. A gateway's code 27 for state older than any it holds, a gateway's
+%% -32611 for a method its request filter blocks, also under HTTP 401, and -38026, the code geth,
+%% Reth and Nethermind give a request over a limit the server sets, are retriable
+%% capability violations that do not penalize the provider. Code 27's wording is not archival
+%% evidence, so it teaches no state depth. Execution and argument evidence still outrank the
+%% wording, and -38026 is matched exactly.
+{module,'Elixir.LassoCore.Classify'}.
+{categorize,[27,<<"Unknown state. First available state is 100">>],{ok,capability_violation}}.
+{categorize,[-32000,<<"unknown state. first available state is 0x64">>],{ok,capability_violation}}.
+{'retriable?',[27,<<"Unknown state. First available state is 100">>],{ok,true}}.
+{constraint_kind,[#{code => 27,data => nil,message => <<"Unknown state. First available state is 100">>,category => capability_violation,http_status => 400,resolution => nil}],{ok,nil}}.
+{categorize,[-32611,<<"rejected due to request filter settings">>],{ok,capability_violation}}.
+{baseline,[-32611,<<"rejected due to request filter settings">>,<<"rejected due to request filter settings">>,nil,401],{ok,{capability_violation,message_pattern,unknown}}}.
+{'retriable?',[-32611,<<"rejected due to request filter settings">>],{ok,true}}.
+{categorize,[-38026,<<"too many blocks">>],{ok,capability_violation}}.
+{categorize,[-38026,<<"request budget exhausted">>],{ok,capability_violation}}.
+{categorize,[-38026,nil],{ok,capability_violation}}.
+{'retriable?',[-38026,<<"too many calls">>],{ok,true}}.
+{categorize,[-38025,<<"too many blocks">>],{ok,unknown_error}}.
+{categorize,[-38027,nil],{ok,unknown_error}}.
+{categorize,[-38026,<<"execution reverted">>],{ok,execution_revert}}.
+{categorize,[-32000,<<"execution reverted: rejected due to request filter settings">>],{ok,execution_revert}}.
+{categorize,[-32602,<<"invalid argument 1: first available state is 100">>],{ok,invalid_params}}.
