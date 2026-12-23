@@ -1,9 +1,11 @@
 defmodule Lasso.Harness.HalfOpenShortBudgetCustomerTest do
   @moduledoc """
   A profile's only upstream fails until its circuit opens, then answers every request after
-  400 ms. One customer reads balances 50 times a second under a 150 ms budget, so each of its
-  attempts times out; another reads nonces under the default 2 s budget, once every 100 ms until
-  one is answered. The test measures how long the second customer waits to be served.
+  400 ms. One customer reads balances 50 times a second under a 150 ms budget, so each attempt it
+  makes times out. Once one of its reads has held the half-open lease and timed out, another
+  customer starts reading nonces under the default 2 s budget, once every 100 ms until one is
+  answered, so the two compete for the lease. The test measures how long the second customer
+  waits to be served.
   """
   use ExUnit.Case, async: false
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
@@ -55,22 +57,26 @@ defmodule Lasso.Harness.HalfOpenShortBudgetCustomerTest do
     started = now()
     deadline = started + @deadline_ms
 
-    normal = Task.async(fn -> serve(credentials, deadline, 0) end)
-    short = load(credentials, normal, deadline)
-    served = Task.await(normal, @deadline_ms + 10_000)
+    short = load(credentials, deadline)
+    served = if short.normal, do: Task.await(short.normal, @deadline_ms + 10_000)
     short_reads = Task.await_many(short.tasks, 30_000)
 
+    competing_ms = if short.competing_at, do: short.competing_at - started
     served_ms = if served, do: served.at - started
-    timeouts = Enum.count(short_reads, &timeout?/1)
+    since_competing_ms = if served, do: served.at - short.competing_at
+    timeouts = Enum.count(short_reads, &waited_out?/1)
     reopens = count(opened, instance, &(&1[:from_state] == :half_open))
     closes = count(closed, instance, fn _ -> true end)
 
     IO.puts(
-      "half-open short-budget customer: served_after_ms=#{served_ms || "never"} " <>
+      "half-open short-budget customer: first_short_timeout_ms=#{competing_ms || "never"} " <>
+        "served_after_ms=#{served_ms || "never"} " <>
+        "served_after_competing_ms=#{since_competing_ms || "never"} " <>
         "normal_attempts=#{if served, do: served.attempts} short_reads=#{length(short_reads)} " <>
         "short_timeouts=#{timeouts} reopens=#{reopens} closes=#{closes}"
     )
 
+    assert short.competing_at, "no short-budget read held the half-open lease and timed out"
     assert served, "the normal customer was not served within #{@deadline_ms} ms"
     assert timeouts > 0
   end
@@ -109,20 +115,49 @@ defmodule Lasso.Harness.HalfOpenShortBudgetCustomerTest do
     end
   end
 
-  # One short-budget balance read every 20 ms until the normal customer is done.
-  defp load(credentials, normal, deadline, tasks \\ [], n \\ 0) do
-    if Process.alive?(normal.pid) and now() < deadline do
-      task = Task.async(fn -> short_read(credentials, n + 1) end)
+  # One short-budget balance read every 20 ms until the normal customer, which starts after the
+  # first short read that waits out its budget, is done.
+  defp load(credentials, deadline, acc \\ %{tasks: [], normal: nil, competing_at: nil}, n \\ 0) do
+    if now() < deadline and not done?(acc.normal) do
+      parent = self()
+      task = Task.async(fn -> short_read(credentials, n + 1, parent) end)
       Process.sleep(@short_interval_ms)
       flush_fleet_reports()
-      load(credentials, normal, deadline, [task | tasks], n + 1)
+      acc = start_normal(%{acc | tasks: [task | acc.tasks]}, credentials, deadline)
+      load(credentials, deadline, acc, n + 1)
     else
-      %{tasks: tasks}
+      acc
     end
   end
 
-  defp short_read(credentials, n),
-    do: Rpc.call(credentials, "eth_getBalance", [address(n), "latest"], receive_timeout: 15_000)
+  defp done?(nil), do: false
+  defp done?(normal), do: not Process.alive?(normal.pid)
+
+  defp start_normal(%{normal: nil} = acc, credentials, deadline) do
+    receive do
+      {:short_timeout, at} ->
+        normal = Task.async(fn -> serve(credentials, deadline, 0) end)
+        %{acc | normal: normal, competing_at: at}
+    after
+      0 -> acc
+    end
+  end
+
+  defp start_normal(acc, _credentials, _deadline), do: acc
+
+  # A read refused while the lease is taken returns at once; one that holds the lease runs out its
+  # whole budget.
+  defp short_read(credentials, n, parent) do
+    started = now()
+    params = [address(n), "latest"]
+    response = Rpc.call(credentials, "eth_getBalance", params, receive_timeout: 15_000)
+    read = %{ms: now() - started, body: response.body}
+    if waited_out?(read), do: send(parent, {:short_timeout, now()})
+    read
+  end
+
+  defp waited_out?(%{ms: ms, body: body}),
+    do: ms >= @short_budget_ms and not Map.has_key?(body, "result")
 
   defp flush_fleet_reports do
     receive do
@@ -131,9 +166,6 @@ defmodule Lasso.Harness.HalfOpenShortBudgetCustomerTest do
       0 -> :ok
     end
   end
-
-  defp timeout?(%{body: %{"error" => %{"code" => -32_007}}}), do: true
-  defp timeout?(_response), do: false
 
   defp count(%{id: ref} = listener, instance, keep?, n \\ 0) do
     receive do
