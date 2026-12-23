@@ -34,6 +34,9 @@ defmodule Lasso.Providers.InstanceState do
     control_health: :degraded
   }
 
+  @first_rest_ms 250
+  @longest_rest_ms 600_000
+
   defguardp active_rate_limit?(expiry, now_ms)
             when is_integer(expiry) and expiry != 0 and expiry > now_ms
 
@@ -334,18 +337,21 @@ defmodule Lasso.Providers.InstanceState do
   end
 
   @doc "Records quota feedback only for the originating physical breaker lifetime."
-  @spec record_rate_limit(String.t(), :http | :ws, pos_integer(), non_neg_integer()) :: :ok
-  def record_rate_limit(instance_id, transport, ttl_ms, epoch)
+  @spec record_rate_limit(String.t(), :http | :ws, pos_integer(), non_neg_integer(), map()) :: :ok
+  def record_rate_limit(instance_id, transport, ttl_ms, epoch, fields \\ %{})
       when is_binary(instance_id) and transport in [:http, :ws] and is_integer(ttl_ms) and
              ttl_ms > 0 and is_integer(epoch) and epoch >= 0 do
     case Snapshot.lookup(CircuitBreaker.owner({instance_id, transport})) do
       {:ok, %{epoch: ^epoch, owner_pid: owner}} when is_pid(owner) ->
         if Process.alive?(owner) do
-          put_longer_rate_limit({:rate_limit, instance_id, transport}, %{
-            expiry_ms: System.monotonic_time(:millisecond) + ttl_ms,
-            retry_after_ms: ttl_ms,
-            circuit_epoch: epoch
-          })
+          put_longer_rate_limit(
+            {:rate_limit, instance_id, transport},
+            Map.merge(fields, %{
+              expiry_ms: System.monotonic_time(:millisecond) + ttl_ms,
+              retry_after_ms: ttl_ms,
+              circuit_epoch: epoch
+            })
+          )
         else
           :ok
         end
@@ -353,6 +359,43 @@ defmodule Lasso.Providers.InstanceState do
       _retired ->
         :ok
     end
+  end
+
+  @doc """
+  Rests a transport after a rate-limit refusal and returns the rest from now in milliseconds.
+  A stated wait is used as given. Without one the rest is 250 ms, doubling with each refusal
+  after a rest has ended, up to 10 minutes; refusals during a rest leave it as it is. Each node
+  keeps its own count, so nodes sharing a plan each learn its rests from their own refusals.
+  """
+  @spec record_refusal(String.t(), :http | :ws, non_neg_integer() | nil, non_neg_integer()) ::
+          pos_integer()
+  def record_refusal(instance_id, transport, retry_after_ms, epoch) do
+    now_ms = System.monotonic_time(:millisecond)
+    key = {:rate_limit, instance_id, transport}
+    [{_, current} | _] = safe_lookup(key) ++ [{key, %{expiry_ms: 0}}]
+    rest_ms = Map.get(current, :next_rest_ms, @first_rest_ms)
+
+    if is_nil(retry_after_ms) and active_rate_limit?(current.expiry_ms, now_ms) do
+      current.expiry_ms - now_ms
+    else
+      ttl_ms = max(retry_after_ms || rest_ms, 1)
+      next_ms = if retry_after_ms, do: rest_ms, else: min(rest_ms * 2, @longest_rest_ms)
+      record_rate_limit(instance_id, transport, ttl_ms, epoch, %{next_rest_ms: next_ms})
+      ttl_ms
+    end
+  end
+
+  @doc "Starts a transport that has answered a client read again from the shortest rest."
+  @spec reset_rest(String.t(), :http | :ws) :: :ok
+  def reset_rest(instance_id, transport) do
+    key = {:rate_limit, instance_id, transport}
+
+    with [{^key, %{next_rest_ms: _} = cooldown}] <- safe_lookup(key) do
+      replacement = {key, Map.delete(cooldown, :next_rest_ms)}
+      :ets.select_replace(:lasso_instance_state, [{{key, cooldown}, [], [{:const, replacement}]}])
+    end
+
+    :ok
   end
 
   defp local_circuit_epoch(instance_id, transport) do
