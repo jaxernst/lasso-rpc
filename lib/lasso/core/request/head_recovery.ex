@@ -44,6 +44,7 @@ defmodule Lasso.RPC.HeadRecovery do
       pubsub: Keyword.get(opts, :pubsub, Lasso.PubSub),
       local?: Keyword.get(opts, :local?, &local?/1),
       interval: Keyword.get(opts, :interval_ms, @interval_ms),
+      scan: Keyword.get(opts, :scan, true),
       floor_cursor: :start,
       hint_cursor: :start,
       sent: %{},
@@ -52,9 +53,12 @@ defmodule Lasso.RPC.HeadRecovery do
 
     Phoenix.PubSub.subscribe(state.pubsub, @topic)
     Phoenix.PubSub.broadcast_from(state.pubsub, self(), @topic, :repair_local_heads)
-    send(self(), :tick)
+    start_scan(state.scan)
     {:ok, state}
   end
+
+  defp start_scan(true), do: send(self(), :tick)
+  defp start_scan(false), do: :ok
 
   @impl true
   def handle_info(:tick, state) do

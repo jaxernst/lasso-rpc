@@ -273,6 +273,25 @@ defmodule Lasso.BlockPublication.Publication do
     end
   end
 
+  # A disabled scope holds no grants, so it can take a new roster in one edit. Members
+  # that stay keep their boots; a member it drops must already be fenced, as
+  # `remove_fenced_member` requires.
+  defp transition(%{"phase" => "disabled"} = s, {:set_members, members})
+       when is_list(members) and members != [] do
+    if Enum.all?(Map.drop(s["members"], members), fn {_member, boot} -> is_nil(boot) end) do
+      {:ok,
+       %{
+         s
+         | "members" => Map.new(members, &{&1, s["members"][&1]}),
+           "ready" => %{},
+           "closed" => %{},
+           "candidate" => nil
+       }}
+    else
+      {:error, :member_requires_fence}
+    end
+  end
+
   defp transition(_, _), do: {:error, :stale_command}
 
   defp complete_disable(%{"phase" => "disabling"} = state) do

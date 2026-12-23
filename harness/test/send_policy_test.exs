@@ -655,6 +655,26 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
     end)
   end
 
+  test "an only route whose provider budget is spent reports no transaction provider available" do
+    journey(fn tenant, [_public, relay] = fleets ->
+      budget = %{"request_budget" => %{"requests_per_second" => 0.0833, "burst" => 1}}
+      Tenant.replace!(tenant, fleets, routed(relay, false, %{relay.name => budget}))
+      assert submit(tenant, fleets).body["result"] == hash()
+      before = cursors(fleets)
+
+      response = submit(tenant, fleets)
+      assert %{"code" => -32_000, "message" => message, "data" => data} = response.body["error"]
+      assert message =~ "No transaction provider available"
+      assert data["reason"] == "transaction_providers_unavailable"
+      assert data["error_type"] == "transaction_provider_unavailable"
+      assert data["retryable"] == true
+      assert data["upstream_attempts"] == 0
+      assert data["retry_after_ms"] > 0
+      assert data["route"] == metadata(relay, false)
+      assert ledger(fleets, before, @send) == []
+    end)
+  end
+
   test "empty public selection preserves the relay rejection and read readiness" do
     journey(fn tenant, [public, relay] = fleets ->
       Tenant.replace!(tenant, fleets, routed(relay, true))

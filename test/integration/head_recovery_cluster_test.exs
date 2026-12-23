@@ -33,6 +33,36 @@ defmodule Lasso.RPC.HeadRecoveryClusterTest do
     eventually(fn -> match?(%{height: 101}, :erpc.call(a, Peer, :hint, [key])) end)
   end
 
+  test "a peer configured with its scan off shares no floor but still merges its peers' floors" do
+    [a, b] = LocalPeers.start(2, "headscan")
+    own = {"public", 56}
+    peer = {"public", 57}
+    :ok = :erpc.call(a, Application, :stop, [:lasso])
+    :ok = :erpc.call(a, Application, :put_env, [:lasso, Lasso.RPC.HeadRecovery, [scan: false]])
+    assert {:ok, _} = :erpc.call(a, Application, :ensure_all_started, [:lasso])
+
+    for member <- [a, b],
+        key <- [own, peer],
+        do: assert(:ok == :erpc.call(member, Peer, :configure, [key]))
+
+    :ok = :erpc.call(a, Peer, :seed, [own, 100])
+    :ok = :erpc.call(b, Peer, :seed, [peer, 200])
+    eventually(fn -> match?(%{height: 200}, :erpc.call(a, Peer, :hint, [peer])) end)
+    Process.sleep(250)
+    assert nil == :erpc.call(a, Peer, :hint, [own])
+    assert nil == :erpc.call(b, Peer, :hint, [own])
+  end
+
+  test "a misspelled or non-boolean scan setting fails startup" do
+    [a] = LocalPeers.start(1, "headscanbad")
+    :ok = :erpc.call(a, Application, :stop, [:lasso])
+
+    for setting <- [[scan?: false], [scan: "false"]] do
+      :ok = :erpc.call(a, Application, :put_env, [:lasso, Lasso.RPC.HeadRecovery, setting])
+      assert {:error, _} = :erpc.call(a, Application, :ensure_all_started, [:lasso])
+    end
+  end
+
   defp eventually(fun, attempts \\ 150)
   defp eventually(fun, 0), do: assert(fun.())
 
