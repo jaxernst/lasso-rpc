@@ -51,6 +51,21 @@ defmodule Lasso.Integration.LogQuorumTest do
     end
 
     defp logs(conn, _request, :server_error), do: send_resp(conn, 500, "unavailable")
+    defp logs(conn, _request, :rate_limited), do: send_resp(conn, 429, "slow down")
+    defp logs(conn, _request, :invalid), do: send_resp(conn, 200, "not json")
+
+    defp logs(conn, request, {:error, code, message}),
+      do:
+        send_resp(
+          conn,
+          200,
+          Jason.encode!(%{
+            jsonrpc: "2.0",
+            id: request["id"],
+            error: %{code: code, message: message}
+          })
+        )
+
     defp logs(conn, request, logs), do: reply(conn, request, logs)
 
     defp reply(conn, request, result),
@@ -86,8 +101,21 @@ defmodule Lasso.Integration.LogQuorumTest do
     def websocket_handle(_frame, opts), do: {:ok, opts}
   end
 
+  defmodule Lease do
+    @moduledoc "Provider capacity that tells the test when each instance's lease is released."
+    @behaviour Lasso.RPC.ProviderCapacity
+
+    @impl true
+    def acquire(_kind, %{target: target}), do: {:ok, elem(target, 1)}
+
+    @impl true
+    def release(instance) do
+      send(:persistent_term.get(__MODULE__), {:lease_released, instance})
+      :ok
+    end
+  end
+
   setup do
-    chain = 760_000_000 + rem(System.unique_integer([:positive]), 100_000_000)
     previous = Application.get_env(:lasso, :http_client)
     setting = Application.get_env(:lasso, :log_quorum)
     Application.put_env(:lasso, :http_client, Lasso.RPC.Transport.HTTP.Client.Finch)
@@ -96,12 +124,10 @@ defmodule Lasso.Integration.LogQuorumTest do
     on_exit(fn ->
       Application.put_env(:lasso, :http_client, previous)
       restore(:log_quorum, setting)
-      Lasso.ProfileChainSupervisor.stop_profile_chain("public", chain)
-      ChainHelper.remove_chain("public", chain)
       Providers.Catalog.build_from_config()
     end)
 
-    :ok = put_chain(chain, "full")
+    chain = new_chain()
     test = self()
     handler = "log-quorum-#{chain}"
 
@@ -123,9 +149,17 @@ defmodule Lasso.Integration.LogQuorumTest do
       nil
     )
 
+    :telemetry.attach(
+      "#{handler}-ledger",
+      [:lasso, :rpc, :runner_send_mismatch],
+      fn _event, _measurements, metadata, _ -> send(test, {:send_mismatch, metadata}) end,
+      nil
+    )
+
     on_exit(fn ->
       :telemetry.detach(handler)
       :telemetry.detach("#{handler}-report")
+      :telemetry.detach("#{handler}-ledger")
     end)
 
     admission = UpstreamAdmission.stats()
@@ -161,15 +195,21 @@ defmodule Lasso.Integration.LogQuorumTest do
 
     {measurements, report} = report()
     assert %{verdict: :agreed, reason: nil, differences: [], disproven: []} = report
-    assert report.lane == %{provider: "a", operator: "localhost:#{port(chain, "a")}"}
-    assert %{provider: "b", result: :answered, us: us, bytes: bytes} = report.peer
+    assert report.lane == %{provider: "a", operator: :unknown}
+
+    assert %{provider: "b", operator: :unknown, result: :answered, us: us, bytes: bytes} =
+             report.peer
+
     assert bytes == byte_size(body) and us > 0
-    assert %{count: 1, sends: 1, proof_reads: 0, peer_bytes: ^bytes, wait_us: wait} = measurements
+    assert %{count: 1, sends: 1, proof_reads: 0, peer_bytes: ^bytes, peer_us: ^us} = measurements
+    assert %{wait_us: wait} = measurements
     assert wait >= 0 and wait < 1_000_000
 
     assert_receive {:outcome, outcome}, 1_000
     assert outcome.log_quorum == Map.drop(report, [:chain_id, :profile])
-    refute inspect(report) =~ @address
+
+    for hidden <- [@address, "localhost", "127.0.0.1", ":#{port(chain, "a")}"],
+        do: refute(inspect({measurements, report, outcome}) =~ hidden)
 
     Application.put_env(:lasso, :log_quorum, :off)
     get_logs(chain)
@@ -236,7 +276,7 @@ defmodule Lasso.Integration.LogQuorumTest do
     assert Jason.decode!(body)["result"] == rows()
     assert elapsed_us < 1_500_000
 
-    assert {%{wait_us: wait}, %{reason: :peer_late, peer: %{provider: "b", result: :cut}}} =
+    assert {%{wait_us: wait}, %{reason: :peer_late, peer: %{provider: nil, result: :cut}}} =
              report()
 
     assert wait > 400_000
@@ -266,6 +306,68 @@ defmodule Lasso.Integration.LogQuorumTest do
 
     assert {:error, %Finch.TransportError{reason: :timeout}} = request(chain, filter(), 300)
     assert_released(context, 1)
+  end
+
+  # A monitored caller owns the lane's accepted answer, so its exit returns those bytes too.
+  test "a caller that leaves during the wait takes the lane's answer bytes with it",
+       %{chain: chain} = context do
+    add_upstreams(chain, [{"a", rows()}, {"b", logs(:late)}])
+    caller = spawn(fn -> Process.sleep(:infinity) end)
+    spawn(fn -> Process.sleep(200) && Process.exit(caller, :kill) end)
+    scope = Lasso.Core.Request.ExecutionScope.monitored(self(), caller)
+    opts = %Lasso.RPC.RequestOptions{profile: "public", strategy: :priority, timeout_ms: 5_000}
+
+    assert {:error, error, _ctx} =
+             Lasso.RPC.RequestPipeline.execute_owned(
+               scope,
+               chain,
+               "eth_getLogs",
+               [filter()],
+               opts
+             )
+
+    IO.inspect({error, UpstreamAdmission.stats()}, label: "RET")
+    Lasso.RPC.Response.Capacity.release(error, :served)
+    Process.sleep(300)
+    IO.inspect(UpstreamAdmission.stats(), label: "LATER")
+    assert {_, %{verdict: :none, peer: %{result: :cut}}} = report()
+    assert_released(context, 2)
+  end
+
+  test "the peer's provider capacity is released when its send ends, not when the lane does",
+       %{chain: chain} = context do
+    capacity = Application.get_env(:lasso, :provider_capacity)
+    on_exit(fn -> restore(:provider_capacity, capacity) end)
+    :persistent_term.put(Lease, self())
+    on_exit(fn -> :persistent_term.erase(Lease) end)
+    quiet = %{background_observations: false}
+    add_upstreams(chain, [{"a", {:slow, 600, rows()}, quiet}, {"b", rows(), quiet}])
+    peer = Providers.Catalog.lookup_instance_id("public", chain, "b")
+    Application.put_env(:lasso, :provider_capacity, Lease)
+
+    task = Task.async(fn -> get_logs(chain) end)
+    assert_receive {:lease_released, ^peer}, 400
+    assert Jason.decode!(Task.await(task))["result"] == rows()
+    assert_released(context)
+  end
+
+  test "a result sent after the helper is cancelled never reaches the request process" do
+    test = self()
+
+    helper =
+      Lasso.RPC.LogQuorum.start(fn _guard ->
+        Process.flag(:trap_exit, true)
+        send(test, :running)
+
+        receive do
+          {:EXIT, _from, :shutdown} -> :late
+        end
+      end)
+
+    assert_receive :running
+    :ok = Lasso.RPC.LogQuorum.cancel(helper)
+    refute_receive {_ref, :late}, 200
+    Process.exit(helper.pid, :kill)
   end
 
   test "a peer through a half-open circuit is never asked", %{chain: chain} = context do
@@ -301,6 +403,40 @@ defmodule Lasso.Integration.LogQuorumTest do
     assert_released(context)
   end
 
+  test "no peer is sent while over half the node's attempt slots are in flight",
+       %{chain: chain} = context do
+    add_upstreams(chain, [{"a", rows()}, {"b", rows()}])
+    %{node_limit: limit} = UpstreamAdmission.stats()
+
+    leases =
+      for index <- 0..div(limit, 2) do
+        {:ok, lease} = UpstreamAdmission.acquire({__MODULE__, index}, "held-#{index}")
+        lease
+      end
+
+    get_logs(chain)
+    Enum.each(leases, &UpstreamAdmission.release/1)
+    assert calls() == %{"a" => 1}
+    assert {%{sends: 0}, %{reason: {:peer_refused, :node_busy}}} = report()
+    assert_released(context)
+  end
+
+  test "a peer the walk has learned refuses the method is never asked",
+       %{chain: chain} = context do
+    refusal = {:error, -32_601, "the method eth_getLogs does not exist/is not available"}
+    add_upstreams(chain, [{"a", rows()}, {"b", refusal}])
+
+    # Only a request at the head shows a refusal of the method as a whole.
+    at_head = %{"address" => @address, "fromBlock" => "latest", "toBlock" => "latest"}
+    for _request <- 1..3, do: request(chain, at_head, 5_000, "/rpc/provider/b/#{chain}")
+    calls()
+
+    get_logs(chain)
+    assert calls() == %{"a" => 1}
+    assert {%{sends: 0}, %{reason: {:peer_refused, :no_peer}}} = report()
+    assert_released(context)
+  end
+
   test "a peer cut off by the wait is neither a failure nor a latency sample",
        %{chain: chain} = context do
     add_upstreams(chain, [{"a", rows()}, {"b", {:slow, 3_000, rows()}}])
@@ -319,13 +455,98 @@ defmodule Lasso.Integration.LogQuorumTest do
     assert_released(context)
   end
 
-  test "the lane's failover skips the peer's provider", %{chain: chain} = context do
+  test "the lane fails over as it would alone, the peer's provider included",
+       %{chain: chain} = context do
     add_upstreams(chain, [{"a", :server_error}, {"b", rows()}, {"c", rows()}])
 
     assert Jason.decode!(get_logs(chain))["result"] == rows()
-    assert calls() == %{"a" => 1, "b" => 1, "c" => 1}
-    assert {_, %{verdict: :agreed, lane: %{provider: "c"}, peer: %{provider: "b"}}} = report()
+    assert calls() == %{"a" => 1, "b" => 2}
+
+    assert {_, %{reason: :same_operator, lane: %{provider: "b"}, peer: %{provider: "b"}}} =
+             report()
+
     assert_released(context)
+  end
+
+  test "the peer's time is its own attempt's, not the lane's", %{chain: chain} = context do
+    add_upstreams(chain, [{"a", {:slow, 400, rows()}}, {"b", rows()}])
+
+    get_logs(chain)
+    assert {%{peer_us: us}, %{verdict: :agreed, peer: %{us: us}}} = report()
+    assert us < 250_000
+    assert_released(context)
+  end
+
+  # Each row is the first provider's behaviour, with the second answering rows, and either a
+  # short method timeout or both providers' tracked heights; the caller's status and bytes
+  # under observation are those without it.
+  for {name, first, condition} <- [
+        {"rows", :rows, nil},
+        {"no rows", :empty, nil},
+        {"a server error", :server_error, nil},
+        {"a range refusal", :range_refused, nil},
+        {"a timeout", :timeout, :short},
+        {"a rate limit", :rate_limited, nil},
+        {"an invalid reply", :invalid, nil},
+        {"rows from behind the head", :rows, {@to - 1, @to + 1}},
+        {"no rows from behind the head", :empty, {@to - 1, @to + 1}}
+      ] do
+    test "observing leaves the reply unchanged when the first provider gives #{name}" do
+      condition = unquote(Macro.escape(condition))
+      timeouts = Application.get_env(:lasso, :method_timeouts)
+      on_exit(fn -> restore(:method_timeouts, timeouts) end)
+
+      if condition == :short,
+        do: Application.put_env(:lasso, :method_timeouts, %{"eth_getLogs" => 300})
+
+      replies =
+        for mode <- [:off, :observe] do
+          Application.put_env(:lasso, :log_quorum, mode)
+          chain = new_chain()
+          quiet = %{background_observations: false}
+          add_upstreams(chain, [{"a", logs(unquote(first)), quiet}, {"b", rows(), quiet}])
+
+          if is_tuple(condition),
+            do: put_heights(chain, Enum.zip(["a", "b"], Tuple.to_list(condition)))
+
+          {:ok, %{status: status, body: body}} = request(chain, filter(), 5_000)
+          {status, body}
+        end
+
+      assert [off, off] = replies
+    end
+  end
+
+  # The test process outlives each request, so anything a helper leaves behind stays visible.
+  for {name, lane, peer, reason} <- [
+        {"a peer that answered", :rows, :rows, nil},
+        {"a peer cut off by the wait", :rows, :late, :peer_late},
+        {"a peer that answered before the lane failed", :slow_invalid_params, :rows,
+         :lane_failed},
+        {"a peer still sending when the lane failed", :invalid_params, :late, :lane_failed}
+      ] do
+    test "a long-lived caller keeps no message or helper from #{name}",
+         %{chain: chain} = context do
+      add_upstreams(chain, [{"a", logs(unquote(lane))}, {"b", logs(unquote(peer))}])
+
+      opts = %Lasso.RPC.RequestOptions{
+        profile: "public",
+        strategy: :priority,
+        transport: :http,
+        timeout_ms: 5_000
+      }
+
+      case Lasso.RPC.RequestPipeline.execute_via_channels(chain, "eth_getLogs", [filter()], opts) do
+        {:ok, answer, _ctx} -> Lasso.RPC.Response.Capacity.release(answer, :served)
+        {:error, error, _ctx} -> Lasso.RPC.Response.Capacity.release(error, :served)
+      end
+
+      await(fn -> helpers() == [] end)
+      assert {_, %{reason: unquote(reason)}} = report()
+      calls()
+      assert {:messages, []} = Process.info(self(), :messages) |> drop_attempts()
+      assert_released(context, :any)
+    end
   end
 
   test "a WebSocket lane is refused a peer before one is sent", %{chain: chain} = context do
@@ -348,19 +569,26 @@ defmodule Lasso.Integration.LogQuorumTest do
     newest = rows([head - 99, head - 50, head])
     add_upstreams(chain, [{"a", newest}, {"b", Enum.drop(newest, -1)}])
 
-    for name <- ["a", "b"],
-        do:
-          Registry.put_height(
-            chain,
-            Providers.Catalog.lookup_instance_id("public", chain, name),
-            head,
-            :http
-          )
+    put_heights(chain, [{"a", head}, {"b", head}])
 
     get_logs(chain, %{filter() | "fromBlock" => hex(head - 99), "toBlock" => hex(head)})
 
     assert {_, %{verdict: :disputed, lane: %{provider: "a"}} = report} = report()
     assert [%{block: ^head, kind: {:only, :a}, behind_head: 0}] = report.differences
+  end
+
+  defp drop_attempts({:messages, messages}),
+    do: {:messages, Enum.reject(messages, &match?({:attempt, _}, &1))}
+
+  defp put_heights(chain, heights) do
+    for {name, height} <- heights,
+        do:
+          Registry.put_height(
+            chain,
+            Providers.Catalog.lookup_instance_id("public", chain, name),
+            height,
+            :http
+          )
   end
 
   defp report do
@@ -373,20 +601,21 @@ defmodule Lasso.Integration.LogQuorumTest do
   defp helpers do
     for pid <- Process.list(),
         {:current_stacktrace, stack} <- [Process.info(pid, :current_stacktrace)],
-        Enum.any?(stack, fn {module, function, _, _} ->
-          module == Lasso.RPC.LogQuorum and to_string(function) =~ "start"
-        end),
+        Enum.any?(stack, &(elem(&1, 0) == Lasso.RPC.LogQuorum)),
         do: pid
   end
 
   # Every lease was released by its owner. Only an attempt cut off in flight, whose slot its
-  # transport held, is reclaimed after that transport exits; `cut` counts them, or `:killed`
-  # when the test killed a helper itself.
+  # transport held, is reclaimed after that transport exits; `cut` counts them, or is `:killed`
+  # when the test killed a helper itself and `:any` when a peer may or may not be in flight.
   defp assert_released(%{bytes: bytes, reclaimed: reclaimed}, cut \\ 0) do
     await(fn -> UpstreamAdmission.stats().response_bytes == bytes end)
     await(fn -> UpstreamAdmission.stats().node_inflight == 0 end)
     await(fn -> helpers() == [] end)
-    if cut != :killed, do: assert(UpstreamAdmission.stats().reclaimed == reclaimed + cut)
+    refute_received {:send_mismatch, _}
+
+    if cut not in [:killed, :any],
+      do: assert(UpstreamAdmission.stats().reclaimed == reclaimed + cut)
   end
 
   defp await(check, attempts \\ 50) do
@@ -409,6 +638,15 @@ defmodule Lasso.Integration.LogQuorumTest do
       0 -> acc
     end
   end
+
+  defp logs(:rows), do: rows()
+  defp logs(:empty), do: []
+  defp logs(:timeout), do: {:slow, 1_000, rows()}
+  defp logs(:late), do: {:slow, 3_000, rows()}
+  defp logs(:range_refused), do: {:error, -32_005, "query returned more than 10000 results"}
+  defp logs(:invalid_params), do: {:error, -32_602, "invalid params"}
+  defp logs(:slow_invalid_params), do: {:slow, 300, logs(:invalid_params)}
+  defp logs(behaviour), do: behaviour
 
   defp rows(numbers \\ [@from, @from + 4, @from + 9]) do
     for n <- numbers do
@@ -434,17 +672,29 @@ defmodule Lasso.Integration.LogQuorumTest do
     response.body
   end
 
-  defp request(chain, filter, timeout) do
+  defp request(chain, filter, timeout, path \\ nil) do
     port = LassoWeb.Endpoint.config(:http)[:port]
     request = %{jsonrpc: "2.0", id: 1, method: "eth_getLogs", params: [filter]}
 
     Finch.build(
       :post,
-      "http://127.0.0.1:#{port}/rpc/priority/#{chain}",
+      "http://127.0.0.1:#{port}#{path || "/rpc/priority/#{chain}"}",
       [{"content-type", "application/json"}],
       Jason.encode!(request)
     )
     |> Finch.request(Lasso.Finch, receive_timeout: timeout)
+  end
+
+  defp new_chain do
+    chain = 760_000_000 + rem(System.unique_integer([:positive]), 100_000_000)
+
+    on_exit(fn ->
+      Lasso.ProfileChainSupervisor.stop_profile_chain("public", chain)
+      ChainHelper.remove_chain("public", chain)
+    end)
+
+    :ok = put_chain(chain, "full")
+    chain
   end
 
   defp put_chain(chain, level),

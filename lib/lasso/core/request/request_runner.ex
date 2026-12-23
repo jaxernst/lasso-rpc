@@ -66,7 +66,8 @@ defmodule Lasso.RPC.RequestRunner do
           {policy, {:start, %{}, [], %{}}, ctx, nil}
 
         {policy, start, ctx} ->
-          {policy, start, ctx, %{pending: nil, peer: nil, proof: nil, seen: nil}}
+          quorum = %{pending: nil, peer: nil, proof: nil, seen: nil, reserved: false}
+          {policy, start, ctx, quorum}
       end
 
     engine = Engine.new(policy, %{deadline_us: RequestContext.deadline_us(ctx)})
@@ -91,23 +92,10 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp selected(observation, walk), do: Shell.finish(observation, walk)
 
-  # A side result reported while the lane is open only updates settlement, so it returns the
-  # state rather than carrying out commands.
   defp step(state, event) do
-    {side?, event} =
-      case event do
-        {:beside_lane, event} -> {true, event}
-        event -> {false, event}
-      end
-
     now = System.monotonic_time(:microsecond)
     {engine, commands} = Engine.step(state.engine, event, now, div(now, 1_000))
-    state = %{state | engine: engine}
-
-    case {side?, commands} do
-      {false, commands} -> execute_commands(commands, state)
-      {true, []} -> state
-    end
+    execute_commands(commands, %{state | engine: engine})
   end
 
   defp execute_commands(commands, %{quorum: %{}} = state),
@@ -449,9 +437,18 @@ defmodule Lasso.RPC.RequestRunner do
     else
       result =
         cond do
-          state.quorum -> {:ok, route, LogQuorum.facts(walk.attempt, walk.channel)}
-          report.recovery -> {:missing_block, route, report.answer, report.recovery}
-          true -> {:ok, route}
+          state.quorum && report.recovery ->
+            {:missing_block, route, report.answer, report.recovery,
+             LogQuorum.facts(walk.attempt, walk.channel)}
+
+          state.quorum ->
+            {:ok, route, LogQuorum.facts(walk.attempt, walk.channel)}
+
+          report.recovery ->
+            {:missing_block, route, report.answer, report.recovery}
+
+          true ->
+            {:ok, route}
         end
 
       step(alternate_null(state, report.answer), {:result, id, result})
@@ -1038,14 +1035,17 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp quorum_commands([], nil, state), do: await(state)
 
-  defp quorum_commands([], {:finish, %{log_quorum: verdict}} = finish, state) do
+  # The peer's reservation is the Engine's, never the lane's ledger, so the ledger check counts
+  # the lane's sends alone.
+  defp quorum_commands([], {:finish, %{log_quorum: verdict} = outcome}, state) do
     %{quorum: quorum, walk: walk, engine: engine} = state
     :ok = Capacity.release(quorum[:held], :log_quorum_unserved)
     wait_us = max(now_us() - Map.get(quorum, :lane_at, now_us()), 0)
     differences = Engine.quorum_report(engine)
     report = LogQuorum.report(verdict, differences, walk.channel, quorum.seen, walk.ctx, wait_us)
     walk = %{walk | ctx: %{walk.ctx | log_quorum: report}}
-    execute(finish, %{state | walk: walk, quorum: Map.delete(quorum, :held)})
+    outcome = %{outcome | sends: outcome.sends - if(quorum.reserved, do: 1, else: 0)}
+    execute({:finish, outcome}, %{state | walk: walk, quorum: Map.delete(quorum, :held)})
   end
 
   defp quorum_commands([], command, state), do: execute(command, state)
@@ -1069,8 +1069,8 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp cancel_side(%{quorum: %{peer: %{id: id} = peer} = quorum} = state, id) do
     :ok = LogQuorum.cancel(peer.helper)
-    ProviderCapacity.release(peer.lease)
-    %{state | quorum: %{quorum | peer: nil, seen: LogQuorum.seen(peer, :cut, nil)}}
+    seen = LogQuorum.seen(nil, :cut, now_us() - peer.sent_at, nil)
+    %{state | quorum: %{quorum | peer: nil, seen: seen}}
   end
 
   defp cancel_side(%{quorum: %{proof: %{id: id} = proof} = quorum} = state, id) do
@@ -1080,21 +1080,10 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp cancel_side(state, _lane_id), do: state
 
-  # The peer goes out beside the lane's first send, once the lane's candidate is gated.
+  # The peer starts beside the lane's first send and leaves the lane's walk as it was.
   defp open_peer(%{quorum: %{pending: id} = quorum, walk: walk} = state) when is_integer(id) do
-    quorum = %{quorum | pending: nil}
-
-    case LogQuorum.open(walk, state.capacity_adapter) do
-      {:ok, peer, walk} ->
-        peer = Map.merge(peer, %{id: id, sent_at: now_us()})
-        %{state | walk: walk, quorum: %{quorum | peer: peer}}
-
-      {:refused, reason} ->
-        step(
-          %{state | quorum: quorum},
-          {:beside_lane, {:result, id, {:predispatch, :peer, reason, nil}}}
-        )
-    end
+    peer = %{helper: LogQuorum.open(walk, state.capacity_adapter), id: id, sent_at: now_us()}
+    %{state | quorum: %{quorum | pending: nil, peer: peer, reserved: true}}
   end
 
   defp open_peer(state), do: state
@@ -1125,24 +1114,25 @@ defmodule Lasso.RPC.RequestRunner do
 
   # Every effect of the peer's outcome runs here, in the request process, from its own fact.
   defp peer_result(%{quorum: %{peer: peer} = quorum} = state, taken) do
-    ProviderCapacity.release(peer.lease)
     quorum = %{quorum | peer: nil}
 
     case taken do
-      {:ok, outcome} ->
-        {observed, report, settled} = Shell.settle_attempt(outcome, peer.walk)
+      {:ok, {:sent, outcome, walk}} ->
+        {observed, report, settled} = Shell.settle_attempt(outcome, walk)
         event = LogQuorum.event(observed, report, settled, outcome)
         held = if elem(event, 0) == :ok, do: outcome
-
-        quorum =
-          Map.merge(quorum, %{held: held, seen: LogQuorum.seen(peer, event, settled.attempt)})
-
+        us = round(Ending.latency_ms(observed.ending) * 1_000)
+        seen = LogQuorum.seen(walk.channel, event, us, settled.attempt)
+        quorum = Map.merge(quorum, %{held: held, seen: seen})
         step(%{state | quorum: quorum}, {:result, peer.id, event})
 
+      {:ok, {:refused, reason}} ->
+        quorum = %{quorum | reserved: false}
+        step(%{state | quorum: quorum}, {:result, peer.id, {:predispatch, :peer, reason, nil}})
+
       :lost ->
-        route = {:some, {peer.walk.channel.instance_id, :http}}
-        event = {:failure, route, :internal_error, :terminal, %{}}
-        quorum = %{quorum | seen: LogQuorum.seen(peer, :lost, nil)}
+        event = {:failure, :none, :internal_error, :terminal, %{}}
+        quorum = %{quorum | seen: LogQuorum.seen(nil, :lost, now_us() - peer.sent_at, nil)}
         step(%{state | quorum: quorum}, {:result, peer.id, event})
     end
   end
