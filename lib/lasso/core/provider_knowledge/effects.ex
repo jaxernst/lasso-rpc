@@ -310,7 +310,10 @@ defmodule Lasso.RPC.ProviderKnowledge.Effects do
         for {descriptor, _class, _learned?, {verdict, reason}} <- entries,
             verdict != :supports do
           route = Decision.route(descriptor)
-          observation = Map.get(head.evidence, route)
+
+          {transport, observation} =
+            HeadSuitability.judged_observation(head, route) || own_observation(head, route)
+
           round_lag = observation && observation.round_lag
 
           %{
@@ -318,6 +321,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Effects do
             verdict: verdict,
             reason: reason,
             reached: HeadSuitability.reached?(head, route),
+            observation_transport: transport,
             height: observation && observation.height,
             age_ms: observation && age_ms(head, observation.observed_at_ms),
             lag: round_lag && round_lag.lag,
@@ -344,6 +348,13 @@ defmodule Lasso.RPC.ProviderKnowledge.Effects do
   end
 
   defp age_ms(head, at_ms), do: max(head.captured_at_ms - at_ms, 0)
+
+  defp own_observation(head, {_instance, transport} = route) do
+    case Map.get(head.evidence, route) do
+      nil -> {nil, nil}
+      own -> {transport, own}
+    end
+  end
 
   defp requirement_source({source, _height}), do: source
   defp requirement_source(:at_head), do: :at_head

@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - An upstream reply to a request that spells `jsonrpc`, `id`, `result`, `error` or `method` in another case beside the exact name, such as `Result` beside `result`, is refused as an invalid envelope over HTTP and WebSocket, and the request fails over to another provider. Before, some JSON clients read a different answer than the one Lasso checked.
 
+- Over WebSocket, Lasso no longer keeps sending `latest` reads to a provider whose head is stuck. A WebSocket route with no fresh head of its own, because the provider has no `newHeads` subscription or its feed went quiet and its last head expired, read as unknown and kept its strategy place, though the same provider's HTTP polls showed it behind. Such a route is now judged by the provider's fresh HTTP evidence, and an HTTP route without its own by fresh WebSocket evidence. Stale evidence is never borrowed, so a WebSocket route returns to its place once its failing HTTP polls' evidence expires. At a fixed block, a route whose own observation already reached the block keeps its unknown verdict, and a route borrows no evidence below its own last height, which most likely comes from a different backend. The `learning_decision` head explanation names the transport whose observation judged each route in `observation_transport`.
+
 ## [0.15.0] - 2026-12-23
 
 ### Upgrade notes
