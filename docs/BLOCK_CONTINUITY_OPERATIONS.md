@@ -208,9 +208,15 @@ Never automatically fence based only on reachability.
 
 To add an instance, use `Operator.add_member(key, member)` for each relevant
 scope before sending it protected traffic. To remove one, quiesce/fence its boot,
-then use `Operator.remove_fenced_member(key, member)`. Keep environment rosters
-aligned with the durable roster before reenabling or creating scopes. Never
-route around an admission error through an unenrolled binary.
+then use `Operator.remove_fenced_member(key, member)`. Reenabling a disabled
+scope with `Postgres.configure(key, "global", block_time_ms)` replaces its roster
+with the configured one in the same step. Members that stay keep their boots,
+and the scope keeps its floor and fencing history. It refuses with
+`member_requires_fence` while a member it would drop is still bound to a boot,
+so fence that boot first. `Operator.enable/1` keeps the durable roster, and the
+runtime never changes one. Keep environment rosters aligned with the durable
+roster before creating scopes. Never route around an admission error through
+an unenrolled binary.
 
 ## Recovery and rollback checks
 
