@@ -95,6 +95,10 @@ defmodule LassoCore.Classify do
   @client_error_code -32_003
   @server_error_code -32_002
 
+  # Geth, Reth and Nethermind: the request exceeds a limit the server sets, such as simulated
+  # blocks or calls. Another upstream may set a higher one.
+  @server_limit_exceeded -38_026
+
   # ===========================================================================
   # EIP-1193 Provider Error Codes
   # ===========================================================================
@@ -306,6 +310,8 @@ defmodule LassoCore.Classify do
     "pruned",
     # Geth pruned data
     "missing trie node",
+    # A gateway's code 27 for state older than any it holds
+    "first available state",
     # Feature availability
     "tracing not enabled",
     "debug not available",
@@ -316,6 +322,8 @@ defmodule LassoCore.Classify do
     "not available",
     "not enabled",
     "does not support",
+    # A gateway's -32611 for a method its request filter blocks
+    "rejected due to request filter settings",
     # Parameter range limits (provider-specific)
     "unsupported parameter range",
     "unsupported param range",
@@ -965,6 +973,7 @@ defmodule LassoCore.Classify do
   defp classify_by_code(code) do
     cond do
       code == @evm_execution_error -> :execution_revert
+      code == @server_limit_exceeded -> :capability_violation
       code in @jsonrpc_standard_codes -> classify_jsonrpc_standard(code)
       code in @ethereum_extension_codes -> classify_ethereum_extension(code)
       code in @eip1193_codes -> classify_eip1193_error(code)
