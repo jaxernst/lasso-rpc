@@ -115,19 +115,9 @@ defmodule Lasso.RPC.AttemptProjection do
     identity = identity(event.fact)
     generation = ConfigStore.route_generation()
     workload = Workload.decode(identity.workload_key)
-    delta = control_delta(event)
-
-    # Quota is a physical-instance fact, not replacement-generation learning.
-    # Record it before the generation fence, including a concurrent config flip.
-    if delta.kind == :rate_limit and workload != :unknown and
-         identity.route_generation <= generation do
-      InstanceState.record_rate_limit(
-        instance_id || identity.upstream_instance_id,
-        identity.transport,
-        max(delta.retry_after_ms, 1),
-        identity.circuit_epoch
-      )
-    end
+    physical_id = instance_id || identity.upstream_instance_id
+    delta = record_rest(control_delta(event), identity, workload, generation, physical_id)
+    rest_ended? = ends_rest?(delta, identity, workload, physical_id, event)
 
     cond do
       identity.route_generation != generation ->
@@ -160,6 +150,11 @@ defmodule Lasso.RPC.AttemptProjection do
           update_route(route_key(identity), generation, event, delta, @control_retries, nil)
         end
 
+        if result == :ok and rest_ended? do
+          for r <- Enum.uniq([key, route_key(identity)]),
+              do: update_route(r, generation, event, %{kind: :rest_end}, @control_retries, nil)
+        end
+
         if result == :ok and Workload.system?(workload) and delta.kind in [:success, :failure] do
           update_system_prior(
             evidence_system_prior_key(identity, workload),
@@ -175,6 +170,38 @@ defmodule Lasso.RPC.AttemptProjection do
   rescue
     ArgumentError -> :degraded
   end
+
+  # Quota is a physical-instance fact: the instance rest decides and route rows copy it.
+  # Record it before the generation fence, including a concurrent config flip.
+  defp record_rest(%{kind: :rate_limit} = delta, identity, workload, generation, physical_id)
+       when workload != :unknown do
+    if identity.route_generation <= generation do
+      rest_ms =
+        InstanceState.record_refusal(
+          physical_id,
+          identity.transport,
+          delta.retry_after_ms,
+          identity.circuit_epoch
+        )
+
+      %{delta | retry_after_ms: rest_ms}
+    else
+      delta
+    end
+  end
+
+  defp record_rest(delta, _identity, _workload, _generation, _physical_id), do: delta
+
+  defp ends_rest?(%{kind: :success} = delta, identity, workload, physical_id, event) do
+    Workload.client?(workload) and
+      InstanceState.end_rest(
+        physical_id,
+        identity.transport,
+        event.emitted_at_us / 1_000 - delta.latency_ms
+      )
+  end
+
+  defp ends_rest?(_delta, _identity, _workload, _physical_id, _event), do: false
 
   @spec enqueue_diagnostic(t(), atom()) :: term()
   def enqueue_diagnostic(%__MODULE__{} = event, dispatcher \\ @dispatcher)
@@ -676,6 +703,9 @@ defmodule Lasso.RPC.AttemptProjection do
     end
   end
 
+  defp apply_delta(current, _event, %{kind: :rest_end}, _workload),
+    do: %{current | revision: increment(current.revision), rate_limit_expiry_ms: 0}
+
   defp apply_delta(current, event, delta, :client) do
     current
     |> Map.put(:revision, increment(current.revision))
@@ -779,7 +809,7 @@ defmodule Lasso.RPC.AttemptProjection do
     expiry_ms = div(observed_at_us, 1_000) + retry_after_ms
     replace_expiry? = row.rate_limit_expiry_ms == 0 or expiry_ms >= row.rate_limit_expiry_ms
 
-    updated = %{
+    %{
       row
       | rate_limit_expiry_ms: if(replace_expiry?, do: expiry_ms, else: row.rate_limit_expiry_ms),
         rate_limit_retry_after_ms:
@@ -787,16 +817,6 @@ defmodule Lasso.RPC.AttemptProjection do
         rate_limit_observed_at_us: max_floor(row.rate_limit_observed_at_us, observed_at_us),
         total_rate_limits: increment(row.total_rate_limits)
     }
-
-    if observed_at_us >= row.observed_at_us do
-      %{
-        updated
-        | recent_success_probability:
-            recent_success_probability(row.recent_success_probability, 0.0)
-      }
-    else
-      updated
-    end
   end
 
   defp apply_aggregate(row, %{kind: :neutral}), do: row
@@ -864,7 +884,7 @@ defmodule Lasso.RPC.AttemptProjection do
     do: %{kind: :success, latency_ms: us / 1_000}
 
   defp control_delta(%AttemptTerminal.Response{error_category: :quota} = fact),
-    do: %{kind: :rate_limit, retry_after_ms: fact.retry_after_ms || 30_000}
+    do: %{kind: :rate_limit, retry_after_ms: fact.retry_after_ms}
 
   defp control_delta(%AttemptTerminal.Response{error_category: :provider_failure}),
     do: %{kind: :failure, category: :server_error}
