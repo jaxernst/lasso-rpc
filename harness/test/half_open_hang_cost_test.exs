@@ -1,8 +1,9 @@
 defmodule Lasso.Harness.HalfOpenHangCost do
   @moduledoc """
   Drives 50 balance reads a second at a profile whose first upstream accepts every request and
-  never answers, and measures, from the moment its circuit first opens, how many callers wait
-  out an attempt on it and how everyone else fares.
+  never answers, its probes and head polls included, and measures, from the moment its circuit
+  first opens, how many callers wait out an attempt on it, how long they wait, and how everyone
+  else fares.
   """
   import ExUnit.Assertions
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
@@ -53,7 +54,12 @@ defmodule Lasso.Harness.HalfOpenHangCost do
     waiting = held_reads(hung) - held_before
 
     reopens = reopens(opened, instance)
-    others = reads |> Enum.sort_by(& &1.ms) |> Enum.take(max(length(reads) - waiting, 0))
+
+    {others, waiters} =
+      reads |> Enum.sort_by(& &1.ms) |> Enum.split(max(length(reads) - waiting, 0))
+
+    waited_ms = Enum.map(waiters, & &1.ms)
+    waited_max = Enum.max(waited_ms, fn -> nil end)
     refused = Enum.count(others, &(not Map.has_key?(&1.body, "result")))
     p50 = others |> Enum.map(& &1.ms) |> percentile(50)
     per_minute = Float.round(waiting * 60_000 / @window_ms, 1)
@@ -62,6 +68,7 @@ defmodule Lasso.Harness.HalfOpenHangCost do
       "half-open hang cost: peer=#{peer?} budget_ms=#{budget_ms} reads=#{length(reads)} " <>
         "waiting_per_min=#{per_minute} others=#{length(others)} " <>
         "others_refused=#{refused} others_p50_ms=#{p50} " <>
+        "waited_p50_ms=#{percentile(waited_ms, 50)} waited_max_ms=#{waited_max} " <>
         "reopens_by_request=#{reopens.request} reopens_by_probe=#{reopens.probe}"
     )
 
