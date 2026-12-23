@@ -1589,7 +1589,8 @@ defmodule Lasso.Core.Support.CircuitBreaker do
 
     cooldown = state.recovery_timeout
 
-    client_failed? = Breaker.client_failed?(origin, state.client_failed_since_success?)
+    _ = origin
+    client_failed? = Breaker.client_failed?(:client, state.client_failed_since_success?)
     state = %{state | client_failed_since_success?: client_failed?}
 
     case Breaker.failure(state.state, state.failure_count, threshold) do
