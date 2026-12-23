@@ -67,7 +67,8 @@ defmodule LassoCore.Engine do
   difference sends one proof, `{:dispatch, id, :evidence, :none, {:log_proof, blocks}, until}`,
   which spends no send and reports `{:log_proof, %{lane: [verdict], peer: [verdict]}}`. A wait
   emits `{:timer, at_us}`, which replaces any earlier timer; the runner delivers `:timeout` at
-  the earlier of the timer and the deadline. The finish adds `log_quorum: verdict`.
+  the earlier of the timer and the deadline. The finish adds `log_quorum: verdict`; at the
+  finish the shell releases every accepted answer except the one the reply names.
   """
 
   alias LassoCore.Budget
@@ -171,10 +172,9 @@ defmodule LassoCore.Engine do
       when now_us >= deadline,
       do: advance(%{state | now_us: now_us}, now_us)
 
-  def step(%{phase: :running, quorum: %{}, timer_at: at} = state, :timeout, now_us, _now_ms) do
-    at = if at != :none and now_us >= at, do: :none, else: at
-    settle_quorum(%{state | now_us: now_us, timer_at: at}, now_us)
-  end
+  # A timeout consumes the timer, early or not; a wait still open asks for it again.
+  def step(%{phase: :running, quorum: %{}} = state, :timeout, now_us, _now_ms),
+    do: settle_quorum(%{state | now_us: now_us, timer_at: :none}, now_us)
 
   # The runner delivers a timeout only at or after the deadline.
   def step(%{phase: :running} = state, :timeout, now_us, _now_ms),
@@ -633,7 +633,8 @@ defmodule LassoCore.Engine do
   defp peer(id, {:ok, _route}), do: answer(id, %{})
   defp peer(_id, {:predispatch, _, reason, _}), do: {:unavailable, {:peer_refused, reason}}
   defp peer(_id, {:failure, _, :log_range_limit, _, _}), do: {:unavailable, :peer_range}
-  defp peer(id, _failed), do: {:failed, id}
+  defp peer(id, {:failure, _, _, _, _}), do: {:failed, id}
+  defp peer(_id, _no_answer), do: {:unavailable, :peer_no_answer}
 
   defp answer(id, facts) do
     blocks =

@@ -15,8 +15,8 @@ defmodule LassoCore.Engine.Quorum do
   `{:log_proof, [{number, kind}]}` wire spec.
 
   An unavailable comparison is told apart from a confirmed disagreement. The peer may be late,
-  refused before sending, failed, unreadable, or run by an operator that is unknown or the one
-  that answered the lane; then the lane's answer is served. An `:unread` block is no
+  refused before sending, failed or without an answer; either answer may be unreadable; or an
+  operator may be unknown or the one that answered the lane. Then the lane's answer is served. An `:unread` block is no
   disagreement, since the digest cannot tell whether its rows differ: when the proof is late or
   inconclusive and every difference is `:unread`, the answer is served with the comparison
   unavailable. An answer proven wrong is never served outside observation, so two contradicted
@@ -25,8 +25,9 @@ defmodule LassoCore.Engine.Quorum do
   lane's own reply is always served and the verdict is still computed. Waits and proofs end
   50 ms before the request deadline.
 
-  Verdicts: `:agreed`; `:settled` when the proof matched the served side on every differing
-  block; `:other_disproven` when the proof contradicted only the other side but did not cover
+  Verdicts: `:agreed`; `:settled` when the proof contradicted only the other side and matched
+  the served side on every differing block, or when every difference is `:unread` and the
+  proof matched both sides on all of them; `:other_disproven` when the proof contradicted only the other side but did not cover
   every difference; `{:disputed, :both_disproven | :unsettled | :proof_late}`;
   `{:unavailable, reason}`; and `:none` when there is no answer to settle.
   """
@@ -164,9 +165,6 @@ defmodule LassoCore.Engine.Quorum do
   def decide(%{compared: :agree} = quorum, _now_us, _deadline_us),
     do: {quorum, own(quorum, :winner, :agreed)}
 
-  def decide(%{compared: {:unreadable, [:a]}, peer: {:answer, id, _, _}} = quorum, _now, _dl),
-    do: {quorum, reply(quorum, {:attempt, id}, :winner, :winner, {:unavailable, :unreadable})}
-
   def decide(%{compared: {:unreadable, _}} = quorum, _now_us, _deadline_us),
     do: {quorum, own(quorum, :winner, {:unavailable, :unreadable})}
 
@@ -211,7 +209,7 @@ defmodule LassoCore.Engine.Quorum do
       lane_disproven ->
         reply(quorum, {:attempt, peer_id}, :winner, :winner, settled(whole, peer))
 
-      whole and matched?(lane) and matched?(peer) ->
+      whole and matched?(lane) and matched?(peer) and unread?(blocks) ->
         own(quorum, :winner, :settled)
 
       true ->
@@ -245,9 +243,11 @@ defmodule LassoCore.Engine.Quorum do
     end
   end
 
+  defp unread?(blocks), do: :lists.all(fn {_number, kind} -> kind == :unread end, blocks)
+
   # Unread blocks are no disagreement: the digest could not tell whether their rows differ.
   defp dispute(quorum, blocks, reason) do
-    if :lists.all(fn {_number, kind} -> kind == :unread end, blocks),
+    if unread?(blocks),
       do: own(quorum, :winner, {:unavailable, :unread}),
       else: unsettled(quorum, reason)
   end
