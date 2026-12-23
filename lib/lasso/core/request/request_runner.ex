@@ -109,6 +109,10 @@ defmodule Lasso.RPC.RequestRunner do
   defp execute({:finish, %{reply: reply, sends: sends, ending: ending}}, %{walk: walk} = state) do
     dispatches = RequestContext.dispatch_count(walk.ctx)
 
+    Logger.warning(
+      "TRIALEND req=#{walk.ctx.request_id} m=#{walk.ctx.method} sends=#{sends} ending=#{inspect(ending)}"
+    )
+
     if dispatches != sends do
       metadata = %{method: walk.ctx.method, engine_sends: sends, ledger_dispatches: dispatches}
 
@@ -310,6 +314,10 @@ defmodule Lasso.RPC.RequestRunner do
   defp result(%{walk: walk} = state, id, binding, observed, report) do
     route = observed.route
 
+    Logger.warning(
+      "TRIALTRY req=#{walk.ctx.request_id} m=#{walk.ctx.method} p=#{walk.channel.provider_id} t=#{walk.channel.transport} e=#{inspect(observed.ending)}"
+    )
+
     cond do
       Ending.authoritative_not_dispatched?(observed.ending) and
           not match?(Ending.deadline(), observed.ending) ->
@@ -468,8 +476,45 @@ defmodule Lasso.RPC.RequestRunner do
   defp failure_evidence(state, _observed, true), do: excluded(state)
 
   defp failure_evidence(%{walk: %{ctx: ctx}} = state, %{ending: ending}, false) do
-    if SignedSend.refused?(ctx, ending), do: excluded(state), else: {state, %{}}
+    if SignedSend.refused?(ctx, ending) or trial_free?(state, ctx, ending),
+      do: excluded(state),
+      else: {state, %{}}
   end
+
+  defp trial_free?(state, ctx, ending) do
+    if RequestContext.execution_safety(ctx) == :replay_safe,
+      do: trial_free?(System.get_env("LASSO_TRIES_RULE", "A"), state, ending),
+      else: false
+  end
+
+  defp trial_free?(rule, _state, Ending.response(error_category: {:some, :quota}))
+       when rule in ["B", "D"],
+       do: true
+
+  defp trial_free?("D", _state, Ending.transport_failure(dispatch_certainty: :not_dispatched)),
+    do: true
+
+  defp trial_free?("D", state, ending) do
+    if trial_server_failure?(ending) do
+      extras = Process.get(:trial_server_extras, %{})
+      key = state.walk.ctx.request_id
+      used = Map.get(extras, key, 0)
+      Process.put(:trial_server_extras, Map.put(extras, key, used + 1))
+      used < 2
+    else
+      false
+    end
+  end
+
+  defp trial_free?(_rule, _state, _ending), do: false
+
+  defp trial_server_failure?(Ending.response(error_category: {:some, :provider_failure})),
+    do: true
+
+  defp trial_server_failure?(Ending.deadline(dispatch_certainty: :dispatched)), do: true
+  defp trial_server_failure?(Ending.transport_failure()), do: true
+  defp trial_server_failure?(Ending.invalid_response()), do: true
+  defp trial_server_failure?(_ending), do: false
 
   defp excluded(%{walk: %{ctx: %{request: request}}} = state),
     do:

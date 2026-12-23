@@ -26,8 +26,18 @@ defmodule Lasso.RPC.ExecutionEnvelope do
       end
 
     nonce = Base.url_encode64(:erlang.term_to_binary(make_ref()), padding: false)
-    Budget.new(timeout_ms, MethodKind.classify(method, params), deadline, nonce)
+    timeout_ms
+    |> Budget.new(MethodKind.classify(method, params), deadline, nonce)
+    |> trial_limit(System.get_env("LASSO_TRIES_RULE", "A"))
   end
+
+  defp trial_limit(%{execution_safety: :replay_safe} = budget, "C"),
+    do: %{budget | dispatch_limit: Budget.max_candidate_admissions()}
+
+  defp trial_limit(%{execution_safety: :replay_safe} = budget, "E"),
+    do: %{budget | dispatch_limit: 5}
+
+  defp trial_limit(budget, _rule), do: budget
 
   @spec classify(String.t()) :: execution_safety()
   def classify(method), do: method |> MethodKind.classify() |> elem(0)
