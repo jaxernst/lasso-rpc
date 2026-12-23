@@ -947,8 +947,9 @@ failures say the same thing about each of them.
 
 ### State Machine
 
-- **:closed** → **:open**: After `failure_threshold` counted failures with no
-  client success between them
+- **:closed** → **:open**: After `failure_threshold` counted failures since the
+  count was last cleared. A client success clears it; a system success clears it
+  only if no client request has failed since the last success
 - **:open** → **:half_open**: After `recovery_timeout`
 - **:half_open** → **:closed**: On one successful half-open attempt
 - **:half_open** → **:open**: On any counted failure of a half-open attempt, including a
@@ -1015,15 +1016,26 @@ connection-class route with its lease free. Without head-poll closes, a recovere
 provider would stay out of service for as long as its peer stayed healthy, and on
 `/priority` the operator's first choice would not come back.
 
-System requests cannot keep a circuit closed, though. A closed breaker counts the
-failures of client requests and of system requests separately, and opens when the
-two together reach the threshold. A client success clears both counts. A system
-success, such as a head poll's, clears only the system count, because answering
-`eth_blockNumber` says little about whether the provider serves reads. Otherwise a
-provider that answered every poll while failing every read would never open while
-fewer than five reads fell between two polls. Failed polls still clear on the next
-successful poll, so polls that fail now and then never open an idle provider's
-circuit.
+System requests cannot hold a failing circuit closed, though. A closed breaker
+remembers whether a client request has failed since the last success. A client
+success clears the failure count and that mark. A system success, such as a head
+poll's, clears the mark and keeps the count if the mark was set; otherwise it
+clears the count too. Answering `eth_blockNumber` says little about whether the
+provider serves reads, so failed reads that keep arriving between polls reach the
+threshold however often polls succeed. Without the mark, a provider that answered
+every poll while failing every read would never open while fewer than the
+threshold's worth of reads fell between two polls. Once client failures stop, the
+second successful poll after the last one clears the count. So on an idle provider
+failed polls never add up across successful ones, and a failed poll cannot join
+failed reads from before the last two successful polls to open the circuit.
+
+The rule opens late, or not at all, where failed reads arrive about as often as
+polls or less often. Some poll intervals then hold no failed read, and the poll
+that ends such an interval clears the count, so the circuit opens only once the
+threshold's worth of failures arrives with no empty interval between them. In
+one-minute CI runs against a 1-second poll with every read failing, one read a
+second still opened the circuit 10 times, at 50 failed reads a minute, while one
+read every 1.5 seconds never opened it, at 40 failed reads a minute.
 
 One success is a thin signal, and a provider that answers it and then misbehaves
 makes the circuit flap:
@@ -1035,11 +1047,13 @@ makes the circuit flap:
   half-open route, the next attempt closes it again a cooldown later, so a cycle
   takes about one second; beside a healthy peer the cycle is the head poll
   interval, as below.
-- **Fails reads while head polls succeed.** Successful polls do not clear failed
-  reads, so failed reads open the circuit at the threshold however often polls
-  succeed. Once it is open the cost is unchanged: a head poll that finds the
-  circuit half-open closes it, failed reads reopen it, and client requests skip
-  the half-open route until the next poll. If each successful head poll closes the
+- **Fails reads while head polls succeed.** While failed reads arrive between
+  every two polls, successful polls keep them counted and the circuit opens at the
+  threshold; when they arrive about as often as polls or less often, it opens
+  late or not at all, as above.
+  Once it is open, a head poll that finds the circuit half-open closes it, failed
+  reads reopen it, and client requests skip the half-open route until the next
+  poll. If each successful head poll closes the
   circuit and enough reads fail to reopen it before the next poll, the five-error
   threshold costs at least 25 failed attempts per minute at a 12-second interval
   (the default for an unknown block time), 60 at 5 seconds (the floor of the
