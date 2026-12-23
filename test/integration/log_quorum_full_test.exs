@@ -36,6 +36,23 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert_released(context)
     end
 
+    test "that agree describe no comparison once the host rewrites the result",
+         %{chain: chain} = context do
+      add_upstreams(chain, [{"a", rows()}, {"b", rows()}])
+      Application.put_env(:lasso, :reply_callback, fn _reply, _context -> {:ok, []} end)
+      on_exit(fn -> Application.delete_env(:lasso, :reply_callback) end)
+
+      {:ok, response} =
+        request(chain, filter(), 5_000, "/rpc/priority/#{chain}?include_meta=body")
+
+      assert %{"result" => [], "lasso_meta" => meta} = Jason.decode!(response.body)
+      assert %{"completeness" => "unverified"} = meta["log_check"]
+      refute Map.has_key?(meta["log_check"], "comparison")
+      assert_received {:outcome, %{chain_id: ^chain, outcome: :compared}}
+      assert calls() == %{"a" => 1, "b" => 1}
+      assert_released(context)
+    end
+
     test "that differ with nothing to prove it end in a retryable error",
          %{chain: chain} = context do
       add_upstreams(chain, [{"a", rows()}, {"b", tl(rows())}])

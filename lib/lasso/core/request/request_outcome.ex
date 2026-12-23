@@ -87,16 +87,20 @@ defmodule Lasso.RPC.RequestOutcome do
 
   @doc """
   The Outcome client metadata describes once the reply callback has run. A rewritten
-  `eth_getLogs` result is one no check reached, and a rewritten error is no answer at all.
+  `eth_getLogs` result is one no check or comparison reached, and a rewritten error is no
+  answer at all.
   """
   @spec projected(Outcome.t(), term(), term()) :: Outcome.t()
   def projected(outcome, reply, reply), do: outcome
 
   def projected(%{method: "eth_getLogs"} = outcome, _reply, %JError{}),
-    do: Map.drop(outcome, [:log_filter_check, :log_evidence])
+    do: Map.drop(outcome, [:log_filter_check, :log_evidence, :log_quorum])
 
   def projected(%{method: "eth_getLogs"} = outcome, _reply, _projected),
-    do: outcome |> Map.put(:log_filter_check, :unverified) |> Map.delete(:log_evidence)
+    do:
+      outcome
+      |> Map.put(:log_filter_check, :unverified)
+      |> Map.drop([:log_evidence, :log_quorum])
 
   def projected(outcome, _reply, _projected), do: outcome
 
