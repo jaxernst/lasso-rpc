@@ -268,7 +268,9 @@ defmodule LassoCore.Classify do
     "unknown block number",
     "block is out of range",
     "unsupported block number",
-    "block range extends beyond current head block"
+    "block range extends beyond current head block",
+    # A gateway's code 1 when no upstream behind it has reached the block
+    :upstream_height_below
   ]
 
   @capability_violation_patterns [
@@ -312,6 +314,8 @@ defmodule LassoCore.Classify do
     "missing trie node",
     # A gateway's code 27 for state older than any it holds
     "first available state",
+    # A gateway's code 1 when the block is older than an upstream retains
+    :upstream_lower_bound_above,
     # Feature availability
     "tracing not enabled",
     "debug not available",
@@ -347,7 +351,9 @@ defmodule LassoCore.Classify do
     "paid tier",
     "feature not enabled",
     "node is syncing",
-    "state not available"
+    "state not available",
+    # Nethermind's -32002 for a block whose state it no longer holds
+    "no state available"
   ]
 
   # Only these capability rules identify a block-span dimension. Generic
@@ -943,6 +949,12 @@ defmodule LassoCore.Classify do
   defp pattern_matches?(message, :namespace_disabled),
     do: Regex.match?(~r/\bis found (?:but the|in) namespace\b/, message)
 
+  defp pattern_matches?(message, :upstream_height_below),
+    do: Regex.match?(~r/\bupstream height \d+ is less than \d+/, message)
+
+  defp pattern_matches?(message, :upstream_lower_bound_above),
+    do: Regex.match?(~r/\bupstream lower height \d+ of type [a-z]+ is greater than \d+/, message)
+
   defp pattern_matches?(message, pattern), do: String.contains?(message, pattern)
 
   defp contains_any?(message, patterns) do
@@ -1092,10 +1104,29 @@ defmodule LassoCore.Classify do
          (String.contains?(msg, "not") or String.contains?(msg, "upgrade") or
             String.contains?(msg, "plan") or String.contains?(msg, "require"))) or
       (String.contains?(msg, "historical") and
-         (String.contains?(msg, "not") or String.contains?(msg, "unavailable")))
+         (String.contains?(msg, "not") or String.contains?(msg, "unavailable"))) or
+      upstream_state_trace?(msg)
   end
 
   def state_unavailable?(_), do: false
+
+  # A gateway's code 1 ends with a trace after "Cause - " of each upstream it passed over, as
+  # "<id> - <cause>" joined by "; ". The gateway's open-source selector cuts that trace, not the
+  # whole message, at 200 bytes with no marker, so a 200-byte trace may hide an upstream. Only a
+  # shorter trace in which every upstream's oldest retained state is above the request says the
+  # state is gone; the bound each names is a prediction, so only the refused block is learned.
+  defp upstream_state_trace?("no available upstreams to process a request. cause - " <> trace)
+       when byte_size(trace) < 200 do
+    :lists.all(
+      &Regex.match?(
+        ~r/\A\S+ - upstream lower height \d+ of type state is greater than \d+\z/,
+        &1
+      ),
+      String.split(trace, "; ")
+    )
+  end
+
+  defp upstream_state_trace?(_msg), do: false
 
   @doc """
   Whether an error is exactly one of the known refusals of blocks older than an upstream's
