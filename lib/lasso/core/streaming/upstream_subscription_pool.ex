@@ -22,7 +22,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
   alias Lasso.Events.{Provider, Subscription}
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.JSONRPC.Quantity
-  alias Lasso.Providers.HeadEvidence
+  alias Lasso.Providers.{ChainIdentity, HeadEvidence}
 
   alias Lasso.RPC.{
     Channel,
@@ -768,11 +768,10 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
       |> prefer_live_feeds(subscription_key)
 
     channel =
-      if provider_constraint do
-        Enum.find(channels, &(&1.provider_id == provider_constraint))
-      else
-        List.first(channels)
-      end
+      Enum.find(channels, fn %Channel{} = channel ->
+        provider_constraint in [nil, channel.provider_id] and
+          ChainIdentity.check(channel.instance_id, :ws) == :ok
+      end)
 
     case channel do
       %Channel{provider_id: provider_id} -> {:ok, provider_id}
@@ -1664,9 +1663,12 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
   end
 
   defp start_feed_check(state, pool_key, entry, trigger) do
-    case replacement_channels(state, pool_key, entry.primary_provider_id,
-           exclude_rate_limited: true
-         ) do
+    candidates =
+      state
+      |> replacement_channels(pool_key, entry.primary_provider_id, exclude_rate_limited: true)
+      |> Enum.filter(&(ChainIdentity.check(&1.instance_id, :ws) == :ok))
+
+    case candidates do
       [] ->
         state
 

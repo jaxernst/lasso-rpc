@@ -11,7 +11,7 @@ defmodule Lasso.HeadFeedFailoverTest do
     UpstreamSubscriptionPool
   }
 
-  alias Lasso.Providers.{Catalog, InstanceState}
+  alias Lasso.Providers.{Catalog, ChainIdentity, InstanceState}
   alias Lasso.Test.Eventually
   alias Lasso.Test.Harness.{Fleet, Rpc}
   alias Lasso.Testing.ChainHelper
@@ -284,6 +284,20 @@ defmodule Lasso.HeadFeedFailoverTest do
     Fleet.notify(upstream_subscription(c), header(101))
     assert_head(wire, subscription, 101)
     refute Enum.any?(Fleet.drain(b), &(&1.transport == :ws))
+    Rpc.close!(wire)
+  end
+
+  test "a provider found on another chain is never tried", %{chain: chain} do
+    [a, b, c] = fleets(chain, ["a", "b", "c"], head: 100)
+    Fleet.script(b, "eth_chainId", [], {:answer, hex(chain + 1)})
+    observation = chain |> instance(b) |> ChainIdentity.capture(Catalog.snapshot())
+    :ok = ChainIdentity.record(observation, :rejected)
+
+    {wire, _subscription} = subscribe(chain)
+    upstream_subscription(a)
+    upstream_subscription(c)
+    Eventually.assert_eventually(fn -> is_nil(feed_check(chain)) end)
+    refute_upstream_subscription(b)
     Rpc.close!(wire)
   end
 
