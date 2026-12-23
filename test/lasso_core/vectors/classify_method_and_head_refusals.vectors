@@ -1,0 +1,32 @@
+%% LassoCore.Classify: method refusals, and blocks past a node's head under -32602. Each term
+%% after the first is {Function, Args, Result}. "Method X not allowed" and Nethermind's "is
+%% found but the namespace ... is disabled", including under -32600, and "custom tracers are
+%% not allowed" are capability violations, so another upstream may serve the method. None is
+%% archival evidence. Method wording needs "method", a namespaced method name and "not allowed";
+%% other -32600 wording stays an invalid request, and a message with "invalid param" stays one
+%% whatever restriction it names. Nethermind's "requested block range is in the future" and
+%% "request beyond head block" under -32602 stay invalid params, since the wording cannot tell a
+%% lagging node from a block no node has yet; under -32000 the latter stays an unclassified
+%% server error, which fails over for a read that is safe to replay.
+{module,'Elixir.LassoCore.Classify'}.
+{categorize,[-32600,<<"Method debug_traceTransaction not allowed">>],{ok,capability_violation}}.
+{categorize,[-32600,<<"method eth_getProof not allowed">>],{ok,capability_violation}}.
+{baseline,[-32600,<<"Method debug_traceTransaction not allowed">>,<<"Method debug_traceTransaction not allowed">>,nil,200],{ok,{capability_violation,message_pattern,unknown}}}.
+{'invalid_request_plan_restriction?',[-32600,<<"Method debug_traceTransaction not allowed">>,nil],{ok,true}}.
+{categorize,[-32600,<<"The method 'trace_block' is found but the namespace 'Trace' is disabled for http://0.0.0.0:8545. Consider adding the namespace 'Trace' to JsonRpc.AdditionalRpcUrls for an additional URL, or to JsonRpc.EnabledModules for the default URL.">>],{ok,capability_violation}}.
+{categorize,[-32600,<<"The method 'debug_traceCall' is found in namespace 'Debug' which is disabled for this URL.">>],{ok,capability_violation}}.
+{categorize,[-32602,<<"custom tracers are not allowed">>],{ok,capability_violation}}.
+{'retriable?',[-32602,<<"custom tracers are not allowed">>],{ok,true}}.
+{categorize,[-32600,<<"invalid params: method debug_traceTransaction not allowed">>],{ok,invalid_request}}.
+{categorize,[-32600,<<"not allowed">>],{ok,invalid_request}}.
+{categorize,[-32600,<<"method not allowed">>],{ok,invalid_request}}.
+{categorize,[-32600,<<"Method is not allowed">>],{ok,invalid_request}}.
+{categorize,[-32000,<<"execution reverted: method transfer not allowed">>],{ok,execution_revert}}.
+{categorize,[-32602,<<"requested block range is in the future">>],{ok,invalid_params}}.
+{categorize,[-32602,<<"request beyond head block: requested 36468104, head 26468104">>],{ok,invalid_params}}.
+{'retriable?',[-32602,<<"requested block range is in the future">>],{ok,false}}.
+{'retriable?',[-32602,<<"request beyond head block: requested 36468104, head 26468104">>],{ok,false}}.
+{categorize,[-32000,<<"request beyond head block: requested 42677969, head 32677971">>],{ok,unclassified_server_error}}.
+{categorize,[-32000,<<"request beyond head block">>],{ok,unclassified_server_error}}.
+{constraint_kind,[#{code => -32602,data => nil,message => <<"custom tracers are not allowed">>,category => capability_violation,http_status => nil,resolution => nil}],{ok,nil}}.
+{categorize,[-32602,<<"invalid argument 2: requested block range is in the future">>],{ok,invalid_params}}.

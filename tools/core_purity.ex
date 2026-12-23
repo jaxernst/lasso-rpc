@@ -115,6 +115,7 @@ defmodule LassoCore.Purity do
               {Map, :get, 2},
               {Map, :get, 3},
               {Map, :has_key?, 2},
+              {Map, :keys, 1},
               {Map, :put, 3},
               {Map, :values, 1},
               {Integer, :to_string, 1},
@@ -181,6 +182,7 @@ defmodule LassoCore.Purity do
     {:erlang, :is_map_key, 2},
     {:erlang, :get_module_info, 1},
     {:erlang, :get_module_info, 2},
+    {:maps, :keys, 1},
     {:maps, :values, 1},
     {:lists, :reverse, 1}
   ]
