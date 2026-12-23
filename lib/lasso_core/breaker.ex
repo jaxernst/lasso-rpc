@@ -19,9 +19,10 @@ defmodule LassoCore.Breaker do
   Elsewhere it shows only that the provider was slower than one attempt's share of one
   request's budget; but the lease admits one attempt at a time, so a neutral half-open timeout
   would let callers wait on the same hanging provider one after another. A caller whose budget
-  is too short for a working provider can therefore reopen a half-open breaker, and each such
-  timeout costs at most one more cooldown: the next success from any caller closes the
-  breaker, and the same caller's timeouts while it is closed stay neutral.
+  is too short for a working provider can therefore reopen a half-open breaker. Each such
+  timeout costs one more cooldown, about 1.05 s, for as long as short-budget callers keep
+  getting the trial; the next success from any caller closes the breaker, and the same
+  caller's timeouts while it is closed stay neutral.
   """
   @spec counts?(mode(), admission(), atom(), boolean()) :: boolean()
   def counts?(:shared, :half_open, :timeout, _marked), do: true

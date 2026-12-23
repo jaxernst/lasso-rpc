@@ -1026,6 +1026,13 @@ another. Counting it holds a hanging provider to one waiting caller per cooldown
 and every other caller gets the fast refusal. Timeouts reported outside a
 half-open attempt, such as a WebSocket connection's own, stay neutral.
 
+When a request tries a closed peer first, it can reach the half-open route with
+too little time left for a working provider to answer. For as long as
+short-budget callers keep getting the half-open trial and timing out, each
+timeout reopens the circuit for one more cooldown (up to 1.05 seconds per
+cooldown by default). One successful half-open trial closes the circuit.
+Subsequent request timeouts are neutral while it is closed.
+
 One successful half-open attempt closes the circuit, whatever opened it. The lease
 admits one attempt at a time for every profile that shares the breaker, and
 attempts come from callers with different budgets. A rule that needed two
