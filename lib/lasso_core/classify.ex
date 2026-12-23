@@ -861,6 +861,11 @@ defmodule LassoCore.Classify do
       contains_any?(message_lower, @execution_revert_patterns) ->
         {:execution_revert, :unknown}
 
+      # A provider that serves only address-scoped log filters words its refusal of a valid
+      # filter without one as an argument error; another provider may serve the filter.
+      String.contains?(message_lower, "missing required field 'address' for log filter") ->
+        {:capability_violation, :unknown}
+
       # Explicit argument validation outranks provider phrases embedded in an
       # invalid value or accompanying guidance.
       contains_any?(message_lower, @invalid_params_patterns) ->
