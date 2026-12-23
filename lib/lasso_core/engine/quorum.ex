@@ -37,9 +37,12 @@ defmodule LassoCore.Engine.Quorum do
   A side whose only difference is a missing tail, from block `from` on, is behind rather than in
   dispute when its own provider lacks `from`: its tracked head is below it, or its own header read
   in the proof found no such block. The longer answer is then served, whichever side sent it,
-  when the proof matched it on `from`, as `{:behind, from}`. When the proof did not match it there
+  when the proof matched it on `from`, as `{:behind, from}`, or as `:settled` when the proof
+  also contradicted the shorter answer on every differing block. When the proof did not match it there
   or did not finish, the lane's answer is served as `{:unavailable, {:behind, from}}`. A longer
-  answer the proof contradicted anywhere is never served, and the disagreement stays unsettled.
+  answer the proof contradicted anywhere is never served: when it is the peer's, the lane's answer
+  is served as `{:unavailable, {:behind, from}}`, and when it is the lane's, the disagreement stays
+  unsettled.
   """
 
   alias LassoCore.LogCompare
@@ -279,7 +282,7 @@ defmodule LassoCore.Engine.Quorum do
         _
       ) do
     case behind(quorum) do
-      {short, from} -> {quorum, caught_up(quorum, blocks, short, from)}
+      {short, from} -> {quorum, caught_up(quorum, blocks, short, from, chosen)}
       :none -> {quorum, judge(quorum, blocks, length(chosen) == length(blocks), lane, peer)}
     end
   end
@@ -319,15 +322,24 @@ defmodule LassoCore.Engine.Quorum do
   end
 
   # The longer answer is served when the proof matched it where the short side stops.
-  defp caught_up(%{proof: {:done, chosen, lane, peer, _}} = quorum, blocks, short, from) do
-    long = if short == :a, do: peer, else: lane
+  # The proof settled it when it matched the longer answer and contradicted the shorter one on
+  # every differing block.
+  defp caught_up(%{proof: {:done, _, lane, peer, _}} = quorum, blocks, short, from, chosen) do
+    {long, cut} = if short == :a, do: {peer, lane}, else: {lane, peer}
     at = :lists.nth(index(chosen, from), long)
 
+    verdict =
+      if length(chosen) == length(blocks) and matched?(long) and
+           :lists.all(fn value -> value == :contradicted end, cut),
+         do: :settled,
+         else: {:behind, from}
+
     cond do
-      :lists.member(:contradicted, long) -> unsettled(quorum, :unsettled)
+      :lists.member(:contradicted, long) and short == :b -> unsettled(quorum, :unsettled)
+      :lists.member(:contradicted, long) -> own(quorum, :winner, {:unavailable, {:behind, from}})
       at != :matched -> own(quorum, :winner, {:unavailable, {:behind, from}})
-      short == :b -> own(quorum, :winner, {:behind, from})
-      true -> served_peer(quorum, blocks, {:behind, from})
+      short == :b -> own(quorum, :winner, verdict)
+      true -> served_peer(quorum, blocks, verdict)
     end
   end
 

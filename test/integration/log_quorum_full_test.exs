@@ -176,7 +176,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert_released(context)
     end
 
-    test "serves the peer's longer answer when the proof matches its tail",
+    test "is settled for the peer's longer answer when the proof decides the tail",
          %{chain: chain} = context do
       block = block()
       number = block_number()
@@ -189,9 +189,42 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert meta["selected_provider"]["id"] == "b"
       assert calls() == %{"a" => 1, "b" => 1}
 
-      assert %{"status" => "compared", "peer" => "b", "not_compared_from" => ^number} =
+      assert %{"status" => "settled", "peer" => "b", "proven_blocks" => 1} ==
+               Map.delete(meta["log_check"]["comparison"], "differing_blocks")
+
+      assert_released(context)
+    end
+
+    test "serves the behind lane's answer when the proof contradicts the peer's longer one",
+         %{chain: chain} = context do
+      block = block()
+      number = block_number()
+      behind = %{fixture(block) | head: number - 1}
+      add_upstreams(chain, [{"a", [], behind}, {"b", tl(block["logs"]), fixture(block)}])
+      put_heights(chain, [{"a", number - 1}, {"b", number + 0x100}])
+
+      assert %{"result" => [], "lasso_meta" => meta} = meta(chain, block_filter())
+      assert meta["selected_provider"]["id"] == "a"
+      assert calls() == %{"a" => 1, "b" => 1}
+
+      assert %{"status" => "not_compared", "reason" => "behind", "not_compared_from" => ^number} =
                meta["log_check"]["comparison"]
 
+      assert_released(context)
+    end
+
+    test "is an error when the proof contradicts the lane's longer answer",
+         %{chain: chain} = context do
+      block = block()
+      number = block_number()
+      behind = %{fixture(block) | head: number - 1}
+      add_upstreams(chain, [{"a", tl(block["logs"]), fixture(block)}, {"b", [], behind}])
+      put_heights(chain, [{"a", number + 0x100}, {"b", number - 1}])
+
+      assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} =
+               meta(chain, block_filter())
+
+      assert calls() == %{"a" => 1, "b" => 1}
       assert_released(context)
     end
 
