@@ -193,15 +193,17 @@ defmodule LassoCore.Budget do
   defp dispatch_limit(:raw_transaction_broadcast, :registry), do: 3
   defp dispatch_limit(_safety, _classified_by), do: 1
 
-  # Leave time for sequential alternatives and the final evidence lookup.
+  # Leave time for sequential alternatives and the final evidence lookup. A read keeps time
+  # back while another send and an untried route remain, so two hung routes cannot spend it all.
   defp attempt_timeout_ms(%{execution_safety: :raw_transaction_broadcast}, remaining_ms, _),
     do: max(@minimum_attempt_ms, share(remaining_ms, 60))
 
   defp attempt_timeout_ms(
-         %{execution_safety: :replay_safe, dispatch_count: 1},
+         %{execution_safety: :replay_safe, dispatch_count: count, dispatch_limit: limit},
          remaining_ms,
          :fallback_available
-       ),
+       )
+       when count < limit,
        do: min(remaining_ms, max(@minimum_attempt_ms, share(remaining_ms, 60)))
 
   defp attempt_timeout_ms(_budget, remaining_ms, _fallback), do: remaining_ms
