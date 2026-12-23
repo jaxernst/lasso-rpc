@@ -84,7 +84,7 @@ chains:
         subscribe_new_heads: true
         capabilities:
           limits:
-            max_block_range: 10000
+            max_block_range: 100
           error_rules:
             - code: 30
               message_contains: "timeout on the free tier"
@@ -104,9 +104,9 @@ chains:
         ws_url: "wss://ethereum-rpc.publicnode.com"
         subscribe_new_heads: true
         capabilities:
-          unsupported_categories: [debug, trace, txpool, eip4844, filters]
+          unsupported_categories: [debug, trace, txpool, eip4844]
           limits:
-            history_from: {age: 128}
+            history_from: {blocks: {age: 128}, debug: {age: 128}, logs: {age: 9000}, state: {age: 128}, trace: {age: 128}}
           error_rules:
             - code: -32701
               category: capability_violation
@@ -218,7 +218,7 @@ chains:
         capabilities:
           limits:
             history_from: {blocks: {age: 6000}, logs: {age: 6000}, state: {age: 6000}}
-            max_block_range: 10000
+            max_block_range: 100
 
       - id: "arbitrum_thirdweb"
         name: "thirdweb Arbitrum"
