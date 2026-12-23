@@ -178,6 +178,33 @@ defmodule LassoCore.Request do
   def side_after_ms(_origin, _safety, _family, _mean_ms), do: :none
 
   @doc """
+  Whether a side request at the moving head may go to a candidate, from the head evidence of
+  the first route and the candidate's. The candidate needs a fresh head and a fresh round lag.
+  In the first route's latest round it may trail the round's mark by no more than the first
+  route does. Once the first route's head is stale or has missed the candidate's round, the
+  candidate's head must be at least the first route's last known head. Unknown heads send none.
+  """
+  @spec side_head_reaches?(map() | nil, map() | nil) :: boolean()
+  def side_head_reaches?(
+        %{round_lag: %{round: round, lag: lag}},
+        %{fresh?: true, round_lag: %{round: round, lag: own}}
+      ),
+      do: own <= lag
+
+  def side_head_reaches?(
+        %{height: height} = first,
+        %{fresh?: true, round_lag: %{round: round}, height: own}
+      ),
+      do: own >= height and missed_round?(first, round)
+
+  def side_head_reaches?(_first, _candidate), do: false
+
+  defp missed_round?(%{fresh?: true, round_lag: %{round: first_round}}, round),
+    do: first_round < round
+
+  defp missed_round?(_first, _round), do: true
+
+  @doc """
   Whether a detached logs hedge's range runs forward within its route's known span; other
   reads have no span to check. A hedge that is not sent, or whose send never reaches an
   upstream, hands the window back.

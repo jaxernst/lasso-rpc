@@ -276,8 +276,7 @@ defmodule Lasso.Harness.SideRequestTest do
         chain: %{
           "selection" => %{"max_lag_blocks" => 10},
           "monitoring" => %{"http_heads_interval_ms" => 600_000}
-        },
-        providers: Map.new(fleets, &{&1.name, %{"background_observations" => true}})
+        }
       ]
     end)
   end
@@ -411,7 +410,7 @@ defmodule Lasso.Harness.SideRequestTest do
   @tag :slow_route
   @tag timeout: 300_000
   test "beside main: latest blocks when the next upstream is one or two blocks behind" do
-    lost =
+    rows =
       for behind <- [1, 2], {label, delay} <- [{"slow", after_ms(400)}, {"hung", hung()}] do
         config = fn [first, second] ->
           for {fleet, height} <- [{first, 10_000}, {second, 10_000 - behind}] do
@@ -419,13 +418,11 @@ defmodule Lasso.Harness.SideRequestTest do
             Fleet.script(fleet, "eth_getBlockByNumber", [], {:answer, header(height)})
           end
 
-          observing = %{"background_observations" => true}
-
-          [
-            chain: %{"monitoring" => %{"http_heads_interval_ms" => 600_000}},
-            providers: Map.new([first, second], &{&1.name, observing})
-          ]
+          [chain: %{"monitoring" => %{"http_heads_interval_ms" => 600_000}}]
         end
+
+        # Main answers a slow first upstream from it, and a hung one from the upstream behind.
+        main = if label == "slow", do: 10_000, else: 10_000 - behind
 
         with_fleets(
           ["latest-first", "latest-behind"],
@@ -435,20 +432,72 @@ defmodule Lasso.Harness.SideRequestTest do
             Fleet.script(first, "eth_getBlockByNumber", [], latest_after(delay))
             reads = for _ <- 1..10, do: timed(tenant, fleets, @latest, "priority")
             heights = Enum.map(reads, fn {response, _, _} -> height(response) end)
+            older = Enum.count(heights, &(is_integer(&1) and &1 < main))
 
             IO.puts(
               "latest #{label} first, next #{behind} behind: heights #{inspect(heights)}, " <>
-                "waits #{waits(reads)} ms, " <>
+                "#{older} of 10 older than main's #{main}, waits #{waits(reads)} ms, " <>
                 "sends #{inspect(Enum.map(reads, &length(elem(&1, 1))))}"
             )
 
-            Enum.count(heights, &is_nil/1)
+            {label, Enum.count(heights, &is_nil/1), older}
           end,
           config
         )
       end
 
-    assert Enum.all?(lost, &(&1 == 0))
+    assert Enum.all?(rows, fn {_label, lost, _older} -> lost == 0 end)
+    slow = for {"slow", _lost, older} <- rows, do: older
+    assert slow == [0, 0]
+  end
+
+  @tag :slow_route
+  @tag timeout: 600_000
+  test "beside main: a hung first upstream on a 2 s chain whose heads arrive unevenly" do
+    chain_world(["chain-first", "chain-a", "chain-b"], fn [first | _] = fleets, tenant, table ->
+      :ets.insert(table, {{:mode, first.name}, :reads_hung})
+      reads = for _ <- 1..60, do: chain_read(tenant, fleets, table, first)
+      fast = Enum.count(reads, &(&1.ms < 1_000))
+      older = Enum.count(reads, &(is_integer(&1.height) and &1.height < &1.first_head))
+
+      IO.puts(
+        "2 s chain hung first: #{fast} of 60 answered under 1 s, #{older} of 60 older than " <>
+          "the first upstream's head when sent, behind it by " <>
+          "#{inspect(Enum.map(reads, &behind/1))}, waits #{inspect(Enum.map(reads, & &1.ms))} ms"
+      )
+
+      assert Enum.all?(reads, &is_integer(&1.height))
+    end)
+  end
+
+  @tag :slow_route
+  @tag timeout: 600_000
+  test "beside main: a hang longer than head freshness beside a peer stuck below its last head" do
+    names = ["stale-first", "stale-stuck", "stale-peer"]
+
+    chain_world(names, fn [first, stuck, _peer] = fleets, tenant, table ->
+      last = chain_head(table, first)
+      :ets.insert(table, [{{:mode, first.name}, :hung}, {{:mode, stuck.name}, :stuck}])
+      :ets.insert(table, {stuck.name, last - 1})
+      started = now()
+
+      reads =
+        Stream.repeatedly(fn -> chain_read(tenant, fleets, table, first) end)
+        |> Enum.take_while(fn _read -> now() - started < 75_000 end)
+
+      fast = Enum.filter(reads, &(&1.ms < 1_000))
+      below = &Enum.count(&1, fn read -> is_integer(read.height) and read.height < last end)
+      timeline = Enum.map(reads, &{div(&1.at - started, 1_000), &1.ms, &1.height})
+
+      IO.puts(
+        "stale hang: #{length(reads)} reads over 75 s, #{length(fast)} answered under 1 s, " <>
+          "#{Enum.count(fast, &(stuck.name in &1.sends))} of those sent to the peer stuck " <>
+          "below the first's last head #{last}, answers below it: #{below.(fast)} fast, " <>
+          "#{below.(reads)} in all, {s, ms, height} #{inspect(timeline, limit: :infinity)}"
+      )
+
+      assert Enum.all?(reads, &is_integer(&1.height))
+    end)
   end
 
   @tag :slow_route
@@ -523,6 +572,8 @@ defmodule Lasso.Harness.SideRequestTest do
   end
 
   defp warm(tenant, fleets, read, strategy, first, count \\ 5) do
+    measured!(fleets)
+
     for _ <- 1..count do
       {_response, sends, _ms} = timed(tenant, fleets, read, strategy)
       if first, do: assert(sends == [first.name])
@@ -614,6 +665,139 @@ defmodule Lasso.Harness.SideRequestTest do
     end
   end
 
+  # Head rounds poll every upstream once its worker starts; the round closes on the last
+  # answer, a moment before its lags are written.
+  defp measured!(fleets) do
+    for fleet <- fleets do
+      Settle.await(
+        "#{fleet.name} answers a head poll",
+        fn ->
+          if Enum.any?(Fleet.drain(fleet), &(&1.request["method"] == "eth_blockNumber")),
+            do: {:ok, :polled},
+            else: :unpolled
+        end,
+        15_000
+      )
+    end
+
+    Process.sleep(250)
+  end
+
+  # A 2 s chain with five-second head checks and newHeads on. Each block reaches the first
+  # upstream within 300 ms and each peer within 900 ms of its tick, drawn from a fixed seed, so
+  # heads arrive at uneven moments. An upstream's mode can hang its reads, hang everything and
+  # stop its heads, or hold its head where it is.
+  defp chain_world(names, fun) do
+    table = :ets.new(:side_request_chain, [:public, :set])
+
+    config = fn fleets ->
+      for fleet <- fleets, do: chain_responders(table, fleet)
+      ws = &%{"ws_url" => &1.ws_url, "subscribe_new_heads" => true}
+
+      [
+        chain: %{"block_time_ms" => 2_000, "monitoring" => %{"http_heads_interval_ms" => 5_000}},
+        providers: Map.new(fleets, &{&1.name, ws.(&1)})
+      ]
+    end
+
+    with_fleets(
+      names,
+      fn [first | _] = fleets, tenant ->
+        subscriptions = Map.new(fleets, &{&1.name, subscription!(&1)})
+        producer = spawn_link(fn -> produce(table, fleets, subscriptions) end)
+
+        try do
+          # Six blocks and two head rounds before the first upstream turns.
+          warmed = now() + 12_000
+
+          Stream.repeatedly(fn -> chain_read(tenant, fleets, table, first) end)
+          |> Enum.take_while(fn _read -> now() < warmed end)
+
+          fun.(fleets, tenant, table)
+        after
+          Process.unlink(producer)
+          Process.exit(producer, :kill)
+        end
+      end,
+      config
+    )
+  end
+
+  defp chain_responders(table, fleet) do
+    :ets.insert(table, {fleet.name, 10_000})
+
+    reply = fn kind, answer ->
+      {:respond,
+       fn _request ->
+         case {chain_mode(table, fleet), kind} do
+           {:hung, _kind} -> {:hold, make_ref()}
+           {:reads_hung, :read} -> {:hold, make_ref()}
+           _live -> {:answer, answer.(chain_head(table, fleet))}
+         end
+       end}
+    end
+
+    Fleet.script(fleet, "eth_blockNumber", [], reply.(:head, &hex/1))
+    Fleet.script(fleet, "eth_getBlockByNumber", [], reply.(:read, &header/1))
+  end
+
+  defp produce(table, fleets, subscriptions) do
+    :rand.seed(:exsss, {7, 11, 13})
+
+    Stream.iterate(10_001, &(&1 + 1))
+    |> Enum.each(fn height ->
+      Process.sleep(2_000)
+
+      for {fleet, i} <- Enum.with_index(fleets) do
+        delay = :rand.uniform(if i == 0, do: 300, else: 900)
+        spawn(fn -> arrive(table, fleet, subscriptions[fleet.name], height, delay) end)
+      end
+    end)
+  end
+
+  defp arrive(table, fleet, subscription, height, delay) do
+    Process.sleep(delay)
+
+    if chain_mode(table, fleet) in [:live, :reads_hung] do
+      :ets.insert(table, {fleet.name, height})
+      Fleet.notify(subscription, header(height))
+    end
+  end
+
+  defp chain_head(table, fleet), do: :ets.lookup_element(table, fleet.name, 2)
+
+  defp chain_mode(table, fleet) do
+    case :ets.lookup(table, {:mode, fleet.name}) do
+      [{_key, mode}] -> mode
+      [] -> :live
+    end
+  end
+
+  # One latest read with the first upstream's head when it was sent, then a pause of up to
+  # 700 ms so reads land across the block interval.
+  defp chain_read(tenant, fleets, table, first) do
+    {at, first_head} = {now(), chain_head(table, first)}
+    {response, sends, ms} = timed(tenant, fleets, @latest, "priority")
+    Process.sleep(:rand.uniform(700))
+    %{at: at, first_head: first_head, height: height(response), sends: sends, ms: ms}
+  end
+
+  defp behind(%{height: height, first_head: head}) when is_integer(height), do: head - height
+  defp behind(_read), do: nil
+
+  defp subscription!(fleet) do
+    Settle.await(
+      "#{fleet.name} receives the newHeads subscription",
+      fn ->
+        case Enum.find(Fleet.drain(fleet), &(&1.request["method"] == "eth_subscribe")) do
+          nil -> :waiting
+          report -> {:ok, report}
+        end
+      end,
+      15_000
+    )
+  end
+
   defp hung, do: {:respond, fn _ -> {:hold, make_ref()} end}
   defp after_ms(ms), do: {:after, ms, {:answer, "0x10"}}
 
@@ -625,6 +809,8 @@ defmodule Lasso.Harness.SideRequestTest do
 
           for {fleet, {_name, action}} <- Enum.zip(fleets, plan),
               do: counted(fleet, arrivals, action)
+
+          measured!(fleets)
 
           reads = for _ <- 1..count, do: first_attempt(tenant, fleets, arrivals, strategy)
           report("#{label} #{strategy} run #{run}", fleets, reads, tenant)
@@ -739,12 +925,18 @@ defmodule Lasso.Harness.SideRequestTest do
         do: Fleet.release(fleet, token, {:answer, "0x0"})
   end
 
+  # Every upstream observes heads, so a read at the moving head has the round lags its side
+  # request is checked against.
   defp with_fleets(names, fun, opts \\ fn _fleets -> [] end) do
     unique = Lasso.Test.Harness.Unique.integer()
     fleets = Enum.map(names, &Fleet.start!(self(), "#{&1}-#{unique}"))
 
     try do
-      tenant = Tenant.open!(fleets, opts.(fleets))
+      opts = opts.(fleets)
+      given = Keyword.get(opts, :providers, %{})
+      observing = &Map.merge(%{"background_observations" => true}, Map.get(given, &1, %{}))
+      providers = Map.new(fleets, &{&1.name, observing.(&1.name)})
+      tenant = Tenant.open!(fleets, Keyword.put(opts, :providers, providers))
 
       try do
         fun.(fleets, tenant)

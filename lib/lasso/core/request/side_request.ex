@@ -8,9 +8,11 @@ defmodule Lasso.RPC.SideRequest do
   mean latency over successful reads in the read's family, so the reads it cuts never lengthen
   its own wait. It runs in its own process as a read pinned to the next distinct upstream in
   the cursor's order, through that route's own gates: its circuit, rate limit, capacity lease
-  and head policy, so a gate that refuses sends nothing. A success is handed to the request's
-  owner, which cancels the attempt it is waiting on as superseded, a timeout over its whole
-  window, stops the walk and answers with the side request's result.
+  and head policy, so a gate that refuses sends nothing. A read at the moving head skips an
+  upstream whose head may be behind the first route's, as `LassoCore.Request` decides. A
+  success is handed to the request's owner, which cancels the attempt it is waiting on as
+  superseded, a timeout over its whole window, stops the walk and answers with the side
+  request's result.
   A side request that fails answers nothing. The walk never sends to the upstream the side
   request went to, and a walk that sends again before the side request has stops it. When the
   walk ends in a retryable failure after the side request was sent, the owner waits for it
@@ -24,7 +26,7 @@ defmodule Lasso.RPC.SideRequest do
   alias Lasso.RPC.{AttemptProjection, MissingBlock, RequestContext, RequestPipeline}
   alias Lasso.RPC.Response.{Capacity, Success}
   alias Lasso.RPC.RoutingEvidence.Workload
-  alias Lasso.RPC.Selection.CandidateCursor
+  alias Lasso.RPC.Selection.{CandidateCursor, HeadSuitability}
   alias LassoCore.Request
 
   @key {__MODULE__, :side}
@@ -37,7 +39,7 @@ defmodule Lasso.RPC.SideRequest do
          nil <- MissingBlock.height(ctx),
          nil <- Process.get(@key),
          {:some, after_ms} <- timing(ctx, channel) do
-      Process.put(@key, start(ctx, {rest, channel.instance_id}, after_ms))
+      Process.put(@key, start(ctx, {rest, {channel.instance_id, channel.transport}}, after_ms))
     end
 
     :ok
@@ -161,16 +163,25 @@ defmodule Lasso.RPC.SideRequest do
     )
   end
 
-  defp next_upstream(cursor, instance_id) do
-    case CandidateCursor.next(cursor) do
-      {:ok, %{instance_id: ^instance_id}, rest} -> next_upstream(rest, instance_id)
-      {:ok, target, _rest} -> {:ok, target}
-      _done -> :none
+  defp next_upstream(cursor, {instance_id, _transport} = first, head) do
+    with {:ok, target, rest} <- CandidateCursor.next(cursor) do
+      route = {target.instance_id, target.transport}
+
+      if target.instance_id != instance_id and reaches?(head, first, route),
+        do: {:ok, target},
+        else: next_upstream(rest, first, head)
     end
   end
 
-  defp start(ctx, {rest, instance_id}, after_ms) do
+  # A read at the moving head goes only to an upstream whose head is not behind the first route's.
+  defp reaches?(%HeadSuitability{requirement: :at_head, evidence: evidence}, first, route),
+    do: Request.side_head_reaches?(evidence[first], evidence[route])
+
+  defp reaches?(_head, _first, _route), do: true
+
+  defp start(ctx, {rest, first}, after_ms) do
     owner = self()
+    head = CandidateCursor.head_suitability(rest)
     ref = make_ref()
     deadline_us = RequestContext.deadline_us(ctx)
     {chain_id, method, params, opts} = {ctx.chain_id, ctx.method, ctx.params, ctx.opts}
@@ -184,7 +195,7 @@ defmodule Lasso.RPC.SideRequest do
         after
           after_ms ->
             # Opening the next route's channel can wait on a connect, so it happens here.
-            with {:ok, target} <- next_upstream(rest, instance_id) do
+            with {:ok, target} <- next_upstream(rest, first, head) do
               send(owner, {:side_request_sent, ref, {target.instance_id, target.transport}})
 
               opts = %{

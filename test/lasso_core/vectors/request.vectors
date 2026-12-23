@@ -34,3 +34,39 @@
 {side_after_ms,[client,replay_safe,logs,12],{ok,none}}.
 {side_after_ms,[client,broadcast,transaction,12],{ok,none}}.
 {side_after_ms,[system,replay_safe,state,12],{ok,none}}.
+{'side_head_reaches?',[#{height => 100,'fresh?' => true,round_lag => #{round => 9,lag => 0}},
+                       #{height => 100,'fresh?' => true,round_lag => #{round => 9,lag => 0}}],
+ {ok,true}}.
+{'side_head_reaches?',[#{height => 100,'fresh?' => true,round_lag => #{round => 9,lag => 0}},
+                       #{height => 99,'fresh?' => true,round_lag => #{round => 9,lag => 1}}],
+ {ok,false}}.
+{'side_head_reaches?',[#{height => 100,'fresh?' => true,round_lag => #{round => 9,lag => 0}},
+                       #{height => 98,'fresh?' => true,round_lag => #{round => 9,lag => 2}}],
+ {ok,false}}.
+{'side_head_reaches?',[#{height => 99,'fresh?' => true,round_lag => #{round => 9,lag => 1}},
+                       #{height => 100,'fresh?' => true,round_lag => #{round => 9,lag => 0}}],
+ {ok,true}}.
+{'side_head_reaches?',[#{height => 100,'fresh?' => true,round_lag => #{round => 9,lag => 0}},
+                       #{height => 100,'fresh?' => false,round_lag => #{round => 9,lag => 0}}],
+ {ok,false}}.
+{'side_head_reaches?',[#{height => 100,'fresh?' => true,round_lag => #{round => 9,lag => 0}},
+                       #{height => 100,'fresh?' => true,round_lag => nil}],
+ {ok,false}}.
+{'side_head_reaches?',[#{height => 100,'fresh?' => false,round_lag => nil},
+                       #{height => 100,'fresh?' => true,round_lag => #{round => 9,lag => 0}}],
+ {ok,true}}.
+{'side_head_reaches?',[#{height => 100,'fresh?' => false,round_lag => nil},
+                       #{height => 99,'fresh?' => true,round_lag => #{round => 9,lag => 0}}],
+ {ok,false}}.
+{'side_head_reaches?',[#{height => 100,'fresh?' => true,round_lag => #{round => 8,lag => 0}},
+                       #{height => 101,'fresh?' => true,round_lag => #{round => 9,lag => 0}}],
+ {ok,true}}.
+{'side_head_reaches?',[#{height => 100,'fresh?' => true,round_lag => #{round => 8,lag => 0}},
+                       #{height => 99,'fresh?' => true,round_lag => #{round => 9,lag => 0}}],
+ {ok,false}}.
+{'side_head_reaches?',[#{height => 100,'fresh?' => true,round_lag => #{round => 9,lag => 0}},
+                       #{height => 101,'fresh?' => true,round_lag => #{round => 8,lag => 0}}],
+ {ok,false}}.
+{'side_head_reaches?',[nil,
+                       #{height => 100,'fresh?' => true,round_lag => #{round => 9,lag => 0}}],
+ {ok,false}}.
