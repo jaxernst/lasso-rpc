@@ -416,8 +416,10 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp accepted(%{walk: walk} = state, id, route, observed, report) do
-    for {chain_id, id, read} <- state.hung, id != walk.channel.instance_id,
-        do: ProbeCoordinator.probe_read(chain_id, id, read)
+    for {chain_id, instance_id, read} <- state.hung,
+        instance_id != walk.channel.instance_id,
+        do: ProbeCoordinator.probe_read(chain_id, instance_id, read)
+
     state = record(state, observed, %{outcome: :success, category: nil, code: nil})
     state = %{state | attempts: Map.put(state.attempts, id, walk.attempt)}
 

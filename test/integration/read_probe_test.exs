@@ -13,7 +13,10 @@ defmodule Lasso.ReadProbeTest do
     client = Application.fetch_env!(:lasso, :http_client)
     Application.put_env(:lasso, :http_client, Lasso.RPC.Transport.HTTP.Client.Finch)
     test = self()
-    events = for e <- [:open, :close, :half_open, :proactive_recovery], do: [:lasso, :circuit_breaker, e]
+
+    events =
+      for e <- [:open, :close, :half_open, :proactive_recovery], do: [:lasso, :circuit_breaker, e]
+
     handler = fn [_, _, e], _, meta, _ -> send(test, {:circuit, e, meta.instance_id}) end
     :telemetry.attach_many(self(), events, handler, nil)
 
@@ -37,7 +40,9 @@ defmodule Lasso.ReadProbeTest do
     assert %{"result" => "0x2"} = read()
     assert_receive {:circuit, :open, _}, 12_000
 
-    refute_receive {:circuit, e, _} when e != :open, 3_000
+    refute_receive {:circuit, :close, _}, 3_000
+    refute_received {:circuit, :half_open, _}
+    refute_received {:circuit, :proactive_recovery, _}
     {elapsed, answer} = :timer.tc(fn -> read() end, :millisecond)
     assert %{"result" => "0x2"} = answer
     assert elapsed < 1_000

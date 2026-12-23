@@ -235,13 +235,18 @@ defmodule Lasso.Providers.ProbeCoordinator do
         open? = match?({:ok, %{state: :open}}, Snapshot.lookup(breaker))
         streak? = updated.probe_timeouts >= @probe_timeouts_to_open and timeout?(result)
         if inst.read && result == :success && open?, do: CircuitBreaker.close(breaker)
-        if streak? and (inst.read || not open?), do: CircuitBreaker.open(breaker, inst.read && @read_hold_ms)
+
+        if streak? and (inst.read || not open?),
+          do: CircuitBreaker.open(breaker, inst.read && @read_hold_ms)
 
         state =
           state
           |> Map.put(:instances, Map.put(state.instances, instance_id, updated))
           |> requeue_refused(instance_id, result)
-          |> Map.update!(:due, &if(updated.read, do: List.delete(&1, instance_id) ++ [instance_id], else: &1))
+          |> Map.update!(
+            :due,
+            &if(updated.read, do: List.delete(&1, instance_id) ++ [instance_id], else: &1)
+          )
           |> maybe_clear_restart_count(result)
 
         {:noreply, state}
