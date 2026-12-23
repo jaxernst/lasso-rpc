@@ -553,12 +553,11 @@ send it reserved. A route or quota refusal moves to the next candidate without s
 attempt or recording an upstream failure; a request refusal (caller gone, deadline or budget)
 ends the request. An empty cursor reports `:no_candidate`. A sent
 attempt whose refusal should not use up a send carries `budget_effect: :exclude` and raises
-the send cap by one, up to 16: an upstream history refusal on a read of prunable history
-(state, proofs, traces or logs selected by block hash, or whose lowest block is a fixed number:
-a block number, or a range starting at one), a quota answer to a registered transaction send,
-or a `-32601` answer to `eth_sendRawTransaction`. Logs are included because an old logs read
-behind three shallow upstreams used to fail at the send cap even when an archive upstream could
-answer. Block and receipt reads stay out until a case shows they need it. For `eth_getLogs`, only a recognized
+the send cap by one, up to 16: a qualifying history refusal on a state, proof, trace or logs
+read, a quota answer to a registered transaction send, or a `-32601` answer to
+`eth_sendRawTransaction`. Logs are included because an old logs read behind three shallow
+upstreams used to fail at the send cap even when an archive upstream could answer. Block and
+receipt reads stay out until a case shows they need it. For `eth_getLogs`, only a recognized
 execution-client pruned-history error or an exact old-block-window refusal earns an extra send
 (`LassoCore.Classify.exact_history_refusal?/1`), because broad history wording also appears in
 range and plan limits that an archive would not lift. A history refusal also removes that
@@ -576,22 +575,20 @@ rebuilds the cursor mid-read takes it further, to the 16 sends `@max_candidate_a
 allows. A read whose refusals are slow can run out its deadline before its candidates and answer
 a deadline error rather than the last refusal.
 
-How much the read must show depends on the refusal's wording
-(`Lasso.RPC.RequestFacts.history_block?/2`). An exact refusal, as
-`LassoCore.Classify.exact_history_refusal?/1` matches it (an old-block window refusal or a
-client's pruned-history text), qualifies when the read's lowest block is a fixed number, with or
-without a usable head reference, unless that block is above a qualified head. Broad wording,
-such as geth's `missing trie node` or anything else that makes
-`LassoCore.Classify.constraint_kind/1` answer `:archival`, still needs a block hash or a lowest
-block below the qualified head: a syncing node can say those words about a recent block it has
-not reached, and the reference check tells the two apart. An exact refusal says the block is
-below the provider's retained history, so the block exists; if the claim is wrong, the read
-spends one extra send, never a wrong answer. A client text that names both the requested and
-the earliest served block counts only when the first is below the second, since a syncing node
-could send it for a recent block. The reference is missing just after start and while upstream
-heads disagree, which is when an old read behind full nodes most needs the extra sends. A
-moving tag, `safe` and `finalized` included, has no fixed block and keeps the ordinary send
-cap.
+A block-hash read needs no head reference. For a read at a fixed height, an exact refusal
+qualifies without a head reference. If the head is qualified, the requested height must be at
+or below it. For state, proof and trace reads, broader archival wording such as geth's
+`missing trie node` also qualifies on a block hash or at a fixed height strictly below a
+qualified head.
+A syncing node can report the same error for a recent block. For logs, only an exact refusal
+qualifies. When a pruned-history message gives both the requested height and the earliest
+served height, `LassoCore.Classify.exact_history_refusal?/1` requires the requested height to
+be lower. The refusal lets the runner try another provider. It supplies no independent evidence
+that the block exists.
+
+For a valid range, `Lasso.RPC.RequestFacts.history_block?/2` uses the start height. A range
+starting at a fixed height can qualify even when it ends at `safe` or `finalized`. A point read
+or range starting at a moving tag keeps the ordinary send cap.
 
 **Error choice and settlement.** Settlement is first-accepted: the first success finishes
 the request. The runner reports an upstream error as `{:failure, route, category, kind,
