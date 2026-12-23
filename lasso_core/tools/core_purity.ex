@@ -392,6 +392,8 @@ defmodule Mix.Tasks.Compile.CorePurity do
   @moduledoc "Checks the compiled modules against `LassoCore.Purity`'s placement and call rules."
   use Mix.Task.Compiler
 
+  @repository Path.expand("../..", __DIR__)
+
   @impl true
   def run(_args) do
     compiled =
@@ -402,7 +404,7 @@ defmodule Mix.Tasks.Compile.CorePurity do
     sources =
       for source <- LassoCore.Purity.source_files(),
           message <- LassoCore.Purity.source_violations(File.read!(source)),
-          do: {source, "#{Path.relative_to_cwd(source)} #{message}"}
+          do: {source, "#{Path.relative_to(source, @repository)} #{message}"}
 
     diagnostics =
       for {file, message} <- compiled ++ sources do

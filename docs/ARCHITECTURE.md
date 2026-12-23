@@ -1938,9 +1938,10 @@ The request core lives in `lasso_core/lib/lasso_core/`, under the `LassoCore.` n
 the `lasso_core` Mix project that the OTP shell takes as a path dependency.
 `LassoCore.Purity` (`lasso_core/tools/core_purity.ex`) is a compiler tracer, enabled in
 `lasso_core/mix.exs` and the root `mix.exs`, that lets a core module call only other core
-modules and a fixed list of functions. Clocks, processes, ETS, persistent terms, configuration, logging,
-telemetry, randomness, atom creation, term-order sorting and open protocol conversion are not
-on the list, so a clock reaches the core only as an integer argument. A core module may not
+modules and a fixed list of functions. Clocks, processes, ETS, persistent terms,
+configuration, logging, telemetry, randomness, atom creation, term-order sorting and open
+protocol conversion are not on the list, so a clock reaches the core only as an integer
+argument. A core module may not
 call a function value, call a module known only at runtime, or dispatch on a protocol, so it
 can neither call nor dispatch on its inputs. `Mix.Tasks.Compile.CorePurity` checks the compiled
 modules as well, and requires each file in `lasso_core/lib/lasso_core/` to hold one module. A
