@@ -184,6 +184,35 @@ defmodule Lasso.Core.Support.CircuitBreaker do
     end
   end
 
+  @doc """
+  Admits a request only through a closed, healthy circuit, never through a half-open trial, for
+  a request whose outcome cannot settle one.
+  """
+  @spec admit_closed(breaker_id(), integer()) ::
+          {:ok, AdmissionReceipt.t()} | {:error, rejection_reason()}
+  def admit_closed(id, deadline_us) when is_integer(deadline_us) do
+    case Admission.check(id, deadline_us) do
+      {:exceptional, snapshot} -> ask_closed(snapshot, deadline_us)
+      result -> result
+    end
+  end
+
+  # The published snapshot can trail a success report already queued at the breaker, so the
+  # breaker answers from its current state.
+  defp ask_closed(snapshot, deadline_us) do
+    now_us = System.monotonic_time(:microsecond)
+
+    if now_us >= deadline_us do
+      {:error, :admission_timeout}
+    else
+      timeout_ms = max(div(deadline_us - now_us + 999, 1_000), 1)
+      GenServer.call(snapshot.owner_pid, {:admit_closed, deadline_us}, timeout_ms)
+    end
+  catch
+    :exit, {:timeout, _} -> {:error, :admission_timeout}
+    :exit, _reason -> {:error, :admission_unavailable}
+  end
+
   defp admit_exceptional(snapshot, deadline_us) do
     now_us = System.monotonic_time(:microsecond)
 
@@ -674,6 +703,14 @@ defmodule Lasso.Core.Support.CircuitBreaker do
             {:reply, {:error, :half_open_busy}, state}
         end
     end
+  end
+
+  @impl true
+  def handle_call({:admit_closed, deadline_us}, _from, state) do
+    if state.state == :closed and state.control_health != :degraded and
+         not failure_drop_pending?(state),
+       do: {:reply, {:ok, closed_receipt(state, deadline_us)}, state},
+       else: {:reply, {:error, :half_open_busy}, state}
   end
 
   @impl true
