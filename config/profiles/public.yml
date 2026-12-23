@@ -223,7 +223,7 @@ chains:
         url: "https://base.gateway.tenderly.co"
         capabilities:
           limits:
-            max_block_range: 976
+            max_block_range: 10000
 
       - id: "base_sentio"
         name: "Sentio Base"
