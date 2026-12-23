@@ -112,7 +112,7 @@ defmodule LassoCore.LogEvidenceBlocksTest do
         assert verdict(ctx, digits) == :contradicted
       end
 
-      test "a repeated or re-cased key makes the block unproven", ctx do
+      test "a repeated or re-cased key leaves the whole side unreadable", ctx do
         [first | rest] = ctx.logs
 
         repeated =
@@ -122,8 +122,24 @@ defmodule LassoCore.LogEvidenceBlocksTest do
 
         for raw_row <- [repeated, recased] do
           raw = reply([raw_row | Enum.map(rest, &encode/1)])
-          assert %{} = rows = LogBlocks.rows(raw, [ctx.block.number])
-          assert rows[ctx.block.number] == :unreadable
+          assert LogBlocks.rows(raw, [ctx.block.number]) == :unreadable
+        end
+      end
+
+      test "a row clients read in the block but whose first number is elsewhere is not dropped",
+           ctx do
+        number = ctx.block.number
+        forged = encode(Map.merge(hd(ctx.logs), %{"logIndex" => "0x2328", "data" => "0x"}))
+        elsewhere = ~s("blockNumber":"#{hex(number + 2)}")
+
+        for last <- ["blockNumber", "BlockNumber"] do
+          row =
+            forged
+            |> String.replace(~s("blockNumber":), ~s("#{last}":), global: false)
+            |> String.replace_prefix("{", "{" <> elsewhere <> ",")
+
+          raw = reply(Enum.map(ctx.logs, &encode/1) ++ [row])
+          assert LogBlocks.rows(raw, [number]) == :unreadable
         end
       end
     end
