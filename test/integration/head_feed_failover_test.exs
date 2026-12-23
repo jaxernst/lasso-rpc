@@ -3,7 +3,14 @@ defmodule Lasso.HeadFeedFailoverTest do
 
   alias Lasso.BlockSync.Registry, as: BlockSyncRegistry
   alias Lasso.Config.ConfigStore
-  alias Lasso.Core.Streaming.{HeadFeed, InstanceSubscriptionManager, UpstreamSubscriptionPool}
+
+  alias Lasso.Core.Streaming.{
+    HeadFeed,
+    InstanceSubscriptionManager,
+    InstanceSubscriptionRegistry,
+    UpstreamSubscriptionPool
+  }
+
   alias Lasso.Providers.{Catalog, InstanceState}
   alias Lasso.Test.Eventually
   alias Lasso.Test.Harness.{Fleet, Rpc}
@@ -157,9 +164,16 @@ defmodule Lasso.HeadFeedFailoverTest do
     Fleet.notify(upstream_subscription(b), header(100))
     Eventually.assert_eventually(fn -> is_nil(feed_check(chain)) end)
 
+    InstanceSubscriptionRegistry.register_consumer(
+      instance(chain, b),
+      {:newHeads}
+    )
+
     Eventually.assert_eventually(fn ->
       InstanceSubscriptionManager.get_status(instance(chain, b)).active_subscriptions == %{}
     end)
+
+    refute_received {:instance_subscription_invalidated, _, _, _}
 
     Rpc.close!(wire)
   end
@@ -263,6 +277,26 @@ defmodule Lasso.HeadFeedFailoverTest do
       assert_unreplayable([a, b], chain)
     end
 
+    test "keeps its provider when HTTP doesn't reach the newer head", %{chain: chain} do
+      [a, b] = fleets(chain, ["a", "b"], lagging(head: 106))
+
+      for fleet <- [a, b], do: serve_blocks(fleet, &if(&1 <= 101, do: header(&1)))
+      assert_unreplayable([a, b], chain)
+    end
+
+    test "keeps its provider when replay would take too long", %{chain: chain} do
+      [a, b] = fleets(chain, ["a", "b"], lagging(head: 150, block_time_ms: 1_000))
+
+      for fleet <- [a, b] do
+        serve_blocks(fleet, fn height ->
+          Process.sleep(500)
+          header(height)
+        end)
+      end
+
+      assert_unreplayable([a, b], chain, lag: 50, head: 150)
+    end
+
     test "moves when only its own provider can replay", %{chain: chain} do
       [a, b] = fleets(chain, ["a", "b"], lagging(head: 106))
       Fleet.script(b, "eth_getBlockByNumber", [], {:error, -32_000, "not found"})
@@ -345,15 +379,15 @@ defmodule Lasso.HeadFeedFailoverTest do
     Rpc.close!(wire)
   end
 
-  defp assert_unreplayable([a, b], chain) do
+  defp assert_unreplayable([a, b], chain, opts \\ [lag: 6, head: 107]) do
     {wire, subscription} = subscribe(chain)
     source = upstream_subscription(a)
     Fleet.notify(source, header(100))
     assert_head(wire, subscription, 100)
-    put_lag(chain, a, 6)
+    put_lag(chain, a, opts[:lag])
     Fleet.notify(source, header(101))
     assert_head(wire, subscription, 101)
-    Fleet.notify(upstream_subscription(b), header(107))
+    Fleet.notify(upstream_subscription(b), header(opts[:head]))
     Eventually.assert_eventually(fn -> is_nil(feed_check(chain)) end)
     Fleet.notify(source, header(102))
     assert_head(wire, subscription, 102)
@@ -376,15 +410,7 @@ defmodule Lasso.HeadFeedFailoverTest do
     for fleet <- fleets do
       Fleet.script(fleet, "eth_chainId", [], {:answer, hex(chain)})
 
-      Fleet.script(
-        fleet,
-        "eth_getBlockByNumber",
-        [],
-        {:respond,
-         fn %{"params" => ["0x" <> height | _]} ->
-           {:answer, header(String.to_integer(height, 16))}
-         end}
-      )
+      serve_blocks(fleet, &header/1)
     end
 
     set_head(fleets, opts[:head])
@@ -431,6 +457,14 @@ defmodule Lasso.HeadFeedFailoverTest do
     Eventually.assert_eventually(fn ->
       pool_entry(chain).primary_provider_id == fleet.name
     end)
+  end
+
+  defp serve_blocks(fleet, block) do
+    answer = fn %{"params" => ["0x" <> height | _]} ->
+      {:answer, block.(String.to_integer(height, 16))}
+    end
+
+    Fleet.script(fleet, "eth_getBlockByNumber", [], {:respond, answer})
   end
 
   defp set_head(fleets, height) do

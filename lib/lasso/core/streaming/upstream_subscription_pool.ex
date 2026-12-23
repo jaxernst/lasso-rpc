@@ -46,6 +46,8 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
   @establishment_timeout_ms 4_000
   @lag_check_interval_ms 30_000
   @replay_check_ms 2_000
+  @replay_check_retry_ms 200
+  @replay_budget_ms 15_000
 
   @type profile :: String.t()
   @type chain_id :: pos_integer()
@@ -1696,7 +1698,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
     |> Enum.find_value(:none, fn channel ->
       with {:ok, height} <- HeadFeed.first_head(channel, new_heads_timeout_ms(state)),
            true <- HeadFeed.ahead?(trigger, height, last_head, limits),
-           true <- replayable?(state, if(last_head, do: last_head + 1, else: height)) do
+           true <- replayable?(state, last_head || height - 1, height) do
         {:better, channel.provider_id, height}
       else
         _no_better -> nil
@@ -1709,8 +1711,10 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
     RequestPipeline.execute_owned(scope, chain_id, method, params, opts)
   end
 
-  # A move replays the missed blocks over HTTP, and ends the stream when no provider serves them.
-  defp replayable?(state, block) do
+  # A move replays the blocks between the two heads one at a time over HTTP, and ends the stream
+  # when that fails or takes too long. So one provider has to serve both ends of the gap, fast
+  # enough to replay it well within the recovery deadline.
+  defp replayable?(state, last_head, height) do
     state.profile
     |> Selection.select_channels(state.chain_id, "eth_getBlockByNumber",
       profile_admission: state.profile_admission,
@@ -1718,13 +1722,43 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
       transport: :http
     )
     |> Enum.any?(fn channel ->
+      deadline_ms = System.monotonic_time(:millisecond) + @replay_check_ms
+
+      with {:ok, _first_ms} <- read_block(state, channel, last_head + 1, deadline_ms),
+           {:ok, read_ms} <- read_block(state, channel, height, deadline_ms) do
+        (height - last_head) * read_ms <= @replay_budget_ms
+      else
+        :error -> false
+      end
+    end)
+  end
+
+  # The provider's HTTP side can serve a new head slightly later than another's feed sends it.
+  defp read_block(state, channel, block, deadline_ms) do
+    started_ms = System.monotonic_time(:millisecond)
+
+    if started_ms < deadline_ms do
       plan =
-        GapFiller.Plan.new(state.profile, state.chain_id, channel, self(), @replay_check_ms,
+        GapFiller.Plan.new(
+          state.profile,
+          state.chain_id,
+          channel,
+          self(),
+          deadline_ms - started_ms,
           requester: &request_block(state, &1, &2, &3, &4, &5)
         )
 
-      match?({:ok, [_block]}, GapFiller.ensure_blocks(plan, block, block))
-    end)
+      case GapFiller.ensure_blocks(plan, block, block) do
+        {:ok, [_block]} ->
+          {:ok, System.monotonic_time(:millisecond) - started_ms}
+
+        _unserved ->
+          Process.sleep(@replay_check_retry_ms)
+          read_block(state, channel, block, deadline_ms)
+      end
+    else
+      :error
+    end
   end
 
   # A quiet feed that has sent a head since the check began has recovered.
@@ -1742,14 +1776,17 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
       )
 
       StreamCoordinator.move(state.profile, state.chain_id, pool_key, provider)
+      put_in(state.keys[pool_key].last_head, height)
+    else
+      state
     end
-
-    state
   end
 
   defp settle_feed_check(state, _pool_key, _entry, _check, _none), do: state
 
-  defp feed_limits(state), do: %{max_lag: max_lag(state), replay: state.max_backfill_blocks}
+  # The chain keeps growing during a move, so a gap has to leave part of the allowance free.
+  defp feed_limits(state),
+    do: %{max_lag: max_lag(state), replay: div(state.max_backfill_blocks * 9, 10)}
 
   # The blocks the chain produces in the time a feed may stay quiet, or nil when nobody states
   # the chain's block time.

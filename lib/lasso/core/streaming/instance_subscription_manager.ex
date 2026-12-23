@@ -860,7 +860,11 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     broadcast_stale_to_profiles(state, sub_key, stale_duration_ms)
 
     HeadFeed.mark_quiet(state.socket_id)
-    invalidate(state, sub_key, :subscription_stale)
+
+    # An idle subscription has no members. A consumer already registered for the acquire that
+    # follows gets a fresh one instead of a failure.
+    if is_nil(sub_info.marked_for_teardown_at),
+      do: invalidate(state, sub_key, :subscription_stale)
 
     {:noreply, start_teardown(state, {sub_key, sub_info.upstream_id})}
   end
