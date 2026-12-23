@@ -914,8 +914,8 @@ defmodule Lasso.RPC.RequestPipeline do
     {:error, :unidentified}
   end
 
-  # A log evidence read reports as neutral, so it could not settle a half-open circuit. That
-  # attempt stays free for a request that can.
+  # A log evidence read reports as neutral, so it cannot settle a half-open circuit; that trial
+  # stays free for a request that can.
   defp admit_circuit(id, %{opts: %{observation_activity: :log_evidence}} = ctx),
     do: CircuitBreaker.admit_closed(id, RequestContext.deadline_us(ctx))
 
