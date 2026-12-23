@@ -101,6 +101,10 @@ defmodule LassoCore.LogEvidence do
     )
   end
 
+  @doc "Whether a route whose last read failed at `at_us`, or `nil`, still counts as failed."
+  @spec failed_since?(integer() | nil, integer()) :: boolean()
+  def failed_since?(at_us, now_us), do: is_integer(at_us) and now_us - at_us <= @failed_ttl_us
+
   defp placed(place, routes, answering, now_us) do
     :lists.flatmap(
       fn {id, at_us} ->
@@ -113,8 +117,6 @@ defmodule LassoCore.LogEvidence do
   defp place(_answering?, true), do: :failed
   defp place(true, false), do: :answering
   defp place(false, false), do: :other
-
-  defp failed_since?(at_us, now_us), do: is_integer(at_us) and now_us - at_us <= @failed_ttl_us
 
   @doc """
   Whether a route's evidence reads count as failed for `source_order/3`, given how they ended and

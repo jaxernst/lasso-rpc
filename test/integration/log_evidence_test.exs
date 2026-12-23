@@ -213,7 +213,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
                {"a", "eth_getLogs"} => 1,
                {"b", "eth_getLogs"} => 1,
                {"b", "eth_getBlockByNumber"} => 1,
-               {"b", "eth_getBlockReceipts"} => 1
+               {"b", "eth_getBlockReceipts"} => 1,
+               {"a", "eth_getBlockByNumber"} => 1
              }
     end
   end
@@ -232,7 +233,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
              {"b", "eth_getLogs"} => 1,
              {"b", "eth_getBlockByNumber"} => 1,
              {"b", "eth_getBlockReceipts"} => 1,
-             {"a", "eth_getBlockByNumber"} => 1
+             {"a", "eth_getBlockByNumber"} => 2
            }
   end
 
@@ -269,7 +270,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
              {"a", "eth_getLogs"} => 1,
              {"b", "eth_getLogs"} => 1,
              {"b", "eth_getBlockByNumber"} => 2,
-             {"b", "eth_getBlockReceipts"} => 1
+             {"b", "eth_getBlockReceipts"} => 1,
+             {"a", "eth_getBlockByNumber"} => 1
            }
   end
 
@@ -287,7 +289,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
              {"a", "eth_getLogs"} => 1,
              {"b", "eth_getLogs"} => 1,
              {"b", "eth_getBlockByNumber"} => 2,
-             {"b", "eth_getBlockReceipts"} => 1
+             {"b", "eth_getBlockReceipts"} => 1,
+             {"a", "eth_getBlockByNumber"} => 1
            }
   end
 
@@ -328,7 +331,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     assert_dispute(get_logs(chain, %{"address" => @absent}))
     assert_verdict({:unverified, :sources_disagree}, :independent)
-    assert_verdict(:matched, :same_source)
+    assert_verdict({:unverified, :sources_disagree}, :same_source)
     assert_verdict({:unverified, :sources_disagree}, :independent)
 
     assert calls() == %{
@@ -338,7 +341,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
              {"b", "eth_getBlockByNumber"} => 1,
              {"b", "eth_getBlockReceipts"} => 1,
              {"c", "eth_getLogs"} => 1,
-             {"c", "eth_getBlockByNumber"} => 1
+             {"c", "eth_getBlockByNumber"} => 2
            }
   end
 
@@ -356,21 +359,34 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert_verdict({:unverified, :sources_disagree}, :same_source)
   end
 
-  test "concurrent pinned reads from a liar never verify its own block", %{chain: chain} do
+  test "requests joining a fetch that reads a liar's block never verify its own answer", %{
+    chain: chain
+  } do
     add_upstreams(chain, [
-      {"b", {:slow, 100, forged_rows()}, invented(:absent_log)},
+      {"a", [], block()},
+      {"l", forged_rows(), {:slow, 150, invented(:absent_log)}},
       {"c", [], block()}
     ])
 
-    results =
-      1..3
+    first = Task.async(fn -> get_logs(chain, %{"address" => @absent}) end)
+    Process.sleep(60)
+
+    joined =
+      1..8
       |> Enum.map(fn _ ->
-        Task.async(fn -> get_logs(chain, %{"address" => @absent}, "/rpc/provider/b/#{chain}") end)
+        Task.async(fn ->
+          get_logs(
+            chain,
+            %{"address" => @absent},
+            "/rpc/load-balanced/#{chain}?include_meta=body"
+          )
+        end)
       end)
       |> Task.await_many(5_000)
 
-    Enum.each(results, &assert_dispute/1)
-    for _ <- 1..3, do: assert_verdict({:unverified, :sources_disagree}, :same_source)
+    Task.await(first, 5_000)
+
+    for response <- joined, do: refute(response["result"] == forged_rows())
   end
 
   test "a match on the answerer's own block stands when no other route has a header in time", %{
@@ -467,7 +483,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
              {"b", "eth_getLogs"} => 1,
              {"b", "eth_getBlockByNumber"} => 1,
              {"b", "eth_getBlockReceipts"} => 1,
-             {"a", "eth_getBlockByNumber"} => 1
+             {"a", "eth_getBlockByNumber"} => 2
            }
   end
 
@@ -490,7 +506,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
                {"a", "eth_getLogs"} => 1,
                {"b", "eth_getLogs"} => 1,
                {"b", "eth_getBlockByNumber"} => 1,
-               {"b", "eth_getBlockReceipts"} => 1
+               {"b", "eth_getBlockReceipts"} => 1,
+               {"a", "eth_getBlockByNumber"} => 1
              }
     end
   end
@@ -513,7 +530,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
              {"b", "eth_getLogs"} => 1,
              {"b", "eth_getBlockByNumber"} => 1,
              {"b", "eth_getBlockReceipts"} => 1,
-             {"c", "eth_getLogs"} => 1
+             {"c", "eth_getLogs"} => 1,
+             {"c", "eth_getBlockByNumber"} => 1
            }
   end
 
@@ -530,7 +548,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
              {"a", "eth_getLogs"} => 1,
              {"x", "eth_getLogs"} => 1,
              {"x", "eth_getBlockByNumber"} => 1,
-             {"x", "eth_getBlockReceipts"} => 1
+             {"x", "eth_getBlockReceipts"} => 1,
+             {"a", "eth_getBlockByNumber"} => 1
            }
   end
 
@@ -542,11 +561,11 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     assert_dispute(get_logs(chain, %{"address" => @wanted}))
     assert_verdict({:unverified, :sources_disagree}, :independent)
-    assert_verdict(:matched, :same_source)
+    assert_verdict({:unverified, :sources_disagree}, :same_source)
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
-             {"a", "eth_getBlockByNumber"} => 1,
+             {"a", "eth_getBlockByNumber"} => 2,
              {"x", "eth_getLogs"} => 1,
              {"x", "eth_getBlockByNumber"} => 1,
              {"x", "eth_getBlockReceipts"} => 1
@@ -608,7 +627,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
-             {"a", "eth_getBlockByNumber"} => 1,
+             {"a", "eth_getBlockByNumber"} => 2,
              {"b", "eth_getLogs"} => 1,
              {"b", "eth_getBlockByNumber"} => 1,
              {"b", "eth_getBlockReceipts"} => 1
@@ -1121,7 +1140,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
-             {"a", "eth_getBlockByNumber"} => 1,
+             {"a", "eth_getBlockByNumber"} => 2,
              {"b", "eth_getLogs"} => 1,
              {"b", "eth_getBlockByNumber"} => 1,
              {"b", "eth_getBlockReceipts"} => 1
@@ -1151,7 +1170,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
              {"b", "eth_getLogs"} => 1,
              {"b", "eth_getBlockByNumber"} => 1,
              {"b", "eth_getBlockReceipts"} => 1,
-             {"c", "eth_getLogs"} => 1
+             {"c", "eth_getLogs"} => 1,
+             {"c", "eth_getBlockByNumber"} => 1
            }
   end
 
@@ -1251,7 +1271,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
              {"a", "eth_getLogs"} => 1,
              {"b", "eth_getLogs"} => 1,
              {"b", "eth_getBlockByNumber"} => 1,
-             {"b", "eth_getBlockReceipts"} => 1
+             {"b", "eth_getBlockReceipts"} => 1,
+             {"a", "eth_getBlockByNumber"} => 1
            }
   end
 
@@ -1407,7 +1428,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     # b's header names the cached block, and one header from a convicts a's answer.
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
-             {"a", "eth_getBlockByNumber"} => 1,
+             {"a", "eth_getBlockByNumber"} => 2,
              {"b", "eth_getLogs"} => 1,
              {"b", "eth_getBlockByNumber"} => 1
            }
@@ -1426,7 +1447,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
-             {"a", "eth_getBlockByNumber"} => 1,
+             {"a", "eth_getBlockByNumber"} => 3,
              {"b", "eth_getLogs"} => 1,
              {"b", "eth_getBlockByNumber"} => 2,
              {"b", "eth_getBlockReceipts"} => 2
@@ -1508,7 +1529,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
              {"b", "eth_getLogs"} => 1,
              {"b", "eth_getBlockByNumber"} => 1,
              {"b", "eth_getBlockReceipts"} => 1,
-             {"a", "eth_getBlockByNumber"} => 1
+             {"a", "eth_getBlockByNumber"} => 2
            }
   end
 
@@ -1667,7 +1688,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
              {"a", "eth_getLogs"} => 1,
              {"b", "eth_getLogs"} => 1,
              {"b", "eth_getBlockByNumber"} => 2,
-             {"b", "eth_getBlockReceipts"} => 2
+             {"b", "eth_getBlockReceipts"} => 2,
+             {"a", "eth_getBlockByNumber"} => 2
            }
   end
 

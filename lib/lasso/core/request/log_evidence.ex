@@ -766,16 +766,21 @@ defmodule Lasso.RPC.LogEvidence do
   defp prove_rows(verdict, plan, _rows, _until_us), do: {verdict, plan}
 
   defp compare(plan, {selector, hash}, route, until_us) do
-    with true <- until_us > now_us(),
-         %Channel{} <- route,
-         {:ok, json} <- header_at(route, plan, selector, until_us),
-         {:verified, header} <- LogProof.verify_header(json),
+    if until_us > now_us() and match?(%Channel{}, route),
+      do: header_outcome(header_at(route, plan, selector, until_us), selector, hash),
+      else: :none
+  end
+
+  defp header_outcome({:ok, json}, selector, hash) do
+    with {:verified, header} <- LogProof.verify_header(json),
          true <- LogEvidence.names?(selector, header) do
       if header.hash == hash, do: :same, else: :other
     else
       _no_header -> :none
     end
   end
+
+  defp header_outcome(_failed, _selector, _hash), do: :none
 
   defp confirming_route(plan, block, channel, until_us) do
     if usable?(channel, ["eth_getBlockByNumber"]) do
@@ -787,24 +792,37 @@ defmodule Lasso.RPC.LogEvidence do
 
   # A match on a numbered block the answering upstream supplied itself rests on its own word, so
   # one header at that number from another route, read within the same wait, must name the same
-  # hash; another hash means the sources disagree. No header in time leaves the match standing.
+  # hash; another hash means the sources disagree. A route whose reads failed lately is not asked,
+  # since every such match would wait on it, and no header in time leaves the match standing. The
+  # reads for both blocks start at once.
   defp vouched(:matched, plan, channel, until_us) do
-    outcomes =
+    reads =
       for {:number, _number} = selector <- plan.selectors,
           Map.get(plan.sources, selector) == channel.instance_id,
           {kind, %{hash: hash}} when kind in [:verified, :ruled_out] <- [plan.results[selector]],
-          do:
-            compare(
-              plan,
-              {selector, hash},
-              other_route(plan, {selector, hash}, channel, until_us),
-              until_us
-            )
+          %Channel{} = route <- [other_route(plan, {selector, hash}, channel, until_us)],
+          not LogEvidence.failed_since?(failed_at({plan.scope, route.instance_id}), now_us()),
+          until_us > now_us() do
+        timeout_ms = max(div(until_us - now_us(), 1_000), 1)
+        {spawn_read(route, elem(plan.scope, 0), :header, selector, timeout_ms), selector, hash}
+      end
 
+    outcomes = for {read, selector, hash} <- reads, do: vouch(read, selector, hash, until_us)
     if :other in outcomes, do: {:unverified, :sources_disagree}, else: :matched
   end
 
   defp vouched(verdict, _plan, _channel, _until_us), do: verdict
+
+  # A read still out at the deadline finishes on its own.
+  defp vouch({pid, ref}, selector, hash, until_us) do
+    receive do
+      {:DOWN, ^ref, :process, ^pid, reason} -> header_outcome(read_result(reason), selector, hash)
+    after
+      max(div(until_us - now_us(), 1_000), 0) ->
+        Process.demonitor(ref, [:flush])
+        :none
+    end
+  end
 
   # The first usable route, as `in_order/3` puts them, that is neither the evidence's source nor
   # the answering route.
