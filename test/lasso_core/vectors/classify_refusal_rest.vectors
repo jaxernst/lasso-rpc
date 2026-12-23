@@ -5,3 +5,8 @@
 {refusal_rest,[60000,402,<<"Payment Required">>],{ok,60000}}.
 {refusal_rest,[nil,402,<<"Payment Required">>],{ok,3600000}}.
 {refusal_rest,[nil,403,<<"Monthly request quota exceeded">>],{ok,3600000}}.
+{refusal_rest,[1000,429,<<"Rate limit exceeded: per-second request quota">>],{ok,1000}}.
+{refusal_rest,[nil,429,<<"You have exceeded your credits per second limit">>],{ok,nil}}.
+%% A zero wait is no stated wait.
+{refusal_rest,[0,429,<<"Too many requests">>],{ok,nil}}.
+{refusal_rest,[0,402,<<"Payment Required">>],{ok,3600000}}.

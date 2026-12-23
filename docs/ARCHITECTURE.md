@@ -1311,7 +1311,7 @@ ProbeCoordinator implements exponential backoff for degraded instances to reduce
 
 - Scale-free relative latency weights with exponential-race permutation
 - Reliable upstreams are weighted on their mean latency, timeouts included; unmeasured ones follow, then unreliable ones
-- For 10 seconds after any upstream of the chain refuses for capacity, upstreams within four times the quickest mean weigh the same and slower ones almost nothing, so reads spread evenly over the quick providers that are not resting instead of crowding the fastest one until it refuses too
+- For 10 seconds after any upstream of the chain refuses for capacity, upstreams within four times the quickest mean weigh the same and slower ones less the slower they are (one at five times the quickest mean gets about a ninth of a quick one's share, one at eight times about a thousandth), so reads spread evenly over the quick providers that are not resting instead of crowding the fastest one until it refuses too
 
 **:priority**
 
@@ -1373,15 +1373,20 @@ other half-open route, behind closed peers, until a success closes the circuit o
 refused connections reopen it. An open the probe coordinator requests keeps the
 mark, so gap filling still retries that provider for a backfill it refused. Rate
 limits never open a circuit, and they leave the success score alone. A refused
-transport rests for 250 ms, doubling with each refusal after a rest has ended, up to
-10 minutes, and never for less than the wait the reply states, from a header, a body
-field or the message, whatever its status. A reply that says a daily, monthly or credit
-allowance is spent and states no wait rests it for an hour. A refusal that lands while
-a rest runs may lengthen it to its stated wait but does not double it. An answer to a
-client read sent after the rest began ends the rest and the doubling. While it
-rests, the provider ranks after every provider that is not resting, and it still
-serves when no other route remains. The rest covers that transport of that instance
-only, so the provider's other transport and its other chains keep serving.
+transport rests for the wait the reply states, else for 250 ms. Each refusal after
+that rest ends, with no answer in between, rests for the longer of its stated wait and
+a doubling rest of 500 ms, then 1 s, 2 s and so on up to 10 minutes. The stated wait
+comes from a body field or the message whatever the HTTP status, and from a
+`Retry-After` header at 402 or 429. A stated wait of zero counts as none, and stated
+waits are capped at 10 minutes. A reply that says a quota, a credit balance or a daily
+or monthly allowance is spent, and states no wait, rests it for an hour. Wording about
+one request's size or span is never a spent allowance, and neither is wording about a
+per-second or per-minute limit unless the reply is HTTP 402 or the wording also names
+a day, a month or a plan. A refusal that lands while a rest runs may lengthen it to its
+stated wait but does not double it. An answer to a client read sent after the rest
+began ends the rest and the doubling. While it rests, the provider ranks after every
+provider that is not resting, and it still serves when no other route remains. The
+rest covers that transport of that instance only, so the provider's other transport and its other chains keep serving.
 
 A closed-state request timeout is neutral to the circuit, because it shows only
 that a provider was slower than that attempt's share of one request's budget. It

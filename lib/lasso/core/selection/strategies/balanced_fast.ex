@@ -12,8 +12,9 @@ defmodule Lasso.RPC.Strategies.BalancedFast do
   weight floor or hidden success-rate multiplier.
 
   While an upstream of the chain has refused for capacity in the last 10 seconds, upstreams
-  within four times the quickest mean weigh the same and slower ones almost nothing, so reads
-  spread evenly over the quick providers that are not resting.
+  within four times the quickest mean weigh the same and slower ones less the slower they are:
+  one at five times the quickest mean gets about a ninth of a quick one's share, one at eight
+  times about a thousandth. Reads spread evenly over the quick providers that are not resting.
 
   An upstream is stale when it has no current latency evidence: none yet, or only expired
   evidence. Stale upstreams follow the measured ones in their group in random order, and client
