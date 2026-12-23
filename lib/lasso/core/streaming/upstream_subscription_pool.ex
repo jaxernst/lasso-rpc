@@ -18,8 +18,8 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
 
   alias Lasso.BlockSync.Registry, as: BlockSyncRegistry
   alias Lasso.Config.ConfigStore
-  alias Lasso.Events.{Provider, Subscription}
   alias Lasso.Core.Support.GapFiller
+  alias Lasso.Events.{Provider, Subscription}
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.JSONRPC.Quantity
   alias Lasso.Providers.HeadEvidence
