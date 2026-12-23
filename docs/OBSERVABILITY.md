@@ -203,20 +203,24 @@ fact: code, redacted reason, recovery disposition, observation time, and whether
 reconnection was scheduled at that close. It survives reconnection and resets
 when the connection owner is replaced.
 
-Protocol and authentication refusals park the connection. A close that asks
-Lasso to slow down waits the existing 60-second delay before reconnecting. That
-is code 1013; code 4429 with any reason, an empty one included, unless the
-reason is an authentication refusal; and codes 1003, 1008 and 3000 or above
-whose reason mentions a rate limit, "too many", a connection limit, capacity,
-overload or throttling, in any case. An authentication refusal is a reason that
-says unauthorized, forbidden, authentication, authorization or auth failed,
-denied, rejected or required, an invalid or expired API key or token, or access
-denied. It parks the connection even when the reason also names a capacity
-limit, such as 4008 "Unauthorized: too many connections". Other recoverable
-closes use the ordinary reconnect backoff, whose first reconnect is immediate,
-the same whether or not the circuit is open. An oversized message remains
-nonretryable as an RPC but allows future WebSocket traffic to reconnect. Logs
-and telemetry use the same bounded, redacted reason.
+Protocol and authentication refusals park the connection. Code 1013, and codes
+1003 and 1008 whose reason mentions a rate limit, "too many", a connection
+limit, capacity, overload or throttling, in any case, wait the existing
+60-second delay before reconnecting. Codes 3000 and above with such a reason,
+and code 4429 with any reason, an empty one included, wait that delay only when
+the socket closes before its 5-second stability mark: the provider is refusing
+the connection. A close after the mark reconnects at once, so a subscription on
+a lone provider usually survives it. An authentication refusal parks the
+connection on any of these codes, before the mark or after, even when the
+reason also names a capacity limit, such as 4008 "Unauthorized: too many
+connections". It is a reason that says unauthorized, forbidden, authentication,
+authorization or auth failed, denied, rejected or required, an invalid or
+expired API key or token, or access denied. Other recoverable closes use the
+ordinary reconnect backoff, whose first reconnect is immediate, the same whether
+or not the circuit is open. A provider that accepts each connection and closes
+it just after the 5-second mark is redialled 11 to 12 times a minute. An
+oversized message remains nonretryable as an RPC but allows future WebSocket
+traffic to reconnect. Logs and telemetry use the same bounded, redacted reason.
 
 A socket waiting out a slow-down close comes back after about 60 seconds. Until
 then, Lasso moves each subscription on it to another WebSocket provider for the

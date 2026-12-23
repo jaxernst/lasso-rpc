@@ -16,11 +16,17 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   Remote closes retain bounded, redacted `last_close` evidence in connection and
   instance WS status across recovery. Connection recovery is separate from RPC
-  retry eligibility: protocol/authentication refusals park; code 1013, code 4429
-  and capacity-marked codes 1003/1008 and 3000 or above use existing rate-limit
-  backoff. A 4429 whose reason is an authentication refusal still parks. An
-  oversized message does not park unrelated future requests. Generic policy refusal
-  remains terminal unless the peer explicitly identifies a recoverable capacity limit.
+  retry eligibility: protocol/authentication refusals park; code 1013 and
+  capacity-marked codes 1003/1008 use existing rate-limit backoff. Code 4429 and
+  capacity-marked codes 3000 or above use it only when the socket closes before
+  the stability mark, and reconnect at once after it; an authentication reason on
+  them parks either way. A provider that closes each connection just after the
+  mark is redialled 11 to 12 times a minute. A lone provider that refuses before
+  the mark leaves its subscribers with nothing to resubscribe to, so they are
+  closed with 1011 when subscription recovery gives up after 30 seconds. An
+  oversized message does not park unrelated future requests. Generic policy
+  refusal remains terminal unless the peer explicitly identifies a recoverable
+  capacity limit.
 
   ## Telemetry Events
 
@@ -1315,7 +1321,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   end
 
   def handle_info({:ws_disconnect, :close_frame, code, reason}, state) do
-    recovery = close_recovery(code, reason)
+    recovery = close_recovery(code, reason, state.connection_stable)
     safe_reason = diagnostic_close_reason(reason)
 
     Logger.debug("Connection received ws_disconnect close_frame",
@@ -2043,9 +2049,9 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   defp schedule_close_recovery(state, :reconnect),
     do: schedule_reconnect(state)
 
-  defp close_recovery(1013, _reason), do: :rate_limited
+  defp close_recovery(1013, _reason, _stable), do: :rate_limited
 
-  defp close_recovery(code, reason) when code in [1003, 1008] do
+  defp close_recovery(code, reason, _stable) when code in [1003, 1008] do
     cond do
       authentication_close?(reason) -> :terminal
       capacity_close?(reason) -> :rate_limited
@@ -2053,17 +2059,19 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     end
   end
 
-  defp close_recovery(code, _reason) when code in [1002, 1007, 1010], do: :terminal
+  defp close_recovery(code, _reason, _stable) when code in [1002, 1007, 1010], do: :terminal
 
-  defp close_recovery(code, reason) when code >= 3000 do
+  # An application-code slow-down waits only when the socket never passed the stability
+  # mark; after it, reconnecting at once keeps subscriptions on a lone provider alive.
+  defp close_recovery(code, reason, stable) when code >= 3000 do
     cond do
       authentication_close?(reason) -> :terminal
-      code == 4429 or capacity_close?(reason) -> :rate_limited
+      not stable and (code == 4429 or capacity_close?(reason)) -> :rate_limited
       true -> :reconnect
     end
   end
 
-  defp close_recovery(_code, _reason), do: :reconnect
+  defp close_recovery(_code, _reason, _stable), do: :reconnect
 
   defp capacity_close?(reason) when is_binary(reason) and byte_size(reason) <= 123 do
     Regex.match?(~r/rate.?limit|too many|connection.?limit|capacity|overload|throttl/i, reason)

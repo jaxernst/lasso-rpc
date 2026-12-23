@@ -36,26 +36,34 @@ defmodule Lasso.Integration.WebSocketFailureScenarioTest do
     :ok
   end
 
-  for {code, reason, recovery} <- [
-        {1002, "Protocol error", :terminal},
-        {1008, "Authentication failed api_key=fixture_secret_0123456789", :terminal},
-        {4003, "Unauthorized authorization: Bearer abc123 password=\"two words\"", :terminal},
-        {4003, ~s({"error":"Unauthorized","token":"abc123"}), :terminal},
-        {4003, "Unauthorized auth=abc123", :terminal},
-        {1000, "Normal close pass=abc123", :reconnect},
-        {1009, "Message too big", :reconnect},
-        {4000, "Server restarting", :reconnect},
-        {1008, "Too many connections", :rate_limited},
-        {4008, "Too many connections", :rate_limited},
-        {4008, "Unauthorized: too many connections", :terminal},
-        {4429, "Rate limit exceeded", :rate_limited},
-        {4429, "", :rate_limited},
-        {4429, "Unauthorized", :terminal}
-      ] do
-    @tag ws_close_recovery: %{code: code, reason: reason, recovery: recovery}
+  # A stable socket passed the stability mark before the close; an unstable one never did.
+  for {stability, rows} <- [
+        stable: [
+          {1002, "Protocol error", :terminal},
+          {1008, "Authentication failed api_key=fixture_secret_0123456789", :terminal},
+          {4003, "Unauthorized authorization: Bearer abc123 password=\"two words\"", :terminal},
+          {4003, ~s({"error":"Unauthorized","token":"abc123"}), :terminal},
+          {4003, "Unauthorized auth=abc123", :terminal},
+          {1000, "Normal close pass=abc123", :reconnect},
+          {1009, "Message too big", :reconnect},
+          {4000, "Server restarting", :reconnect},
+          {1008, "Too many connections", :rate_limited},
+          {4008, "Too many connections", :reconnect},
+          {4429, "Rate limit exceeded", :reconnect},
+          {4429, "Unauthorized", :terminal}
+        ],
+        unstable: [
+          {4008, "Too many connections", :rate_limited},
+          {4008, "Unauthorized: too many connections", :terminal},
+          {4429, "Rate limit exceeded", :rate_limited},
+          {4429, "", :rate_limited}
+        ]
+      ],
+      {code, reason, recovery} <- rows do
+    @tag ws_close: {code, reason, stability, recovery}
     @tag timeout: 90_000
-    test "remote close #{code}/#{reason} retains evidence and uses #{recovery}", c do
-      %{code: code, reason: reason, recovery: recovery} = c.ws_close_recovery
+    test "remote close #{code}/#{reason} on a #{stability} socket uses #{recovery}", c do
+      {code, reason, stability, recovery} = c.ws_close
       setup_providers([%{id: "close_healthy", profile: "public", behavior: :healthy}])
       assert_rpc_and_health(c.chain)
 
@@ -66,7 +74,8 @@ defmodule Lasso.Integration.WebSocketFailureScenarioTest do
             do: {name, pid}
 
       assert owners != []
-      endpoint = build_endpoint(c.chain, "close_evidence")
+      stability_ms = if stability == :stable, do: 0, else: 60_000
+      endpoint = build_endpoint(c.chain, "close_evidence", stability_ms: stability_ms)
       {connection, endpoint} = start_connection_with_cb(endpoint)
       Lasso.Test.Eventually.assert_eventually(fn -> :sys.get_state(connection).connected end)
       before = :sys.get_state(connection)
