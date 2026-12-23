@@ -11,10 +11,10 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
   A route is judged by its own fresh observation, or else by its instance's
   fresh observation from the other transport, so a WebSocket route whose feed
   went quiet or never ran takes the evidence its HTTP polls keep. Stale
-  observations are never borrowed, nor is one below the route's own last height,
-  which describes another backend. For a fixed request height, a route whose own
-  observation of any age reached the height borrows nothing and stays
-  `:unknown`. The verdict is:
+  observations are never borrowed. For a fixed height, neither is one below the
+  route's own last height, which most likely describes another backend, and for
+  a fixed request height, a route whose own observation of any age reached the
+  height borrows nothing and stays `:unknown`. The verdict is:
 
   - `:against` needs a fresh observation at the qualified reference height
     with a different block hash, or:
@@ -400,20 +400,27 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
       {%{height: observed}, {:request_height, height}} when observed >= height ->
         nil
 
-      {own, _requirement} ->
-        borrow(Map.get(evidence, {instance, sibling(transport)}), own, sibling(transport))
+      {own, requirement} ->
+        borrow(
+          Map.get(evidence, {instance, sibling(transport)}),
+          own,
+          requirement,
+          sibling(transport)
+        )
     end
   end
 
-  # A sibling below the route's own last height reports a different backend's head, not this
-  # route's, so it is not borrowed.
-  defp borrow(%{fresh?: true} = observation, nil, transport), do: {transport, observation}
+  # A moving head is judged by the upstream's shared round lag. A fixed height judges the
+  # borrowed height itself, so a sibling below the route's own last height, most likely another
+  # backend's head, is not borrowed for one.
+  defp borrow(%{fresh?: true, height: height}, %{height: own}, requirement, _transport)
+       when requirement != :at_head and height < own,
+       do: nil
 
-  defp borrow(%{fresh?: true, height: height} = observation, %{height: own}, transport)
-       when height >= own,
-       do: {transport, observation}
+  defp borrow(%{fresh?: true} = observation, _own, _requirement, transport),
+    do: {transport, observation}
 
-  defp borrow(_sibling, _own, _transport), do: nil
+  defp borrow(_stale_or_missing, _own, _requirement, _transport), do: nil
 
   defp sibling(:http), do: :ws
   defp sibling(:ws), do: :http

@@ -82,12 +82,10 @@ when it has none, by its upstream's fresh observation from the other transport.
 So a WebSocket route without a `newHeads` subscription, or one whose feed has
 gone quiet and whose last head has expired, takes the lag its HTTP polls
 measured. Stale evidence is never borrowed: when the other transport's polls
-fail, its evidence expires and the route reads unknown again. Nor is an
-observation below the route's own last height, however old: the lower one most
-likely comes from a different backend and says nothing about this route.
-The round's mark is their highest height; with three or more upstreams, a
-height more than the agreement band above their lower median is an outlier and
-cannot be the mark. A route's lag is the mark less its own height.
+fail, its evidence expires and the route reads unknown again. The round's mark
+is the highest height among its answers; with three or more upstreams, a height
+more than the agreement band above their lower median is an outlier and cannot
+be the mark. A route's lag is the mark less its own height.
 Answers land at different moments, since an HTTP poll may take up to its 3 s
 deadline, so a route that answered before the mark is also credited with the
 whole blocks its block time fits between the two answers. The credit
@@ -154,7 +152,10 @@ that height. A
 fresh route that reports the qualified reference height on a different block
 hash is deferred the same way. At a fixed block, a route whose own observation
 of any age already reached the block borrows nothing from its other transport
-and keeps its unknown verdict, since a block it reported does not disappear.
+and keeps its unknown verdict, since a block it reported does not disappear. Nor
+does a route borrow an observation below its own last height, however old: the
+lower one most likely comes from a different backend and says nothing about the
+blocks this route can serve.
 Deferral never excludes a route, so when every current route fails or lacks the
 method, a lagging route still serves.
 
