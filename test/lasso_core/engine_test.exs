@@ -27,6 +27,7 @@ defmodule LassoCore.EngineTest do
       {190, "0xcc", 1_700_000_190, 1, "d4"}
     ],
     [{100, "0xaa", 1_700_000_100, 1, :unreadable}],
+    [{100, "0xaa", 1_700_000_100, 1, "d1"}, {150, "0xbb", 1_700_000_150, 2, :unreadable}],
     [],
     :unreadable
   ]
@@ -96,13 +97,21 @@ defmodule LassoCore.EngineTest do
         hedge_after_us: :none
       }
 
-      fleet = for route <- 0..(pick([0, 1, 2, 3, 3]) - 1)//1, do: quorum_upstream(route)
+      # Every other walk is dense: both sides answer, checked, from distinct operators, so the
+      # comparison and the proof decide.
+      dense = rem(seed, 2) == 0
+      count = if dense, do: pick([1, 2]), else: pick([0, 1, 2, 3, 3])
+      fleet = for route <- 0..(count - 1)//1, do: quorum_upstream(route, dense)
 
       run =
         EngineSimulation.run(policy, @quorum_deadline, fleet,
           start: {:start, %{log_range: {100, 199}}, %{}, %{}},
-          peer: quorum_peer(),
-          proof: pick([:hang, proof(), proof()]),
+          peer: quorum_peer(dense),
+          proof:
+            if(dense,
+              do: pick([:hang, proof(), proof(), proof()]),
+              else: pick([:hang, proof(), proof()])
+            ),
           abort_at: pick([nil, nil, nil, nil, nil, nil, 3, 120_000, 700_000])
         )
 
@@ -170,7 +179,17 @@ defmodule LassoCore.EngineTest do
     }
   end
 
-  defp quorum_upstream(route) do
+  defp quorum_upstream(route, true) do
+    %{
+      route: route,
+      gate: :open,
+      result: {:ok, route},
+      facts: %{log_check: {:matched, pick(@answers)}, operator: pick(["op-0", "op-1"])},
+      delay: pick([5_000, 20_000, 50_000, 150_000])
+    }
+  end
+
+  defp quorum_upstream(route, false) do
     %{
       route: route,
       gate:
@@ -197,7 +216,17 @@ defmodule LassoCore.EngineTest do
     }
   end
 
-  defp quorum_peer do
+  defp quorum_peer(true) do
+    %{
+      route: :peer,
+      gate: :open,
+      result: {:ok, :peer},
+      facts: %{log_check: {:matched, pick(@answers)}, operator: pick(["op-2", "op-3"])},
+      delay: pick([5_000, 20_000, 50_000, 150_000])
+    }
+  end
+
+  defp quorum_peer(false) do
     %{
       route: :peer,
       gate: pick([:open, :open, :open, {:blocked, {:route, :no_distinct_operator}}]),
@@ -222,6 +251,7 @@ defmodule LassoCore.EngineTest do
       %{log_check: {:matched, pick(@answers)}, operator: pick(@operators)},
       %{log_check: {:matched, pick(@answers)}, operator: pick(@operators)},
       %{log_check: {:partial, pick(@answers)}, operator: pick(@operators)},
+      %{log_check: {:matched, pick(@answers)}},
       %{}
     ])
   end
@@ -281,6 +311,7 @@ defmodule LassoCore.EngineTest do
 
     check_quorum_sends(run, policy, roles, cancels, outcome, context)
     check_quorum_reply(settings, roles, reports, outcome, context)
+    check_quorum_evidence(settings, roles, reports, outcome, context)
     check_no_dispatch_after_abort(before, context)
   end
 
@@ -312,8 +343,8 @@ defmodule LassoCore.EngineTest do
       disputed = match?({:disputed, _}, verdict)
 
       assert match?({:attempt, _}, outcome.reply) or
-               (outcome.reply == {:local, :log_disputed} and disputed and
-                  settings.on_dispute == :error and not settings.observe),
+               (outcome.reply == {:local, :log_disputed} and disputed and not settings.observe and
+                  (settings.on_dispute == :error or verdict == {:disputed, :both_disproven})),
              context
     end
 
@@ -322,6 +353,41 @@ defmodule LassoCore.EngineTest do
     end
 
     if settings.observe, do: refute(outcome.reply == {:attempt, peer}, context)
+  end
+
+  defp check_quorum_evidence(settings, roles, reports, %{log_quorum: verdict} = outcome, context) do
+    answers =
+      for {id, result} <- reports, elem(result, 0) == :ok do
+        facts = if tuple_size(result) == 3, do: elem(result, 2), else: %{}
+        {if(roles[id] == :quorum, do: :peer, else: :lane), facts}
+      end
+      |> Map.new()
+
+    operators = Enum.map(Map.values(answers), &Map.get(&1, :operator))
+
+    # Agreement needs two known, distinct operators.
+    if verdict in [:agreed, :settled] do
+      assert map_size(answers) == 2 and nil not in operators and
+               length(Enum.uniq(operators)) == 2,
+             context
+    end
+
+    # An answer proven wrong is served only under observation.
+    proofs = for {_, {:log_proof, %{lane: lane, peer: peer}}} <- reports, do: {lane, peer}
+
+    with {:attempt, id} <- outcome.reply, [{lane, peer}] <- proofs, false <- settings.observe do
+      refute :contradicted in if(roles[id] == :quorum, do: peer, else: lane), context
+    end
+
+    # Unread blocks alone end in a dispute error only when a proof contradicts an answer.
+    contradicted = Enum.any?(proofs, fn {lane, peer} -> :contradicted in (lane ++ peer) end)
+
+    with %{lane: %{log_check: {:matched, lane}}, peer: %{log_check: {:matched, peer}}} <- answers,
+         {:differ, differences, _} <- LassoCore.LogCompare.compare(lane, peer, {100, 199}),
+         true <- Enum.all?(differences, &(elem(&1, 1) == :unread)),
+         false <- contradicted do
+      refute outcome.reply == {:local, :log_disputed}, context
+    end
   end
 
   defp check_laws(run, policy, context) do

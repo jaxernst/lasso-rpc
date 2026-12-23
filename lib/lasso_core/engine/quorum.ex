@@ -15,11 +15,15 @@ defmodule LassoCore.Engine.Quorum do
   `{:log_proof, [{number, kind}]}` wire spec.
 
   An unavailable comparison is told apart from a confirmed disagreement. The peer may be late,
-  refused before sending, failed, run by the operator that answered the lane, or unreadable;
-  then the lane's answer is served. Only a confirmed disagreement can refuse a valid lane
-  answer, and only when `on_dispute` is `:error`; `:serve_marked` serves the lane's answer
-  with the dispute as its verdict. With `observe: true` the lane's own reply is always served
-  and the verdict is still computed. Waits and proofs end 50 ms before the request deadline.
+  refused before sending, failed, unreadable, or run by an operator that is unknown or the one
+  that answered the lane; then the lane's answer is served. An `:unread` block is no
+  disagreement, since the digest cannot tell whether its rows differ: when the proof is late or
+  inconclusive and every difference is `:unread`, the answer is served with the comparison
+  unavailable. An answer proven wrong is never served outside observation, so two contradicted
+  answers end in an error. Whether an unresolved disagreement returns an error or serves the
+  lane's answer marked is `on_dispute`: `:error` or `:serve_marked`. With `observe: true` the
+  lane's own reply is always served and the verdict is still computed. Waits and proofs end
+  50 ms before the request deadline.
 
   Verdicts: `:agreed`; `:settled` when the proof matched the served side on every differing
   block; `:other_disproven` when the proof contradicted only the other side but did not cover
@@ -135,12 +139,16 @@ defmodule LassoCore.Engine.Quorum do
   def decide(%{peer: {:unavailable, reason}} = quorum, _now_us, _deadline_us),
     do: {quorum, own(quorum, :winner, {:unavailable, reason})}
 
+  # Only answers from two known, distinct operators are compared.
+  def decide(%{lane: {:answer, _, _, lane}, peer: {:answer, _, _, peer}} = quorum, _now, _dl)
+      when lane == :unknown or peer == :unknown,
+      do: {quorum, own(quorum, :winner, {:unavailable, :operator_unknown})}
+
   def decide(
         %{lane: {:answer, _, _, operator}, peer: {:answer, _, _, operator}} = quorum,
         _now_us,
         _deadline_us
-      )
-      when operator != :unknown,
+      ),
       do: {quorum, own(quorum, :winner, {:unavailable, :same_operator})}
 
   def decide(
@@ -167,16 +175,16 @@ defmodule LassoCore.Engine.Quorum do
     until = min(now_us + proof, deadline_us - @margin_us)
 
     if until <= now_us do
-      {quorum, dispute(quorum, :proof_late)}
+      {quorum, dispute(quorum, blocks, :proof_late)}
     else
       chosen = choose(blocks, cut, most)
       {%{quorum | proof: {:pending, chosen, until}}, {:prove, chosen, until}}
     end
   end
 
-  def decide(%{proof: {:pending, _, until}} = quorum, now_us, _deadline_us) do
-    if now_us >= until,
-      do: {quorum, dispute(quorum, :proof_late)},
+  def decide(%{compared: {:differ, blocks, _}, proof: {:pending, _, until}} = quorum, now, _) do
+    if now >= until,
+      do: {quorum, dispute(quorum, blocks, :proof_late)},
       else: {quorum, {:hold, until}}
   end
 
@@ -185,16 +193,17 @@ defmodule LassoCore.Engine.Quorum do
         _,
         _
       ),
-      do: {quorum, judge(quorum, length(chosen) == length(blocks), lane, peer)}
+      do: {quorum, judge(quorum, blocks, length(chosen) == length(blocks), lane, peer)}
 
-  # One contradicted block disproves its side.
-  defp judge(%{peer: {:answer, peer_id, _, _}} = quorum, whole, lane, peer) do
+  # One contradicted block disproves its side, and an answer proven wrong is served only
+  # under observation.
+  defp judge(%{peer: {:answer, peer_id, _, _}} = quorum, blocks, whole, lane, peer) do
     lane_disproven = :lists.member(:contradicted, lane)
     peer_disproven = :lists.member(:contradicted, peer)
 
     cond do
       lane_disproven and peer_disproven ->
-        dispute(quorum, :both_disproven)
+        refuse(quorum, :both_disproven)
 
       peer_disproven ->
         own(quorum, :winner, settled(whole, lane))
@@ -206,7 +215,7 @@ defmodule LassoCore.Engine.Quorum do
         own(quorum, :winner, :settled)
 
       true ->
-        dispute(quorum, :unsettled)
+        dispute(quorum, blocks, :unsettled)
     end
   end
 
@@ -216,11 +225,13 @@ defmodule LassoCore.Engine.Quorum do
   defp matched?(values), do: :lists.all(fn value -> value == :matched end, values)
 
   # The first block of a cut-short side's missing tail goes first: one proven block there
-  # disproves the short side.
+  # disproves the short side. Observed differences go before unread blocks.
   defp choose(blocks, cut, most) do
     first = tail_start(blocks, cut)
     rest = :lists.filter(fn block -> not :lists.member(block, first) end, blocks)
-    :lists.sublist(first ++ rest, most)
+    observed = :lists.filter(fn {_number, kind} -> kind != :unread end, rest)
+    unread = :lists.filter(fn {_number, kind} -> kind == :unread end, rest)
+    :lists.sublist(first ++ observed ++ unread, most)
   end
 
   defp tail_start(_blocks, :none), do: []
@@ -234,10 +245,20 @@ defmodule LassoCore.Engine.Quorum do
     end
   end
 
-  defp dispute(%{settings: %{on_dispute: :error, observe: false}}, reason),
+  # Unread blocks are no disagreement: the digest could not tell whether their rows differ.
+  defp dispute(quorum, blocks, reason) do
+    if :lists.all(fn {_number, kind} -> kind == :unread end, blocks),
+      do: own(quorum, :winner, {:unavailable, :unread}),
+      else: unsettled(quorum, reason)
+  end
+
+  defp unsettled(%{settings: %{on_dispute: :error}} = quorum, reason), do: refuse(quorum, reason)
+  defp unsettled(quorum, reason), do: own(quorum, :winner, {:disputed, reason})
+
+  defp refuse(%{settings: %{observe: false}}, reason),
     do: {:finish, {:local, :log_disputed}, :winner, :log_disputed, {:disputed, reason}}
 
-  defp dispute(quorum, reason), do: own(quorum, :winner, {:disputed, reason})
+  defp refuse(quorum, reason), do: own(quorum, :winner, {:disputed, reason})
 
   defp reply(%{settings: %{observe: true}} = quorum, _reply, cancel, _ending, verdict),
     do: own(quorum, cancel, verdict)
