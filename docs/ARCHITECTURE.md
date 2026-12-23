@@ -755,8 +755,9 @@ hash, its `blockTimestamp`, its row count and a SHA-256 over its rows in order. 
 contributes `logIndex` and `transactionIndex` as integers, `address`, `topics`, `data` and
 `transactionHash` as lower-case hex, and `removed` only when true; other keys and key order are
 left out. For otherwise comparable entries with the same block hash, different timestamps
-count as a content difference when both sides supply one. A timestamp omitted by one side does
-not by itself make the entries differ. Unasked, the pass computes nothing more than before.
+count as a content difference when both sides supply one. A value 1,000 times the other is the
+same time in milliseconds. A timestamp omitted by one side does not by itself make the entries
+differ. Unasked, the pass computes nothing more than before.
 
 `compare/3` takes both lists and the range the request named. Within it, a block is
 `:content` (same hash, other rows), `:fork` (another hash), `{:only, side}`, `:order` (out of
