@@ -240,6 +240,9 @@ chains:
         request_budget:
           requests_per_second: 5
           burst: 5
+        capabilities:
+          limits:
+            history_from: {logs: {age: 750}}
 
       - id: "base_drpc"
         name: "dRPC Base"
