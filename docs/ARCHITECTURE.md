@@ -754,9 +754,8 @@ routing plan captured when the request sends its first logs attempt, so a reload
 changes neither the check nor the level its metadata names.
 `off` is the default, and no bundled profile sets another level. With it off, a logs request
 makes no evidence read, starts no fetch, writes no cache or ETS entry, waits for nothing and
-emits no evidence telemetry; it is served as before, and neither its Outcome nor its client
-metadata carries anything of the check. The filter check on each returned row is separate and
-always runs.
+emits no evidence telemetry; it is served as before, and its Outcome and client metadata omit
+`verify_logs`. The ordinary row filter check still runs, and `log_check` keeps its usual fields.
 
 `Lasso.RPC.LogEvidence` checks a client's `eth_getLogs` answer against block evidence before
 the runner accepts it, through `Lasso.RPC.LogProof`. `LassoCore.LogEvidence` decides coverage and
