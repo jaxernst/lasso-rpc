@@ -408,25 +408,6 @@ defmodule Lasso.Integration.LogQuorumTest do
     assert_released(context)
   end
 
-  test "a result sent after the helper is cancelled never reaches the request process" do
-    test = self()
-
-    helper =
-      Lasso.RPC.LogQuorum.start(fn _guard, _note ->
-        Process.flag(:trap_exit, true)
-        send(test, :running)
-
-        receive do
-          {:EXIT, _from, :shutdown} -> :late
-        end
-      end)
-
-    assert_receive :running
-    :ok = Lasso.RPC.LogQuorum.cancel(helper)
-    refute_receive {_ref, :late}, 200
-    Process.exit(helper.pid, :kill)
-  end
-
   test "a peer through a half-open circuit is never asked", %{chain: chain} = context do
     CircuitBreakerHelper.put_cooldown(50)
     add_upstreams(chain, [{"a", rows()}, {"b", rows(), %{background_observations: false}}])

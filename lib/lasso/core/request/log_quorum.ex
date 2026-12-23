@@ -11,7 +11,7 @@ defmodule Lasso.RPC.LogQuorum do
   without the comparison.
   """
 
-  alias Lasso.Core.Request.{ExecutionScope, RequestOwner}
+  alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Transport.{UpstreamAdmission, UpstreamResponse}
   alias Lasso.RPC.{ChainState, Channel, LogEvidence, ProviderCapacity}
   alias Lasso.RPC.RequestPipeline, as: Shell
@@ -123,7 +123,8 @@ defmodule Lasso.RPC.LogQuorum do
         await(%{state | chosen: channel})
 
       {^ref, result} ->
-        state |> peer(take(state.helper, result)) |> next()
+        Process.demonitor(helper, [:flush])
+        state |> peer(result) |> next()
 
       {:DOWN, ^helper, :process, _pid, _reason} ->
         state |> peer(:lost) |> next()
@@ -154,7 +155,7 @@ defmodule Lasso.RPC.LogQuorum do
     %{state | quorum: Quorum.lane(state.quorum, failed, :none, 0, 0)}
   end
 
-  defp peer(state, {:ok, {:sent, outcome, walk}}) do
+  defp peer(state, {:sent, outcome, walk}) do
     {observed, report, settled} = Shell.settle_attempt(outcome, walk)
     us = round(Ending.latency_ms(observed.ending) * 1_000)
     state = %{state | helper: nil}
@@ -174,7 +175,7 @@ defmodule Lasso.RPC.LogQuorum do
     end
   end
 
-  defp peer(state, {:ok, {:refused, reason}}),
+  defp peer(state, {:refused, reason}),
     do: %{
       state
       | helper: nil,
@@ -305,12 +306,6 @@ defmodule Lasso.RPC.LogQuorum do
           ProviderCapacity.release(lease)
         end
 
-      # A cancelled attempt lets go of its own bytes rather than deliver them.
-      if RequestOwner.shutdown_requested?() do
-        Capacity.release(outcome, :log_quorum_cancelled)
-        exit(:shutdown)
-      end
-
       {:sent, outcome, peer}
     end
   end
@@ -385,81 +380,27 @@ defmodule Lasso.RPC.LogQuorum do
     end
   end
 
-  @doc """
-  Starts `fun` in a monitored, never-linked helper guarded by the calling process. `fun` gets
-  the guard and a function that sends `{:chose, ref, channel}` ahead of the result. The helper
-  sends `{ref, result}` to an alias of the caller and exits once the caller has taken the
-  result's bytes. Once `cancel/1` drops the alias, nothing the helper sends can arrive.
-  """
-  @spec start((ExecutionScope.CallerGuard.t(), (Channel.t() -> :ok) -> term())) :: map()
-  def start(fun) do
+  # Runs `fun` in a monitored, never-linked helper guarded by the watcher, so an answer's bytes
+  # are the watcher's and return when it exits. `fun` gets the guard and a function that sends
+  # `{:chose, ref, channel}` ahead of the result `{ref, result}`.
+  defp start(fun) do
     owner = self()
     ref = make_ref()
-    to = :erlang.alias()
 
     {pid, monitor} =
       spawn_monitor(fn ->
         guard = ExecutionScope.open(ExecutionScope.monitored(self(), owner))
-        note = fn channel -> send(to, {:chose, ref, channel}) && :ok end
-        deliver(fun.(guard, note), owner, to, ref)
+        note = fn channel -> send(owner, {:chose, ref, channel}) && :ok end
+        send(owner, {ref, fun.(guard, note)})
       end)
 
-    %{pid: pid, monitor: monitor, ref: ref, alias: to}
+    %{pid: pid, monitor: monitor, ref: ref}
   end
 
-  # The attempt hands its bytes to the caller; the helper takes them back, so they return if it
-  # is stopped before the caller takes them.
-  defp deliver(result, owner, to, ref) do
-    _ = Capacity.transfer(outcome(result), self())
-    monitor = Process.monitor(owner)
-    send(to, {ref, result})
-
-    receive do
-      {:response_capacity_received, ^ref} -> :ok
-      {:DOWN, ^monitor, :process, ^owner, _reason} -> :ok
-    end
-  end
-
-  # Takes a delivered result's bytes and lets the helper exit; bytes that cannot move read as a
-  # crash.
-  defp take(%{pid: pid, monitor: monitor, ref: ref, alias: to}, result) do
-    :erlang.unalias(to)
-
-    taken =
-      case Capacity.transfer(outcome(result), self()) do
-        :ok ->
-          {:ok, result}
-
-        {:error, _reason} ->
-          Capacity.release(outcome(result), :handoff_failed)
-          :lost
-      end
-
-    send(pid, {:response_capacity_received, ref})
-    Process.demonitor(monitor, [:flush])
-    taken
-  end
-
-  defp outcome({:sent, outcome, _peer}), do: outcome
-  defp outcome(_result), do: nil
-
-  @doc "Stops a helper and drops its result; bytes it still holds return when it exits."
-  @spec cancel(map()) :: :ok
-  def cancel(%{pid: pid, monitor: monitor, ref: ref, alias: to}) do
-    :erlang.unalias(to)
+  defp cancel(%{pid: pid, monitor: monitor}) do
     Process.exit(pid, :shutdown)
     Process.demonitor(monitor, [:flush])
-
-    flush(ref)
-  end
-
-  defp flush(ref) do
-    receive do
-      {^ref, _result} -> flush(ref)
-      {:chose, ^ref, _channel} -> flush(ref)
-    after
-      0 -> :ok
-    end
+    :ok
   end
 
   defp seen(channel, result, us, bytes) do
