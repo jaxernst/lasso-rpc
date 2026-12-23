@@ -32,6 +32,12 @@ profile. Lasso starts its own `Lasso.PubSub`. Use one engine per BEAM node.
 If the host enables durable block publication, call
 `Lasso.BlockPublication.Operator.quiesce_local()` in the host's
 `Application.prep_stop/1` to retire the local serving grants before shutdown.
+A host that writes the journal itself wraps each write in
+`Lasso.BlockPublication.Runtime.announce(key, result)`, or broadcasts the topic and
+message `Runtime.wake/0` returns after it commits, so every runtime installs the change without
+waiting for its next inventory. A runtime that manages no scope reads the
+journal every `reconcile_interval_ms` (default: the 1 s progress tick). Inventories start that
+interval apart, counted from the previous start; one that takes longer is followed at once.
 
 Require `LassoWeb.RPCIngress` in a Phoenix router and call `http_routes()`
 on it to mount HTTP and batch under `/rpc`. Import `Phoenix.Controller.accepts/2`
@@ -1843,6 +1849,15 @@ end
 **Non-retriable**:
 
 - `:invalid_params`, `:invalid_request`, `:parse_error`, `:user_error`, `:client_error`
+
+A JSON-RPC error with code 429 is `:rate_limit` whatever its message, since it
+carries HTTP 429 in the error envelope; a message about some other failure would
+otherwise count a provider's own throttling against its circuit. Explicit
+execution-revert and invalid-argument wording still outranks the code, because the
+caller caused that error. The whole message `request limit reached` is `:rate_limit`
+under any code that is not definitive. It is matched only whole, ignoring case,
+surrounding whitespace and one trailing period, because the same words also end
+block-range and gas-limit refusals.
 
 **No circuit breaker penalty**:
 
