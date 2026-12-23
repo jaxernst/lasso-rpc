@@ -151,6 +151,20 @@ defmodule LassoCore.Head do
   def max_age_ms(:none), do: max_age_ms({:some, @default_block_time_ms})
 
   @doc """
+  Whether a head is over an hour of blocks above every fresh peer head or, with none, above the
+  upstream's own last `{height, observed_at_ms}` credited with the blocks made since.
+  """
+  @spec ahead?(integer(), [integer()], {integer(), integer()} | nil, integer(), pos_integer()) ::
+          boolean()
+  def ahead?(_height, [], nil, _now_ms, _block_time_ms), do: false
+
+  def ahead?(height, [], {own, at_ms}, now_ms, block_time_ms),
+    do: ahead?(height - div(max(now_ms - at_ms, 0), block_time_ms), [own], nil, 0, block_time_ms)
+
+  def ahead?(height, peers, _own, _now_ms, block_time_ms),
+    do: :lists.all(fn peer -> height > peer + div(3_600_000, block_time_ms) end, peers)
+
+  @doc """
   The height selection prefers: a recovered height above the floor, or above nothing when no
   floor is held. A recovered height never changes admission.
   """

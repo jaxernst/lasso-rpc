@@ -33,9 +33,12 @@ defmodule Lasso.BlockSync.Worker do
   alias Lasso.Config.{ConfigStore, MonitoringDefaults, ObservationConfig}
   alias Lasso.Core.Streaming.InstanceEventBus
   alias Lasso.Events.HeadObserved
+  alias Lasso.JSONRPC.Quantity
   alias Lasso.Observations.HeadObservation
-  alias Lasso.Providers.{Catalog, HeadEvidence, ObservationPolicy, RestartCounter}
+  alias Lasso.Providers.{Catalog, ChainIdentity, HeadEvidence, ObservationPolicy}
+  alias Lasso.Providers.{ProbeCoordinator, RestartCounter}
   alias Lasso.RPC.Transport.WebSocket.Connection
+  alias LassoCore.Head
 
   @reconnect_delay_ms 5_000
   @round_rejoin_ms 1_000
@@ -80,6 +83,7 @@ defmodule Lasso.BlockSync.Worker do
     :start_timer_ref,
     :policy_timer_ref,
     :round_ref,
+    :ask,
     ws_retry_count: 0,
     http_reduced: false,
     restart_count_cleared: false
@@ -321,6 +325,8 @@ defmodule Lasso.BlockSync.Worker do
         state
       )
       when instance_id == state.instance_id and state.http_strategy != nil do
+    state = check_head(state, result)
+
     {:ok, new_http_state} =
       HttpStrategy.handle_message(
         {:poll_result, owner_id, owner_pid, result},
@@ -364,6 +370,7 @@ defmodule Lasso.BlockSync.Worker do
         state
       )
       when instance_id == state.instance_id and state.ws_strategy != nil and is_map(payload) do
+    state = check_head(state, Quantity.decode(payload["number"]))
     new_ws_state = WsStrategy.handle_new_head(state.ws_strategy, payload, received_at)
 
     if state.http_reduced and regressed?(state.ws_strategy, new_ws_state),
@@ -481,6 +488,38 @@ defmodule Lasso.BlockSync.Worker do
         state |> poll_due(nil, round_interval_ms) |> elem(1)
     end
   end
+
+  # A head over an hour of blocks ahead asks for an identity probe, paced by the coordinator, and
+  # counts as usual. While asking it is compared with the own head from before the jump; a verdict
+  # from a probe after the first ask ends the asking until the head drops back.
+  defp check_head(state, %{result: result}), do: check_head(state, result)
+
+  defp check_head(state, {:ok, height}) do
+    now = System.system_time(:millisecond)
+    configured = instance_block_time_ms(state.instance_id)
+    {_source, block_time_ms} = HeadEvidence.block_time_ms(state.chain_id, configured)
+    {own, peers} = Map.pop(BlockSyncRegistry.get_all_heights(state.chain_id), state.instance_id)
+
+    fresh =
+      for {_, {peer, at, _, _}} <- peers, now - at <= state.config.evidence_freshness_ms, do: peer
+
+    {since, own} =
+      state.ask || {BlockSyncRegistry.next_sequence(), with({h, at, _, _} <- own, do: {h, at})}
+
+    cond do
+      not Head.ahead?(height, fresh, own, now, block_time_ms) ->
+        %{state | ask: nil}
+
+      since == :answered or ChainIdentity.verdict_since?(state.instance_id, since) ->
+        %{state | ask: {:answered, own}}
+
+      true ->
+        ProbeCoordinator.probe_soon(state.chain_id, state.instance_id)
+        %{state | ask: {since, own}}
+    end
+  end
+
+  defp check_head(state, _no_height), do: state
 
   # A fed head below the last one is measured in a round at once, not at the next tick.
   defp regressed?(%{last_height: previous}, %{last_height: height})

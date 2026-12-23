@@ -100,18 +100,33 @@ HTTP observations do not establish the identity of a separate WebSocket URL.
 A provider that switches to a different chain while Lasso is running is caught
 at its next identity probe: the scheduled one every `chain_identity_interval_ms`
 (30 minutes by default), or sooner if a routed request to it times out and
-schedules one. Until then Lasso keeps routing to it, and its head is compared
-like any other. In a profile with two head-observing upstreams, a taller wrong
-chain sets the mark the other is measured against, so Lasso treats the right
-provider as behind and can send `latest` reads to the wrong chain. With three or
-more, a head more than the agreement band (at most 20 blocks) above their lower
-median cannot set the mark. A rejection stops only the provider's HTTP route and
-HTTP head polls; a WebSocket route and its `newHeads` head carry on. The harm can
-outlast the window: a client that read the wrong chain's higher `latest` may keep
-waiting for that height after the provider is rejected, until the client
-restarts. A shorter `chain_identity_interval_ms` narrows the scheduled window at
-the cost of one `eth_chainId` call per upstream per interval: 48 a day at the
-default, 288 a day at 5 minutes, plus any probes that request timeouts schedule.
+schedules one. A switch to a taller chain is caught sooner. When a provider's
+newest head, from an HTTP poll or `newHeads`, is more than an hour of blocks
+(from `block_time_ms`) above every other provider's fresh head on the chain
+(observed within `monitoring.evidence_freshness_ms`), or, with no other head
+fresh, above its own last head credited with the blocks made since, Lasso asks
+for an identity probe. Nothing else changes: the head counts and the provider
+keeps its place until the probe answers. A wrong chain can set the head until
+the check answers, normally under a second, up to the 5 s probe timeout; if a
+probe the provider's timed-out requests asked for succeeded within the last
+minute, the check waits out that spacing first. A different chain rejects the
+provider as above. A matching chain is not asked again until the provider's head
+drops back within an hour of the comparison. A probe without a verdict (a rate
+limit, an error or a timeout) is asked again at the provider's next head, paced
+by the probe backoff. A provider back from an outage is credited with the blocks
+made meanwhile and asks nothing; a `block_time_ms` far slower than the chain's
+can cost a check after a long gap. A switch to a shorter chain needs no probe:
+the provider reads as lagging and its peers serve the head.
+
+Behind a gateway that balances across backends, the probe can reach a backend on
+the right chain and verify while reads reach one on another chain; Lasso cannot
+tell them apart. A rejection stops only the provider's HTTP route and HTTP head
+polls; a WebSocket route and its `newHeads` head carry on. A client that read
+the wrong chain's higher `latest` before the check may keep waiting for that
+height until the client restarts. A shorter `chain_identity_interval_ms` narrows
+the scheduled window at the cost of one `eth_chainId` call per upstream per
+interval: 48 a day at the default, 288 a day at 5 minutes, plus any probes that
+request timeouts or far-ahead heads ask for.
 
 ### Monitoring
 

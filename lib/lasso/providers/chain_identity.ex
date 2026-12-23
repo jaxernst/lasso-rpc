@@ -76,4 +76,13 @@ defmodule Lasso.Providers.ChainIdentity do
   end
 
   def check(_instance_id, :ws), do: :ok
+
+  @doc "Whether a probe captured after `sequence` recorded an HTTP identity verdict."
+  @spec verdict_since?(String.t(), integer()) :: boolean()
+  def verdict_since?(instance_id, sequence) do
+    match?(
+      [{_, _, seen, _status}] when seen > sequence,
+      :ets.lookup(@table, {:chain_identity, instance_id, :http})
+    )
+  end
 end
