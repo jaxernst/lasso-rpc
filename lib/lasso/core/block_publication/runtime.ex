@@ -57,6 +57,7 @@ defmodule Lasso.BlockPublication.Runtime do
       snapshots: %{},
       timer: nil,
       next_probe: %{},
+      next_join: %{},
       retired: Gate.retired?(),
       urgent: false
     }
@@ -311,6 +312,10 @@ defmodule Lasso.BlockPublication.Runtime do
     end)
   end
 
+  # A node ensures and announces each global scope it has not installed. The
+  # announcement also installs a disabled scope, which inventories omit for a
+  # node that never knew it; once installed, a scope is neither ensured nor
+  # announced again by this boot.
   defp ensure_configured_scopes(state) do
     for profile <- ConfigStore.list_profiles(),
         state.members != [],
@@ -334,7 +339,8 @@ defmodule Lasso.BlockPublication.Runtime do
         %{
           state
           | snapshots: Map.delete(state.snapshots, key),
-            next_probe: Map.delete(state.next_probe, key)
+            next_probe: Map.delete(state.next_probe, key),
+            next_join: Map.delete(state.next_join, key)
         }
       else
         %{state | snapshots: Map.put(state.snapshots, key, publication)}
@@ -365,8 +371,7 @@ defmodule Lasso.BlockPublication.Runtime do
         state
 
       publication["members"][member] == nil ->
-        floor = HeadPolicy.fence_local(key)
-        command(state, key, {:join, member, boot, floor})
+        join(state, key, boot)
 
       publication["members"][member] != boot ->
         state
@@ -477,17 +482,28 @@ defmodule Lasso.BlockPublication.Runtime do
     }
   end
 
-  defp command(state, key, cmd) do
-    case apply_command(state.journal, key, Map.fetch!(state.snapshots, key), cmd) do
-      {:ok, publication} ->
-        install(state, key, publication)
+  # Progress runs on every tick, inventory and announcement, so a join that
+  # fails for any reason but a stale read waits half a tick before its next try.
+  defp join(state, key, boot) do
+    now = System.monotonic_time(:millisecond)
 
-      {:error, :stale_revision} ->
-        send(self(), :publication_changed)
-        state
+    if Map.get(state.next_join, key, now) > now do
+      state
+    else
+      floor = HeadPolicy.fence_local(key)
+      join = {:join, state.member, boot, floor}
 
-      _ ->
-        state
+      case apply_command(state.journal, key, Map.fetch!(state.snapshots, key), join) do
+        {:ok, publication} ->
+          install(state, key, publication)
+
+        {:error, :stale_revision} ->
+          send(self(), :publication_changed)
+          state
+
+        _ ->
+          %{state | next_join: Map.put(state.next_join, key, now + div(state.interval, 2))}
+      end
     end
   end
 
