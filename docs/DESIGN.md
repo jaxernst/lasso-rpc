@@ -46,7 +46,7 @@ An **endpoint** is one logical upstream exposing one or more transport channels 
 
 A profile **attachment** binds an endpoint into a profile with an audience (`:public` or `:private`), declared limits, priority, weight, sharing mode, bounded labels for preference and selection, an optional `spill_when` condition (for example, primary concurrency or lag above a threshold) that keeps a costlier attachment ineligible until it triggers, and a revision number that a credential rotation or withdrawal bumps.
 
-Health, breakers and latency are tracked per channel. Learned capabilities (log span caps, history depth, method refusals) belong to the endpoint, since they describe the node rather than the wire. A transport fault can fall back to another channel on the same endpoint; a quota fault cools every channel that shares the quota scope. Two channels of one endpoint never count as two operators.
+Health, breakers and latency are tracked per channel. Learned capabilities (log span caps, history depth, method refusals) belong to the endpoint, since they describe the node rather than the wire. A transport fault can fall back to another channel on the same endpoint; a quota fault cools every channel that shares the quota scope. When an upstream refuses a credential access to a specific chain, for example because its plan excludes that chain, only channels using that credential with that upstream on that chain enter cooldown. Two channels of one endpoint never count as two operators.
 
 `Fleet.build/1` validates config before it is published:
 
