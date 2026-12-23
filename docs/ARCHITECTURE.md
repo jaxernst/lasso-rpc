@@ -733,8 +733,9 @@ the block's log in its place like any other. `selects?/2` says whether a bound b
 log the filter selects that every answer must return.
 
 The proof judges the answer as clients read it. Decoders differ on a repeated key: JavaScript,
-Go and Python keep its last value, Jason and OTP's `:json` its first, so a row that repeats a key
-leaves the answer unverified as `malformed_answer`, held like any other. Response validation has already refused,
+Go and Python keep its last value, Jason and OTP's `:json` its first. A row that repeats a key is
+judged on the last value: a contradiction is refused, and a match leaves the answer unverified
+as `malformed_answer`, held like any other. Response validation has already refused,
 for every method and whatever `verify_logs` says, a reply whose envelope has another
 spelling of `jsonrpc`, `id`, `result`, `error` or `method`, which Go's case-insensitive decoder
 would read as that member. It is an invalid upstream response, like a repeated member. A row with
@@ -929,8 +930,9 @@ answer. Each side is used whole, so an alternate matching one side at one height
 at the next is not served. With no such instance, one no longer eligible in the request's
 scope, or that side's reads failed or late, the dispute stands. A contradicted alternate is not
 judged on the other side: its own header named the original evidence's block, or its rows
-contradict that block. `LassoCore.LogEvidence.on_dispute/0` holds that choice; `:serve_marked` serves the
-answer unverified as for any other hold. A check that could not finish never becomes this error.
+contradict that block. `LassoCore.LogEvidence.on_dispute/0` holds the choice of the error;
+`:serve_marked` serves the answer unverified as for any other hold. A check that could not
+finish never becomes this error.
 If the caller has gone, the runner releases the answer. Outside a hold, late, failed or unreadable evidence, a crash, or a full
 node leaves the answer's bytes unchanged and unverified. A matched answer skips missing-block
 recovery. Neither the check nor a gap in evidence reports to the answering upstream's breaker.
