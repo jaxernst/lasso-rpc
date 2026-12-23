@@ -30,8 +30,13 @@ defmodule LassoCore.Classify.RetryAfter do
 
   @spent_rest_ms 3_600_000
 
-  @doc "A refusal's stated wait, else an hour when it says the allowance is spent, else nil."
+  @doc """
+  A refusal's stated wait, else an hour when it says the allowance is spent, else nil. A
+  stated wait of zero is no stated wait.
+  """
   @spec refusal_rest(non_neg_integer() | nil, term(), term()) :: non_neg_integer() | nil
+  def refusal_rest(0, status, message), do: refusal_rest(nil, status, message)
+
   def refusal_rest(stated, status, message) do
     if stated || not (Classify.quota_exhausted?(status) or Classify.quota_exhausted?(message)),
       do: stated,
