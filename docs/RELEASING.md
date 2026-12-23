@@ -7,9 +7,10 @@ pass installation checks. A green build alone is not distribution verification.
 ## Prepare and verify the source release
 
 1. Start from a clean checkout; review the changes since the previous release.
-2. Update `mix.exs`, the README version badge, the default image tag in
-   `deployment/compose.release.yml`, and the changelog/version comparison links
-   together. Describe any configuration or storage compatibility changes.
+2. Update `mix.exs`, the default image tag in `deployment/compose.release.yml`,
+   and the changelog/version comparison links together. Describe any
+   configuration or storage compatibility changes. Leave the README's version
+   badge and download links on the previous release; they move after publication.
 3. Review public setup, API, configuration, deployment, and security guidance.
    Keep private operational material, credentials, `.env` files, local data, and
    generated build artifacts out of the commit.
@@ -30,6 +31,24 @@ git push jaxernst refs/tags/vX.Y.Z
 gh release create vX.Y.Z --repo jaxernst/lasso-rpc --verify-tag \
   --title 'Lasso RPC vX.Y.Z' --notes-file release-notes.md
 ```
+
+### Patch releases
+
+A fix for a published release that must not carry everything merged since goes on
+a release branch, for example `release/v0.15.x` for v0.15.1:
+
+1. Cut the branch from the release tag. Workflows run from the files in the pushed
+   or tagged commit, so if that tag predates release-branch support, first
+   cherry-pick the change that added `release/v*.x` to `ci.yml` and the branch
+   check to `scripts/distribution/release.py`. Without it the branch gets no CI and
+   container publication stops at "Resolve source".
+2. Push the fix and the version and changelog commit straight to the branch.
+   Pull request CI runs only against `main`, and only a push run counts. Wait for
+   that run to pass on the exact branch tip, then run the candidate checks on it.
+3. Tag the branch tip and publish as above. If a newer minor version is already
+   published, add `--latest=false` to `gh release create`: the container's
+   `latest` tag follows the release GitHub marks as Latest.
+4. Land the fix on `main` too, by its own pull request.
 
 ## Check the candidate before tagging
 
@@ -85,6 +104,11 @@ resolved download URL, recipe hash, installed image ID, health and per-chain
 responses. A failure after publication requires investigation before announcing
 the release; it does not rewrite an immutable image version.
 
+Once that report passes and the standalone archives are attached, open a PR that
+moves the README's version badge, Quick Start `compose.yml` URL and standalone
+archive links to the new version. Until then they name the previous release, so
+every download a reader copies from `main` exists.
+
 A release containing `publish-container.yml` starts container publication when
 published. To publish an existing source release, or retry explicitly:
 
@@ -98,7 +122,9 @@ gh run list --repo jaxernst/lasso-rpc --workflow publish-container.yml
 The workflow has six stages:
 
 1. **Resolve source:** require a stable published release, a matching application
-   version, and successful main-branch CI at the exact tagged commit.
+   version, and successful CI from a push to `main` at the exact tagged commit. A
+   patch such as v0.15.1 may instead come from `release/v0.15.x`, the one release
+   branch that matches its tag (see [Patch releases](#patch-releases)).
 2. **Build:** native Linux AMD64 and ARM64 runners build the pinned public Git
    source, embedding version/revision labels, BuildKit provenance, and SBOMs.
    Platform images are pushed by digest using the workflow's `GITHUB_TOKEN`.

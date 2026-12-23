@@ -1,0 +1,250 @@
+defmodule Lasso.Harness.FarAheadHeadTest do
+  @moduledoc """
+  A polled head more than an hour of blocks above the upstream's own last polled head, or above
+  every fresh peer head, asks for a chain identity check and counts as usual. A wrong chain stops
+  answering within one head poll plus the check, a right one is checked once while it stays
+  ahead, and a check without a verdict is asked again at the probe backoff's pace. The vectors pin
+  how blocks made since a head are credited.
+  """
+  use ExUnit.Case, async: false
+
+  alias Lasso.Events.HeadObserved
+  alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant, Unique}
+
+  @moduletag :harness
+  @moduletag feature: ["core-routing-18"]
+  @moduletag timeout: 60_000
+
+  # On the 2 s chain an hour is 1,800 blocks; every upstream starts at block 1,000. A switch is
+  # stopped within one head poll plus the check, which may take its whole probe timeout.
+  @height 1_000
+  @taller 60_000_000
+  @other_chain "0x89"
+  @wrong "0xbad"
+  @window_ms 12_000
+  @probe_timeout_ms 5_000
+  @check_ms 1_000 + @probe_timeout_ms
+
+  test "a taller wrong chain stops answering within one poll and the check with one upstream",
+    do: wrong_chain(1)
+
+  test "a taller wrong chain stops answering within one poll and the check with two upstreams",
+    do: wrong_chain(2)
+
+  test "client eth_blockNumber reads do not hide a taller wrong chain from one upstream" do
+    world(1, %{}, fn tenant, [switcher] ->
+      started = now()
+      switch(switcher)
+
+      reads =
+        reads(started, fn ->
+          block_number(tenant)
+          balance(tenant)
+        end)
+
+      wrong_ms = last_ms(reads, @wrong)
+      report("1 upstream read with eth_blockNumber: wrong balances", wrong_ms)
+      assert wrong_ms < @check_ms
+    end)
+  end
+
+  test "two upstreams that switch together are both stopped" do
+    world(2, %{}, fn tenant, fleets ->
+      started = now()
+      Enum.each(fleets, &switch/1)
+      wrong_ms = last_ms(reads(started, fn -> balance(tenant) end), @wrong)
+      report("2 upstreams switching together: wrong balances", wrong_ms)
+
+      assert wrong_ms < @check_ms
+    end)
+  end
+
+  # The default head poll on a 2 s chain is 5 s.
+  test "a taller wrong chain stops answering within one default head poll and the check" do
+    world(2, %{}, [default_poll: true], fn tenant, [switcher, _peer] ->
+      started = now()
+      switch(switcher)
+      wrong_ms = last_ms(reads(started, fn -> balance(tenant) end), @wrong)
+      report("default 5 s head polls on a 2 s chain: wrong balances", wrong_ms)
+      assert wrong_ms < 5_000 + @probe_timeout_ms
+    end)
+  end
+
+  # A tall block served before the check raises the floor, which gives way to a younger head once
+  # its block is older than the 2 s agreement window plus one block time.
+  test "under head_policy local the raised floor gives way within its lifetime of the check" do
+    world(2, %{"head_policy" => "local"}, fn tenant, [switcher, _peer] ->
+      started = now()
+      switch(switcher)
+      reads = reads(started, fn -> block_number(tenant) end)
+      raised_ms = last_ms(reads, &(&1 != hex(@height)))
+      report("head_policy local: block numbers other than the peer's", raised_ms)
+
+      assert raised_ms < @check_ms + 2_000 + 2_000
+      assert block_number(tenant) == hex(@height)
+    end)
+  end
+
+  # Were every poll to ask, the probe backoff would let a probe through every few seconds.
+  test "a right chain far ahead is checked once while it stays ahead, and again after a jump" do
+    world(2, %{}, fn tenant, [switcher, _peer] ->
+      probes = count(switcher, "eth_chainId")
+      Fleet.script(switcher, "eth_blockNumber", [], {:answer, hex(@taller)})
+      await_count(switcher, "eth_chainId", probes + 1, @check_ms)
+      polls = count(switcher, "eth_blockNumber")
+
+      Process.sleep(10_000)
+      assert count(switcher, "eth_blockNumber") >= polls + 8
+      assert count(switcher, "eth_chainId") == probes + 1
+
+      started = now()
+      switch(switcher)
+      Fleet.script(switcher, "eth_blockNumber", [], {:answer, hex(2 * @taller)})
+      wrong_ms = last_ms(reads(started, fn -> balance(tenant) end), @wrong)
+      report("a switch after a verified jump: wrong balances", wrong_ms)
+      assert wrong_ms < @check_ms
+    end)
+  end
+
+  test "a check without a verdict is asked again with one upstream", do: no_verdict(1)
+  test "a check without a verdict is asked again with two upstreams", do: no_verdict(2)
+
+  # With a peer, every read after the last wrong one returns the peer's balance.
+  defp wrong_chain(count) do
+    world(count, %{}, fn tenant, [switcher | peers] ->
+      started = now()
+      switch(switcher)
+      reads = reads(started, fn -> balance(tenant) end)
+      wrong_ms = last_ms(reads, @wrong)
+      report("#{count} upstream(s): wrong balances", wrong_ms)
+
+      assert wrong_ms < @check_ms
+      after_wrong = for {at, answer} <- reads, at > wrong_ms, do: answer
+      if peers != [], do: assert(Enum.all?(after_wrong, &(&1 == "0x2")), inspect(after_wrong))
+      refute balance(tenant) == @wrong
+    end)
+  end
+
+  defp no_verdict(count) do
+    world(count, %{}, fn _tenant, [switcher | _peers] ->
+      probes = count(switcher, "eth_chainId")
+      Fleet.script(switcher, "eth_chainId", [], {:answer, nil})
+      Fleet.script(switcher, "eth_blockNumber", [], {:answer, hex(@taller)})
+      await_count(switcher, "eth_chainId", probes + 2, 2 * @check_ms)
+
+      # The failure backoff spaces the asks at least 2 s apart; a probe every tick would send 20.
+      Process.sleep(4_000)
+      assert count(switcher, "eth_chainId") <= probes + 4
+    end)
+  end
+
+  # The switcher comes first by priority. Each upstream's head is observed before the test runs,
+  # so the switcher has a head of its own to be compared with.
+  defp world(count, chain, opts \\ [], test) do
+    unique = Unique.integer()
+    names = Enum.take(["switcher", "peer"], count)
+    fleets = for name <- names, do: Fleet.start!(self(), "#{name}-#{unique}")
+
+    for {fleet, balance} <- Enum.zip(fleets, ["0x1", "0x2"]),
+        do: Fleet.script(fleet, "eth_getBalance", [], {:answer, balance})
+
+    providers = Map.new(fleets, &{&1.name, %{"background_observations" => true}})
+    polls = if opts[:default_poll], do: %{}, else: %{"http_heads_interval_ms" => 1_000}
+    monitoring = Map.merge(polls, chain["monitoring"] || %{})
+    chain = Map.merge(%{"block_time_ms" => 2_000}, Map.put(chain, "monitoring", monitoring))
+
+    try do
+      tenant = Tenant.open!(fleets, chain: chain, providers: providers)
+      topic = Lasso.Topics.block_sync(tenant.profile, 31_337)
+      :ok = Phoenix.PubSub.subscribe(Lasso.PubSub, topic)
+
+      try do
+        Settle.identified(fleets)
+
+        for %{name: provider} <- fleets,
+            do: assert_receive(%HeadObserved{provider_id: ^provider}, 5_000)
+
+        Settle.await("the switcher serves first", fn ->
+          if balance(tenant) == "0x1", do: {:ok, :first}, else: :waiting
+        end)
+
+        test.(tenant, fleets)
+      after
+        Phoenix.PubSub.unsubscribe(Lasso.PubSub, topic)
+        Tenant.close!(tenant)
+      end
+    after
+      Enum.each(fleets, &Fleet.stop/1)
+    end
+  end
+
+  defp switch(fleet) do
+    Fleet.script(fleet, "eth_chainId", [], {:answer, @other_chain})
+    Fleet.script(fleet, "eth_getBalance", [], {:answer, @wrong})
+    Fleet.script(fleet, "eth_blockNumber", [], {:answer, hex(@taller)})
+
+    Fleet.script(
+      fleet,
+      "eth_getBlockByNumber",
+      [],
+      {:respond, fn _ -> {:answer, block(@taller)} end}
+    )
+  end
+
+  # Reads every 100 ms through the window, returning each answer with how long after `started`
+  # it came back.
+  defp reads(started, read) do
+    Stream.repeatedly(fn ->
+      answer = read.()
+      at = now()
+      Process.sleep(100)
+      {at - started, answer}
+    end)
+    |> Stream.take_while(fn {at, _answer} -> at < @window_ms end)
+    |> Enum.to_list()
+  end
+
+  # How long after the start the last answer that matches came back, or 0 when none did.
+  defp last_ms(reads, matches) when is_function(matches),
+    do:
+      Enum.reduce(reads, 0, fn {at, answer}, last -> if matches.(answer), do: at, else: last end)
+
+  defp last_ms(reads, value), do: last_ms(reads, &(&1 == value))
+
+  defp await_count(fleet, method, at_least, timeout) do
+    Settle.await(
+      "#{method} reaches #{at_least}",
+      fn ->
+        seen = count(fleet, method)
+        if seen >= at_least, do: {:ok, seen}, else: {:waiting, seen}
+      end,
+      timeout
+    )
+  end
+
+  defp report(label, ms),
+    do: IO.puts("#{label} for #{Float.round(ms / 1_000, 1)} s after the switch")
+
+  defp head(height), do: %{"number" => hex(height), "timestamp" => Fleet.block_timestamp()}
+
+  defp block(height),
+    do: Map.put(head(height), "hash", "0x" <> String.duplicate("b", 64))
+
+  defp count(fleet, method),
+    do: Enum.count(Fleet.drain(fleet), &(&1.request["method"] == method))
+
+  defp balance(tenant) do
+    address = "0x" <> String.duplicate("11", 20)
+    result(tenant, "eth_getBalance", [address, "latest"])
+  end
+
+  defp block_number(tenant), do: result(tenant, "eth_blockNumber", [])
+
+  defp result(tenant, method, params) do
+    body = Rpc.call(%{rpc_url: tenant.rpc_url}, method, params).body
+    body["result"] || body["error"]["message"]
+  end
+
+  defp hex(height), do: "0x" <> String.downcase(Integer.to_string(height, 16))
+  defp now, do: System.monotonic_time(:millisecond)
+end

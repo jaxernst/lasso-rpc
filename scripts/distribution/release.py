@@ -17,6 +17,11 @@ def api(path):
     return json.loads(command("gh", "api", path))
 
 
+def release_branch(tag):
+    """The patch branch a tag may be cut from: v0.15.1 comes from release/v0.15.x."""
+    return "release/" + tag.rsplit(".", 1)[0] + ".x"
+
+
 def identity(tag):
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
         raise ValueError("Select a stable release tag such as v0.3.4")
@@ -29,9 +34,10 @@ def identity(tag):
     version = re.search(r'version:\s*"([^"]+)"', base64.b64decode(source["content"]).decode()).group(1)
     if tag != "v" + version:
         raise ValueError("Tag and application version disagree")
+    branches = ("main", release_branch(tag))
     runs = api(f"repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&status=success&per_page=100")["workflow_runs"]
-    if not any(r["head_sha"] == sha and r["event"] == "push" and r["head_branch"] == "main" and r["conclusion"] == "success" for r in runs):
-        raise ValueError("The exact released commit needs a successful main-branch CI run")
+    if not any(r["head_sha"] == sha and r["event"] == "push" and r["head_branch"] in branches and r["conclusion"] == "success" for r in runs):
+        raise ValueError(f"The exact released commit needs a successful CI run from a push to {branches[0]} or {branches[1]}")
     return {"tag": tag, "version": version, "revision": sha, "image": "ghcr.io/" + repo.lower(), "source": "https://github.com/" + repo}
 
 
