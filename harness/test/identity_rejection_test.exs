@@ -234,8 +234,9 @@ defmodule Lasso.Harness.IdentityRejectionTest do
   end
 
   # Two upstreams agree on the head and a third is two blocks behind, so their snapshot qualifies
-  # and names a reference head. A fourth's far-ahead newHeads head makes it ambiguous, and an
-  # old log range then reaches the first upstream, whose declared log history is too short.
+  # and names a reference head. A fourth that moves to a far-ahead head over HTTP polls and
+  # newHeads makes it ambiguous, and an old log range then reaches the first upstream, whose
+  # declared log history is too short. Its HTTP row is still fresh when it is rejected.
   @tag feature: ["core-failover-13"]
   @tag timeout: 120_000
   test "a quarantined upstream's newHeads head no longer votes in the head snapshot" do
@@ -246,10 +247,14 @@ defmodule Lasso.Harness.IdentityRejectionTest do
       for name <- ~w(limited peer behind wrong),
           do: Fleet.start!(self(), "identity-#{name}-#{unique}")
 
-    for {fleet, height} <- [{limited, @current}, {peer, @current}, {behind, @current - 2}],
+    for {fleet, height} <- [
+          {limited, @current},
+          {peer, @current},
+          {behind, @current - 2},
+          {wrong, @current}
+        ],
         do: Fleet.script(fleet, "eth_blockNumber", [], {:answer, hex(height)})
 
-    Fleet.script(wrong, "eth_blockNumber", [], {:status, 503, [], "<html>unavailable</html>"})
     for fleet <- fleets, do: Fleet.script(fleet, "eth_getLogs", [], {:answer, []})
     observing = %{"background_observations" => true}
 
@@ -285,6 +290,7 @@ defmodule Lasso.Harness.IdentityRejectionTest do
           "the qualified snapshot keeps old logs off the limited upstream"
         )
 
+        Fleet.script(wrong, "eth_blockNumber", [], {:answer, hex(@current + 1_000)})
         Fleet.notify(subscription!(wrong), head(@current + 1_000))
         old_logs!(tenant, fleets, limited, "the far-ahead head leaves no reference head")
 
