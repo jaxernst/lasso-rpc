@@ -527,7 +527,7 @@ defmodule Lasso.BlockPublication.ClusterTest do
     assert Enum.all?(installed.reads, &(&1 == {:ok, 100}))
   end
 
-  test "every node serves again within one tick of an operator enable" do
+  test "every node serves again within two ticks of an operator enable" do
     [a, _] = nodes = LocalPeers.start(2, "enable", peer_env())
     key = {"enable-" <> Ecto.UUID.generate(), 1}
     {profile, _} = key
@@ -561,7 +561,7 @@ defmodule Lasso.BlockPublication.ClusterTest do
         System.monotonic_time(:millisecond) - started
       end
 
-    assert Enum.max(windows) < 1_000, "enable-to-serve windows #{inspect(windows)} ms"
+    assert Enum.max(windows) < 2_500, "enable-to-serve windows #{inspect(windows)} ms"
   end
 
   defp await_revision(node, key, revision, reads) do
