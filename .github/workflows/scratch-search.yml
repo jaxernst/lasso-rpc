@@ -23,6 +23,8 @@ jobs:
           - { name: side-search-short-filter, script: side.exs, env: "MODE=search COOLDOWN=short SIDE_FILTER=1" }
           - { name: side-enum, script: side.exs, env: "MODE=enum SIDE_FILTER=0" }
           - { name: side-enum-filter, script: side.exs, env: "MODE=enum SIDE_FILTER=1" }
+          - { name: filter-loss-timelines-default, script: timeline.exs, env: "CD=default SEEDS=702,4376,4664,5064,8224,8899,17447" }
+          - { name: filter-loss-timelines-short, script: timeline.exs, env: "CD=short SEEDS=702,4376,4664,5064,8224,8899,10052,10542,12751,17447" }
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
