@@ -176,7 +176,7 @@ defmodule LassoCore.Budget do
 
   @doc """
   A first replay-safe attempt with a fallback waits at most four times its route's mean
-  latency, and at least #{@first_cut_floor_ms} ms, within its share. An unmeasured route keeps
+  latency, and at least 200 ms, within its share. An unmeasured route keeps
   its share.
   """
   @spec first_cut_ms(t(), pos_integer(), number() | nil, fallback()) :: pos_integer()
