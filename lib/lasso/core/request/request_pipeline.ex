@@ -2563,6 +2563,12 @@ defmodule Lasso.RPC.RequestPipeline do
   defp maybe_exclude_provider_for_method_not_found(rest_channels, _channel, _reason),
     do: rest_channels
 
+  @doc "Puts the provider's WebSocket route last after its HTTP route refused a read for quota."
+  def websocket_last(%CandidateCursor{} = cursor, channel),
+    do: CandidateCursor.websocket_last(cursor, channel.provider_id)
+
+  def websocket_last(channels, _channel), do: channels
+
   defp exclude_provider(%CandidateCursor{} = cursor, channel),
     do: CandidateCursor.exclude_provider(cursor, channel.provider_id)
 

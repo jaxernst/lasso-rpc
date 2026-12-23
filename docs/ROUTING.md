@@ -507,6 +507,8 @@ After tiering, Lasso attempts providers sequentially until success or all provid
 
 **Failure**: Provider is skipped and the next provider in the list is tried. Failures increment circuit breaker counters.
 
+**Send limit**: A read makes up to three sends. A rate-limit or quota refusal does not use up one of them, because the provider did no work; every other failure does. Each provider connection (HTTP or WebSocket) is asked at most once per read, and a read makes at most 16 sends. After a provider refuses a read for rate limit over HTTP, its WebSocket connection is tried after the read's other providers. A rate-limited provider is ordered behind the others, not skipped, so while every provider is rate limited each read still asks each of them once.
+
 **All Exhausted**: Returns HTTP `200 OK` with a standard JSON-RPC error response. The error uses code `-32000`, preserves the client's request ID, and does not expose internal provider-attempt details.
 
 See [API_REFERENCE.md](API_REFERENCE.md#error-responses) for error format details.

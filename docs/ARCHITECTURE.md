@@ -553,9 +553,12 @@ send it reserved. A route or quota refusal moves to the next candidate without s
 attempt or recording an upstream failure; a request refusal (caller gone, deadline or budget)
 ends the request. An empty cursor reports `:no_candidate`. A sent
 attempt whose refusal should not use up a send carries `budget_effect: :exclude` and raises
-the send cap by one, up to 16: a qualifying history refusal on a state, proof, trace or logs
-read, a quota answer to a registered transaction send, or a `-32601` answer to
-`eth_sendRawTransaction`. Logs are included because an old logs read behind three shallow
+the send cap by one, up to 16: a quota answer to a replay-safe read, a qualifying history
+refusal on a state, proof, trace or logs read, a quota answer to a registered transaction
+send, or a `-32601` answer to `eth_sendRawTransaction`. A read's quota refusal did no work
+upstream, so it spends no send; every other failure spends one, and each channel is asked at
+most once. When the refusal came over HTTP, that provider's WebSocket channel moves behind the
+read's other remaining channels, because the same quota usually covers both. Logs are included because an old logs read behind three shallow
 upstreams used to fail at the send cap even when an archive upstream could answer. Block and
 receipt reads stay out until a case shows they need it. For `eth_getLogs`, only a recognized
 execution-client pruned-history error or an exact old-block-window refusal earns an extra send

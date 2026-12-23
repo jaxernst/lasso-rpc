@@ -366,6 +366,20 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
     end
   end
 
+  @doc "Moves a provider's remaining WebSocket route behind every other remaining route."
+  @spec websocket_last(t(), String.t()) :: t()
+  def websocket_last(%__MODULE__{} = cursor, provider_id) do
+    ReplayProbe.operation :websocket_last, cursor, [provider_id] do
+      {last, rest} =
+        Enum.split_with(
+          cursor.descriptors,
+          &({descriptor_provider_id(&1), elem(&1, tuple_size(&1) - 1)} == {provider_id, :ws})
+        )
+
+      %{cursor | descriptors: rest ++ last}
+    end
+  end
+
   @doc "Removes dispatched provider and transport pairs from a freshly built cursor."
   @spec exclude_dispatched_routes(t(), MapSet.t({String.t(), :http | :ws})) :: t()
   def exclude_dispatched_routes(cursor, dispatched) do

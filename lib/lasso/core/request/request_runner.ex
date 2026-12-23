@@ -374,7 +374,7 @@ defmodule Lasso.RPC.RequestRunner do
           state
           | attempts: Map.put(state.attempts, id, attempt),
             fallback: if(attempt.kind == :fallback, do: id),
-            walk: %{walk | source: fallback_source(ordered, refused?), passed_over: []}
+            walk: %{walk | source: next_source(ordered, refused?, observed), passed_over: []}
         }
 
         state = alternate_failed(state, attempt)
@@ -462,14 +462,28 @@ defmodule Lasso.RPC.RequestRunner do
   defp broad_history?("eth_getLogs", _details), do: false
   defp broad_history?(_method, details), do: Classify.constraint_kind(details) == :archival
 
+  defp next_source(%{attempt: %{channel: channel}} = walk, refused?, observed) do
+    if channel.transport == :http and quota_read?(walk.ctx, observed.ending),
+      do: Shell.websocket_last(fallback_source(walk, refused?), channel),
+      else: fallback_source(walk, refused?)
+  end
+
   defp fallback_source(walk, true), do: Shell.history_fallback_source(walk)
   defp fallback_source(walk, false), do: Shell.fallback_source(walk)
 
   defp failure_evidence(state, _observed, true), do: excluded(state)
 
+  # A replay-safe read refused for quota did no work there, so the refusal spends no send.
   defp failure_evidence(%{walk: %{ctx: ctx}} = state, %{ending: ending}, false) do
-    if SignedSend.refused?(ctx, ending), do: excluded(state), else: {state, %{}}
+    if SignedSend.refused?(ctx, ending) or quota_read?(ctx, ending),
+      do: excluded(state),
+      else: {state, %{}}
   end
+
+  defp quota_read?(ctx, Ending.response(error_category: {:some, :quota})),
+    do: RequestContext.execution_safety(ctx) == :replay_safe
+
+  defp quota_read?(_ctx, _ending), do: false
 
   defp excluded(%{walk: %{ctx: %{request: request}}} = state),
     do:

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Rate-limit refusals no longer use up a read's tries.** A read still makes up to three sends, but a provider that refuses it as rate limited (an HTTP 429, or a `-32005` rate-limit error) no longer counts toward them; every other failure still does. So a read may now ask more providers than before when some refuse it as rate limited: with ten providers that all refuse, a read makes ten calls instead of three. Each provider connection is still asked at most once per read, and a read makes at most 16 sends. A rate-limited provider is ordered behind the others but not skipped, so while every provider is rate limited, each read keeps asking each of them once. After a provider refuses a read over HTTP, its WebSocket connection is tried after the read's other providers. When every provider refuses, the error is unchanged. Transaction sends are unchanged.
+
 ## [0.15.0] - 2026-12-23
 
 ### Upgrade notes

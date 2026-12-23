@@ -221,8 +221,7 @@ defmodule Lasso.LogsPrunedRefusalTest do
   ]
 
   @counted [
-    {"a logs range limit", {200, %{code: -32_000, message: "block range too large"}}},
-    {"a rate limit", {200, %{code: -32_005, message: "rate limit exceeded"}}}
+    {"a logs range limit", {200, %{code: -32_000, message: "block range too large"}}}
     | @unrecognised ++ @inexact_pruned ++ @range_with_archive
   ]
 
@@ -245,6 +244,16 @@ defmodule Lasso.LogsPrunedRefusalTest do
       refute_receive {:called, ^archive}, 200
       assert length(response["lasso_meta"]["attempted_channels"]) == 3, inspect(response)
     end
+  end
+
+  test "an old logs read passes three rate-limit refusals to reach the archive", %{chain: chain} do
+    reply = {200, %{code: -32_005, message: "rate limit exceeded"}}
+    refusers = for priority <- 1..3, do: add_upstream(chain, "full-#{priority}", priority, reply)
+    archive = add_upstream(chain, "archive", 4, :serve)
+    await_reference_head(chain)
+
+    assert %{"result" => []} = rpc(chain, "eth_getLogs", @old_logs)
+    assert drain_calls() == refusers ++ [archive]
   end
 
   test "a timeout spends a dispatch, so the read stops at three", %{chain: chain} do
