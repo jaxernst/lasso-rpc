@@ -421,6 +421,42 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert_dispute(get_logs(chain, %{"address" => @wanted}))
   end
 
+  test "an empty answer whose own header names a third block matches neither side", %{
+    chain: chain
+  } do
+    no_logs = %{capabilities: %{unsupported_methods: ["eth_getLogs"]}}
+
+    add_upstreams(chain, [
+      {"b", [], block()},
+      {"a", [], invented(:absent_log), no_logs},
+      {"c", [], invented(:empty_bloom)}
+    ])
+
+    assert_dispute(get_logs(chain, %{"address" => @absent}))
+  end
+
+  test "an empty two-block answer whose headers name one block of each side is not served", %{
+    chain: chain
+  } do
+    [first, second] = pair()
+    [at_first, at_second] = Enum.map(pair(), & &1["header"]["number"])
+    no_logs = %{capabilities: %{unsupported_methods: ["eth_getLogs"]}}
+    forked = %{at_first => invented(:absent_log, first), at_second => fork_of(second)}
+
+    add_upstreams(
+      chain,
+      [
+        {"b", [], {:blocks, pair_blocks()}},
+        {"a", [], {:blocks, forked}, no_logs},
+        {"c", [], {:blocks, %{forked | at_second => second}}}
+      ],
+      pair_head()
+    )
+
+    filter = Map.put(pair_filter(), "address", @absent)
+    assert_dispute(get_logs(chain, filter, nil, false))
+  end
+
   test "a liar's own match is not verified once another upstream's header named another block",
        %{chain: chain} do
     honest = {:then, :counters.new(1, []), :error, block()}
@@ -2272,8 +2308,10 @@ defmodule Lasso.Integration.LogEvidenceTest do
   defp invented(:empty_bloom),
     do: invented(%{"logsBloom" => "0x" <> String.duplicate("00", 256)}, block()["receipts"])
 
-  defp invented(:absent_log) do
-    receipts = block()["receipts"]
+  defp invented(:absent_log), do: invented(:absent_log, block())
+
+  defp invented(:absent_log, base) do
+    receipts = base["receipts"]
     index = Enum.find_index(receipts, &(&1["logs"] != []))
 
     receipts =
@@ -2285,11 +2323,14 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     invented(
       %{"receiptsRoot" => hash_hex(root), "logsBloom" => "0x" <> String.duplicate("ff", 256)},
-      receipts
+      receipts,
+      base
     )
   end
 
-  defp invented(changes, receipts, base \\ block()) do
+  defp invented(changes, receipts), do: invented(changes, receipts, block())
+
+  defp invented(changes, receipts, base) do
     header = Map.merge(base["header"], changes)
     {:ok, encoded, _claim} = LassoCore.LogProof.header(header)
     header = Map.put(header, "hash", hash_hex(ExKeccak.hash_256(encoded)))

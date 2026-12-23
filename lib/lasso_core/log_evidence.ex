@@ -241,6 +241,20 @@ defmodule LassoCore.LogEvidence do
   end
 
   @doc """
+  Whether each hash the alternate's own headers named is the one `evidence` holds at that block,
+  so its answer can be judged on that evidence. Rows need no check here: a row naming another
+  hash never matches the evidence.
+  """
+  @spec names_side?([{selector(), <<_::256>>}], %{optional(selector()) => evidence()}) ::
+          boolean()
+  def names_side?(headers, evidence) do
+    :lists.all(
+      fn {selector, hash} -> evidence_hash(Map.get(evidence, selector)) == hash end,
+      headers
+    )
+  end
+
+  @doc """
   The verdict once each block `to_confirm/5` named was read again: `:same` when the header names
   the evidence's hash, `:other` when it names another and `:none` without a header in time. Only
   every block agreeing refuses the answer; otherwise it is unverified and held while other
