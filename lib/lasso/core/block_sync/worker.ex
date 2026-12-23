@@ -34,7 +34,7 @@ defmodule Lasso.BlockSync.Worker do
   alias Lasso.Core.Streaming.InstanceEventBus
   alias Lasso.Events.HeadObserved
   alias Lasso.Observations.HeadObservation
-  alias Lasso.Providers.{Catalog, HeadEvidence, ObservationPolicy, RestartCounter}
+  alias Lasso.Providers.{Catalog, ChainIdentity, HeadEvidence, ObservationPolicy, RestartCounter}
   alias Lasso.RPC.Transport.WebSocket.Connection
 
   @reconnect_delay_ms 5_000
@@ -489,9 +489,9 @@ defmodule Lasso.BlockSync.Worker do
 
   defp regressed?(_previous, _current), do: false
 
-  defp fed_height(%{http_reduced: true, ws_strategy: %{last_height: height}})
+  defp fed_height(%{http_reduced: true, ws_strategy: %{last_height: height}} = state)
        when is_integer(height),
-       do: height
+       do: if(ChainIdentity.check(state.instance_id, :ws) == :ok, do: height)
 
   defp fed_height(_state), do: nil
 

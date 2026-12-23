@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- When the chain identity check finds a provider on another chain, Lasso now stops that provider's WebSocket reads and `newHeads` head too, not only its HTTP route. Its WebSocket reads go to another provider, or are refused if it is the only one, and a new upstream subscription starts on another provider. This also applies when the provider's separate WebSocket address was on the right chain: refusing is safer than a wrong answer. Both come back after a later check finds the right chain. Live subscriptions already on the provider stay where they are ([#799](https://github.com/jaxernst/lasso-rpc/issues/799)).
+
 ## [0.15.0] - 2026-12-23
 
 ### Upgrade notes
