@@ -289,7 +289,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Template do
     if ProviderHeaders.validate(provider_config) != :ok,
       do: raise(ArgumentError, "invalid provider headers")
 
-    api_key = fetch(Map.get(provider_config, :identity_config, provider_config), :api_key)
+    api_key = fetch(provider_config, :api_key)
     url = fetch(provider_config, :url)
     http_url = fetch(provider_config, :http_url)
     ws_url = fetch(provider_config, :ws_url)

@@ -4,7 +4,6 @@ defmodule Lasso.RPC.Transport.HTTP.FinchDispatchTest do
   alias Lasso.Core.Transport.HTTP.DispatchTracker
   alias Lasso.Core.Transport.AttemptProtocol
   alias Lasso.Core.Transport.UpstreamAdmission
-  alias Lasso.Providers.HeaderValue
   alias Lasso.RPC.PreparedRequest
   alias Lasso.RPC.Transport.HTTP.Client.Finch, as: FinchClient
   alias Lasso.RPC.Transports.HTTP
@@ -100,7 +99,7 @@ defmodule Lasso.RPC.Transport.HTTP.FinchDispatchTest do
     assert template.host == "example.invalid"
     assert template.path == "/rpc"
     assert template.query == "network=mainnet"
-    assert {"x-tenant", "tenant-a"} in HeaderValue.reveal(template.headers)
+    assert {"x-tenant", "tenant-a"} in template.headers
 
     request = %{
       "jsonrpc" => "2.0",
@@ -149,10 +148,7 @@ defmodule Lasso.RPC.Transport.HTTP.FinchDispatchTest do
     assert {:ok, channel} = HTTP.open(provider, provider_id: provider.id)
     assert channel.config === provider
     assert %Finch.Request{} = channel.request_config.lasso_finch_template
-
-    assert {"x-tenant", "tenant-a"} in HeaderValue.reveal(
-             channel.request_config.lasso_finch_template.headers
-           )
+    assert {"x-tenant", "tenant-a"} in channel.request_config.lasso_finch_template.headers
   end
 
   test "connection classification preserves error returns and never changes send certainty" do

@@ -886,8 +886,6 @@ defmodule Lasso.RPC.TransportRegistry do
   @template_provider_keys @template_provider_keys ++
                             Enum.map(@template_provider_keys, &Atom.to_string/1)
 
-  # A provider struct already omits credentials from Inspect; a plain take of it would not.
-  defp template_provider_config(%_{} = config), do: config
   defp template_provider_config(config), do: Map.take(config, @template_provider_keys)
 
   @doc "Returns the configured learning identity for a route without opening its channel."

@@ -13,6 +13,9 @@ defmodule Lasso.RPC.Channel do
   - An opaque learning subject for this configured connection
   - Cached capabilities
   - Health status
+
+  Inspect omits the transport channel and template config, which hold the provider's
+  endpoint, headers and prepared request.
   """
 
   @type t :: %__MODULE__{
@@ -32,6 +35,7 @@ defmodule Lasso.RPC.Channel do
 
   @derive {Jason.Encoder,
            only: [:profile, :chain_id, :provider_id, :route_generation, :transport]}
+  @derive {Inspect, except: [:raw_channel, :template_provider_config]}
   defstruct [
     :profile,
     :chain_id,
