@@ -914,6 +914,22 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
+  @doc "The admitted channel's current mean latency for the request's workload, or nil."
+  def mean_latency_ms(%{channel: channel, ctx: ctx}) do
+    summaries =
+      AttemptProjection.batch_summaries(
+        channel.profile,
+        [channel],
+        ctx.chain_id,
+        origin_workload_key(ctx)
+      )
+
+    case Map.get(summaries, {channel.instance_id, channel.transport}) do
+      %{state: state, mean_latency_ms: mean} when state != :stale and is_number(mean) -> mean
+      _unmeasured -> nil
+    end
+  end
+
   @doc false
   def dispatch_capacity(nil, _walk), do: {:ok, nil}
 

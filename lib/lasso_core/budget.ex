@@ -12,6 +12,7 @@ defmodule LassoCore.Budget do
   """
 
   @minimum_attempt_ms 25
+  @first_cut_floor_ms 200
   @max_candidate_admissions 16
   @max_replay_safe_dispatches 3
 
@@ -172,6 +173,23 @@ defmodule LassoCore.Budget do
       budget
     end
   end
+
+  @doc """
+  A first replay-safe attempt with a fallback waits at most four times its route's mean
+  latency, and at least #{@first_cut_floor_ms} ms, within its share. An unmeasured route keeps
+  its share.
+  """
+  @spec first_cut_ms(t(), pos_integer(), number() | nil, fallback()) :: pos_integer()
+  def first_cut_ms(
+        %{execution_safety: :replay_safe, dispatch_count: 1},
+        timeout_ms,
+        mean_ms,
+        :fallback_available
+      )
+      when is_number(mean_ms) and mean_ms > 0,
+      do: min(timeout_ms, max(@first_cut_floor_ms, trunc(mean_ms * 4) + 1))
+
+  def first_cut_ms(_budget, timeout_ms, _mean_ms, _fallback), do: timeout_ms
 
   @doc "Exclude a definitive refusal from the send budget, retaining dispatch evidence."
   @spec exclude_refused_dispatch(budget) :: budget

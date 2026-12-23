@@ -1,0 +1,27 @@
+# Throwaway: checks a prototype branch. Not for merging.
+name: Scratch prototype check
+
+on:
+  push:
+    branches: [proto/short-first-cutoff]
+
+permissions:
+  contents: read
+
+jobs:
+  static:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          cache: check
+      - run: scripts/check --part static
+  suite:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          cache: test
+      - run: scripts/check --part suite

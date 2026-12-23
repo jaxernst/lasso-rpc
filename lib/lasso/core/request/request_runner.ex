@@ -226,6 +226,7 @@ defmodule Lasso.RPC.RequestRunner do
     with {:ok, {instance, transport}, now, fallback} <- Shell.reservation(walk),
          {:ok, budget, timeout} <-
            Budget.reserve_dispatch(ctx.request.budget, instance, transport, now, fallback),
+         timeout = Budget.first_cut_ms(budget, timeout, Shell.mean_latency_ms(walk), fallback),
          {:ok, lease} <- Shell.dispatch_capacity(state.capacity_adapter, walk) do
       state = request(state, %{ctx.request | budget: budget})
       activate(state, id, binding, Budget.attempt_deadline_us(budget, now, timeout), lease)
