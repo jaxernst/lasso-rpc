@@ -2055,7 +2055,11 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   defp close_recovery(code, _reason) when code in [1002, 1007, 1010], do: :terminal
 
   defp close_recovery(code, reason) when code >= 3000 do
-    if authentication_close?(reason), do: :terminal, else: :reconnect
+    cond do
+      authentication_close?(reason) -> :terminal
+      capacity_close?(reason) -> :rate_limited
+      true -> :reconnect
+    end
   end
 
   defp close_recovery(_code, _reason), do: :reconnect

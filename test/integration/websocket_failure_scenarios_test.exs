@@ -44,7 +44,9 @@ defmodule Lasso.Integration.WebSocketFailureScenarioTest do
         {4003, "Unauthorized auth=abc123", :terminal},
         {1000, "Normal close pass=abc123", :reconnect},
         {1009, "Message too big", :reconnect},
-        {1008, "Too many connections", :rate_limited}
+        {1008, "Too many connections", :rate_limited},
+        {4008, "Too many connections", :rate_limited},
+        {4429, "Rate limit exceeded", :rate_limited}
       ] do
     @tag ws_close_recovery: %{code: code, reason: reason, recovery: recovery}
     @tag timeout: 90_000
