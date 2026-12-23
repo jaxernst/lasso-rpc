@@ -468,8 +468,7 @@ defmodule Lasso.Integration.LogFilterTest do
       "filter_match" => match,
       "completeness" => "unverified",
       "log_contents" => "unverified",
-      "canonicality" => "unverified",
-      "verify_logs" => "off"
+      "canonicality" => "unverified"
     }
   end
 
