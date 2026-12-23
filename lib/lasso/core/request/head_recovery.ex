@@ -53,14 +53,12 @@ defmodule Lasso.RPC.HeadRecovery do
 
     Phoenix.PubSub.subscribe(state.pubsub, @topic)
     Phoenix.PubSub.broadcast_from(state.pubsub, self(), @topic, :repair_local_heads)
-
-    case state.scan do
-      true -> send(self(), :tick)
-      false -> :ok
-    end
-
+    start_scan(state.scan)
     {:ok, state}
   end
+
+  defp start_scan(true), do: send(self(), :tick)
+  defp start_scan(false), do: :ok
 
   @impl true
   def handle_info(:tick, state) do
