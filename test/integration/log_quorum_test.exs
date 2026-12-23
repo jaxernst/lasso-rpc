@@ -276,7 +276,7 @@ defmodule Lasso.Integration.LogQuorumTest do
     assert Jason.decode!(body)["result"] == rows()
     assert elapsed_us < 1_500_000
 
-    assert {%{wait_us: wait}, %{reason: :peer_late, peer: %{provider: nil, result: :cut}}} =
+    assert {%{wait_us: wait}, %{reason: :peer_late, peer: %{provider: "b", result: :cut}}} =
              report()
 
     assert wait > 400_000
@@ -298,6 +298,7 @@ defmodule Lasso.Integration.LogQuorumTest do
     Enum.each(helpers(), &Process.exit(&1, :kill))
 
     assert Jason.decode!(Task.await(task))["result"] == rows()
+    assert {_, %{peer: %{provider: "b", result: :lost}}} = report()
     assert_released(context, :killed)
   end
 
@@ -330,7 +331,7 @@ defmodule Lasso.Integration.LogQuorumTest do
     Lasso.RPC.Response.Capacity.release(error, :served)
     Process.sleep(300)
     IO.inspect(UpstreamAdmission.stats(), label: "LATER")
-    assert {_, %{verdict: :none, peer: %{result: :cut}}} = report()
+    assert {_, %{verdict: :none, peer: %{provider: "b", result: :cut}}} = report()
     assert_released(context, 2)
   end
 
@@ -355,7 +356,7 @@ defmodule Lasso.Integration.LogQuorumTest do
     test = self()
 
     helper =
-      Lasso.RPC.LogQuorum.start(fn _guard ->
+      Lasso.RPC.LogQuorum.start(fn _guard, _note ->
         Process.flag(:trap_exit, true)
         send(test, :running)
 

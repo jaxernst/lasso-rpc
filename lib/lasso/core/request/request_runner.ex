@@ -1055,7 +1055,7 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp quorum_commands([{:dispatch, id, :evidence, :none, wire, _until} | rest], next, state) do
     {:log_proof, _blocks} = wire
-    helper = LogQuorum.start(fn _guard -> {:log_proof, %{lane: [], peer: []}} end)
+    helper = LogQuorum.start(fn _guard, _note -> {:log_proof, %{lane: [], peer: []}} end)
     quorum_commands(rest, next, put_in(state.quorum.proof, Map.put(helper, :id, id)))
   end
 
@@ -1069,7 +1069,7 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp cancel_side(%{quorum: %{peer: %{id: id} = peer} = quorum} = state, id) do
     :ok = LogQuorum.cancel(peer.helper)
-    seen = LogQuorum.seen(nil, :cut, now_us() - peer.sent_at, nil)
+    seen = LogQuorum.seen(peer[:channel], :cut, now_us() - peer.sent_at, nil)
     %{state | quorum: %{quorum | peer: nil, seen: seen}}
   end
 
@@ -1097,6 +1097,7 @@ defmodule Lasso.RPC.RequestRunner do
     caller = ExecutionScope.caller_monitor(walk.guard) || make_ref()
 
     receive do
+      {:chose, ^peer_ref, channel} -> await(put_in(state.quorum.peer[:channel], channel))
       {^peer_ref, outcome} -> peer_result(state, LogQuorum.take(quorum.peer.helper, outcome))
       {:DOWN, ^peer_monitor, :process, _pid, _reason} -> peer_result(state, :lost)
       {^proof_ref, result} -> proof_result(state, result)
@@ -1132,7 +1133,12 @@ defmodule Lasso.RPC.RequestRunner do
 
       :lost ->
         event = {:failure, :none, :internal_error, :terminal, %{}}
-        quorum = %{quorum | seen: LogQuorum.seen(nil, :lost, now_us() - peer.sent_at, nil)}
+
+        quorum = %{
+          quorum
+          | seen: LogQuorum.seen(peer[:channel], :lost, now_us() - peer.sent_at, nil)
+        }
+
         step(%{state | quorum: quorum}, {:result, peer.id, event})
     end
   end

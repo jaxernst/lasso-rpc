@@ -101,15 +101,17 @@ defmodule Lasso.RPC.LogQuorum do
   Starts the peer beside the lane's first send. Its helper takes the next candidate
   `Quorum.eligible?/2` admits that the lane would not demote for this method, through a closed
   circuit, its own send budget and provider capacity, and holds that capacity only for its send.
-  It reports `{:sent, outcome, walk}` or `{:refused, reason}`.
+  It notes the channel it chose as soon as it has one, and reports `{:sent, outcome, walk}` or
+  `{:refused, reason}`.
   """
   @spec open(map(), module() | nil) :: map()
-  def open(walk, adapter), do: start(fn guard -> send_peer(walk, adapter, guard) end)
+  def open(walk, adapter), do: start(&send_peer(walk, adapter, &1, &2))
 
-  defp send_peer(%{channel: lane, rest: rest} = walk, adapter, guard) do
+  defp send_peer(%{channel: lane, rest: rest} = walk, adapter, guard, note) do
     with :ok <- check(UpstreamAdmission.half_free?(), :node_busy),
          :ok <- check(lane.transport == :http, :lane_websocket),
          {:ok, channel, peer_rest} <- pick(rest, walk.ctx, candidate(lane), @peer_tries),
+         :ok <- note.(channel),
          peer = %{walk | channel: channel, source: peer_rest, rest: peer_rest, passed_over: []},
          {:ok, peer} <- admit(peer),
          {:ok, peer, deadline} <- reserve(peer),
@@ -204,11 +206,12 @@ defmodule Lasso.RPC.LogQuorum do
   end
 
   @doc """
-  Starts `fun` in a monitored, never-linked helper guarded by the request process. It sends
-  `{ref, result}` to an alias of the request process and exits once that process has taken the
-  result's bytes. Once `cancel/1` drops the alias, nothing the helper sends can arrive.
+  Starts `fun` in a monitored, never-linked helper guarded by the request process. `fun` gets
+  the guard and a function that sends `{:chose, ref, channel}` ahead of the result. The helper
+  sends `{ref, result}` to an alias of the request process and exits once that process has
+  taken the result's bytes. Once `cancel/1` drops the alias, nothing the helper sends can arrive.
   """
-  @spec start((ExecutionScope.CallerGuard.t() -> term())) :: map()
+  @spec start((ExecutionScope.CallerGuard.t(), (Channel.t() -> :ok) -> term())) :: map()
   def start(fun) do
     owner = self()
     ref = make_ref()
@@ -217,7 +220,8 @@ defmodule Lasso.RPC.LogQuorum do
     {pid, monitor} =
       spawn_monitor(fn ->
         guard = ExecutionScope.open(ExecutionScope.monitored(self(), owner))
-        deliver(fun.(guard), owner, to, ref)
+        note = fn channel -> send(to, {:chose, ref, channel}) && :ok end
+        deliver(fun.(guard, note), owner, to, ref)
       end)
 
     %{pid: pid, monitor: monitor, ref: ref, alias: to}
@@ -266,8 +270,13 @@ defmodule Lasso.RPC.LogQuorum do
     Process.exit(pid, :shutdown)
     Process.demonitor(monitor, [:flush])
 
+    flush(ref)
+  end
+
+  defp flush(ref) do
     receive do
-      {^ref, _result} -> :ok
+      {^ref, _result} -> flush(ref)
+      {:chose, ^ref, _channel} -> flush(ref)
     after
       0 -> :ok
     end
@@ -285,7 +294,7 @@ defmodule Lasso.RPC.LogQuorum do
 
   @doc """
   What the runner keeps about the peer once it ends: answered, failed, cut or lost, with its own
-  time. A peer cut or lost before it reported names no provider.
+  time. A peer stopped before it chose a channel names no provider.
   """
   @spec seen(Channel.t() | nil, term(), non_neg_integer(), map() | nil) :: map()
   def seen(channel, result, us, attempt) do
