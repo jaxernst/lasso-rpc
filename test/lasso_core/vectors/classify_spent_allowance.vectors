@@ -12,3 +12,19 @@
 {baseline,[-32000,<<"execution reverted: daily quota exceeded">>,
            <<"execution reverted: daily quota exceeded">>,nil,200],
           {ok,{execution_revert,message_pattern,unknown}}}.
+%% A limit per second or per minute is never spent, unless the wording also names a day, a
+%% month or a plan, or the reply is HTTP 402.
+{'quota_exhausted?',[<<"Your account has exceeded its API credits per second limit">>],{ok,false}}.
+{'quota_exhausted?',[<<"Credits quota per minute exceeded">>],{ok,false}}.
+{'quota_exhausted?',[<<"exceeded 50 credits/second quota">>],{ok,false}}.
+{'quota_exhausted?',[<<"daily credits exhausted, limit of 100 per second">>],{ok,true}}.
+{'quota_exhausted?',[<<"Exceeded your plan's credits per second">>],{ok,true}}.
+{'quota_exhausted?',[402],{ok,true}}.
+{'quota_exhausted?',[<<"Monthly capacity limit exceeded. Visit the provider dashboard to upgrade your scaling policy.">>],{ok,true}}.
+{'quota_exhausted?',[<<"You have reached the free tier monthly limit, please upgrade your plan">>],{ok,true}}.
+{'quota_exhausted?',[<<"API credits exhausted, please top up your balance">>],{ok,true}}.
+{'quota_exhausted?',[<<"Monthly request quota exceeded. Upgrade your plan to continue.">>],{ok,true}}.
+{'quota_exhausted?',[<<"daily request count exceeded, request rate limited">>],{ok,true}}.
+{'quota_exhausted?',[<<"You've reached the usage limit for your current plan.">>],{ok,true}}.
+{'quota_exhausted?',[<<"project ID request rate exceeded">>],{ok,false}}.
+{'quota_exhausted?',[<<"You reached Public endpoint rate limit, please upgrade to paid plan">>],{ok,false}}.
