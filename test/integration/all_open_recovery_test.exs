@@ -7,6 +7,7 @@ defmodule Lasso.AllOpenRecoveryTest do
   use ExUnit.Case, async: false
 
   alias Lasso.Providers
+  alias Lasso.Providers.Catalog
   alias Lasso.Test.CircuitBreakerHelper
   alias Lasso.Testing.ChainHelper
 
@@ -18,19 +19,21 @@ defmodule Lasso.AllOpenRecoveryTest do
       {:ok, bytes, conn} = read_body(conn)
       body = Jason.decode!(bytes)
       name = opts[:name]
+      method = body["method"]
       now = System.monotonic_time(:millisecond)
-      Agent.update(opts[:hits], &[{name, body["method"], now} | &1])
+      Agent.update(opts[:hits], &[{name, method, now} | &1])
 
       case Agent.get(opts[:modes], &Map.fetch!(&1, name)) do
         :ok ->
-          result =
-            case body["method"] do
-              "eth_chainId" -> "0x" <> Integer.to_string(opts[:chain], 16)
-              "eth_blockNumber" -> "0x3"
-              _ -> name
-            end
+          answer(conn, body, opts)
 
-          send_resp(conn, 200, Jason.encode!(%{jsonrpc: "2.0", id: body["id"], result: result}))
+        {:slow_reads, _ms} when method in ["eth_chainId", "eth_blockNumber"] ->
+          Process.sleep(5_000)
+          send_resp(conn, 503, "unavailable")
+
+        {:slow_reads, ms} ->
+          Process.sleep(ms)
+          answer(conn, body, opts)
 
         :down ->
           send_resp(conn, 503, "unavailable")
@@ -44,6 +47,17 @@ defmodule Lasso.AllOpenRecoveryTest do
           |> put_resp_header("retry-after", Integer.to_string(seconds))
           |> send_resp(429, "slow down")
       end
+    end
+
+    defp answer(conn, body, opts) do
+      result =
+        case body["method"] do
+          "eth_chainId" -> "0x" <> Integer.to_string(opts[:chain], 16)
+          "eth_blockNumber" -> "0x3"
+          _ -> opts[:name]
+        end
+
+      send_resp(conn, 200, Jason.encode!(%{jsonrpc: "2.0", id: body["id"], result: result}))
     end
   end
 
@@ -146,7 +160,7 @@ defmodule Lasso.AllOpenRecoveryTest do
     for _ <- 1..5, do: assert(%{"result" => _} = rpc(ctx.chain))
   end
 
-  test "with every provider hanging, about one caller per cooldown waits on each", ctx do
+  test "with every provider hanging, at most one caller at a time waits on each", ctx do
     put_method_timeout("web3_clientVersion", 400)
     assert %{"result" => "a"} = rpc(ctx.chain)
     set_modes(ctx, a: :down, b: :down)
@@ -169,15 +183,25 @@ defmodule Lasso.AllOpenRecoveryTest do
 
     calls = Task.await_many(tasks, 5_000)
 
-    refute Enum.any?(calls, fn {_ms, response} -> Map.has_key?(response, "result") end)
+    refute Enum.any?(calls, fn {_started, _ms, response} -> Map.has_key?(response, "result") end)
 
-    # A half-open attempt that times out reopens its circuit, so each provider holds at most
-    # one caller for its 240 ms attempt per one-second cooldown and every other caller is
-    # answered at once. Leaving those timeouts neutral would hold a caller on each provider
-    # for nearly the whole window, one after another.
-    {waited, answered} = Enum.split_with(calls, fn {ms, _response} -> ms >= 150 end)
-    assert length(waited) <= 2 * (div(window_ms, 1_000) + 1)
-    assert Enum.all?(answered, fn {_ms, response} -> Map.has_key?(response, "error") end)
+    # A half-open attempt that times out gives the lease back without reopening the circuit, so
+    # the next caller takes it at once. Each provider's lease holds one waiting caller at a time,
+    # and every other caller is answered at once.
+    {waited, answered} = Enum.split_with(calls, fn {_started, ms, _response} -> ms >= 150 end)
+    assert waited != []
+
+    assert Enum.all?(answered, fn {_started, _ms, response} ->
+             Map.has_key?(response, "error")
+           end)
+
+    for {started, ms, _response} <- waited do
+      midpoint = started + div(ms, 2)
+
+      assert Enum.count(waited, fn {other, other_ms, _} ->
+               other <= midpoint and midpoint < other + other_ms
+             end) <= 2
+    end
   end
 
   @tag cooldown_ms: 200
@@ -214,6 +238,73 @@ defmodule Lasso.AllOpenRecoveryTest do
     assert served_by_a - started < 3_500
   end
 
+  test "half-open short-budget timeouts leave the circuit for the next success", ctx do
+    put_method_timeout("web3_clientVersion", 150)
+    id = "recovery-#{ctx.chain}-a"
+    assert %{"result" => "a"} = rpc(ctx.chain, "net_version", id)
+    watch_circuit(Catalog.lookup_instance_id("public", ctx.chain, id))
+    set_modes(ctx, a: :down)
+
+    assert Enum.find_value(1..15, fn _ ->
+             rpc(ctx.chain, "net_version", id)
+
+             receive do
+               {:circuit, :open, %{reason: :failure_threshold_exceeded}} -> true
+             after
+               50 -> nil
+             end
+           end)
+
+    # The provider recovers but answers reads in 400 ms, too slow for a 150 ms budget and in
+    # time for a 1 s one. It holds identity and head requests, so no probe or poll answers
+    # during the window. Short-budget reads arrive without pause, and each takes the half-open
+    # trial as soon as the last one gives it back.
+    set_modes(ctx, a: {:slow_reads, 400})
+    assert_receive {:circuit, :proactive_recovery, _}, 1_500
+    drain_circuit_events()
+    window_start = now()
+
+    responses =
+      Stream.repeatedly(fn -> rpc(ctx.chain, "web3_clientVersion", id) end)
+      |> Enum.take_while(fn _ -> now() - window_start < 1_500 end)
+
+    assert Enum.count(responses, &timeout?/1) >= 5
+    assert length(hit_times(ctx, "a", window_start, "web3_clientVersion")) >= 5
+    refute_receive {:circuit, _event, _metadata}, 200
+
+    # The first success from any caller closes the circuit.
+    assert %{"result" => "a"} = rpc(ctx.chain, "net_version", id)
+    assert_receive {:circuit, :close, %{from_state: :half_open, reason: :recovered}}, 1_000
+  end
+
+  defp watch_circuit(instance_id) do
+    handler = {__MODULE__, make_ref()}
+    events = [:open, :close, :half_open, :proactive_recovery, :failure]
+
+    :ok =
+      :telemetry.attach_many(
+        handler,
+        Enum.map(events, &[:lasso, :circuit_breaker, &1]),
+        fn [:lasso, :circuit_breaker, event], _measurements, metadata, pid ->
+          if metadata.instance_id == instance_id and metadata.transport == :http,
+            do: send(pid, {:circuit, event, metadata})
+        end,
+        self()
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+  end
+
+  defp drain_circuit_events do
+    receive do
+      {:circuit, _event, _metadata} -> drain_circuit_events()
+    after
+      0 -> :ok
+    end
+  end
+
+  defp timeout?(response), do: match?(%{"error" => %{"code" => -32_007}}, response)
+
   defp refused?(%{"error" => %{"message" => message}}),
     do: String.contains?(message, "All circuits open")
 
@@ -235,10 +326,12 @@ defmodule Lasso.AllOpenRecoveryTest do
     Agent.update(ctx.modes, &Map.merge(&1, modes))
   end
 
-  defp hit_times(ctx, name, since) do
+  defp hit_times(ctx, name, since, method \\ nil) do
     ctx.hits
     |> Agent.get(& &1)
-    |> Enum.filter(fn {hit, _method, at} -> hit == name and at >= since end)
+    |> Enum.filter(fn {hit, sent, at} ->
+      hit == name and at >= since and method in [nil, sent]
+    end)
     |> Enum.map(&elem(&1, 2))
     |> Enum.sort()
   end
@@ -248,7 +341,7 @@ defmodule Lasso.AllOpenRecoveryTest do
   defp timed_rpc(chain) do
     started = now()
     response = rpc(chain)
-    {now() - started, response}
+    {started, now() - started, response}
   end
 
   defp put_method_timeout(method, timeout_ms) do
@@ -262,15 +355,16 @@ defmodule Lasso.AllOpenRecoveryTest do
     end)
   end
 
-  defp rpc(chain) do
+  defp rpc(chain, method \\ "web3_clientVersion", provider \\ nil) do
     port = LassoWeb.Endpoint.config(:http)[:port]
-    url = "http://127.0.0.1:#{port}/rpc/profile/public/priority/#{chain}"
+    route = if provider, do: "provider/#{provider}", else: "priority"
+    url = "http://127.0.0.1:#{port}/rpc/profile/public/#{route}/#{chain}"
 
     body =
       Jason.encode!(%{
         jsonrpc: "2.0",
         id: System.unique_integer([:positive]),
-        method: "web3_clientVersion",
+        method: method,
         params: []
       })
 
