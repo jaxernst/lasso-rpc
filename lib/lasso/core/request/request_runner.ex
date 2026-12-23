@@ -427,16 +427,16 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   # A logs answer is judged against its block evidence before the request accepts it. A matched
-  # answer needs no missing-block recovery; a contradicted one fails over. An answer whose own header did not confirm the evidence's
-  # block, that names other transaction hashes, or with a row the proof cannot read, is held while
-  # the request's other candidates are tried. It gives way to an alternate that matches the
-  # evidence or holds every log it has, or that was not checked. When two upstreams disagree, only
-  # evidence the alternate did not supply itself can show it complete. An answer with rows past
-  # the last receipt is held the same way, and gives way only to an alternate that matches the
-  # same blocks, whoever supplied their evidence, since it is bound to their hashes; an alternate
-  # with such rows too ends the search, and the original is served. During a missing-block
-  # recovery, an alternate that contradicts the evidence, or is missing the same logs, gives way
-  # to the held original.
+  # answer needs no missing-block recovery; a contradicted one fails over. An answer whose own
+  # header did not confirm the evidence's block, that names other transaction hashes, or with a
+  # row the proof cannot read, is held while the request's other candidates are tried. It gives
+  # way to an alternate that matches the evidence or holds every log it has, or that was not
+  # checked. When two upstreams disagree, only evidence the alternate did not supply itself can
+  # show it complete. An answer with rows past the last receipt is held the same way, and gives
+  # way only to an alternate that matches the same blocks, whoever supplied their evidence,
+  # since it is bound to their hashes; an alternate with such rows too ends the search, and the
+  # original is served. During a missing-block recovery, an alternate that contradicts the
+  # evidence, or is missing the same logs, gives way to the held original.
   defp verify_logs(
          %{evidence: plan, walk: %{ctx: %{method: "eth_getLogs"}} = walk} = state,
          report
