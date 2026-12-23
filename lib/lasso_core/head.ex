@@ -157,11 +157,11 @@ defmodule LassoCore.Head do
   @doc """
   Whether a head asks for a chain identity check, and the upstream's next `identity`. A head asks
   when it is more than an hour of blocks above the upstream's last head, credited with the blocks
-  made since that head was first seen, or, until a check answers, above every fresh peer head.
-  While asking, the last head stays the one from before the jump and each far head asks again,
-  until a verdict from a probe captured after the first ask (`verdict_sequence` is the latest
-  verdict's sequence, 0 for none). An answered upstream is compared with its peers again once a
-  head is no higher than one of theirs.
+  made since that head was first seen, while it is above every fresh peer head, or, until a check
+  answers, more than an hour above every fresh peer head. While asking, the last head stays the
+  one from before the jump and each far head asks again, until a verdict from a probe captured
+  after the first ask (`verdict_sequence` is the latest verdict's sequence, 0 for none). An
+  answered upstream is compared with its peers again once a head is no higher than one of theirs.
   """
   @spec identity_check(
           integer(),
@@ -177,7 +177,8 @@ defmodule LassoCore.Head do
     seen = if match?({^height, _}, last), do: last, else: {height, now_ms}
 
     above_last? =
-      match?({h, at} when height - div(max(now_ms - at, 0), block_ms) > h + hour, last)
+      not :lists.any(&(height <= &1), peers) and
+        match?({h, at} when height - div(max(now_ms - at, 0), block_ms) > h + hour, last)
 
     above_peers? = peers != [] and :lists.all(fn peer -> height > peer + hour end, peers)
 

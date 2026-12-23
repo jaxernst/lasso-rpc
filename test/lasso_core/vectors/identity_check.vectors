@@ -14,11 +14,16 @@
 {identity_check,[60000000,0,[20000000,59999800],{nil,clear},0,1,12000],{ok,{quiet,{{60000000,0},clear}}}}.
 %% A wrong chain that climbs in small steps is measured against its peers, not its last step.
 {identity_check,[1600,0,[1290],{{1590,0},clear},0,1,12000],{ok,{ask,{{1590,0},{asking,1}}}}}.
-%% More than an hour above the upstream's own last head asks whatever the peers say, so two
-%% upstreams that switch together do not hide each other.
+%% More than an hour above the upstream's own last head asks while the head is above every
+%% fresh peer, so the higher of two upstreams that switch together asks.
 {identity_check,[1301,0,[],{{1000,0},clear},0,1,12000],{ok,{ask,{{1000,0},{asking,1}}}}}.
 {identity_check,[1300,0,[],{{1000,0},clear},0,1,12000],{ok,{quiet,{{1300,0},clear}}}}.
-{identity_check,[60000000,1000,[60000000],{{1000,0},clear},0,1,12000],{ok,{ask,{{1000,0},{asking,1}}}}}.
+{identity_check,[60000001,1000,[60000000],{{1000,0},clear},0,1,12000],{ok,{ask,{{1000,0},{asking,1}}}}}.
+%% A head at or below a fresh peer asks nothing for its own jump: a node catching up to its
+%% peers over several polls, or the lower of two upstreams that switch together.
+{identity_check,[60000000,1000,[60000000],{{1000,0},clear},0,1,12000],{ok,{quiet,{{60000000,1000},clear}}}}.
+{identity_check,[3400,7201000,[3400],{{2000,7200000},clear},0,1,12000],{ok,{quiet,{{3400,7201000},clear}}}}.
+{identity_check,[3000,7201000,[3400],{{2000,7200000},clear},0,1,12000],{ok,{quiet,{{3000,7201000},clear}}}}.
 %% While asking, the last head stays the one from before the jump and each far head asks again
 %% under the first ask's sequence.
 {identity_check,[60000000,2000,[],{{1000,0},{asking,1}},0,2,12000],{ok,{ask,{{1000,0},{asking,1}}}}}.
@@ -37,7 +42,7 @@
 %% It is compared with its peers again once a head is no higher than one of theirs.
 {identity_check,[1000,5000,[1000],{{60000005,4000},answered},0,5,12000],{ok,{quiet,{{1000,5000},clear}}}}.
 %% The last head keeps when it was first seen, so blocks made while an upstream is stuck are
-%% credited: a 2 h halt that catches up asks nothing.
+%% credited: a 2 h halt that catches up in one poll asks nothing.
 {identity_check,[1000,7200000,[],{{1000,0},clear},0,1,12000],{ok,{quiet,{{1000,0},clear}}}}.
 {identity_check,[1600,7200000,[],{{1000,0},clear},0,1,12000],{ok,{quiet,{{1600,7200000},clear}}}}.
 %% Back from a 3 h outage with every peer down: the blocks made meanwhile are credited.

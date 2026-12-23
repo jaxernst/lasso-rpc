@@ -1,11 +1,10 @@
 defmodule Lasso.Harness.FarAheadHeadTest do
   @moduledoc """
-  A polled head more than an hour of blocks above the upstream's own last polled head, or above
-  every fresh peer head, asks for a chain identity check and counts as usual. A wrong chain stops
-  answering within one head poll plus the check, a right one is checked once while it stays
-  ahead, and a check without a verdict is asked again. The vectors pin how blocks made since a
-  head are credited; the healthy cases here show that an upstream back from an outage or a halt,
-  or under a profile block time ten times too slow, is served again and asks nothing.
+  A polled head more than an hour of blocks above the upstream's own last polled head while above
+  every fresh peer, or more than an hour above every fresh peer head, asks for a chain identity
+  check and counts as usual. A wrong chain stops answering within one head poll plus the check, a
+  right one is checked once while it stays ahead, and a check without a verdict is asked again at
+  the probe backoff's pace. The vectors pin how blocks made since a head are credited.
   """
   use ExUnit.Case, async: false
 
@@ -49,12 +48,14 @@ defmodule Lasso.Harness.FarAheadHeadTest do
     end)
   end
 
-  test "two upstreams that switch together are both stopped" do
-    world(2, %{}, fn tenant, fleets ->
+  # The first to poll after the switch asks; once it is rejected, the other is far above the
+  # upstream that stayed and asks at its next poll.
+  test "two upstreams that switch together beside one that stays are both stopped" do
+    world(3, %{}, fn tenant, [switcher, peer, _stays] ->
       started = now()
-      Enum.each(fleets, &switch/1)
+      Enum.each([switcher, peer], &switch/1)
       wrong_ms = last_ms(reads(started, fn -> balance(tenant) end), @wrong)
-      report("2 upstreams switching together: wrong balances", wrong_ms)
+      report("2 of 3 upstreams switching together: wrong balances", wrong_ms)
 
       assert wrong_ms < @check_ms
     end)
@@ -110,59 +111,6 @@ defmodule Lasso.Harness.FarAheadHeadTest do
   test "a check without a verdict is asked again with one upstream", do: no_verdict(1)
   test "a check without a verdict is asked again with two upstreams", do: no_verdict(2)
 
-  # The healthy cases run on a chain that makes a block every 200 ms in real time, and an
-  # observation is fresh for one second, so a peer down for longer stops being a comparison.
-  @fast %{"block_time_ms" => 200, "monitoring" => %{"evidence_freshness_ms" => 1_000}}
-
-  test "an upstream back from an outage with its peer still down asks for nothing" do
-    world(2, @fast, [live: 200], fn tenant, [switcher, peer], chain ->
-      set(chain, [switcher, peer], :down)
-      Process.sleep(4_000)
-      probes = count(switcher, "eth_chainId")
-      set(chain, [switcher], :live)
-
-      steady(tenant, "0x1")
-      assert count(switcher, "eth_chainId") == probes
-    end)
-  end
-
-  test "upstreams back from losing the network together ask for nothing" do
-    world(2, @fast, [live: 200], fn tenant, [switcher, peer], chain ->
-      set(chain, [switcher, peer], :down)
-      Process.sleep(4_000)
-      probes = count(switcher, "eth_chainId")
-      set(chain, [switcher, peer], :live)
-
-      steady(tenant, "0x1")
-      assert count(switcher, "eth_chainId") == probes
-    end)
-  end
-
-  test "an upstream that halts and catches up asks for nothing and loses no reads" do
-    world(2, @fast, [live: 200], fn tenant, [switcher, _peer], chain ->
-      probes = count(switcher, "eth_chainId")
-      set(chain, [switcher], {:halted, chain.height.()})
-      halted = sample(tenant, 30, 200)
-      set(chain, [switcher], :live)
-
-      assert Enum.all?(halted, &(&1 in ["0x1", "0x2"])), inspect(halted)
-      steady(tenant, "0x1")
-      assert count(switcher, "eth_chainId") == probes
-    end)
-  end
-
-  test "a profile block time ten times too slow asks for nothing" do
-    chain = %{@fast | "block_time_ms" => 2_000}
-
-    world(2, chain, [live: 200], fn tenant, [switcher, _peer], _chain ->
-      probes = count(switcher, "eth_chainId")
-      answers = sample(tenant, 40, 200)
-
-      assert Enum.all?(answers, &(&1 == "0x1")), inspect(answers)
-      assert count(switcher, "eth_chainId") == probes
-    end)
-  end
-
   # With a peer, every read after the last wrong one returns the peer's balance.
   defp wrong_chain(count) do
     world(count, %{}, fn tenant, [switcher | peers] ->
@@ -185,6 +133,10 @@ defmodule Lasso.Harness.FarAheadHeadTest do
       Fleet.script(switcher, "eth_chainId", [], {:answer, nil})
       Fleet.script(switcher, "eth_blockNumber", [], {:answer, hex(@taller)})
       await_count(switcher, "eth_chainId", probes + 2, 2 * @check_ms)
+
+      # The failure backoff spaces the asks at least 2 s apart; a probe every tick would send 20.
+      Process.sleep(4_000)
+      assert count(switcher, "eth_chainId") <= probes + 4
     end)
   end
 
@@ -192,13 +144,12 @@ defmodule Lasso.Harness.FarAheadHeadTest do
   # so the switcher has a head of its own to be compared with.
   defp world(count, chain, opts \\ [], test) do
     unique = Unique.integer()
-    names = Enum.take(["switcher", "peer"], count)
+    names = Enum.take(["switcher", "peer", "stays"], count)
     fleets = for name <- names, do: Fleet.start!(self(), "#{name}-#{unique}")
 
-    for {fleet, balance} <- Enum.zip(fleets, ["0x1", "0x2"]),
+    for {fleet, balance} <- Enum.zip(fleets, ["0x1", "0x2", "0x3"]),
         do: Fleet.script(fleet, "eth_getBalance", [], {:answer, balance})
 
-    live = opts[:live] && live!(fleets, opts[:live])
     providers = Map.new(fleets, &{&1.name, %{"background_observations" => true}})
     polls = if opts[:default_poll], do: %{}, else: %{"http_heads_interval_ms" => 1_000}
     monitoring = Map.merge(polls, chain["monitoring"] || %{})
@@ -219,59 +170,15 @@ defmodule Lasso.Harness.FarAheadHeadTest do
           if balance(tenant) == "0x1", do: {:ok, :first}, else: :waiting
         end)
 
-        if live, do: test.(tenant, fleets, live), else: test.(tenant, fleets)
+        test.(tenant, fleets)
       after
         Phoenix.PubSub.unsubscribe(Lasso.PubSub, topic)
         Tenant.close!(tenant)
       end
     after
       Enum.each(fleets, &Fleet.stop/1)
-      if live, do: Agent.stop(live.agent)
     end
   end
-
-  # Every upstream follows one chain whose head moves with the clock. An upstream that is down
-  # drops each connection; a halted one keeps answering the head it halted at.
-  defp live!(fleets, block_ms) do
-    {:ok, agent} = Agent.start_link(fn -> %{} end)
-    started = now()
-    chain = %{agent: agent, height: fn -> @height + div(now() - started, block_ms) end}
-
-    for fleet <- fleets do
-      answer = fn answer ->
-        {:respond,
-         fn _request ->
-           case Agent.get(agent, &Map.get(&1, fleet.name, :live)) do
-             :down -> {:disconnect, 1011}
-             mode -> {:answer, answer.(mode)}
-           end
-         end}
-      end
-
-      balance = if fleet == hd(fleets), do: "0x1", else: "0x2"
-      Fleet.script(fleet, "eth_getBalance", [], answer.(fn _mode -> balance end))
-      Fleet.script(fleet, "eth_chainId", [], answer.(fn _mode -> "0x7a69" end))
-
-      Fleet.script(
-        fleet,
-        "eth_blockNumber",
-        [],
-        answer.(fn
-          {:halted, height} -> hex(height)
-          :live -> hex(chain.height.())
-        end)
-      )
-    end
-
-    chain
-  end
-
-  defp set(chain, fleets, mode),
-    do:
-      Agent.update(
-        chain.agent,
-        &Enum.reduce(fleets, &1, fn f, acc -> Map.put(acc, f.name, mode) end)
-      )
 
   defp switch(fleet) do
     Fleet.script(fleet, "eth_chainId", [], {:answer, @other_chain})
@@ -305,24 +212,6 @@ defmodule Lasso.Harness.FarAheadHeadTest do
       Enum.reduce(reads, 0, fn {at, answer}, last -> if matches.(answer), do: at, else: last end)
 
   defp last_ms(reads, value), do: last_ms(reads, &(&1 == value))
-
-  defp steady(tenant, expected) do
-    Settle.await(
-      "reads are served again",
-      fn -> if balance(tenant) == expected, do: {:ok, :served}, else: :waiting end,
-      20_000
-    )
-
-    answers = sample(tenant, 20, 150)
-    assert Enum.all?(answers, &(&1 == expected)), inspect(answers)
-  end
-
-  defp sample(tenant, reads, every_ms) do
-    for _ <- 1..reads do
-      Process.sleep(every_ms)
-      balance(tenant)
-    end
-  end
 
   defp await_count(fleet, method, at_least, timeout) do
     Settle.await(

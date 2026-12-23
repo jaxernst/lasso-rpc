@@ -809,21 +809,24 @@ A Worker checks each HTTP head it polls before handing it on
 (`LassoCore.Head.identity_check/7`), against its own last polled head, kept with
 when it was first seen so that a head a client read reports never stands in for
 it. A head more than an hour of blocks above that head, credited with the blocks
-made since, or above every other upstream's fresh head whose identity is not
-rejected, asks the probe coordinator for an identity probe without its due
-spacing, and still counts as usual. Each far head asks again, paced by the
-coordinator's backoff, until a verdict from a probe captured after the first
+made since, while it is above every other upstream's fresh head whose identity
+is not rejected, or more than an hour above all of those heads, asks the probe
+coordinator for an identity probe without its due spacing, and still counts as
+usual. Each far head asks again, paced by the coordinator's backoff, until a verdict from a probe captured after the first
 ask; meanwhile the last head stays the one from before the jump. An answered
 upstream is not compared with its peers again until one of its heads is no
 higher than a peer's, but a further jump above its own last head asks again. A
 rejection blocks HTTP dispatch as any identity probe's does. Without the check,
 a provider that switches to a taller chain sets the round's mark until its next
 scheduled identity probe (30 minutes apart by default) and makes healthy peers
-look behind. Asking at once cuts that to one head poll plus the probe's answer,
-and leaving the head and the provider's place untouched means a right chain that
-is merely ahead loses nothing while it waits. Comparing with the upstream's own
-last head as well as its peers keeps two providers that switch together from
-hiding each other.
+look behind. Asking at once cuts that to one HTTP head poll plus the probe's
+answer, and leaving the head and the provider's place untouched means a right
+chain that is merely ahead loses nothing while it waits. Comparing with the
+upstream's own last head catches a switch that its peers' heads would not show,
+and skipping that comparison at or below a fresh peer keeps a node that catches
+up over several polls from asking at each one; two providers that switch to the
+same chain together then hide the second one's jump until a peer more than an
+hour below shows it.
 
 **BlockSync.Registry** (`Lasso.BlockSync.Registry`)
 

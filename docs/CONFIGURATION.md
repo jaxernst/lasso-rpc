@@ -105,41 +105,65 @@ HTTP head it polls from a provider with the provider's last polled head, credite
 with the blocks the chain made (from `block_time_ms`) since that head was first
 seen, and with every other provider's fresh head on the chain (observed within
 `monitoring.evidence_freshness_ms`) whose identity is not rejected. A head more
-than an hour of blocks above the first, or above all of the second, asks for an
-identity probe at once, without the spacing that follows a due probe. Heads that
-client reads report never stand in for the provider's last polled head. Nothing
-else changes: the head counts and the provider keeps its place until the probe
-answers. A switch is stopped within one head poll plus the check: the next poll
+than an hour of blocks above the first while above every fresh peer head, or
+more than an hour above all of the second, asks for an identity probe at once,
+without the spacing that follows a due probe. Heads that client reads report
+never stand in for the provider's last polled head. Nothing else changes: the
+head counts and the provider keeps its place until the probe answers.
+
+A switch is stopped within one HTTP head poll plus the check. The next poll
 comes within `http_heads_interval_ms` (by default `max(2 × block_time_ms, 5 s)`),
-and the check normally answers in under a second, up to the 5 s probe timeout.
+or, while the provider's `newHeads` evidence is fresh, within
+`http_backup_interval_ms` (three times the normal interval when unset, and a
+minute on chains created with current defaults). With
+`http_backup_interval_ms: 0` and fresh `newHeads` evidence there is no early
+check, only the scheduled one. The check
+normally answers in under a second, up to the 5 s probe timeout, and still waits
+for the probe coordinator's 2 s floor between probes of a provider, its failure
+backoff and any rate-limit cooldown.
 
 A different chain rejects the provider as above. A matching chain is not asked
 about its peers again until one of its heads is no higher than a peer's; a
 further jump of more than an hour above its own last head asks again. A probe
 without a verdict (a rate limit, an error or a timeout) is asked again at the
 provider's next far head, paced by the probe backoff. A provider back from an
-outage, or catching up after a halt, is credited with the blocks made meanwhile
-and asks nothing; a `block_time_ms` far slower than the chain's can cost a check
-after a long gap. A switch to a shorter chain needs no probe: the provider reads
-as lagging and its peers serve the head. With `chain_identity_interval_ms: 0`
-scheduled probes stop, but a far head still asks.
+outage is credited with the blocks made meanwhile, and a head at or below a
+fresh peer's asks nothing for its own jump. A switch to a shorter chain needs no
+probe: the provider reads as lagging and its peers serve the head. With
+`chain_identity_interval_ms: 0` scheduled probes stop, but a far head still asks.
 
-Limits: only HTTP polls are checked; a `newHeads` head does not trigger the
-check. A rejection stops only the provider's HTTP route and HTTP head polls, so a
-provider whose WebSocket route serves reads, or whose `newHeads` head feeds head
-rounds, keeps doing so on the wrong chain (#799).
-Under `head_policy: local`, a tall block served before the check raises the
-profile's floor; after the rejection it gives way to a younger head once its
-block is older than the agreement window (2 s) plus one block time. After a
-rejection, the healthy providers' lags measured against the tall head stay until
-they go stale, which reorders reads but refuses none. Behind a gateway that
-balances across backends, the probe can reach a backend on the right chain and
-verify while reads reach one on another chain; Lasso cannot tell them apart. A
-client that read the wrong chain's higher `latest` before the check may keep
-waiting for that height until the client restarts. A shorter
-`chain_identity_interval_ms` narrows the scheduled window at the cost of one
-`eth_chainId` call per upstream per interval: 48 a day at the default, 288 a day
-at 5 minutes, plus any probes that request timeouts or far heads ask for.
+Limits:
+
+- Only HTTP polls are checked; a `newHeads` head does not trigger the check. A
+  rejection stops only the provider's HTTP route and HTTP head polls, so a
+  provider known to be on the wrong chain keeps serving reads over its WebSocket
+  route, and its `newHeads` head keeps feeding head rounds (#799).
+- Two providers that switch to the same taller chain together hide each other's
+  own jump. The first to poll asks; once it is rejected, the other asks only if
+  another provider's fresh head is more than an hour below it, so with no such
+  provider it waits for its scheduled probe.
+- A right chain can be checked again and again: a provider catching up over
+  several polls with no fresh peer at or above it asks at each far step; a chain
+  much faster than its `block_time_ms`, polled every minute while `newHeads` is
+  fresh, asks every other poll; and a provider whose head flaps to `0x0` and back
+  is compared with its peers again at each return.
+- A far-ahead provider whose `eth_chainId` keeps failing is probed about every
+  30 s, and each failure counts toward its health, so it reads as unhealthy
+  after about a minute.
+- Under `head_policy: local`, a tall block served before the check raises the
+  profile's floor; after the rejection it gives way to a younger head once its
+  block is older than the agreement window (2 s) plus one block time.
+- After a rejection, the healthy providers' lags measured against the tall head
+  stay until they go stale, which reorders reads but refuses none.
+- Behind a gateway that balances across backends, the probe can reach a backend
+  on the right chain and verify while reads reach one on another chain; Lasso
+  cannot tell them apart.
+- A client that read the wrong chain's higher `latest` before the check may keep
+  waiting for that height until the client restarts.
+
+A shorter `chain_identity_interval_ms` narrows the scheduled window at the cost
+of one `eth_chainId` call per upstream per interval: 48 a day at the default, 288
+a day at 5 minutes, plus any probes that request timeouts or far heads ask for.
 
 ### Monitoring
 
