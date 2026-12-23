@@ -323,6 +323,7 @@ defmodule LassoCore.LogEvidenceTest do
     refute LogEvidence.names_side?([{selector, <<1::256>>}], evidence)
     refute LogEvidence.names_side?([{selector, hash}, {next, <<1::256>>}], evidence)
     refute LogEvidence.names_side?([{selector, hash}], %{selector => {:unverified, :late}})
+    refute LogEvidence.names_side?([{selector, nil}], %{selector => {:unverified, :late}})
   end
 
   test "held/2 refuses only a known disagreement, and only under :error" do
