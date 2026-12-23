@@ -251,7 +251,8 @@ defmodule Lasso.RPC.LogEvidence do
   header, unless a header from a third upstream names another hash in time. `facts.own_source` names,
   per side, the blocks whose evidence came from that side's own upstream, `facts.missing` the
   blocks that side's own upstream answered with no block, so has not reached, and
-  `facts.reached` those it answered with a header. A failed read is in neither. A by-number block
+  `facts.reached` those it answered with a header, `facts.forked` among them those whose header
+  named another block. A failed read is in none. A by-number block
   whose evidence came from a liar's sibling can leave that liar `:matched` when the other
   side's header fails; that changes the label of a settled answer, never the answer served.
   Without `verify_logs: full` every block is `:unproven` and nothing is read.
@@ -342,7 +343,7 @@ defmodule Lasso.RPC.LogEvidence do
   defp unproven(blocks) do
     verdicts = for _block <- blocks, do: :unproven
     none = %{lane: [], peer: []}
-    facts = %{own_source: none, missing: none, reached: none}
+    facts = %{own_source: none, missing: none, reached: none, forked: none}
     {:log_proof, %{lane: verdicts, peer: verdicts, facts: facts}}
   end
 
@@ -421,7 +422,8 @@ defmodule Lasso.RPC.LogEvidence do
 
     missing = own_reads(verdicts, outcomes, [:absent])
     reached = own_reads(verdicts, outcomes, [:same, :other])
-    {confirmed, %{missing: missing, reached: reached}}
+    forked = own_reads(verdicts, outcomes, [:other])
+    {confirmed, %{missing: missing, reached: reached, forked: forked}}
   end
 
   # Per side, the blocks whose own header read had one of `outcomes`.

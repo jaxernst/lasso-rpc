@@ -62,7 +62,9 @@ defmodule LassoCore.Engine.Quorum do
           observe: boolean()
         }
   @type answer :: {:answer, pos_integer(), LogCompare.blocks(), term(), integer() | :unknown}
-  @type failed :: {:failed, %{reply: term(), cancel: atom(), ending: term(), sent: boolean()}}
+  @type failed ::
+          {:failed,
+           %{reply: term(), cancel: atom(), ending: term(), sent: boolean(), terminal: boolean()}}
   @type peer :: :pending | answer() | {:failed, pos_integer()} | {:unavailable, term()}
   @type action ::
           :hold
@@ -157,12 +159,21 @@ defmodule LassoCore.Engine.Quorum do
 
   def proven(%{proof: {:pending, blocks, _}} = quorum, _result) do
     unproven = :lists.map(fn _block -> :unproven end, blocks)
-    %{quorum | proof: {:done, blocks, unproven, unproven, %{a: {[], []}, b: {[], []}}}}
+    %{quorum | proof: {:done, blocks, unproven, unproven, %{a: no_facts(), b: no_facts()}}}
   end
 
-  # The blocks a side's own provider answered with no header, and those it answered with one.
+  # Per side, the blocks its own provider answered with no header (`missing`), with a header
+  # (`reached`) or with a header naming another block (`forked`), and those whose evidence came
+  # from that provider (`own`).
   defp side_facts(facts, side),
-    do: {numbers(facts, :missing, side), numbers(facts, :reached, side)}
+    do: %{
+      missing: numbers(facts, :missing, side),
+      reached: numbers(facts, :reached, side),
+      forked: numbers(facts, :forked, side),
+      own: numbers(facts, :own_source, side)
+    }
+
+  defp no_facts, do: %{missing: [], reached: [], forked: [], own: []}
 
   defp numbers(facts, key, side) do
     case facts do
@@ -201,6 +212,9 @@ defmodule LassoCore.Engine.Quorum do
   def decide(%{lane: :open} = quorum, _now_us, _deadline_us), do: {quorum, :hold}
 
   def decide(%{lane: {:failed, %{cancel: cancel}}, settings: %{observe: true}} = quorum, _, _),
+    do: {quorum, own(quorum, cancel, {:unavailable, :lane_failed})}
+
+  def decide(%{lane: {:failed, %{terminal: true, cancel: cancel}}} = quorum, _now_us, _dl),
     do: {quorum, own(quorum, cancel, {:unavailable, :lane_failed})}
 
   def decide(%{lane: {:failed, lane}, peer: peer} = quorum, now_us, deadline_us) do
@@ -340,10 +354,39 @@ defmodule LassoCore.Engine.Quorum do
         lag(quorum, short, from, if(short == :a, do: peer, else: lane), chosen)
 
       {false, false, :none} ->
-        if whole and matched?(lane) and matched?(peer) and unread?(blocks),
-          do: own(quorum, :winner, :settled),
-          else: dispute(quorum, blocks, :unsettled)
+        cond do
+          whole and matched?(lane) and matched?(peer) and unread?(blocks) ->
+            own(quorum, :winner, :settled)
+
+          whole and third?(quorum, blocks, :a) ->
+            own(quorum, :winner, {:settled, :header_unread})
+
+          whole and third?(quorum, blocks, :b) ->
+            served_peer(quorum, {:settled, :header_unread})
+
+          true ->
+            dispute(quorum, blocks, :unsettled)
+        end
     end
+  end
+
+  # A side the proof matched on every differing block, each by evidence from a third instance,
+  # where the other side was matched on none, names no other block in its rows and its own
+  # header read named no other block: the other side's header did not arrive to contradict it.
+  defp third?(%{proof: {:done, chosen, lane, peer, sides}}, blocks, side) do
+    {served, other} = if side == :a, do: {lane, peer}, else: {peer, lane}
+    %{own: own_a} = Map.fetch!(sides, :a)
+    %{own: own_b} = Map.fetch!(sides, :b)
+    %{forked: forked} = Map.fetch!(sides, other(side))
+
+    matched?(served) and not :lists.member(:matched, other) and
+      :lists.all(
+        fn {number, kind} ->
+          kind != :fork and kind != :unread and not :lists.member(number, own_a) and
+            not :lists.member(number, own_b) and not :lists.member(number, forked)
+        end,
+        chosen
+      ) and length(chosen) == length(blocks)
   end
 
   # The longer answer, once the shorter is disproven: settled when the proof matched it on every
@@ -388,10 +431,10 @@ defmodule LassoCore.Engine.Quorum do
         _none -> :unknown
       end
 
-    {absent, reached} =
+    %{missing: absent, reached: reached} =
       case proof do
         {:done, _, _, _, sides} -> Map.fetch!(sides, side)
-        _not_done -> {[], []}
+        _not_done -> no_facts()
       end
 
     not :lists.member(from, reached) and

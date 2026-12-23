@@ -1152,8 +1152,8 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp cancel(_cancel, state), do: state
 
-  # Every accepted answer the reply does not name is let go once, and so is the peer's error
-  # bytes unless the reply is that error.
+  # Every accepted answer the reply does not name is let go once, and so are the error bytes of
+  # every attempt, lane or peer, whose error is not the reply.
   defp release_unserved(%{attempts: attempts, walk: walk, quorum: quorum} = state, reply) do
     served =
       case reply do
@@ -1168,9 +1168,9 @@ defmodule Lasso.RPC.RequestRunner do
       Shell.effect({:release_answer, :qualified, :log_quorum_unserved}, %{walk | attempt: attempt})
     end
 
-    with id when id != served <- peer_id(quorum.peer),
-         %{error: %{}, outcome: outcome} <- Map.get(attempts, id),
-         do: Capacity.release(outcome, :log_quorum_unserved)
+    for {id, %{error: %{}, outcome: outcome}} <- attempts,
+        id != served,
+        do: Capacity.release(outcome, :log_quorum_unserved)
 
     state
   end

@@ -195,6 +195,42 @@ defmodule Lasso.Integration.LogQuorumFullTest do
 
   # A side whose only difference is a missing tail is behind, not in dispute, when its own
   # provider lacks the first missing block.
+  # A side matched on every differing block by a third instance's evidence is served when the
+  # other side's own header read does not arrive in time.
+  describe "a proof whose other side's header is late" do
+    for {name, lane, peer, served} <- [
+          {"settles the lane", :logs, :empty, "a"},
+          {"settles the peer", :empty, :logs, "b"}
+        ] do
+      test name, %{chain: chain} = context do
+        block = block()
+
+        side = fn
+          :logs, _late -> {block["logs"], fixture(block)}
+          :empty, late -> {[], Map.put(fixture(block), :evidence_ms, late)}
+        end
+
+        {lane_logs, lane_up} = side.(unquote(lane), 2_000)
+        {peer_logs, peer_up} = side.(unquote(peer), 2_000)
+
+        add_upstreams(chain, [
+          {"a", lane_logs, lane_up},
+          {"b", peer_logs, peer_up},
+          {"c", block["logs"], fixture(block)}
+        ])
+
+        assert %{"result" => result, "lasso_meta" => meta} = meta(chain, block_filter())
+        assert result == block["logs"]
+        assert meta["selected_provider"]["id"] == unquote(served)
+
+        assert %{"status" => "settled", "reason" => "header_unread"} =
+                 meta["log_check"]["comparison"]
+
+        assert_released(context, :any)
+      end
+    end
+  end
+
   describe "a side that is only behind" do
     test "is not an error when the short side's head is below the missing tail",
          %{chain: chain} = context do
@@ -544,6 +580,29 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert %{"status" => "not_compared", "reason" => "lane_failed"} =
                meta["log_check"]["comparison"]
 
+      assert_released(context)
+    end
+
+    test "that answers invalid params returns that error at once and cancels the peer",
+         %{chain: chain} = context do
+      quiet = %{background_observations: false}
+      add_upstreams(chain, [{"a", logs(:invalid_params), quiet}, {"b", logs(:late), quiet}])
+
+      {elapsed_us, reply} = :timer.tc(fn -> meta(chain) end)
+      assert %{"error" => %{"code" => -32_602}} = reply
+      assert elapsed_us < 1_000_000
+      assert calls() == %{"a" => 1, "b" => 1}
+      assert_released(context, :any)
+    end
+
+    test "that is refused its range serves the peer and releases the lane's error bytes",
+         %{chain: chain} = context do
+      quiet = %{background_observations: false}
+      add_upstreams(chain, [{"a", logs(:range_refused), quiet}, {"b", rows(), quiet}])
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain)
+      assert result == rows()
+      assert meta["log_check"]["comparison"]["reason"] == "lane_failed"
       assert_released(context)
     end
 

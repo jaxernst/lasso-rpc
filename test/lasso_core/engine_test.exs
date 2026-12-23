@@ -406,7 +406,13 @@ defmodule LassoCore.EngineTest do
     # the lane's.
     servable = if settings.observe, do: accepted -- [peer], else: accepted
 
-    if servable != [] and not aborted do
+    # A terminal lane error is returned as it would be without a peer.
+    terminal =
+      Enum.any?(reports, fn {id, result} ->
+        roles[id] != :quorum and match?({:failure, _, _, :terminal, _}, result)
+      end)
+
+    if servable != [] and not aborted and not terminal do
       disputed = match?({:disputed, _}, verdict)
 
       assert match?({:attempt, _}, outcome.reply) or

@@ -263,6 +263,10 @@ defmodule LassoCore.Engine do
        do: finish(state, original, :winner)
 
   # A terminal failure answers with its own error. Range advice replaces it only at the deadline.
+  # Under quorum a terminal lane error ends the request at once, as it would without a peer.
+  defp record(%{quorum: %{lane: :open}} = state, id, {:failure, _, category, :terminal, _}, _),
+    do: unanswered(state, terminal_error(hold_error(state, id, category)), :winner, true)
+
   defp record(state, id, {:failure, _, category, :terminal, _}, _now_us),
     do: finish(state, terminal_error(hold_error(state, id, category)), :winner)
 
@@ -593,9 +597,9 @@ defmodule LassoCore.Engine do
   end
 
   # A lane that ends without an answer to compare goes to settlement with its own reply.
-  defp unanswered(%{now_us: now_us, sends: sends} = state, reply, reason) do
+  defp unanswered(%{now_us: now_us, sends: sends} = state, reply, reason, terminal \\ false) do
     {cancel, ending} = ending(state, reply, reason)
-    failed = %{reply: reply, cancel: cancel, ending: ending, sent: sends > 0}
+    failed = %{reply: reply, cancel: cancel, ending: ending, sent: sends > 0, terminal: terminal}
     conclude(state, {:failed, failed}, ending, now_us)
   end
 
