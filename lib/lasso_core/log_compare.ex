@@ -4,15 +4,20 @@ defmodule LassoCore.LogCompare do
   either answer's rows.
 
   Each side is the list of block digests the shell's reply parse builds, in arrival order:
-  `{number, block_hash, row_count, digest}`, where the hash is the block's lower-cased hex,
-  `:missing` or `:unreadable`, and the digest covers the block's rows in order over the fields
-  two honest providers agree on, or is `:unreadable`. A side whose rows could not be grouped
-  by block is `:unreadable` as a whole.
+  `{number, block_hash, timestamp, row_count, digest}`, where the hash is the block's 32 bytes,
+  `:missing` or `:unreadable`, the timestamp is the rows' `blockTimestamp`, `:missing` or
+  `:unreadable`, and the digest covers the block's rows in order over the fields two honest
+  providers agree on, or is `:unreadable`. A side whose rows could not be grouped by block is
+  `:unreadable` as a whole.
+
+  An answer reaches the comparison only after the filter check every served answer gets, so
+  rows outside the range or the filter are that check's to catch, and blocks outside the range
+  are not read here. An answer that fails the check is a failed attempt, never a difference.
 
   `compare/3` reads only the blocks in the requested range and says where they
   differ, never which side is right:
 
-    * `:content`: the same block hash with other rows;
+    * `:content`: the same block hash with other rows, or another timestamp on both sides;
     * `:fork`: another block hash at the same height;
     * `{:only, side}`: the block holds logs on one side only;
     * `:unread`: a spelling the digest does not read stands in the block, so only a proof can
@@ -26,7 +31,10 @@ defmodule LassoCore.LogCompare do
 
   @type side :: :a | :b
   @type block_hash :: binary() | :missing | :unreadable
-  @type block :: {non_neg_integer(), block_hash(), non_neg_integer(), binary() | :unreadable}
+  @type timestamp :: non_neg_integer() | :missing | :unreadable
+  @type block ::
+          {non_neg_integer(), block_hash(), timestamp(), non_neg_integer(),
+           binary() | :unreadable}
   @type blocks :: [block()] | :unreadable
   @type kind :: :content | :fork | {:only, side()} | :unread | :order
   @type result ::
@@ -66,7 +74,7 @@ defmodule LassoCore.LogCompare do
   defp index(blocks, from, to) do
     {indexed, _last} =
       :lists.foldl(
-        fn {number, hash, count, digest}, {indexed, last} ->
+        fn {number, hash, timestamp, count, digest}, {indexed, last} ->
           cond do
             number < from or number > to ->
               {indexed, last}
@@ -75,7 +83,7 @@ defmodule LassoCore.LogCompare do
               {Map.put(indexed, number, :order), max_number(number, last)}
 
             true ->
-              {Map.put(indexed, number, {hash, count, digest}), number}
+              {Map.put(indexed, number, {hash, timestamp, count, digest}), number}
           end
         end,
         {%{}, nil},
@@ -101,11 +109,14 @@ defmodule LassoCore.LogCompare do
   defp kind(:absent, _b), do: {:only, :b}
   defp kind(_a, :absent), do: {:only, :a}
 
-  defp kind({hash_a, count_a, digest_a}, {hash_b, count_b, digest_b}) do
+  # A timestamp on one side only is equal: providers differ on sending it.
+  defp kind({hash_a, time_a, count_a, digest_a}, {hash_b, time_b, count_b, digest_b}) do
     cond do
       is_binary(hash_a) and is_binary(hash_b) and hash_a != hash_b -> :fork
       hash_a != hash_b or hash_a == :unreadable -> :unread
       digest_a == :unreadable or digest_b == :unreadable -> :unread
+      time_a == :unreadable or time_b == :unreadable -> :unread
+      is_integer(time_a) and is_integer(time_b) and time_a != time_b -> :content
       count_a == count_b and digest_a == digest_b -> :same
       true -> :content
     end
@@ -142,7 +153,7 @@ defmodule LassoCore.LogCompare do
   defp max_number(number, nil), do: number
   defp max_number(number, last), do: max(number, last)
 
-  defp fewer?({_hash_short, short, _digest_short}, {_hash_long, long, _digest_long}),
+  defp fewer?({_hash_short, _time_short, short, _digest_short}, {_, _, long, _}),
     do: short < long
 
   defp fewer?(_short, _long), do: false

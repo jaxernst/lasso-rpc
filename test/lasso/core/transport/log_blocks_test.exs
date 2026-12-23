@@ -4,12 +4,13 @@ defmodule Lasso.Core.Transport.LogBlocksTest do
   providers spell them and faulted the ways an upstream could fault them, digested by
   `UpstreamResponse.parse_unary/3` and compared by `LassoCore.LogCompare.compare/3`.
 
-  Spellings the digest reads as equal: extra keys such as `blockTimestamp`, key order, hex
-  case, leading zeros in quantities, `removed: false` beside no `removed`, JSON whitespace and
-  string escapes. Spellings that cost a proof of their block, never a verdict of agreement: a
-  case variant of a known key, a key given twice, a quantity that is not a hex string, upper-case
-  hex that is not valid hex, more than four topics and a `removed` that is not a boolean. A
-  `blockNumber` the digest cannot read leaves the whole answer unreadable.
+  Spellings the digest reads as equal: extra keys, no `blockTimestamp`, key order, hex case,
+  `removed: false` beside no `removed`, JSON whitespace and string escapes. Spellings that cost
+  a proof of their block, never a verdict of agreement: a case variant of a known key, a key
+  given twice, a quantity that is not a hex string or has leading zeros, upper-case hex that is
+  not valid hex, null or nested topics, more than four topics and a `removed` that is not a
+  boolean. A `blockNumber` the digest cannot read, a pending log among them, leaves the whole
+  answer unreadable.
   """
   use ExUnit.Case, async: true
 
@@ -18,7 +19,6 @@ defmodule Lasso.Core.Transport.LogBlocksTest do
   alias LassoCore.LogCompare
 
   @dir Path.expand("../../../lasso_core/log_proof", __DIR__)
-  @quantities ["blockNumber", "logIndex", "transactionIndex"]
   @hexes ["address", "data", "blockHash", "transactionHash"]
 
   setup_all do
@@ -42,7 +42,6 @@ defmodule Lasso.Core.Transport.LogBlocksTest do
       {"no blockTimestamp", :no_timestamp},
       {"upper-case hex", :upper_hex},
       {"an upper-case 0X prefix", :upper_prefix},
-      {"leading zeros in quantities", :leading_zeros},
       {"key order", :key_order},
       {"no removed: false", :no_removed},
       {"JSON whitespace", :whitespace},
@@ -88,9 +87,34 @@ defmodule Lasso.Core.Transport.LogBlocksTest do
       assert compare(rows, faulty, range) == {:differ, [{n, :content}], :none}
     end
 
-    test "an altered logIndex", %{rows: rows, range: range} do
-      {faulty, n} = at(rows, 11, &put(&1, "logIndex", "0x" <> Integer.to_string(999, 16)))
-      assert compare(rows, faulty, range) == {:differ, [{n, :content}], :none}
+    for key <- ["logIndex", "transactionIndex"] do
+      @key key
+      test "an altered #{key}", %{rows: rows, range: range} do
+        {faulty, n} = at(rows, 11, &put(&1, @key, "0x" <> Integer.to_string(999, 16)))
+        assert compare(rows, faulty, range) == {:differ, [{n, :content}], :none}
+      end
+    end
+
+    test "another blockTimestamp for a block", %{rows: rows, numbers: numbers, range: range} do
+      later = Enum.at(numbers, 1)
+
+      faulty =
+        Enum.map(rows, fn row ->
+          if number(row) == later, do: put(row, "blockTimestamp", "0x1"), else: row
+        end)
+
+      assert compare(rows, faulty, range) == {:differ, [{later, :content}], :none}
+    end
+
+    test "one row of a block with another blockTimestamp", %{rows: rows, range: range} do
+      {faulty, n} = at(rows, 21, &put(&1, "blockTimestamp", "0x1"))
+      assert compare(rows, faulty, range) == {:differ, [{n, :unread}], :none}
+    end
+
+    test "one row of a block with another blockHash", %{rows: rows, range: range} do
+      other = "0x" <> String.duplicate("ab", 32)
+      {faulty, n} = at(rows, 21, &put(&1, "blockHash", other))
+      assert compare(rows, faulty, range) == {:differ, [{n, :unread}], :none}
     end
 
     test "removed: true", %{rows: rows, range: range} do
@@ -165,6 +189,11 @@ defmodule Lasso.Core.Transport.LogBlocksTest do
       {"a case variant of a known key", &__MODULE__.recase_data/1},
       {"a key given twice", &__MODULE__.twice/1},
       {"a quantity as a JSON number", &__MODULE__.json_number/1},
+      {"leading zeros in a quantity", &__MODULE__.leading_zeros/1},
+      {"null topics", &__MODULE__.null_topics/1},
+      {"nested topics", &__MODULE__.nested_topics/1},
+      {"a recased blockHash", &__MODULE__.recase_hash/1},
+      {"a block hash that is not 32 bytes", &__MODULE__.short_hash/1},
       {"upper-case hex that is not valid hex", &__MODULE__.odd_upper/1},
       {"five topics", &__MODULE__.five_topics/1},
       {"removed as a string", &__MODULE__.removed_string/1}
@@ -187,6 +216,16 @@ defmodule Lasso.Core.Transport.LogBlocksTest do
       range: range
     } do
       {spelled, _n} = at(rows, 7, &put(&1, "blockNumber", {:raw, "1"}))
+      assert compare(rows, spelled, range) == {:unreadable, [:b]}
+    end
+
+    test "a pending log leaves the answer unreadable", %{rows: rows, range: range} do
+      {spelled, _n} = at(rows, 7, &put(&1, "blockNumber", nil))
+      assert compare(rows, spelled, range) == {:unreadable, [:b]}
+    end
+
+    test "a recased blockNumber leaves the answer unreadable", %{rows: rows, range: range} do
+      {spelled, _n} = at(rows, 7, &rename(&1, "blockNumber", "BlockNumber"))
       assert compare(rows, spelled, range) == {:unreadable, [:b]}
     end
 
@@ -230,11 +269,20 @@ defmodule Lasso.Core.Transport.LogBlocksTest do
       blocks = digest(rows)
       assert Enum.map(blocks, &elem(&1, 0)) == numbers
 
-      for {n, hash, count, digest} <- blocks do
+      for {n, hash, timestamp, count, digest} <- blocks do
         in_block = Enum.filter(rows, &(number(&1) == n))
         assert count == length(in_block)
-        assert hash == String.downcase(get(hd(in_block), "blockHash"))
+        "0x" <> hex = get(hd(in_block), "blockHash")
+        assert hash == Base.decode16!(hex, case: :mixed)
+        assert timestamp == quantity(get(hd(in_block), "blockTimestamp"))
         assert byte_size(digest) == 32
+      end
+    end
+
+    test "keeps nothing that refers to the reply's bytes", %{rows: rows} do
+      for {_n, hash, _timestamp, _count, digest} <- digest(rows) do
+        assert :binary.referenced_byte_size(hash) == 32
+        assert :binary.referenced_byte_size(digest) == 32
       end
     end
   end
@@ -248,7 +296,7 @@ defmodule Lasso.Core.Transport.LogBlocksTest do
 
     for seed <- 1..30 do
       :rand.seed(:exsss, {seed, seed, seed})
-      kinds = Enum.map(@honest, &elem(&1, 1))
+      kinds = Enum.map(@honest, &elem(&1, 1)) -- [:no_timestamp]
 
       joined =
         by_block
@@ -266,6 +314,14 @@ defmodule Lasso.Core.Transport.LogBlocksTest do
   def twice(row), do: row ++ [{"data", get(row, "data")}]
   def odd_upper(row), do: put(row, "data", "0xABC")
   def removed_string(row), do: put(row, "removed", "false")
+
+  def leading_zeros(row),
+    do: put(row, "logIndex", "0x0" <> String.trim_leading(get(row, "logIndex"), "0x"))
+
+  def null_topics(row), do: put(row, "topics", nil)
+  def nested_topics(row), do: put(row, "topics", [get(row, "topics")])
+  def recase_hash(row), do: rename(row, "blockHash", "BlockHash")
+  def short_hash(row), do: put(row, "blockHash", "0x" <> String.duplicate("ab", 31))
 
   def json_number(row),
     do: put(row, "logIndex", {:raw, Integer.to_string(quantity(get(row, "logIndex")))})
@@ -292,15 +348,6 @@ defmodule Lasso.Core.Transport.LogBlocksTest do
     Enum.map(rows, fn row ->
       Enum.map(row, fn
         {key, "0x" <> hex} when key in @hexes -> {key, "0X" <> hex}
-        pair -> pair
-      end)
-    end)
-  end
-
-  defp honest(rows, :leading_zeros) do
-    Enum.map(rows, fn row ->
-      Enum.map(row, fn
-        {key, "0x" <> hex} when key in @quantities -> {key, "0x000" <> hex}
         pair -> pair
       end)
     end)

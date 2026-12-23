@@ -7,13 +7,15 @@ defmodule Lasso.Core.Transport.LogBlocks do
   A block's digest is a SHA-256 over its rows in arrival order. Each row contributes
   `logIndex` and `transactionIndex` as integers; `address`, `topics`, `data` and
   `transactionHash` as hex, lower-cased when it holds an upper-case letter and is valid hex;
-  and `removed` only when true. Every other key, such as `blockTimestamp`, is left out, and so
-  is the order of keys. A row whose spelling the digest does not read (a case variant of a
-  known key, a key given twice, a value of the wrong type, odd hex in upper case, a quantity
-  that is not hex, more than four topics, a `removed` that is not a boolean) makes its block's
-  digest `:unreadable`, so the comparison sends it to a proof instead of calling it equal. A
-  row without a readable `blockNumber`, or an element of the result that is no object, makes
-  the whole fold `:unreadable`.
+  and `removed` only when true. Every other key is left out, and so is the order of keys. The
+  block keeps its hash as its 32 bytes and its `blockTimestamp` as an integer, `:missing` when
+  its rows carry none and `:unreadable` when they disagree. A row whose spelling the digest
+  does not read (a case variant of a known key, a key given twice, a value of the wrong type,
+  odd hex in upper case, a quantity that is not hex or has leading zeros, a block hash that is
+  not 32 bytes of hex, more than four topics, a `removed` that is not a boolean) makes its
+  block's digest `:unreadable`, so the comparison sends it to a proof instead of calling it
+  equal. A row without a readable `blockNumber`, or an element of the result that is no
+  object, makes the whole fold `:unreadable`. Nothing kept refers to the reply's bytes.
   """
 
   # The row array accumulator in `UpstreamResponse` keeps this many values.
@@ -24,7 +26,8 @@ defmodule Lasso.Core.Transport.LogBlocks do
   @type t :: {[LassoCore.LogCompare.block()], open()} | :unreadable
   @typep open ::
            nil
-           | {non_neg_integer(), LassoCore.LogCompare.block_hash(), non_neg_integer(), term()}
+           | {non_neg_integer(), LassoCore.LogCompare.block_hash(),
+              LassoCore.LogCompare.timestamp(), non_neg_integer(), term()}
   @type row :: map()
 
   @spec start() :: t()
@@ -36,6 +39,7 @@ defmodule Lasso.Core.Transport.LogBlocks do
     %{
       number: :missing,
       hash: :missing,
+      timestamp: :missing,
       log_index: :missing,
       transaction_index: :missing,
       address: :missing,
@@ -50,7 +54,8 @@ defmodule Lasso.Core.Transport.LogBlocks do
   @doc "Reads one member of a row. An array arrives as `{:json_array, first_values, length}`."
   @spec field(row(), term(), term()) :: row()
   def field(row, "blockNumber", value), do: put(row, :number, quantity(value))
-  def field(row, "blockHash", value), do: put(row, :hash, hex(value))
+  def field(row, "blockHash", value), do: put(row, :hash, block_hash(value))
+  def field(row, "blockTimestamp", value), do: put(row, :timestamp, quantity(value))
   def field(row, "logIndex", value), do: put(row, :log_index, quantity(value))
   def field(row, "transactionIndex", value), do: put(row, :transaction_index, quantity(value))
   def field(row, "address", value), do: put(row, :address, hex(value))
@@ -76,14 +81,15 @@ defmodule Lasso.Core.Transport.LogBlocks do
   def add(:unreadable, _row), do: :unreadable
   def add(_blocks, %{number: number}) when not is_integer(number), do: :unreadable
 
-  def add({closed, {number, hash, count, context}}, %{number: number} = row) do
+  def add({closed, {number, hash, timestamp, count, context}}, %{number: number} = row) do
     hash = if hash == row.hash, do: hash, else: :unreadable
-    {closed, {number, hash, count + 1, update(context, row)}}
+    timestamp = if timestamp == row.timestamp, do: timestamp, else: :unreadable
+    {closed, {number, hash, timestamp, count + 1, update(context, row)}}
   end
 
-  def add({closed, open}, %{number: number, hash: hash} = row) do
+  def add({closed, open}, %{number: number, hash: hash, timestamp: timestamp} = row) do
     context = :crypto.hash_init(:sha256)
-    {close(closed, open), {number, hash, 1, update(context, row)}}
+    {close(closed, open), {number, hash, timestamp, 1, update(context, row)}}
   end
 
   @doc "The block digests in arrival order."
@@ -93,9 +99,9 @@ defmodule Lasso.Core.Transport.LogBlocks do
 
   defp close(closed, nil), do: closed
 
-  defp close(closed, {number, hash, count, context}) do
+  defp close(closed, {number, hash, timestamp, count, context}) do
     digest = if context == :unreadable, do: :unreadable, else: :crypto.hash_final(context)
-    [{number, hash, count, digest} | closed]
+    [{number, hash, timestamp, count, digest} | closed]
   end
 
   defp update(:unreadable, _row), do: :unreadable
@@ -113,6 +119,11 @@ defmodule Lasso.Core.Transport.LogBlocks do
     :crypto.hash_update(context, canonical)
   end
 
+  # A leading zero is no quantity: strict clients refuse it.
+  defp quantity(<<prefix::binary-size(2), "0", _::binary-size(1), _::binary>>)
+       when prefix in ["0x", "0X"],
+       do: :error
+
   defp quantity(<<prefix::binary-size(2), hex::binary>>)
        when prefix in ["0x", "0X"] and byte_size(hex) > 0 and byte_size(hex) <= 64 and
               binary_part(hex, 0, 1) not in ["+", "-"] do
@@ -123,6 +134,16 @@ defmodule Lasso.Core.Transport.LogBlocks do
   end
 
   defp quantity(_value), do: :error
+
+  # The kept hash is its own 32 bytes: a sub-binary would keep the reply alive.
+  defp block_hash(<<prefix::binary-size(2), hex::binary-size(64)>>) when prefix in ["0x", "0X"] do
+    case Base.decode16(hex, case: :mixed) do
+      {:ok, bytes} -> :binary.copy(bytes)
+      :error -> :error
+    end
+  end
+
+  defp block_hash(_value), do: :error
 
   defp hex(value) when is_binary(value) do
     case :binary.match(value, upper()) do
@@ -156,7 +177,7 @@ defmodule Lasso.Core.Transport.LogBlocks do
 
   defp lower(_value), do: :error
 
-  defp topics({:json_array, values, count}) when count <= @topics do
+  defp topics({:json_array, values, count}) when count <= @topics and length(values) == count do
     topics = :lists.map(&hex/1, values)
     if :lists.member(:error, topics), do: :error, else: topics
   end

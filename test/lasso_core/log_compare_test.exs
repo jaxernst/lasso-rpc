@@ -2,8 +2,9 @@ defmodule LassoCore.LogCompareTest.Blocks do
   @moduledoc false
 
   def block(number, opts \\ []) do
-    {number, Keyword.get(opts, :hash, "0xh" <> Integer.to_string(number)),
-     Keyword.get(opts, :count, 2), Keyword.get(opts, :digest, "d" <> Integer.to_string(number))}
+    {number, Keyword.get(opts, :hash, "h" <> Integer.to_string(number)),
+     Keyword.get(opts, :timestamp, 1_700_000_000 + number), Keyword.get(opts, :count, 2),
+     Keyword.get(opts, :digest, "d" <> Integer.to_string(number))}
   end
 
   def blocks(numbers), do: Enum.map(numbers, &block/1)
@@ -65,6 +66,12 @@ defmodule LassoCore.LogCompareTest do
      [block(150)], {:differ, [{150, :unread}], :none}},
     {"two missing block hashes compare the rows", [block(150, hash: :missing)],
      [block(150, hash: :missing)], :agree},
+    {"another timestamp on both sides differs in content", blocks([100, 150]),
+     [block(100), block(150, timestamp: 1)], {:differ, [{150, :content}], :none}},
+    {"a timestamp on one side only is equal", blocks([100, 150]),
+     [block(100), block(150, timestamp: :missing)], :agree},
+    {"an unreadable timestamp is unread", blocks([100, 150]),
+     [block(100), block(150, timestamp: :unreadable)], {:differ, [{150, :unread}], :none}},
     {"a repeated block is out of order", blocks([100, 150, 150]), blocks([100, 150]),
      {:differ, [{150, :order}], :none}},
     {"a descending answer is out of order", blocks([199, 150, 100]), blocks([100, 150, 199]),
@@ -105,8 +112,8 @@ defmodule LassoCore.LogCompareTest do
       assert LogCompare.compare(joined, list, @range) == :agree
 
       unless list == [] do
-        {n, hash, count, _digest} = Enum.random(list)
-        changed = List.keyreplace(joined, n, 0, {n, hash, count, "changed"})
+        {n, hash, timestamp, count, _digest} = Enum.random(list)
+        changed = List.keyreplace(joined, n, 0, {n, hash, timestamp, count, "changed"})
         assert {:differ, [{^n, :content}], :none} = LogCompare.compare(list, changed, @range)
       end
     end
