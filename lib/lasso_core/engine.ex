@@ -83,6 +83,7 @@ defmodule LassoCore.Engine do
 
   @recovery_margin_us 25_000
   @range_priority 3
+  @exhausted [:no_candidate, :fallback_exhausted, :dispatch_budget_exhausted]
   @result_evidence %{
     missing_block: [:recovery],
     block_not_available: [:head_window, :exhaustion],
@@ -652,12 +653,36 @@ defmodule LassoCore.Engine do
     case role do
       :quorum ->
         state = %{state | reserved: if(released?(result), do: 0, else: 1)}
+        %{quorum: quorum} = state = peer_error(state, id, result)
         settle_quorum(%{state | quorum: Quorum.peer(quorum, peer(id, result))}, now_us)
 
       :evidence ->
         settle_quorum(%{state | quorum: Quorum.proven(quorum, result)}, now_us)
     end
   end
+
+  # A peer's failure ranks in the lane's error choice as another candidate's would, so a lane
+  # that ran out of candidates answers with the error the whole walk would have chosen. An
+  # observed lane keeps its own reply.
+  defp peer_error(%{quorum: %{settings: %{observe: true}}} = state, _id, _result), do: state
+
+  defp peer_error(state, id, {:failure, _, category, _, evidence}) do
+    cap = if category == :log_range_limit, do: Map.get(evidence, :range_cap)
+    %{preferred_error: preferred} = hold_error(state, id, category, cap)
+    state = %{state | preferred_error: preferred}
+
+    case state do
+      %{quorum: %{lane: {:failed, %{terminal: false, ending: ending} = failed}} = quorum}
+      when ending in @exhausted ->
+        failed = %{failed | reply: choose_error(state, ending)}
+        %{state | quorum: %{quorum | lane: {:failed, failed}}}
+
+      _lane ->
+        state
+    end
+  end
+
+  defp peer_error(state, _id, _result), do: state
 
   defp released?({:predispatch, _, _, _}), do: true
   defp released?({:failure, _, _, _, %{budget_effect: :release}}), do: true

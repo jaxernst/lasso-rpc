@@ -269,12 +269,13 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       add_upstreams(chain, [{"a", {:slow, 400, short}, quiet}, {"b", rows(), quiet}])
       put_heights(chain, [{"a", @to - 1}, {"b", @to + 5}])
 
-      spawn(fn ->
-        Process.sleep(200)
-        put_heights(chain, [{"a", @to + 1}])
-      end)
+      path = "/rpc/priority/#{chain}?include_meta=body"
+      reply = Task.async(fn -> request(chain, filter(), 5_000, path) end)
+      assert_receive {:upstream, "a", _handler}, 2_000
+      put_heights(chain, [{"a", @to + 1}])
 
-      assert %{"result" => result, "lasso_meta" => meta} = meta(chain)
+      {:ok, response} = Task.await(reply)
+      assert %{"result" => result, "lasso_meta" => meta} = Jason.decode!(response.body)
       assert result == short
 
       assert %{"status" => "not_compared", "reason" => "behind", "not_compared_from" => @to} =
@@ -668,6 +669,44 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert result == rows()
       assert meta["log_check"]["comparison"]["reason"] == "lane_failed"
       assert_released(context)
+    end
+
+    for {name, refusals} <- [
+          {"result caps first", [:size, :cap, :range]},
+          {"a block range limit first", [:range, :cap, :size]},
+          {"a declared limit and two result caps", [:declared, :size, :cap]}
+        ] do
+      test "and every provider refusing the width return the range error, #{name}",
+           %{chain: chain} = context do
+        quiet = %{background_observations: false}
+
+        refusals =
+          for {refusal, name} <- Enum.zip(unquote(refusals), ["a", "b", "c"]) do
+            case refusal do
+              :declared ->
+                {name, rows(), Map.put(quiet, :capabilities, %{limits: %{max_block_range: 5}})}
+
+              :size ->
+                {name,
+                 {:error, -32_602,
+                  "Log response size exceeded. You can make eth_getLogs requests with up to a 2K block range and no limit on the response size, or you can request any block range with a cap of 10K logs in the response."},
+                 quiet}
+
+              :cap ->
+                {name, logs(:range_refused), quiet}
+
+              :range ->
+                {name, {:error, -32_000, "exceed maximum block range: 5000"}, quiet}
+            end
+          end
+
+        add_upstreams(chain, refusals)
+
+        assert %{"error" => %{"code" => -32_005, "data" => %{"reason" => "log_range_too_large"}}} =
+                 meta(chain)
+
+        assert_released(context)
+      end
     end
 
     test "and the peer both failing return an upstream error, never a dispute",

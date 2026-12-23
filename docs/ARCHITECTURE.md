@@ -814,7 +814,8 @@ late, refused or failed, a lane that failed while the peer answered) never fails
 the answer at hand is served. A lane error that Lasso returns at once without a comparison,
 such as invalid params, is returned at once and the peer is cancelled; when the lane fails in
 a way failover covers and runs out of candidates, the peer's answer is awaited until the
-request's wait ends and served.
+request's wait ends and served. A peer's failure ranks in the lane's error choice as another candidate's
+would, so a range every provider refuses ends in the same range error as without a peer.
 
 A contradicted answer is ruled out before lag is considered: two contradicted answers end in the
 dispute error, and one is never served, whichever side is short. A side whose only difference

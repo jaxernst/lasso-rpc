@@ -1174,6 +1174,14 @@ defmodule Lasso.RPC.RequestRunner do
         id != served,
         do: Capacity.release(outcome, :log_quorum_unserved)
 
+    # A served error that is not the request's last one, such as the peer's, holds bytes the
+    # reply's render never sees, as a lane error a later retry retired would not.
+    current = Capacity.lease(walk.ctx.last_attempt_error)
+
+    for %{error: %{}, outcome: outcome} <- [Map.get(attempts, served)],
+        Capacity.lease(outcome) != current,
+        do: Capacity.release(outcome, :translated_or_replaced)
+
     state
   end
 
