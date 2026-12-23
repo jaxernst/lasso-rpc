@@ -818,7 +818,8 @@ defmodule Lasso.RPC.RequestPipeline do
     projection =
       breaker_neutral(ExecutionProjector.qualify(outcome.projection, qualification), ctx)
 
-    _control_result = CircuitBreaker.report_canonical(walk.receipt, outcome.fact, projection)
+    origin = ctx.opts.request_origin
+    _ = CircuitBreaker.report_canonical(walk.receipt, outcome.fact, projection, origin)
     :ok = request_probe(probe, channel)
 
     _projection_result =
