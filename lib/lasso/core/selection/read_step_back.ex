@@ -16,14 +16,14 @@ defmodule Lasso.RPC.ReadStepBack do
 
   def answered(route, method), do: :ets.delete(@table, {:read_step_back, route, method})
 
-  def order(channels, method) do
-    {back, front} = Enum.split_with(channels, &held?(&1, method))
+  def order(routes, method) do
+    {back, front} = Enum.split_with(routes, fn {p, t} -> held?({p.instance_id, t}, method) end)
     front ++ back
   end
 
   # The read that claims an ended hold goes to the route first and starts the next hold.
-  defp held?(channel, method) do
-    key = {:read_step_back, {channel.instance_id, channel.transport}, method}
+  defp held?(route, method) do
+    key = {:read_step_back, route, method}
 
     case :ets.lookup(@table, key) do
       [{^key, n, at}] when n >= 2 ->
