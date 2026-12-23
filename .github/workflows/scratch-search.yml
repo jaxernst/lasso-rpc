@@ -17,10 +17,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: filter-split-default, script: filter_split.exs, env: "COOLDOWN=default SEEDS=20000" }
-          - { name: filter-split-short, script: filter_split.exs, env: "COOLDOWN=short SEEDS=20000" }
-          - { name: move-enum-cap3, script: move_enum.exs, env: "MAX_SENDS=3 MAX_N=4" }
-          - { name: move-enum-cap4, script: move_enum.exs, env: "MAX_SENDS=4 MAX_N=4" }
+          - { name: side-search-default, script: side.exs, env: "MODE=search COOLDOWN=default SIDE_FILTER=0" }
+          - { name: side-search-short, script: side.exs, env: "MODE=search COOLDOWN=short SIDE_FILTER=0" }
+          - { name: side-search-default-filter, script: side.exs, env: "MODE=search COOLDOWN=default SIDE_FILTER=1" }
+          - { name: side-search-short-filter, script: side.exs, env: "MODE=search COOLDOWN=short SIDE_FILTER=1" }
+          - { name: side-enum, script: side.exs, env: "MODE=enum SIDE_FILTER=0" }
+          - { name: side-enum-filter, script: side.exs, env: "MODE=enum SIDE_FILTER=1" }
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
