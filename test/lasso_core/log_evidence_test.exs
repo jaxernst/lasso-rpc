@@ -266,6 +266,29 @@ defmodule LassoCore.LogEvidenceTest do
     end
   end
 
+  test "held/2 refuses only a known disagreement, and only under :error" do
+    held = fn reason -> %{verdict: {:unverified, reason}, basis: :independent, blocks: []} end
+    disputed = held.(:sources_disagree)
+
+    assert LogEvidence.held(disputed, :error) == :error
+    assert LogEvidence.held(disputed, :serve_marked) == :serve_marked
+
+    for reason <- [
+          :unconfirmed,
+          :evidence_late,
+          :evidence_unavailable,
+          :unreadable_answer,
+          :beyond_receipts,
+          :transaction_hash_mismatch,
+          :malformed_answer
+        ],
+        on_dispute <- [:error, :serve_marked] do
+      assert LogEvidence.held(held.(reason), on_dispute) == :serve_marked
+    end
+
+    assert LogEvidence.on_dispute() in [:error, :serve_marked]
+  end
+
   describe "source_order/3" do
     @now 1_000_000_000
 

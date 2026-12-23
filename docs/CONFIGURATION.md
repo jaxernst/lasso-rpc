@@ -89,7 +89,9 @@ Wider ranges are never checked. Lasso waits up to 500 ms per request for missing
 evidence is unavailable, the caller can still receive an unverified answer. If evidence
 contradicts the answer, Lasso rejects that answer and tries another eligible upstream. When
 every answer is rejected, the client gets a retryable `-32000` error,
-`Upstream logs contradict block evidence`.
+`Upstream logs contradict block evidence`. When upstreams name different blocks at one height and
+no other upstream settles which is right, the client gets a retryable `-32000` error too,
+`Upstreams disagree about this block, retry`.
 
 Evidence reads count against your provider plans. To check a block named by number, Lasso reads
 its header to learn the hash. Concurrent requests in the same profile can share that fetch. If

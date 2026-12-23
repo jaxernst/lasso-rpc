@@ -759,8 +759,9 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp alternate_failed(state, _attempt), do: state
 
-  # A held logs answer is released when an alternate that matched the evidence replaces it, and
-  # served unverified to a live caller however else the request ends.
+  # A held logs answer is released when an alternate that matched the evidence replaces it.
+  # However else the request ends, a live caller gets it unverified, or the dispute error when
+  # upstreams still disagree about its block.
   defp finish({:attempt, id}, ending, %{held_logs: %{attempt: original}, walk: walk} = state) do
     released =
       Shell.effect({:release_answer, :qualified, :log_gap_replaced}, %{walk | attempt: original})
@@ -772,11 +773,16 @@ defmodule Lasso.RPC.RequestRunner do
   defp finish(reply, _ending, %{held_logs: %{attempt: original, finding: finding}, walk: walk}) do
     walk = %{walk | attempt: original, ctx: %{walk.ctx | log_evidence: finding}}
 
-    if reply == {:stopped, :caller_gone} or caller_gone?(walk) do
-      walk = Shell.effect({:release_answer, :qualified, :caller_abandoned}, walk)
-      Shell.finish({:stop, :caller_abandoned}, walk)
-    else
-      Shell.finish(:serve_success, walk)
+    cond do
+      reply == {:stopped, :caller_gone} or caller_gone?(walk) ->
+        walk = Shell.effect({:release_answer, :qualified, :caller_abandoned}, walk)
+        Shell.finish({:stop, :caller_abandoned}, walk)
+
+      LassoCore.LogEvidence.held(finding, LogEvidence.on_dispute()) == :error ->
+        disputed(reply, walk)
+
+      true ->
+        Shell.finish(:serve_success, walk)
     end
   end
 
@@ -912,6 +918,24 @@ defmodule Lasso.RPC.RequestRunner do
 
     fallback? = fallback? and ending != :dispatch_budget_exhausted
     Shell.finish({:held, attempt, retry, fallback?}, %{ctx: ctx})
+  end
+
+  defp disputed(reply, walk) do
+    walk = Shell.effect({:release_answer, :qualified, :log_dispute}, walk)
+    %{ctx: ctx} = Shell.effect(:log_exhaustion, walk)
+    cause = RequestContext.terminal_reason(ctx) || :providers_exhausted
+    ctx = RequestContext.put_terminal_reason(ctx, cause)
+    ctx = %{ctx | log_evidence: Map.put(ctx.log_evidence, :dispute, true)}
+
+    retry =
+      case reply do
+        {:held, _id, retry} -> retry
+        _other -> :as_is
+      end
+
+    :ok = LogEvidence.disputed(walk.attempt.channel, ctx.chain_id)
+    error = LogEvidence.dispute_error(walk.attempt.channel)
+    Shell.finish({:return_local_error, retry}, %{ctx: ctx, local: error})
   end
 
   # The held original is served after its alternate, unless the caller has left.

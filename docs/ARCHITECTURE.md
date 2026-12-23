@@ -878,8 +878,13 @@ upstream instance supplied its evidence, so a provider whose answer matches a bl
 itself never does. The runner retains the provisional answer and its evidence, and the Engine
 drives the alternate client sends through the existing retry path. If no eligible alternate
 replaces the held answer, the runner serves it unverified to a live caller, so a provider that is
-behind and answers `[]` is replaced when an honest one is available. If the caller has gone, it
-releases the answer. Outside a hold, late, failed or unreadable evidence, a crash, or a full
+behind and answers `[]` is replaced when an honest one is available. A held `sources_disagree`
+answer is the exception: upstreams name different blocks at one height and none of the others
+settled it, so the caller gets the retryable `-32000 Upstreams disagree about this block, retry`
+instead, its Outcome carries `log_dispute: true`, and `[:lasso, :rpc, :log_evidence, :dispute]`
+counts it. `LassoCore.LogEvidence.on_dispute/0` holds that choice; `:serve_marked` serves the
+answer unverified as for any other hold. A check that could not finish never becomes this error.
+If the caller has gone, the runner releases the answer. Outside a hold, late, failed or unreadable evidence, a crash, or a full
 node leaves the answer's bytes unchanged and unverified. A matched answer skips missing-block
 recovery. Neither the check nor a gap in evidence reports to the answering upstream's breaker.
 Setting `:lasso, :log_evidence` to `false` also leaves a request already running unverified

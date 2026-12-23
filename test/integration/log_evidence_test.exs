@@ -291,16 +291,17 @@ defmodule Lasso.Integration.LogEvidenceTest do
            }
   end
 
-  test "one evidence source on another fork never convicts an honest empty answer", %{
-    chain: chain
-  } do
+  test "one evidence source on another fork ends in a dispute, never in convicting an honest answer",
+       %{
+         chain: chain
+       } do
     add_upstreams(chain, [
       {"a", [], block()},
       {"x", [], invented(:absent_log)},
       {"b", [], block()}
     ])
 
-    assert %{"result" => []} = get_logs(chain, %{"address" => @absent})
+    assert_dispute(get_logs(chain, %{"address" => @absent}))
     assert_verdict({:unverified, :sources_disagree}, :independent)
     assert_verdict({:contradicted, :missing}, :same_source)
     assert_verdict({:unverified, :sources_disagree}, :independent)
@@ -325,7 +326,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
       {"c", [], block()}
     ])
 
-    assert %{"result" => []} = get_logs(chain, %{"address" => @absent})
+    assert_dispute(get_logs(chain, %{"address" => @absent}))
     assert_verdict({:unverified, :sources_disagree}, :independent)
     assert_verdict(:matched, :same_source)
     assert_verdict({:unverified, :sources_disagree}, :independent)
@@ -341,16 +342,60 @@ defmodule Lasso.Integration.LogEvidenceTest do
            }
   end
 
-  test "two keys that agree on a wrong block never refuse an honest empty answer", %{
-    chain: chain
-  } do
+  test "a disagreement no other upstream settles ends in a retryable error, or the marked answer",
+       %{chain: chain} do
+    test = self()
+    handler = "log-dispute-#{chain}"
+
+    :telemetry.attach(
+      handler,
+      [:lasso, :rpc, :log_evidence, :dispute],
+      fn _event, _measurements, metadata, _ ->
+        if metadata.chain_id == chain, do: send(test, {:dispute, metadata.provider_id})
+      end,
+      nil
+    )
+
+    previous = Application.get_env(:lasso, :log_dispute)
+
+    on_exit(fn ->
+      :telemetry.detach(handler)
+
+      if previous,
+        do: Application.put_env(:lasso, :log_dispute, previous),
+        else: Application.delete_env(:lasso, :log_dispute)
+    end)
+
+    add_upstreams(chain, [
+      {"a", [], block()},
+      {"b", forged_rows(), invented(:absent_log)},
+      {"c", [], block()}
+    ])
+
+    Application.put_env(:lasso, :log_dispute, :error)
+
+    assert_dispute(get_logs(chain, %{"address" => @absent}))
+    assert_receive {:dispute, "a"}, 2_000
+
+    Application.put_env(:lasso, :log_dispute, :serve_marked)
+    path = "/rpc/priority/#{chain}?include_meta=body"
+    response = get_logs(chain, %{"address" => @absent}, path)
+    assert response["result"] == []
+    assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+    refute_receive {:dispute, _provider}, 300
+  end
+
+  test "two keys that agree on a wrong block end in a dispute, never in refusing an honest answer",
+       %{
+         chain: chain
+       } do
     add_upstreams(chain, [
       {"a", [], block()},
       {"k1", [], invented(:absent_log)},
       {"k2", [], invented(:absent_log)}
     ])
 
-    assert %{"result" => []} = get_logs(chain, %{"address" => @absent})
+    assert_dispute(get_logs(chain, %{"address" => @absent}))
     assert_verdict({:unverified, :sources_disagree}, :independent)
     assert_verdict({:contradicted, :missing}, :same_source)
     assert_verdict({:contradicted, :missing}, :independent)
@@ -469,7 +514,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     lies = Enum.map(expected(), &Map.put(&1, "blockHash", forged["header"]["hash"]))
     add_upstreams(chain, [{"a", odd, block()}, {"x", lies, forged}])
 
-    assert %{"result" => ^odd} = get_logs(chain, %{"address" => @wanted})
+    assert_dispute(get_logs(chain, %{"address" => @wanted}))
     assert_verdict({:unverified, :sources_disagree}, :independent)
     assert_verdict(:matched, :same_source)
 
@@ -1050,7 +1095,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
       {"c", [], block()}
     ])
 
-    assert %{"result" => ^forked} = get_logs(chain, %{"address" => @wanted})
+    assert_dispute(get_logs(chain, %{"address" => @wanted}))
     assert_verdict({:unverified, :sources_disagree}, :independent)
     assert_verdict(:matched, :same_source)
     assert_verdict({:contradicted, :missing}, :independent)
@@ -1653,6 +1698,12 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert result == bad(:omitted)
     assert_verdict({:unverified, :span_too_wide}, :none)
     assert calls() == %{{"a", "eth_getLogs"} => 1}
+  end
+
+  defp assert_dispute(response) do
+    assert %{"error" => %{"code" => -32_000, "message" => message, "data" => data}} = response
+    assert message == "Upstreams disagree about this block, retry"
+    assert data == %{"reason" => "sources_disagree"}
   end
 
   defp assert_verdict(verdict, bases) do

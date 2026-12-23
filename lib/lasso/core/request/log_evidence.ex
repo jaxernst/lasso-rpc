@@ -205,6 +205,34 @@ defmodule Lasso.RPC.LogEvidence do
 
   def close(_plan), do: :ok
 
+  @doc """
+  The error a request returns, under `LassoCore.LogEvidence.on_dispute/0`, when upstreams
+  disagree about a block and no other upstream settled it.
+  """
+  @spec dispute_error(Channel.t()) :: Lasso.JSONRPC.Error.t()
+  def dispute_error(%Channel{} = channel) do
+    Lasso.JSONRPC.Error.new(-32_000, "Upstreams disagree about this block, retry",
+      provider_id: channel.provider_id,
+      data: %{reason: :sources_disagree},
+      category: :provider_error,
+      retriable?: true,
+      breaker_penalty?: false
+    )
+  end
+
+  @doc "Counts a request that ended in the dispute error, as `[:lasso, :rpc, :log_evidence, :dispute]`."
+  @spec disputed(Channel.t(), integer()) :: :ok
+  def disputed(%Channel{provider_id: provider_id}, chain_id),
+    do:
+      :telemetry.execute(@event ++ [:dispute], %{count: 1}, %{
+        chain_id: chain_id,
+        provider_id: provider_id
+      })
+
+  @doc false
+  @spec on_dispute() :: :error | :serve_marked
+  def on_dispute, do: Application.get_env(:lasso, :log_dispute, LogEvidence.on_dispute())
+
   @doc "The error a request returns when every answer it could use contradicted its evidence."
   @spec contradiction_error(Channel.t(), atom()) :: Lasso.JSONRPC.Error.t()
   def contradiction_error(%Channel{} = channel, reason) do
