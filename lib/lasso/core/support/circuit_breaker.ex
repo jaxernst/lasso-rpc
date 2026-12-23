@@ -183,38 +183,60 @@ defmodule Lasso.Core.Support.CircuitBreaker do
     end
   end
 
-  @doc false
+  @doc """
+  Admits a request only through a closed, healthy circuit, never through a half-open trial, for
+  a request whose outcome cannot settle one.
+  """
   @spec admit_closed(breaker_id(), integer()) ::
           {:ok, AdmissionReceipt.t()} | {:error, rejection_reason()}
   def admit_closed(id, deadline_us) when is_integer(deadline_us) do
     case Admission.check(id, deadline_us) do
-      {:exceptional, snapshot} -> call_owner(snapshot, {:admit_closed, deadline_us}, deadline_us)
+      {:exceptional, snapshot} -> ask_closed(snapshot, deadline_us)
       result -> result
     end
   end
 
-  defp admit_exceptional(snapshot, deadline_us) do
-    token = Base.url_encode64(:crypto.strong_rand_bytes(18), padding: false)
-    request = {:admit_exceptional, token, self(), deadline_us}
-
-    with {:error, :admission_timeout} = late <- call_owner(snapshot, request, deadline_us) do
-      GenServer.cast(snapshot.owner_pid, {:release, token})
-      GenServer.cast(via_name(snapshot.breaker_id), {:release, token})
-      late
-    end
-  end
-
-  defp call_owner(snapshot, request, deadline_us) do
+  # The published snapshot can trail a success report already queued at the breaker, so the
+  # breaker answers from its current state.
+  defp ask_closed(snapshot, deadline_us) do
     now_us = System.monotonic_time(:microsecond)
 
     if now_us >= deadline_us do
       {:error, :admission_timeout}
     else
-      GenServer.call(snapshot.owner_pid, request, max(div(deadline_us - now_us + 999, 1_000), 1))
+      timeout_ms = max(div(deadline_us - now_us + 999, 1_000), 1)
+      GenServer.call(snapshot.owner_pid, {:admit_closed, deadline_us}, timeout_ms)
     end
   catch
     :exit, {:timeout, _} -> {:error, :admission_timeout}
     :exit, _reason -> {:error, :admission_unavailable}
+  end
+
+  defp admit_exceptional(snapshot, deadline_us) do
+    now_us = System.monotonic_time(:microsecond)
+
+    if now_us >= deadline_us do
+      {:error, :admission_timeout}
+    else
+      token = Base.url_encode64(:crypto.strong_rand_bytes(18), padding: false)
+      timeout_ms = max(div(deadline_us - now_us + 999, 1_000), 1)
+
+      try do
+        GenServer.call(
+          snapshot.owner_pid,
+          {:admit_exceptional, token, self(), deadline_us},
+          timeout_ms
+        )
+      catch
+        :exit, {:timeout, _} ->
+          GenServer.cast(snapshot.owner_pid, {:release, token})
+          GenServer.cast(via_name(snapshot.breaker_id), {:release, token})
+          {:error, :admission_timeout}
+
+        :exit, _reason ->
+          {:error, :admission_unavailable}
+      end
+    end
   end
 
   @doc false
@@ -655,7 +677,8 @@ defmodule Lasso.Core.Support.CircuitBreaker do
       state.state == :half_open and state.inflight_count >= state.half_open_max_inflight ->
         {:reply, {:error, :half_open_busy}, state}
 
-      closed_and_healthy?(state) ->
+      state.state == :closed and state.control_health != :degraded and
+          not failure_drop_pending?(state) ->
         {:reply, {:ok, closed_receipt(state, deadline_us)}, state}
 
       true ->
@@ -673,12 +696,12 @@ defmodule Lasso.Core.Support.CircuitBreaker do
     end
   end
 
-  # The published snapshot can trail a success report already queued here, so the caller asks.
   @impl true
   def handle_call({:admit_closed, deadline_us}, _from, state) do
-    if closed_and_healthy?(state),
-      do: {:reply, {:ok, closed_receipt(state, deadline_us)}, state},
-      else: {:reply, {:error, :half_open_busy}, state}
+    if state.state == :closed and state.control_health != :degraded and
+         not failure_drop_pending?(state),
+       do: {:reply, {:ok, closed_receipt(state, deadline_us)}, state},
+       else: {:reply, {:error, :half_open_busy}, state}
   end
 
   @impl true
@@ -996,11 +1019,6 @@ defmodule Lasso.Core.Support.CircuitBreaker do
       state.transition_generation,
       state.process_epoch
     )
-  end
-
-  defp closed_and_healthy?(state) do
-    state.state == :closed and state.control_health != :degraded and
-      not failure_drop_pending?(state)
   end
 
   defp closed_receipt(state, deadline_us) do

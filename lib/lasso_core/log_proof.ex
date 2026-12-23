@@ -698,10 +698,11 @@ defmodule LassoCore.LogProof do
 
   # A key a case-insensitive client takes for a field the proof reads, beside or instead of its
   # exact spelling, leaves the row unreadable.
-  defp exact_keys(row),
-    do: if(:lists.any(&aliased?/1, Map.keys(row)), do: :error, else: :ok)
-
-  defp aliased?(key), do: LogFilter.alias_of(key) != nil
+  defp exact_keys(row) do
+    if :lists.any(fn key -> LogFilter.alias_of(key) != nil end, Map.keys(row)),
+      do: :error,
+      else: :ok
+  end
 
   defp row_topics([topic | rest], acc) do
     case sized(topic, 32) do

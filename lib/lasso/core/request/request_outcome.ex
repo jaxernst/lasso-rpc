@@ -70,6 +70,9 @@ defmodule Lasso.RPC.RequestOutcome do
         blocks = Enum.map(facts.blocks, &("0x" <> Base.encode16(&1, case: :lower)))
         Map.put(outcome, :log_evidence, %{facts | blocks: blocks})
 
+      {:error, %{dispute: true}} ->
+        Map.put(outcome, :log_dispute, true)
+
       _unchecked ->
         outcome
     end

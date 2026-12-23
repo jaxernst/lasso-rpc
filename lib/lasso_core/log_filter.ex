@@ -26,7 +26,8 @@ defmodule LassoCore.LogFilter do
     "transactionIndex",
     "transactionHash",
     "logIndex",
-    "removed"
+    "removed",
+    "blockTimestamp"
   ]
   @folded %{
     "address" => "address",

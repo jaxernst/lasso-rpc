@@ -3,7 +3,7 @@ defmodule LassoCore.LogEvidence do
   Which `eth_getLogs` answers are checked against block evidence, and the verdict on one.
 
   A request is covered when its filter names one block by hash, or a numeric range of at most
-  `max_span/0` blocks, and `LassoCore.LogProof` can read its criteria. Every other request is
+  two blocks, and `LassoCore.LogProof` can read its criteria. Every other request is
   served as before with an unverified reason.
 
   Evidence for a requested block is a block `LassoCore.LogProof` verified, a verified header
@@ -54,10 +54,6 @@ defmodule LassoCore.LogEvidence do
           blocks: [<<_::256>>]
         }
 
-  @doc "The most blocks a numeric range may span and still be checked."
-  @spec max_span() :: pos_integer()
-  def max_span, do: @max_span
-
   @doc """
   The blocks a logs request's params name, or why it is not checked. `LogProof.span/1` reads
   the criteria through `LassoCore.LogFilter`, as strictly as a proof needs.
@@ -105,6 +101,10 @@ defmodule LassoCore.LogEvidence do
     )
   end
 
+  @doc "Whether a route whose last read failed at `at_us`, or `nil`, still counts as failed."
+  @spec failed_since?(integer() | nil, integer()) :: boolean()
+  def failed_since?(at_us, now_us), do: is_integer(at_us) and now_us - at_us <= @failed_ttl_us
+
   defp placed(place, routes, answering, now_us) do
     :lists.flatmap(
       fn {id, at_us} ->
@@ -117,8 +117,6 @@ defmodule LassoCore.LogEvidence do
   defp place(_answering?, true), do: :failed
   defp place(true, false), do: :answering
   defp place(false, false), do: :other
-
-  defp failed_since?(at_us, now_us), do: is_integer(at_us) and now_us - at_us <= @failed_ttl_us
 
   @doc """
   Whether a route's evidence reads count as failed for `source_order/3`, given how they ended and
@@ -138,12 +136,18 @@ defmodule LassoCore.LogEvidence do
   def settled?(selectors, evidence),
     do: :lists.all(fn selector -> Map.has_key?(evidence, selector) end, selectors)
 
-  @doc "The verdict on decoded `rows` for the covered `selectors`, given the evidence for each."
+  @doc """
+  The verdict on decoded `rows` for the covered `selectors`, given the evidence for each. A row
+  marked `:repeated` held a key twice and is judged on each key's last value: a contradiction
+  stands, and a match is `malformed_answer`, since clients that keep the first value read
+  another row.
+  """
   @spec judge([selector()], %{optional(selector()) => evidence()}, map(), term()) :: verdict()
   def judge(selectors, evidence, filter, rows) do
     case blocks(selectors, evidence, []) do
       {:ok, blocks} ->
         {committed, reason} = committed(rows, evidence)
+        reason = reason || if(repeated?(rows), do: :malformed_answer)
 
         case verdict(LogProof.compare(blocks, filter, committed)) do
           :matched when reason != nil -> {:unverified, reason}
@@ -206,6 +210,52 @@ defmodule LassoCore.LogEvidence do
     )
   end
 
+  @doc "The numbered blocks the answer has no row in, each with its evidence's hash or `nil`."
+  @spec unnamed([selector()], %{optional(selector()) => evidence()}, [map()]) ::
+          [{selector(), <<_::256>> | nil}]
+  def unnamed(selectors, evidence, rows) do
+    :lists.flatmap(
+      fn
+        {:number, number} = selector ->
+          hash = evidence_hash(Map.get(evidence, selector))
+          if row_at?(rows, number), do: [], else: [{selector, hash}]
+
+        {:hash, _hash} ->
+          []
+      end,
+      selectors
+    )
+  end
+
+  @doc """
+  Whether an alternate named the original evidence's block at every height, from its verdict and
+  its own headers for `unnamed/3`'s blocks: `:none` if any is missing, `:other` if one differs.
+  """
+  @spec named(verdict(), [:same | :other | :none]) :: :same | :other | :none
+  def named(verdict, outcomes) do
+    cond do
+      :lists.member(:none, outcomes) -> :none
+      :lists.member(:other, outcomes) or verdict == {:unverified, :different_block} -> :other
+      true -> :same
+    end
+  end
+
+  @doc """
+  Whether each hash the alternate's own headers named is the one `evidence` holds at that block,
+  so its answer can be judged on that evidence. Rows need no check here: a row naming another
+  hash never matches the evidence.
+  """
+  @spec names_side?([{selector(), <<_::256>> | nil}], %{optional(selector()) => evidence()}) ::
+          boolean()
+  def names_side?(headers, evidence) do
+    :lists.all(
+      fn {selector, hash} ->
+        hash != nil and evidence_hash(Map.get(evidence, selector)) == hash
+      end,
+      headers
+    )
+  end
+
   @doc """
   The verdict once each block `to_confirm/5` named was read again: `:same` when the header names
   the evidence's hash, `:other` when it names another and `:none` without a header in time. Only
@@ -223,6 +273,25 @@ defmodule LassoCore.LogEvidence do
 
   defp convicted({:unverified, :different_block}), do: {:contradicted, :different_block}
   defp convicted(verdict), do: verdict
+
+  @doc """
+  What a request gets when the answer it held is all that is left: `:error`, a retryable error,
+  when upstreams disagree about a block and none of the others settled it, otherwise
+  `:serve_marked`, the held answer marked unverified. A check that could not finish is always
+  served, and `on_dispute` names what a dispute gets.
+  """
+  @spec held(finding(), :error | :serve_marked) :: :error | :serve_marked
+  def held(%{verdict: {:unverified, :sources_disagree}}, :error), do: :error
+  def held(_finding, _on_dispute), do: :serve_marked
+
+  @doc "What a request whose upstreams disagree about a block gets, as `held/2` reads it."
+  @spec on_dispute() :: :error | :serve_marked
+  def on_dispute, do: :error
+
+  defp repeated?(rows) when is_list(rows),
+    do: :lists.any(fn row -> match?(%{repeated: true}, row) end, rows)
+
+  defp repeated?(_rows), do: false
 
   # The rows the evidence commits, and why any other row leaves the answer unverified: a block
   # proven only by its header's bloom commits no row, and verified receipts commit none past
