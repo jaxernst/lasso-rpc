@@ -23,7 +23,9 @@ defmodule LassoCore.Engine.Quorum do
   observation, so two contradicted answers end in an error. Whether an unresolved disagreement
   returns an error or serves the lane's answer marked is `on_dispute`: `:error` or
   `:serve_marked`. With `observe: true` the lane's own reply is always served and the verdict
-  is still computed. Waits and proofs end 50 ms before the request deadline.
+  is still computed; the reply and its time differ from the lane alone only by the wait after
+  an accepted answer, so a lane error ends the request at once with `{:unavailable, :lane_failed}`.
+  Waits and proofs end 50 ms before the request deadline.
 
   Verdicts: `:agreed`; `:settled` when the proof contradicted only the other side and matched
   the served side on every differing block, or when every difference is `:unread` and the
@@ -104,6 +106,9 @@ defmodule LassoCore.Engine.Quorum do
   @doc "What the Engine does next."
   @spec decide(map(), integer(), integer()) :: {map(), action()}
   def decide(%{lane: :open} = quorum, _now_us, _deadline_us), do: {quorum, :hold}
+
+  def decide(%{lane: {:failed, %{cancel: cancel}}, settings: %{observe: true}} = quorum, _, _),
+    do: {quorum, own(quorum, cancel, {:unavailable, :lane_failed})}
 
   def decide(%{lane: {:failed, lane}, peer: peer} = quorum, now_us, deadline_us) do
     %{cancel: cancel, ending: ending, sent: sent} = lane

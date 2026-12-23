@@ -261,3 +261,11 @@
  [{0,{start,#{log_range => {100,199}},#{},#{}},[{dispatch,1,primary,next,request,1000000},{dispatch,2,quorum,peer,request,1000000}]},
   {10,{result,1,{ok,a,#{log_check => {matched,[]}, operator => <<"op-a">>}}},[{timer,200010}]},
   {20,{result,2,{ok,b,#{log_check => {matched,[]}, operator => nil}}},[{finish,#{v => 1, ending => winner, reply => {attempt,1}, sends => 2, log_quorum => {unavailable,operator_unknown}}}]}]}.
+{quorum_observe_lane_error_cancels_pending_peer, #{max_sends => 2, hedge_after_us => none, settle => {log_quorum, #{wait_us => 200000, proof_us => 300000, prove_max => 8, on_dispute => error, observe => true}}}, 1000000,
+ [{0,{start,#{log_range => {100,199}},#{},#{}},[{dispatch,1,primary,next,request,1000000},{dispatch,2,quorum,peer,request,1000000}]},
+  {10,{result,1,{failure,a,execution_revert,terminal,#{}}},[{cancel,2,winner},{finish,#{v => 1, ending => winner, reply => {held,1,as_is}, sends => 2, log_quorum => {unavailable,lane_failed}}}]},
+  {50000,{result,2,{ok,b,#{log_check => {matched,[{100,<<"0xaa">>,1700000100,1,<<"d1">>},{150,<<"0xbb">>,1700000150,2,<<"d2">>}]}, operator => <<"op-b">>}}},[]}]}.
+{quorum_observe_unsent_lane_keeps_its_own_error, #{max_sends => 2, hedge_after_us => none, settle => {log_quorum, #{wait_us => 200000, proof_us => 300000, prove_max => 8, on_dispute => error, observe => true}}}, 1000000,
+ [{0,{start,#{log_range => {100,199}},#{},#{}},[{dispatch,1,primary,next,request,1000000},{dispatch,2,quorum,peer,request,1000000}]},
+  {5,{result,2,{failure,b,server_error,terminal,#{}}},[]},
+  {10,{result,1,{predispatch,primary,no_candidate,nil}},[{finish,#{v => 1, ending => no_candidate, reply => {local,admission_unavailable}, sends => 1, log_quorum => {unavailable,lane_failed}}}]}]}.

@@ -103,6 +103,8 @@ defmodule LassoCore.EngineTest do
       count = if dense, do: pick([1, 2]), else: pick([0, 1, 2, 3, 3])
       fleet = for route <- 0..(count - 1)//1, do: quorum_upstream(route, dense)
 
+      abort_at = pick([nil, nil, nil, nil, nil, nil, 3, 120_000, 700_000])
+
       run =
         EngineSimulation.run(policy, @quorum_deadline, fleet,
           start: {:start, %{log_range: {100, 199}}, %{}, %{}},
@@ -112,11 +114,12 @@ defmodule LassoCore.EngineTest do
               do: pick([:hang, proof(), proof(), proof()]),
               else: pick([:hang, proof(), proof()])
             ),
-          abort_at: pick([nil, nil, nil, nil, nil, nil, 3, 120_000, 700_000])
+          abort_at: abort_at
         )
 
       context = "seed #{seed} #{inspect(policy)}\n#{inspect(run.log, limit: :infinity)}"
       check_quorum_laws(run, policy, context)
+      if settings.observe, do: check_observed_walk(run, policy, fleet, abort_at, context)
     end
   end
 
@@ -314,6 +317,52 @@ defmodule LassoCore.EngineTest do
     check_quorum_reply(settings, roles, reports, outcome, context)
     check_quorum_evidence(settings, roles, reports, outcome, context)
     check_no_dispatch_after_abort(before, context)
+  end
+
+  # Under observation the reply and its time are the lane's walk alone, but for the wait after an
+  # accepted answer, or the caller leaving during that wait.
+  defp check_observed_walk(run, policy, fleet, abort_at, context) do
+    {:log_quorum, %{wait_us: wait, proof_us: proof}} = policy.settle
+    plain_policy = %{settle: :first_accepted, max_sends: policy.max_sends, hedge_after_us: :none}
+    lane_fleet = Enum.map(fleet, &Map.delete(&1, :facts))
+    plain = EngineSimulation.run(plain_policy, @quorum_deadline, lane_fleet, abort_at: abort_at)
+    {observed_at, observed} = lane_finish(run.log)
+    {plain_at, plain_reply} = lane_finish(plain.log)
+    context = context <> "\nplain #{inspect(plain.log, limit: :infinity)}"
+
+    case {observed, plain_reply} do
+      {same, same} when elem(same, 0) == :attempt ->
+        assert observed_at >= plain_at and observed_at <= plain_at + wait + proof, context
+
+      {same, same} ->
+        assert observed_at == plain_at, context
+
+      {{:stopped, :caller_gone}, {:attempt, _}} ->
+        assert observed_at == abort_at and abort_at >= plain_at, context
+
+      _different ->
+        flunk(context)
+    end
+  end
+
+  # The finish time and reply, with attempt IDs counted among the lane's dispatches only.
+  defp lane_finish(log) do
+    lane =
+      for {_, {:dispatch, id, role, _, :request, _}} <- log,
+          role not in [:quorum, :evidence],
+          do: id
+
+    index = lane |> Enum.with_index() |> Map.new()
+    [{at, %{reply: reply}}] = for {at, {:finish, outcome}} <- log, do: {at, outcome}
+
+    reply =
+      case reply do
+        {:attempt, id} -> {:attempt, index[id]}
+        {:held, id, kind} -> {:held, index[id], kind}
+        other -> other
+      end
+
+    {at, reply}
   end
 
   defp check_quorum_sends(run, policy, roles, cancels, outcome, context) do
