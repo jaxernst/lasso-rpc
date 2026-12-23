@@ -67,6 +67,12 @@ defmodule Lasso.Config.ObservationPolicyReloadTest do
       end)
 
       ConfigStore.reload()
+
+      :sys.replace_state(ConfigStore, fn state ->
+        if state.retry_timer, do: Process.cancel_timer(state.retry_timer)
+        %{state | retry_timer: nil}
+      end)
+
       Application.put_env(:lasso, :http_client, original_client)
       Plug.Cowboy.shutdown(ref)
       File.rm_rf!(root)
