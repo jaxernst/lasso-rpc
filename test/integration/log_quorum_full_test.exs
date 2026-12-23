@@ -205,6 +205,31 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert_released(context)
     end
 
+    test "is proven on the lane answer the comparison held when recovery restores it",
+         %{chain: chain} = context do
+      block = block()
+      number = block_number()
+      behind = %{fixture(block) | head: number - 1}
+      host = fn name -> if name == "b", do: "localhost", else: "127.0.0.1" end
+
+      add_upstreams(
+        chain,
+        [{"a", [], behind}, {"c", nil, fixture(block)}, {"b", block["logs"], fixture(block)}],
+        host
+      )
+
+      put_heights(chain, [{"a", number - 1}, {"b", number + 0x100}, {"c", number + 0x100}])
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain, block_filter())
+      assert result == block["logs"]
+      assert meta["selected_provider"]["id"] == "b"
+      assert calls() == %{"a" => 1, "b" => 1, "c" => 1}
+
+      assert %{"status" => "settled", "peer" => "b"} = meta["log_check"]["comparison"]
+
+      assert_released(context)
+    end
+
     test "is settled for the peer's longer answer when the proof decides the tail",
          %{chain: chain} = context do
       block = block()

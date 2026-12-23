@@ -1276,8 +1276,13 @@ defmodule Lasso.RPC.RequestRunner do
     end
   end
 
+  # The proof reads the answers the Engine compared, which recovery may have restored.
   defp prove(
-         %{quorum: %{lane: lane, peer: {_tag, peer, _}}, attempts: attempts, walk: walk},
+         %{
+           engine: %{quorum: %{lane: {:answer, lane, _, _, _}, peer: {:answer, peer, _, _, _}}},
+           attempts: attempts,
+           walk: walk
+         },
          blocks,
          until
        ) do
