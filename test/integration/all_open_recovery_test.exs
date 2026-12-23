@@ -7,6 +7,7 @@ defmodule Lasso.AllOpenRecoveryTest do
   use ExUnit.Case, async: false
 
   alias Lasso.Providers
+  alias Lasso.Providers.Catalog
   alias Lasso.Test.CircuitBreakerHelper
   alias Lasso.Testing.ChainHelper
 
@@ -23,14 +24,11 @@ defmodule Lasso.AllOpenRecoveryTest do
 
       case Agent.get(opts[:modes], &Map.fetch!(&1, name)) do
         :ok ->
-          result =
-            case body["method"] do
-              "eth_chainId" -> "0x" <> Integer.to_string(opts[:chain], 16)
-              "eth_blockNumber" -> "0x3"
-              _ -> name
-            end
+          answer(conn, body, opts)
 
-          send_resp(conn, 200, Jason.encode!(%{jsonrpc: "2.0", id: body["id"], result: result}))
+        {:slow, ms} ->
+          Process.sleep(ms)
+          answer(conn, body, opts)
 
         :down ->
           send_resp(conn, 503, "unavailable")
@@ -44,6 +42,17 @@ defmodule Lasso.AllOpenRecoveryTest do
           |> put_resp_header("retry-after", Integer.to_string(seconds))
           |> send_resp(429, "slow down")
       end
+    end
+
+    defp answer(conn, body, opts) do
+      result =
+        case body["method"] do
+          "eth_chainId" -> "0x" <> Integer.to_string(opts[:chain], 16)
+          "eth_blockNumber" -> "0x3"
+          _ -> opts[:name]
+        end
+
+      send_resp(conn, 200, Jason.encode!(%{jsonrpc: "2.0", id: body["id"], result: result}))
     end
   end
 
@@ -214,6 +223,81 @@ defmodule Lasso.AllOpenRecoveryTest do
     assert served_by_a - started < 3_500
   end
 
+  test "a short-budget half-open timeout costs one cooldown, then stays neutral", ctx do
+    put_method_timeout("web3_clientVersion", 150)
+    id = "recovery-#{ctx.chain}-a"
+    assert %{"result" => "a"} = rpc(ctx.chain, "net_version", id)
+    watch_circuit(Catalog.lookup_instance_id("public", ctx.chain, id))
+    set_modes(ctx, a: :down)
+
+    assert Enum.find_value(1..15, fn _ ->
+             rpc(ctx.chain, "net_version", id)
+
+             receive do
+               {:circuit, :open, %{reason: :failure_threshold_exceeded}} -> true
+             after
+               50 -> nil
+             end
+           end)
+
+    # The provider recovers but answers in 400 ms: too slow for a 150 ms budget, in time for
+    # a 1 s one. The first caller after the cooldown has the short budget and takes the trial.
+    set_modes(ctx, a: {:slow, 400})
+    assert_receive {:circuit, :proactive_recovery, _}, 1_500
+    assert timeout?(rpc(ctx.chain, "web3_clientVersion", id))
+
+    assert_receive {:circuit, :open,
+                    %{
+                      from_state: :half_open,
+                      reason: :reopen_due_to_failure,
+                      error_category: :timeout
+                    }},
+                   1_000
+
+    # That costs one more cooldown, and the next success from any caller closes the circuit.
+    reopened_at = now()
+    assert_receive {:circuit, :proactive_recovery, _}, 1_500
+    assert now() - reopened_at <= 1_050 + 100
+    assert %{"result" => "a"} = rpc(ctx.chain, "net_version", id)
+    assert_receive {:circuit, :close, %{from_state: :half_open, reason: :recovered}}, 1_000
+
+    # On a closed circuit the same short-budget timeouts reach the provider and stay neutral.
+    drain_circuit_events()
+    closed_at = now()
+    for _ <- 1..3, do: assert(timeout?(rpc(ctx.chain, "web3_clientVersion", id)))
+    assert length(hit_times(ctx, "a", closed_at, "web3_clientVersion")) == 3
+    refute_receive {:circuit, _event, _metadata}, 500
+    assert %{"result" => "a"} = rpc(ctx.chain, "net_version", id)
+  end
+
+  defp watch_circuit(instance_id) do
+    handler = {__MODULE__, make_ref()}
+    events = [:open, :close, :half_open, :proactive_recovery, :failure]
+
+    :ok =
+      :telemetry.attach_many(
+        handler,
+        Enum.map(events, &[:lasso, :circuit_breaker, &1]),
+        fn [:lasso, :circuit_breaker, event], _measurements, metadata, pid ->
+          if metadata.instance_id == instance_id and metadata.transport == :http,
+            do: send(pid, {:circuit, event, metadata})
+        end,
+        self()
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+  end
+
+  defp drain_circuit_events do
+    receive do
+      {:circuit, _event, _metadata} -> drain_circuit_events()
+    after
+      0 -> :ok
+    end
+  end
+
+  defp timeout?(response), do: match?(%{"error" => %{"code" => -32_007}}, response)
+
   defp refused?(%{"error" => %{"message" => message}}),
     do: String.contains?(message, "All circuits open")
 
@@ -235,10 +319,12 @@ defmodule Lasso.AllOpenRecoveryTest do
     Agent.update(ctx.modes, &Map.merge(&1, modes))
   end
 
-  defp hit_times(ctx, name, since) do
+  defp hit_times(ctx, name, since, method \\ nil) do
     ctx.hits
     |> Agent.get(& &1)
-    |> Enum.filter(fn {hit, _method, at} -> hit == name and at >= since end)
+    |> Enum.filter(fn {hit, sent, at} ->
+      hit == name and at >= since and method in [nil, sent]
+    end)
     |> Enum.map(&elem(&1, 2))
     |> Enum.sort()
   end
@@ -262,15 +348,16 @@ defmodule Lasso.AllOpenRecoveryTest do
     end)
   end
 
-  defp rpc(chain) do
+  defp rpc(chain, method \\ "web3_clientVersion", provider \\ nil) do
     port = LassoWeb.Endpoint.config(:http)[:port]
-    url = "http://127.0.0.1:#{port}/rpc/profile/public/priority/#{chain}"
+    route = if provider, do: "provider/#{provider}", else: "priority"
+    url = "http://127.0.0.1:#{port}/rpc/profile/public/#{route}/#{chain}"
 
     body =
       Jason.encode!(%{
         jsonrpc: "2.0",
         id: System.unique_integer([:positive]),
-        method: "web3_clientVersion",
+        method: method,
         params: []
       })
 
