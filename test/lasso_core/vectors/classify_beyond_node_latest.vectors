@@ -1,0 +1,13 @@
+%% LassoCore.Classify: a node that names its own latest block below the requested one. Each term
+%% after the first is {Function, Args, Result}. The whole sentence must match, both heights must be
+%% numbers and the requested one must be higher, so other "beyond" wording keeps its own category.
+{module,'Elixir.LassoCore.Classify'}.
+{categorize,[-32000,<<"block 1000 is beyond the latest block 999 of this node, retry later">>],{ok,block_not_available}}.
+{categorize,[-32000,<<"Block 74103951 is beyond the latest block 74103950 of this node, retry later.">>],{ok,block_not_available}}.
+{'retriable?',[-32000,<<"block 1000 is beyond the latest block 999 of this node, retry later">>],{ok,true}}.
+{categorize,[-32000,<<"block 999 is beyond the latest block 999 of this node, retry later">>],{ok,unclassified_server_error}}.
+{categorize,[-32000,<<"block 99 is beyond the latest block 1000 of this node, retry later">>],{ok,unclassified_server_error}}.
+{categorize,[-32000,<<"block 0x3e8 is beyond the latest block 0x3e7 of this node, retry later">>],{ok,unclassified_server_error}}.
+{categorize,[-32000,<<"block 1000 is beyond the latest block 999 of this node, retry later or use an api key">>],{ok,auth_error}}.
+{categorize,[-32000,<<"block 1000 is beyond the latest block 999 of your plan">>],{ok,unclassified_server_error}}.
+{categorize,[-32000,<<"execution reverted: block 1000 is beyond the latest block 999 of this node, retry later">>],{ok,execution_revert}}.
