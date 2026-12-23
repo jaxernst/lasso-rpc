@@ -32,7 +32,7 @@ defmodule Lasso.RPC.LogQuorum do
     wait_us: 500_000,
     proof_us: 500_000,
     prove_max: 8,
-    on_dispute: :error,
+    on_dispute: LassoCore.LogEvidence.on_dispute(),
     observe: true
   }
 
