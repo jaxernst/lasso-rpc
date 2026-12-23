@@ -335,6 +335,40 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     end
   end
 
+  for {name, config} <- [
+        {"past its block range limit", %{capabilities: %{limits: %{max_block_range: 5}}}},
+        {"without the range's history",
+         %{capabilities: %{limits: %{history_from: %{block: @to + 1}}}}},
+        {"with a request budget whose burst would drop below half",
+         %{request_budget: %{requests_per_second: 1, burst: 1}}}
+      ] do
+    test "a candidate #{name} is passed over for the next peer", %{chain: chain} = context do
+      add_upstreams(chain, [
+        {"a", rows()},
+        {"b", rows(), unquote(Macro.escape(config))},
+        {"c", rows()}
+      ])
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain)
+      assert result == rows()
+      assert calls() == %{"a" => 1, "c" => 1}
+      assert sends(0) == 1
+      assert %{"status" => "compared", "peer" => "c"} == meta["log_check"]["comparison"]
+      assert_released(context)
+    end
+  end
+
+  test "an answer over the observation size limit is still compared", %{chain: chain} = context do
+    max = Application.get_env(:lasso, :log_quorum_max_bytes)
+    on_exit(fn -> restore(:log_quorum_max_bytes, max) end)
+    Application.put_env(:lasso, :log_quorum_max_bytes, 64)
+    add_upstreams(chain, [{"a", rows()}, {"b", tl(rows())}])
+
+    assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} = meta(chain)
+    assert calls() == %{"a" => 1, "b" => 1}
+    assert_released(context)
+  end
+
   test "a budgeted peer with most of its burst free is asked", %{chain: chain} = context do
     budget = %{request_budget: %{requests_per_second: 1_000, burst: 1_000}}
     add_upstreams(chain, [{"a", rows()}, {"b", rows(), budget}])

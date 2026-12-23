@@ -48,6 +48,7 @@ defmodule Lasso.RPC.LogQuorum do
 
   # Candidates looked at for a peer before the comparison is refused.
   @peer_tries 4
+  @full_peer_tries 16
 
   @margin_us 50_000
 
@@ -513,19 +514,36 @@ defmodule Lasso.RPC.LogQuorum do
   def start_peer(%{channel: lane, rest: rest, ctx: ctx} = walk, adapter) do
     {_from, to} = range(ctx)
 
+    ready = &ready(walk, adapter, &1, &2)
+
     with :ok <- check(UpstreamAdmission.half_free?(), :node_busy),
          :ok <- check(lane.transport == :http, :lane_websocket),
-         {:ok, channel, peer_rest} <- pick(rest, ctx, candidate(lane, :full), to, :full),
-         peer = %{walk | channel: channel, source: peer_rest, rest: peer_rest, passed_over: []},
-         {:ok, peer} <- admit(peer),
-         {:ok, peer, deadline} <- reserve_peer(peer),
-         {:ok, lease} <- peer_capacity(adapter, peer),
-         {:ok, peer} <- activate(peer, deadline, lease) do
+         {:ok, peer, lease} <- pick(rest, ctx, candidate(lane, :full), to, {:full, ready}) do
       {:ok, spawn_peer(peer, lease), %{ctx | request: peer.ctx.request}}
     else
       {:refused, reason} -> {:refused, reason, ctx}
     end
   end
+
+  # A candidate becomes the peer once it is admitted for the request's params through a closed
+  # circuit, holds a send reservation and has provider capacity; otherwise the next one is tried.
+  defp ready(walk, adapter, channel, rest) do
+    peer = %{walk | channel: channel, source: rest, rest: rest, passed_over: []}
+
+    with {:ok, peer} <- admit(peer),
+         {:ok, peer, deadline} <- reserved(reserve_peer(peer), peer),
+         {:ok, lease} <- reserved(peer_capacity(adapter, peer), peer),
+         {:ok, peer} <- activate(peer, deadline, lease) do
+      {:ok, peer, lease}
+    end
+  end
+
+  defp reserved({:refused, _reason} = refused, peer) do
+    Shell.effect(:abandon_receipt, peer)
+    refused
+  end
+
+  defp reserved(reserved, _peer), do: reserved
 
   defp reserve_peer(%{ctx: %{request: %{budget: budget} = request} = ctx} = peer) do
     budget = %{budget | dispatch_limit: budget.dispatch_limit + 1}
@@ -619,9 +637,10 @@ defmodule Lasso.RPC.LogQuorum do
   @spec facts(map(), RequestContext.t()) :: map()
   def facts(%{decision: {:ok, %Success{} = success}, channel: %Channel{} = channel}, ctx) do
     check =
-      if is_binary(success.raw_bytes) and not large?(success.raw_bytes),
-        do: {:matched, blocks(success)},
-        else: :unchecked
+      if is_list(success.log_blocks) or
+           (is_binary(success.raw_bytes) and not large?(success.raw_bytes)),
+         do: {:matched, blocks(success)},
+         else: :unchecked
 
     facts = %{operator: operator(channel), head: tracked(ctx.chain_id, channel)}
     if check == {:matched, :unreadable}, do: facts, else: Map.put(facts, :log_check, check)
@@ -735,9 +754,13 @@ defmodule Lasso.RPC.LogQuorum do
   defp bucket(_channel), do: nil
 
   # Observation passes over a candidate whose tracked head is below the range's end; a request's
-  # own comparison only prefers one that has reached it.
-  defp pick(source, ctx, lane, to, mode),
-    do: next_peer(source, {ctx, lane, to, mode}, @peer_tries, :no_peer, nil)
+  # own comparison only prefers one that has reached it, and goes on past a candidate that
+  # cannot take the request until one is ready.
+  defp pick(source, ctx, lane, to, :observe),
+    do: next_peer(source, {ctx, lane, to, :observe}, @peer_tries, :no_peer, nil)
+
+  defp pick(source, ctx, lane, to, full),
+    do: next_peer(source, {ctx, lane, to, full}, @full_peer_tries, :no_peer, nil)
 
   defp next_peer(
          %CandidateCursor{} = cursor,
@@ -750,7 +773,7 @@ defmodule Lasso.RPC.LogQuorum do
     case CandidateCursor.next_with_evidence(cursor) do
       {:ok, channel, rest} ->
         cond do
-          not Quorum.eligible?(lane, candidate(channel, mode)) or
+          not Quorum.eligible?(lane, candidate(channel, mode_of(mode))) or
               Shell.learned_method_refused?(ctx, channel) ->
             next_peer(rest, wanted, tries - 1, refusal, behind)
 
@@ -758,7 +781,10 @@ defmodule Lasso.RPC.LogQuorum do
             next_peer(rest, wanted, tries - 1, :behind, behind || {channel, rest})
 
           true ->
-            {:ok, channel, rest}
+            case take(mode, channel, rest) do
+              {:refused, reason} -> next_peer(rest, wanted, tries - 1, reason, behind)
+              taken -> taken
+            end
         end
 
       _done_or_stale ->
@@ -769,8 +795,14 @@ defmodule Lasso.RPC.LogQuorum do
   defp next_peer(_source, {_ctx, _lane, _to, mode}, _tries, refusal, behind),
     do: passed(refusal, behind, mode)
 
-  defp passed(_refusal, {channel, rest}, :full), do: {:ok, channel, rest}
+  defp passed(_refusal, {channel, rest}, {:full, _ready} = mode), do: take(mode, channel, rest)
   defp passed(refusal, _behind, _mode), do: {:refused, refusal}
+
+  defp take({:full, ready}, channel, rest), do: ready.(channel, rest)
+  defp take(:observe, channel, rest), do: {:ok, channel, rest}
+
+  defp mode_of({:full, _ready}), do: :full
+  defp mode_of(mode), do: mode
 
   defp behind?(head), do: is_integer(head) and head < 0
 

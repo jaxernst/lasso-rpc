@@ -789,7 +789,11 @@ The peer is the next candidate `LassoCore.Engine.Quorum.eligible?/2` admits, as 
 observation, with two differences: a provider with a declared request budget may be the peer
 when it can take a call now and at least half its burst stays free, and a candidate whose
 tracked head is below the range's end is taken only when no other is. It must pass the same
-circuit, history and block range limits ordinary routing applies. No peer is sent from a
+circuit, history and block range limits ordinary routing applies, and get a send reservation
+and provider capacity; a candidate that fails one is passed over for the next, up to 16
+candidates, and only the one chosen is sent to. Digests come from the HTTP transport's own
+read, so `:lasso, :log_quorum_max_bytes` does not apply; the ordinary response limit and the
+half-of-in-flight-bytes gate bound the peer's held answer. No peer is sent from a
 WebSocket lane or while the node's attempts or response bytes in flight are over half its
 limits.
 
