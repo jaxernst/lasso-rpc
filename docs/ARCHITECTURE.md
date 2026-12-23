@@ -820,8 +820,9 @@ header read. One route's reads get at most 2 s together, so a fetch holds its sl
 4 s at worst, and reads still out on the first route are stopped when the fetch moves on. The
 fetch reads the header first, as a system request pinned to its route, outside the request's
 send budget, with the `:log_evidence` observation activity, which reports to the route's breaker
-as neutral and asks for no probe. It is admitted only through a closed, healthy circuit, so it
-never takes a recovering provider's half-open attempt from a request that could settle it. A verified header counts only for the block the request names,
+as neutral and asks for no probe. Every evidence read is admitted only through a closed, healthy
+circuit, so none takes a recovering provider's half-open attempt from a request that could settle
+it. A verified header counts only for the block the request names,
 by hash or number, and only then is its bloom read. Receipts are read, by the header's hash so
 that they are that block's even if the upstream moves to another at its height, once the header
 shows that any waiting filter's bloom admits the block, unless the node already holds a verified block

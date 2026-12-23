@@ -119,7 +119,9 @@ defmodule LassoCore.LogProof do
     {:quantity, "blobGasUsed"},
     {:quantity, "excessBlobGas"},
     {:data, "parentBeaconBlockRoot"},
-    {:data, "requestsHash"}
+    {:data, "requestsHash"},
+    {:data, "blockAccessListHash"},
+    {:quantity, "slotNumber"}
   ]
   # JSON keys that are body, derived or chain metadata rather than header fields.
   @header_uncommitted ~w(hash size transactions uncles withdrawals totalDifficulty

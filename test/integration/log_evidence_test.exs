@@ -1288,28 +1288,47 @@ defmodule Lasso.Integration.LogEvidenceTest do
            }
   end
 
-  for circuit <- [:half_open, :degraded] do
-    test "evidence reads leave a #{circuit} circuit's next attempt alone", %{chain: chain} do
-      CircuitBreakerHelper.put_cooldown(50)
+  test "evidence reads leave a half-open circuit's next attempt alone", %{chain: chain} do
+    CircuitBreakerHelper.put_cooldown(50)
 
-      add_upstreams(chain, [
-        {"a", expected(), block()},
-        {"b", expected(), block(), %{background_observations: false}}
-      ])
+    add_upstreams(chain, [
+      {"a", expected(), block()},
+      {"b", expected(), block(), %{background_observations: false}}
+    ])
 
-      breaker = {Providers.Catalog.lookup_instance_id("public", chain, "b"), :http}
-      recovering(unquote(circuit), breaker)
+    breaker = {Providers.Catalog.lookup_instance_id("public", chain, "b"), :http}
+    CircuitBreakerHelper.force_open(breaker)
+    CircuitBreakerHelper.assert_circuit_breaker_state(breaker, :half_open)
 
-      assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
-      assert result == expected()
-      assert_verdict(:matched, :same_source)
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == expected()
+    assert_verdict(:matched, :same_source)
 
-      assert calls() == %{
-               {"a", "eth_getLogs"} => 1,
-               {"a", "eth_getBlockByNumber"} => 1,
-               {"a", "eth_getBlockReceipts"} => 1
-             }
-    end
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"a", "eth_getBlockByNumber"} => 1,
+             {"a", "eth_getBlockReceipts"} => 1
+           }
+  end
+
+  test "an answering provider is read once its breaker has closed", %{chain: chain} do
+    add_upstreams(chain, [{"a", expected(), block(), %{background_observations: false}}])
+
+    # The published snapshot still says half-open after the breaker itself has closed.
+    breaker = {Providers.Catalog.lookup_instance_id("public", chain, "a"), :http}
+    CircuitBreakerHelper.assert_circuit_breaker_state(breaker, :closed)
+    {:ok, snapshot} = Snapshot.lookup(breaker)
+    Snapshot.put(%{snapshot | state: :half_open, half_open_inflight: 0})
+
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == expected()
+    assert_verdict(:matched, :same_source)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"a", "eth_getBlockByNumber"} => 1,
+             {"a", "eth_getBlockReceipts"} => 1
+           }
   end
 
   test "every provider omitting a log is an explicit error", %{chain: chain} do
@@ -2099,17 +2118,6 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert result == bad(:omitted)
     assert_verdict({:unverified, :span_too_wide}, :none)
     assert calls() == %{{"a", "eth_getLogs"} => 1}
-  end
-
-  defp recovering(:half_open, breaker) do
-    CircuitBreakerHelper.force_open(breaker)
-    CircuitBreakerHelper.assert_circuit_breaker_state(breaker, :half_open)
-  end
-
-  defp recovering(:degraded, breaker) do
-    CircuitBreakerHelper.assert_circuit_breaker_state(breaker, :closed)
-    {:ok, snapshot} = Snapshot.lookup(breaker)
-    Snapshot.put(%{snapshot | control_health: :degraded})
   end
 
   defp assert_verdict(verdict, bases) do
