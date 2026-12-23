@@ -441,7 +441,9 @@ defmodule Lasso.RPC.RequestRunner do
   # through its rows or its own upstream's header. Naming the original evidence's block everywhere
   # keeps its first verdict; naming another sends it to the dispute's other side, the evidence of
   # the instance whose header named the other block, as `LogEvidence.second/2` reads it, where only
-  # a full match that is not its own is served, unverified; a missing header refuses it. An
+  # a full match that is not its own is served, unverified; a missing header refuses it. A
+  # match on its own evidence that names the original evidence's block everywhere is served
+  # unverified when a third instance's header names each block it supplied. An
   # answer with rows past the last receipt is held the same way, and gives way only to an
   # alternate that matches the same blocks, whoever supplied their evidence, since it is bound to
   # their hashes; an alternate with such rows too ends the search, and the original is served.
@@ -490,6 +492,12 @@ defmodule Lasso.RPC.RequestRunner do
   defp contested(%{evidence: %{named: :same}} = state, %{basis: :independent} = finding, report)
        when finding.verdict in @complete,
        do: {state, %{report | recovery: nil}}
+
+  defp contested(%{evidence: %{named: :same, vouched: true}} = state, finding, report)
+       when finding.verdict == :matched do
+    state = put_in(state.walk.ctx.log_evidence, %{finding | verdict: @contested})
+    {state, %{report | recovery: nil}}
+  end
 
   defp contested(state, finding, _report), do: refused(state, finding.verdict)
 
