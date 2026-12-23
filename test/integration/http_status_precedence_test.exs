@@ -249,8 +249,7 @@ defmodule Lasso.HTTPStatusPrecedenceTest do
          %{}, "60", 55_000, 60_000},
         {"huge message without header",
          "Try again in " <> String.duplicate("9", 307) <> " seconds", %{}, nil, 595_000, 600_000},
-        {"malformed seconds suffix", "Rate limited", %{retry_after: "120ms"}, nil, 25_000,
-         30_000},
+        {"malformed seconds suffix", "Rate limited", %{retry_after: "120ms"}, nil, 0, 250},
         {"message seconds", "Rate limit. Try again in 120 seconds", %{}, nil, 115_000, 120_000},
         {"data seconds", "Rate limited", %{retry_after: 120}, nil, 115_000, 120_000},
         {"HTTP date", "Rate limited", %{retry_after_ms: 600_000}, :future, 115_000, 120_000}

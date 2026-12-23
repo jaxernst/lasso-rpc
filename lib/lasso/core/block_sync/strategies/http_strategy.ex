@@ -40,7 +40,6 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   @max_consecutive_failures 3
   @degraded_threshold 2
   @unhealthy_threshold 5
-  @quota_exhaustion_poll_delay_ms :timer.hours(1)
 
   defmodule PollPlan do
     @moduledoc false
@@ -423,14 +422,6 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
     if ErrorClassification.provider_health_failure?(category) do
       apply_health_failure(state, reason)
     else
-      if category == :rate_limit do
-        InstanceState.record_rate_limit(
-          state.instance_id,
-          :http,
-          rate_limit_ttl_ms(reason)
-        )
-      end
-
       write_health_success(state.instance_id)
       maybe_signal_recovery(state)
       %{state | consecutive_failures: 0}
@@ -463,22 +454,6 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   end
 
   defp maybe_signal_recovery(_state), do: :ok
-
-  defp rate_limit_ttl_ms(%JError{data: data} = error) do
-    retry_after_ms =
-      if is_map(data),
-        do: Map.get(data, :retry_after_ms) || Map.get(data, "retry_after_ms"),
-        else: nil
-
-    ttl_ms = valid_retry_after_ms(retry_after_ms)
-
-    if ErrorClassification.quota_exhausted?(error.message),
-      do: max(ttl_ms, @quota_exhaustion_poll_delay_ms),
-      else: ttl_ms
-  end
-
-  defp valid_retry_after_ms(value) when is_integer(value) and value > 0, do: value
-  defp valid_retry_after_ms(_value), do: 30_000
 
   defp write_health_success(instance_id) do
     :ets.insert(
