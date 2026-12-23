@@ -63,6 +63,11 @@ defmodule Lasso.Integration.LogEvidenceTest do
       evidence(conn, request, block, part)
     end
 
+    defp evidence(conn, request, {:slow_at, ref, ms, block}, part) do
+      if hd(request["params"]) == ref, do: Process.sleep(ms)
+      evidence(conn, request, block, part)
+    end
+
     defp evidence(conn, request, :error, _part),
       do:
         send_resp(
@@ -1915,12 +1920,85 @@ defmodule Lasso.Integration.LogEvidenceTest do
       add_upstreams(chain, [
         {"a", [], block()},
         {"b", [], {:slow_at, hex(number()), 1_000, block()}},
-        {"c", [], block()},
-        {"d", [], {:slow, 1_000, block()}}
+        {"c", [], block()}
       ])
 
       assert {%{peer: [:unproven]}, ms} = prove(chain, [{number(), {:only, :lane}}], 400)
-      assert ms < 900
+      assert ms >= 400 and ms < 900
+    end
+
+    test "no header is read once the deadline has passed", %{chain: chain} do
+      add_upstreams(chain, [{"a", [], block()}, {"b", [], block()}, {"c", [], block()}])
+
+      assert {%{peer: [:contradicted]}, _ms} = prove(chain, [{number(), {:only, :lane}}])
+      assert calls()[{"b", "eth_getBlockByNumber"}] == 1
+
+      handler = "late-header-#{chain}"
+      test = self()
+
+      :telemetry.attach(
+        handler,
+        [:lasso, :rpc, :log_evidence, :read],
+        fn _event, _measurements, metadata, _ ->
+          if metadata.chain_id == chain, do: send(test, {:read, metadata.method})
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(handler) end)
+
+      assert {%{peer: [:unproven]}, _ms} = prove(chain, [{number(), {:only, :lane}}], 0)
+      refute_receive {:read, _method}, 150
+      assert calls() == %{}
+    end
+
+    test "a third upstream's header naming another hash leaves a side unproven", %{
+      chain: chain
+    } do
+      split = {:blocks, [{hex(number()), invented(:empty_bloom)}, {"0x0", block()}]}
+
+      add_upstreams(chain, [
+        {"a", [], block()},
+        {"b", [], block()},
+        {"c", [], split},
+        {"d", [], split}
+      ])
+
+      assert {%{lane: [:matched], peer: [:unproven]}, _ms} =
+               prove(chain, [{number(), {:only, :lane}}])
+    end
+
+    for {third, wait_ms} <- [
+          {quote(do: block()), 3_000},
+          {quote(do: {:slow, 1_000, block()}), 400}
+        ] do
+      test "a third upstream's header that is #{if wait_ms == 400, do: "late", else: "the same"} lets the own header convict",
+           %{chain: chain} do
+        add_upstreams(chain, [
+          {"a", [], block()},
+          {"b", [], block()},
+          {"c", [], block()},
+          {"d", [], unquote(third)}
+        ])
+
+        assert {%{lane: [:matched], peer: [:contradicted]}, ms} =
+                 prove(chain, [{number(), {:only, :lane}}], unquote(wait_ms))
+
+        assert ms < unquote(wait_ms) + 500
+        assert calls()[{"d", "eth_getBlockByNumber"}] == 1
+      end
+    end
+
+    test "a side whose rows cannot be read within the heap cap is unproven", %{chain: chain} do
+      add_upstreams(chain, [{"a", [], block()}, {"b", [], block()}, {"c", [], block()}])
+      depth = 2_000_000
+
+      nested =
+        ~s({"jsonrpc":"2.0","id":1,"result":[{"blockNumber":"#{hex(number())}","foo":) <>
+          String.duplicate("[", depth) <> String.duplicate("]", depth) <> "}]}"
+
+      assert {%{lane: [:matched], peer: [:unproven]}, _ms} =
+               prove(chain, [{number(), {:only, :lane}}], 3_000, all_logs(), nested)
     end
 
     test "only the evidence's supplier confirming the block leaves an honest side unproven", %{
@@ -1990,8 +2068,6 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
       assert {%{lane: [:matched], peer: [:unproven]}, _ms} =
                prove(chain, [{number(), {:only, :lane}}])
-
-      refute Map.has_key?(calls(), {"d", "eth_getBlockByNumber"})
     end
 
     test "forked rows with the lane's own header failing leave the lane unproven", %{
@@ -2060,8 +2136,10 @@ defmodule Lasso.Integration.LogEvidenceTest do
       )
 
     side = fn name, rows ->
-      {Enum.find(channels, &(&1.provider_id == name)),
-       Jason.encode!(%{jsonrpc: "2.0", id: 1, result: rows})}
+      raw =
+        if is_binary(rows), do: rows, else: Jason.encode!(%{jsonrpc: "2.0", id: 1, result: rows})
+
+      {Enum.find(channels, &(&1.provider_id == name)), raw}
     end
 
     started = System.monotonic_time(:microsecond)

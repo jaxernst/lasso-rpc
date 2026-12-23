@@ -78,11 +78,38 @@ defmodule LassoCore.LogEvidenceBlocksTest do
 
         assert verdict(ctx, [first | rest]) == :matched
         assert verdict(ctx, stamped.(hex(ctx.block.timestamp * 1_000))) == :matched
+        assert verdict(ctx, stamped.(hex(ctx.block.timestamp * 1_000 + 999))) == :matched
+        assert verdict(ctx, stamped.(hex(ctx.block.timestamp * 1_000_000))) == :contradicted
         assert verdict(ctx, [wrong | rest]) == :contradicted
         assert verdict(ctx, [wrong, Map.put(first, "blockHash", @fork)]) == :confirm
         assert verdict(ctx, Enum.map(ctx.logs, &Map.delete(&1, "blockTimestamp"))) == :matched
         assert verdict(ctx, stamped.("0xzz")) == :unproven
         assert verdict(ctx, forked) == :confirm
+      end
+
+      test "a 0X-spelled block hash is read as its hash", ctx do
+        upper = fn rows ->
+          Enum.map(rows, &Map.update!(&1, "blockHash", fn "0x" <> h -> "0X" <> h end))
+        end
+
+        [first | rest] = upper.(ctx.logs)
+        altered = Map.put(first, "data", "0x" <> String.duplicate("ab", 32))
+
+        stamped =
+          Enum.map([first | rest], &Map.put(&1, "blockTimestamp", hex(ctx.block.timestamp + 7)))
+
+        digits =
+          Enum.map(ctx.logs, fn row ->
+            row
+            |> Map.update!("blockHash", fn "0x" <> h -> "0x" <> String.upcase(h) end)
+            |> Map.put("blockTimestamp", hex(ctx.block.timestamp + 7))
+          end)
+
+        assert verdict(ctx, [first | rest]) == :matched
+        assert verdict(ctx, stamped) == :contradicted
+        assert verdict(ctx, rest) == :contradicted
+        assert verdict(ctx, [altered | rest]) == :contradicted
+        assert verdict(ctx, digits) == :contradicted
       end
 
       test "a repeated or re-cased key makes the block unproven", ctx do

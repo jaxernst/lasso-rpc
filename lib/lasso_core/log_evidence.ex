@@ -19,7 +19,7 @@ defmodule LassoCore.LogEvidence do
   once it has. Only a contradiction rejects the answer.
   """
 
-  alias LassoCore.LogProof
+  alias LassoCore.{LogCompare, LogProof}
 
   @max_span 2
   @failed_ttl_us 300_000_000
@@ -163,9 +163,9 @@ defmodule LassoCore.LogEvidence do
   One side's verdict on one block named inside a wide answer, given the block's evidence under
   `selector` and the side's rows in that block, or `:unreadable`. The answer's block bounds
   count as met. A contradiction stands on the receipts alone only when every one of the side's
-  rows names the evidence's hash. Then a row's `blockTimestamp` contradicts too unless it is the
-  header's timestamp in seconds or in milliseconds, since clients give either, and one that
-  cannot be read leaves the block `:unproven`. A side with no rows there, or rows naming another
+  rows names the evidence's hash. Then a row's `blockTimestamp` contradicts too unless
+  `LassoCore.LogCompare.seconds/1` reads it as the header's timestamp, and one that cannot be
+  read leaves the block `:unproven`. A side with no rows there, or rows naming another
   hash, is `:confirm`: contradicted only once its own upstream's header read now by number names
   that hash. Late, missing or unreadable evidence, rows past the receipts or proven only by a
   bloom, and transaction hashes the receipts disagree with are `:unproven`.
@@ -201,8 +201,8 @@ defmodule LassoCore.LogEvidence do
     end
   end
 
-  # Rows naming the evidence's block are held to its header's timestamp, in seconds or
-  # milliseconds; a row without one says nothing about it.
+  # Rows naming the evidence's block are held to its header's timestamp; a row without one says
+  # nothing about it.
   defp timestamps(rows, timestamp) when is_integer(timestamp),
     do: :lists.foldl(&row_timestamp(&1, &2, timestamp), :same, rows)
 
@@ -217,8 +217,7 @@ defmodule LassoCore.LogEvidence do
 
       value ->
         case quantity(value) do
-          {:ok, value} when value == timestamp or value == timestamp * 1_000 -> acc
-          {:ok, _other} -> :other
+          {:ok, value} -> if LogCompare.seconds(value) == timestamp, do: acc, else: :other
           :error -> :unreadable
         end
     end
@@ -454,7 +453,8 @@ defmodule LassoCore.LogEvidence do
   defp row_number(%{"blockNumber" => number}), do: quantity(number)
   defp row_number(_row), do: :error
 
-  defp row_hash(%{"blockHash" => <<"0x", hex::binary-size(64)>>}) do
+  # Every reader of a row takes either case of the `0x` prefix, so no spelling hides its hash.
+  defp row_hash(%{"blockHash" => <<?0, x, hex::binary-size(64)>>}) when x in [?x, ?X] do
     case Base.decode16(hex, case: :mixed) do
       {:ok, hash} -> {:ok, hash}
       :error -> :error
@@ -463,7 +463,8 @@ defmodule LassoCore.LogEvidence do
 
   defp row_hash(_row), do: :error
 
-  defp quantity(<<"0x", hex::binary>>) when byte_size(hex) >= 1 and byte_size(hex) <= 64 do
+  defp quantity(<<?0, x, hex::binary>>)
+       when x in [?x, ?X] and byte_size(hex) >= 1 and byte_size(hex) <= 64 do
     padded = if odd?(byte_size(hex)), do: "0" <> hex, else: hex
 
     case Base.decode16(padded, case: :mixed) do
