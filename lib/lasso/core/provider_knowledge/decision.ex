@@ -426,6 +426,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Decision do
          optional_count?(position) and verdict in [:unknown, :against] and is_boolean(reached) and
            reason in [
              :below_height,
+             :branch_conflict,
              :behind_mark,
              :within_credit,
              :unmeasured,

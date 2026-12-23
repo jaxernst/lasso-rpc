@@ -82,9 +82,12 @@ when it has none, by its upstream's fresh observation from the other transport.
 So a WebSocket route without a `newHeads` subscription, or one whose feed has
 gone quiet and whose last head has expired, takes the lag its HTTP polls
 measured. Stale evidence is never borrowed: when the other transport's polls
-fail, its evidence expires and the route reads unknown again. The round's mark is their highest height; with three or more
-upstreams, a height more than the agreement band above their lower median is an
-outlier and cannot be the mark. A route's lag is the mark less its own height.
+fail, its evidence expires and the route reads unknown again. Nor is an
+observation below the route's own last height, however old: the lower one most
+likely comes from a different backend and says nothing about this route.
+The round's mark is their highest height; with three or more upstreams, a
+height more than the agreement band above their lower median is an outlier and
+cannot be the mark. A route's lag is the mark less its own height.
 Answers land at different moments, since an HTTP poll may take up to its 3 s
 deadline, so a route that answered before the mark is also credited with the
 whole blocks its block time fits between the two answers. The credit
@@ -133,9 +136,9 @@ least two of the profile's observing upstreams, the profile has no lag verdict,
 and its moving-head reads keep strategy order as they do with no stored lag. A
 route that errors or skips a round keeps its last measured lag until that
 measurement is older than the freshness window of the head observation the
-route is judged by. When an upstream switches between `newHeads` and HTTP polling, or
-its `newHeads` head moves backward, a round starts at once, so the change is
-measured without waiting for the next tick.
+route is judged by. When an upstream switches between `newHeads` and HTTP
+polling, or its `newHeads` head moves backward, a round starts at once, so the
+change is measured without waiting for the next tick.
 
 A profile with background observations off gets no round lag, so its
 moving-head reads keep strategy order even when another profile observes the

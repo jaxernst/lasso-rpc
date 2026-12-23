@@ -856,7 +856,9 @@ nothing. A route with no fresh observation of its own is judged by its
 instance's fresh observation from the other transport, because a WebSocket
 route without a live `newHeads` feed has no head evidence of its own while its
 HTTP polls keep measuring the same upstream; stale evidence is never borrowed,
-and at a fixed block a route whose own observation reached it borrows nothing.
+nor evidence below the route's own last height, which comes from a different
+backend, and at a fixed block a route whose own observation reached it borrows
+nothing.
 For the moving head, a route is deferred when the latest head round
 that judged its profile found its upstream more than the agreement band behind
 that round's mark; passive observations never change that verdict. For a

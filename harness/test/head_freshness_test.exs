@@ -553,7 +553,7 @@ defmodule Lasso.Harness.HeadFreshnessTest do
   end
 
   # Head polls every second, and observations expire after their own window rather than the
-  # 30 s default evidence freshness.
+  # default evidence freshness.
   defp monitoring,
     do: %{
       "http_heads_interval_ms" => 1_000,

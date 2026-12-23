@@ -13,7 +13,13 @@ defmodule Lasso.RPC.Selection.HeadSuitabilitySiblingTest do
       {"no own observation, fresh behind sibling", :at_head, %{@http => behind()}, @ws,
        {:against, :behind_mark}},
       {"stale own observation, fresh behind sibling", :at_head,
-       %{@ws => stale(current()), @http => behind()}, @ws, {:against, :behind_mark}},
+       %{@ws => stale(%{current() | height: 9_900}), @http => behind()}, @ws,
+       {:against, :behind_mark}},
+      {"a sibling below the route's own stale height is not borrowed", :at_head,
+       %{@ws => stale(current()), @http => behind()}, @ws, {:unknown, :observation_stale}},
+      {"fixed height, a sibling below the route's own stale height", {:request_height, 10_003},
+       %{@ws => stale(%{current() | height: 10_002}), @http => behind()}, @ws,
+       {:unknown, :observation_stale}},
       {"an HTTP route borrows its WebSocket sibling", :at_head, %{@ws => behind()}, @http,
        {:against, :behind_mark}},
       {"fresh current sibling", :at_head, %{@http => current()}, @ws, {:supports, :within_band}},
@@ -38,8 +44,12 @@ defmodule Lasso.RPC.Selection.HeadSuitabilitySiblingTest do
        %{@ws => stale(%{current() | height: 10_005}), @http => behind()}, @ws,
        {:unknown, :observation_stale}},
       {"recovery height borrows past its own stale observation", {:recovery_height, 10_000},
+       %{@ws => stale(%{current() | height: 10_005}), @http => %{current() | height: 10_006}},
+       @ws, {:supports, :at_or_above_height}},
+      {"recovery height, a sibling below the route's own stale height",
+       {:recovery_height, 10_000},
        %{@ws => stale(%{current() | height: 10_005}), @http => behind()}, @ws,
-       {:against, :below_height}}
+       {:unknown, :observation_stale}}
     ]
 
     for {name, requirement, evidence, route, expected} <- vectors do
@@ -53,6 +63,18 @@ defmodule Lasso.RPC.Selection.HeadSuitabilitySiblingTest do
 
     capture = capture(:at_head, %{@http => behind()})
     assert {2, :against, :behind_mark} = HeadSuitability.classify(capture, @ws)
+  end
+
+  test "the judged observation names the transport it came from" do
+    capture = capture(:at_head, %{@ws => stale(%{current() | height: 9_900}), @http => behind()})
+    assert {:http, %{height: 9_950}} = HeadSuitability.judged_observation(capture, @ws)
+    assert {:http, %{height: 9_950}} = HeadSuitability.judged_observation(capture, @http)
+
+    capture = capture(:at_head, %{@ws => current(), @http => behind()})
+    assert {:ws, %{height: 10_000}} = HeadSuitability.judged_observation(capture, @ws)
+
+    capture = capture(:at_head, %{@ws => stale(current())})
+    assert HeadSuitability.judged_observation(capture, @ws) == nil
   end
 
   test "a reached fixed height stays explained by the route's own observation" do

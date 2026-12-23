@@ -11,7 +11,8 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
   A route is judged by its own fresh observation, or else by its instance's
   fresh observation from the other transport, so a WebSocket route whose feed
   went quiet or never ran takes the evidence its HTTP polls keep. Stale
-  observations are never borrowed. For a fixed request height, a route whose own
+  observations are never borrowed, nor is one below the route's own last height,
+  which describes another backend. For a fixed request height, a route whose own
   observation of any age reached the height borrows nothing and stays
   `:unknown`. The verdict is:
 
@@ -379,25 +380,40 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
   @spec assess(t(), route()) :: {verdict(), reason()}
   def assess(%__MODULE__{evidence: evidence} = capture, route) do
     case judged_observation(capture, route) do
-      %{branch_conflict?: true} -> {:against, :branch_conflict}
+      {_transport, %{branch_conflict?: true}} -> {:against, :branch_conflict}
+      {_transport, observation} -> judge(capture, observation)
       nil when is_map_key(evidence, route) -> {:unknown, :observation_stale}
       nil -> {:unknown, :no_observation}
-      observation -> judge(capture, observation)
     end
   end
 
-  @doc "The fresh observation a route is judged by, or nil when it has none to use."
-  @spec judged_observation(t(), route()) :: evidence() | nil
+  @doc """
+  The transport and fresh observation a route is judged by, or nil when it has
+  none to use.
+  """
+  @spec judged_observation(t(), route()) :: {:http | :ws, evidence()} | nil
   def judged_observation(%__MODULE__{evidence: evidence} = capture, {instance, transport} = route) do
     case {Map.get(evidence, route), capture.requirement} do
-      {%{fresh?: true} = own, _requirement} -> own
-      {%{height: observed}, {:request_height, height}} when observed >= height -> nil
-      _missing_or_stale -> fresh(Map.get(evidence, {instance, sibling(transport)}))
+      {%{fresh?: true} = own, _requirement} ->
+        {transport, own}
+
+      {%{height: observed}, {:request_height, height}} when observed >= height ->
+        nil
+
+      {own, _requirement} ->
+        borrow(Map.get(evidence, {instance, sibling(transport)}), own, sibling(transport))
     end
   end
 
-  defp fresh(%{fresh?: true} = observation), do: observation
-  defp fresh(_missing_or_stale), do: nil
+  # A sibling below the route's own last height reports a different backend's head, not this
+  # route's, so it is not borrowed.
+  defp borrow(%{fresh?: true} = observation, nil, transport), do: {transport, observation}
+
+  defp borrow(%{fresh?: true, height: height} = observation, %{height: own}, transport)
+       when height >= own,
+       do: {transport, observation}
+
+  defp borrow(_sibling, _own, _transport), do: nil
 
   defp sibling(:http), do: :ws
   defp sibling(:ws), do: :http
