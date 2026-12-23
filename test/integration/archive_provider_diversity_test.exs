@@ -23,9 +23,6 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
 
   defmodule ControlledTransport do
     alias Lasso.Core.Transport.AttemptProtocol
-
-    @evidence_reads ~w(eth_getBlockByNumber eth_getBlockByHash eth_getBlockReceipts)
-
     def healthy?(_), do: true
     def capabilities(_), do: %{unary?: true, subscriptions?: false, methods: :all}
 
@@ -33,11 +30,7 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
       context = AttemptProtocol.context()
       :ok = AttemptProtocol.send_started(context)
       :ok = AttemptProtocol.send_confirmed(context)
-
-      # Block evidence reads for a logs answer are not the routed request's dispatches.
-      unless request["method"] in @evidence_reads,
-        do: send(raw.observer, {:dispatched, raw.provider_id, raw.transport})
-
+      send(raw.observer, {:dispatched, raw.provider_id, raw.transport})
       if action = Map.get(raw, :on_request), do: action.()
 
       if Map.get(raw, :succeed?, raw.provider_id == "capable") do

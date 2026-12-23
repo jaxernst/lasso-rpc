@@ -682,7 +682,10 @@ such as a tag bound, was not, and `:unverified` when none was, also for an answe
 reached. Other methods, errors and answers replaced by a delivered error carry no such fact.
 Client metadata projects it as `log_check`, with `filter_match` set to the verdict.
 `completeness` and `log_contents` are `verified` only when the served answer matched verified
-block evidence (see [Log evidence check](#log-evidence-check)). They concern the matching logs
+block evidence (see [Log evidence check](#log-evidence-check)). `verify_logs` names the level the
+request was checked at: `full` when its profile asked for the check and the operator had not
+stopped it, otherwise `off`. An `unverified` answer at `off` was never checked; one at `full`
+could not be. They concern the matching logs
 the checked blocks' receipts commit to; `transactionHash` is outside that commitment.
 `checked_blocks` lists those blocks' hashes and `evidence_basis` says to whom their evidence is
 credited. `same_source` means the answering upstream instance was credited with evidence for at
@@ -743,13 +746,23 @@ holds a log reorganized away.
 
 ### Log evidence check
 
+The check is opt-in per chain of a profile: it runs only when the chain of the profile a
+request is routed under sets `verify_logs: full`, read once, by `LogEvidence.level/1`, from the
+routing plan the request captured, so a reload while the request runs cannot change its answer.
+`off` is the default, and no bundled profile sets another level. With it off, a logs request
+makes no evidence read, starts no fetch, writes no cache or ETS entry, waits for nothing and
+emits no evidence telemetry; it is served as before, with client metadata's `verify_logs` set to
+`off`. The filter check on each returned row is separate and
+always runs.
+
 `Lasso.RPC.LogEvidence` checks a client's `eth_getLogs` answer against block evidence before
 the runner accepts it, through `Lasso.RPC.LogProof`. `LassoCore.LogEvidence` decides coverage and
 the verdict. A request is covered when its filter names one `blockHash`, or an
 inclusive numeric range covering one or two blocks, and `LogProof` can read its criteria. Any
 other filter is served as before and reported unverified. System reads (gap filling, probes,
-host reads) are not checked. Setting `:lasso, :log_evidence` to `false` turns the check off;
-it is read per request, so it takes effect on a running node.
+host reads) are not checked. Setting `:lasso, :log_evidence` to `false` stops the check on every
+profile, whatever `verify_logs` says, and never turns it on; it is read per request, so it takes
+effect on a running node.
 
 When the request sends its first logs attempt, each covered block missing from the cache gets
 one fetch process, claimed per chain, profile and block in ETS. A request wanting a block joins

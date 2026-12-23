@@ -1,8 +1,10 @@
 defmodule Lasso.RPC.LogEvidence do
   @moduledoc """
   Checks a covered `eth_getLogs` answer against its blocks' headers and receipts before the
-  request accepts it. `LassoCore.LogEvidence` decides coverage and the verdict;
-  `Lasso.RPC.LogProof` verifies the evidence.
+  request accepts it, when the chain of the profile the request is routed under sets
+  `verify_logs: full`; otherwise the request makes no evidence read and keeps nothing.
+  `LassoCore.LogEvidence` decides coverage and the verdict; `Lasso.RPC.LogProof` verifies the
+  evidence.
 
   When the request sends its first logs attempt, each covered block not cached gets one fetch,
   joined by other requests while younger than `wait_ms/0`. It reads the header, then the receipts
@@ -47,6 +49,7 @@ defmodule Lasso.RPC.LogEvidence do
   alias Lasso.RPC.RequestPipeline
   alias Lasso.RPC.Response.{Capacity, Success}
   alias Lasso.RPC.RoutingEvidence.Workload
+  alias Lasso.RPC.RoutingPlan
   alias Lasso.RPC.Selection
   alias Lasso.RPC.Selection.CandidateCursor
   alias LassoCore.LogEvidence
@@ -83,17 +86,18 @@ defmodule Lasso.RPC.LogEvidence do
   def delivery_reserve_us, do: @delivery_reserve_us
 
   @doc """
-  Whether client `eth_getLogs` answers are checked. On unless the `:lasso, :log_evidence`
-  application setting is `false`, read per request, so an operator can stop the evidence reads
-  on a running node with `Application.put_env(:lasso, :log_evidence, false)`.
+  Whether the operator allows the check. True unless the `:lasso, :log_evidence` application
+  setting is `false`, read per request, so an operator can stop the evidence reads on a running
+  node with `Application.put_env(:lasso, :log_evidence, false)`. It never turns the check on for
+  a chain whose profile leaves `verify_logs` off.
   """
   @spec enabled?() :: boolean()
   def enabled?, do: Application.get_env(:lasso, :log_evidence, true) != false
 
   @doc """
-  Starts the evidence for a client's logs request as it sends its first attempt, unless the
-  operator has turned the check off. Any other request, a system read among them, or one
-  already started, keeps its plan.
+  Starts the evidence for a client's logs request as it sends its first attempt, when the
+  captured routing plan's `verify_logs` level is `full` and the operator has not stopped the
+  check. Any other request, a system read among them, or one already started, keeps its plan.
   """
   @spec start(plan(), map()) :: plan()
   def start(
@@ -103,7 +107,7 @@ defmodule Lasso.RPC.LogEvidence do
           channel: %Channel{} = channel
         } = walk
       ) do
-    case enabled?() && LogEvidence.coverage(ctx.params) do
+    case enabled?() && level(ctx) == "full" && LogEvidence.coverage(ctx.params) do
       {:covered, selectors, filter} ->
         candidates = {channel, evidence_routes(ctx, walk.rest)}
         begin({ctx.chain_id, channel.profile}, selectors, filter, candidates)
@@ -121,6 +125,14 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   def start(plan, _walk), do: plan
+
+  @doc """
+  The `verify_logs` level of the chain in the profile the request is routed under, from the
+  routing plan the request captured: the one place a request reads it.
+  """
+  @spec level(RequestContext.t()) :: String.t()
+  def level(%{routing_capture: {:ok, _snapshot, %RoutingPlan{verify_logs: level}}}), do: level
+  def level(_ctx), do: "off"
 
   # Evidence comes from the profile's own routes for every evidence method, in the scope the
   # request was admitted with and under its exclusions, so an upstream that serves no logs can

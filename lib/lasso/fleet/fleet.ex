@@ -342,6 +342,7 @@ defmodule Lasso.Fleet do
       generation: 0,
       providers: providers,
       routing: chain_config.routing,
+      verify_logs: Map.get(chain_config, :verify_logs, "off"),
       provider_priorities: Map.new(providers, &{&1.id, &1.priority}),
       head_scope: head_scope
     }
@@ -438,6 +439,11 @@ defmodule Lasso.Fleet do
         not Lasso.RPC.HeadPolicy.valid_mode?(Map.get(chain, :head_policy, "off"))
       end) ->
         {:error, :invalid_head_policy}
+
+      Enum.any?(chains, fn {_, chain} ->
+        Map.get(chain, :verify_logs, "off") not in ChainConfig.log_check_levels()
+      end) ->
+        {:error, :invalid_verify_logs}
 
       Enum.any?(chains, fn {_, chain} -> Map.get(chain, :head_policy) == "global" end) and
           not global_publication? ->

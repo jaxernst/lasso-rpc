@@ -83,6 +83,7 @@ defmodule Lasso.RPC.RequestContext do
           null_recovery: Lasso.RPC.NullRecovery.State.t() | nil,
           missing_block: %{original?: boolean(), missing: map() | nil},
           log_evidence: LassoCore.LogEvidence.finding() | nil,
+          verify_logs: String.t(),
           attempt_observation: map() | nil,
 
           # Timing
@@ -195,6 +196,7 @@ defmodule Lasso.RPC.RequestContext do
             null_recovery: nil,
             missing_block: %{original?: false, missing: nil},
             log_evidence: nil,
+            verify_logs: "off",
             attempt_observation: nil,
             plug_start_time: nil,
             start_time: nil,

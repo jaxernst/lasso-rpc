@@ -2282,13 +2282,14 @@ defmodule Lasso.RPC.RequestPipeline do
     route = request_projection_route(ctx)
     account_id = ctx.account_id
     log_evidence = ctx.log_evidence
+    verify_logs = ctx.verify_logs
     ctx = release_execution_payloads(ctx)
 
     outcome =
       ctx
       |> RequestOutcome.finish(terminal, request_terminal.elapsed_us)
       |> RequestOutcome.put_log_filter_check(status, value)
-      |> RequestOutcome.put_log_evidence(status, log_evidence)
+      |> RequestOutcome.put_log_evidence(status, log_evidence, verify_logs)
 
     RequestProjection.record_and_enqueue(
       request_terminal,

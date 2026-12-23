@@ -36,7 +36,7 @@ defmodule Lasso.RPC.Observability do
       transport: to_string(facts[:transport] || facts[:ingress_transport]),
       candidate_providers: format_candidate_providers(facts[:candidate_providers]),
       circuit_breaker_state: to_string(facts[:circuit_breaker_state] || :unknown),
-      log_check: log_check(facts[:log_filter_check], facts[:log_evidence])
+      log_check: log_check(facts[:log_filter_check], facts[:log_evidence], facts[:verify_logs])
     })
     |> Enum.reject(fn {_key, value} -> is_nil(value) end)
     |> Map.new()
@@ -60,12 +60,16 @@ defmodule Lasso.RPC.Observability do
 
   # Completeness and log contents are verified only when the answer matched block evidence,
   # with whose headers that evidence came from and the hashes of the blocks it covered.
-  # Canonicality is never shown: a verified header binds logs to its hash, not to the chain.
-  defp log_check(nil, _evidence), do: nil
+  # `verify_logs` names the level the request was checked at, `off` when the profile did not ask
+  # or the operator stopped the check, so an unverified answer reads as not asked for or as not
+  # checkable. Canonicality is never shown: a verified
+  # header binds logs to its hash, not to the chain.
+  defp log_check(nil, _evidence, _verify_logs), do: nil
 
-  defp log_check(filter_match, evidence) do
+  defp log_check(filter_match, evidence, verify_logs) do
     base = %{
       filter_match: filter_match,
+      verify_logs: verify_logs || "off",
       completeness: :unverified,
       log_contents: :unverified,
       canonicality: :unverified

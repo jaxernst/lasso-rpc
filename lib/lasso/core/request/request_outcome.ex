@@ -50,19 +50,31 @@ defmodule Lasso.RPC.RequestOutcome do
   defp log_filter_check(_value), do: :unverified
 
   @doc """
-  Records what block evidence established for a served `eth_getLogs` answer, from the
-  request's finding on it, with the checked block hashes as hex. An answer no check reached
-  has none, which reads as unverified.
+  Records the `verify_logs` level a served `eth_getLogs` answer was checked at and what block
+  evidence established for it, from the request's finding, with the checked block hashes as hex.
+  An answer no check reached has no finding, which reads as unverified.
   """
-  @spec put_log_evidence(Outcome.t(), :ok | :error, LassoCore.LogEvidence.finding() | nil) ::
-          Outcome.t()
-  def put_log_evidence(%{method: "eth_getLogs"} = outcome, :ok, %{verdict: _} = finding) do
-    facts = LassoCore.LogEvidence.facts(finding)
-    blocks = Enum.map(facts.blocks, &("0x" <> Base.encode16(&1, case: :lower)))
-    Map.put(outcome, :log_evidence, %{facts | blocks: blocks})
+  @spec put_log_evidence(
+          Outcome.t(),
+          :ok | :error,
+          LassoCore.LogEvidence.finding() | nil,
+          String.t()
+        ) :: Outcome.t()
+  def put_log_evidence(%{method: "eth_getLogs"} = outcome, status, finding, verify_logs) do
+    outcome = Map.put(outcome, :verify_logs, verify_logs)
+
+    case {status, finding} do
+      {:ok, %{verdict: _}} ->
+        facts = LassoCore.LogEvidence.facts(finding)
+        blocks = Enum.map(facts.blocks, &("0x" <> Base.encode16(&1, case: :lower)))
+        Map.put(outcome, :log_evidence, %{facts | blocks: blocks})
+
+      _unchecked ->
+        outcome
+    end
   end
 
-  def put_log_evidence(outcome, _status, _finding), do: outcome
+  def put_log_evidence(outcome, _status, _finding, _verify_logs), do: outcome
 
   @doc """
   The Outcome client metadata describes once the reply callback has run. A rewritten

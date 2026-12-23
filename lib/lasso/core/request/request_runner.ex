@@ -305,7 +305,9 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp send_attempt(%{walk: walk} = state, id, binding, lease) do
-    state = %{state | evidence: LogEvidence.start(state.evidence, walk)}
+    evidence = LogEvidence.start(state.evidence, walk)
+    walk = if evidence, do: put_in(walk.ctx.verify_logs, LogEvidence.level(walk.ctx)), else: walk
+    state = %{state | evidence: evidence, walk: walk}
     {observed, report, walk} = dispatch(walk, lease)
     ctx = RequestContext.runner_report(walk.ctx, observed.certainty, report.refused_vendor_groups)
 

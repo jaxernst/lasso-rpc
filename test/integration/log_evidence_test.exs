@@ -218,7 +218,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
       Providers.Catalog.build_from_config()
     end)
 
-    :ok = ChainHelper.put_chain("public", chain, %{display_name: "Log evidence", providers: []})
+    :ok = put_chain("public", chain, "full")
     %{chain: chain}
   end
 
@@ -1932,7 +1932,9 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert calls() == %{{"a", "eth_getLogs"} => 1}
   end
 
-  test "the operator setting turns the check off without a restart", %{chain: chain} do
+  test "the operator setting turns the check off without a restart, over the profile", %{
+    chain: chain
+  } do
     add_upstreams(chain, [{"a", bad(:omitted), block()}, {"b", expected(), block()}])
     Application.put_env(:lasso, :log_evidence, false)
     on_exit(fn -> Application.delete_env(:lasso, :log_evidence) end)
@@ -1945,6 +1947,50 @@ defmodule Lasso.Integration.LogEvidenceTest do
     Application.delete_env(:lasso, :log_evidence)
     assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
     assert result == expected()
+    assert_verdict({:contradicted, :missing}, :independent)
+  end
+
+  test "verify_logs off makes no evidence read and keeps nothing", %{chain: chain} do
+    :ok = put_chain("public", chain, "off")
+    add_upstreams(chain, [{"a", bad(:omitted), block()}, {"b", expected(), block()}])
+
+    for _ <- 1..2 do
+      response =
+        get_logs(chain, %{"address" => @wanted}, "/rpc/priority/#{chain}?include_meta=body")
+
+      assert response["result"] == bad(:omitted)
+
+      assert response["lasso_meta"]["log_check"] == %{
+               "filter_match" => "matched",
+               "completeness" => "unverified",
+               "log_contents" => "unverified",
+               "canonicality" => "unverified",
+               "verify_logs" => "off"
+             }
+    end
+
+    refute_receive {:verdict, _measurements, _metadata}, 200
+    assert calls() == %{{"a", "eth_getLogs"} => 2}
+    assert stored(chain) == []
+  end
+
+  test "two profiles on one chain each follow their own verify_logs", %{chain: chain} do
+    other = other_profile(chain, "off")
+    add_upstreams(chain, [{"a", bad(:omitted), block()}, {"b", expected(), block()}])
+
+    add_upstreams(chain, [{"x", bad(:omitted), block()}, {"y", expected(), block()}], nil, other)
+
+    path = "/rpc/profile/#{other}/priority/#{chain}?include_meta=body"
+    response = get_logs(chain, %{"address" => @wanted}, path)
+    assert response["result"] == bad(:omitted)
+    assert response["lasso_meta"]["log_check"]["verify_logs"] == "off"
+    refute_receive {:verdict, _measurements, _metadata}, 200
+    assert calls() == %{{"x", "eth_getLogs"} => 1}
+
+    path = "/rpc/priority/#{chain}?include_meta=body"
+    response = get_logs(chain, %{"address" => @wanted}, path)
+    assert response["result"] == expected()
+    assert response["lasso_meta"]["log_check"]["verify_logs"] == "full"
     assert_verdict({:contradicted, :missing}, :independent)
   end
 
@@ -2087,6 +2133,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
              "completeness" => "verified",
              "log_contents" => "verified",
              "canonicality" => "unverified",
+             "verify_logs" => "full",
              "evidence_basis" => "same_source",
              "checked_blocks" => [hash]
            }
@@ -2137,6 +2184,13 @@ defmodule Lasso.Integration.LogEvidenceTest do
   end
 
   # Lets in-flight evidence reads land, then counts each upstream's logs and evidence calls.
+  defp stored(chain) do
+    for table <- [:lasso_log_evidence, :lasso_log_evidence_cache],
+        entry <- :ets.tab2list(table),
+        inspect(entry) =~ Integer.to_string(chain),
+        do: entry
+  end
+
   defp calls do
     Process.sleep(150)
     drain(%{})
@@ -2164,9 +2218,17 @@ defmodule Lasso.Integration.LogEvidenceTest do
     end
   end
 
-  defp other_profile(chain) do
+  defp put_chain(profile, chain, level) do
+    ChainHelper.put_chain(profile, chain, %{
+      display_name: "Log evidence",
+      providers: [],
+      verify_logs: level
+    })
+  end
+
+  defp other_profile(chain, level \\ "full") do
     profile = "log-evidence-other-#{chain}"
-    :ok = ChainHelper.put_chain(profile, chain, %{display_name: "Log evidence", providers: []})
+    :ok = put_chain(profile, chain, level)
 
     on_exit(fn ->
       Lasso.ProfileChainSupervisor.stop_profile_chain(profile, chain)
