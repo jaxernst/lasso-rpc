@@ -384,8 +384,8 @@ so publication depends on local worker startup.
 - Dispatches events to consumers via `InstanceSubscriptionRegistry` (duplicate-key Registry),
   addressing each event to every attached instance
 - Detects stale `newHeads` at the shortest `new_heads_timeout_ms` among the profiles attached
-  through its instances, read from the socket's fleet row. The stream moves to another eligible
-  provider, or resubscribes on the same one when there is no other
+  through its instances, read from the socket's fleet row. A provider's first head is due in the
+  same time, or 30 seconds after its feed last went quiet
 
 **UpstreamSubscriptionPool** (`Lasso.Core.Streaming.UpstreamSubscriptionPool`)
 
@@ -742,6 +742,26 @@ On provider failure mid-stream:
 5. Subscribes to new provider
 
 Clients receive continuous event stream without gaps.
+
+### Quiet and Lagging newHeads Feeds
+
+A connected provider can stop sending heads, or keep sending old ones. `new_heads_timeout_ms`
+bounds both. `Lasso.Core.Streaming.HeadFeed` decides what happens next:
+
+- **Quiet for the timeout.** Lasso asks the stream's other WebSocket providers for
+  `eth_blockNumber` in parallel, for at most 2 seconds. The stream moves to the first one ahead
+  of its last delivered block, in priority order, skipping any that is itself the timeout behind
+  the highest answer. If providers answer and none is ahead, the chain has paused, so the stream
+  resubscribes on its provider. If nobody answers, or no head was ever delivered, it moves to
+  the next provider.
+- **Behind by the timeout's worth of blocks.** The head round's lag starts the same question.
+  The stream moves only to a provider whose answer is at least that far ahead of it. This needs
+  two providers with background observation, and a block time from the profile or from Lasso.
+
+Providers with an open circuit or resting for a rate limit are neither asked nor chosen. A
+provider whose feed went quiet in the last five minutes is chosen after the others until it
+sends a head. A subscription pinned to one provider stays on it, and a stream doesn't return to
+its earlier provider when that one recovers. `logs` subscriptions have no quiet check.
 
 ---
 

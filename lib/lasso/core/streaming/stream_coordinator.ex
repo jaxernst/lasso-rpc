@@ -14,6 +14,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
   alias Lasso.Config.ConfigStore
   alias Lasso.Core.Support.GapFiller
   alias Lasso.Events.Subscription
+  alias Lasso.Providers.Catalog
 
   alias Lasso.RPC.{Channel, ExecutionEnvelope, Selection}
 
@@ -21,6 +22,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     Backfill,
     ClientSubscriptionRegistry,
     ContinuityBudget,
+    HeadFeed,
     Ingress,
     ReplayWindow,
     StreamState
@@ -83,6 +85,14 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
       when is_binary(profile) and is_integer(chain_id) and chain_id > 0 and
              is_binary(provider_id) do
     GenServer.cast(via(profile, chain_id, key), {:upstream_established, provider_id})
+  end
+
+  @doc "The last block delivered to the stream's clients, or nil before the first."
+  @spec last_delivered_block(String.t(), pos_integer(), term()) :: non_neg_integer() | nil
+  def last_delivered_block(profile, chain_id, key) do
+    GenServer.call(via(profile, chain_id, key), :last_delivered_block, 1_000)
+  catch
+    :exit, _reason -> nil
   end
 
   # GenServer callbacks
@@ -176,6 +186,10 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     ContinuityBudget.release_owner(state.continuity_budget)
     :ok
   end
+
+  @impl true
+  def handle_call(:last_delivered_block, _from, state),
+    do: {:reply, continuity_marker(state), state}
 
   @impl true
   def handle_cast({:stream_ingress, token, message}, state) do
@@ -1831,6 +1845,27 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
   end
 
   defp pick_next_provider(state, excluded, opts \\ []) do
+    with [_ | _] = quiet <- quiet_providers(state),
+         {:ok, provider_id} <- select_next_provider(state, quiet ++ excluded, opts) do
+      {:ok, provider_id}
+    else
+      _none_live -> select_next_provider(state, excluded, opts)
+    end
+  end
+
+  defp quiet_providers(state) do
+    with {:newHeads} <- subscription_key(state.key),
+         {:ok, _snapshot, plan} <-
+           Selection.capture(state.profile, state.chain_id, state.profile_admission) do
+      for provider <- plan.providers,
+          HeadFeed.recently_quiet?(Catalog.ws_socket_id(provider.instance_id)),
+          do: provider.id
+    else
+      _logs_or_withdrawn -> []
+    end
+  end
+
+  defp select_next_provider(state, excluded, opts) do
     include_half_open = Keyword.get(opts, :include_half_open, true)
 
     case Selection.select_provider(
