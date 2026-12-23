@@ -485,23 +485,23 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp trial_free?(state, ctx, ending) do
     if RequestContext.execution_safety(ctx) == :replay_safe,
-      do: trial_free?(System.get_env("LASSO_TRIES_RULE", "A"), state, ending),
+      do: trial_rule_free?(System.get_env("LASSO_TRIES_RULE", "A"), state, ending),
       else: false
   end
 
-  defp trial_free?(rule, _state, Ending.response(error_category: {:some, :quota}))
+  defp trial_rule_free?(rule, _state, Ending.response(error_category: {:some, :quota}))
        when rule in ["B", "D"],
        do: true
 
-  defp trial_free?("F", state, Ending.response(error_category: {:some, :quota})) do
+  defp trial_rule_free?("F", state, Ending.response(error_category: {:some, :quota})) do
     %{instance_id: instance, transport: transport} = state.walk.channel
     not MapSet.member?(state.trial_resting, {instance, transport})
   end
 
-  defp trial_free?("D", _state, Ending.transport_failure(dispatch_certainty: :not_dispatched)),
+  defp trial_rule_free?("D", _state, Ending.transport_failure(dispatch_certainty: :not_dispatched)),
     do: true
 
-  defp trial_free?("D", state, ending) do
+  defp trial_rule_free?("D", state, ending) do
     if trial_server_failure?(ending) do
       extras = Process.get(:trial_server_extras, %{})
       key = state.walk.ctx.request_id
@@ -513,7 +513,7 @@ defmodule Lasso.RPC.RequestRunner do
     end
   end
 
-  defp trial_free?(_rule, _state, _ending), do: false
+  defp trial_rule_free?(_rule, _state, _ending), do: false
 
   defp trial_health_free?(ctx, observed) do
     {category, _code} = Request.attempt_error_summary(observed.error)
