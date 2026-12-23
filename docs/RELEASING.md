@@ -24,6 +24,9 @@ pass installation checks. A green build alone is not distribution verification.
    retain their JSON reports with the release evidence.
 7. Create an annotated version tag and publish the GitHub source release with its
    finalized changelog and compatibility notes. Keep previous tags unchanged.
+   Say in the notes that the standalone archives attach per platform and the
+   macOS archive may come after the Linux ones (see
+   [Standalone archives](#standalone-archives)).
 
 ```sh
 git tag -a vX.Y.Z RELEASE_COMMIT -m 'Lasso RPC vX.Y.Z'
@@ -104,10 +107,11 @@ resolved download URL, recipe hash, installed image ID, health and per-chain
 responses. A failure after publication requires investigation before announcing
 the release; it does not rewrite an immutable image version.
 
-Once that report passes and the standalone archives are attached, open a PR that
-moves the README's version badge, Quick Start `compose.yml` URL and standalone
+Once that report passes and the Linux standalone archives are attached, open a PR
+that moves the README's version badge, Quick Start `compose.yml` URL and standalone
 archive links to the new version. Until then they name the previous release, so
-every download a reader copies from `main` exists.
+every download a reader copies from `main` exists. The README links only Linux
+archives, so this need not wait for macOS.
 
 A release containing `publish-container.yml` starts container publication when
 published. To publish an existing source release, or retry explicitly:
@@ -116,6 +120,29 @@ published. To publish an existing source release, or retry explicitly:
 gh workflow run publish-container.yml --repo jaxernst/lasso-rpc --ref main -f tag=vX.Y.Z
 gh run list --repo jaxernst/lasso-rpc --workflow publish-container.yml
 ```
+
+## Standalone archives
+
+Publishing a release also starts the `Standalone archives` workflow. Linux and
+macOS each build, run in clean environments, get their checksum, SBOM and
+provenance, pass the downloader's verification and attach to the release on
+their own path. The Linux archives attach once every Linux check passes, and the
+macOS archive once both macOS runners pass. Hosted macOS runners are sometimes
+unavailable; that used to hold back every platform's archives, Linux included.
+Container publication and the `latest` tag do not depend on this workflow.
+
+Each archive has its own `.sha256` file, so every attached file is final when it
+is first uploaded. There is no combined sums file, since one could not be written
+before macOS finishes without being replaced later. The workflow never replaces
+an attached file: it skips a file the release already holds with the same
+contents, and fails without uploading anything if one differs.
+
+If a macOS job is cancelled or fails, use **Re-run failed jobs** on that run.
+Build artifacts are kept for 7 days, so a rerun in that time reuses the macOS
+build if it finished, and leaves the attached Linux files alone. Rerunning all
+jobs, or dispatching the workflow with the tag later, rebuilds Linux too; a
+rebuilt Linux archive whose contents differ fails the Linux publish and leaves
+the attached one in place.
 
 ## Container publication contract
 
