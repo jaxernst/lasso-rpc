@@ -21,7 +21,7 @@ defmodule Lasso.RefusalWaitTest do
             result: "0x" <> Integer.to_string(String.to_integer(chain), 16)
           })
 
-        "eth_getBalance" ->
+        method when method in ["eth_call", "eth_getBalance"] ->
           send(opts[:observer], {:called, name, chain, System.monotonic_time(:millisecond)})
           answer(conn, request, name, Agent.get(opts[:modes], &Map.get(&1, name, :ok)))
 
@@ -152,8 +152,8 @@ defmodule Lasso.RefusalWaitTest do
       Jason.encode!(%{
         jsonrpc: "2.0",
         id: 1,
-        method: "eth_getBalance",
-        params: ["0x0000000000000000000000000000000000000001", "latest"]
+        method: "eth_call",
+        params: params("eth_call")
       })
 
     :ok =
@@ -167,6 +167,19 @@ defmodule Lasso.RefusalWaitTest do
     :ok = :gen_tcp.close(socket)
     Process.sleep(2_200)
     assert drain(chain, "first") == []
+  end
+
+  test "a read whose wait would leave less than half its method's timeout is sent at once", ctx do
+    chain = chain(ctx.base, ["first"])
+    rest_ends = rest(ctx.modes, chain, "first", 2_000)
+    set(ctx.modes, "first", {:busy_until, rest_ends})
+
+    {ms, answer} = timed(fn -> read(chain, nil, "eth_getBalance") end)
+
+    assert %{"error" => %{"code" => -32_005}} = answer
+    assert [sent] = drain(chain, "first")
+    assert sent < rest_ends
+    assert ms < 300
   end
 
   # Rests `name` for `ms`, in whole seconds, with one refused read sent to it alone.
@@ -215,14 +228,14 @@ defmodule Lasso.RefusalWaitTest do
     end
   end
 
-  defp read(chain, path \\ nil) do
+  defp read(chain, path \\ nil, method \\ "eth_call") do
     port = LassoWeb.Endpoint.config(:http)[:port]
 
     request = %{
       jsonrpc: "2.0",
       id: 1,
-      method: "eth_getBalance",
-      params: ["0x0000000000000000000000000000000000000001", "latest"]
+      method: method,
+      params: params(method)
     }
 
     :post
@@ -244,4 +257,9 @@ defmodule Lasso.RefusalWaitTest do
         error
     end
   end
+
+  defp params("eth_call"),
+    do: [%{to: "0x0000000000000000000000000000000000000001", data: "0x"}, "latest"]
+
+  defp params("eth_getBalance"), do: ["0x0000000000000000000000000000000000000001", "latest"]
 end

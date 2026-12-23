@@ -207,10 +207,14 @@ defmodule Lasso.RPC.RequestRunner do
   # While a replay-safe HTTP read may still wait, a provider resting after refusing it is passed
   # over without a send. Once no other provider is left, the read sleeps until a random time
   # between the soonest end of those rests and the end of its wait, so sleepers spread out
-  # instead of meeting a provider together, and then chooses again. When no rest ends within
-  # the wait, the read makes the final pass at once, sending as it would have without waiting.
-  defp wake(%{rest_ends_ms: ends, walk: %{ctx: ctx} = walk} = state) do
-    until = div(ctx.started_at_us, 1_000) + @longest_wait_ms
+  # instead of meeting a provider together, and then chooses again. The wait ends 2 s after
+  # arrival, or sooner if that would leave less than half the method's timeout. When no rest ends
+  # within it, the read makes the final pass at once, sending as it would have without waiting.
+  defp wake(
+         %{rest_ends_ms: ends, walk: %{ctx: %{request: %{budget: budget}} = ctx} = walk} = state
+       ) do
+    deadline_ms = div(RequestContext.deadline_us(ctx), 1_000) - div(budget.original_timeout_ms, 2)
+    until = min(div(ctx.started_at_us, 1_000) + @longest_wait_ms, deadline_ms)
     state = %{state | rest_ends_ms: nil, final?: ends >= until}
 
     if state.final? or asleep(ends + :rand.uniform() * (until - ends), walk.guard) do
