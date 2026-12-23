@@ -184,7 +184,7 @@ chains:
           unsupported_methods: ["eth_protocolVersion"]
           limits:
             history_from: {blocks: {age: 750}, debug: {age: 750}, logs: {age: 2000000}, state: {age: 750}, trace: {age: 750}}
-            max_block_range: 42496
+            max_block_range: 50000
 
       - id: "base_tenderly"
         name: "Tenderly Base"
@@ -246,3 +246,6 @@ chains:
         priority: 3
         url: "https://arbitrum.rpc.thirdweb.com"
         subscribe_new_heads: false
+        capabilities:
+          limits:
+            max_block_range: 999

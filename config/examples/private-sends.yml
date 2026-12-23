@@ -28,3 +28,6 @@ chains:
         name: PublicNode reads
         url: https://ethereum-rpc.publicnode.com
         priority: 3
+        capabilities:
+          limits:
+            history_from: {logs: {age: 9000}}
