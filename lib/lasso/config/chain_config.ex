@@ -60,7 +60,8 @@ defmodule Lasso.Config.ChainConfig do
                :block_poll_interval_ms,
                :sharing_mode
              ]}
-    @derive {Inspect, except: [:url, :ws_url, :api_key, :credentials, :headers, :auth_headers]}
+    @sensitive_fields [:url, :ws_url, :api_key, :credentials, :headers, :auth_headers]
+    @derive {Inspect, except: @sensitive_fields}
     @type t :: %__MODULE__{
             id: String.t(),
             name: String.t(),
@@ -103,6 +104,9 @@ defmodule Lasso.Config.ChainConfig do
       archival: true,
       sharing_mode: :auto
     ]
+
+    @doc "The fields Inspect omits: endpoints and credentials."
+    def sensitive_fields, do: @sensitive_fields
   end
 
   defmodule WebsocketFailover do
