@@ -1,24 +1,17 @@
 defmodule Lasso.RPC.LogEvidence.Cache do
   @moduledoc """
-  The node's verified headers and blocks for log evidence, with the upstream instance each is
-  credited to.
-
-  Headers and blocks are kept by hash and shared by a chain's profiles, because a hash proves
-  its content. A number is reached through a hint, kept per chain and profile, from the height
-  to the hash of the header the profile's own route returned there, together with that route's
-  instance. A header proves only its own hash, so one profile's upstream never names the block
-  at a height for another profile, and a numbered read is credited to the instance that named
-  its hash for the profile, whoever later supplied the same bytes. A read by hash is credited to
-  the instance whose bytes the cache holds: the caller chose the hash, so no upstream chose the
-  content. A reorg only moves a hint. Entries leave oldest first once the node's total passes
-  `bound_bytes/0`.
+  The node's verified headers and blocks for log evidence, kept by hash with the upstream
+  instance each is credited to, and shared by a chain's profiles, because a hash proves its
+  content. A number is never looked up here: which block a height holds is read from a route
+  each time. A read by hash is credited to the instance whose bytes the cache holds: the caller
+  chose the hash, so no upstream chose the content. Entries leave oldest first once the node's
+  total passes `bound_bytes/0`.
   """
 
   @table :lasso_log_evidence_cache
   @order :lasso_log_evidence_order
   @bound_bytes 64 * 1024 * 1024
 
-  @type scope :: {pos_integer(), String.t()}
   @type entry ::
           {:verified, map(), term()}
           | {:header, map(), term()}
@@ -44,63 +37,10 @@ defmodule Lasso.RPC.LogEvidence.Cache do
   @spec bound_bytes() :: pos_integer()
   def bound_bytes, do: Application.get_env(:lasso, :log_evidence_cache_bytes, @bound_bytes)
 
-  @doc "The cached block, else header, a selector names for the scope, with its instance."
-  @spec get(scope(), LassoCore.LogEvidence.selector()) :: entry()
-  def get({chain_id, _profile}, {:hash, hash}), do: by_hash(chain_id, hash)
-
-  def get({chain_id, _profile} = scope, {:number, number}) do
-    with {:ok, {source, hash}} <- lookup({scope, :number, number}),
-         {kind, value, _supplier} <- by_hash(chain_id, hash) do
-      {kind, value, source}
-    else
-      _missing -> nil
-    end
-  end
-
-  @doc "Keeps a verified header, and for a numbered read the scope's hint to it."
-  @spec put_header(scope(), LassoCore.LogEvidence.selector(), map(), term()) :: :ok
-  def put_header({chain_id, _profile} = scope, selector, %{hash: hash} = header, source) do
-    put({chain_id, :header, hash}, {source, header})
-
-    case selector do
-      {:number, number} -> put({scope, :number, number}, {source, hash})
-      {:hash, _hash} -> :ok
-    end
-  end
-
-  @doc "Keeps what another route's header said of a block at the scope's height, with when."
-  @spec put_vouched(scope(), LassoCore.LogEvidence.selector(), LassoCore.LogEvidence.vouched()) ::
-          :ok
-  def put_vouched(scope, {:number, number}, vouched), do: put({scope, :vouched, number}, vouched)
-
-  @doc "What another route's header last said at the scope's height, or `nil`."
-  @spec vouched(scope(), LassoCore.LogEvidence.selector()) ::
-          LassoCore.LogEvidence.vouched() | nil
-  def vouched(scope, {:number, number}) do
-    case lookup({scope, :vouched, number}) do
-      {:ok, vouched} -> vouched
-      :none -> nil
-    end
-  end
-
-  @doc "Forgets the scope's hint at a height, so the next read there fetches its header again."
-  @spec drop_hint(scope(), non_neg_integer()) :: :ok
-  def drop_hint(scope, number) do
-    :ets.delete(@table, {scope, :number, number})
-    :ok
-  rescue
-    ArgumentError -> :ok
-  end
-
-  @doc "Keeps a verified block; any other evidence is ignored."
-  @spec put_block(pos_integer(), term(), term()) :: :ok
-  def put_block(chain_id, {:verified, %{hash: hash} = block}, source),
-    do: put({chain_id, :block, hash}, {source, block})
-
-  def put_block(_chain_id, _evidence, _source), do: :ok
-
+  @doc "The cached block, else header, under a hash, with its instance."
+  @spec get(pos_integer(), binary()) :: entry()
   # The header is decoded only when the block is missing.
-  defp by_hash(chain_id, hash) do
+  def get(chain_id, hash) do
     with :none <- lookup({chain_id, :block, hash}),
          {:ok, {source, header}} <- lookup({chain_id, :header, hash}) do
       {:header, header, source}
@@ -109,6 +49,18 @@ defmodule Lasso.RPC.LogEvidence.Cache do
       :none -> nil
     end
   end
+
+  @doc "Keeps a verified header."
+  @spec put_header(pos_integer(), map(), term()) :: :ok
+  def put_header(chain_id, %{hash: hash} = header, source),
+    do: put({chain_id, :header, hash}, {source, header})
+
+  @doc "Keeps a verified block; any other evidence is ignored."
+  @spec put_block(pos_integer(), term(), term()) :: :ok
+  def put_block(chain_id, {:verified, %{hash: hash} = block}, source),
+    do: put({chain_id, :block, hash}, {source, block})
+
+  def put_block(_chain_id, _evidence, _source), do: :ok
 
   defp lookup(key) do
     case :ets.lookup(@table, key) do

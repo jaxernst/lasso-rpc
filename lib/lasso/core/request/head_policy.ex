@@ -230,8 +230,7 @@ defmodule Lasso.RPC.HeadPolicy do
                 "jsonrpc" => response.jsonrpc,
                 "id" => response.id,
                 "result" => number
-              }),
-            result_offset: nil
+              })
         }
       else
         response

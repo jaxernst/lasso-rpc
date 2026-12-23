@@ -91,15 +91,18 @@ contradicts the answer, Lasso rejects that answer and tries another eligible ups
 every answer is rejected, the client gets a retryable `-32000` error,
 `Upstream logs contradict block evidence`.
 
-Evidence reads count against your provider plans. An uncached block usually costs one header
-read and, if needed, one receipts read. A failed fetch can try a second source. Confirming a
-block hash or rechecking evidence can add calls. The reads go to any provider the profile lets serve `eth_getBlockByNumber`,
-`eth_getBlockByHash` and `eth_getBlockReceipts`, also one it never asks for logs, but never to a
-provider with a `request_budget`.
+Evidence reads count against your provider plans. To check a block named by number, Lasso reads
+its header to learn the hash. Concurrent requests in the same profile can share that fetch. If
+the block may contain matching logs and its receipts are needed, the fetch also reads the
+receipts. A failed fetch can try a second source. Confirming a block hash can add a call. The
+reads go to any provider the profile lets serve `eth_getBlockByNumber`, `eth_getBlockByHash` and
+`eth_getBlockReceipts`, also one it never asks for logs, but never to a provider with a
+`request_budget`.
 
 Each profile sets the check per chain, and no bundled profile turns it on. Setting
 `config :lasso, :log_evidence, false` stops it on every profile. Client metadata's
-`log_check.verify_logs` names the level a request was checked at.
+`log_check.verify_logs` names the level a request was checked at; a request at `off` has no such
+field.
 
 ### HTTP chain identity
 
