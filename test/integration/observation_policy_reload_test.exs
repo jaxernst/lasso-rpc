@@ -1,9 +1,11 @@
 defmodule Lasso.Config.ObservationPolicyReloadTest do
   use ExUnit.Case, async: false
 
+  alias Lasso.BlockSync.Registry, as: BlockSyncRegistry
   alias Lasso.BlockSync.Worker
   alias Lasso.Config.Backend.File, as: FileBackend
   alias Lasso.Config.ConfigStore
+  alias Lasso.Observations.HeadObservation
   alias Lasso.Providers.{Catalog, ProbeCoordinator}
 
   @moduletag :integration
@@ -170,6 +172,63 @@ defmodule Lasso.Config.ObservationPolicyReloadTest do
     stopped_count = Agent.get(polls, & &1.heads)
     Process.sleep(1_500)
     assert Agent.get(polls, & &1.heads) == stopped_count
+  end
+
+  test "a placed worker shares its observations and a worker placed elsewhere keeps the newest" do
+    %{chain_id: chain_id, slug: slug, root: root, url: url} = boot("shared")
+    :persistent_term.put({Placement, :active}, false)
+    Application.put_env(:lasso, Worker, placement: Placement)
+
+    on_exit(fn ->
+      Application.delete_env(:lasso, Worker)
+      :persistent_term.erase({Placement, :active})
+    end)
+
+    write_profile(root, slug, chain_id, url, true)
+    assert :ok = ConfigStore.reload()
+    instance_id = Catalog.lookup_instance_id(slug, chain_id, "rpc")
+    topic = "block_sync:shared:#{chain_id}:#{instance_id}"
+    now = System.system_time(:millisecond)
+
+    Lasso.Test.Eventually.assert_eventually(fn ->
+      match?({:ok, %{mode: nil}}, Worker.get_status(chain_id, instance_id))
+    end)
+
+    Phoenix.PubSub.broadcast(
+      Lasso.PubSub,
+      topic,
+      {:shared_head_observation, shared(chain_id, instance_id, 101, now)}
+    )
+
+    Phoenix.PubSub.broadcast(
+      Lasso.PubSub,
+      topic,
+      {:shared_head_observation, shared(chain_id, instance_id, 100, now - 1_000)}
+    )
+
+    assert {:ok, _status} = Worker.get_status(chain_id, instance_id)
+    assert {:ok, %{height: 101}} = BlockSyncRegistry.get_observation(chain_id, instance_id, :http)
+
+    Phoenix.PubSub.subscribe(Lasso.PubSub, topic)
+    :persistent_term.put({Placement, :active}, true)
+    Phoenix.PubSub.broadcast(Lasso.PubSub, "cluster:topology", {:topology_event, %{}})
+
+    assert_receive {:shared_head_observation,
+                    %HeadObservation{instance_id: ^instance_id, height: 100}},
+                   5_000
+  end
+
+  defp shared(chain_id, instance_id, height, observed_at_ms) do
+    {:ok, observation} =
+      HeadObservation.new(%{
+        chain_id: chain_id,
+        instance_id: instance_id,
+        transport: :http,
+        height: height,
+        observed_at_ms: observed_at_ms
+      })
+
+    observation
   end
 
   defp boot(prefix) do

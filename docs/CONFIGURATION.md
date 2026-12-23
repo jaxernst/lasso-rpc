@@ -610,6 +610,13 @@ when the module's answer moves. Client requests, chain identity probes and
 head evidence learned from client reads are unaffected. Without the option
 nothing changes.
 
+With a placement set, the node that polls an upstream shares each head
+observation it records with that upstream's workers on the other nodes over
+the cluster's PubSub, and those nodes record it as their own head evidence.
+Each node keeps only the newest observation per upstream and transport, so a
+share that arrives late never replaces a newer one. A share stamped later than
+the receiving node's clock is recorded at that node's current time.
+
 ## Learned routing
 
 Four routing effects learned from traffic are enabled by default:

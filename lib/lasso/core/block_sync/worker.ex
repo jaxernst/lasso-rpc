@@ -27,6 +27,12 @@ defmodule Lasso.BlockSync.Worker do
   every cluster topology event and instance config update, starting or stopping
   its strategies when the answer changes.
 
+  With a placement configured, the placed worker shares each background head
+  observation it records with the instance's workers on other nodes, and a
+  worker that is not placed records what it receives. The registry keeps only
+  the newest observation per upstream and transport, so a late or reordered
+  share never replaces a newer one.
+
   ## WS-Aware Polling
 
   When WS head evidence is fresh, HTTP polling uses each reference's backup
@@ -167,7 +173,10 @@ defmodule Lasso.BlockSync.Worker do
 
     InstanceEventBus.subscribe(Lasso.Topics.instance_sub_manager_restarted(state.chain_id))
 
-    if placement(), do: Phoenix.PubSub.subscribe(Lasso.PubSub, "cluster:topology")
+    if placement() do
+      Phoenix.PubSub.subscribe(Lasso.PubSub, "cluster:topology")
+      Phoenix.PubSub.subscribe(Lasso.PubSub, shared_topic(state.chain_id, state.instance_id))
+    end
 
     {config, auth_scope, last_emitted_coalesced} =
       load_config_with_telemetry(state.instance_id, state.chain_id, nil, nil)
@@ -280,6 +289,7 @@ defmodule Lasso.BlockSync.Worker do
       :ok ->
         case BlockSyncRegistry.get_observation(state.chain_id, instance_id, source) do
           {:ok, %HeadObservation{height: ^height, observed_at_ms: ^observed_at_ms} = observation} ->
+            share(observation)
             broadcast_height_update(observation)
 
           _missing_or_invalid ->
@@ -313,6 +323,7 @@ defmodule Lasso.BlockSync.Worker do
 
     case BlockSyncRegistry.put_observation(observation) do
       :ok ->
+        share(observation)
         broadcast_height_update(observation)
         {:noreply, maybe_clear_restart_count(state)}
 
@@ -320,6 +331,23 @@ defmodule Lasso.BlockSync.Worker do
         {:noreply, state}
     end
   end
+
+  def handle_info(
+        {:shared_head_observation,
+         %HeadObservation{chain_id: chain, instance_id: instance} = observation},
+        %{chain_id: chain, instance_id: instance, mode: nil} = state
+      ) do
+    now_ms = System.system_time(:millisecond)
+
+    BlockSyncRegistry.put_observation(%{
+      observation
+      | observed_at_ms: min(observation.observed_at_ms, now_ms)
+    })
+
+    {:noreply, state}
+  end
+
+  def handle_info({:shared_head_observation, _observation}, state), do: {:noreply, state}
 
   # Status changes from strategies
   def handle_info({:status, instance_id, transport, status}, state)
@@ -828,6 +856,21 @@ defmodule Lasso.BlockSync.Worker do
   end
 
   defp placement, do: Keyword.get(Application.get_env(:lasso, __MODULE__, []), :placement)
+
+  defp shared_topic(chain_id, instance_id), do: "block_sync:shared:#{chain_id}:#{instance_id}"
+
+  defp share(observation) do
+    if placement() do
+      Phoenix.PubSub.broadcast_from(
+        Lasso.PubSub,
+        self(),
+        shared_topic(observation.chain_id, observation.instance_id),
+        {:shared_head_observation, observation}
+      )
+    end
+
+    :ok
+  end
 
   defp placed?(state) do
     case placement() do
