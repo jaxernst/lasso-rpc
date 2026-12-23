@@ -43,8 +43,6 @@ jobs:
   blip:
     runs-on: ubuntu-26.04
     timeout-minutes: 30
-    env:
-      LASSO_PRIORITY_BLIP: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup

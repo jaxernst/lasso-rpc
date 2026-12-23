@@ -2,6 +2,7 @@ defmodule Lasso.Harness.PriorityRememberTest do
   use ExUnit.Case, async: false
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
   @moduletag :harness
+  @moduletag feature: ["core-failover-5"]
 
   @state "eth_getBalance"
   @state_params ["0x" <> String.duplicate("11", 20), "latest"]
@@ -99,35 +100,33 @@ defmodule Lasso.Harness.PriorityRememberTest do
     end)
   end
 
-  if System.get_env("LASSO_PRIORITY_BLIP") == "1" do
-    @tag :blip
-    @tag timeout: 900_000
-    test "a three-read blip costs the first provider about 30 s of ten minutes" do
-      with_fleets(fn [first, _second] = fleets, tenant ->
-        Fleet.script(first, @state, [hung(), hung(), hung()])
-        started = now()
+  @tag :blip
+  @tag timeout: 900_000
+  test "a three-read blip costs the first provider about 30 s of ten minutes" do
+    with_fleets(fn [first, _second] = fleets, tenant ->
+      Fleet.script(first, @state, [hung(), hung(), hung()])
+      started = now()
 
-        reads =
-          for k <- 0..1_199 do
-            Process.sleep(max(started + k * 500 - now(), 0))
-            {_response, sends} = call(tenant, fleets)
-            {now() - started, first.name in sends}
-          end
+      reads =
+        for k <- 0..1_199 do
+          Process.sleep(max(started + k * 500 - now(), 0))
+          {_response, sends} = call(tenant, fleets)
+          {now() - started, first.name in sends}
+        end
 
-        missed = for {at, false} <- reads, do: at
-        share = Enum.count(reads, &elem(&1, 1)) / length(reads)
-        lost_ms = if missed == [], do: 0, else: List.last(missed) - hd(missed) + 500
+      missed = for {at, false} <- reads, do: at
+      share = Enum.count(reads, &elem(&1, 1)) / length(reads)
+      lost_ms = if missed == [], do: 0, else: List.last(missed) - hd(missed) + 500
 
-        IO.puts(
-          "priority blip: reads #{length(reads)}, first provider share " <>
-            "#{Float.round(share, 4)}, reads without it #{length(missed)}, from " <>
-            "#{inspect(List.first(missed))} ms to #{inspect(List.last(missed))} ms, " <>
-            "lost #{lost_ms} ms of #{now() - started} ms"
-        )
+      IO.puts(
+        "priority blip: reads #{length(reads)}, first provider share " <>
+          "#{Float.round(share, 4)}, reads without it #{length(missed)}, from " <>
+          "#{inspect(List.first(missed))} ms to #{inspect(List.last(missed))} ms, " <>
+          "lost #{lost_ms} ms of #{now() - started} ms"
+      )
 
-        assert lost_ms <= 35_000
-      end)
-    end
+      assert lost_ms <= 35_000
+    end)
   end
 
   defp hung, do: {:respond, fn _ -> {:hold, make_ref()} end}

@@ -1,4 +1,4 @@
 if file = System.get_env("LASSO_DIFF_TRACE"), do: Lasso.Test.Differential.Recorder.attach(file)
 
-ExUnit.start(max_cases: 1, timeout: 30_000, exclude: [:differential])
+ExUnit.start(max_cases: 1, timeout: 30_000, exclude: [:differential, :blip])
 {:ok, _} = Application.ensure_all_started(:lasso)
