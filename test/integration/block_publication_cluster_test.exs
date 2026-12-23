@@ -461,7 +461,12 @@ defmodule Lasso.BlockPublication.ClusterTest do
     assert :erpc.call(a, Process, :whereis, [Lasso.BlockPublication.Runtime]) == runtime
 
     # b manages no scope, so only an announcement read at once, not its 60 s idle
-    # inventory, can install the scope within the deadline below.
+    # inventory, can install the scope within the deadline below. A reconcile sent
+    # while b's startup inventory runs is dropped, so the read is held only after it.
+    eventually(fn ->
+      is_nil(:erpc.call(b, :sys, :get_state, [Lasso.BlockPublication.Runtime]).reconciliation)
+    end)
+
     :erpc.call(b, Peer, :block_changes, [self()])
     :erpc.call(b, :erlang, :send, [Lasso.BlockPublication.Runtime, :reconcile])
     assert_receive {:journal_changes_waiting, ^b, read_worker, {:ok, _}}, 2_000
