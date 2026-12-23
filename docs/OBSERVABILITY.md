@@ -203,12 +203,12 @@ fact: code, redacted reason, recovery disposition, observation time, and whether
 reconnection was scheduled at that close. It survives reconnection and resets
 when the connection owner is replaced.
 
-Protocol and authentication refusals park the connection. Code 1013 and
-capacity-marked codes 1003/1008 and 3000 or above, such as 4008 "Too many
-connections", use the existing 60-second delay; other recoverable
-closes use the ordinary reconnect backoff, the same whether or not the circuit is
-open. An oversized message remains nonretryable as an RPC but allows future
-WebSocket traffic to reconnect. Logs and telemetry use the same
+Protocol and authentication refusals park the connection. Codes 1013 and 4429,
+whatever their reason, and capacity-marked codes 1003/1008 and 3000 or above,
+such as 4008 "Too many connections", use the existing 60-second delay; other
+recoverable closes use the ordinary reconnect backoff, the same whether or not
+the circuit is open. An oversized message remains nonretryable as an RPC but
+allows future WebSocket traffic to reconnect. Logs and telemetry use the same
 bounded, redacted reason.
 
 ## Block freshness
