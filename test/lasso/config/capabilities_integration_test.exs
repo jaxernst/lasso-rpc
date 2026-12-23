@@ -14,6 +14,7 @@ defmodule Lasso.Config.CapabilitiesIntegrationTest do
   use ExUnit.Case, async: true
 
   alias Lasso.Config.Backend.File, as: FileBackend
+  alias Lasso.RPC.Providers.Capabilities
 
   @profiles_dir "config/profiles"
 
@@ -26,6 +27,18 @@ defmodule Lasso.Config.CapabilitiesIntegrationTest do
     test "public.yml loads and all capabilities pass validation" do
       assert {:ok, profile} = load_profile("public")
       validate_profile_capabilities(profile)
+    end
+
+    test "every chain in public.yml has a provider that serves eth_getLogs" do
+      assert {:ok, profile} = load_profile("public")
+
+      for {chain, chain_config} <- profile.chains do
+        assert Enum.any?(
+                 chain_config.providers,
+                 &(Capabilities.supports_method?("eth_getLogs", &1.capabilities) == :ok)
+               ),
+               "no provider on #{chain} serves eth_getLogs"
+      end
     end
 
     test "all profiles have consistent capabilities for same-provider instances" do
