@@ -351,3 +351,8 @@
                instance_id => nil,provider_id => <<"d">>}],
             [#{profile => <<"p">>,transport => http,chain_id => 1,
                instance_id => <<"a">>,provider_id => <<"a">>}]]}}.
+{'moved?',[3,1000,30999],{ok,true}}.
+{'moved?',[3,1000,31000],{ok,false}}.
+{'moved?',[2,1000,1000],{ok,false}}.
+{by_priority,[[{a,1,http,true},{b,2,http,false},{c,0,ws,true},{d,3,http,false}]],
+             {ok,[b,d,c,a]}}.

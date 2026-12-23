@@ -929,9 +929,11 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
 
     case strategy do
       :priority ->
+        moved = moved_providers(descriptors, learned_scope, filters.workload_key)
+
         entries =
           for {provider, protocol} = descriptor <- descriptors,
-              do: {descriptor, provider.priority, protocol}
+              do: {descriptor, provider.priority, protocol, provider.instance_id in moved}
 
         ReplayProbe.rank(:by_priority, [entries])
 
@@ -959,6 +961,19 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
           end
         )
     end
+  end
+
+  # A provider moves as a whole when any of its routes has failed enough in a row, so a hang
+  # seen over HTTP does not leave its WebSocket route ahead of the next provider.
+  defp moved_providers(descriptors, scope, workload) do
+    now_us = System.monotonic_time(:microsecond)
+
+    for {%{instance_id: instance_id}, protocol} <- descriptors,
+        is_binary(instance_id),
+        {failures, observed_at_ms} <-
+          [AttemptProjection.failure_streak(scope, instance_id, protocol, workload, now_us)],
+        LassoCore.Rank.moved?(failures, observed_at_ms, div(now_us, 1_000)),
+        do: instance_id
   end
 
   defp head_snapshot(%RoutingPlan{} = plan) do

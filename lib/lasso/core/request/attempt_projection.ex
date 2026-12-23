@@ -347,6 +347,29 @@ defmodule Lasso.RPC.AttemptProjection do
     ArgumentError -> nil
   end
 
+  @doc """
+  A route's failures in a row in a client family and when its evidence was last observed, in
+  monotonic milliseconds, from current evidence only, or nil.
+  """
+  @spec failure_streak(scope_state(), binary(), :http | :ws, Workload.t(), integer()) ::
+          {non_neg_integer(), integer()} | nil
+  def failure_streak(%{degraded?: true}, _instance_id, _transport, _workload, _now_us), do: nil
+
+  def failure_streak(scope, instance_id, transport, workload, now_us)
+      when is_binary(instance_id) and transport in [:http, :ws] do
+    with row when not is_nil(row) <- route_record(scope, instance_id, transport),
+         %{consecutive_failures: failures, observed_at_us: observed_at_us}
+         when is_integer(failures) and is_integer(observed_at_us) <-
+           partition_state(row, workload),
+         false <- routing_evidence_stale?(observed_at_us, now_us) do
+      {failures, div(observed_at_us, 1_000)}
+    else
+      _other -> nil
+    end
+  rescue
+    ArgumentError -> nil
+  end
+
   @spec batch_summaries(binary(), [Channel.t() | map()], pos_integer(), atom()) :: map()
   def batch_summaries(profile, channels, chain_id, workload_key) do
     scope = scope_state(profile, chain_id)

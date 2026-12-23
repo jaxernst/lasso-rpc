@@ -125,15 +125,36 @@ defmodule LassoCore.Rank do
   @failure_rate_floor 0.03125
   @least_weight 0.125
 
+  @moved_after_failures 3
+  @moved_for_ms 30_000
+
   @doc """
   Orders routes by configured priority, lower first, and HTTP before WebSocket at equal
-  priority.
+  priority. Routes marked moved follow every other route, in the same order among themselves.
   """
-  @spec by_priority([{term(), number(), LassoCore.Budget.transport()}]) :: [term()]
+  @spec by_priority([
+          {term(), number(), LassoCore.Budget.transport()}
+          | {term(), number(), LassoCore.Budget.transport(), boolean()}
+        ]) :: [term()]
   def by_priority(entries), do: :lists.map(&unkey/1, sort(:lists.map(&priority_key/1, entries)))
 
+  @doc """
+  Whether a provider's failures in a row for a method family move it behind the others: three
+  or more, the last observed under 30 s ago. Once that passes it takes its place again, for
+  as long as it does not fail.
+  """
+  @spec moved?(non_neg_integer(), integer(), integer()) :: boolean()
+  def moved?(failures, observed_at_ms, now_ms),
+    do: failures >= @moved_after_failures and now_ms - observed_at_ms < @moved_for_ms
+
   defp priority_key({item, priority, transport}),
-    do: {[priority, transport_rank(transport)], item}
+    do: priority_key({item, priority, transport, false})
+
+  defp priority_key({item, priority, transport, moved}),
+    do: {[moved_rank(moved), priority, transport_rank(transport)], item}
+
+  defp moved_rank(true), do: 1
+  defp moved_rank(false), do: 0
 
   defp transport_rank(:http), do: 0
   defp transport_rank(_transport), do: 1
