@@ -730,6 +730,7 @@ defmodule Lasso.RPC.LogQuorum do
   defp status(:agreed), do: {:compared, nil, nil}
   defp status(:settled), do: {:settled, nil, nil}
   defp status({:settled, reason}), do: {:settled, reason, nil}
+  defp status({:corroborated, reason}), do: {:corroborated, reason, nil}
   defp status(:other_disproven), do: {:other_disproven, nil, nil}
   defp status({:behind, from}), do: {:compared, :behind, from}
   defp status({:unavailable, {:behind, from}}), do: {:not_compared, :behind, from}

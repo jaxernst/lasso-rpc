@@ -844,10 +844,27 @@ block hash in its rows, is fork evidence and keeps the dispute; a late, missing 
 own header does not. Two answers the proof both matched stay disputed. Completeness stays
 unverified.
 
+Answers that name different blocks at a height are told apart by one third instance. When
+neither answer is contradicted or behind and one side's rows name another block somewhere,
+Lasso reads headers by number for every differing height, all at once, from one instance that
+answered neither side, within the request's routing scope, the proof's fetch slots and its
+deadline; an instance that does not return them all in time gives way to the next, which is
+asked for all of them again. An answer is served `corroborated` with reason `fork` when that
+instance's validated header names, at every differing height, the block whose evidence the
+answer's rows matched there. A third instance reported this answer's block hash at every
+disputed height. Lasso served the whole answer. Range completeness and canonicality remain
+unverified. A contradiction anywhere, a height the proof's cap or deadline left unchecked, a
+header naming a third block, heights split between the sides or no header in time keeps the
+dispute, and the error keeps `sources_disagree`.
+
+A range that only one provider accepts can't be compared. Lasso serves it and marks it as not
+compared; ask for a smaller range to have it checked.
+
 `log_check.comparison` in client metadata says what happened: `status` is `compared` (two
 operators agreed, or, with `reason` `behind`, the shorter side was behind, with
 `not_compared_from` naming the first block it lacked), `settled` (proof decided every differing block; reason `header_unread` when the other side's
-own header was not read in time),
+own header was not read in time), `corroborated` (reason `fork`: a third instance named the
+served answer's block at every differing height),
 `other_disproven` (served because the other side was disproven, with some differing block left
 unproven) or `not_compared` with a `reason`; `peer` names the peer's provider, and
 `differing_blocks` and `proven_blocks` count blocks. Each such request also emits one

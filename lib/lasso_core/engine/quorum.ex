@@ -31,7 +31,10 @@ defmodule LassoCore.Engine.Quorum do
 
   Verdicts: `:agreed`; `:settled` when the proof contradicted only the other side and matched
   the served side on every differing block, or when every difference is `:unread` and the
-  proof matched both sides on all of them; `{:settled, :header_unread}` when the proof matched
+  proof matched both sides on all of them; `{:corroborated, :fork}` when the sides name
+  different blocks and one third instance's header by number named the served side's block at
+  every differing height, its rows matching evidence of that block at each, which is agreement,
+  not proof; `{:settled, :header_unread}` when the proof matched
   one side on every differing block by reads of a third instance and found nothing for the
   other side, whose own header read did not arrive in time; `:other_disproven` when the proof contradicted only
   the other side but did not cover every difference;
@@ -174,17 +177,22 @@ defmodule LassoCore.Engine.Quorum do
   end
 
   # Per side, the blocks its own provider answered with no header (`missing`), with a header
-  # (`reached`) or with a header naming another block (`forked`), and those whose evidence came
-  # from that provider (`own`).
+  # (`reached`) or with a header naming another block (`forked`), those whose evidence came
+  # from that provider (`own`), those whose rows matched evidence of the block they name
+  # (`bound`), and those where one third instance's header by number named that same block
+  # (`corroborated`).
   defp side_facts(facts, side),
     do: %{
       missing: numbers(facts, :missing, side),
       reached: numbers(facts, :reached, side),
       forked: numbers(facts, :forked, side),
-      own: numbers(facts, :own_source, side)
+      own: numbers(facts, :own_source, side),
+      bound: numbers(facts, :bound, side),
+      corroborated: numbers(facts, :corroborated, side)
     }
 
-  defp no_facts, do: %{missing: [], reached: [], forked: [], own: []}
+  defp no_facts,
+    do: %{missing: [], reached: [], forked: [], own: [], bound: [], corroborated: []}
 
   defp numbers(facts, key, side) do
     case facts do
@@ -365,19 +373,31 @@ defmodule LassoCore.Engine.Quorum do
         lag(quorum, short, from, if(short == :a, do: peer, else: lane), chosen)
 
       {false, false, :none} ->
-        cond do
-          whole and matched?(lane) and matched?(peer) and unread?(blocks) ->
-            own(quorum, :winner, :settled)
+        undecided(quorum, blocks, whole, lane, peer)
+    end
+  end
 
-          whole and third?(quorum, blocks, :a) ->
-            own(quorum, :winner, {:settled, :header_unread})
+  # Neither answer is disproven nor behind: a side is served only on a complete proof that
+  # leaves the other side's header unread, or on a third instance naming its blocks.
+  defp undecided(quorum, blocks, whole, lane, peer) do
+    cond do
+      whole and matched?(lane) and matched?(peer) and unread?(blocks) ->
+        own(quorum, :winner, :settled)
 
-          whole and third?(quorum, blocks, :b) ->
-            served_peer(quorum, {:settled, :header_unread})
+      whole and third?(quorum, blocks, :a) ->
+        own(quorum, :winner, {:settled, :header_unread})
 
-          true ->
-            dispute(quorum, blocks, :unsettled)
-        end
+      whole and third?(quorum, blocks, :b) ->
+        served_peer(quorum, {:settled, :header_unread})
+
+      whole and corroborated?(quorum, :a) ->
+        own(quorum, :winner, {:corroborated, :fork})
+
+      whole and corroborated?(quorum, :b) ->
+        served_peer(quorum, {:corroborated, :fork})
+
+      true ->
+        dispute(quorum, blocks, :unsettled)
     end
   end
 
@@ -398,6 +418,22 @@ defmodule LassoCore.Engine.Quorum do
         end,
         chosen
       ) and length(chosen) == length(blocks)
+  end
+
+  # Sides that name different blocks are told apart by one third instance: a side whose rows
+  # matched evidence of the block they name at every differing height, where that instance's
+  # header by number named the same block at each, when the other side named another block
+  # somewhere.
+  defp corroborated?(%{proof: {:done, chosen, _lane, _peer, sides}}, side) do
+    %{bound: bound, corroborated: third} = Map.fetch!(sides, side)
+    %{forked: forked} = Map.fetch!(sides, other(side))
+    fork? = forked != [] or :lists.any(fn {_number, kind} -> kind == :fork end, chosen)
+
+    fork? and
+      :lists.all(
+        fn {number, _kind} -> :lists.member(number, bound) and :lists.member(number, third) end,
+        chosen
+      )
   end
 
   # The longer answer, once the shorter is disproven: settled when the proof matched it on every

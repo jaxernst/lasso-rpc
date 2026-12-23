@@ -48,11 +48,11 @@ defmodule Lasso.Observability.PrometheusMetrics do
     no_providers_configured providers_excluded
     transport_unavailable archive_required no_eligible_providers
     recovery_deadline boundary_unreached
-    compared settled other_disproven not_compared disputed none
+    compared settled corroborated other_disproven not_compared disputed none
     behind node_busy lane_websocket no_peer peer_circuit peer_params peer_budget
     provider_capacity lane_unsent unsent peer_late peer_failed peer_range peer_refused
     lane_failed deadline unread unsettled proof_late both_disproven no_answer
-    same_operator operator_unknown unreadable not_sent header_unread)
+    same_operator operator_unknown unreadable not_sent header_unread fork)
 
   @route_labels [:profile, :chain, :provider, :method, :transport, :origin, :outcome]
   @definitions [

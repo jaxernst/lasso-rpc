@@ -194,6 +194,141 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     assert_released(context)
   end
 
+  # Sides whose rows name different blocks are told apart by one third instance's headers by
+  # number; it is agreement, not proof.
+  describe "sides on different blocks" do
+    setup do
+      block = block()
+      %{canonical: block, side: moved(block, %{"extraData" => "0x01"})}
+    end
+
+    test "serve the lane when a third instance names its block, corroborated",
+         %{chain: chain, canonical: canonical, side: side} = context do
+      add_upstreams(chain, [
+        {"a", rows_of(canonical), fixture(canonical)},
+        {"b", rows_of(side), fixture(side)},
+        {"c", rows_of(canonical), fixture(canonical)}
+      ])
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain, block_filter())
+      assert result == rows_of(canonical)
+      assert meta["selected_provider"]["id"] == "a"
+
+      assert %{"status" => "corroborated", "reason" => "fork", "peer" => "b"} =
+               meta["log_check"]["comparison"]
+
+      assert meta["log_check"]["completeness"] == "unverified"
+      assert_released(context)
+    end
+
+    test "serve the peer when a third instance names its block, corroborated",
+         %{chain: chain, canonical: canonical, side: side} = context do
+      add_upstreams(chain, [
+        {"a", rows_of(side), fixture(side)},
+        {"b", rows_of(canonical), fixture(canonical)},
+        {"c", rows_of(canonical), fixture(canonical)}
+      ])
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain, block_filter())
+      assert result == rows_of(canonical)
+      assert meta["selected_provider"]["id"] == "b"
+
+      assert %{"status" => "corroborated", "reason" => "fork"} =
+               meta["log_check"]["comparison"]
+
+      assert_released(context)
+    end
+
+    test "serve the side a third instance names at every height",
+         %{chain: chain, canonical: canonical, side: side} = context do
+      below = at(canonical, block_number() - 1)
+      below_side = moved(below, %{"extraData" => "0x01"})
+      honest = rows_of(below) ++ rows_of(canonical)
+
+      add_upstreams(chain, [
+        {"a", honest, fixture(blocks([below, canonical]))},
+        {"b", rows_of(below_side) ++ rows_of(side), fixture(blocks([below_side, side]))},
+        {"c", honest, fixture(blocks([below, canonical]))}
+      ])
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain, block_filter())
+      assert result == honest
+      assert %{"status" => "corroborated"} = meta["log_check"]["comparison"]
+      assert_released(context)
+    end
+
+    for {name, third} <- [
+          {"with no third instance", :none},
+          {"with a third instance on its own branch", :own_branch},
+          {"whose third instance's headers are late", :late}
+        ] do
+      test "stay disputed #{name}",
+           %{chain: chain, canonical: canonical, side: side} = context do
+        third =
+          case unquote(third) do
+            :none ->
+              []
+
+            :own_branch ->
+              branch = moved(canonical, %{"extraData" => "0x02"})
+              [{"c", rows_of(branch), fixture(branch)}]
+
+            :late ->
+              [{"c", rows_of(canonical), Map.put(fixture(canonical), :evidence_ms, 2_000)}]
+          end
+
+        add_upstreams(chain, [
+          {"a", rows_of(canonical), fixture(canonical)},
+          {"b", rows_of(side), fixture(side)} | third
+        ])
+
+        assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} =
+                 meta(chain, block_filter())
+
+        # Evidence reads still out at the deadline finish for the cache, and one cut off there
+        # is reclaimed.
+        if unquote(third) == :late,
+          do: Process.sleep(2_500) && assert_released(context, :any),
+          else: assert_released(context)
+      end
+    end
+
+    test "stay disputed when the third instance names one side's block at one height and the other's at another",
+         %{chain: chain, canonical: canonical, side: side} = context do
+      below = at(canonical, block_number() - 1)
+      below_side = moved(below, %{"extraData" => "0x01"})
+
+      add_upstreams(chain, [
+        {"a", rows_of(below) ++ rows_of(canonical), fixture(blocks([below, canonical]))},
+        {"b", rows_of(below_side) ++ rows_of(side), fixture(blocks([below_side, side]))},
+        {"c", rows_of(below) ++ rows_of(side), fixture(blocks([below, side]))}
+      ])
+
+      assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} =
+               meta(chain, block_filter())
+
+      assert_released(context)
+    end
+
+    test "stay disputed with more differing heights than the proof checks",
+         %{chain: chain, canonical: canonical} = context do
+      heights = for n <- (block_number() - 8)..block_number(), do: at(canonical, n)
+      sides = for block <- heights, do: moved(block, %{"extraData" => "0x01"})
+      honest = Enum.flat_map(heights, &rows_of/1)
+
+      add_upstreams(chain, [
+        {"a", honest, fixture(blocks(heights))},
+        {"b", Enum.flat_map(sides, &rows_of/1), fixture(blocks(sides))},
+        {"c", honest, fixture(blocks(heights))}
+      ])
+
+      wide = %{block_filter() | "fromBlock" => hex(block_number() - 8)}
+
+      assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} = meta(chain, wide)
+      assert_released(context)
+    end
+  end
+
   # A side whose only difference is a missing tail is behind, not in dispute, when its own
   # provider lacks the first missing block.
   # A side matched on every differing block by a third instance's evidence is served when the

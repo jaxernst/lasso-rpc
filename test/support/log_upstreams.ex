@@ -33,8 +33,26 @@ defmodule Lasso.Test.LogUpstreams do
         {"eth_chainId", _} -> reply(conn, request, "0x" <> Integer.to_string(opts[:chain], 16))
         {"eth_getLogs", _} -> logs(conn, request, opts[:logs])
         {"eth_getBlock" <> _, :absent} -> reply(conn, request, nil)
+        {method, {:blocks, blocks}} -> by_block(conn, request, opts, method, blocks)
         {"eth_getBlockReceipts", %{} = block} -> evidence(conn, request, opts, block["receipts"])
         {"eth_getBlockBy" <> _, %{} = block} -> evidence(conn, request, opts, block["header"])
+        _other -> reply(conn, request, opts[:head])
+      end
+    end
+
+    # Blocks by height: a read by number or hash gets the block it names, or no block.
+    defp by_block(conn, request, opts, method, blocks) do
+      [selector | _] = request["params"]
+
+      block =
+        Enum.find(Map.values(blocks), fn %{"header" => header} ->
+          selector in [header["number"], header["hash"]]
+        end)
+
+      case {method, block} do
+        {"eth_getBlockReceipts", %{} = block} -> evidence(conn, request, opts, block["receipts"])
+        {"eth_getBlockBy" <> _, %{} = block} -> evidence(conn, request, opts, block["header"])
+        {"eth_getBlock" <> _, nil} -> reply(conn, request, nil)
         _other -> reply(conn, request, opts[:head])
       end
     end
@@ -330,6 +348,24 @@ defmodule Lasso.Test.LogUpstreams do
 
   def block_number,
     do: String.to_integer(String.trim_leading(block()["header"]["number"], "0x"), 16)
+
+  # `base` at another height, or at its own under another hash, as on a side branch.
+  def moved(base, changes) do
+    header = Map.merge(base["header"], changes)
+    {:ok, encoded, _claim} = LassoCore.LogProof.header(header)
+    hash = "0x" <> Base.encode16(ExKeccak.hash_256(encoded), case: :lower)
+    %{base | "header" => Map.put(header, "hash", hash)}
+  end
+
+  def at(base, number), do: moved(base, %{"number" => hex(number)})
+
+  # The rows `block` holds, named by its height and hash.
+  def rows_of(%{"header" => header} = block) do
+    named = %{"blockNumber" => header["number"], "blockHash" => header["hash"]}
+    for row <- block["logs"], do: Map.merge(row, named)
+  end
+
+  def blocks(blocks), do: {:blocks, Map.new(blocks, &{&1["header"]["number"], &1})}
 
   # Upstreams serving the block's header and receipts, with their head past it.
   def fixture(block), do: %{block: block, head: block_number() + 0x100}

@@ -2352,13 +2352,15 @@ defmodule Lasso.Integration.LogEvidenceTest do
         {"c", [], block()}
       ])
 
-      assert {%{lane: [:unproven], peer: [:unproven]}, _ms} =
+      assert {%{lane: [:unproven], peer: [:unproven], facts: facts}, _ms} =
                prove(chain, [{number(), {:only, :lane}}])
 
+      # The one instance that answered neither side names the lane's block by number.
+      assert facts.corroborated == %{lane: [number()], peer: []}
       calls = calls()
       assert calls[{"b", "eth_getBlockByNumber"}] == 1
+      assert calls[{"c", "eth_getBlockByNumber"}] == 1
       refute Map.has_key?(calls, {"a", "eth_getBlockByNumber"})
-      refute Map.has_key?(calls, {"c", "eth_getBlockByNumber"})
     end
 
     test "an honest side without rows stays unproven when no header comes in time", %{

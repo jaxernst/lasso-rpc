@@ -305,7 +305,17 @@ defmodule Lasso.RPC.LogEvidence do
       end)
 
     {confirmed, reads} = confirm_sides(plan, {sides, rows}, verdicts, selectors, deadline_us)
-    {:log_proof, Map.put(confirmed, :facts, Map.put(reads, :own_source, own))}
+    bound = Map.new(verdicts, fn {side, by} -> {side, bound(plan, selectors, rows[side], by)} end)
+    third = corroborate(plan, {sides, rows}, bound, {confirmed, reads}, numbers, deadline_us)
+
+    facts =
+      Map.merge(reads, %{
+        own_source: own,
+        bound: Map.new(bound, fn {side, hashes} -> {side, Enum.sort(Map.keys(hashes))} end),
+        corroborated: third
+      })
+
+    {:log_proof, Map.put(confirmed, :facts, facts)}
   rescue
     error ->
       Logger.warning("Log block proof failed: #{Exception.message(error)}")
@@ -343,7 +353,16 @@ defmodule Lasso.RPC.LogEvidence do
   defp unproven(blocks) do
     verdicts = for _block <- blocks, do: :unproven
     none = %{lane: [], peer: []}
-    facts = %{own_source: none, missing: none, reached: none, forked: none}
+
+    facts = %{
+      own_source: none,
+      missing: none,
+      reached: none,
+      forked: none,
+      bound: none,
+      corroborated: none
+    }
+
     {:log_proof, %{lane: verdicts, peer: verdicts, facts: facts}}
   end
 
@@ -424,6 +443,93 @@ defmodule Lasso.RPC.LogEvidence do
     reached = own_reads(verdicts, outcomes, [:same, :other])
     forked = own_reads(verdicts, outcomes, [:other])
     {confirmed, %{missing: missing, reached: reached, forked: forked}}
+  end
+
+  # Per side, each block where its rows matched evidence of the block they name, with that hash.
+  defp bound(plan, selectors, by_block, by) do
+    for {n, :matched} <- by,
+        {kind, %{hash: hash}} when kind in [:verified, :ruled_out] <- [plan.results[selectors[n]]],
+        named_in(by_block, n) in [nil, hash],
+        into: %{},
+        do: {n, hash}
+  end
+
+  # Sides naming different blocks are told apart by one instance that answered neither: its
+  # headers by number for every differing block, read at once, each holding one of the node's
+  # fetch slots. An instance that does not return all of them in time gives way to the next,
+  # which is asked for all of them again, while the proof's deadline allows. Per side, the
+  # blocks where those headers named the block the side's rows matched.
+  defp corroborate(plan, {sides, rows}, bound, {confirmed, reads}, numbers, until_us) do
+    none = %{lane: [], peer: []}
+
+    candidate? =
+      Enum.any?(bound, fn {side, hashes} ->
+        other = if side == :lane, do: :peer, else: :lane
+
+        map_size(hashes) == length(numbers) and :contradicted not in confirmed[side] and
+          (reads.forked[other] != [] or
+             Enum.any?(numbers, &(named_in(rows[other], &1) not in [nil, hashes[&1]])))
+      end)
+
+    if candidate? do
+      {lane, _raw} = sides.lane
+      {peer, _raw} = sides.peer
+      excluded = [lane.instance_id, peer.instance_id]
+
+      plan
+      |> third_routes({:number, Enum.max(numbers)}, excluded, lane, until_us)
+      |> corroborate_from(plan, numbers, bound, until_us, none)
+    else
+      none
+    end
+  end
+
+  defp corroborate_from([route | routes], plan, numbers, bound, until_us, none) do
+    if until_us - now_us() >= 1_000 do
+      named = headers_by_number(route, plan, numbers, until_us)
+
+      if map_size(named) == length(numbers),
+        do:
+          Map.new(bound, fn {side, hashes} ->
+            {side, for(n <- numbers, named[n] == hashes[n], do: n)}
+          end),
+        else: corroborate_from(routes, plan, numbers, bound, until_us, none)
+    else
+      none
+    end
+  end
+
+  defp corroborate_from([], _plan, _numbers, _bound, _until_us, none), do: none
+
+  # The hash each verified header by number named, for the blocks whose read returned in time.
+  defp headers_by_number(route, plan, numbers, until_us) do
+    reads =
+      for n <- numbers,
+          {_pid, ref} <- [counted_header(route, plan, n, until_us)],
+          into: %{},
+          do: {ref, n}
+
+    try do
+      collect_named(reads, %{}, until_us)
+    after
+      for ref <- Map.keys(reads), do: Process.demonitor(ref, [:flush])
+    end
+  end
+
+  defp collect_named(reads, named, _until_us) when map_size(reads) == 0, do: named
+
+  defp collect_named(reads, named, until_us) do
+    receive do
+      {:DOWN, ref, :process, _pid, reason} when is_map_key(reads, ref) ->
+        {n, reads} = Map.pop(reads, ref)
+
+        case read_hash(read_result(reason), {:number, n}) do
+          nil -> collect_named(reads, named, until_us)
+          hash -> collect_named(reads, Map.put(named, n, hash), until_us)
+        end
+    after
+      max(div(until_us - now_us(), 1_000), 0) -> named
+    end
   end
 
   # Per side, the blocks whose own header read had one of `outcomes`.
@@ -1279,13 +1385,14 @@ defmodule Lasso.RPC.LogEvidence do
     route_except(plan, selector, excluded, channel, until_us)
   end
 
-  defp route_except(plan, selector, excluded, answering, until_us) do
+  defp route_except(plan, selector, excluded, answering, until_us),
+    do: plan |> third_routes(selector, excluded, answering, until_us) |> List.first()
+
+  # Usable routes outside `excluded`, in `in_order/3`'s order.
+  defp third_routes(plan, selector, excluded, answering, until_us) do
     {first, rest} = plan.candidates
     routes = routes(first, rest, plan.scope, selector, until_us)
-
-    plan.scope
-    |> in_order(Enum.reject(routes, &(&1.instance_id in excluded)), answering)
-    |> List.first()
+    in_order(plan.scope, Enum.reject(routes, &(&1.instance_id in excluded)), answering)
   end
 
   # One header read within the answer's remaining wait; one still out then finishes on its own.
