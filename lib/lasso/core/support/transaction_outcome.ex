@@ -70,6 +70,9 @@ defmodule Lasso.Core.Support.TransactionOutcome do
     }
   end
 
+  def transport_error({:upstream_request_budget_exhausted, _ms} = reason, opts),
+    do: Lasso.Core.Support.ErrorNormalizer.normalize(reason, opts)
+
   def transport_error(reason, opts) do
     {code, message, payload} =
       case reason do

@@ -106,10 +106,14 @@ defmodule LassoCore.Request.Confirmation do
 
   @doc """
   Whether a hinted error means no transaction provider was available: the send captured route
-  metadata, none was dispatched and the error is a provider error.
+  metadata, none was dispatched and the error is a provider error or a local capacity refusal,
+  such as a spent request budget.
   """
   @spec unavailable?(:some | :none, :none | :some, term()) :: boolean()
-  def unavailable?(:some, :none, :provider_error), do: true
+  def unavailable?(:some, :none, category)
+      when category in [:provider_error, :local_capacity_rejection],
+      do: true
+
   def unavailable?(_metadata, _dispatched, _category), do: false
 
   @doc "Whether a hinted error may be resent: an unavailable provider always, else when it says so."
