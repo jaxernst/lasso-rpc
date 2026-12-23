@@ -373,7 +373,8 @@ defmodule Lasso.RPC.LogEvidence do
   # another hash, it leaves the side unproven, and silent or absent it changes nothing. When the
   # side's own header names another hash, neither side has settled the block, so a side matched
   # there is unproven too. All reads start at once under the proof's deadline, each holding one
-  # of the node's fetch slots.
+  # of the node's fetch slots, and none starts with under a millisecond left, which is where a
+  # wait for the deadline can end.
   defp confirm_sides(plan, {sides, rows}, verdicts, selectors, until_us) do
     reads =
       for {side, by} <- verdicts,
@@ -384,7 +385,7 @@ defmodule Lasso.RPC.LogEvidence do
             plan.results[selectors[n]]
           ],
           {channel, _raw} <- [sides[side]],
-          until_us > now_us(),
+          until_us - now_us() >= 1_000,
           third <- [third_route(plan, {sides, rows}, {side, n, selectors[n]}, hash, until_us)],
           {role, route} <- [own: channel, third: third],
           %Channel{} <- [route],
