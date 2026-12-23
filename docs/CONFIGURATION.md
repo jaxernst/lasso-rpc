@@ -91,15 +91,18 @@ contradicts the answer, Lasso rejects that answer and tries another eligible ups
 every answer is rejected, the client gets a retryable `-32000` error,
 `Upstream logs contradict block evidence`. When upstreams return different verified header hashes for
 the same height and no eligible alternate settles the request, the default is the retryable
-`-32000` error `Upstreams disagree about this block, retry`. When the answering upstream and
-another one name the same hash and only the evidence's source names a different one, the answer
-is served unverified instead, and that source is read last for five minutes.
+`-32000` error `Upstreams disagree about this block, retry`. Before that, each other upstream's
+answer is checked against the original evidence, then against the blocks read from the upstream
+whose header named the other block. A full match on the second side, from an upstream that did
+not supply that evidence, is served unverified instead.
 
 Evidence reads count against your provider plans. To check a block named by number, Lasso reads
-its header to learn the hash. Concurrent requests in the same profile can share that fetch. If
+its header to learn the hash. Concurrent requests in the same profile, with the same provider
+pin and exclusions, can share that fetch. If
 the block may contain matching logs and its receipts are needed, the fetch also reads the
 receipts. A failed fetch can try a second source. Confirming a block hash, or cross-checking a
-match on the answering upstream's own evidence, can add a header read. The
+match on the answering upstream's own evidence, can add a header read, and a disagreement can
+add one more read of each block from the upstream on its other side. The
 reads go to any provider the profile lets serve `eth_getBlockByNumber`, `eth_getBlockByHash` and
 `eth_getBlockReceipts`, also one it never asks for logs, but never to a provider with a
 `request_budget`.

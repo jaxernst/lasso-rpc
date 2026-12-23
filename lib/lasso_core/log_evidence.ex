@@ -46,13 +46,7 @@ defmodule LassoCore.LogEvidence do
           | {:unverified, atom()}
   @type verdict :: :matched | {:contradicted, atom()} | {:unverified, atom()}
   @type basis :: :independent | :same_source | :none
-  @type dissent :: [{selector(), term(), <<_::256>>}]
-  @type finding :: %{
-          verdict: verdict(),
-          basis: basis(),
-          blocks: [<<_::256>>],
-          dissent: dissent()
-        }
+  @type finding :: %{verdict: verdict(), basis: basis(), blocks: [<<_::256>>]}
   @type facts :: %{
           completeness: :verified | :unverified,
           log_contents: :verified | :unverified,
@@ -142,7 +136,12 @@ defmodule LassoCore.LogEvidence do
   def settled?(selectors, evidence),
     do: :lists.all(fn selector -> Map.has_key?(evidence, selector) end, selectors)
 
-  @doc "The verdict on decoded `rows` for the covered `selectors`, given the evidence for each."
+  @doc """
+  The verdict on decoded `rows` for the covered `selectors`, given the evidence for each. A row
+  marked `:repeated` held a key twice and is judged on each key's last value: a contradiction
+  stands, and a match is `malformed_answer`, since clients that keep the first value read
+  another row.
+  """
   @spec judge(
           [selector()],
           %{optional(selector()) => evidence()},
@@ -154,6 +153,7 @@ defmodule LassoCore.LogEvidence do
     case blocks(selectors, evidence, []) do
       {:ok, blocks} ->
         {committed, reason} = committed(rows, evidence)
+        reason = reason || if(repeated?(rows), do: :malformed_answer)
 
         case verdict(LogProof.compare(blocks, filter, committed, scope)) do
           :matched when reason != nil -> {:unverified, reason}
@@ -300,14 +300,14 @@ defmodule LassoCore.LogEvidence do
 
   @doc """
   The verdict once each block `to_confirm/5` named was read again: `:same` when the header names
-  the evidence's hash, `{:other, hash}` when it names another and `:none` without a header in
-  time. Only every block agreeing refuses the answer; otherwise it is unverified and held while
-  other upstreams are tried.
+  the evidence's hash, `:other` when it names another and `:none` without a header in time. Only
+  every block agreeing refuses the answer; otherwise it is unverified and held while other
+  upstreams are tried.
   """
-  @spec confirmed(verdict(), [:same | {:other, <<_::256>>} | :none]) :: verdict()
+  @spec confirmed(verdict(), [:same | :other | :none]) :: verdict()
   def confirmed(verdict, outcomes) do
     cond do
-      :lists.any(&match?({:other, _hash}, &1), outcomes) -> {:unverified, :sources_disagree}
+      :lists.member(:other, outcomes) -> {:unverified, :sources_disagree}
       :lists.all(fn outcome -> outcome == :same end, outcomes) -> convicted(verdict)
       true -> {:unverified, :unconfirmed}
     end
@@ -320,42 +320,20 @@ defmodule LassoCore.LogEvidence do
   What a request gets when the answer it held is all that is left: `:error`, a retryable error,
   when upstreams disagree about a block and none of the others settled it, otherwise
   `:serve_marked`, the held answer marked unverified. A check that could not finish is always
-  served, and `on_dispute` names what a dispute gets. A dispute is served marked too when two
-  upstreams other than the evidence's source name the same hash at a block, as `outvoted/1`
-  reads the finding's dissent: that settles whether the answer is served, never that it is
-  proven.
+  served, and `on_dispute` names what a dispute gets.
   """
   @spec held(finding(), :error | :serve_marked) :: :error | :serve_marked
-  def held(%{verdict: {:unverified, :sources_disagree}, dissent: dissent}, :error),
-    do: if(outvoted(dissent) == [], do: :error, else: :serve_marked)
-
+  def held(%{verdict: {:unverified, :sources_disagree}}, :error), do: :error
   def held(_finding, _on_dispute), do: :serve_marked
-
-  @doc """
-  The blocks whose evidence two upstream instances outvote: each entry of `dissent` is a header
-  from an instance other than the block's evidence source naming another hash there, and a
-  block is outvoted when two instances name the same one.
-  """
-  @spec outvoted(dissent()) :: [selector()]
-  def outvoted(dissent) do
-    :lists.foldl(
-      fn {selector, instance, hash}, acc ->
-        outvoted? =
-          :lists.any(
-            fn {at, other, named} -> at == selector and named == hash and other != instance end,
-            dissent
-          )
-
-        if outvoted? and not :lists.member(selector, acc), do: [selector | acc], else: acc
-      end,
-      [],
-      dissent
-    )
-  end
 
   @doc "What a request whose upstreams disagree about a block gets, as `held/2` reads it."
   @spec on_dispute() :: :error | :serve_marked
   def on_dispute, do: :error
+
+  defp repeated?(rows) when is_list(rows),
+    do: :lists.any(fn row -> match?(%{repeated: true}, row) end, rows)
+
+  defp repeated?(_rows), do: false
 
   # The rows the evidence commits, and why any other row leaves the answer unverified: a block
   # proven only by its header's bloom commits no row, and verified receipts commit none past
@@ -415,8 +393,7 @@ defmodule LassoCore.LogEvidence do
     %{
       verdict: verdict,
       basis: basis(Map.values(sources), answering),
-      blocks: :lists.flatmap(&checked(Map.get(evidence, &1)), selectors),
-      dissent: []
+      blocks: :lists.flatmap(&checked(Map.get(evidence, &1)), selectors)
     }
   end
 
