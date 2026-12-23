@@ -54,9 +54,24 @@ defmodule LassoCore.Engine do
   `:timeout` event stay in the vocabulary; the runner delivers its own deadline
   as `:timeout`. A later budgeted hedge design widens the policy again with its
   own transcripts.
+
+  A `settle: {:log_quorum, settings}` policy settles a numeric `eth_getLogs` range of at least
+  three blocks, named by `{:start, %{log_range: {from, to}}, scope, beliefs}`, through two
+  distinct operators. The lane is the serial walk above, unchanged. Beside its first dispatch
+  the Engine reserves one send outside the lane's `max_sends` and dispatches the peer:
+  `{:dispatch, id, :quorum, :peer, :request, deadline}`. The runner resolves `:peer` and
+  reports an accepted answer as `{:ok, route, %{log_check: {:matched, blocks}, operator: operator}}`:
+  its block digests travel only inside a filter check that matched, so an answer that was not
+  checked carries none and reads as unreadable, and one that failed the check is a failure. A peer refused before sending returns its
+  reservation. `LassoCore.Engine.Quorum` decides settlement from the held answers, and a
+  difference sends one proof, `{:dispatch, id, :evidence, :none, {:log_proof, blocks}, until}`,
+  which spends no send and reports `{:log_proof, %{lane: [verdict], peer: [verdict]}}`. A wait
+  emits `{:timer, at_us}`, which replaces any earlier timer; the runner delivers `:timeout` at
+  the earlier of the timer and the deadline. The finish adds `log_quorum: verdict`.
   """
 
   alias LassoCore.Budget
+  alias LassoCore.Engine.Quorum
   alias LassoCore.Request.Recovery
 
   @recovery_margin_us 25_000
@@ -76,10 +91,18 @@ defmodule LassoCore.Engine do
           optional(:dispatched_error) => :replay_safe | :broadcast | :captured_broadcast,
           max_sends: pos_integer(),
           hedge_after_us: :none,
-          settle: :first_accepted
+          settle: :first_accepted | {:log_quorum, Quorum.settings()}
         }
 
   @spec new(policy(), %{deadline_us: integer()}) :: map()
+  def new(%{settle: {:log_quorum, settings}} = policy, clock) do
+    state = new(%{policy | settle: :first_accepted}, clock)
+
+    %{state | quorum: Quorum.new(settings)}
+    |> Map.put(:timer_at, :none)
+    |> Map.put(:now_us, 0)
+  end
+
   def new(
         %{settle: :first_accepted, max_sends: max_sends, hedge_after_us: :none} = policy,
         %{deadline_us: deadline_us}
@@ -100,7 +123,10 @@ defmodule LassoCore.Engine do
       head_policy_error: :none,
       method_rejected: :none,
       budget_retry_at_us: :none,
-      stop_dispatch: :none
+      stop_dispatch: :none,
+      quorum: :none,
+      side: [],
+      reserved: 0
     }
   end
 
@@ -108,12 +134,47 @@ defmodule LassoCore.Engine do
   @spec step(map(), term(), integer(), integer()) :: {map(), list()}
   def step(%{phase: :done} = state, _event, _now_us, _now_ms), do: {state, []}
 
-  def step(%{phase: :new} = state, {:start, request, _, _}, now_us, _now_ms)
+  def step(
+        %{phase: :new, quorum: %{} = quorum} = state,
+        {:start, %{log_range: {from, to}}, _, _},
+        now_us,
+        _now_ms
+      )
+      when is_integer(from) and is_integer(to) and from >= 0 and to - from >= 2 do
+    quorum = Quorum.start(quorum, {from, to})
+
+    case advance(%{state | phase: :running, quorum: quorum, now_us: now_us}, now_us) do
+      {%{phase: :running} = state, commands} -> dispatch_peer(state, commands)
+      done -> done
+    end
+  end
+
+  def step(%{phase: :new, quorum: :none} = state, {:start, request, _, _}, now_us, _now_ms)
       when request == %{},
       do: advance(%{state | phase: :running}, now_us)
 
+  def step(%{quorum: %{}, pending: [id]} = state, {:result, id, result}, now_us, _now_ms),
+    do: record(%{state | pending: [], now_us: now_us}, id, result, now_us)
+
   def step(%{pending: [id]} = state, {:result, id, result}, now_us, _now_ms),
     do: record(%{state | pending: []}, id, result, now_us)
+
+  def step(%{phase: :running, quorum: %{}} = state, {:result, id, result}, now_us, _now_ms),
+    do: side_result(state, id, result, now_us)
+
+  def step(
+        %{phase: :running, quorum: %{lane: :open}, deadline_us: deadline} = state,
+        :timeout,
+        now_us,
+        _now_ms
+      )
+      when now_us >= deadline,
+      do: advance(%{state | now_us: now_us}, now_us)
+
+  def step(%{phase: :running, quorum: %{}, timer_at: at} = state, :timeout, now_us, _now_ms) do
+    at = if at != :none and now_us >= at, do: :none, else: at
+    settle_quorum(%{state | now_us: now_us, timer_at: at}, now_us)
+  end
 
   # The runner delivers a timeout only at or after the deadline.
   def step(%{phase: :running} = state, :timeout, now_us, _now_ms),
@@ -197,6 +258,13 @@ defmodule LassoCore.Engine do
     cap = if category == :log_range_limit, do: Map.get(evidence, :range_cap)
     fallback(hold_error(state, id, category, cap), [], now_us)
   end
+
+  # Under quorum an accepted lane answer goes to settlement before the request finishes.
+  defp record(%{quorum: %{}} = state, id, {:ok, _route, facts}, now_us),
+    do: conclude(state, answer(id, facts), now_us)
+
+  defp record(%{quorum: %{}} = state, id, {:ok, _route}, now_us),
+    do: conclude(state, answer(id, %{}), now_us)
 
   defp record(state, id, {:ok, _route}, _now_us),
     do: finish(state, {:attempt, id}, :winner)
@@ -481,28 +549,120 @@ defmodule LassoCore.Engine do
   defp choose_error(_state, :no_candidate), do: {:local, :upstream_attempts_exhausted}
   defp choose_error(_state, reason), do: {:local, reason}
 
-  defp finish(%{pending: pending, sends: sends, method_rejected: rejected} = state, reply, reason) do
-    {cancel, ending} =
-      case {reason, reply} do
-        {{:settled, :dispatch_budget_exhausted}, {:held, _, _}} when rejected == true ->
-          {:winner, :method_rejected}
+  # Under quorum the lane's own end goes to settlement first; the caller leaving ends everything.
+  defp finish(%{quorum: %{lane: :open}, now_us: now_us, sends: sends} = state, reply, reason)
+       when reason not in [:caller, :revoked] do
+    {cancel, ending} = ending(state, reply, reason)
 
-        {{:settled, _}, {:local, {:upstream_request_budget_exhausted, _}}} ->
-          {:winner, :upstream_request_budget_exhausted}
+    case reply do
+      {:attempt, id} ->
+        conclude(state, answer(id, %{}), now_us)
 
-        {{:settled, local}, _} ->
-          {:winner, local}
+      _error ->
+        failed = %{reply: reply, cancel: cancel, ending: ending, sent: sends > 0}
+        conclude(state, {:failed, failed}, now_us)
+    end
+  end
 
-        {{:recovery_declined, _} = ending, _} ->
-          {:winner, ending}
+  defp finish(state, reply, reason) do
+    {cancel, ending} = ending(state, reply, reason)
+    close(state, reply, cancel, ending, :none)
+  end
 
-        {other, _} ->
-          {other, other}
+  defp ending(%{method_rejected: rejected}, reply, reason) do
+    case {reason, reply} do
+      {{:settled, :dispatch_budget_exhausted}, {:held, _, _}} when rejected == true ->
+        {:winner, :method_rejected}
+
+      {{:settled, _}, {:local, {:upstream_request_budget_exhausted, _}}} ->
+        {:winner, :upstream_request_budget_exhausted}
+
+      {{:settled, local}, _} ->
+        {:winner, local}
+
+      {{:recovery_declined, _} = ending, _} ->
+        {:winner, ending}
+
+      {other, _} ->
+        {other, other}
+    end
+  end
+
+  # The only finish. It cancels every pending attempt and counts the peer's reservation.
+  defp close(state, reply, cancel, ending, verdict) do
+    %{pending: pending, side: side, sends: sends, reserved: reserved, quorum: quorum} = state
+    ids = pending ++ :lists.map(fn {id, _role} -> id end, side)
+    cancels = :lists.map(fn id -> {:cancel, id, cancel} end, ids)
+    outcome = %{v: 1, reply: reply, sends: sends + reserved, ending: ending}
+    outcome = if quorum == :none, do: outcome, else: Map.put(outcome, :log_quorum, verdict)
+
+    {%{state | phase: :done, pending: [], side: []}, cancels ++ [{:finish, outcome}]}
+  end
+
+  defp dispatch_peer(%{deadline_us: deadline, quorum: quorum} = state, commands) do
+    state = %{state | reserved: 1, quorum: Quorum.peer(quorum, :pending)}
+    {state, peer} = dispatch_side(state, :quorum, :peer, :request, deadline)
+    {state, commands ++ [peer]}
+  end
+
+  defp dispatch_side(%{next_id: id, side: side} = state, role, binding, wire, deadline) do
+    {%{state | next_id: id + 1, side: side ++ [{id, role}]},
+     {:dispatch, id, role, binding, wire, deadline}}
+  end
+
+  defp side_result(%{side: side, quorum: quorum} = state, id, result, now_us) do
+    {:value, {_, role}} = :lists.search(fn {side_id, _role} -> side_id == id end, side)
+    side = :lists.filter(fn {side_id, _role} -> side_id != id end, side)
+    state = %{state | side: side, now_us: now_us}
+
+    case role do
+      :quorum ->
+        state = %{state | reserved: if(released?(result), do: 0, else: 1)}
+        settle_quorum(%{state | quorum: Quorum.peer(quorum, peer(id, result))}, now_us)
+
+      :evidence ->
+        settle_quorum(%{state | quorum: Quorum.proven(quorum, result)}, now_us)
+    end
+  end
+
+  defp released?({:predispatch, _, _, _}), do: true
+  defp released?({:failure, _, _, _, %{budget_effect: :release}}), do: true
+  defp released?(_result), do: false
+
+  defp peer(id, {:ok, _route, facts}), do: answer(id, facts)
+  defp peer(id, {:ok, _route}), do: answer(id, %{})
+  defp peer(_id, {:predispatch, _, reason, _}), do: {:unavailable, {:peer_refused, reason}}
+  defp peer(_id, {:failure, _, :log_range_limit, _, _}), do: {:unavailable, :peer_range}
+  defp peer(id, _failed), do: {:failed, id}
+
+  defp answer(id, facts) do
+    blocks =
+      case facts do
+        %{log_check: {:matched, blocks}} -> blocks
+        _unchecked -> :unreadable
       end
 
-    cancels = :lists.map(fn id -> {:cancel, id, cancel} end, pending)
-
-    {%{state | phase: :done, pending: []},
-     cancels ++ [{:finish, %{v: 1, reply: reply, sends: sends, ending: ending}}]}
+    {:answer, id, blocks, Map.get(facts, :operator, :unknown)}
   end
+
+  defp conclude(%{quorum: quorum, deadline_us: deadline} = state, lane, now_us),
+    do: settle_quorum(%{state | quorum: Quorum.lane(quorum, lane, now_us, deadline)}, now_us)
+
+  defp settle_quorum(%{quorum: quorum, deadline_us: deadline} = state, now_us) do
+    {quorum, action} = Quorum.decide(quorum, now_us, deadline)
+    act(%{state | quorum: quorum}, action)
+  end
+
+  defp act(state, :hold), do: {state, []}
+  defp act(%{timer_at: at} = state, {:hold, at}), do: {state, []}
+  defp act(state, {:hold, at}), do: {%{state | timer_at: at}, [{:timer, at}]}
+
+  defp act(state, {:prove, blocks, until}) do
+    {state, proof} = dispatch_side(state, :evidence, :none, {:log_proof, blocks}, until)
+    {state, timer} = act(state, {:hold, until})
+    {state, [proof | timer]}
+  end
+
+  defp act(state, {:finish, reply, cancel, ending, verdict}),
+    do: close(state, reply, cancel, ending, verdict)
 end
