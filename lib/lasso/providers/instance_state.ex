@@ -358,7 +358,11 @@ defmodule Lasso.Providers.InstanceState do
     end
   end
 
-  @doc "Rests a transport for the asked wait, else 250 ms doubling per rest up to 10 minutes."
+  @doc """
+  Rests a transport for at least the asked wait and at least 250 ms, doubling with each new
+  rest up to 10 minutes. A refusal during a running rest may lengthen it to the asked wait
+  but does not double it.
+  """
   @spec record_refusal(String.t(), :http | :ws, non_neg_integer() | nil, non_neg_integer()) ::
           pos_integer()
   def record_refusal(instance_id, transport, asked_ms, epoch) do
@@ -367,12 +371,18 @@ defmodule Lasso.Providers.InstanceState do
     [{_, current} | _] = safe_lookup(key) ++ [{key, %{expiry_ms: 0}}]
     next_ms = Map.get(current, :next_rest_ms, 250)
 
-    if is_nil(asked_ms) and active_rate_limit?(current.expiry_ms, now_ms) do
-      current.expiry_ms - now_ms
+    if active_rate_limit?(current.expiry_ms, now_ms) do
+      remaining_ms = current.expiry_ms - now_ms
+      lengthen? = is_integer(asked_ms) and asked_ms > remaining_ms
+
+      if lengthen?,
+        do: record_rate_limit(instance_id, transport, asked_ms, epoch, %{next_rest_ms: next_ms})
+
+      max(asked_ms || 0, remaining_ms)
     else
-      rest_ms = max(asked_ms || next_ms, 1)
-      doubled = if asked_ms, do: next_ms, else: min(next_ms * 2, 600_000)
-      record_rate_limit(instance_id, transport, rest_ms, epoch, %{next_rest_ms: doubled})
+      rest_ms = max(asked_ms || 0, next_ms)
+      fields = %{next_rest_ms: min(next_ms * 2, 600_000)}
+      record_rate_limit(instance_id, transport, rest_ms, epoch, fields)
       rest_ms
     end
   end
