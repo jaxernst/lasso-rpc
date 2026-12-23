@@ -51,13 +51,10 @@ defmodule Lasso.Integration.SlowFirstUpstreamTest do
     Rpc.send!(wire, "eth_getBalance", @balance, 2)
     {bytes, answered, calls} = await(started, [])
 
-    IO.puts("answer at #{answered} ms: #{bytes}")
-    IO.puts("calls: #{inspect(calls)}")
-
-    assert %{"result" => "0x10"} = Jason.decode!(bytes)
-    assert answered < 2_000
-    assert [{"up1", _, _} | _] = calls
-    assert Enum.any?(calls, &match?({"up2", _, _}, &1))
+    timeline = "answer at #{answered} ms after #{inspect(calls)}: #{bytes}"
+    assert %{"result" => "0x10"} = Jason.decode!(bytes), timeline
+    assert answered < 2_000, timeline
+    assert [{"up1", :http, _}, {"up1", :ws, _}, {"up2", _, _}] = calls, timeline
   end
 
   # The calls each upstream receives, each at the time it arrives, until the answer.
