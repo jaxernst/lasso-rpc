@@ -19,14 +19,25 @@ defmodule Lasso.RateLimitRestTest do
         "eth_chainId" ->
           reply(conn, 200, request, %{result: "0x" <> Integer.to_string(opts[:chain], 16)})
 
-        "eth_getBalance" ->
+        method when method in ["eth_getBalance", "eth_sendRawTransaction"] ->
           send(opts[:observer], {:called, name, System.monotonic_time(:millisecond)})
-          answer(conn, request, name, Agent.get(opts[:modes], &Map.get(&1, name, :ok)))
+          answer(conn, request, name, take_mode(opts[:modes], name))
 
         _other ->
           reply(conn, 200, request, %{result: "0x100"})
       end
     end
+
+    defp take_mode(modes, name) do
+      Agent.get_and_update(modes, fn modes ->
+        case Map.get(modes, name, :ok) do
+          :refuse_once -> {:refuse, Map.put(modes, name, :ok)}
+          mode -> {mode, modes}
+        end
+      end)
+    end
+
+    defp answer(conn, _request, _name, :fail), do: send_resp(conn, 500, "Internal Server Error")
 
     defp answer(conn, request, name, :ok),
       do: reply(conn, 200, request, %{result: if(name == "first", do: "0x1", else: "0x2")})
@@ -189,6 +200,36 @@ defmodule Lasso.RateLimitRestTest do
     assert drain("second") == []
   end
 
+  test "a read every provider refuses briefly is answered by a second walk",
+       %{chain: chain, modes: modes} do
+    set(modes, "first", :refuse_once)
+    set(modes, "second", :refuse_once)
+
+    assert answered_by(chain) in ["first", "second"]
+    assert length(drain("first")) + length(drain("second")) == 3
+  end
+
+  test "a write every provider refuses is never sent again", %{chain: chain, modes: modes} do
+    set(modes, "first", :refuse_once)
+    set(modes, "second", :refuse_once)
+
+    assert %{"error" => _} =
+             answered_by(chain, "eth_sendRawTransaction", ["0x02f86c0180808080808080c0"])
+
+    Process.sleep(1_200)
+    assert length(drain("first")) <= 1
+    assert length(drain("second")) <= 1
+  end
+
+  test "a read refused once and failed once is not walked again", %{chain: chain, modes: modes} do
+    set(modes, "first", :refuse_once)
+    set(modes, "second", :fail)
+
+    assert %{"error" => _} = answered_by(chain)
+    assert [_] = drain("first")
+    assert [_] = drain("second")
+  end
+
   defp set(modes, name, mode), do: Agent.update(modes, &Map.put(&1, name, mode))
 
   defp asks_while_reading(chain, duration_ms) do
@@ -224,15 +265,13 @@ defmodule Lasso.RateLimitRestTest do
     end
   end
 
-  defp answered_by(chain) do
+  defp answered_by(
+         chain,
+         method \\ "eth_getBalance",
+         params \\ ["0x0000000000000000000000000000000000000001", "latest"]
+       ) do
     port = LassoWeb.Endpoint.config(:http)[:port]
-
-    request = %{
-      jsonrpc: "2.0",
-      id: 1,
-      method: "eth_getBalance",
-      params: ["0x0000000000000000000000000000000000000001", "latest"]
-    }
+    request = %{jsonrpc: "2.0", id: 1, method: method, params: params}
 
     {:ok, response} =
       Finch.build(

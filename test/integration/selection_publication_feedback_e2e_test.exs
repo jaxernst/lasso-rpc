@@ -57,7 +57,8 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
     ahead = snapshot.generation + 1
     {task, owner, ref} = hold_replacement(ahead)
 
-    assert {:error, %{code: -32_005}, first} = request(chain)
+    # A deadline too short to wait out a 250 ms rest keeps this to one walk of the quota routes.
+    assert {:error, %{code: -32_005}, first} = request(chain, nil, 200)
     assert first.request.budget.dispatch_count == 3
 
     for %{id: id} <- quotas do
@@ -360,13 +361,13 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
     :persistent_term.put(key, snapshot)
   end
 
-  defp request(chain, provider_override \\ nil) do
+  defp request(chain, provider_override \\ nil, timeout_ms \\ 5000) do
     RequestPipeline.execute_via_channels(chain, "eth_blockNumber", [], %RequestOptions{
       profile: "public",
       provider_override: provider_override,
       strategy: :priority,
       transport: :http,
-      timeout_ms: 5000
+      timeout_ms: timeout_ms
     })
   end
 

@@ -2079,10 +2079,12 @@ defmodule Lasso.RPC.RequestPipelineIntegrationTest do
       assert {:error, _error, ctx} = terminal_request(chain, "eth_blockNumber", [])
       assert %AttemptTerminal.Response{error_category: :quota} = ctx.terminal_attempt_fact
 
+      # Every sendable provider refused as rate limited, so the read walks twice and the terminal
+      # counts both walks.
       assert %RequestTerminal.OrdinaryExhaustion{
                reason: :admission_unavailable,
-               candidate_admission_count: 2,
-               dispatch_count: 1
+               candidate_admission_count: 4,
+               dispatch_count: 2
              } = RequestTerminals.recorded(ctx)
     end
 

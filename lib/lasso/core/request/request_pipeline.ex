@@ -28,7 +28,7 @@ defmodule Lasso.RPC.RequestPipeline do
   alias Lasso.Core.Support.CircuitBreaker.AdmissionReceipt
   alias Lasso.Core.Support.{CredentialHealth, LogRangeLimit}
   alias Lasso.JSONRPC.Error, as: JError
-  alias Lasso.Providers.{CandidateListing, ChainIdentity, ProbeCoordinator}
+  alias Lasso.Providers.{CandidateListing, ChainIdentity, InstanceState, ProbeCoordinator}
 
   alias Lasso.RPC.{
     AttemptIdentity,
@@ -200,6 +200,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
     walk
     |> Lasso.RPC.RequestRunner.run()
+    |> walk_again_after_rest(walk)
     |> TransactionConfirmation.confirm(
       execution_scope,
       caller_guard,
@@ -209,6 +210,43 @@ defmodule Lasso.RPC.RequestPipeline do
     )
     |> finalize_request_terminal()
   end
+
+  # A replay-safe read that every provider it tried refused into a rest waits for the first of
+  # them to finish resting, when that is at most 1 s away and inside its deadline, then walks the
+  # providers once more. The rest is recorded while the attempt ends, so it is already readable
+  # here. The terminal counts the sends of both walks.
+  defp walk_again_after_rest({:error, _error, ctx} = result, walk) do
+    attempts = RequestContext.attempted_channels(ctx)
+
+    rests =
+      for %{category: :rate_limit, channel: channel} <- attempts,
+          do: InstanceState.read_rate_limit(channel.instance_id, channel.transport).remaining_ms
+
+    wait_ms =
+      if RequestContext.execution_safety(ctx) == :replay_safe and attempts != [] and
+           length(rests) == length(attempts) and nil not in rests,
+         do: Enum.min(rests)
+
+    if is_integer(wait_ms) and wait_ms <= 1_000 and wait_ms < RequestContext.remaining_ms(ctx) do
+      Process.sleep(wait_ms)
+
+      {status, value, %{request: %{budget: budget} = request} = again} =
+        Lasso.RPC.RequestRunner.run(walk)
+
+      budget = %{
+        budget
+        | dispatch_count: budget.dispatch_count + RequestContext.dispatch_count(ctx),
+          candidate_admission_count:
+            budget.candidate_admission_count + RequestContext.candidate_admission_count(ctx)
+      }
+
+      {status, value, %{again | request: %{request | budget: budget}}}
+    else
+      result
+    end
+  end
+
+  defp walk_again_after_rest(result, _walk), do: result
 
   defp transaction_route_channel(ctx, route) do
     get_provider_channels(
