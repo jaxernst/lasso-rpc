@@ -943,7 +943,13 @@ eligible in the request's scope, or that side's reads failed or late, the disput
 any header in a request has named another block, a match on the
 alternate's own evidence alone cannot replace a held answer for the rest of that request, even one
 held only as
-`unconfirmed`. `LassoCore.LogEvidence.on_dispute/0` holds the choice of the error;
+`unconfirmed`. During a dispute, such a match that names the original evidence's block at every
+height is served unverified (`sources_disagree`) when, for each height whose evidence the
+alternate supplied, a verified header from a third instance names the same hash. The third
+instance is neither the alternate nor the dispute's other side, is a route the profile allows
+whose reads have not failed lately, and is read within the request's 500 ms, both heights at
+once. Another hash, or no header in time, refuses the match. A match on evidence another instance
+supplied needs no such read and stays `verified`. `LassoCore.LogEvidence.on_dispute/0` holds the choice of the error;
 `:serve_marked` serves the answer unverified as for any other hold. A check that could not
 finish never becomes this error. The check has these limits. Two upstreams that name the same
 wrong block outweigh one honest one. With no dispute, an empty answer from an upstream that is
