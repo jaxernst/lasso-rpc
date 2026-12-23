@@ -487,7 +487,7 @@ defmodule Lasso.BlockPublication.ClusterTest do
   end
 
   test "a slow inventory delays a missed commit by at most one tick plus its duration" do
-    [a, b] = nodes = LocalPeers.start(2, "slow", peer_env())
+    [_, b] = nodes = LocalPeers.start(2, "slow", peer_env())
     key = {"slow-" <> Ecto.UUID.generate(), 1}
     {profile, _} = key
 
@@ -506,7 +506,7 @@ defmodule Lasso.BlockPublication.ClusterTest do
 
     eventually(fn -> reads(nodes, key) == [ok: 100, ok: 100] end)
 
-    # b reads a's commit only through its inventory, which takes 1.5 s.
+    # b reads an unannounced commit only through its inventory, which takes 1.5 s.
     :ok = :erpc.call(b, Peer, :notifications_available, [false])
     :erpc.call(b, Peer, :delay_changes, [1_500])
     :erpc.call(b, Peer, :observe_commands, [self()])
@@ -516,12 +516,15 @@ defmodule Lasso.BlockPublication.ClusterTest do
     second = System.monotonic_time(:millisecond)
     assert (second - first) in 1_500..1_900
 
-    :erpc.call(a, Peer, :set_height, [key, 101])
-    eventually(fn -> :erpc.call(a, Peer, :read, [key]) == {:ok, 101} end, 50)
+    {:ok, %{"revision" => revision}} =
+      Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
+        BlockPublicationJournal.command(key, {:max_age, 90_000})
+      end)
+
     committed = System.monotonic_time(:millisecond)
-    served = await_height(b, key, 101, [])
-    assert served.at - committed <= 1_500 + 100 + 300
-    assert Enum.all?(served.reads, &(&1 in [ok: 100, ok: 101]))
+    installed = await_revision(b, key, revision, [])
+    assert installed.at - committed <= 1_500 + 100 + 300
+    assert Enum.all?(installed.reads, &(&1 == {:ok, 100}))
   end
 
   test "every node serves again within one tick of an operator enable" do
@@ -561,14 +564,16 @@ defmodule Lasso.BlockPublication.ClusterTest do
     assert Enum.max(windows) < 1_000, "enable-to-serve windows #{inspect(windows)} ms"
   end
 
-  defp await_height(node, key, height, reads) do
-    case :erpc.call(node, Peer, :read, [key]) do
-      {:ok, ^height} = read ->
-        %{at: System.monotonic_time(:millisecond), reads: [read | reads]}
+  defp await_revision(node, key, revision, reads) do
+    reads = [:erpc.call(node, Peer, :read, [key]) | reads]
 
-      read when length(reads) < 400 ->
+    cond do
+      :erpc.call(node, Lasso.BlockPublication.Gate, :revision, [key]) >= revision ->
+        %{at: System.monotonic_time(:millisecond), reads: reads}
+
+      length(reads) < 400 ->
         Process.sleep(10)
-        await_height(node, key, height, [read | reads])
+        await_revision(node, key, revision, reads)
     end
   end
 
