@@ -550,7 +550,7 @@ defmodule Lasso.RPC.LogQuorum do
   @spec settle_peer(map(), map(), RequestContext.t()) :: {map(), map(), map()}
   def settle_peer(outcome, %{walk: walk, lease: lease}, ctx) do
     ProviderCapacity.release(lease)
-    lane = Map.take(ctx, [:selected_provider, :circuit_breaker_state])
+    lane = Map.take(ctx, [:selected_provider, :circuit_breaker_state, :last_attempt_error])
     peer = Map.take(walk.ctx, [:selected_provider, :circuit_breaker_state])
     {observed, report, walk} = Shell.settle_attempt(outcome, %{walk | ctx: Map.merge(ctx, peer)})
 
@@ -631,7 +631,12 @@ defmodule Lasso.RPC.LogQuorum do
   @spec outcome(term(), map(), map()) :: map()
   def outcome(verdict, engine_quorum, %{peer: peer}) do
     differences = Quorum.report(engine_quorum)
-    proven = Enum.count(differences, fn {_n, _kind, {lane, _peer}} -> lane != :unasked end)
+
+    proven =
+      Enum.count(differences, fn {_n, _kind, sides} ->
+        Enum.any?(Tuple.to_list(sides), &(&1 in [:matched, :contradicted]))
+      end)
+
     {status, reason, from} = status(verdict)
 
     %{

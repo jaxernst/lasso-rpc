@@ -21,70 +21,7 @@ defmodule Lasso.Integration.LogQuorumTest do
   @block_path Path.expand("../lasso_core/log_proof/arbitrum_535543687.json.gz", __DIR__)
   @external_resource @block_path
 
-  setup do
-    previous = Application.get_env(:lasso, :http_client)
-    setting = Application.get_env(:lasso, :log_quorum)
-    evidence = Application.get_env(:lasso, :log_evidence)
-    Application.put_env(:lasso, :http_client, Lasso.RPC.Transport.HTTP.Client.Finch)
-    Application.put_env(:lasso, :log_quorum, :observe)
-
-    on_exit(fn ->
-      Application.put_env(:lasso, :http_client, previous)
-      restore(:log_quorum, setting)
-      restore(:log_evidence, evidence)
-      Providers.Catalog.build_from_config()
-    end)
-
-    chain = new_chain()
-    test = self()
-    handler = "log-quorum-#{chain}"
-
-    :telemetry.attach(
-      handler,
-      [:lasso, :rpc, :attempt, :terminal],
-      fn _event, _measurements, metadata, _ ->
-        if metadata.chain_id == chain, do: send(test, {:attempt, metadata.provider_id})
-      end,
-      nil
-    )
-
-    :telemetry.attach(
-      "#{handler}-report",
-      [:lasso, :rpc, :log_quorum],
-      fn _event, measurements, metadata, _ ->
-        if metadata.chain_id == chain, do: send(test, {:quorum, measurements, metadata})
-      end,
-      nil
-    )
-
-    :telemetry.attach(
-      "#{handler}-send",
-      [:lasso, :rpc, :log_quorum, :send],
-      fn _event, _measurements, metadata, _ ->
-        if metadata.chain_id == chain, do: send(test, :peer_send)
-      end,
-      nil
-    )
-
-    :telemetry.attach(
-      "#{handler}-ledger",
-      [:lasso, :rpc, :runner_send_mismatch],
-      fn _event, _measurements, metadata, _ -> send(test, {:send_mismatch, metadata}) end,
-      nil
-    )
-
-    on_exit(fn ->
-      :telemetry.detach(handler)
-      :telemetry.detach("#{handler}-report")
-      :telemetry.detach("#{handler}-send")
-      :telemetry.detach("#{handler}-ledger")
-    end)
-
-    # A watcher left from an earlier test would release bytes into this test's baseline.
-    await(fn -> helpers() == [] end, 150)
-    admission = UpstreamAdmission.stats()
-    %{chain: chain, bytes: admission.response_bytes, reclaimed: admission.reclaimed}
-  end
+  setup do: setup_quorum(:observe)
 
   test "the caller gets the lane's own bytes, and the peer of another operator is asked once",
        %{chain: chain} = context do
@@ -660,31 +597,4 @@ defmodule Lasso.Integration.LogQuorumTest do
 
   defp drop_attempts({:messages, messages}),
     do: {:messages, Enum.reject(messages, &match?({:attempt, _}, &1))}
-
-  # The next comparison's event, with the peer sends counted since the last one.
-  defp report do
-    assert_receive {:quorum, measurements, metadata}, 2_000
-    {Map.put(measurements, :sends, sends(0)), metadata}
-  end
-
-  defp sends(count) do
-    receive do
-      :peer_send -> sends(count + 1)
-    after
-      0 -> count
-    end
-  end
-
-  # Every lease was released by its owner. Only an attempt cut off in flight, whose slot its
-  # transport held, is reclaimed after that transport exits; `cut` counts them, or is `:killed`
-  # when the test killed a helper itself and `:any` when a peer may or may not be in flight.
-  defp assert_released(%{bytes: bytes, reclaimed: reclaimed}, cut \\ 0) do
-    await(fn -> UpstreamAdmission.stats().response_bytes == bytes end)
-    await(fn -> UpstreamAdmission.stats().node_inflight == 0 end)
-    await(fn -> helpers() == [] end)
-    refute_received {:send_mismatch, _}
-
-    if cut not in [:killed, :any],
-      do: assert(UpstreamAdmission.stats().reclaimed == reclaimed + cut)
-  end
 end

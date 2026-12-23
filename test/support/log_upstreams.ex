@@ -32,6 +32,7 @@ defmodule Lasso.Test.LogUpstreams do
       case {request["method"], opts[:block]} do
         {"eth_chainId", _} -> reply(conn, request, "0x" <> Integer.to_string(opts[:chain], 16))
         {"eth_getLogs", _} -> logs(conn, request, opts[:logs])
+        {"eth_getBlock" <> _, :absent} -> reply(conn, request, nil)
         {"eth_getBlockReceipts", %{} = block} -> evidence(conn, request, opts, block["receipts"])
         {"eth_getBlockBy" <> _, %{} = block} -> evidence(conn, request, opts, block["header"])
         _other -> reply(conn, request, opts[:head])
@@ -126,6 +127,73 @@ defmodule Lasso.Test.LogUpstreams do
       send(:persistent_term.get(__MODULE__), {:lease_released, instance})
       :ok
     end
+  end
+
+  # A fresh chain under `verify_logs: full` with `:lasso, :log_quorum` at `setting` (`nil` leaves
+  # it unset), and the events and baselines the assertions read.
+  def setup_quorum(setting) do
+    previous = Application.get_env(:lasso, :http_client)
+    saved = Application.get_env(:lasso, :log_quorum)
+    evidence = Application.get_env(:lasso, :log_evidence)
+    Application.put_env(:lasso, :http_client, Lasso.RPC.Transport.HTTP.Client.Finch)
+    restore(:log_quorum, setting)
+
+    on_exit(fn ->
+      Application.put_env(:lasso, :http_client, previous)
+      restore(:log_quorum, saved)
+      restore(:log_evidence, evidence)
+      Providers.Catalog.build_from_config()
+    end)
+
+    chain = new_chain()
+    test = self()
+    handler = "log-quorum-#{chain}"
+
+    :telemetry.attach(
+      handler,
+      [:lasso, :rpc, :attempt, :terminal],
+      fn _event, _measurements, metadata, _ ->
+        if metadata.chain_id == chain, do: send(test, {:attempt, metadata.provider_id})
+      end,
+      nil
+    )
+
+    :telemetry.attach(
+      "#{handler}-report",
+      [:lasso, :rpc, :log_quorum],
+      fn _event, measurements, metadata, _ ->
+        if metadata.chain_id == chain, do: send(test, {:quorum, measurements, metadata})
+      end,
+      nil
+    )
+
+    :telemetry.attach(
+      "#{handler}-send",
+      [:lasso, :rpc, :log_quorum, :send],
+      fn _event, _measurements, metadata, _ ->
+        if metadata.chain_id == chain, do: send(test, :peer_send)
+      end,
+      nil
+    )
+
+    :telemetry.attach(
+      "#{handler}-ledger",
+      [:lasso, :rpc, :runner_send_mismatch],
+      fn _event, _measurements, metadata, _ -> send(test, {:send_mismatch, metadata}) end,
+      nil
+    )
+
+    on_exit(fn ->
+      :telemetry.detach(handler)
+      :telemetry.detach("#{handler}-report")
+      :telemetry.detach("#{handler}-send")
+      :telemetry.detach("#{handler}-ledger")
+    end)
+
+    # A watcher left from an earlier test would release bytes into this test's baseline.
+    await(fn -> helpers() == [] end, 150)
+    admission = UpstreamAdmission.stats()
+    %{chain: chain, bytes: admission.response_bytes, reclaimed: admission.reclaimed}
   end
 
   def sequence(behaviours), do: {:sequence, :counters.new(1, []), Enum.map(behaviours, &logs/1)}
@@ -345,4 +413,31 @@ defmodule Lasso.Test.LogUpstreams do
   def restore(key, value), do: Application.put_env(:lasso, key, value)
 
   def hex(n), do: "0x" <> String.downcase(Integer.to_string(n, 16))
+
+  # The next comparison's event, with the peer sends counted since the last one.
+  def report do
+    assert_receive {:quorum, measurements, metadata}, 2_000
+    {Map.put(measurements, :sends, sends(0)), metadata}
+  end
+
+  def sends(count) do
+    receive do
+      :peer_send -> sends(count + 1)
+    after
+      0 -> count
+    end
+  end
+
+  # Every lease was released by its owner. Only an attempt cut off in flight, whose slot its
+  # transport held, is reclaimed after that transport exits; `cut` counts them, or is `:killed`
+  # when the test killed a helper itself and `:any` when a peer may or may not be in flight.
+  def assert_released(%{bytes: bytes, reclaimed: reclaimed}, cut \\ 0) do
+    await(fn -> UpstreamAdmission.stats().response_bytes == bytes end)
+    await(fn -> UpstreamAdmission.stats().node_inflight == 0 end)
+    await(fn -> helpers() == [] end)
+    refute_received {:send_mismatch, _}
+
+    if cut not in [:killed, :any],
+      do: assert(UpstreamAdmission.stats().reclaimed == reclaimed + cut)
+  end
 end

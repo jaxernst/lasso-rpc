@@ -1,0 +1,427 @@
+defmodule Lasso.Integration.LogQuorumFullTest do
+  @moduledoc """
+  Wide `eth_getLogs` ranges on a chain under `verify_logs: full`, with `:lasso, :log_quorum`
+  unset, served by local fake upstreams that count every logs call. Each range is compared with
+  one provider of another operator, a difference is settled by proof, and the client metadata
+  says how the served answer was compared.
+  """
+  use ExUnit.Case, async: false
+
+  import Lasso.Test.LogUpstreams
+
+  alias Lasso.Core.Transport.UpstreamAdmission
+
+  @moduletag :integration
+
+  @from 0x1000
+  @to 0x1009
+
+  setup do: setup_quorum(nil)
+
+  describe "two operators" do
+    test "that agree serve the lane's answer, compared and still unverified",
+         %{chain: chain} = context do
+      add_upstreams(chain, [{"a", rows()}, {"b", rows()}])
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain)
+      assert result == rows()
+      assert calls() == %{"a" => 1, "b" => 1}
+      assert sends(0) == 1
+      assert %{"status" => "compared", "peer" => "b"} == meta["log_check"]["comparison"]
+
+      assert %{"completeness" => "unverified", "log_contents" => "unverified"} =
+               meta["log_check"]
+
+      assert meta["selected_provider"]["id"] == "a"
+      assert_released(context)
+    end
+
+    test "that differ with nothing to prove it end in a retryable error",
+         %{chain: chain} = context do
+      add_upstreams(chain, [{"a", rows()}, {"b", tl(rows())}])
+
+      assert %{"error" => error} = meta(chain)
+      assert %{"code" => -32_000, "data" => %{"reason" => "sources_disagree"}} = error
+      assert calls() == %{"a" => 1, "b" => 1}
+      assert_released(context)
+    end
+  end
+
+  describe "a proof" do
+    test "that disproves the peer serves the lane, settled", %{chain: chain} = context do
+      block = block()
+      add_upstreams(chain, [{"a", block["logs"], fixture(block)}, {"b", [], fixture(block)}])
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain, block_filter())
+      assert result == block["logs"]
+      assert calls() == %{"a" => 1, "b" => 1}
+
+      assert %{
+               "status" => "settled",
+               "peer" => "b",
+               "differing_blocks" => 1,
+               "proven_blocks" => 1
+             } == meta["log_check"]["comparison"]
+
+      assert_released(context)
+    end
+
+    test "that disproves the lane serves the peer's answer, settled",
+         %{chain: chain} = context do
+      block = block()
+      add_upstreams(chain, [{"a", [], fixture(block)}, {"b", block["logs"], fixture(block)}])
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain, block_filter())
+      assert result == block["logs"]
+      assert meta["selected_provider"]["id"] == "b"
+      assert calls() == %{"a" => 1, "b" => 1}
+      assert %{"status" => "settled", "proven_blocks" => 1} = meta["log_check"]["comparison"]
+      assert_released(context)
+    end
+
+    test "that disproves the peer on one block and leaves another unproven serves the lane",
+         %{chain: chain} = context do
+      block = block()
+      [extra] = rows([block_number() - 1])
+      lane = [extra | block["logs"]]
+      add_upstreams(chain, [{"a", lane, fixture(block)}, {"b", [], fixture(block)}])
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain, block_filter())
+      assert result == lane
+
+      assert %{"status" => "other_disproven", "differing_blocks" => 2, "proven_blocks" => 1} =
+               meta["log_check"]["comparison"]
+
+      assert_released(context)
+    end
+
+    test "that disproves both sides ends in a retryable error", %{chain: chain} = context do
+      block = block()
+      [_first | rest] = block["logs"]
+      fewer = Enum.drop(block["logs"], -1)
+      assert rest != [] and fewer != rest
+
+      add_upstreams(chain, [{"a", rest, fixture(block)}, {"b", fewer, fixture(block)}])
+
+      assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} =
+               meta(chain, block_filter())
+
+      assert calls() == %{"a" => 1, "b" => 1}
+      assert_released(context)
+    end
+
+    test "that runs out of time ends in a retryable error", %{chain: chain} = context do
+      block = block()
+      slow = Map.put(fixture(block), :evidence_ms, 800)
+      add_upstreams(chain, [{"a", block["logs"], slow}, {"b", [], slow}])
+
+      {elapsed_us, reply} = :timer.tc(fn -> meta(chain, block_filter()) end)
+      assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} = reply
+      assert elapsed_us < 1_200_000
+
+      # Evidence reads still out at the deadline finish for the cache.
+      Process.sleep(1_500)
+      assert_released(context)
+    end
+  end
+
+  test "proofs in flight on all their slots leave the rest to one-block checks",
+       %{chain: chain} = context do
+    # Eight wide proofs in flight, as the node's evidence slots count them.
+    :ets.update_counter(:lasso_log_evidence, :proof_fetches, {2, 8}, {:proof_fetches, 0})
+    on_exit(fn -> :ets.update_counter(:lasso_log_evidence, :proof_fetches, {2, -8, 0, 0}) end)
+
+    block = block()
+    add_upstreams(chain, [{"a", block["logs"], fixture(block)}, {"b", [], fixture(block)}])
+
+    {elapsed_us, reply} = :timer.tc(fn -> meta(chain, block_filter()) end)
+    assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} = reply
+    assert elapsed_us > 400_000
+
+    one = %{"fromBlock" => hex(block_number()), "toBlock" => hex(block_number())}
+    assert %{"lasso_meta" => meta} = meta(chain, one)
+    assert %{"completeness" => "verified"} = meta["log_check"]
+    assert_released(context)
+  end
+
+  # A side whose only difference is a missing tail is behind, not in dispute, when its own
+  # provider lacks the first missing block.
+  describe "a side that is only behind" do
+    test "is not an error when the short side's head is below the missing tail",
+         %{chain: chain} = context do
+      quiet = %{background_observations: false}
+      short = rows([@from, @from + 4])
+      add_upstreams(chain, [{"a", rows(), quiet}, {"b", short, quiet}])
+      put_heights(chain, [{"a", @to + 5}, {"b", @to - 1}])
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain)
+      assert result == rows()
+      assert calls() == %{"a" => 1, "b" => 1}
+
+      assert %{"status" => "not_compared", "reason" => "behind", "not_compared_from" => @to} =
+               meta["log_check"]["comparison"]
+
+      assert_released(context)
+    end
+
+    test "is an error when the short side's head has reached the missing tail",
+         %{chain: chain} = context do
+      quiet = %{background_observations: false}
+      short = rows([@from, @from + 4])
+      add_upstreams(chain, [{"a", rows(), quiet}, {"b", short, quiet}])
+      put_heights(chain, [{"a", @to + 5}, {"b", @to + 5}])
+
+      assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} = meta(chain)
+      assert calls() == %{"a" => 1, "b" => 1}
+      assert_released(context)
+    end
+
+    test "serves the peer's longer answer when the proof matches its tail",
+         %{chain: chain} = context do
+      block = block()
+      number = block_number()
+      behind = %{fixture(block) | head: number - 1}
+      add_upstreams(chain, [{"a", [], behind}, {"b", block["logs"], fixture(block)}])
+      put_heights(chain, [{"a", number - 1}, {"b", number + 0x100}])
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain, block_filter())
+      assert result == block["logs"]
+      assert meta["selected_provider"]["id"] == "b"
+      assert calls() == %{"a" => 1, "b" => 1}
+
+      assert %{"status" => "compared", "peer" => "b", "not_compared_from" => ^number} =
+               meta["log_check"]["comparison"]
+
+      assert_released(context)
+    end
+
+    test "serves the lane's longer answer when the peer's own header read finds no block",
+         %{chain: chain} = context do
+      block = block()
+      number = block_number()
+      absent = %{block: :absent, head: number + 0x100}
+      add_upstreams(chain, [{"a", block["logs"], fixture(block)}, {"b", [], absent}])
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain, block_filter())
+      assert result == block["logs"]
+
+      assert %{"status" => "compared", "not_compared_from" => ^number} =
+               meta["log_check"]["comparison"]
+
+      assert_released(context)
+    end
+  end
+
+  describe "a peer that" do
+    test "is late is cut off, its bytes come back and the lane is served",
+         %{chain: chain} = context do
+      add_upstreams(chain, [{"a", rows()}, {"b", {:slow, 3_000, rows()}}])
+
+      {elapsed_us, reply} = :timer.tc(fn -> meta(chain) end)
+      assert %{"result" => result, "lasso_meta" => meta} = reply
+      assert result == rows()
+      assert elapsed_us < 1_500_000
+
+      assert %{"status" => "not_compared", "reason" => "peer_late"} =
+               meta["log_check"]["comparison"]
+
+      assert_released(context, 1)
+    end
+
+    for {name, behaviour, reason} <- [
+          {"fails", :server_error, "peer_failed"},
+          {"refuses the range", :range_refused, "peer_range"},
+          {"rate limits", :rate_limited, "peer_failed"}
+        ] do
+      test "#{name} leaves the lane's answer served, not compared", %{chain: chain} = context do
+        add_upstreams(chain, [
+          {"a", rows(), %{background_observations: false}},
+          {"b", logs(unquote(behaviour)), %{background_observations: false}}
+        ])
+
+        assert %{"result" => result, "lasso_meta" => meta} = meta(chain)
+        assert result == rows()
+        assert calls() == %{"a" => 1, "b" => 1}
+
+        assert %{"status" => "not_compared", "reason" => unquote(reason)} =
+                 meta["log_check"]["comparison"]
+
+        assert_released(context)
+      end
+    end
+  end
+
+  describe "no peer is sent" do
+    for {name, upstreams, host, reason} <- [
+          {"on the lane's own operator", [{"b", %{}}], "127.0.0.1", "no_peer"},
+          {"with a request budget whose burst would drop below half",
+           [{"b", %{request_budget: %{requests_per_second: 1, burst: 1}}}], "localhost",
+           "no_peer"},
+          {"past its block range limit",
+           [{"b", %{capabilities: %{limits: %{max_block_range: 5}}}}], "localhost",
+           "peer_params"},
+          {"without the range's history",
+           [{"b", %{capabilities: %{limits: %{history_from: %{block: @to + 1}}}}}], "localhost",
+           "no_peer"}
+        ] do
+      test "#{name}", %{chain: chain} = context do
+        peers = for {name, config} <- unquote(Macro.escape(upstreams)), do: {name, rows(), config}
+        add_upstreams(chain, [{"a", rows()} | peers], fn _name -> unquote(host) end)
+
+        assert %{"result" => result, "lasso_meta" => meta} = meta(chain)
+        assert result == rows()
+        assert calls() == %{"a" => 1}
+        assert sends(0) == 0
+
+        assert %{"status" => "not_compared", "reason" => unquote(reason)} ==
+                 meta["log_check"]["comparison"]
+
+        assert_released(context)
+      end
+    end
+
+    test "while the node's response bytes are over half its limit", %{chain: chain} = context do
+      add_upstreams(chain, [{"a", rows()}, {"b", rows()}])
+      %{response_byte_limit: limit, response_limit: each} = UpstreamAdmission.stats()
+
+      leases =
+        for index <- 0..div(limit, 2 * each) do
+          {:ok, lease} = UpstreamAdmission.acquire({__MODULE__, index}, "held-#{index}")
+          :ok = UpstreamAdmission.reserve_response(lease, each)
+          lease
+        end
+
+      reply = meta(chain)
+      Enum.each(leases, &UpstreamAdmission.release/1)
+
+      assert %{"result" => result, "lasso_meta" => meta} = reply
+      assert result == rows()
+      assert calls() == %{"a" => 1}
+      assert %{"reason" => "node_busy"} = meta["log_check"]["comparison"]
+      assert_released(context)
+    end
+  end
+
+  test "a budgeted peer with most of its burst free is asked", %{chain: chain} = context do
+    budget = %{request_budget: %{requests_per_second: 1_000, burst: 1_000}}
+    add_upstreams(chain, [{"a", rows()}, {"b", rows(), budget}])
+
+    assert %{"lasso_meta" => meta} = meta(chain)
+    assert calls() == %{"a" => 1, "b" => 1}
+    assert %{"status" => "compared"} = meta["log_check"]["comparison"]
+    assert_released(context)
+  end
+
+  describe "the lane" do
+    test "that fails over is compared on the provider that answered",
+         %{chain: chain} = context do
+      quiet = %{background_observations: false}
+
+      add_upstreams(chain, [
+        {"a", logs(:server_error), quiet},
+        {"b", rows(), quiet},
+        {"c", rows(), quiet}
+      ])
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain)
+      assert result == rows()
+      assert calls() == %{"a" => 1, "b" => 1, "c" => 1}
+      assert meta["selected_provider"]["id"] == "c"
+      assert %{"status" => "compared", "peer" => "b"} == meta["log_check"]["comparison"]
+      assert_released(context)
+    end
+
+    test "that fails serves the peer's answer, not compared", %{chain: chain} = context do
+      quiet = %{background_observations: false}
+      add_upstreams(chain, [{"a", logs(:server_error), quiet}, {"b", rows(), quiet}])
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain)
+      assert result == rows()
+      assert calls() == %{"a" => 1, "b" => 1}
+
+      assert %{"status" => "not_compared", "reason" => "lane_failed"} =
+               meta["log_check"]["comparison"]
+
+      assert_released(context)
+    end
+
+    test "and the peer both failing return an upstream error, never a dispute",
+         %{chain: chain} = context do
+      quiet = %{background_observations: false}
+
+      add_upstreams(chain, [
+        {"a", logs(:server_error), quiet},
+        {"b", logs(:server_error), quiet}
+      ])
+
+      assert %{"error" => error} = meta(chain)
+      refute get_in(error, ["data", "reason"]) == "sources_disagree"
+      assert calls() == %{"a" => 1, "b" => 1}
+      assert_released(context)
+    end
+  end
+
+  test "the wait for a peer ends before the request's deadline", %{chain: chain} = context do
+    timeouts = Application.get_env(:lasso, :method_timeouts)
+    on_exit(fn -> restore(:method_timeouts, timeouts) end)
+    Application.put_env(:lasso, :method_timeouts, %{"eth_getLogs" => 700})
+    add_upstreams(chain, [{"a", {:slow, 400, rows()}}, {"b", logs(:hang)}])
+
+    {elapsed_us, reply} = :timer.tc(fn -> meta(chain) end)
+    assert %{"result" => result} = reply
+    assert result == rows()
+    assert elapsed_us < 700_000
+    assert_released(context, :any)
+  end
+
+  test "a caller that leaves holds nothing", %{chain: chain} = context do
+    add_upstreams(chain, [{"a", {:slow, 1_000, rows()}}, {"b", logs(:late)}])
+    opts = %Lasso.RPC.RequestOptions{profile: "public", strategy: :priority, timeout_ms: 5_000}
+
+    request =
+      spawn(fn ->
+        Lasso.RPC.RequestPipeline.execute_via_channels(chain, "eth_getLogs", [filter()], opts)
+      end)
+
+    assert_receive {:upstream, "b", _handler}, 1_000
+    Process.exit(request, :kill)
+    assert_released(context, :any)
+  end
+
+  describe "without acting quorum" do
+    test "a range under three blocks calls the lane alone", %{chain: chain} = context do
+      add_upstreams(chain, [{"a", rows([@from])}, {"b", rows([@from])}])
+
+      assert %{"lasso_meta" => meta} = meta(chain, %{filter() | "toBlock" => hex(@from + 1)})
+      assert calls() == %{"a" => 1}
+      refute Map.has_key?(meta["log_check"], "comparison")
+      assert_released(context)
+    end
+
+    test "a chain without verify_logs full calls the lane alone", %{chain: chain} = context do
+      :ok = put_chain(chain, "off")
+      add_upstreams(chain, [{"a", rows()}, {"b", tl(rows())}])
+
+      assert %{"result" => result} = meta(chain)
+      assert result == rows()
+      assert calls() == %{"a" => 1}
+      assert_released(context)
+    end
+
+    test "the node setting at observe serves the lane alone", %{chain: chain} = context do
+      Application.put_env(:lasso, :log_quorum, :observe)
+      add_upstreams(chain, [{"a", rows()}, {"b", tl(rows())}])
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain)
+      assert result == rows()
+      refute Map.has_key?(meta["log_check"], "comparison")
+      assert_released(context)
+    end
+  end
+
+  defp meta(chain, filter \\ filter()) do
+    {:ok, response} = request(chain, filter, 5_000, "/rpc/priority/#{chain}?include_meta=body")
+    assert response.status == 200
+    Jason.decode!(response.body)
+  end
+end

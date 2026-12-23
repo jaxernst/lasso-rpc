@@ -820,6 +820,11 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp alternate_failed(state, _attempt), do: state
 
+  defp discard_recovery(reply, ending, %{walk: walk} = state) do
+    walk = Shell.effect({:release_answer, :held, :null_recovery_discarded}, walk)
+    finish(reply, ending, %{state | recovery: nil, walk: walk})
+  end
+
   # A held logs answer is released when an alternate that matched the evidence replaces it.
   # However else the request ends, a live caller gets it unverified, or the dispute error when
   # upstreams still disagree about its block.
@@ -852,16 +857,23 @@ defmodule Lasso.RPC.RequestRunner do
     Shell.finish(:alternate_replaced, %{walk | attempt: Map.fetch!(attempts, id)})
   end
 
+  # A compared range may serve its peer's answer over a held one the recovery could not replace.
+  defp finish(
+         {:attempt, id} = reply,
+         ending,
+         %{recovery: {alternate, _}, quorum: %{peer: {_tag, id, _peer}}} = state
+       )
+       when alternate != id,
+       do: discard_recovery(reply, ending, state)
+
   defp finish({:attempt, _}, _, %{recovery: {_, decision}, walk: walk}),
     do: restore(decision, walk)
 
   defp finish({:stopped, :caller_gone}, _, %{recovery: {_, _}, walk: walk}),
     do: restore(:caller_gone, walk)
 
-  defp finish(reply, ending, %{recovery: {_, _}, walk: walk} = state) do
-    walk = Shell.effect({:release_answer, :held, :null_recovery_discarded}, walk)
-    finish(reply, ending, %{state | recovery: nil, walk: walk})
-  end
+  defp finish(reply, ending, %{recovery: {_, _}} = state),
+    do: discard_recovery(reply, ending, state)
 
   defp finish({:attempt, id}, {:recovery_declined, reason}, %{walk: walk, attempts: attempts}),
     do: decline(reason, %{walk | attempt: Map.fetch!(attempts, id)})
@@ -1136,15 +1148,25 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp cancel(_cancel, state), do: state
 
-  # Every accepted answer the reply does not name is let go once.
+  # Every accepted answer the reply does not name is let go once, and so is the peer's error
+  # bytes unless the reply is that error.
   defp release_unserved(%{attempts: attempts, walk: walk, quorum: quorum} = state, reply) do
-    served = with {:attempt, id} <- reply, do: id
+    served =
+      case reply do
+        {:attempt, id} -> id
+        {:held, id, _retry} -> id
+        _other -> nil
+      end
 
     for id <- [quorum.lane, peer_id(quorum.peer)],
         id != nil and id != served,
         %{decision: {:ok, _}} = attempt <- [Map.get(attempts, id)] do
       Shell.effect({:release_answer, :qualified, :log_quorum_unserved}, %{walk | attempt: attempt})
     end
+
+    with id when id != served <- peer_id(quorum.peer),
+         %{error: %{}, outcome: outcome} <- Map.get(attempts, id),
+         do: Capacity.release(outcome, :log_quorum_unserved)
 
     state
   end
