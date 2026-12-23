@@ -81,8 +81,10 @@ share its verdict. A route is judged by its own fresh head observation, or,
 when it has none, by its upstream's fresh observation from the other transport.
 So a WebSocket route without a `newHeads` subscription, or one whose feed has
 gone quiet and whose last head has expired, takes the lag its HTTP polls
-measured. Stale evidence is never borrowed: when the other transport's polls
-fail, its evidence expires and the route reads unknown again. The round's mark
+measured. A WebSocket stuck at an old block while the same upstream's HTTP
+polls keep up therefore borrows healthy evidence and stays in use. Stale
+evidence is never borrowed: when the other transport's polls fail, its evidence
+expires and the route reads unknown again. The round's mark
 is the highest height among its answers; with three or more upstreams, a height
 more than the agreement band above their lower median is an outlier and cannot
 be the mark. A route's lag is the mark less its own height.
