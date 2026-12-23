@@ -226,10 +226,6 @@ defmodule Lasso.RPC.LogEvidence do
         provider_id: provider_id
       })
 
-  @doc false
-  @spec on_dispute() :: :error | :serve_marked
-  def on_dispute, do: Application.get_env(:lasso, :log_dispute, LogEvidence.on_dispute())
-
   @doc "The error a request returns when every answer it could use contradicted its evidence."
   @spec contradiction_error(Channel.t(), atom()) :: Lasso.JSONRPC.Error.t()
   def contradiction_error(%Channel{} = channel, reason) do
