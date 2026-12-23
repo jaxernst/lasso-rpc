@@ -555,9 +555,9 @@ ends the request. An empty cursor reports `:no_candidate`. A sent
 attempt whose refusal should not use up a send carries `budget_effect: :exclude` and raises
 the send cap by one, up to 16: a quota answer to a replay-safe read, a qualifying history
 refusal on a state, proof, trace or logs read, a quota answer to a registered transaction
-send, or a `-32601` answer to `eth_sendRawTransaction`. A read's quota refusal did no work
-upstream, so it spends no send; every other failure spends one, and each channel is asked at
-most once. When the refusal came over HTTP, that provider's WebSocket channel moves behind the
+send, or a `-32601` answer to `eth_sendRawTransaction`. A replay-safe read ordinarily has
+three sends. A classified quota refusal leaves that allowance available for another channel.
+Each channel is tried at most once. When the refusal came over HTTP, that provider's WebSocket channel moves behind the
 read's other remaining channels, because the same quota usually covers both. Logs are included because an old logs read behind three shallow
 upstreams used to fail at the send cap even when an archive upstream could answer. Block and
 receipt reads stay out until a case shows they need it. For `eth_getLogs`, only a recognized

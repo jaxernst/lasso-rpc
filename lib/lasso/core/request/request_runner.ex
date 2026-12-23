@@ -473,7 +473,7 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp failure_evidence(state, _observed, true), do: excluded(state)
 
-  # A replay-safe read refused for quota did no work there, so the refusal spends no send.
+  # A replay-safe read refused for quota keeps that send for another channel.
   defp failure_evidence(%{walk: %{ctx: ctx}} = state, %{ending: ending}, false) do
     if SignedSend.refused?(ctx, ending) or quota_read?(ctx, ending),
       do: excluded(state),

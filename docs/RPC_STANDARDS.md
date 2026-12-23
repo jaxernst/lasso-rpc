@@ -12,9 +12,10 @@ provider implements them.
 
 - **Reads** (`replay_safe`), such as `eth_call`, `eth_getBalance` and
   `eth_getLogs`, have no side effects. A failed or refused read can move to
-  another provider within the request deadline, up to three sends. A rate-limit
-  or quota refusal does not use up one of them; every other failure does. Each
-  provider connection is asked at most once, and a read makes at most 16 sends. When every provider it reached
+  another provider within the request deadline, ordinarily up to three sends. A
+  rate-limit or quota refusal leaves that allowance available for another provider
+  connection. Each connection is tried at most once, and a read makes at most 16
+  sends. When every provider it reached
   answered `-32601`, the caller receives that upstream error; otherwise the
   request's other failure is returned.
 - **Sends** (`raw_transaction_broadcast`) submit a signed transaction or act on a

@@ -57,8 +57,9 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
     ahead = snapshot.generation + 1
     {task, owner, ref} = hold_replacement(ahead)
 
-    assert {:error, %{code: -32_005}, first} = request(chain)
-    assert first.request.budget.dispatch_count == 3
+    assert {:ok, _, first} = request(chain)
+    assert first.executed_channel.provider_id == "healthy"
+    assert first.request.budget.dispatch_count == 4
 
     for %{id: id} <- quotas do
       assert_receive {:quota_attempt, ^id}
