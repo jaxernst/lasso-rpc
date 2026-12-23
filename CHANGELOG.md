@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A provider that answers HTTP 502, 503 or 504 with a JSON-RPC error body whose wording Lasso does not recognize now counts as a server error and opens its circuit like one answering an HTML 5xx. Recognized wording, such as a rate limit or a revert, keeps its class, and a matching provider error rule still decides the class. On a provider shared by several profiles, a matching rule changes only the category the client sees; the breaker penalty and failover follow the server-error class. A method outside the send list that carries no signed bytes and is not replay-safe now returns Lasso's indeterminate error for such a reply instead of the upstream's JSON-RPC error. HTTP 500 is unchanged, because some nodes use it for ordinary call errors.
+- A provider that answers HTTP 502, 503 or 504 with a JSON-RPC error body carrying a server-range error code (-32099 to -32000) and wording Lasso does not recognize now counts as a server error and opens its circuit like one answering an HTML 5xx. Recognized wording, such as a rate limit or a revert, keeps its class, and a matching provider error rule still decides the class. On a provider shared by several profiles, a matching rule changes only the category the client sees; the breaker penalty and failover follow the server-error class. A method outside the send list that carries no signed bytes and is not replay-safe now returns Lasso's indeterminate error for such a reply instead of the upstream's JSON-RPC error. HTTP 500 is unchanged, because some nodes use it for ordinary call errors.
 
 ## [0.15.0] - 2026-12-23
 

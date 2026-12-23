@@ -100,6 +100,27 @@ defmodule Lasso.Test.Harness.SignedSendTest do
     end)
   end
 
+  test "a signed send answered 503 by a single-profile provider whose rule reads it as a server error returns that error after one send" do
+    journey(2, fn tenant, [first, second] = fleets ->
+      rule = %{
+        "code" => -32_000,
+        "message_contains" => "service unavailable",
+        "category" => "server_error"
+      }
+
+      providers = %{first.name => %{"capabilities" => %{"error_rules" => [rule]}}}
+      Tenant.replace!(tenant, fleets, providers: providers)
+      unavailable = %{error: %{code: -32_000, message: "Service unavailable"}}
+      Fleet.script(first, @signed_only, [], {:status, 503, [], unavailable})
+      Fleet.script(second, @signed_only, [], {:answer, hash()})
+
+      {body, sends} = send_through(tenant, fleets, @signed_only, :http)
+      assert body["error"], inspect(body)
+      refute body["error"]["message"] == @indeterminate, inspect(body)
+      assert sends == [{first.name, @signed_only}]
+    end)
+  end
+
   test "a captured send route keeps its last dispatched error over HTTP", do: captured(:http)
 
   test "a captured send route keeps its last dispatched error over a batch item",
