@@ -288,7 +288,7 @@ Controls upstream WebSocket subscription behavior.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `subscribe_new_heads` | boolean | true | Enable `newHeads` block tracking and eligibility for client `newHeads` subscriptions |
-| `new_heads_timeout_ms` | integer | 42000 | Timeout before marking subscription stale (~3x block time) |
+| `new_heads_timeout_ms` | integer | 42000 | How long a `newHeads` feed may send nothing, or how far it may fall behind the other providers, before Lasso considers [moving it](ARCHITECTURE.md#quiet-and-lagging-newheads-feeds) (~3x block time) |
 | `failover.max_backfill_blocks` | integer | 100 | Minimum block allowance during subscription failover; fast chains may expand to cover the recovery horizon |
 | `failover.backfill_timeout_ms` | integer | 30000 | Timeout for backfill HTTP requests |
 
