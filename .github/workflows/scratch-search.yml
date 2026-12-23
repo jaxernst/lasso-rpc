@@ -1,0 +1,34 @@
+# Throwaway: runs Engine simulation experiments for a design note. Not for merging.
+name: Scratch engine search
+
+on:
+  push:
+    branches: [scratch/engine-search-ci]
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: filter-split-default, script: filter_split.exs, env: "COOLDOWN=default SEEDS=20000" }
+          - { name: filter-split-short, script: filter_split.exs, env: "COOLDOWN=short SEEDS=20000" }
+          - { name: move-enum-cap3, script: move_enum.exs, env: "MAX_SENDS=3 MAX_N=4" }
+          - { name: move-enum-cap4, script: move_enum.exs, env: "MAX_SENDS=4 MAX_N=4" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          cache: test
+      - run: MIX_ENV=test mix compile
+      - run: env ${{ matrix.env }} MIX_ENV=test mix run --no-start scratch/${{ matrix.script }} | tee out.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: out.txt

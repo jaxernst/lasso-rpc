@@ -11,6 +11,7 @@ defmodule Lasso.Test.EngineSimulation do
       engine: Engine.new(policy, %{deadline_us: deadline}),
       fleet: fleet,
       cursor: head_order(fleet, Keyword.get(options, :request_height)),
+      height: Keyword.get(options, :request_height),
       current: nil,
       passed_over: [],
       bypass_limits: false,
@@ -74,7 +75,8 @@ defmodule Lasso.Test.EngineSimulation do
 
       _ when hedge != nil and (timer == nil or hedge < timer) ->
         [{id, _at}] = sim.in_flight
-        drain(deliver(%{sim | now: hedge, in_flight: [{id, :spent}]}, :timeout))
+        sim = %{sim | now: hedge, in_flight: [{id, :spent}]}
+        if hedge_allowed?(sim), do: drain(deliver(sim, :timeout)), else: drain(sim)
 
       _ ->
         drain(deliver(%{sim | now: timer, timer: nil}, :timeout))
@@ -85,6 +87,16 @@ defmodule Lasso.Test.EngineSimulation do
   defp hedge_point(%{in_flight: [{_id, at}]}) when is_integer(at), do: at
   defp hedge_point(_sim), do: nil
 
+  defp hedge_allowed?(%{height: height} = sim) when is_integer(height) do
+    case {System.get_env("HEDGE_KNOWN_REACHED"), sim.cursor} do
+      {"1", [upstream | _]} -> head(arrived(sim, upstream).head, height) == :reached_height
+      {"1", []} -> false
+      _off -> true
+    end
+  end
+
+  defp hedge_allowed?(_sim), do: true
+
   # Like the runner, a missing block's head window is read from the cursor as the report lands.
   defp deliver(sim, {:report, id, upstream}) do
     sim = %{sim | in_flight: List.keydelete(sim.in_flight, id, 0)}
@@ -92,10 +104,24 @@ defmodule Lasso.Test.EngineSimulation do
     deliver(set_aside(sim, id, upstream, result), {:result, id, result})
   end
 
-  defp deliver(sim, {:result, id, _} = event),
-    do: step(%{sim | in_flight: List.keydelete(sim.in_flight, id, 0)}, event)
+  defp deliver(sim, {:result, id, result} = event) do
+    sim = moved(%{sim | in_flight: List.keydelete(sim.in_flight, id, 0)}, id, result)
+    step(sim, event)
+  end
 
   defp deliver(sim, event), do: step(sim, event)
+
+  defp moved(sim, id, {:failure, _, :timeout, _, _}) do
+    if System.get_env("MOVE_ON_TIMEOUT") == "1" do
+      hung = sim.instances[id]
+      {same, others} = Enum.split_with(sim.cursor, &(instance(&1) == hung))
+      %{sim | cursor: others ++ same}
+    else
+      sim
+    end
+  end
+
+  defp moved(sim, _id, _result), do: sim
 
   defp step(sim, event) do
     {engine, commands} = Engine.step(sim.engine, event, sim.now, div(sim.now, 1_000))
