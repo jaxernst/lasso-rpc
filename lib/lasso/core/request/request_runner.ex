@@ -225,6 +225,7 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp reserve(%{walk: %{ctx: ctx} = walk} = state, id, binding) do
     with {:ok, {instance, transport}, now, fallback} <- Shell.reservation(walk),
+         :ok <- SideRequest.admit(instance, transport),
          {:ok, budget, timeout} <-
            Budget.reserve_dispatch(ctx.request.budget, instance, transport, now, fallback),
          {:ok, lease} <- Shell.dispatch_capacity(state.capacity_adapter, walk) do

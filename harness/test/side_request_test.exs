@@ -10,6 +10,9 @@ defmodule Lasso.Harness.SideRequestTest do
   @balance {"eth_getBalance", [@address, "latest"]}
   @call {"eth_call", [%{"to" => @address, "data" => "0x12345678"}, "latest"]}
   @raw "0x02f86c0180843b9aca00825208"
+  @latest {"eth_getBlockByNumber", ["latest", false]}
+  @unavailable {:status, 503, [], "unavailable"}
+  @reverted {:error, 3, "execution reverted", "0x08c379a0"}
 
   defmodule Capacity do
     @behaviour Lasso.RPC.ProviderCapacity
@@ -331,6 +334,194 @@ defmodule Lasso.Harness.SideRequestTest do
     end)
   end
 
+  @tag timeout: 60_000
+  test "a walk that fails after the side request is sent answers with the side request" do
+    with_fleets(["fails-first", "fails-next"], fn fleets, tenant ->
+      [{response, sends, ms}] = fails_after_side(tenant, fleets, 1)
+      IO.puts("walk fails first: #{inspect(response.body)} in #{ms} ms, sends #{inspect(sends)}")
+      assert response.body["result"] == "0x20"
+    end)
+  end
+
+  @tag timeout: 60_000
+  test "a definitive error from the walk answers at once while the side request runs" do
+    with_fleets(["revert-first", "revert-next"], fn [first, second] = fleets, tenant ->
+      warm(tenant, fleets, @call, "priority", first)
+      Fleet.script(first, "eth_call", [], {:after, 300, @reverted})
+      Fleet.script(second, "eth_call", [], {:after, 700, {:answer, "0x20"}})
+      {response, sends, ms} = timed(tenant, fleets, @call, "priority")
+      IO.puts("walk reverts: #{inspect(response.body)} in #{ms} ms, sends #{inspect(sends)}")
+      assert response.body["error"]["code"] == 3
+      assert ms < 700
+    end)
+  end
+
+  @tag timeout: 120_000
+  test "repeated cut reads never open the cut upstream's circuit" do
+    with_fleets(["cut-hung", "cut-next"], fn [first, _] = fleets, tenant ->
+      warm(tenant, fleets, @balance, "priority", first)
+      opened = Settle.listen([:lasso, :circuit_breaker, :open])
+      failures = Settle.listen([:lasso, :circuit_breaker, :failure])
+      Fleet.script(first, "eth_getBalance", [], hung())
+      reads = for _ <- 1..30, do: timed(tenant, fleets, @balance, "priority")
+      # A breaker report lands within an attempt's window of its read.
+      Process.sleep(1_500)
+      instance = instance(tenant, first)
+      opens = for event <- surfaced(opened), event.instance_id == instance, do: event
+      failed = for event <- surfaced(failures), event.instance_id == instance, do: event
+
+      IO.puts(
+        "cut reads: #{reached(reads, first)} of 30 reads cut, waits #{waits(reads)} ms, " <>
+          "#{length(failed)} breaker failures and #{length(opens)} opens on the cut upstream"
+      )
+
+      assert Enum.count(reads, fn {response, _, _} -> response.body["result"] != "0x10" end) == 0
+      assert opens == []
+    end)
+  end
+
+  @tag timeout: 120_000
+  test "cut reads never reopen a half-open circuit" do
+    previous = Application.get_env(:lasso, :circuit_breaker, [])
+    Application.put_env(:lasso, :circuit_breaker, Keyword.put(previous, :recovery_timeout, 50))
+    on_exit(fn -> Application.put_env(:lasso, :circuit_breaker, previous) end)
+
+    with_fleets(["reopen-hung", "reopen-next"], fn [first, _] = fleets, tenant ->
+      warm(tenant, fleets, @balance, "priority", first)
+      instance = half_open!(tenant, first)
+      opened = Settle.listen([:lasso, :circuit_breaker, :open])
+      closed = Settle.listen([:lasso, :circuit_breaker, :close])
+      Fleet.script(first, "eth_getBalance", [], hung())
+      reads = for _ <- 1..10, do: timed(tenant, fleets, @balance, "priority")
+      Process.sleep(1_500)
+      reopens = for event <- surfaced(opened), event.instance_id == instance, do: event
+      closes = for event <- surfaced(closed), event.instance_id == instance, do: event
+
+      IO.puts(
+        "half-open cut reads: #{reached(reads, first)} of 10 reads reached the half-open " <>
+          "upstream, waits #{waits(reads)} ms, #{length(closes)} closes and " <>
+          "#{length(reopens)} reopens"
+      )
+
+      assert Enum.count(reads, fn {response, _, _} -> response.body["result"] != "0x10" end) == 0
+      assert reopens == []
+    end)
+  end
+
+  @tag :slow_route
+  @tag timeout: 300_000
+  test "beside main: latest blocks when the next upstream is one or two blocks behind" do
+    lost =
+      for behind <- [1, 2], {label, delay} <- [{"slow", after_ms(400)}, {"hung", hung()}] do
+        config = fn [first, second] ->
+          for {fleet, height} <- [{first, 10_000}, {second, 10_000 - behind}] do
+            Fleet.script(fleet, "eth_blockNumber", [], {:answer, hex(height)})
+            Fleet.script(fleet, "eth_getBlockByNumber", [], {:answer, header(height)})
+          end
+
+          observing = %{"background_observations" => true}
+
+          [
+            chain: %{"monitoring" => %{"http_heads_interval_ms" => 600_000}},
+            providers: Map.new([first, second], &{&1.name, observing})
+          ]
+        end
+
+        with_fleets(
+          ["latest-first", "latest-behind"],
+          fn [first, _] = fleets, tenant ->
+            Settle.identified(fleets)
+            warm(tenant, fleets, @latest, "priority", nil)
+            Fleet.script(first, "eth_getBlockByNumber", [], latest_after(delay))
+            reads = for _ <- 1..10, do: timed(tenant, fleets, @latest, "priority")
+            heights = Enum.map(reads, fn {response, _, _} -> height(response) end)
+
+            IO.puts(
+              "latest #{label} first, next #{behind} behind: heights #{inspect(heights)}, " <>
+                "waits #{waits(reads)} ms, " <>
+                "sends #{inspect(Enum.map(reads, &length(elem(&1, 1))))}"
+            )
+
+            Enum.count(heights, &is_nil/1)
+          end,
+          config
+        )
+      end
+
+    assert Enum.all?(lost, &(&1 == 0))
+  end
+
+  @tag :slow_route
+  @tag timeout: 120_000
+  test "beside main: a next upstream with no request budget left" do
+    budget = %{"requests_per_second" => 0.0833, "burst" => 1}
+
+    config = fn [_, second] ->
+      [providers: %{second.name => %{"request_budget" => budget}}]
+    end
+
+    with_fleets(
+      ["budget-first", "budget-next"],
+      fn fleets, tenant -> limit_row("request budget", tenant, fleets) end,
+      config
+    )
+  end
+
+  @tag :slow_route
+  @tag timeout: 120_000
+  test "beside main: a next upstream with no connection free" do
+    Capacity.table!()
+    Application.put_env(:lasso, :provider_capacity, Capacity)
+    on_exit(fn -> Application.delete_env(:lasso, :provider_capacity) end)
+
+    with_fleets(["conn-first", "conn-next"], fn [_, second] = fleets, tenant ->
+      Fleet.script(second, "eth_call", [], hung())
+      pinned = %{rpc_url: tenant.rpc_url <> "?provider=" <> second.name}
+      {method, params} = @call
+      held = Task.async(fn -> Rpc.call(pinned, method, params) end)
+
+      Settle.await("the pinned read holds the next upstream's connection", fn ->
+        case Capacity.count({:held, second.name}) do
+          1 -> {:ok, 1}
+          held -> {:held, held}
+        end
+      end)
+
+      limit_row("connection limit", tenant, fleets)
+
+      refused = Capacity.count({:denied, second.name})
+      IO.puts("limit connection limit: the next upstream refused #{refused} leases")
+
+      release_holds(fleets)
+      Task.await(held, 10_000)
+    end)
+  end
+
+  @tag :slow_route
+  @tag timeout: 120_000
+  test "beside main: a walk that fails over to the upstream the side request went to" do
+    with_fleets(["dup-first", "dup-next"], fn [_, second] = fleets, tenant ->
+      reads = fails_after_side(tenant, fleets, 3)
+      next_sends = for {_, sends, _} <- reads, do: Enum.count(sends, &(&1 == second.name))
+
+      IO.puts(
+        "limit duplicate send: answers #{inspect(Enum.map(reads, &elem(&1, 0).body))}, " <>
+          "sends to the next upstream #{inspect(next_sends)}, waits #{waits(reads)} ms"
+      )
+
+      assert Enum.all?(reads, fn {response, _, _} -> response.body["result"] == "0x20" end)
+    end)
+  end
+
+  @tag :slow_route
+  @tag timeout: 600_000
+  test "beside main: a slow but healthy upstream's share on load-balanced" do
+    steady = fn _n -> after_ms(20) end
+    slow = fn _n -> after_ms(300) end
+    plan = [{"peer-a", steady}, {"slow", slow}, {"peer-b", steady}]
+    matrix("slow healthy", plan, 300, [{"load-balanced", 2}])
+  end
+
   defp warm(tenant, fleets, read, strategy, first, count \\ 5) do
     for _ <- 1..count do
       {_response, sends, _ms} = timed(tenant, fleets, read, strategy)
@@ -350,6 +541,77 @@ defmodule Lasso.Harness.SideRequestTest do
       )
 
     {response, Enum.map(sends, & &1.fleet), now() - started}
+  end
+
+  # The first upstream fails once the side request is out; the next answers both sends late.
+  defp fails_after_side(tenant, [first, second] = fleets, count) do
+    warm(tenant, fleets, @balance, "priority", first)
+    Fleet.script(first, "eth_getBalance", [], {:after, 300, @unavailable})
+    Fleet.script(second, "eth_getBalance", [], {:after, 400, {:answer, "0x20"}})
+    for _ <- 1..count, do: timed(tenant, fleets, @balance, "priority")
+  end
+
+  # The first upstream answers in 400 ms, inside its cut, so a side request that is refused
+  # leaves the read to the walk.
+  defp limit_row(label, tenant, [first, second] = fleets) do
+    warm(tenant, fleets, @balance, "priority", first)
+    Fleet.script(first, "eth_getBalance", [], after_ms(400))
+    Fleet.script(second, "eth_getBalance", [], {:answer, "0x20"})
+    reads = for _ <- 1..5, do: timed(tenant, fleets, @balance, "priority")
+
+    IO.puts(
+      "limit #{label}: answers #{inspect(Enum.map(reads, &elem(&1, 0).body["result"]))}, " <>
+        "sends #{inspect(Enum.map(reads, &elem(&1, 1)))}, waits #{waits(reads)} ms"
+    )
+
+    assert Enum.all?(reads, fn {response, _, _} -> response.body["result"] in ~w(0x10 0x20) end)
+  end
+
+  defp latest_after({:after, ms, _answer}), do: {:after, ms, {:answer, header(10_000)}}
+
+  defp latest_after(hold), do: hold
+
+  defp header(height) do
+    %{
+      "number" => hex(height),
+      "hash" => "0x" <> String.pad_leading(Integer.to_string(height, 16), 64, "0"),
+      "timestamp" => Fleet.block_timestamp(),
+      "transactions" => []
+    }
+  end
+
+  defp height(%{body: %{"result" => %{"number" => "0x" <> number}}}),
+    do: String.to_integer(number, 16)
+
+  defp height(_response), do: nil
+
+  defp waits(reads), do: inspect(Enum.map(reads, &elem(&1, 2)))
+  defp reached(reads, fleet), do: Enum.count(reads, &(fleet.name in elem(&1, 1)))
+
+  defp instance(tenant, fleet),
+    do: Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, 31_337, fleet.name)
+
+  defp surfaced(%{id: ref} = listener) do
+    receive do
+      {:surface, ^ref, _event, _measurements, metadata} -> [metadata | surfaced(listener)]
+    after
+      0 -> []
+    end
+  end
+
+  defp half_open!(tenant, fleet) do
+    instance = instance(tenant, fleet)
+    recovered = Settle.listen([:lasso, :circuit_breaker, :proactive_recovery])
+
+    try do
+      Fleet.script(fleet, "fixture_breaker", [], @unavailable)
+      pinned = %{rpc_url: tenant.rpc_url <> "?provider=" <> fleet.name}
+      for _ <- 1..5, do: assert(Rpc.call(pinned, "fixture_breaker").body["error"])
+      Settle.event(recovered, &(&1.instance_id == instance and &1.transport == :http))
+      instance
+    after
+      Settle.unlisten(recovered)
+    end
   end
 
   defp hung, do: {:respond, fn _ -> {:hold, make_ref()} end}
@@ -454,7 +716,7 @@ defmodule Lasso.Harness.SideRequestTest do
   # No public surface reports a route's routing evidence, so this diagnostic reads the
   # projection; nothing asserts on it, and a failed read prints instead of failing the test.
   defp evidence(tenant, fleet) do
-    instance = Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, 31_337, fleet.name)
+    instance = instance(tenant, fleet)
     workload = Workload.encode(Workload.for_request(:client, "eth_getBalance"))
     scope = AttemptProjection.scope_state(tenant.profile, 31_337)
 

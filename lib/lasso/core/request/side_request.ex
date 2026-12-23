@@ -11,12 +11,16 @@ defmodule Lasso.RPC.SideRequest do
   and head policy, so a gate that refuses sends nothing. A success is handed to the request's
   owner, which cancels the attempt it is waiting on as superseded, a timeout over its whole
   window, stops the walk and answers with the side request's result.
-  A side request that fails answers nothing, and the walk goes on as if it had not been sent.
-  When the walk answers first the side request is stopped: before its send nothing goes out,
-  and after it the attempt is cancelled and its lease returned.
+  A side request that fails answers nothing. The walk never sends to the upstream the side
+  request went to, and a walk that sends again before the side request has stops it. When the
+  walk ends in a retryable failure after the side request was sent, the owner waits for it
+  within the deadline; otherwise the walk's result answers at once and the side request is
+  stopped: before its send nothing goes out, and after it the attempt is cancelled and its
+  lease returned.
   """
 
   alias Lasso.Core.Request.{ExecutionScope, RequestOwner}
+  alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.RPC.{AttemptProjection, MissingBlock, RequestContext, RequestPipeline}
   alias Lasso.RPC.Response.{Capacity, Success}
   alias Lasso.RPC.RoutingEvidence.Workload
@@ -42,8 +46,26 @@ defmodule Lasso.RPC.SideRequest do
   def maybe_start(_walk), do: :ok
 
   @doc """
-  Answers with the side request's result when it superseded the walk, and otherwise stops the
-  side request and returns the walk's result.
+  Refuses a walk's send to the upstream its side request went to, and stops a side request
+  not yet sent once the walk sends again, so a read never reaches one upstream twice.
+  """
+  @spec admit(String.t(), atom()) :: :ok | {:error, :duplicate_dispatch}
+  def admit(instance_id, transport) do
+    case Process.get(@key) do
+      nil ->
+        :ok
+
+      side ->
+        side = sent(side)
+        Process.put(@key, side)
+        if is_nil(side.sent), do: Process.exit(side.pid, :shutdown)
+        if side.sent == {instance_id, transport}, do: {:error, :duplicate_dispatch}, else: :ok
+    end
+  end
+
+  @doc """
+  Answers with the side request's result when it superseded the walk or answers while the
+  owner waits on it, and otherwise stops the side request and returns the walk's result.
   """
   @spec settle(term()) :: term()
   def settle(result) do
@@ -51,23 +73,75 @@ defmodule Lasso.RPC.SideRequest do
       nil ->
         result
 
-      {pid, ref} ->
+      side ->
+        side = sent(side)
+
         case RequestOwner.take_superseding() do
-          {^ref, answer} ->
+          {ref, answer} when ref == side.ref ->
             release(result)
             answer
 
           _none ->
-            Process.exit(pid, :shutdown)
-
-            receive do
-              {:request_owner_superseded, ^ref, answer} -> release(answer)
-            after
-              0 -> :ok
-            end
-
-            result
+            finish(result, side, wait(result, side))
         end
+    end
+  end
+
+  defp sent(%{ref: ref, sent: nil} = side) do
+    receive do
+      {:side_request_sent, ^ref, channel} -> %{side | sent: channel}
+    after
+      0 -> side
+    end
+  end
+
+  defp sent(side), do: side
+
+  defp wait(_result, %{sent: nil}), do: :none
+  defp wait({:error, %JError{retriable?: false}, _ctx}, _side), do: :none
+
+  defp wait({:error, _error, _ctx}, %{deadline_us: deadline_us}) do
+    remaining_ms = div(deadline_us - System.monotonic_time(:microsecond), 1_000)
+    if remaining_ms > 0, do: {:wait, remaining_ms}, else: :none
+  end
+
+  defp wait(_result, _side), do: :none
+
+  defp finish(result, %{pid: pid, ref: ref} = side, {:wait, wait_ms}) do
+    monitor = Process.monitor(pid)
+
+    receive do
+      {:request_owner_superseded, ^ref, answer} ->
+        Process.demonitor(monitor, [:flush])
+        release(result)
+        answer
+
+      {:DOWN, ^monitor, :process, _pid, _reason} ->
+        flush(ref)
+        result
+    after
+      wait_ms ->
+        Process.demonitor(monitor, [:flush])
+        finish(result, side, :none)
+    end
+  end
+
+  defp finish(result, %{pid: pid, ref: ref}, :none) do
+    Process.exit(pid, :shutdown)
+    flush(ref)
+    result
+  end
+
+  defp flush(ref) do
+    receive do
+      {:request_owner_superseded, ^ref, answer} ->
+        release(answer)
+        flush(ref)
+
+      {:side_request_sent, ^ref, _channel} ->
+        flush(ref)
+    after
+      0 -> :ok
     end
   end
 
@@ -111,6 +185,8 @@ defmodule Lasso.RPC.SideRequest do
           after_ms ->
             # Opening the next route's channel can wait on a connect, so it happens here.
             with {:ok, target} <- next_upstream(rest, instance_id) do
+              send(owner, {:side_request_sent, ref, {target.instance_id, target.transport}})
+
               opts = %{
                 opts
                 | provider_override: target.provider_id,
@@ -125,7 +201,7 @@ defmodule Lasso.RPC.SideRequest do
         end
       end)
 
-    {pid, ref}
+    %{pid: pid, ref: ref, deadline_us: deadline_us, sent: nil}
   end
 
   defp hand_over({:ok, _response, _ctx} = answer, owner, owner_ref, ref) do
