@@ -53,11 +53,17 @@ defmodule Lasso.ReadStepBackTest do
     assert asked() == [4, 3]
   end
 
-  test "a read every route hangs on moves no route back", ctx do
-    publish(ctx, [%{"eth_getBalance" => @hang}, %{"eth_getBalance" => @hang}])
+  test "a read too heavy for every route moves no route back", ctx do
+    too_heavy = {:error, -32_000, "execution timeout"}
 
-    for _ <- 1..3, do: assert(%{"error" => _} = read())
-    assert asked() == [3, 3]
+    publish(ctx, [
+      %{"eth_getBalance" => {[{:hold, :hang}, {:hold, :hang}], {:answer, "0x10"}}},
+      %{"eth_getBalance" => {[too_heavy, too_heavy], {:answer, "0x10"}}}
+    ])
+
+    for _ <- 1..2, do: assert(%{"error" => _} = read())
+    assert %{"result" => "0x10"} = read()
+    assert asked() == [3, 2]
   end
 
   defp read(method \\ "eth_getBalance") do
