@@ -10,6 +10,7 @@ defmodule LassoCore.Head do
 
   @future_tolerance_ms 15_000
   @default_block_time_ms 12_000
+  @slot_run 3
 
   @type height :: {:some, non_neg_integer()} | :none
   @type reason ::
@@ -225,6 +226,51 @@ defmodule LassoCore.Head do
     do: now - installed > window
 
   defp expired?(_epoch, _now, _window), do: false
+
+  @doc """
+  The slot run a head accepted at `now_ms` with timestamp `timestamp_ms` carries from the floor
+  it replaces, as `{spacing_ms, run, lead_ms}`. One block at the floor's spacing extends the run,
+  one block at another spacing starts a run, several blocks at exactly that spacing each keep
+  it, and anything else clears it. `lead_ms` is the most any head in the run arrived before its
+  own timestamp by the host clock.
+  """
+  @spec slot_run(term(), non_neg_integer(), integer(), integer()) ::
+          {integer(), non_neg_integer(), non_neg_integer()}
+  def slot_run({floor, floor_ms, {spacing, run, lead}}, height, timestamp_ms, now_ms)
+      when is_integer(floor) and is_integer(floor_ms) do
+    gap = timestamp_ms - floor_ms
+    lead = max(lead, timestamp_ms - now_ms)
+
+    cond do
+      height == floor + 1 and gap == spacing -> {spacing, run + 1, lead}
+      height == floor + 1 -> {gap, 1, max(0, timestamp_ms - now_ms)}
+      height > floor + 1 and gap == (height - floor) * spacing -> {spacing, run, lead}
+      true -> {0, 0, 0}
+    end
+  end
+
+  def slot_run(_floor, _height, _timestamp_ms, _now_ms), do: {0, 0, 0}
+
+  @doc """
+  The age of the accepted head when it may answer a block number with no provider call: its
+  last three single-block steps share one spacing of a second or more, at least two
+  voters of a qualified, fresh majority reported its exact header, it is not below that
+  majority's reference, and the clock is past its timestamp and before its next slot less a
+  margin (250 ms, or 1 s for 12 s slots) and the run's lead.
+  """
+  @spec hold(integer(), {non_neg_integer(), integer(), term()}, non_neg_integer(), height()) ::
+          height()
+  def hold(now_ms, {height, timestamp_ms, {spacing, run, lead}}, voters, {:some, reference})
+      when run >= @slot_run and spacing >= 1_000 and voters >= 2 and height >= reference and
+             timestamp_ms <= now_ms do
+    margin = if spacing >= 12_000, do: 1_000, else: 250
+
+    if now_ms < timestamp_ms + spacing - margin - lead,
+      do: {:some, now_ms - timestamp_ms},
+      else: :none
+  end
+
+  def hold(_now_ms, _head, _voters, _reference), do: :none
 
   @doc "How old an accepted head is, and zero for one stamped ahead of the clock."
   @spec age_ms(integer(), non_neg_integer()) :: non_neg_integer()

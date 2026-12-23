@@ -236,6 +236,7 @@ defmodule Lasso.RPC.RequestPipeline do
          {:prepared, :ok, _} <- {:prepared, caller_and_deadline(ctx, guard), ctx},
          :ok <- validate_capture(ctx),
          {:continue, ctx} <- Admission.choose(ctx, guard),
+         {:continue, ctx} <- HeadPolicy.hold(ctx),
          {:admitted, :ok, _} <- {:admitted, caller_and_deadline(ctx, guard), ctx} do
       {:continue, %{walk | ctx: ctx}}
     else

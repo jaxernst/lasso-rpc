@@ -12,6 +12,7 @@ defmodule Lasso.RPC.HeadPolicy do
   """
 
   alias Lasso.BlockPublication.Admission
+  alias Lasso.BlockSync.Registry
   alias Lasso.Config.ConfigStore
   alias Lasso.JSONRPC.{Error, Quantity}
   alias Lasso.Observations.HeadSnapshot
@@ -239,6 +240,68 @@ defmodule Lasso.RPC.HeadPolicy do
     {:ok, result, %{ctx | head_policy: %{policy | evidence: evidence, last_error: nil}}}
   end
 
+  @doc "Answers a block number from the accepted head when `LassoCore.Head.hold/4` allows it."
+  @spec hold(RequestContext.t()) ::
+          {:continue, RequestContext.t()} | {:ok, Success.t(), RequestContext.t()}
+  def hold(
+        %{
+          method: "eth_blockNumber",
+          opts: %{provider_override: nil, captured_channel: nil},
+          head_policy: %{mode: "local", floor: %{height: height, hash: hash, epoch: epoch}}
+        } = ctx
+      )
+      when is_integer(height) do
+    now = System.system_time(:millisecond)
+    reference = qualified_reference(ctx.opts.profile, ctx.chain_id)
+    head = {height, epoch[:block_timestamp_ms], epoch[:slot_run]}
+    voters = voters(ctx.chain_id, reference, head, hash)
+
+    case Head.hold(now, head, voters, reference_height(reference, now)) do
+      {:some, age} ->
+        number = Quantity.encode(height)
+        id = ctx.rpc_request["id"]
+        bytes = Jason.encode!(%{"jsonrpc" => "2.0", "id" => id, "result" => number})
+
+        evidence = %{
+          policy: "local",
+          scope: "profile_chain_instance",
+          source: "lasso_head",
+          instance: Lasso.Cluster.Topology.self_node_id(),
+          block_number: number,
+          block_hash: hash,
+          block_age_ms: age,
+          voters: voters
+        }
+
+        policy = %{ctx.head_policy | evidence: evidence}
+        {:ok, %Success{id: id, jsonrpc: "2.0", raw_bytes: bytes}, %{ctx | head_policy: policy}}
+
+      :none ->
+        {:continue, ctx}
+    end
+  end
+
+  def hold(ctx), do: {:continue, ctx}
+
+  defp voters(chain_id, reference, {height, timestamp_ms, _run}, hash) do
+    length(
+      for instance <- (reference && reference.supporting_instances) || [],
+          transport <- [:http, :ws],
+          {:ok, %{height: ^height, block_hash: seen, block_timestamp: seconds} = observation} <-
+            [Registry.get_observation(chain_id, instance, transport)],
+          is_binary(seen) and is_integer(seconds) and seconds * 1_000 == timestamp_ms and
+            String.downcase(seen) == hash,
+          uniq: true,
+          do: Map.get(observation.attributes, :head_voter_identity, instance)
+    )
+  end
+
+  defp reference_height(%HeadSnapshot{reference_height: height, valid_through_ms: through}, now)
+       when is_integer(height) and now <= through,
+       do: {:some, height}
+
+  defp reference_height(_reference, _now), do: :none
+
   @spec metadata(RequestContext.t()) :: map() | nil
   def metadata(%{head_policy: %{evidence: evidence}}), do: evidence
   def metadata(_), do: nil
@@ -300,7 +363,8 @@ defmodule Lasso.RPC.HeadPolicy do
         source: source,
         revision: make_ref(),
         block_timestamp_ms: timestamp,
-        installed_at_ms: now
+        installed_at_ms: now,
+        slot_run: Head.slot_run(previous(policy.floor), height, timestamp, now)
       }
 
       case action do
@@ -313,6 +377,9 @@ defmodule Lasso.RPC.HeadPolicy do
   rescue
     ArgumentError -> {:error, :floor_unavailable}
   end
+
+  defp previous(%{height: height, epoch: epoch}),
+    do: {height, epoch[:block_timestamp_ms], epoch[:slot_run] || {0, 0, 0}}
 
   defp reseat(%{key: key, floor: floor}, height, hash, epoch) do
     old = {key, floor.height, floor.hash, floor.epoch}
@@ -420,13 +487,14 @@ defmodule Lasso.RPC.HeadPolicy do
        )
        when is_nil(height) or published > height do
     epoch = Map.merge(epoch, %{block_timestamp_ms: block["timestamp_ms"], installed_at_ms: now})
+
     {key, published, String.downcase(hash), epoch}
   end
 
   defp restored_floor(key, {height, hash}, epoch, _publication, _now),
     do: {key, height, hash, epoch}
 
-  defp fresh_epoch, do: %{fence: make_ref(), source: nil, revision: make_ref()}
+  defp fresh_epoch, do: %{fence: make_ref(), source: nil, revision: make_ref(), slot_run: nil}
 
   defp generation do
     :ets.lookup_element(@table, :generation, 2)
