@@ -58,14 +58,15 @@ defmodule Lasso.BlockPublication.Postgres do
           {:ok, map() | nil} | {:error, term()}
   def configure(key, "global", block_time_ms) do
     config = Application.get_env(:lasso, :block_publication, [])
-    members = Keyword.get(config, :members, [])
+    members = config |> Keyword.get(:members, []) |> Enum.uniq()
 
     if members == [] do
       {:error, :global_publication_unconfigured}
     else
       max_age_ms = Lasso.BlockPublication.Runtime.max_age(block_time_ms)
 
-      with {:ok, _} <- ensure(key, members, max_age_ms),
+      with {:ok, _} <- adopt_roster(key, members),
+           {:ok, _} <- ensure(key, members, max_age_ms),
            {:ok, state} <- command(key, {:max_age, max_age_ms}) do
         case state["phase"] do
           phase when phase in ["disabled", "disabling"] -> command(key, :enable)
@@ -78,6 +79,22 @@ defmodule Lasso.BlockPublication.Postgres do
   def configure(key, _mode, _block_time_ms) do
     if get(key), do: command(key, :disable), else: {:ok, nil}
   end
+
+  # Re-enabling a disabled scope is the one place it takes the configured roster.
+  defp adopt_roster(key, members) do
+    case get(key) do
+      %{"phase" => "disabled", "members" => current} ->
+        if same_members?(current, members),
+          do: {:ok, nil},
+          else: command(key, {:set_members, members})
+
+      _absent_or_enabled ->
+        {:ok, nil}
+    end
+  end
+
+  defp same_members?(current, members),
+    do: Enum.sort(Map.keys(current)) == members |> Enum.uniq() |> Enum.sort()
 
   @spec disable_profile(String.t()) :: {:ok, :ok} | {:error, term()}
   def disable_profile(profile) do
@@ -150,8 +167,6 @@ defmodule Lasso.BlockPublication.Postgres do
   defp ensure_scope(profile, chain_id, key, members, max_age_ms) do
     safely(fn ->
       repo().transaction(fn ->
-        repo().query!("SET LOCAL lock_timeout = '1000ms'")
-
         repo().insert!(
           %__MODULE__{
             profile: profile,
@@ -161,24 +176,12 @@ defmodule Lasso.BlockPublication.Postgres do
           on_conflict: :nothing
         )
 
-        row = repo().one!(from(p in query(key), lock: "FOR UPDATE"))
+        row = repo().one!(query(key))
 
-        cond do
-          Enum.sort(Map.keys(row.state["members"])) == Enum.sort(members) ->
-            row.state
+        if not same_members?(row.state["members"], members),
+          do: repo().rollback(:membership_mismatch)
 
-          row.state["phase"] == "disabled" ->
-            {:ok, state} = Publication.apply(row.state, {:set_members, members})
-
-            row
-            |> Ecto.Changeset.change(state: state, revision: state["revision"])
-            |> repo().update!()
-
-            state
-
-          true ->
-            repo().rollback(:membership_mismatch)
-        end
+        row.state
       end)
     end)
   end
