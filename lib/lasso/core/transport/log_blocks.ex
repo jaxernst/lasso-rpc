@@ -97,6 +97,56 @@ defmodule Lasso.Core.Transport.LogBlocks do
   def finish(:unreadable), do: :unreadable
   def finish({closed, open}), do: :lists.reverse(close(closed, open))
 
+  @doc """
+  The rows of a raw `eth_getLogs` reply that fall in the named blocks, by block number, in
+  arrival order. One pass reads the reply and drops every other row as soon as it is read, so
+  only rows in those blocks are ever kept. A row that repeats a key or spells a log field in
+  another case makes its block `:unreadable`, since clients read it differently; a row whose
+  `blockNumber` cannot be read makes the whole reply `:unreadable`, since its block is unknown.
+  """
+  @spec rows(iodata(), [non_neg_integer()]) ::
+          %{optional(non_neg_integer()) => [map()] | :unreadable} | :unreadable
+  def rows(raw, numbers) do
+    named = :maps.from_list(:lists.map(&{&1, true}, numbers))
+    decoders = %{array_push: &named_row(&1, &2, named), object_finish: &object/2}
+
+    case :json.decode(IO.iodata_to_binary(raw), :ok, decoders) do
+      {%{"result" => result}, :ok, _rest} when is_list(result) -> by_block(result)
+      _other -> :unreadable
+    end
+  rescue
+    _undecodable -> :unreadable
+  end
+
+  defp object(pairs, outer) do
+    object = :maps.from_list(pairs)
+    spelled? = :lists.all(&(LassoCore.LogFilter.alias_of(&1) == nil), :maps.keys(object))
+    readable? = map_size(object) == length(pairs) and spelled?
+    {if(readable?, do: object, else: Map.put(object, :unreadable, true)), outer}
+  end
+
+  defp named_row(%{} = row, acc, named) do
+    case quantity(Map.get(row, "blockNumber")) do
+      :error -> [:unreadable | acc]
+      number when is_map_key(named, number) -> [{number, row} | acc]
+      _other -> acc
+    end
+  end
+
+  defp named_row(value, acc, _named), do: [value | acc]
+
+  defp by_block(result) do
+    if :lists.all(&match?({_number, _row}, &1), result) do
+      result
+      |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+      |> Map.new(fn {number, rows} ->
+        {number, if(Enum.any?(rows, &is_map_key(&1, :unreadable)), do: :unreadable, else: rows)}
+      end)
+    else
+      :unreadable
+    end
+  end
+
   defp close(closed, nil), do: closed
 
   defp close(closed, {number, hash, timestamp, count, context}) do

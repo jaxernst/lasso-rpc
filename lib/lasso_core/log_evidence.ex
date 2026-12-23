@@ -153,13 +153,19 @@ defmodule LassoCore.LogEvidence do
     do: :lists.all(fn selector -> Map.has_key?(evidence, selector) end, selectors)
 
   @doc "The verdict on decoded `rows` for the covered `selectors`, given the evidence for each."
-  @spec judge([selector()], %{optional(selector()) => evidence()}, map(), term()) :: verdict()
-  def judge(selectors, evidence, filter, rows) do
+  @spec judge(
+          [selector()],
+          %{optional(selector()) => evidence()},
+          map(),
+          term(),
+          :request | :proven
+        ) :: verdict()
+  def judge(selectors, evidence, filter, rows, scope \\ :request) do
     case blocks(selectors, evidence, []) do
       {:ok, blocks} ->
         {committed, reason} = committed(rows, evidence)
 
-        case verdict(LogProof.compare(blocks, filter, committed)) do
+        case verdict(LogProof.compare(blocks, filter, committed, scope)) do
           :matched when reason != nil -> {:unverified, reason}
           verdict -> verdict
         end
@@ -168,6 +174,50 @@ defmodule LassoCore.LogEvidence do
         unverified
     end
   end
+
+  @doc """
+  One side's verdict on one block named inside a wide answer, given the block's evidence under
+  `selector` and the side's rows in that block, or `:unreadable`. The answer's block bounds
+  count as met. A contradiction stands on the receipts alone only when every one of the side's
+  rows names the evidence's hash; a side with no rows there, or rows naming another hash, is
+  `:confirm`: contradicted only once a header read now by number, from a source other than the
+  evidence's, names that hash. Late, missing or unreadable evidence, rows past the receipts or
+  proven only by a bloom, and transaction hashes the receipts disagree with are `:unproven`.
+  """
+  @spec proven(selector(), evidence() | nil, map(), [map()] | :unreadable) ::
+          :matched | :contradicted | :confirm | :unproven
+  def proven(_selector, _evidence, _filter, :unreadable), do: :unproven
+
+  def proven(selector, evidence, filter, rows) do
+    hash = evidence_hash(evidence)
+
+    case judge([selector], %{selector => evidence}, filter, rows, :proven) do
+      :matched ->
+        :matched
+
+      {:contradicted, _reason} ->
+        if hash != nil and named_hash(rows) == hash, do: :contradicted, else: :confirm
+
+      {:unverified, :different_block} ->
+        :confirm
+
+      _unproven ->
+        :unproven
+    end
+  end
+
+  @doc "The block hash every one of these rows names, or `nil`."
+  @spec named_hash([map()]) :: <<_::256>> | nil
+  def named_hash([row | rest]) do
+    with {:ok, hash} <- row_hash(row),
+         true <- :lists.all(fn other -> row_hash(other) == {:ok, hash} end, rest) do
+      hash
+    else
+      _other -> nil
+    end
+  end
+
+  def named_hash(_rows), do: nil
 
   @doc """
   The numbered blocks, with their evidence's hash, whose hash a header read now must report

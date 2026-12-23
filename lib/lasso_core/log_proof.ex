@@ -199,14 +199,15 @@ defmodule LassoCore.LogProof do
 
   @doc """
   The verdict on an `eth_getLogs` answer's decoded rows under its filter, given bound blocks
-  that cover every block the filter selects.
+  that cover every block the filter selects. With `:proven`, the rows are those of the given
+  blocks only, one per height: the filter's block bounds count as met, and its address and
+  topics still select.
   """
-  @spec compare([block()], term(), term()) :: verdict()
-  def compare(blocks, criteria, rows) do
+  @spec compare([block()], term(), term(), :request | :proven) :: verdict()
+  def compare(blocks, criteria, rows, scope \\ :request) do
     with {:ok, filter} <- read_filter(criteria),
          {:ok, addresses, topics} <- selection(filter),
-         {:ok, span} <- block_span(filter),
-         {:ok, covered} <- cover(blocks, span) do
+         {:ok, span, covered} <- covered(scope, filter, blocks) do
       hashes = hashes(covered)
 
       case {read_rows(rows, []), other_block(rows, hashes, span)} do
@@ -630,6 +631,17 @@ defmodule LassoCore.LogProof do
 
   # Coverage
 
+  defp covered(:proven, _filter, blocks) do
+    numbers = :lists.foldl(fn %{number: n}, acc -> Map.put(acc, n, true) end, %{}, blocks)
+    {:ok, {:numbers, numbers}, blocks}
+  end
+
+  defp covered(:request, filter, blocks) do
+    with {:ok, span} <- block_span(filter),
+         {:ok, covered} <- cover(blocks, span),
+         do: {:ok, span, covered}
+  end
+
   defp cover(blocks, {:hash, hash}) do
     case :lists.search(fn block -> match?(%{hash: ^hash}, block) end, blocks) do
       {:value, block} -> {:ok, [block]}
@@ -770,6 +782,7 @@ defmodule LassoCore.LogProof do
   # A request that names its block admits no other, so such a row is an extra, not a fork.
   defp within?({:hash, _hash}, _number), do: false
   defp within?({:range, from, to}, number), do: number >= from and number <= to
+  defp within?({:numbers, numbers}, number), do: Map.has_key?(numbers, number)
 
   defp tally(expected, answer, blocks) do
     wanted =

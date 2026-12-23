@@ -1,0 +1,159 @@
+defmodule LassoCore.LogEvidenceBlocksTest do
+  @moduledoc """
+  Vectors for one block proven inside a wide `eth_getLogs` answer: each fixture block's rows
+  sit among rows of other blocks in one raw reply, `Lasso.Core.Transport.LogBlocks.rows/2`
+  keeps that block's rows, and `LassoCore.LogEvidence.proven/4` judges them.
+  """
+  use ExUnit.Case, async: true
+
+  alias Lasso.Core.Transport.LogBlocks
+  alias Lasso.RPC.LogProof, as: Shell
+  alias LassoCore.LogEvidence
+
+  @fixtures ~w(arbitrum_535535424 arbitrum_535543687 base_73583067 ethereum_26683123)
+  @fork "0x" <> String.duplicate("03", 32)
+
+  for name <- @fixtures do
+    @external_resource Path.expand("log_proof/#{name}.json.gz", __DIR__)
+  end
+
+  setup_all do
+    blocks =
+      for name <- @fixtures, into: %{} do
+        fixture = load(Path.expand("log_proof/#{name}.json.gz", __DIR__))
+        {:verified, block} = Shell.verify_block(fixture["header"], fixture["receipts"])
+        address = hd(fixture["logs"])["address"]
+        logs = Enum.filter(fixture["logs"], &(&1["address"] == address))
+
+        filter = %{
+          "address" => address,
+          "fromBlock" => hex(block.number - 40),
+          "toBlock" => hex(block.number + 40)
+        }
+
+        {name, %{block: block, logs: logs, all: fixture["logs"], filter: filter}}
+      end
+
+    %{blocks: blocks}
+  end
+
+  for name <- @fixtures do
+    describe name do
+      setup %{blocks: blocks}, do: Map.fetch!(blocks, unquote(name))
+
+      test "an honest block among other blocks' rows matches", ctx do
+        assert verdict(ctx, ctx.logs) == :matched
+      end
+
+      test "one log missing, altered or added contradicts", ctx do
+        [first | rest] = ctx.logs
+        altered = Map.put(first, "data", "0x" <> String.duplicate("ab", 32))
+        extra = Map.put(first, "logIndex", hex(10_000))
+
+        assert verdict(ctx, rest) == :contradicted
+        assert verdict(ctx, [altered | rest]) == :contradicted
+        assert verdict(ctx, ctx.logs ++ [extra]) == :contradicted
+      end
+
+      test "a whole block left out, or rows of another block there, waits on a header", ctx do
+        assert verdict(ctx, []) == :confirm
+        assert verdict(ctx, Enum.map(ctx.logs, &Map.put(&1, "blockHash", @fork))) == :confirm
+      end
+
+      test "a row past the last receipt, or late evidence, is unproven", ctx do
+        beyond =
+          ctx.logs
+          |> hd()
+          |> Map.merge(%{"transactionIndex" => hex(ctx.block.receipts), "logIndex" => hex(9_999)})
+
+        assert verdict(ctx, ctx.logs ++ [beyond]) == :unproven
+        assert verdict(ctx, ctx.logs, nil) == :unproven
+      end
+
+      test "a repeated or re-cased key makes the block unproven", ctx do
+        [first | rest] = ctx.logs
+
+        repeated =
+          String.replace(encode(first), ~s("data":), ~s("data":"0x","data":), global: false)
+
+        recased = String.replace(encode(first), ~s("data":), ~s("Data":), global: false)
+
+        for raw_row <- [repeated, recased] do
+          raw = reply([raw_row | Enum.map(rest, &encode/1)])
+          assert %{} = rows = LogBlocks.rows(raw, [ctx.block.number])
+          assert rows[ctx.block.number] == :unreadable
+        end
+      end
+    end
+  end
+
+  test "a row whose block number cannot be read leaves the whole side unreadable", ctx do
+    %{block: block, logs: logs} = ctx.blocks["base_73583067"]
+    raw = reply(Enum.map([Map.put(hd(logs), "blockNumber", "0x") | logs], &encode/1))
+    assert LogBlocks.rows(raw, [block.number]) == :unreadable
+    assert LogBlocks.rows(~s({"jsonrpc":"2.0","id":1,"error":{}}), [block.number]) == :unreadable
+  end
+
+  test "both readings of a log short of trailing null topic positions match", ctx do
+    %{block: block, all: all} = ctx.blocks["ethereum_26683123"]
+    short = Enum.find(all, &(length(&1["topics"]) == 3))
+    [topic | _] = short["topics"]
+    address = short["address"]
+
+    filter = %{
+      "address" => address,
+      "topics" => [topic, nil, nil, nil],
+      "fromBlock" => hex(block.number - 40),
+      "toBlock" => hex(block.number + 40)
+    }
+
+    selected = Enum.filter(all, &(&1["address"] == address and hd(&1["topics"]) == topic))
+    left_out = Enum.filter(selected, &(length(&1["topics"]) == 4))
+    ctx = %{block: block, filter: filter}
+
+    assert verdict(ctx, selected) == :matched
+    assert verdict(ctx, left_out) == :matched
+  end
+
+  test "rows of unnamed blocks are dropped as the reply is read", ctx do
+    %{block: block, logs: logs} = ctx.blocks["arbitrum_535543687"]
+    raw = wide(block, logs)
+    assert %{} = rows = LogBlocks.rows(raw, [block.number])
+    assert Map.keys(rows) == [block.number]
+    assert rows[block.number] == logs
+    assert LogBlocks.rows(raw, [block.number + 1]) |> Map.keys() == [block.number + 1]
+  end
+
+  defp verdict(ctx, rows, evidence \\ :proof) do
+    evidence = if evidence == :proof, do: {:verified, ctx.block}, else: evidence
+    %{} = by_block = LogBlocks.rows(wide(ctx.block, rows), [ctx.block.number])
+    in_block = Map.get(by_block, ctx.block.number, [])
+    LogEvidence.proven({:hash, ctx.block.hash}, evidence, ctx.filter, in_block)
+  end
+
+  # The block's rows between rows of the blocks around it, which name other hashes.
+  defp wide(block, rows) do
+    filler = fn number ->
+      %{
+        "address" => "0x" <> String.duplicate("11", 20),
+        "topics" => ["0x" <> String.duplicate("22", 32)],
+        "data" => "0x",
+        "blockNumber" => hex(number),
+        "blockHash" => "0x" <> String.duplicate(Integer.to_string(rem(number, 10)), 64),
+        "transactionHash" => "0x" <> String.duplicate("44", 32),
+        "transactionIndex" => "0x0",
+        "logIndex" => "0x0",
+        "removed" => false
+      }
+    end
+
+    before = Enum.map((block.number - 3)..(block.number - 1)//1, filler)
+    later = Enum.map((block.number + 1)..(block.number + 3)//1, filler)
+    reply(Enum.map(before ++ rows ++ later, &encode/1))
+  end
+
+  defp reply(rows), do: ~s({"jsonrpc":"2.0","id":1,"result":[) <> Enum.join(rows, ",") <> "]}"
+  defp encode(row), do: Jason.encode!(row)
+  defp load(path), do: path |> File.read!() |> :zlib.gunzip() |> Jason.decode!()
+  defp hex(n), do: "0x" <> String.downcase(Integer.to_string(n, 16))
+end
