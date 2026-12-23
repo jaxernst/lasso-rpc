@@ -40,17 +40,21 @@ defmodule Lasso.Harness.FarAheadHeadTest do
     end)
   end
 
+  # A rejection stops only the switcher's HTTP route, so the reads measured here ask for HTTP;
+  # the switcher's WebSocket route keeps serving, as an identity rejection leaves it.
   test "a newHeads head far ahead asks for the check too" do
     world(2, %{}, [ws: true], fn tenant, [switcher, _peer] ->
+      probes = count(switcher, "eth_chainId")
       Fleet.script(switcher, "eth_chainId", [], {:answer, @other_chain})
       Fleet.script(switcher, "eth_getBalance", [], {:answer, @wrong})
       started = now()
       Fleet.notify(subscription!(switcher), head(@taller))
-      wrong_ms = last_match_ms(started, fn -> balance(tenant) == @wrong end)
-      report("newHeads: wrong balances", wrong_ms)
+      wrong_ms = last_match_ms(started, fn -> balance(tenant, "http") == @wrong end)
+      report("newHeads: wrong balances over HTTP", wrong_ms)
 
       assert wrong_ms < 10_000
-      assert balance(tenant) == "0x2"
+      assert count(switcher, "eth_chainId") > probes
+      assert balance(tenant, "http") == "0x2"
     end)
   end
 
@@ -249,6 +253,13 @@ defmodule Lasso.Harness.FarAheadHeadTest do
     Fleet.script(fleet, "eth_chainId", [], {:answer, @other_chain})
     Fleet.script(fleet, "eth_getBalance", [], {:answer, @wrong})
     Fleet.script(fleet, "eth_blockNumber", [], {:answer, hex(@taller)})
+
+    Fleet.script(
+      fleet,
+      "eth_getBlockByNumber",
+      [],
+      {:respond, fn _ -> {:answer, block(@taller)} end}
+    )
   end
 
   # Reads every 100 ms through the window and returns how long after `started` the last read
@@ -318,21 +329,25 @@ defmodule Lasso.Harness.FarAheadHeadTest do
 
   defp head(height), do: %{"number" => hex(height), "timestamp" => Fleet.block_timestamp()}
 
+  defp block(height),
+    do: Map.put(head(height), "hash", "0x" <> String.duplicate("b", 64))
+
   defp count(fleet, method),
     do: Enum.count(Fleet.drain(fleet), &(&1.request["method"] == method))
 
-  defp balance(tenant) do
+  defp balance(tenant, transport \\ nil) do
     address = "0x" <> String.duplicate("11", 20)
-    result(tenant, "eth_getBalance", [address, "latest"])
+    result(tenant, "eth_getBalance", [address, "latest"], transport)
   end
 
   defp block_number(tenant), do: result(tenant, "eth_blockNumber", [])
 
-  defp result(tenant, method, params) do
-    body = Rpc.call(%{rpc_url: tenant.rpc_url}, method, params).body
+  defp result(tenant, method, params, transport \\ nil) do
+    query = if transport, do: "?transport=" <> transport, else: ""
+    body = Rpc.call(%{rpc_url: tenant.rpc_url <> query}, method, params).body
     body["result"] || body["error"]["message"]
   end
 
-  defp hex(height), do: "0x" <> Integer.to_string(height, 16)
+  defp hex(height), do: "0x" <> String.downcase(Integer.to_string(height, 16))
   defp now, do: System.monotonic_time(:millisecond)
 end
