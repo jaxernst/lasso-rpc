@@ -223,7 +223,7 @@ defmodule Lasso.AllOpenRecoveryTest do
     assert served_by_a - started < 3_500
   end
 
-  test "a short-budget half-open timeout costs one cooldown, then stays neutral", ctx do
+  test "each short-budget half-open timeout costs one cooldown, then they stay neutral", ctx do
     put_method_timeout("web3_clientVersion", 150)
     id = "recovery-#{ctx.chain}-a"
     assert %{"result" => "a"} = rpc(ctx.chain, "net_version", id)
@@ -241,23 +241,30 @@ defmodule Lasso.AllOpenRecoveryTest do
            end)
 
     # The provider recovers but answers in 400 ms: too slow for a 150 ms budget, in time for
-    # a 1 s one. The first caller after the cooldown has the short budget and takes the trial.
+    # a 1 s one. The short budget is a per-method timeout on a provider-pinned route, standing
+    # in for the leftover budget a request has after trying closed peers; both end the attempt
+    # at its deadline. Two short-budget callers in a row take the half-open trial, and each
+    # timeout reopens the circuit for one more flat cooldown.
     set_modes(ctx, a: {:slow, 400})
     assert_receive {:circuit, :proactive_recovery, _}, 1_500
-    assert timeout?(rpc(ctx.chain, "web3_clientVersion", id))
 
-    assert_receive {:circuit, :open,
-                    %{
-                      from_state: :half_open,
-                      reason: :reopen_due_to_failure,
-                      error_category: :timeout
-                    }},
-                   1_000
+    for _ <- 1..2 do
+      assert timeout?(rpc(ctx.chain, "web3_clientVersion", id))
 
-    # That costs one more cooldown, and the next success from any caller closes the circuit.
-    reopened_at = now()
-    assert_receive {:circuit, :proactive_recovery, _}, 1_500
-    assert now() - reopened_at <= 1_050 + 100
+      assert_receive {:circuit, :open,
+                      %{
+                        from_state: :half_open,
+                        reason: :reopen_due_to_failure,
+                        error_category: :timeout
+                      }},
+                     1_000
+
+      reopened_at = now()
+      assert_receive {:circuit, :proactive_recovery, _}, 1_500
+      assert now() - reopened_at <= 1_300
+    end
+
+    # The next success from any caller closes the circuit.
     assert %{"result" => "a"} = rpc(ctx.chain, "net_version", id)
     assert_receive {:circuit, :close, %{from_state: :half_open, reason: :recovered}}, 1_000
 
