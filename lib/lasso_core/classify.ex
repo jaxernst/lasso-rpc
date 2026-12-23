@@ -165,6 +165,12 @@ defmodule LassoCore.Classify do
     "chain is not available on free plan"
   ]
 
+  # JSON-RPC code 429 carries HTTP 429 in the error envelope.
+  @too_many_requests 429
+
+  # Matched only as the whole message: the same words also end block-range and gas-limit wording.
+  @request_limit_reached "request limit reached"
+
   # Patterns indicating transient/retriable server errors
   # These are provider-specific errors that should trigger failover
   @transient_error_patterns [
@@ -396,6 +402,8 @@ defmodule LassoCore.Classify do
     classify_by_code(code)
   end
 
+  defp categorize_evidence(@too_many_requests, _message), do: :rate_limit
+
   defp categorize_evidence(code, message) when is_binary(message) do
     message
     |> bounded_message()
@@ -480,6 +488,14 @@ defmodule LassoCore.Classify do
   defp do_categorize(code, _message)
        when code in @definitive_error_codes,
        do: {classify_by_code(code), :definitive_code, :unknown}
+
+  defp do_categorize(@too_many_requests, message) when is_binary(message) do
+    {message, _complete?} = claim_message(message)
+
+    if definitive_rate_limit_message?(message),
+      do: {:rate_limit, :definitive_capacity_message, :unknown},
+      else: {:rate_limit, :code_based, :unknown}
+  end
 
   defp do_categorize(code, message) when is_binary(message) do
     {message, complete?} = claim_message(message)
@@ -853,7 +869,8 @@ defmodule LassoCore.Classify do
         {:invalid_params, :unknown}
 
       # Provider capacity signals
-      contains_any?(message_lower, @rate_limit_patterns) ->
+      message_lower == @request_limit_reached or
+          contains_any?(message_lower, @rate_limit_patterns) ->
         {:rate_limit, :unknown}
 
       contains_any?(message_lower, ["unsupported subscription", "timeout on the free tier"]) ->
