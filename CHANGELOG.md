@@ -38,6 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Six more shipped endpoints declare the `eth_getLogs` range their own errors state: PublicNode on Base (50,000 blocks, up from 42,496), Tenderly on Optimism (9,000) and Unichain (18,000), QuickNode on World Chain (10,000), thirdweb on Arbitrum (1,000) and Base's own Sepolia endpoint (200). The private-sends example declares how far back PublicNode serves logs.
 - `arbitrum_blast` in the shipped public profile declares the 10-block `eth_getLogs` range its own error states, so Lasso no longer sends it wider reads that it refuses.
 
+### Removed
+
+- `ethereum_llamarpc`, `robinhood_globalstake` and `arbitrum_tenderly` are no longer in the shipped public profile, because they no longer serve keyless requests. On Arbitrum, a recent `eth_getLogs` range over 3,000 blocks now gets `log_range_too_large` with the largest range Lasso can serve, without an upstream call, instead of reaching an endpoint that refuses it.
+
 ## [0.15.1] - 2026-12-23
 
 ### Fixed

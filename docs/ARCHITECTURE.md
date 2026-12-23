@@ -180,9 +180,9 @@ chains:
     monitoring:
       probe_interval_ms: 12000
     providers:
-      - id: "ethereum_llamarpc"
-        url: "https://eth.llamarpc.com"
-        ws_url: "wss://eth.llamarpc.com"
+      - id: "ethereum_drpc"
+        url: "https://eth.drpc.org"
+        ws_url: "wss://eth.drpc.org"
 ```
 
 See `config/profiles/public.yml` for complete configuration reference.
@@ -1757,7 +1757,7 @@ X-Lasso-Meta: eyJ2ZXJzaW9u... (base64url JSON)
   "lasso_meta": {
     "request_id": "uuid",
     "strategy": "fastest",
-    "selected_provider": { "id": "ethereum_llamarpc" }
+    "selected_provider": { "id": "ethereum_drpc" }
   }
 }
 ```
