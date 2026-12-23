@@ -63,6 +63,12 @@ defmodule Lasso.Integration.LogEvidenceTest do
       evidence(conn, request, block, part)
     end
 
+    defp evidence(conn, request, {:then, served, first, later}, part) do
+      block = if :counters.get(served, 1) == 0, do: first, else: later
+      :counters.add(served, 1, 1)
+      evidence(conn, request, block, part)
+    end
+
     defp evidence(conn, request, :error, _part),
       do:
         send_resp(
@@ -294,39 +300,145 @@ defmodule Lasso.Integration.LogEvidenceTest do
            }
   end
 
-  test "one evidence source on another fork is outvoted, and later answers verify", %{
+  test "a liar first gives way to an honest answer verified on the original evidence", %{
     chain: chain
   } do
+    no_logs = %{capabilities: %{unsupported_methods: ["eth_getLogs"]}}
+
     add_upstreams(chain, [
-      {"a", [], block()},
-      {"x", [], invented(:absent_log)},
+      {"l", forged_rows(), invented(:absent_log)},
+      {"a", [], block(), no_logs},
       {"b", [], block()}
     ])
 
     path = "/rpc/priority/#{chain}?include_meta=body"
     response = get_logs(chain, %{"address" => @absent}, path)
     assert response["result"] == []
-    assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+    assert response["lasso_meta"]["log_check"]["completeness"] == "verified"
     assert_verdict({:unverified, :sources_disagree}, :independent)
-    assert_verdict({:contradicted, :missing}, :same_source)
-    assert_verdict({:unverified, :sources_disagree}, :independent)
+    assert_verdict(:matched, :independent)
 
-    assert calls() == %{
-             {"a", "eth_getLogs"} => 1,
-             {"a", "eth_getBlockByNumber"} => 1,
-             {"x", "eth_getLogs"} => 1,
-             {"x", "eth_getBlockByNumber"} => 2,
-             {"x", "eth_getBlockReceipts"} => 1,
-             {"b", "eth_getLogs"} => 1,
-             {"b", "eth_getBlockByNumber"} => 1
-           }
+    calls = calls()
+    assert calls[{"l", "eth_getBlockByNumber"}] == 1
+    refute Map.has_key?(calls, {"l", "eth_getBlockReceipts"})
+  end
 
-    Process.sleep(600)
+  for order <- [~w(b c), ~w(b a c)] do
+    test "a forked evidence source with two honest upstreams is served unverified, #{Enum.join(order, ", ")}",
+         %{chain: chain} do
+      no_logs = %{capabilities: %{unsupported_methods: ["eth_getLogs"]}}
+
+      forked =
+        if "a" in unquote(order),
+          do: {"a", [], invented(:absent_log)},
+          else: {"a", [], invented(:absent_log), no_logs}
+
+      add_upstreams(chain, [{"b", [], block()}, forked, {"c", [], block()}])
+
+      path = "/rpc/priority/#{chain}?include_meta=body"
+      response = get_logs(chain, %{"address" => @absent}, path)
+      assert response["result"] == []
+      assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+      assert_verdict({:unverified, :sources_disagree}, :independent)
+    end
+  end
+
+  test "the other side is read from the instance whose header conflicted", %{chain: chain} do
+    no_logs = %{capabilities: %{unsupported_methods: ["eth_getLogs"]}}
+
+    add_upstreams(chain, [
+      {"x", :server_error, block()},
+      {"a", forged_rows(), invented(:absent_log)},
+      {"b", [], block(), no_logs},
+      {"c", [], block()}
+    ])
+
+    route(chain, %{"eth_getBlockByNumber" => %{"only" => ["a", "b"]}})
+
+    path = "/rpc/priority/#{chain}?include_meta=body"
     response = get_logs(chain, %{"address" => @absent}, path)
     assert response["result"] == []
-    assert response["lasso_meta"]["log_check"]["completeness"] == "verified"
-    assert_verdict(:matched, :independent)
-    refute Map.has_key?(calls(), {"x", "eth_getBlockByNumber"})
+    assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+    assert_verdict({:unverified, :sources_disagree}, :same_source)
+  end
+
+  for {label, later} <- [{"late", quote(do: {:slow, 1_000, block()})}, {"failing", :error}] do
+    test "a #{label} read of the other side leaves the dispute standing within the wait", %{
+      chain: chain
+    } do
+      no_logs = %{capabilities: %{unsupported_methods: ["eth_getLogs"]}}
+      honest = {:then, :counters.new(1, []), block(), unquote(later)}
+
+      add_upstreams(chain, [
+        {"b", [], honest},
+        {"a", [], invented(:absent_log), no_logs},
+        {"c", [], block()}
+      ])
+
+      {ms, response} = :timer.tc(fn -> get_logs(chain, %{"address" => @absent}) end, :millisecond)
+      assert_dispute(response)
+      assert ms < 900
+    end
+  end
+
+  test "the other side reads its own receipts for a block another instance supplied", %{
+    chain: chain
+  } do
+    no_logs = %{capabilities: %{unsupported_methods: ["eth_getLogs"]}}
+
+    add_upstreams(chain, [
+      {"b", expected(), block()},
+      {"a", expected(), invented(:empty_bloom), no_logs},
+      {"c", expected(), block()}
+    ])
+
+    get_logs(chain, %{"address" => @wanted}, "/rpc/provider/c/#{chain}")
+    assert_verdict(:matched, :same_source)
+    assert calls()[{"c", "eth_getBlockReceipts"}] == 1
+
+    path = "/rpc/priority/#{chain}?include_meta=body"
+    response = get_logs(chain, %{"address" => @wanted}, path)
+    assert response["result"] == expected()
+    assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+    assert calls()[{"b", "eth_getBlockReceipts"}] == 1
+  end
+
+  test "a two-block alternate missing a log at the undisputed height is not served", %{
+    chain: chain
+  } do
+    [first, second] = pair()
+    no_logs = %{capabilities: %{unsupported_methods: ["eth_getLogs"]}}
+    forked = %{first["header"]["number"] => fork_of(first), second["header"]["number"] => second}
+
+    add_upstreams(
+      chain,
+      [
+        {"b", first["logs"] ++ second["logs"], {:blocks, pair_blocks()}},
+        {"a", [], {:blocks, forked}, no_logs},
+        {"c", first["logs"], {:blocks, pair_blocks()}}
+      ],
+      pair_head()
+    )
+
+    assert_dispute(get_logs(chain, pair_filter(), nil, false))
+  end
+
+  test "a two-block alternate matching each side at one height is not served", %{chain: chain} do
+    [first, second] = pair()
+    no_logs = %{capabilities: %{unsupported_methods: ["eth_getLogs"]}}
+    forked = Map.new(pair(), &{&1["header"]["number"], fork_of(&1)})
+
+    add_upstreams(
+      chain,
+      [
+        {"b", first["logs"] ++ second["logs"], {:blocks, pair_blocks()}},
+        {"a", [], {:blocks, forked}, no_logs},
+        {"c", first["logs"], {:blocks, pair_blocks()}}
+      ],
+      pair_head()
+    )
+
+    assert_dispute(get_logs(chain, pair_filter(), nil, false))
   end
 
   for strategy <- ["priority", "load-balanced"] do
@@ -347,10 +459,12 @@ defmodule Lasso.Integration.LogEvidenceTest do
   end
 
   test "three providers naming three blocks still end in the dispute error", %{chain: chain} do
+    elsewhere = Enum.map(forged_rows(), &Map.put(&1, "blockHash", @fork))
+
     add_upstreams(chain, [
       {"a", [], block()},
-      {"x", [], invented(:absent_log)},
-      {"b", [], invented(:empty_bloom)}
+      {"x", forged_rows(), invented(:absent_log)},
+      {"b", elsewhere, invented(:empty_bloom)}
     ])
 
     assert_dispute(get_logs(chain, %{"address" => @absent}))
@@ -372,7 +486,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
-             {"a", "eth_getBlockByNumber"} => 1,
+             {"a", "eth_getBlockByNumber"} => 2,
              {"b", "eth_getLogs"} => 1,
              {"b", "eth_getBlockByNumber"} => 1,
              {"b", "eth_getBlockReceipts"} => 1,
@@ -560,8 +674,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
   for {label, logs} <- [
         {"a re-cased key", quote(do: with_member(expected(), ~s("Data":"0x")))},
-        {"a repeated key",
-         quote(do: with_member(expected(), ~s("data":"0x#{String.duplicate("ff", 32)}")))},
+        {"a repeated key", quote(do: repeated(:right))},
         {"a malformed row",
          quote(do: List.update_at(expected(), -1, &Map.put(&1, "data", "0xz")))}
       ] do
@@ -581,6 +694,27 @@ defmodule Lasso.Integration.LogEvidenceTest do
                {"a", "eth_getBlockByNumber"} => 1
              }
     end
+  end
+
+  test "a repeated key whose last value is wrong on every upstream is refused", %{chain: chain} do
+    add_upstreams(chain, [{"a", repeated(:wrong), block()}, {"b", repeated(:wrong), block()}])
+
+    response = get_logs(chain, %{"address" => @wanted})
+    assert %{"error" => %{"message" => "Upstream logs contradict block evidence"}} = response
+    assert_verdict({:contradicted, :altered}, :independent)
+    assert_verdict({:contradicted, :altered}, :same_source)
+  end
+
+  test "a repeated key whose last value is right on every upstream is served unverified", %{
+    chain: chain
+  } do
+    add_upstreams(chain, [{"a", repeated(:right), block()}, {"b", repeated(:right), block()}])
+
+    path = "/rpc/priority/#{chain}?include_meta=body"
+    response = get_logs(chain, %{"address" => @wanted}, path)
+    assert length(response["result"]) == length(expected())
+    assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+    assert_verdict({:unverified, :malformed_answer}, :independent)
   end
 
   test "an answer naming another transaction gives way to one others vouch for", %{chain: chain} do
@@ -636,7 +770,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
-             {"a", "eth_getBlockByNumber"} => 2,
+             {"a", "eth_getBlockByNumber"} => 3,
+             {"a", "eth_getBlockReceipts"} => 1,
              {"x", "eth_getLogs"} => 1,
              {"x", "eth_getBlockByNumber"} => 1,
              {"x", "eth_getBlockReceipts"} => 1
@@ -1274,7 +1409,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
-             {"a", "eth_getBlockByNumber"} => 1,
+             {"a", "eth_getBlockByNumber"} => 2,
              {"b", "eth_getLogs"} => 1,
              {"b", "eth_getBlockByNumber"} => 1,
              {"b", "eth_getBlockReceipts"} => 1,
@@ -1578,6 +1713,26 @@ defmodule Lasso.Integration.LogEvidenceTest do
              {"a", "eth_getLogs"} => 3,
              {"b", "eth_getBlockByNumber"} => 1,
              {"b", "eth_getBlockReceipts"} => 1
+           }
+  end
+
+  test "concurrent requests pinned to one provider share one fetch", %{chain: chain} do
+    slow = {:slow, 200, expected()}
+    add_upstreams(chain, [{"a", slow, {:slow, 100, block()}}, {"b", slow, block()}])
+
+    results =
+      1..3
+      |> Enum.map(fn _ ->
+        Task.async(fn -> get_logs(chain, %{"address" => @wanted}, "/rpc/provider/a/#{chain}") end)
+      end)
+      |> Task.await_many(5_000)
+
+    assert Enum.all?(results, &(&1["result"] == expected()))
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 3,
+             {"a", "eth_getBlockByNumber"} => 1,
+             {"a", "eth_getBlockReceipts"} => 1
            }
   end
 
@@ -2035,13 +2190,17 @@ defmodule Lasso.Integration.LogEvidenceTest do
     )
   end
 
-  defp invented(changes, receipts) do
-    header = Map.merge(block()["header"], changes)
+  defp invented(changes, receipts, base \\ block()) do
+    header = Map.merge(base["header"], changes)
     {:ok, encoded, _claim} = LassoCore.LogProof.header(header)
     header = Map.put(header, "hash", hash_hex(ExKeccak.hash_256(encoded)))
     {:verified, _block} = Lasso.RPC.LogProof.verify_block(header, receipts)
     %{"header" => header, "receipts" => receipts}
   end
+
+  # A block at `base`'s height whose bloom claims no logs.
+  defp fork_of(base),
+    do: invented(%{"logsBloom" => "0x" <> String.duplicate("00", 256)}, base["receipts"], base)
 
   # The rows a provider would answer for @absent from the block `invented(:absent_log)` describes.
   defp forged_rows, do: rows_of(invented(:absent_log), @absent)
@@ -2118,6 +2277,19 @@ defmodule Lasso.Integration.LogEvidenceTest do
     [last | rest] = rows |> Enum.map(&Jason.encode!/1) |> Enum.reverse()
     encoded = Enum.reverse([String.trim_trailing(last, "}") <> "," <> member <> "}" | rest])
     {:raw, "[" <> Enum.join(encoded, ",") <> "]"}
+  end
+
+  # The rows with a key repeated in the last one, the wrong value or the right one written last.
+  defp repeated(:wrong),
+    do: with_member(expected(), ~s("data":"0x#{String.duplicate("ff", 32)}"))
+
+  defp repeated(:right) do
+    data = Jason.encode!(List.last(expected())["data"])
+
+    altered =
+      List.update_at(expected(), -1, &Map.put(&1, "data", "0x" <> String.duplicate("ff", 32)))
+
+    with_member(altered, ~s("data":#{data}))
   end
 
   # Rows or receipts under another transaction's hash, which the receipts root does not cover.

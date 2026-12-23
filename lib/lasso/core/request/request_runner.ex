@@ -29,6 +29,10 @@ defmodule Lasso.RPC.RequestRunner do
   # not supply itself can show it complete.
   @disputed [:sources_disagree, :transaction_hash_mismatch]
 
+  # An answer held because upstreams disagree about a block, the one hold with two sides of
+  # evidence.
+  @contested {:unverified, :sources_disagree}
+
   # Verdicts on an answer that holds every log the evidence has, so a held answer gives way to it.
   @complete [:matched, {:unverified, :beyond_receipts}, {:unverified, :bloom_only}]
 
@@ -432,10 +436,13 @@ defmodule Lasso.RPC.RequestRunner do
   # row the proof cannot read, is held while the request's other candidates are tried. It gives
   # way to an alternate that matches the evidence or holds every log it has, or that was not
   # checked. When two upstreams disagree, only evidence the alternate did not supply itself can
-  # show it complete. An answer with rows past the last receipt is held the same way, and gives
-  # way only to an alternate that matches the same blocks, whoever supplied their evidence,
-  # since it is bound to their hashes; an alternate with such rows too ends the search, and the
-  # original is served. During a missing-block recovery, an alternate that contradicts the
+  # show it complete. When they disagree about a block, an alternate that fails that check but
+  # is not contradicted is judged again on the dispute's other side, the evidence of the instance
+  # whose header named the other block, as `LogEvidence.second/2` reads it; a full match there
+  # that is not its own is served unverified, never verified. An answer with rows past the last
+  # receipt is held the same way, and gives way only to an alternate that matches the same
+  # blocks, whoever supplied their evidence, since it is bound to their hashes; an alternate with
+  # such rows too ends the search, and the original is served. During a missing-block recovery, an alternate that contradicts the
   # evidence, or is missing the same logs, gives way to the held original.
   defp verify_logs(
          %{evidence: plan, walk: %{ctx: %{method: "eth_getLogs"}} = walk} = state,
@@ -444,7 +451,6 @@ defmodule Lasso.RPC.RequestRunner do
        when plan not in [nil, :off] do
     {finding, plan} = LogEvidence.check(plan, walk)
     state = %{state | evidence: plan, walk: %{walk | ctx: %{walk.ctx | log_evidence: finding}}}
-    state = second(state, finding)
 
     disputed? =
       match?(
@@ -458,13 +464,15 @@ defmodule Lasso.RPC.RequestRunner do
       {%{finding: %{verdict: @beyond} = held}, _, _} -> past(held, finding, state, report)
       {%{}, _, found} when found in @complete and trusted? -> {state, %{report | recovery: nil}}
       {%{}, _recovery, {:unverified, :disabled}} -> {state, %{report | recovery: nil}}
-      {%{}, _recovery, :matched} -> {:contradicted, :sources_disagree, state}
-      {%{}, _recovery, {_tag, reason}} -> {:contradicted, reason, state}
+      {%{}, _recovery, {:contradicted, reason}} -> {:contradicted, reason, state}
+      {%{finding: %{verdict: @contested}}, _, _} -> second_side(state, finding, report)
+      {%{}, _recovery, verdict} -> refused(state, verdict)
       {nil, {_, _}, {:contradicted, _reason}} -> {:unproven, state}
       {nil, {_, _}, {:unverified, reason}} when reason in @held -> {:unproven, state}
       {nil, {_, _}, _verdict} -> {state, report}
       {nil, nil, {:contradicted, reason}} -> {:contradicted, reason, state}
       {nil, nil, :matched} -> {state, %{report | recovery: nil}}
+      {nil, nil, @contested} -> {:gap, %{state | evidence: LogEvidence.contest(plan)}}
       {nil, nil, {:unverified, reason}} when reason in @held -> {:gap, state}
       {nil, nil, @beyond} -> {:gap, state}
       {nil, nil, _unverified} -> {state, report}
@@ -473,18 +481,19 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp verify_logs(state, report), do: {state, report}
 
-  # An alternate's header that names the same other hash as the held answer's own joins its
-  # dissent, so the walk's end can tell whether two upstreams outvote the evidence's source.
-  defp second(%{held_logs: %{finding: held} = logs} = state, %{dissent: [_ | _] = dissent}) do
-    seconds =
-      Enum.filter(dissent, fn {selector, _instance, hash} ->
-        Enum.any?(held.dissent, &match?({^selector, _, ^hash}, &1))
-      end)
+  defp second_side(state, finding, report) do
+    case LogEvidence.second(state.evidence, state.walk) do
+      {%{verdict: :matched, basis: :independent} = second, plan} ->
+        state = put_in(state.walk.ctx.log_evidence, %{second | verdict: @contested})
+        {%{state | evidence: plan}, %{report | recovery: nil}}
 
-    %{state | held_logs: %{logs | finding: %{held | dissent: held.dissent ++ seconds}}}
+      {_unmatched, plan} ->
+        refused(%{state | evidence: plan}, finding.verdict)
+    end
   end
 
-  defp second(state, _finding), do: state
+  defp refused(state, :matched), do: {:contradicted, :sources_disagree, state}
+  defp refused(state, {_tag, reason}), do: {:contradicted, reason, state}
 
   defp past(%{blocks: blocks}, %{verdict: :matched, blocks: blocks}, state, report),
     do: {state, %{report | recovery: nil}}
@@ -778,9 +787,8 @@ defmodule Lasso.RPC.RequestRunner do
     finish({:attempt, id}, ending, state)
   end
 
-  defp finish(reply, _ending, %{held_logs: %{attempt: original, finding: finding}} = state) do
-    walk = %{state.walk | attempt: original, ctx: %{state.walk.ctx | log_evidence: finding}}
-    LogEvidence.outvoted(state.evidence, finding)
+  defp finish(reply, _ending, %{held_logs: %{attempt: original, finding: finding}, walk: walk}) do
+    walk = %{walk | attempt: original, ctx: %{walk.ctx | log_evidence: finding}}
 
     cond do
       reply == {:stopped, :caller_gone} or caller_gone?(walk) ->

@@ -205,6 +205,27 @@ defmodule LassoCore.LogEvidenceTest do
       assert {:unverified, :transaction_hash_mismatch} =
                LogEvidence.judge([{:number, number}], evidence, filter, renamed)
     end
+
+    test "a row that repeated a key is judged on its values, and its marker changes no verdict",
+         ctx do
+      %{block: block, logs: logs, number: number, filter: filter} = ctx
+      selector = {:number, number}
+      evidence = %{selector => {:verified, block}}
+      marked = fn rows -> List.update_at(rows, -1, &Map.put(&1, :repeated, true)) end
+      altered = List.update_at(logs, -1, &Map.put(&1, "data", "0x" <> String.duplicate("ff", 32)))
+      past = %{"transactionIndex" => hex(10_000), "logIndex" => hex(10_000)}
+      cases = [logs, altered, Enum.drop(logs, 1), logs ++ [Map.merge(List.last(logs), past)]]
+
+      for rows <- cases do
+        unmarked = LogEvidence.judge([selector], evidence, filter, rows)
+        repeated = LogEvidence.judge([selector], evidence, filter, marked.(rows))
+        expected = if unmarked == :matched, do: {:unverified, :malformed_answer}, else: unmarked
+        assert repeated == expected
+      end
+
+      assert {:contradicted, :altered} =
+               LogEvidence.judge([selector], evidence, filter, marked.(altered))
+    end
   end
 
   describe "to_confirm/5" do
@@ -260,18 +281,14 @@ defmodule LassoCore.LogEvidenceTest do
     assert {:contradicted, :different_block} = LogEvidence.confirmed(fork, [:same])
 
     for verdict <- [missing, fork] do
-      other = {:other, <<1::256>>}
-      assert {:unverified, :sources_disagree} = LogEvidence.confirmed(verdict, [:same, other])
-      assert {:unverified, :sources_disagree} = LogEvidence.confirmed(verdict, [:none, other])
+      assert {:unverified, :sources_disagree} = LogEvidence.confirmed(verdict, [:same, :other])
+      assert {:unverified, :sources_disagree} = LogEvidence.confirmed(verdict, [:none, :other])
       assert {:unverified, :unconfirmed} = LogEvidence.confirmed(verdict, [:same, :none])
     end
   end
 
   test "held/2 refuses only a known disagreement, and only under :error" do
-    held = fn reason ->
-      %{verdict: {:unverified, reason}, basis: :independent, blocks: [], dissent: []}
-    end
-
+    held = fn reason -> %{verdict: {:unverified, reason}, basis: :independent, blocks: []} end
     disputed = held.(:sources_disagree)
 
     assert LogEvidence.held(disputed, :error) == :error
@@ -291,28 +308,6 @@ defmodule LassoCore.LogEvidenceTest do
     end
 
     assert LogEvidence.on_dispute() in [:error, :serve_marked]
-  end
-
-  test "two instances naming one hash outvote the evidence's source, and only that" do
-    block = {:number, 7}
-    other_block = {:number, 8}
-    {h1, h2} = {<<1::256>>, <<2::256>>}
-    disputed = fn dissent -> %{verdict: {:unverified, :sources_disagree}, dissent: dissent} end
-
-    for {dissent, outvoted} <- [
-          {[], []},
-          {[{block, :a, h1}], []},
-          {[{block, :a, h1}, {block, :a, h1}], []},
-          {[{block, :a, h1}, {block, :b, h2}], []},
-          {[{block, :a, h1}, {other_block, :b, h1}], []},
-          {[{block, :a, h1}, {block, :b, h1}], [block]},
-          {[{block, :a, h1}, {block, :b, h2}, {block, :c, h1}], [block]}
-        ] do
-      assert LogEvidence.outvoted(dissent) == outvoted
-
-      assert LogEvidence.held(disputed.(dissent), :error) ==
-               if(outvoted == [], do: :error, else: :serve_marked)
-    end
   end
 
   describe "source_order/3" do
@@ -387,7 +382,7 @@ defmodule LassoCore.LogEvidenceTest do
     sources = %{first => :b, second => :c}
 
     assert LogEvidence.finding(:matched, [first, second], evidence, sources, :a) ==
-             %{verdict: :matched, basis: :independent, blocks: [ctx.block.hash], dissent: []}
+             %{verdict: :matched, basis: :independent, blocks: [ctx.block.hash]}
 
     assert %{basis: :same_source} =
              LogEvidence.finding(:matched, [first, second], evidence, sources, :c)
