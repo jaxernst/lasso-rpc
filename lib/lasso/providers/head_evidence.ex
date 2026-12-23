@@ -8,6 +8,7 @@ defmodule Lasso.Providers.HeadEvidence do
   """
 
   alias Lasso.BlockSync.Registry
+  alias Lasso.Discovery.ChainRegistry
   alias Lasso.Observations.{HeadComparison, HeadSnapshot}
   alias Lasso.Providers.Catalog
   alias Lasso.RPC.RoutingPlan
@@ -80,13 +81,27 @@ defmodule Lasso.Providers.HeadEvidence do
     end
   end
 
+  @doc """
+  The block time head comparison uses for a chain, and where it came from: the profile's
+  `block_time_ms` when it sets one, else the value Lasso ships for the chain, else 12 s. Head
+  polling reads only the profile's own value.
+  """
+  @spec block_time_ms(pos_integer(), integer() | nil) ::
+          {:configured | :shipped | :default, pos_integer()}
+  def block_time_ms(_chain_id, configured) when is_integer(configured) and configured > 0,
+    do: {:configured, configured}
+
+  def block_time_ms(chain_id, _configured) do
+    case ChainRegistry.shipped_block_time_ms(chain_id) do
+      nil -> {:default, @default_block_time_ms}
+      shipped -> {:shipped, shipped}
+    end
+  end
+
   @doc false
-  @spec policy(integer() | nil) :: HeadComparison.Policy.t()
-  def policy(block_time_ms) do
-    block_time_ms =
-      if is_integer(block_time_ms) and block_time_ms > 0,
-        do: block_time_ms,
-        else: @default_block_time_ms
+  @spec policy(pos_integer(), integer() | nil) :: HeadComparison.Policy.t()
+  def policy(chain_id, configured) do
+    {_source, block_time_ms} = block_time_ms(chain_id, configured)
 
     %HeadComparison.Policy{
       block_time_ms: block_time_ms,

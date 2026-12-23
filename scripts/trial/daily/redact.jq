@@ -18,7 +18,7 @@ def category($code):
 
 # Errors the runner writes in its own words, or a bare transport error code, kept as they are.
 def own_words:
-  test("^(client gave up|client cancelled|HTTP [0-9]{3}: (not JSON|no result))$") or test("^[A-Z][A-Z0-9_]*$");
+  test("^(client gave up|client cancelled|proxy closed|HTTP [0-9]{3}: (not JSON|no result))$") or test("^[A-Z][A-Z0-9_]*$");
 
 def text_category:
   if test("timeout|timed out|took too long|aborted"; "i") then "timeout"
@@ -51,7 +51,8 @@ def rewrite($pairs):
 
 def redact_calls:
   (if .rpcError then .rpcError = (.rpcError.code | code) as $c | {code: $c, category: (if .rateLimited then "rate_limited" else category($c) end)} else . end)
-  | (if .error then .error |= redact_error else . end);
+  | (if .error then .error |= redact_error else . end)
+  | (if .replyError then .replyError |= redact_error else . end);
 
 def redact_requests:
   if .requests then .requests |= map(if .error then .error |= redact_error else . end) else . end;

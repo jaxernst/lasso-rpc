@@ -1,0 +1,18 @@
+%% LassoCore.Reconnect: each term after the first is {Function, Args, Result}, where Result is
+%% {ok, Value} or {raise, Class, Reason}. The first reconnect after a drop waits nothing; later ones
+%% back off by the interval per reconnect tried, capped at ten seconds, and each wait falls between
+%% three fifths of the delay and the delay.
+{module, 'Elixir.LassoCore.Reconnect'}.
+{delay, [5000, 0], {ok, 0}}.
+{delay, [5000, 1], {ok, 5000}}.
+{delay, [5000, 2], {ok, 10000}}.
+{delay, [5000, 3], {ok, 10000}}.
+{delay, [15000, 1], {ok, 10000}}.
+{delay, [100, 4], {ok, 400}}.
+{wait, [0, 0], {ok, 0}}.
+{wait, [10000, 0], {ok, 10000}}.
+{wait, [10000, 10000], {ok, 6000}}.
+{wait, [10000, 5000], {ok, 8000}}.
+{wait, [10000, 20000], {ok, 6000}}.
+{wait, [5001, 5001], {ok, 3001}}.
+{wait, [1, 1], {ok, 1}}.

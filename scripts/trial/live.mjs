@@ -33,7 +33,8 @@ Options:
   --chain ethereum        Chain to run (only ethereum).
   --rounds N              Scored rounds (default 8; 3 with --pilot).
   --out DIR               Run directory. summary.json goes to DIR/summary.json.
-  --candidates LIST       Comma list (default lasso,erpc,viem and direct-<slug> per upstream).
+  --candidates LIST       Comma list, or "all" (default lasso,erpc,viem and direct-<slug> per
+                          upstream; with --mock, only direct-<slug>).
   --upstreams LIST        Comma list of upstream slugs, lowercase letters and digits
                           (default publicnode,blockpi; also drpc).
   --pilot                 Small exploratory run: marked "scope": "pilot" and never written to
@@ -151,7 +152,12 @@ function parseArgs(argv) {
     if (!/^[a-z0-9]+$/.test(u)) usage(`upstream slug ${u} must be lowercase letters and digits`);
     if (!o.mock && !UPSTREAMS[u]) usage(`unknown upstream ${u}; known: ${Object.keys(UPSTREAMS).join(", ")}`);
   }
-  o.candidates ??= [...(o.mock ? [] : ["lasso", "erpc", "viem"]), ...o.upstreams.map((u) => `direct-${u}`)];
+  const directs = o.upstreams.map((u) => `direct-${u}`);
+  if (o.candidates?.includes("all")) {
+    if (o.candidates.length > 1) usage("--candidates all cannot be combined with other candidates");
+    o.candidates = ["lasso", "erpc", "viem", ...directs];
+  }
+  o.candidates ??= [...(o.mock ? [] : ["lasso", "erpc", "viem"]), ...directs];
   for (const c of o.candidates) {
     if (!["lasso", "erpc", "viem"].includes(c) && !(c.startsWith("direct-") && o.upstreams.includes(c.slice(7)))) usage(`unknown candidate ${c}`);
   }
@@ -199,6 +205,11 @@ const VERSION_BEFORE = /(?:\b(?:erts|otp|elixir|erlang|version|vsn|node)[\s:=-]*
 const sanitize = (text) => redactions.reduce((s, [p, label]) => s.split(p).join(label), String(text))
   .replace(/\b(?!127\.0\.0\.1\b)(?:\d{1,3}\.){3}\d{1,3}\b(?!\.\d)/g, (ip, at, all) => (VERSION_BEFORE.test(all.slice(Math.max(0, at - 12), at)) ? ip : "<ip>"))
   .replace(/\b([0-9a-f]{1,4}:){4,7}[0-9a-f]{1,4}\b/gi, "<ip>");
+// An existing directory inside the repository, relative to its root; null for any other.
+const repoRelative = (dir) => {
+  const rel = path.relative(fs.realpathSync(REPO), fs.realpathSync(dir));
+  return rel && rel.split(path.sep)[0] !== ".." && !path.isAbsolute(rel) ? rel : null;
+};
 
 function freePort() {
   return new Promise((resolve, reject) => {
@@ -485,16 +496,16 @@ async function main() {
   for (const d of ["frozen", "logs"]) fs.mkdirSync(path.join(runDir, d), { recursive: true });
   redact(runDir, "<run>");
   const command = sanitize(["scripts/trial/live.sh", ...process.argv.slice(2)].join(" "));
-  say(`run directory ${sanitize(runDir)}`);
+  say(`run directory ${repoRelative(runDir) ?? sanitize(runDir)}`);
 
   // Upstreams: real endpoints, or local mocks. The second mock is slower and answers every 7th
-  // read wrongly; a mock slug starting with "dead" points at a closed port, and one starting with
-  // "limited" answers every 25th read with a 429.
+  // read wrongly; a mock slug starting with "dead" points at port 1, which nothing listens on and
+  // no later server can be given, and one starting with "limited" answers every 25th read with a 429.
   const mocks = [];
   const upstreamUrl = {};
   if (o.mock) {
     for (const [i, u] of o.upstreams.entries()) {
-      if (u.startsWith("dead")) { upstreamUrl[u] = `http://127.0.0.1:${await freePort()}`; continue; }
+      if (u.startsWith("dead")) { upstreamUrl[u] = "http://127.0.0.1:1"; continue; }
       const m = await startMockUpstream({ latencyMs: 5 + 15 * i, wrongEvery: i === 1 ? 7 : 0, limitEvery: u.startsWith("limited") ? 25 : 0, blockMs: 1000 });
       mocks.push(m);
       upstreamUrl[u] = m.url;
@@ -761,11 +772,13 @@ async function main() {
 
     // Stop the candidates before reading the log, so every dispatch is in it.
     await Promise.all(children.map((c) => stop(c)));
+    // Counters are read after close, which logs every dispatch still in flight, so a request that
+    // arrives while the run winds down is in both the counters and the log.
+    recorderOpen = false;
+    await recorder.close();
     const counters = Object.fromEntries(candidates.map((c) => [c, recorder.counts[c] ?? 0]));
     const { refused, blocked, held, rateLimits } = recorder;
     const rateCeilings = Object.fromEntries(Object.entries(recorder.rateReport()).map(([u, r]) => [u, { ...r, ...PINS.rateCeilings[o.mock ? "mock" : u], batchCounting: "per element" }]));
-    recorderOpen = false;
-    await recorder.close();
     const lines = readLines(path.join(runDir, "calls.ndjson"));
 
     // Score. The facts are the ones provenance keeps, so a rescore names the same gaps.
@@ -830,7 +843,8 @@ async function main() {
     if (target) { fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, text); }
     await cleanup();
     for (const w of scored.workloads) say(`${w.id}: ${w.verdict}. ${w.reason}`);
-    say(`summary ${sanitize(target ?? path.join(runDir, "summary.json"))}`);
+    const summaryPath = target ?? path.join(runDir, "summary.json");
+    say(`summary ${repoRelative(summaryPath) ?? sanitize(summaryPath)}`);
     if (holdFile) { say(`stopped early: ${stopReason}`); return 3; }
     return 0;
   } catch (e) {

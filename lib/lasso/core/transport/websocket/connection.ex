@@ -42,7 +42,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   ### Reconnection Logic
 
   * `[:lasso, :websocket, :reconnect_scheduled]` - Reconnection scheduled
-    * Measurements: `%{delay_ms, jitter_ms}`
+    * Measurements: `%{delay_ms}`: the scheduled wait
     * Metadata: `%{provider_id, attempt, max_attempts}`
 
   * `[:lasso, :websocket, :reconnect_exhausted]` - Max reconnection attempts reached
@@ -79,7 +79,6 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   alias Lasso.Core.Streaming.{Ingress, InstanceEventBus, InstanceSubscriptionManager}
   alias Lasso.Core.Support.CircuitBreaker
-  alias Lasso.Core.Support.CircuitBreaker.Snapshot
   alias Lasso.Core.Support.{ErrorClassifier, ErrorNormalizer}
   alias Lasso.Core.Transport.UpstreamResponse
   alias Lasso.Core.Transport.UpstreamResponse.Validated
@@ -87,6 +86,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   alias Lasso.Providers.{Catalog, SocketSupervisor}
   alias Lasso.RPC.{ProviderCapacity, Response}
   alias Lasso.RPC.Transport.WebSocket.{Client, Endpoint, Handler}
+  alias LassoCore.Reconnect
 
   @reconnect_log_threshold 5
   @shared_profile "__shared__"
@@ -1101,10 +1101,9 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
         {:ws_connected, connection, connection_generation},
         %{connection: connection, connection_id: connection_generation} = state
       ) do
-    # NOTE: We intentionally do NOT call signal_recovery here.
-    # Recovery is signaled only after the connection proves stable (see {:connection_stable}).
-    # This allows circuit breaker failures to accumulate when providers accept connections
-    # but immediately drop them (e.g., dRPC connection limits).
+    # Reconnect backoff resets only once the connection proves stable (see
+    # {:connection_stable}), so a provider that accepts connections and drops them at once
+    # keeps backing off.
 
     connection_id = connection_generation
 
@@ -1524,7 +1523,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
         {:ws_disconnected, provider_id, jerr_with_penalty}
       end)
 
-      state = schedule_reconnect_with_circuit_check(state)
+      state = schedule_reconnect(state)
       write_ws_status(state, :disconnected)
       {:noreply, release_connection_lease(state)}
     rescue
@@ -1681,7 +1680,6 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   end
 
   # Connection has been stable for the grace period - now safe to reset reconnect_attempts
-  # and signal WS circuit breaker recovery
   def handle_info({:connection_stable}, %{connected: true} = state) do
     Logger.debug(
       "Connection stable, resetting reconnect attempts (provider: #{state.endpoint.id})"
@@ -1770,7 +1768,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       {:ws_disconnected, provider_id, jerr_with_penalty}
     end)
 
-    state = schedule_reconnect_with_circuit_check(state)
+    state = schedule_reconnect(state)
     write_ws_status(state, :disconnected)
     {:noreply, release_connection_lease(state)}
   end
@@ -2006,49 +2004,12 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     end
   end
 
-  defp schedule_reconnect_with_circuit_check(state) do
-    case Snapshot.lookup(circuit(state)) do
-      {:ok, %Snapshot{state: :open}} ->
-        # Circuit is open - use longer delay before next reconnect attempt
-        Logger.debug("Circuit breaker open for #{state.endpoint.id}, delaying reconnect")
-
-        delay = 10_000 + :rand.uniform(5_000)
-
-        # Emit telemetry
-        :telemetry.execute(
-          [:lasso, :websocket, :reconnect_scheduled],
-          %{delay_ms: delay, jitter_ms: 0},
-          %{
-            provider_id: state.endpoint.id,
-            attempt: state.reconnect_attempts + 1,
-            max_attempts: state.endpoint.max_reconnect_attempts,
-            circuit_state: :open
-          }
-        )
-
-        ref = Process.send_after(self(), {:reconnect}, delay)
-
-        new_state = %{
-          state
-          | reconnect_attempts: state.reconnect_attempts + 1,
-            reconnect_ref: ref
-        }
-
-        write_ws_status(new_state, :reconnecting)
-        new_state
-
-      _ ->
-        # Circuit closed or half-open - use normal reconnect logic
-        schedule_reconnect(state)
-    end
-  end
-
   defp schedule_reconnect_rate_limited(state, delay) do
     state = cancel_pending_reconnect(state)
 
     :telemetry.execute(
       [:lasso, :websocket, :reconnect_scheduled],
-      %{delay_ms: delay, jitter_ms: 0},
+      %{delay_ms: delay},
       %{
         provider_id: state.endpoint.id,
         attempt: state.reconnect_attempts,
@@ -2079,7 +2040,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     do: schedule_reconnect_rate_limited(state, @default_rate_limit_delay_ms)
 
   defp schedule_close_recovery(state, :reconnect),
-    do: schedule_reconnect_with_circuit_check(state)
+    do: schedule_reconnect(state)
 
   defp close_recovery(1013, _reason), do: :rate_limited
 
@@ -2174,9 +2135,8 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     max_attempts = state.endpoint.max_reconnect_attempts
 
     if max_attempts == :infinity or state.reconnect_attempts < max_attempts do
-      delay = reconnect_delay(state)
-      jitter = if delay > 0, do: :rand.uniform(1000), else: 0
-      total_delay = delay + jitter
+      delay = Reconnect.delay(state.endpoint.reconnect_interval, state.reconnect_attempts)
+      total_delay = Reconnect.wait(delay, :rand.uniform(delay + 1) - 1)
       max_label = if max_attempts == :infinity, do: "", else: "/#{max_attempts}"
 
       Logger.log(
@@ -2194,7 +2154,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
       :telemetry.execute(
         [:lasso, :websocket, :reconnect_scheduled],
-        %{delay_ms: total_delay, jitter_ms: jitter},
+        %{delay_ms: total_delay},
         metadata
       )
 
@@ -2883,14 +2843,6 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       %{state | reconnect_ref: nil}
     else
       state
-    end
-  end
-
-  defp reconnect_delay(state) do
-    if state.reconnect_attempts == 0 do
-      0
-    else
-      min(state.endpoint.reconnect_interval * state.reconnect_attempts, 30_000)
     end
   end
 

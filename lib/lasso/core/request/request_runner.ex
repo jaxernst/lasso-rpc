@@ -356,13 +356,14 @@ defmodule Lasso.RPC.RequestRunner do
 
       true ->
         {attempt, translation} = failure(walk, observed, report.details)
+        refused? = history_refusal?(walk.ctx, observed, report.details)
 
         {state, evidence} =
           if match?(Ending.deadline(dispatch_certainty: :not_dispatched), observed.ending) do
             {release(state), %{budget_effect: :release}}
           else
             state = record_failure(state, observed, attempt, translation)
-            failure_evidence(state, observed, report.details)
+            failure_evidence(state, observed, refused?)
           end
 
         ordered = Shell.effect(:order_rest, %{walk | ctx: state.walk.ctx})
@@ -373,7 +374,7 @@ defmodule Lasso.RPC.RequestRunner do
           state
           | attempts: Map.put(state.attempts, id, attempt),
             fallback: if(attempt.kind == :fallback, do: id),
-            walk: %{walk | source: Shell.fallback_source(ordered), passed_over: []}
+            walk: %{walk | source: fallback_source(ordered, refused?), passed_over: []}
         }
 
         state = alternate_failed(state, attempt)
@@ -446,17 +447,27 @@ defmodule Lasso.RPC.RequestRunner do
     {Map.merge(attempt, %{error: error, kind: kind}), evidence}
   end
 
-  defp failure_evidence(
-         %{walk: %{ctx: %{request: %{budget: %{execution_safety: :replay_safe}}} = ctx}} = state,
+  defp history_refusal?(
+         %{request: %{budget: %{execution_safety: :replay_safe}}} = ctx,
          %{ending: Ending.response(kind: :application_error)},
          %{} = details
        ) do
-    if Classify.constraint_kind(details) == :archival and Shell.historical_state_read?(ctx),
-      do: excluded(state),
-      else: {state, %{}}
+    exact? = Classify.exact_history_refusal?(details)
+    (exact? or broad_history?(ctx.method, details)) and Shell.prunable_history_read?(ctx, exact?)
   end
 
-  defp failure_evidence(%{walk: %{ctx: ctx}} = state, %{ending: ending}, _details) do
+  defp history_refusal?(_ctx, _observed, _details), do: false
+
+  # Logs reads accept only exact client refusals; broad wording would free range limits.
+  defp broad_history?("eth_getLogs", _details), do: false
+  defp broad_history?(_method, details), do: Classify.constraint_kind(details) == :archival
+
+  defp fallback_source(walk, true), do: Shell.history_fallback_source(walk)
+  defp fallback_source(walk, false), do: Shell.fallback_source(walk)
+
+  defp failure_evidence(state, _observed, true), do: excluded(state)
+
+  defp failure_evidence(%{walk: %{ctx: ctx}} = state, %{ending: ending}, false) do
     if SignedSend.refused?(ctx, ending), do: excluded(state), else: {state, %{}}
   end
 

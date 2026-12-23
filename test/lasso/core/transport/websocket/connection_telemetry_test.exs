@@ -31,7 +31,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection.TelemetryTest do
     }
 
     # Start circuit breaker for the endpoint (keyed by instance_id)
-    circuit_breaker_config = %{failure_threshold: 3, recovery_timeout: 200, success_threshold: 1}
+    circuit_breaker_config = %{failure_threshold: 3, recovery_timeout: 200}
     instance_id = "#{endpoint.chain_id}:#{endpoint.id}"
 
     start_supervised!({CircuitBreaker, {{instance_id, :ws}, circuit_breaker_config}})
@@ -185,7 +185,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection.TelemetryTest do
       {:ok, measurements, metadata} =
         TelemetrySync.await_event(sched_collector, timeout: 2_000)
 
-      assert measurements == %{delay_ms: 75_000, jitter_ms: 0}
+      assert measurements == %{delay_ms: 75_000}
       assert metadata.reason == :rate_limited
       assert metadata.attempt == 0
 
@@ -213,7 +213,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection.TelemetryTest do
       {:ok, measurements, metadata} =
         TelemetrySync.await_event(sched_collector, timeout: 2_000)
 
-      assert measurements == %{delay_ms: 60_000, jitter_ms: 0}
+      assert measurements == %{delay_ms: 60_000}
       assert metadata.reason == :rate_limited
 
       GenServer.stop(pid)
@@ -246,7 +246,6 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection.TelemetryTest do
             TelemetrySync.await_event(sched_collector, timeout: 2_000)
 
           assert measurements.delay_ms in 0..1_000
-          assert measurements.jitter_ms in 0..1_000
           assert metadata.attempt == 1
           assert metadata.reason == :idle_timeout
           Process.sleep(25)
@@ -282,7 +281,6 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection.TelemetryTest do
 
       assert is_integer(measurements.delay_ms)
       assert measurements.delay_ms >= 0
-      assert is_integer(measurements.jitter_ms)
       assert metadata.provider_id == endpoint.id
       assert metadata.attempt == 1
       assert metadata.max_attempts == endpoint.max_reconnect_attempts

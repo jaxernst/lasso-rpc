@@ -23,9 +23,7 @@ defmodule Lasso.Observability.TelemetryContractTest do
       id = {"cb_failure_test", :http}
 
       {:ok, _pid} =
-        CircuitBreaker.start_link(
-          {id, %{failure_threshold: 100, recovery_timeout: 60_000, success_threshold: 2}}
-        )
+        CircuitBreaker.start_link({id, %{failure_threshold: 100, recovery_timeout: 60_000}})
 
       {:ok, measurements, metadata} =
         TelemetrySync.collect_event(
@@ -47,9 +45,7 @@ defmodule Lasso.Observability.TelemetryContractTest do
       id = {"cb_open_test", :http}
 
       {:ok, _pid} =
-        CircuitBreaker.start_link(
-          {id, %{failure_threshold: 1, recovery_timeout: 60_000, success_threshold: 2}}
-        )
+        CircuitBreaker.start_link({id, %{failure_threshold: 1, recovery_timeout: 60_000}})
 
       {:ok, collector} =
         TelemetrySync.attach_collector([:lasso, :circuit_breaker, :open])
@@ -81,9 +77,7 @@ defmodule Lasso.Observability.TelemetryContractTest do
         TelemetrySync.attach_collector([:lasso, :circuit_breaker, :proactive_recovery])
 
       {:ok, _pid} =
-        CircuitBreaker.start_link(
-          {id, %{failure_threshold: 1, recovery_timeout: 50, success_threshold: 2}}
-        )
+        CircuitBreaker.start_link({id, %{failure_threshold: 1, recovery_timeout: 50}})
 
       # Trip the breaker - proactive recovery timer fires after ~50ms + jitter
       CircuitBreaker.call(id, fn -> raise "boom" end)
@@ -103,9 +97,7 @@ defmodule Lasso.Observability.TelemetryContractTest do
       id = {"cb_half_open_traffic", :http}
 
       {:ok, pid} =
-        CircuitBreaker.start_link(
-          {id, %{failure_threshold: 1, recovery_timeout: 5_000, success_threshold: 2}}
-        )
+        CircuitBreaker.start_link({id, %{failure_threshold: 1, recovery_timeout: 5_000}})
 
       # Trip the breaker with a long recovery timeout so proactive timer doesn't fire
       CircuitBreaker.call(id, fn -> raise "boom" end)
@@ -142,9 +134,7 @@ defmodule Lasso.Observability.TelemetryContractTest do
       id = {"cb_close_test", :http}
 
       {:ok, _pid} =
-        CircuitBreaker.start_link(
-          {id, %{failure_threshold: 1, recovery_timeout: 50, success_threshold: 1}}
-        )
+        CircuitBreaker.start_link({id, %{failure_threshold: 1, recovery_timeout: 50}})
 
       # Trip the breaker
       CircuitBreaker.call(id, fn -> raise "boom" end)

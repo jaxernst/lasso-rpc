@@ -795,7 +795,8 @@ defmodule Lasso.RPC.RequestPipeline do
 
   @doc """
   Sends the activated attempt and reports its outcome to the breaker, projections and
-  knowledge. A failure the breaker counts after a timeout or deadline asks for a probe.
+  knowledge. An attempt whose projected breaker effect is a failure and that timed out or
+  ran into its deadline asks for a probe.
   """
   def send_candidate(
         %{channel: channel, ctx: ctx, attempt: {timeout_ms, knowledge_dispatch}} = walk
@@ -1656,15 +1657,16 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  # A block hash names a block that already exists. Any other selector counts
-  # when its lowest fixed block is below the phase's accepted head.
-  def historical_state_read?(%{block_facts: %{resource: resource} = facts} = ctx)
-      when resource in [:state, :proofs, :traces] do
+  # Reads of history a full node may prune: state, proofs, traces and logs. A block
+  # hash names a block that already exists; any other selector is judged by its
+  # lowest fixed block.
+  def prunable_history_read?(%{block_facts: %{resource: resource} = facts} = ctx, exact?)
+      when resource in [:state, :proofs, :traces, :logs] do
     match?(%{block: {:hash, _}}, facts) or
-      Lasso.RPC.RequestFacts.before_reference?(ctx.request_facts)
+      Lasso.RPC.RequestFacts.history_block?(ctx.request_facts, exact?)
   end
 
-  def historical_state_read?(_ctx), do: false
+  def prunable_history_read?(_ctx, _exact?), do: false
 
   defp qualify_response(
          %{fact: %AttemptTerminal.Response{kind: :success}, result: {:ok, result, _io_ms}},
@@ -1736,6 +1738,10 @@ defmodule Lasso.RPC.RequestPipeline do
     {reason, _latency_ms} = owner_error(outcome)
     maybe_exclude_provider_for_method_not_found(rest, channel, reason)
   end
+
+  @doc "The candidates a history refusal leaves: none of its provider's, so a read asks it once."
+  def history_fallback_source(%{attempt: %{channel: channel}, rest: rest}),
+    do: exclude_provider(rest, channel)
 
   defp owner_error(%{result: result, fact: fact}),
     do: Attempt.owner_error(result, fact_latency_ms(fact))
@@ -2551,15 +2557,17 @@ defmodule Lasso.RPC.RequestPipeline do
           candidates()
   defp maybe_exclude_provider_for_method_not_found(rest_channels, channel, %JError{
          category: :method_not_found
-       }) do
-    case rest_channels do
-      %CandidateCursor{} = cursor -> CandidateCursor.exclude_provider(cursor, channel.provider_id)
-      channels -> Enum.reject(channels, &(&1.provider_id == channel.provider_id))
-    end
-  end
+       }),
+       do: exclude_provider(rest_channels, channel)
 
   defp maybe_exclude_provider_for_method_not_found(rest_channels, _channel, _reason),
     do: rest_channels
+
+  defp exclude_provider(%CandidateCursor{} = cursor, channel),
+    do: CandidateCursor.exclude_provider(cursor, channel.provider_id)
+
+  defp exclude_provider(channels, channel),
+    do: Enum.reject(channels, &(&1.provider_id == channel.provider_id))
 
   defp deduplicate_attempted_instances(channels, ctx) do
     Enum.reject(channels, fn channel ->

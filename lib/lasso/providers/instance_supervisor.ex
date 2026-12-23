@@ -33,8 +33,7 @@ defmodule Lasso.Providers.InstanceSupervisor do
           %{
             id: {:circuit, :http},
             start:
-              {CircuitBreaker, :start_link,
-               [{{instance_id, :http}, CircuitBreaker.transport_config(:http)}]},
+              {CircuitBreaker, :start_link, [{{instance_id, :http}, CircuitBreaker.config()}]},
             shutdown: 5_000
           }
         ]
