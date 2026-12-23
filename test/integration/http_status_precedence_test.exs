@@ -172,8 +172,8 @@ defmodule Lasso.HTTPStatusPrecedenceTest do
       if unquote(code) == -32_005 do
         instance_id = Providers.Catalog.lookup_instance_id("public", chain, "refused")
         evidence = Providers.InstanceState.read_rate_limit(instance_id, :http)
-        assert evidence.remaining_ms > 590_000
-        assert evidence.remaining_ms <= 600_000
+        assert evidence.remaining_ms > 3_590_000
+        assert evidence.remaining_ms <= 3_600_000
       end
 
       if unquote(code) == -32_098 do
