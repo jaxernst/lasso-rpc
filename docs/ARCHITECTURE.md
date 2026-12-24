@@ -687,29 +687,15 @@ reply that is served. A successful `eth_getLogs` Outcome records it as `log_filt
 such as a tag bound, was not, and `:unverified` when none was, also for an answer no check
 reached. Other methods, errors and answers replaced by a delivered error carry no such fact.
 Client metadata projects it as `log_check`, with `filter_match` set to the verdict.
-`completeness` and `log_contents` are `verified` only when the served answer matched verified
-block evidence and each checked block was named either by the caller, through a `blockHash`
-filter, or by another known operator than the answering upstream's, whose header supplied the
-evidence (see [Log evidence check](#log-evidence-check)). A numbered block whose evidence came
-from the answering upstream's operator leaves the answer unverified, so a pinned request, or one
-on a chain with a single provider, is never verified by number. Verified by number means another
-operator names the same block now, not that the block is final: a reorg can still replace it. `verify_logs` names the level
+`completeness` and `log_contents` say whether the served answer is verified, `checked_blocks`
+lists the checked blocks' hashes, and `evidence_basis` says whose operator key their evidence is
+credited to, `same_source` or `independent`. [Log verification](LOG_VERIFICATION.md) says when
+each holds, what it claims and how operator keys are inferred (`SiblingLast.operator/1`).
+`verify_logs` names the level
 of a request the check started for, and is absent otherwise, so a request at `off` gets the same
 `log_check` as without the check. A request at `full` can still return an unverified answer. At
-`off`, the ordinary row filter check still runs. `completeness`
-and `log_contents` concern the matching logs committed by the checked blocks' receipts.
-`transactionHash` is outside that commitment.
-`checked_blocks` lists those blocks' hashes and `evidence_basis` says to whom their evidence is
-credited. An upstream's operator is inferred from a known vendor or else its endpoint's host, as
-`SiblingLast.operator/1` reads it, so one company under unrelated domains still counts twice.
-The key covers every URL the provider is configured with, whichever transport carried a read: a
-provider whose HTTP and WebSocket URLs yield different keys, or one of whose URLs yields none, has
-an unknown operator.
-`same_source` means evidence for at least one checked block was credited to the answering
-upstream's operator, or to an upstream whose operator is unknown; a verified answer carries it
-only for a block the caller named by hash, which the hash binds and no other operator confirmed.
-`independent` means every checked block was credited to another known operator than the
-answering upstream's. Both verdicts apply to the checked hashes; `canonicality` stays `unverified`. Any other answer,
+`off`, the ordinary row filter check still runs.
+`canonicality` stays `unverified`. Any other answer,
 including a held answer served after its alternates failed, keeps all three `unverified`. A
 matched empty result shows only that no returned row broke the filter, not that the range has
 none. The projection names no address, topic, log or rejected attempt. When the
@@ -904,7 +890,9 @@ against every requested block. A match on another operator's evidence still need
 upstream to name each numbered block its rows leave out, since an empty answer names no block:
 its own header, read within the remaining wait, must report the evidence's hash. Another hash, a
 null block, a late or failed read, or a route that cannot serve headers leaves the match served
-as it is and unverified (`unnamed`). Rows in a block name its hash, so a block with a returned
+as it is and unverified (`unnamed`). That header is not read from a route whose reads failed in
+the last five minutes, and a header read that errs or runs late marks the route so, as an
+evidence fetch does. Rows in a block name its hash, so a block with a returned
 row needs no such read. Evidence for a numbered block never convicts an answer on its
 source's word alone when the answer names no row in that block, or names another block there.
 At any height, such an answer is convicted only when one header read during the request reports
@@ -989,10 +977,7 @@ whose reads have not failed lately, and is read within the request's 500 ms, bot
 once. Another hash, or no header in time, refuses the match. A full match on original evidence
 supplied entirely by other operators needs no third header and is served unverified the same way. `LassoCore.LogEvidence.on_dispute/0` holds the choice of the error;
 `:serve_marked` serves the answer unverified as for any other hold. A check that could not
-finish never becomes this error. The check has these limits. Two upstreams that name the same
-wrong block outweigh one honest one, and two endpoints Lasso places under different operators
-can still be served by one node. A bloom with some bits set can hide a log, as above, and logs a
-chain keeps outside its receipts are not covered.
+finish never becomes this error. The check's limits are listed in [Log verification](LOG_VERIFICATION.md#limits).
 If the caller has gone, the runner releases the answer. Outside a hold, late, failed or unreadable evidence, a crash, or a full
 node leaves the answer's bytes unchanged and unverified. `own_evidence` and `unnamed` are
 matches for serving. Both leave `completeness` and `log_contents` unverified and do not themselves

@@ -26,7 +26,7 @@ The host is first put into one normal form: lower case, without a trailing dot, 
 
 The known vendors are listed in `lib/lasso/core/selection/sibling_last.ex`. Each entry is a domain of exactly two labels, so adding one can only merge keys, for example when a vendor uses several domains. It can never split one operator into two.
 
-A host that can't be normalized safely gets no key: a non-ASCII host, and a numeric host that only a loose IP parser accepts. Such a provider still serves requests, but its answers are never verified by number and it confirms no one.
+A host that can't be normalized safely gets no key: a non-ASCII host, a host part containing `%` (an IPv6 zone), and a numeric host that only a loose IP parser accepts. Such a provider still serves requests, but its answers are never verified by number and it confirms no one.
 
 | Host form | Example | Key |
 |---|---|---|
@@ -61,5 +61,5 @@ Changing only the port cannot create a second operator key. Two nodes on one mac
 ## Costs of turning it on
 
 - One faulty provider on a chain with two operator keys can turn an answer that `off` would serve into the retryable dispute error.
-- A provider whose header read is slow adds up to the 500 ms wait to each empty answer it gives.
+- A provider whose header read errs or runs late adds up to the 500 ms wait to one empty answer. For the next five minutes it isn't asked to name its blocks, so its empty answers are served unverified, without that wait.
 - Evidence reads count against provider plans, and never go to a provider with a `request_budget`.
