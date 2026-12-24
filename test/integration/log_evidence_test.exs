@@ -913,6 +913,19 @@ defmodule Lasso.Integration.LogEvidenceTest do
       assert_dispute(get_logs(chain, %{"address" => @wanted}, meta_path(chain)))
     end
 
+    test "cross-checks a match on evidence from the answering provider's second endpoint",
+         context do
+      %{chain: chain, fork: fork, lies: lies} = context
+
+      add_upstreams(chain, [
+        {"b", lies, fork, %{host: "127.0.0.1"}},
+        {"b2", lies, fork, %{host: "127.0.0.1"}},
+        {"h", expected(), block(), %{capabilities: %{unsupported_methods: ["eth_getLogs"]}}}
+      ])
+
+      assert_dispute(get_logs(chain, %{"address" => @wanted}, meta_path(chain)))
+    end
+
     for {label, third} <- [
           {"alone", :none},
           {"or its second endpoint", :sibling},

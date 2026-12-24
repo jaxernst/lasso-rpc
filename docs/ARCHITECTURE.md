@@ -869,7 +869,7 @@ upstream, chose the hash. The cache lives in
 its size, so the bound covers the memory held; decoded, a response's strings can be slices of
 the whole response. A match on a block the answering upstream supplied, for this request or an
 earlier attempt of it, stands as `same_source`. For each numbered block credited to the
-answering instance, Lasso attempts a header read from another eligible instance of another
+answering upstream's operator, Lasso attempts a header read from another eligible instance of another
 known operator within the remaining wait. A different verified hash at that height records `sources_disagree`. If no
 confirming header arrives, the match stays `same_source`. The headers for both blocks of a
 range are read at once, and a route whose reads failed in the last five minutes is not asked,

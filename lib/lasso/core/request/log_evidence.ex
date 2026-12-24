@@ -1226,12 +1226,12 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp vouched(checked, _plan, _channel, _until_us), do: checked
 
-  # For each numbered block the answering upstream supplied itself, the outcome of one header
+  # For each numbered block the answering upstream's operator supplied, the outcome of one header
   # from another usable route outside `exclude`, or `:none` without one.
   defp cross_check(plan, channel, exclude, until_us) do
     reads =
       for {:number, _number} = selector <- plan.selectors,
-          Map.get(plan.sources, selector) == channel.instance_id,
+          own?(Map.get(plan.sources, selector), channel),
           {kind, %{hash: hash}} when kind in [:verified, :ruled_out] <- [plan.results[selector]] do
         route = other_route(plan, {selector, hash}, channel, until_us, exclude)
         {read(plan, route, selector, until_us), route, selector, hash}
@@ -1290,6 +1290,13 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   # Whether an operator is known and none of the `answered` ones, all of which must be known.
+  defp own?(nil, _channel), do: false
+
+  defp own?(instance, channel),
+    do:
+      instance == channel.instance_id or
+        not independent?(instance_operator(instance), [SiblingLast.operator(channel)])
+
   defp independent?(operator, answered),
     do: operator != nil and nil not in answered and operator not in answered
 
