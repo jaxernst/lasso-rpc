@@ -97,6 +97,43 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     end
   end
 
+  describe "a lane whose URLs name two operators" do
+    test "asks no peer and serves its answer as not compared", %{chain: chain} = context do
+      add_upstreams(chain, [{"a", rows(), %{ws_url: "ws://127.0.0.1:1/"}}, {"b", rows()}])
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain)
+      assert result == rows()
+      assert calls() == %{"a" => 1}
+      assert sends(0) == 0
+
+      assert %{"status" => "not_compared", "reason" => "operator_unknown"} =
+               meta["log_check"]["comparison"]
+
+      assert_released(context)
+    end
+
+    test "serves its own fork as with the check off", %{chain: chain} = context do
+      block = block()
+      side = moved(block, %{"extraData" => "0x01"})
+
+      add_upstreams(chain, [
+        {"a", rows_of(side), Map.put(fixture(side), :ws_url, "ws://127.0.0.1:1/")},
+        {"b", rows_of(block), fixture(block)},
+        {"c", rows_of(block), fixture(block)}
+      ])
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain, block_filter())
+      assert result == rows_of(side)
+      assert meta["selected_provider"]["id"] == "a"
+      assert calls() == %{"a" => 1}
+
+      assert %{"status" => "not_compared", "reason" => "operator_unknown"} =
+               meta["log_check"]["comparison"]
+
+      assert_released(context)
+    end
+  end
+
   describe "a proof" do
     test "that disproves the peer serves the lane as the other disproven",
          %{chain: chain} = context do

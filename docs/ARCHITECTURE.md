@@ -943,7 +943,9 @@ The watcher's helper takes the next candidate the lane would not demote for the 
 `LassoCore.Engine.Quorum.eligible?/2` admits (another provider of a known operator other than
 the lane's, over HTTP, without a declared request budget) and whose tracked head, when
 known, is not below the range's end, through a closed circuit. An operator is inferred from a known vendor or the
-endpoint's host, and separate hostnames alone don't establish separate operators. The peer
+endpoint's host, and separate hostnames alone don't establish separate operators. A lane of
+unknown operator gets no peer, in observation and in a request's own comparison, and its
+accepted answer is served at once as not compared with reason `operator_unknown`. The peer
 sends on a budget and deadline of its own and holds provider capacity only for its send. No
 peer is sent from a WebSocket lane, or while response bytes or attempts in flight are over half
 the node's limits.

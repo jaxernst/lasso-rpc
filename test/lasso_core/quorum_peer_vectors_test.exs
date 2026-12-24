@@ -16,10 +16,17 @@ defmodule LassoCore.QuorumPeerVectorsTest do
           {%{provider: "a"}, false},
           {%{operator: {:host, "a.example"}}, false},
           {%{operator: nil}, false},
+          {%{operator: :unknown}, false},
           {%{transport: :ws}, false},
           {%{budget: :declared}, false}
         ] do
       assert Quorum.eligible?(@lane, Map.merge(@peer, change)) == eligible?, inspect(change)
+    end
+  end
+
+  test "a lane of unknown operator has no peer" do
+    for operator <- [nil, :unknown] do
+      refute Quorum.eligible?(%{@lane | operator: operator}, @peer)
     end
   end
 

@@ -328,6 +328,16 @@ defmodule Lasso.Integration.LogQuorumTest do
     assert_released(context, 1)
   end
 
+  test "a lane whose URLs name two operators asks no peer and is not compared",
+       %{chain: chain} = context do
+    add_upstreams(chain, [{"a", rows(), %{ws_url: "ws://127.0.0.1:1/"}}, {"b", rows()}])
+
+    assert Jason.decode!(get_logs(chain))["result"] == rows()
+    assert calls() == %{"a" => 1}
+    assert {%{sends: 0}, %{reason: :operator_unknown}} = report()
+    assert_released(context)
+  end
+
   test "a peer that fails reports its failure and records no attempt",
        %{chain: chain} = context do
     add_upstreams(chain, [{"a", rows()}, {"b", :server_error}])
