@@ -673,8 +673,6 @@ chains:
         name: "QuickNode World Chain"
         priority: 3
         url: "https://sparkling-autumn-dinghy.worldchain-mainnet.quiknode.pro"
-        ws_url: "wss://sparkling-autumn-dinghy.worldchain-mainnet.quiknode.pro"
-        subscribe_new_heads: true
         request_budget:
           requests_per_second: 1
           burst: 1
