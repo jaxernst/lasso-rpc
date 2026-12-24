@@ -48,12 +48,10 @@ defmodule Lasso.RPC.Selection.SiblingLast do
     |> Rank.sibling_last(groups)
   end
 
-  defp vendor_group(%{template_provider_config: config, transport: transport})
-       when is_map(config) do
-    url =
-      if transport == :ws,
-        do: Map.get(config, :ws_url),
-        else: Map.get(config, :url) || Map.get(config, :http_url)
+  @doc "The known vendor whose host serves the channel's URL, or nil."
+  @spec vendor_group(map()) :: atom() | nil
+  def vendor_group(channel) do
+    url = url(channel)
 
     if is_binary(url) and byte_size(url) <= 2_048 do
       host = URI.parse(url).host
@@ -61,7 +59,45 @@ defmodule Lasso.RPC.Selection.SiblingLast do
     end
   end
 
-  defp vendor_group(_channel), do: nil
+  @doc """
+  A key for who runs an upstream, inferred from a known vendor or else the endpoint's host: its
+  last two labels, erring towards "the same". An IP stays whole and a single-label host counts
+  with its port. One company can still appear under unrelated domains. Nil without a URL.
+  """
+  @spec operator(map()) :: term()
+  def operator(%{} = channel) do
+    case vendor_group(channel) do
+      nil -> channel |> url() |> host_operator()
+      vendor -> {:vendor, vendor}
+    end
+  end
+
+  defp url(%{template_provider_config: config, transport: transport})
+       when is_map(config) do
+    if transport == :ws,
+      do: Map.get(config, :ws_url),
+      else: Map.get(config, :url) || Map.get(config, :http_url)
+  end
+
+  defp url(_channel), do: nil
+
+  defp host_operator(url) when is_binary(url) do
+    case URI.parse(url) do
+      %URI{host: host, port: port} when is_binary(host) and host != "" ->
+        host = String.downcase(host)
+
+        cond do
+          match?({:ok, _}, :inet.parse_address(String.to_charlist(host))) -> {:host, host}
+          not String.contains?(host, ".") -> {:host, host, port}
+          true -> {:host, host |> String.split(".") |> Enum.take(-2) |> Enum.join(".")}
+        end
+
+      _no_host ->
+        nil
+    end
+  end
+
+  defp host_operator(_url), do: nil
 
   @vendor_domains [
     {"alchemy.com", :alchemy},

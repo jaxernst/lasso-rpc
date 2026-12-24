@@ -45,7 +45,8 @@ defmodule Lasso.RPC.LogEvidence do
   alias Lasso.RPC.RoutingEvidence.Workload
   alias Lasso.RPC.RoutingPlan
   alias Lasso.RPC.Selection
-  alias Lasso.RPC.Selection.CandidateCursor
+  alias Lasso.Providers.Catalog
+  alias Lasso.RPC.Selection.{CandidateCursor, SiblingLast}
   alias LassoCore.LogEvidence
 
   @table :lasso_log_evidence
@@ -179,8 +180,7 @@ defmodule Lasso.RPC.LogEvidence do
       end
 
     waited_us = now_us() - started_us
-    answering = walk.channel.instance_id
-    finding = LogEvidence.finding(verdict, plan.selectors, plan.results, plan.sources, answering)
+    finding = finding(verdict, plan.selectors, plan.results, plan.sources, walk.channel)
     emit(verdict, finding.basis, waited_us, walk)
     {finding, %{plan | waited_us: plan.waited_us + waited_us}}
   rescue
@@ -192,6 +192,20 @@ defmodule Lasso.RPC.LogEvidence do
   defp verify(plan, _walk), do: {unverified(:unreadable_answer), plan}
 
   defp unverified(reason), do: LogEvidence.finding({:unverified, reason}, [], %{}, %{}, nil)
+
+  # The finding with its basis judged by operator: evidence from any upstream of the answering
+  # operator, or from one whose operator is unknown, is the answer's own.
+  defp finding(verdict, selectors, results, sources, channel) do
+    own = SiblingLast.operator(channel)
+
+    sources =
+      Map.new(sources, fn {selector, instance} ->
+        operator = instance_operator(instance)
+        {selector, if(independent?(operator, [own]), do: operator, else: :own)}
+      end)
+
+    LogEvidence.finding(verdict, selectors, results, sources, :own)
+  end
 
   @doc "Stops delivery of evidence the request no longer waits for."
   @spec close(plan()) :: :ok
@@ -604,8 +618,7 @@ defmodule Lasso.RPC.LogEvidence do
         _unreadable -> {:unverified, :unreadable_answer}
       end
 
-    answering = walk.channel.instance_id
-    finding = LogEvidence.finding(verdict, side.selectors, side.results, side.sources, answering)
+    finding = finding(verdict, side.selectors, side.results, side.sources, walk.channel)
     waited_us = plan.waited_us + now_us() - started_us
     {finding, %{plan | side: {:read, side}, waited_us: waited_us}}
   rescue
@@ -1121,7 +1134,8 @@ defmodule Lasso.RPC.LogEvidence do
         read =
           for block <- blocks do
             route = confirming_route(plan, block, channel, until_us)
-            {route, compare(plan, block, route, until_us)}
+            outcome = compare(plan, block, route, until_us)
+            {route, if(outcome == :absent and route != channel, do: :none, else: outcome)}
           end
 
         outcomes = for {_route, outcome} <- read, do: outcome
@@ -1156,8 +1170,17 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp prove_rows(verdict, plan, _rows, _until_us), do: {verdict, plan}
 
-  defp compare(plan, {selector, hash}, route, until_us),
-    do: outcome(header_hash(plan, selector, route, until_us), hash)
+  # A header read answered with no block is `:absent`: the upstream has not reached it.
+  defp compare(plan, {selector, hash}, route, until_us) do
+    if until_us > now_us() and match?(%Channel{}, route) do
+      case header_at(route, plan, selector, until_us) do
+        {:error, :evidence_unavailable} -> :absent
+        read -> header_outcome(read, selector, hash)
+      end
+    else
+      :none
+    end
+  end
 
   defp header_hash(plan, selector, route, until_us) do
     if until_us > now_us() and match?(%Channel{}, route),
@@ -1239,12 +1262,36 @@ defmodule Lasso.RPC.LogEvidence do
     end
   end
 
-  # The first usable route, as `in_order/3` puts them, that is neither the evidence's source, the
-  # answering route nor one in `exclude`.
+  # The first usable route, as `in_order/3` puts them, of a known operator that is neither the
+  # answering route's, the evidence source's nor that of an instance in `exclude`. One operator's
+  # second endpoint never vouches for its first, and an unknown operator vouches for none.
   defp other_route(plan, {selector, _hash}, channel, until_us, exclude \\ []) do
-    excluded = [Map.get(plan.sources, selector), channel.instance_id | exclude]
-    route_except(plan, selector, excluded, channel, until_us)
+    others =
+      for instance <- [Map.get(plan.sources, selector) | exclude], instance != nil, do: instance
+
+    answered = [SiblingLast.operator(channel) | Enum.map(others, &instance_operator/1)]
+    {first, rest} = plan.candidates
+    routes = routes(first, rest, plan.scope, selector, until_us)
+
+    plan.scope
+    |> in_order(routes, channel)
+    |> Enum.find(&independent?(SiblingLast.operator(&1), answered))
   end
+
+  defp instance_operator(instance) do
+    case Catalog.get_instance(instance) do
+      {:ok, config} ->
+        transport = if Map.get(config, :url), do: :http, else: :ws
+        SiblingLast.operator(%{template_provider_config: config, transport: transport})
+
+      _unknown ->
+        nil
+    end
+  end
+
+  # Whether an operator is known and none of the `answered` ones, all of which must be known.
+  defp independent?(operator, answered),
+    do: operator != nil and nil not in answered and operator not in answered
 
   defp route_except(plan, selector, excluded, answering, until_us) do
     {first, rest} = plan.candidates

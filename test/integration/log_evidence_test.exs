@@ -866,7 +866,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
     assert result == expected()
-    assert_verdict({:unverified, :unconfirmed}, :independent)
+    assert_verdict({:unverified, :unreached}, :independent)
     assert_verdict(:matched, :same_source)
 
     assert calls() == %{
@@ -876,6 +876,83 @@ defmodule Lasso.Integration.LogEvidenceTest do
              {"b", "eth_getBlockReceipts"} => 1,
              {"a", "eth_getBlockByNumber"} => 2
            }
+  end
+
+  describe "evidence from one operator" do
+    # `b` answers from a block it invented and supplies that block's evidence; `b2` shares its
+    # host, so its operator. Every other upstream is its own operator.
+    setup do
+      fork = moved(block())
+      %{fork: fork, lies: lies(expected(), %{block()["header"]["number"] => fork})}
+    end
+
+    test "never convicts an answer through the source's second endpoint", context do
+      %{chain: chain, fork: fork, lies: lies} = context
+
+      add_upstreams(chain, [
+        {"a", expected(), block(), no_headers()},
+        {"b", lies, fork, %{host: "127.0.0.1"}},
+        {"b2", lies, fork, %{host: "127.0.0.1"}},
+        {"h", expected(), block()}
+      ])
+
+      assert_dispute(get_logs(chain, %{"address" => @wanted}, meta_path(chain)))
+    end
+
+    test "leaves a dispute standing when another operator also serves the invented block",
+         context do
+      %{chain: chain, fork: fork, lies: lies} = context
+
+      add_upstreams(chain, [
+        {"a", expected(), block(), no_headers()},
+        {"b", lies, fork},
+        {"b2", expected(), block()},
+        {"h", expected(), block()}
+      ])
+
+      assert_dispute(get_logs(chain, %{"address" => @wanted}, meta_path(chain)))
+    end
+
+    for {label, third} <- [
+          {"alone", :none},
+          {"or its second endpoint", :sibling},
+          {"beside an honest third operator", :honest}
+        ] do
+      test "never replaces an answer whose own header is late with the source's own match, #{label}",
+           context do
+        %{chain: chain, fork: fork, lies: lies} = context
+        shared = %{host: "127.0.0.1"}
+
+        upstreams =
+          case unquote(third) do
+            :none -> [{"b", lies, fork}]
+            :sibling -> [{"b", lies, fork, shared}, {"b2", lies, fork, shared}]
+            :honest -> [{"b", lies, fork}, {"h", expected(), block()}]
+          end
+
+        add_upstreams(chain, [{"a", expected(), {:slow, 2_000, block()}} | upstreams])
+
+        response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
+        assert response["result"] == expected()
+        assert response["lasso_meta"]["selected_provider"]["id"] in ["a", "h"]
+        assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+      end
+    end
+
+    test "replaces an answer whose own header is late with a match on another operator's evidence",
+         %{chain: chain} do
+      add_upstreams(chain, [
+        {"a", [], {:slow, 2_000, block()}},
+        {"b", expected(), block()},
+        {"c", expected(), block()}
+      ])
+
+      response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
+      assert response["result"] == expected()
+      assert response["lasso_meta"]["selected_provider"]["id"] == "c"
+      assert response["lasso_meta"]["log_check"]["completeness"] == "verified"
+      assert response["lasso_meta"]["log_check"]["evidence_basis"] == "independent"
+    end
   end
 
   for {label, logs} <- [
@@ -1692,7 +1769,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     add_upstreams(chain, [{"a", [], :null}, {"b", longer, block()}])
 
     assert %{"result" => ^longer} = get_logs(chain, %{"address" => @wanted})
-    assert_verdict({:unverified, :unconfirmed}, :independent)
+    assert_verdict({:unverified, :unreached}, :independent)
     assert_verdict({:unverified, :beyond_receipts}, :same_source)
 
     assert calls() == %{
@@ -2770,6 +2847,12 @@ defmodule Lasso.Integration.LogEvidenceTest do
   end
 
   defp block, do: fixture(@block_path)
+
+  defp meta_path(chain), do: "/rpc/priority/#{chain}?include_meta=body"
+
+  defp no_headers,
+    do: %{capabilities: %{unsupported_methods: ["eth_getBlockByNumber", "eth_getBlockByHash"]}}
+
   defp other_block, do: fixture(@other_block_path)
 
   defp fixture(path), do: path |> File.read!() |> :zlib.gunzip() |> Jason.decode!()
@@ -2829,6 +2912,9 @@ defmodule Lasso.Integration.LogEvidenceTest do
           {_name, _logs, _evidence, _config} = upstream -> upstream
         end
 
+      # Each upstream is its own operator unless its config names a shared host.
+      {host, config} = Map.pop(config, :host, "localhost")
+
       ref = {__MODULE__, chain, name}
 
       {:ok, _} =
@@ -2856,7 +2942,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
                    id: name,
                    name: name,
                    priority: priority,
-                   url: "http://127.0.0.1:#{:ranch.get_port(ref)}"
+                   url: "http://#{host}:#{:ranch.get_port(ref)}"
                  }),
                  validate: false
                )

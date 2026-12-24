@@ -697,9 +697,11 @@ of a request the check started for, and is absent otherwise, so a request at `of
 and `log_contents` concern the matching logs committed by the checked blocks' receipts.
 `transactionHash` is outside that commitment.
 `checked_blocks` lists those blocks' hashes and `evidence_basis` says to whom their evidence is
-credited. `same_source` means the answering upstream instance was credited with evidence for at
-least one checked block. `independent` means every checked block was credited to a different
-instance from the one that answered. Those instances may share an operator or backend. Both
+credited. An upstream's operator is inferred from a known vendor or else its endpoint's host, as
+`SiblingLast.operator/1` reads it, so one company under unrelated domains still counts twice.
+`same_source` means evidence for at least one checked block was credited to the answering
+upstream's operator, or to an upstream whose operator is unknown. `independent` means every
+checked block was credited to another known operator than the answering upstream's. Both
 verdicts apply to the checked hashes; `canonicality` stays `unverified`. Any other answer,
 including a held answer served after its alternates failed, keeps all three `unverified`. A
 matched empty result shows only that no returned row broke the filter, not that the range has
@@ -867,8 +869,8 @@ upstream, chose the hash. The cache lives in
 its size, so the bound covers the memory held; decoded, a response's strings can be slices of
 the whole response. A match on a block the answering upstream supplied, for this request or an
 earlier attempt of it, stands as `same_source`. For each numbered block credited to the
-answering instance, Lasso attempts a header read from another eligible instance within the
-remaining wait. A different verified hash at that height records `sources_disagree`. If no
+answering instance, Lasso attempts a header read from another eligible instance of another
+known operator within the remaining wait. A different verified hash at that height records `sources_disagree`. If no
 confirming header arrives, the match stays `same_source`. The headers for both blocks of a
 range are read at once, and a route whose reads failed in the last five minutes is not asked,
 since every such match would wait on it. The basis records which instance the evidence is
@@ -891,16 +893,18 @@ source's word alone when the answer names no row in that block, or names another
 At any height, such an answer is convicted only when one header read during the request reports
 the evidence's hash. That header comes from the answering upstream, whose own block then shows
 its answer wrong, or, when its route cannot be used, from the first route, as evidence reads
-order them, that is neither the answering upstream nor the evidence's source. The read gets
-the rest of the answer's wait. A header naming another hash leaves the answer unverified
-(`sources_disagree`); no header in time leaves it `unconfirmed`, as with a provider that has not
-reached the block yet.
+order them, whose known operator is neither the answering upstream's nor the evidence source's,
+so a second endpoint of the source cannot convict an answer. The read gets the rest of the
+answer's wait. A header naming another hash leaves the answer unverified (`sources_disagree`).
+A null block from the answering upstream's own route says it has not reached the block
+(`unreached`); a late, failed or unreadable header, a null block from another route, or no such
+route leaves it `unconfirmed`.
 A contradiction (an omitted, altered, extra or
 reordered row) releases the answer and fails over like a typed head-policy rejection, within the
 request's pins, deadline and send budget, and exhaustion answers
 `-32000 Upstream logs contradict block evidence`, also when every upstream's own header names a
 block whose logs each one left out. An
-`unconfirmed`, `sources_disagree` or `transaction_hash_mismatch` answer is held, unreleased, and the request's other
+`unreached`, `unconfirmed`, `sources_disagree` or `transaction_hash_mismatch` answer is held, unreleased, and the request's other
 candidates are tried within its pins, deadline and send budget. So is a `malformed_answer`: its
 blocks are proven, but a row the proof cannot read cannot be shown to match them. While an
 answer is held, a history refusal spends one of those sends, so a caller who already has an
@@ -916,9 +920,11 @@ an answer rather than a walk over every candidate. Any other alternate is releas
 goes on. For an answer held for another reason, the first alternate that
 matches the evidence is served, as is one that holds every log the evidence has
 (`beyond_receipts`, `bloom_only`) or that no check judged (`disabled`); any other is released
-and the walk goes on. A checked alternate replaces a `sources_disagree` or `transaction_hash_mismatch` hold only when another
-upstream instance supplied its evidence, so a provider whose answer matches a block it invented
-itself never does. The runner retains the provisional answer and its evidence, and the Engine
+and the walk goes on. A checked alternate replaces an `unconfirmed`, `sources_disagree` or `transaction_hash_mismatch`
+hold only when its evidence is `independent`, so a provider, or another endpoint of its operator,
+whose answer matches a block it invented itself never does, even when the held answer's own header
+was only late. An `unreached` hold, from a provider that is behind, gives way to the first
+alternate that matches, its own evidence included. The runner retains the provisional answer and its evidence, and the Engine
 drives the alternate client sends through the existing retry path. If no eligible alternate
 replaces the held answer, the runner serves it unverified to a live caller, so a provider that is
 behind and answers `[]` is replaced when an honest one is available. A held `sources_disagree`
@@ -971,8 +977,8 @@ Setting `:lasso, :log_evidence` to `false` also leaves a request already running
 with its verdict, reason, evidence basis and wait, and each evidence read emits
 `[:lasso, :rpc, :log_evidence, :read]` once, with its method and provider. The basis is
 `:same_source` when any block's evidence, fetched or cached, is credited to the answering
-upstream instance, `:independent` when it is all credited to others, and `:none` without
-evidence. `:independent` does not mean the block is canonical: two upstreams that invent the same
+upstream's operator or to an unknown one, `:independent` when it is all credited to other known
+operators, and `:none` without evidence. `:independent` does not mean the block is canonical: two upstreams that invent the same
 block vouch for each other.
 The request keeps the verdict, basis and verified block hashes for client log metadata.
 

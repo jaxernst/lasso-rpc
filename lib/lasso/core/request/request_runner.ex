@@ -23,11 +23,18 @@ defmodule Lasso.RPC.RequestRunner do
 
   # Log evidence verdicts that hold an answer while the request's other candidates are tried. A
   # malformed answer has a row the proof cannot read in blocks it has already proven.
-  @held [:unconfirmed, :sources_disagree, :transaction_hash_mismatch, :malformed_answer]
+  @held [
+    :unconfirmed,
+    :unreached,
+    :sources_disagree,
+    :transaction_hash_mismatch,
+    :malformed_answer
+  ]
 
-  # The held verdicts on which two upstreams disagree, so that only evidence the alternate did
-  # not supply itself can show it complete.
-  @disputed [:sources_disagree, :transaction_hash_mismatch]
+  # The held verdicts on which two upstreams disagree, or whose own header did not come, so that
+  # only evidence from another operator than the alternate's can show it complete. An answer held
+  # because its upstream has not reached the block is not among them.
+  @disputed [:sources_disagree, :transaction_hash_mismatch, :unconfirmed]
 
   # An answer held because upstreams disagree about a block, the one hold with two sides of
   # evidence.
@@ -435,8 +442,9 @@ defmodule Lasso.RPC.RequestRunner do
   # header did not confirm the evidence's block, that names other transaction hashes, or with a
   # row the proof cannot read, is held while the request's other candidates are tried. It gives
   # way to an alternate that matches the evidence or holds every log it has, or that was not
-  # checked. Once any header in the request has named another block, or two upstreams disagree,
-  # only evidence the alternate did not supply itself can show it complete. While a dispute about
+  # checked. Once any header in the request has named another block, or the held answer's own
+  # header disagreed or did not come, only evidence from another operator than the alternate's
+  # can show it complete. While a dispute about
   # a block is open, an alternate settles nothing unless it names its own block at every height,
   # through its rows or its own upstream's header. Naming the original evidence's block everywhere
   # keeps its first verdict; naming another sends it to the dispute's other side, the evidence of

@@ -346,16 +346,19 @@ defmodule LassoCore.LogEvidence do
 
   @doc """
   The verdict once each block `to_confirm/5` named was read again: `:same` when the header names
-  the evidence's hash, `:other` when it names another and `:none` without a header in time. Only
-  every block agreeing refuses the answer; otherwise it is unverified and held while other
-  upstreams are tried.
+  the evidence's hash, `:other` when it names another, `:absent` when the answering upstream's
+  own header read found no such block, and `:none` without a header in time. Only every block
+  agreeing refuses the answer; otherwise it is unverified and held while other upstreams are
+  tried, as `:unreached` when the answering upstream has not reached a block and every other
+  block agreed, and as `:unconfirmed` when a header did not come.
   """
-  @spec confirmed(verdict(), [:same | :other | :none]) :: verdict()
+  @spec confirmed(verdict(), [:same | :other | :absent | :none]) :: verdict()
   def confirmed(verdict, outcomes) do
     cond do
       :lists.member(:other, outcomes) -> {:unverified, :sources_disagree}
       :lists.all(fn outcome -> outcome == :same end, outcomes) -> convicted(verdict)
-      true -> {:unverified, :unconfirmed}
+      :lists.member(:none, outcomes) -> {:unverified, :unconfirmed}
+      true -> {:unverified, :unreached}
     end
   end
 
