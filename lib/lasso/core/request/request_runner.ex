@@ -100,10 +100,39 @@ defmodule Lasso.RPC.RequestRunner do
   defp selected(observation, walk), do: Shell.finish(observation, walk)
 
   defp step(state, event) do
+    {state, waiting} = read_peer(state, event)
     now = System.monotonic_time(:microsecond)
-    {engine, commands} = Engine.step(state.engine, event, now, div(now, 1_000))
+
+    {engine, commands} =
+      Enum.reduce(waiting ++ [event], {state.engine, []}, fn event, {engine, _held} ->
+        Engine.step(engine, event, now, div(now, 1_000))
+      end)
+
     execute_commands(commands, %{state | engine: engine})
   end
+
+  # A peer report already waiting reaches the Engine before the lane's result, so a lane that
+  # fails late is settled against the peer's answer instead of a pending peer. While the lane is
+  # open the Engine only holds on a peer result, so it leaves nothing to run.
+  defp read_peer(
+         %{
+           engine: %{quorum: %{lane: :open}},
+           quorum: %{peer: {:running, id, %{ref: ref, monitor: monitor} = peer}}
+         } = state,
+         {:result, lane, _result}
+       )
+       when lane != id do
+    receive do
+      {^ref, outcome} ->
+        Process.demonitor(monitor, [:flush])
+        {state, peer_event} = peer_report(state, id, peer, outcome)
+        {state, [peer_event]}
+    after
+      0 -> {state, []}
+    end
+  end
+
+  defp read_peer(state, _event), do: {state, []}
 
   defp execute_commands(commands, %{quorum: %{}} = state), do: quorum(commands, state)
   defp execute_commands([command], state), do: execute(command, state)
@@ -1318,7 +1347,12 @@ defmodule Lasso.RPC.RequestRunner do
       else: step(state, :timeout)
   end
 
-  defp peer_answered(%{walk: walk} = state, id, peer, outcome) do
+  defp peer_answered(state, id, peer, outcome) do
+    {state, event} = peer_report(state, id, peer, outcome)
+    step(state, event)
+  end
+
+  defp peer_report(%{walk: walk} = state, id, peer, outcome) do
     {observed, report, peer_walk} = LogQuorum.settle_peer(outcome, peer, walk.ctx)
     state = %{state | walk: %{walk | ctx: peer_walk.ctx}}
     state = put_in(state.quorum.peer, {:settled, id, peer_walk.channel})
@@ -1328,13 +1362,13 @@ defmodule Lasso.RPC.RequestRunner do
         state = record(state, observed, %{outcome: :success, category: nil, code: nil})
         state = %{state | attempts: Map.put(state.attempts, id, peer_walk.attempt)}
         facts = LogQuorum.facts(peer_walk.attempt, peer.sent_head)
-        step(state, {:result, id, {:ok, observed.route, facts}})
+        {state, {:result, id, {:ok, observed.route, facts}}}
 
       Ending.authoritative_not_dispatched?(observed.ending) ->
         %{channel: channel} = peer_walk
 
         budget =
-          Budget.release_dispatch(
+          Budget.release_peer_dispatch(
             state.walk.ctx.request.budget,
             channel.instance_id,
             channel.transport
@@ -1342,21 +1376,15 @@ defmodule Lasso.RPC.RequestRunner do
 
         state = request(state, %{state.walk.ctx.request | budget: budget})
 
-        step(
-          state,
-          {:result, id, {:predispatch, :peer, {:route, {:attempt_refused, :unsent}}, nil}}
-        )
+        {state, {:result, id, {:predispatch, :peer, {:route, {:attempt_refused, :unsent}}, nil}}}
 
       true ->
         {attempt, translation} = failure(peer_walk, observed, report.details)
         state = record_failure(state, observed, attempt, translation)
         state = %{state | attempts: Map.put(state.attempts, id, attempt)}
 
-        step(
-          state,
-          {:result, id,
-           {:failure, observed.route, attempt.error.category, :fallback, translation}}
-        )
+        {state,
+         {:result, id, {:failure, observed.route, attempt.error.category, :fallback, translation}}}
     end
   end
 

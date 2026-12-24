@@ -506,12 +506,10 @@ defmodule Lasso.RPC.LogQuorum do
   defp reserved(reserved, _peer), do: reserved
 
   defp reserve_peer(%{ctx: %{request: %{budget: budget} = request} = ctx} = peer) do
-    budget = %{budget | dispatch_limit: budget.dispatch_limit + 1}
-
     with {:ok, {instance, transport}, now, fallback} <- Shell.reservation(peer),
          {:ok, budget} <- Budget.admit_candidate(budget, now),
          {:ok, budget, timeout} <-
-           Budget.reserve_dispatch(budget, instance, transport, now, fallback) do
+           Budget.reserve_peer_dispatch(budget, instance, transport, now, fallback) do
       ctx = %{ctx | request: %{request | budget: budget}}
       {:ok, %{peer | ctx: ctx}, Budget.attempt_deadline_us(budget, now, timeout)}
     else

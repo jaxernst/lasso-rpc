@@ -801,7 +801,8 @@ has a different inferred operator key before it is served, unless `:lasso, :log_
 `false`. The runner runs `LassoCore.Engine` with its `{:log_quorum, settings}` policy: beside
 the lane's first send it starts a peer that repeats the client's request in a monitored helper,
 on a send reserved beyond the lane's allowance, and waits for both answers in the request
-process.
+process. The peer's send is counted apart from the lane's, so the lane's first attempt keeps the
+60% share of the remaining time that leaves room to fail over.
 
 The peer is the next candidate `LassoCore.Engine.Quorum.eligible?/2` admits, as for
 observation, with two differences: a provider with a declared request budget may be the peer
@@ -831,7 +832,8 @@ late, refused or failed, a lane that failed while the peer answered) never fails
 the answer at hand is served. A lane error that Lasso returns at once without a comparison,
 such as invalid params, is returned at once and the peer is cancelled; when the lane fails in a
 way failover covers and runs out of candidates, the peer's answer is awaited until the
-request's wait ends and served. A peer's failure ranks in the lane's error choice as another
+request's wait ends and served. A peer report that has already arrived is read before any lane
+result, so a lane that ends at the deadline is settled against the peer's answer. A peer's failure ranks in the lane's error choice as another
 candidate's would. When every provider refuses, a range or size refusal from any of them,
 whether translated range advice or the provider's own message refusing the range's width or
 its result's size, wins over every other error, so a compared request never answers a 500

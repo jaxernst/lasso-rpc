@@ -29,6 +29,7 @@ defmodule LassoCore.Budget do
   @type dispatch_refusal :: :deadline_exhausted | :dispatch_budget_exhausted | :duplicate_dispatch
 
   @type t :: %{
+          optional(:peer_dispatches) => non_neg_integer(),
           deadline_us: integer(),
           original_timeout_ms: non_neg_integer(),
           execution_safety: execution_safety(),
@@ -134,6 +135,45 @@ defmodule LassoCore.Budget do
   end
 
   @doc """
+  Reserves the send of a request's comparison peer, one past the lane's own limit. The send is
+  counted, but not as one of the lane's, so the lane's first attempt keeps the share of time
+  that leaves room to fail over.
+  """
+  @spec reserve_peer_dispatch(t(), String.t(), transport(), integer(), fallback()) ::
+          {:ok, t(), pos_integer()} | {:error, dispatch_refusal()}
+  def reserve_peer_dispatch(
+        %{dispatch_limit: limit} = budget,
+        instance_id,
+        transport,
+        now_us,
+        fallback
+      ) do
+    case reserve_dispatch(
+           %{budget | dispatch_limit: limit + 1},
+           instance_id,
+           transport,
+           now_us,
+           fallback
+         ) do
+      {:ok, updated, timeout} ->
+        {:ok, Map.put(updated, :peer_dispatches, Map.get(budget, :peer_dispatches, 0) + 1),
+         timeout}
+
+      refused ->
+        refused
+    end
+  end
+
+  @doc "Returns a comparison peer's reservation for a send that never left."
+  @spec release_peer_dispatch(t(), String.t(), transport()) :: t()
+  def release_peer_dispatch(budget, instance_id, transport) do
+    case release_dispatch(budget, instance_id, transport) do
+      ^budget -> budget
+      released -> Map.put(released, :peer_dispatches, Map.get(budget, :peer_dispatches, 1) - 1)
+    end
+  end
+
+  @doc """
   Whole milliseconds an attempt waits for its upstream from `now_us` until its deadline
   `deadline_us`, both counted from the request's start: the time left rounded up, and at
   least 1.
@@ -198,11 +238,14 @@ defmodule LassoCore.Budget do
     do: max(@minimum_attempt_ms, share(remaining_ms, 60))
 
   defp attempt_timeout_ms(
-         %{execution_safety: :replay_safe, dispatch_count: 1},
+         %{execution_safety: :replay_safe, dispatch_count: count} = budget,
          remaining_ms,
          :fallback_available
-       ),
-       do: min(remaining_ms, max(@minimum_attempt_ms, share(remaining_ms, 60)))
+       ) do
+    if count - Map.get(budget, :peer_dispatches, 0) == 1,
+      do: min(remaining_ms, max(@minimum_attempt_ms, share(remaining_ms, 60))),
+      else: remaining_ms
+  end
 
   defp attempt_timeout_ms(_budget, remaining_ms, _fallback), do: remaining_ms
 

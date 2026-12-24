@@ -96,6 +96,14 @@ defmodule Lasso.Test.LogUpstreams do
       logs(conn, request, Enum.at(behaviours, index))
     end
 
+    # Sends the head of the reply, then drops the connection.
+    defp logs(conn, request, {:dropped, logs}) do
+      body = Jason.encode!(%{jsonrpc: "2.0", id: request["id"], result: logs})
+      conn = send_chunked(conn, 200)
+      {:ok, _conn} = chunk(conn, binary_part(body, 0, div(byte_size(body), 2)))
+      Process.exit(self(), :kill)
+    end
+
     defp logs(conn, _request, :server_error), do: send_resp(conn, 500, "unavailable")
     defp logs(conn, _request, :rate_limited), do: send_resp(conn, 429, "slow down")
     defp logs(conn, _request, :invalid), do: send_resp(conn, 200, "not json")
@@ -331,6 +339,10 @@ defmodule Lasso.Test.LogUpstreams do
   def logs(:timeout), do: {:slow, 1_000, rows()}
 
   def logs(:late), do: {:slow, 3_000, rows()}
+
+  def logs(:stall), do: {:slow, 4_000, rows()}
+
+  def logs(:dropped), do: {:dropped, rows()}
 
   def logs(:range_refused), do: {:error, -32_005, "query returned more than 10000 results"}
 

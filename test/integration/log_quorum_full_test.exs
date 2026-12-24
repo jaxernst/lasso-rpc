@@ -1279,6 +1279,57 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       end
     end
 
+    for {name, others} <- [{"one other provider", ["b"]}, {"two other providers", ["b", "c"]}] do
+      test "that stalls fails over as with the check off, with #{name}",
+           %{chain: chain} = context do
+        timeouts = Application.get_env(:lasso, :method_timeouts)
+        on_exit(fn -> restore(:method_timeouts, timeouts) end)
+        Application.put_env(:lasso, :method_timeouts, %{"eth_getLogs" => 2_000})
+        quiet = %{background_observations: false}
+        others = unquote(others)
+
+        add_upstreams(chain, [{"a", logs(:stall), quiet} | Enum.map(others, &{&1, rows(), quiet})])
+
+        {elapsed_us, reply} = :timer.tc(fn -> meta(chain) end)
+        assert %{"result" => result, "lasso_meta" => meta} = reply
+        assert result == rows()
+        assert elapsed_us < 2_000_000
+        assert Map.keys(calls()) == ["a" | others]
+
+        if others == ["b", "c"] do
+          assert meta["selected_provider"]["id"] == "c"
+          assert %{"status" => "compared", "peer" => "b"} == meta["log_check"]["comparison"]
+        else
+          assert %{"status" => "not_compared", "reason" => "lane_failed"} =
+                   meta["log_check"]["comparison"]
+        end
+
+        assert_released(context, :any)
+      end
+    end
+
+    # The check never costs an answer: wherever one provider stalls, refuses, fails or drops the
+    # connection, first or second, the request answers right whenever the check off answers.
+    @tag timeout: 600_000
+    test "and the peer answer whenever the check off does, whatever one provider does" do
+      timeouts = Application.get_env(:lasso, :method_timeouts)
+      on_exit(fn -> restore(:method_timeouts, timeouts) end)
+      Application.put_env(:lasso, :method_timeouts, %{"eth_getLogs" => 2_000})
+
+      lost =
+        for fault <- [:stall, :rate_limited, :server_error, :dropped],
+            providers <- [2, 3],
+            at <- [0, 1],
+            order = List.replace_at(List.duplicate(:rows, providers), at, fault),
+            off = answered(order, "off"),
+            match?({:result, _}, off),
+            full = answered(order, "full"),
+            full != off,
+            do: {order, full}
+
+      assert lost == []
+    end
+
     test "and the peer both failing return an upstream error, never a dispute",
          %{chain: chain} = context do
       quiet = %{background_observations: false}
@@ -1432,6 +1483,22 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     case Jason.decode!(response.body) do
       %{"error" => error} -> Map.take(error, ["code", "message", "data"])
       body -> {:result, body["result"]}
+    end
+  end
+
+  defp answered(order, level) do
+    chain = new_chain()
+    :ok = put_chain(chain, level)
+    names = Enum.take(["a", "b", "c"], length(order))
+    quiet = %{background_observations: false}
+    add_upstreams(chain, Enum.zip_with(order, names, &{&2, logs(&1), quiet}))
+    {:ok, response} = request(chain, filter(), 8_000)
+    _ = calls()
+    drop_chain(chain, names)
+
+    case Jason.decode!(response.body) do
+      %{"result" => result} -> {:result, result}
+      %{"error" => error} -> Map.take(error, ["code", "message"])
     end
   end
 
