@@ -32,9 +32,11 @@ permissions:
 env:
   RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
 
+# A run for a tag is never cancelled, since it may be attaching files; other runs on a ref
+# replace each other.
 concurrency:
-  group: standalone-archives-${{ github.ref }}
-  cancel-in-progress: true
+  group: standalone-archives-${{ inputs.tag || github.event.release.tag_name || github.ref }}
+  cancel-in-progress: ${{ !(inputs.tag || github.event.release.tag_name) }}
 
 # Linux and macOS each build, check, attest and publish on their own path, so a missing
 # macOS runner holds back only the macOS archive. Each path runs the same steps.
