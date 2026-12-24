@@ -173,19 +173,18 @@ defmodule Lasso.Integration.WebSocketMessageHandlingTest do
 
     :ok = :sys.suspend(manager)
     on_exit(fn -> if Process.alive?(manager), do: :sys.resume(manager) end)
-    before = Ingress.stats().messages
+    %{owner_bytes: limit, rejected: refused} = Ingress.stats()
+    {:ok, held} = Ingress.reserve(:lasso_stream_ingress, manager, limit)
 
-    for _ <- 1..129 do
-      TestSupport.MockWSClient.emit_subscription_notification(socket, upstream_id, %{
-        "number" => "0x1",
-        "hash" => "0xabc"
-      })
+    TestSupport.MockWSClient.emit_subscription_notification(socket, upstream_id, %{
+      "number" => "0x1",
+      "hash" => "0xabc"
+    })
 
-      :sys.get_state(socket)
-      socket_status(socket_id)
-    end
-
-    assert Ingress.stats().messages == before + 128
+    :sys.get_state(socket)
+    socket_status(socket_id)
+    assert Ingress.stats().rejected == refused + 1
+    Ingress.release(held)
 
     TestSupport.MockWSClient.emit_message(socket, %{
       "jsonrpc" => "2.0",

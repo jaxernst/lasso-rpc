@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A large notification with `params` first was dropped. An upstream's `eth_subscription` message is now recognised whatever the order of its keys. Before, one that put `params` before `method` was dropped without a sign when its `method` came after the first 2,000 bytes. No known node sends that order.
+- WebSocket subscriptions no longer close with `1011` because several of them got events in the same instant. Inside Lasso, their processes update one shared counter before each hand-over, and one that lost that race 16 times was treated as overloaded, although nothing was full. It could happen with ten `logs` filters on one busy block, and was likelier right after a start. The counters now can't lose a race. The limit of 128 queued messages for each receiving process is gone too, so one block with hundreds of matching logs no longer reaches it. The byte limits stay: 32 MiB for each receiving process and 128 MiB on the node, with at least 4 KiB counted for each message. A client that reads too slowly is still closed with `1013` at its own limit. In Prometheus, `lasso_stream_ingress_bytes` and `lasso_stream_ingress_messages` now show what was held at the last audit, every 100 ms, and the rejection reasons `contention` and `owner_messages` no longer occur.
+
 ## [0.16.0] - 2026-12-26
 
 ### Added

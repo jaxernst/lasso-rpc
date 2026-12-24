@@ -84,8 +84,9 @@ defmodule Lasso.RPC.EnvelopeParser do
       :notification ->
         parse_notification(json_bytes)
 
+      # A notification whose `params` come first can have its `method` past the scanned part.
       {:error, _} = err ->
-        err
+        with {:error, _} <- parse_notification(json_bytes), do: err
     end
   end
 

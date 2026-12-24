@@ -2,32 +2,41 @@ defmodule Lasso.Core.Streaming.Ingress do
   @moduledoc """
   Node-local admission for payload-bearing internal WebSocket messages.
 
-  Fixed ETS shards bound bytes and message counts before a payload is sent.
-  Reservations belong to the recipient and are released after processing, or
-  reclaimed when that recipient dies. The application owns the production
-  table so restarting the audit process cannot forget queued payloads.
+  A message is charged to its recipient before it is sent and released once it is processed. The
+  charge is the message's external term size, at least 4 KiB. It bounds admission and isn't a
+  measurement of memory.
 
-  This budget is separate from retained replay history and downstream delivery
-  in ContinuityBudget. Their configured node limits form the combined envelope.
+  Each recipient has one row with the bytes and messages it holds, updated atomically, so senders
+  that meet at one recipient never have to try again. The node has one more row: what the last audit
+  found in all recipients' rows, and what was admitted since. A message is admitted when both plus
+  its own charge fit the node limit, in one conditional update. A refusal takes back only the
+  recipient's charge.
+
+  Every 100 ms the audit drops the rows of dead recipients, adds up the rest and takes away what had
+  been admitted when it began. A message admitted meanwhile is already in its recipient's row, so it
+  is counted once or twice until the next audit, never missed. Released bytes free the node's room at
+  that audit, and a restarted auditor starts with one. The application owns the table, so a restart
+  keeps what is queued.
+
+  A sender killed between its charge and its send leaves that charge on the recipient until the
+  recipient ends.
+
+  This budget is separate from retained replay history and downstream delivery in
+  `ContinuityBudget`. Their configured node limits form the combined envelope.
   """
 
   use GenServer
 
   @table :lasso_stream_ingress
-  @shards 4
   @node_bytes 128 * 1_024 * 1_024
   @owner_bytes 32 * 1_024 * 1_024
-  @owner_messages 128
-  @shard_messages 512
-  @attempts 16
+  @least_charge 4_096
 
-  @type token :: {:ets.tid(), non_neg_integer(), {reference(), reference()}}
+  @type token :: {:ets.tid(), pid(), pos_integer(), reference()}
   @type error ::
           {:error,
            :budget_unavailable
-           | :contention
            | :recipient_down
-           | :owner_messages
            | :owner_bytes
            | :node_capacity}
 
@@ -49,14 +58,11 @@ defmodule Lasso.Core.Streaming.Ingress do
         Application.get_env(:lasso, :websocket_ingress_owner_byte_limit, @owner_bytes)
       )
 
-    owner_messages = Keyword.get(opts, :owner_messages, @owner_messages)
-    shards = Keyword.get(opts, :shards, @shards)
-
     unless Enum.all?(
-             [node_bytes, owner_bytes, owner_messages, shards],
+             [node_bytes, owner_bytes],
              &(is_integer(&1) and &1 > 0)
            ) and
-             owner_bytes <= node_bytes and div(node_bytes, shards) >= 256 do
+             owner_bytes >= @least_charge and owner_bytes <= node_bytes do
       raise ArgumentError, "invalid WebSocket ingress limits"
     end
 
@@ -70,15 +76,12 @@ defmodule Lasso.Core.Streaming.Ingress do
       ])
 
     config = %{
-      shards: shards,
       node_bytes: node_bytes,
-      shard_bytes: div(node_bytes, shards),
-      owner_bytes: owner_bytes,
-      owner_messages: owner_messages
+      owner_bytes: owner_bytes
     }
 
     :ets.insert(table, {:config, config})
-    for shard <- 0..(shards - 1), do: :ets.insert(table, {shard, 0, %{}})
+    :ets.insert(table, {:node, 0, 0, 0, 0})
     :ets.insert(table, {:stats, 0, 0, 0})
     table
   end
@@ -120,21 +123,78 @@ defmodule Lasso.Core.Streaming.Ingress do
   def reserve(table, owner, bytes) when is_pid(owner) and is_integer(bytes) and bytes >= 0 do
     table = :ets.whereis(table)
     [{:config, config}] = :ets.lookup(table, :config)
-    shard = :erlang.phash2(owner, config.shards)
-    reference = {make_ref(), :atomics.new(1, signed: false)}
-    result = reserve_in(table, shard, owner, reference, max(bytes, 256), config, @attempts)
-    if match?({:error, _}, result), do: :ets.update_counter(table, :stats, {2, 1})
-    result
+    charge = max(bytes, @least_charge)
+
+    cond do
+      charge > config.owner_bytes ->
+        reject(table, :owner_bytes)
+
+      not Process.alive?(owner) ->
+        reject(table, :recipient_down)
+
+      owner_bytes(table, owner) + charge > config.owner_bytes ->
+        reject(table, :owner_bytes)
+
+      true ->
+        reserve_owner(table, owner, charge, config)
+    end
   rescue
     ArgumentError -> {:error, :budget_unavailable}
+  end
+
+  defp owner_bytes(table, owner) do
+    case :ets.lookup(table, {:owner, owner}) do
+      [{_, bytes, _}] -> bytes
+      [] -> 0
+    end
+  end
+
+  defp admit_node(table, charge, limit) do
+    :ets.select_replace(table, [
+      {{:node, :"$1", :"$2", :"$3", :"$4"}, [{:"=<", {:+, {:+, :"$1", :"$2"}, charge}, limit}],
+       [{{:node, :"$1", {:+, :"$2", charge}, :"$3", {:+, :"$4", 1}}}]}
+    ])
+  end
+
+  defp reserve_owner(table, owner, charge, config) do
+    released = :atomics.new(1, signed: false)
+
+    [bytes, _count] =
+      :ets.update_counter(table, {:owner, owner}, [{2, charge}, {3, 1}], {{:owner, owner}, 0, 0})
+
+    cond do
+      not Process.alive?(owner) ->
+        debit_owner(table, owner, charge)
+        reject(table, :recipient_down)
+
+      bytes > config.owner_bytes ->
+        debit_owner(table, owner, charge)
+        reject(table, :owner_bytes)
+
+      true ->
+        if admit_node(table, charge, config.node_bytes) == 0 do
+          debit_owner(table, owner, charge)
+          reject(table, :node_capacity)
+        else
+          {:ok, {table, owner, charge, released}}
+        end
+    end
+  end
+
+  defp reject(table, reason) do
+    :ets.update_counter(table, :stats, {2, 1})
+    {:error, reason}
   end
 
   @spec release(token() | nil) :: :ok
   def release(nil), do: :ok
 
-  def release({table, shard, {_ref, released} = reference}) do
-    :atomics.put(released, 1, 1)
-    _result = release_in(table, shard, reference, @attempts)
+  def release({table, owner, bytes, released}) do
+    if :atomics.compare_exchange(released, 1, 0, 1) == :ok do
+      debit_owner(table, owner, bytes)
+      :ets.update_counter(table, :stats, {3, 1})
+    end
+
     :ok
   rescue
     ArgumentError -> :ok
@@ -144,17 +204,20 @@ defmodule Lasso.Core.Streaming.Ingress do
   def stats(table \\ @table) do
     [{:config, config}] = :ets.lookup(table, :config)
 
-    {bytes, count} =
-      Enum.reduce(0..(config.shards - 1), {0, 0}, fn shard, {bytes, count} ->
-        [{^shard, used, entries}] = :ets.lookup(table, shard)
-        {bytes + used, count + map_size(entries)}
-      end)
+    [{:node, cached_bytes, since_bytes, cached_msgs, since_msgs}] = :ets.lookup(table, :node)
 
     [{:stats, rejected, released, reclaimed}] = :ets.lookup(table, :stats)
 
     Map.merge(config, %{
-      used_bytes: bytes,
-      messages: count,
+      used_bytes: cached_bytes,
+      admission_bytes: cached_bytes + since_bytes,
+      cached_bytes: cached_bytes,
+      since_bytes: since_bytes,
+      cached_messages: cached_msgs,
+      since_messages: since_msgs,
+      owner_count: :ets.select_count(table, [{{{:owner, :_}, :_, :_}, [], [true]}]),
+      messages: cached_msgs,
+      admission_messages: cached_msgs + since_msgs,
       rejected: rejected,
       released: released,
       reclaimed: reclaimed
@@ -164,6 +227,7 @@ defmodule Lasso.Core.Streaming.Ingress do
   @impl true
   def init(opts) do
     table = Keyword.get(opts, :table, @table)
+    audit(table)
     Process.send_after(self(), :audit, 100)
     {:ok, table}
   end
@@ -177,91 +241,40 @@ defmodule Lasso.Core.Streaming.Ingress do
 
   @spec audit(atom()) :: :ok
   def audit(table \\ @table) do
-    [{:config, config}] = :ets.lookup(table, :config)
-    for shard <- 0..(config.shards - 1), do: audit_shard(table, shard, @attempts)
+    [{:node, cached, since, cached_msgs, since_msgs}] = :ets.lookup(table, :node)
+    {bytes, messages} = live_usage(table)
+
+    :ets.update_counter(table, :node, [
+      {2, bytes - cached},
+      {3, -since},
+      {4, messages - cached_msgs},
+      {5, -since_msgs}
+    ])
+
     :ok
   end
 
-  defp reserve_in(_table, _shard, _owner, _reference, _bytes, _config, 0),
-    do: {:error, :contention}
-
-  defp reserve_in(table, shard, owner, reference, bytes, config, attempts) do
-    [row = {^shard, used, entries}] = :ets.lookup(table, shard)
-
-    {owner_bytes, owner_messages} =
-      Enum.reduce(entries, {0, 0}, fn
-        {_ref, {^owner, charge}}, {sum, count} -> {sum + charge, count + 1}
-        _, total -> total
-      end)
-
-    cond do
-      not Process.alive?(owner) ->
-        {:error, :recipient_down}
-
-      owner_messages >= config.owner_messages ->
-        {:error, :owner_messages}
-
-      owner_bytes + bytes > config.owner_bytes ->
-        {:error, :owner_bytes}
-
-      used + bytes > config.shard_bytes or map_size(entries) >= @shard_messages ->
-        {:error, :node_capacity}
-
-      true ->
-        next = {shard, used + bytes, Map.put(entries, reference, {owner, bytes})}
-
-        if replace(table, row, next),
-          do: {:ok, {table, shard, reference}},
-          else: reserve_in(table, shard, owner, reference, bytes, config, attempts - 1)
-    end
-  end
-
-  defp release_in(_table, _shard, _reference, 0), do: :contended
-
-  defp release_in(table, shard, reference, attempts) do
-    [row = {^shard, used, entries}] = :ets.lookup(table, shard)
-
-    case Map.pop(entries, reference) do
-      {nil, _} ->
-        :ok
-
-      {{_owner, bytes}, remaining} ->
-        if replace(table, row, {shard, used - bytes, remaining}) do
-          :ets.update_counter(table, :stats, {3, 1})
-          :ok
+  defp live_usage(table) do
+    Enum.reduce(:ets.match_object(table, {{:owner, :_}, :_, :_}), {0, 0}, fn
+      {{:owner, owner} = key, used, count}, {bytes, messages} ->
+        if Process.alive?(owner) do
+          {bytes + used, messages + count}
         else
-          release_in(table, shard, reference, attempts - 1)
-        end
-    end
-  end
-
-  defp audit_shard(_table, _shard, 0), do: :ok
-
-  defp audit_shard(table, shard, attempts) do
-    [row = {^shard, used, entries}] = :ets.lookup(table, shard)
-
-    {remaining, bytes, removed} =
-      Enum.reduce(entries, {%{}, 0, []}, fn
-        {ref, {owner, charge} = entry}, {kept, reclaimed, removed} ->
-          {_id, released} = ref
-
-          if not Process.alive?(owner) or :atomics.get(released, 1) == 1 do
-            {kept, reclaimed + charge, [ref | removed]}
-          else
-            {Map.put(kept, ref, entry), reclaimed, removed}
+          case :ets.take(table, key) do
+            [{^key, _, reclaimed}] -> :ets.update_counter(table, :stats, {4, reclaimed})
+            [] -> :ok
           end
-      end)
 
-    if removed != [] do
-      if replace(table, row, {shard, used - bytes, remaining}) do
-        :ets.update_counter(table, :stats, {4, length(removed)})
-      else
-        audit_shard(table, shard, attempts - 1)
-      end
-    end
-
-    :ok
+          {bytes, messages}
+        end
+    end)
   end
 
-  defp replace(table, old, new), do: :ets.select_replace(table, [{old, [], [{:const, new}]}]) == 1
+  defp debit_owner(table, owner, bytes) do
+    :ets.update_counter(table, {:owner, owner}, [{2, -bytes}, {3, -1}])
+    :ok
+  rescue
+    # The audit has dropped this dead recipient's row.
+    ArgumentError -> :ok
+  end
 end

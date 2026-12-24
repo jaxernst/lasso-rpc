@@ -298,12 +298,17 @@ defmodule Lasso.Test.Harness.Fleet do
     def websocket_info({:fixture_notification, subscription, result}, fleet),
       do:
         {:reply,
-         {:text,
-          Jason.encode!(%{
-            jsonrpc: "2.0",
-            method: "eth_subscription",
-            params: %{subscription: subscription, result: result}
-          })}, fleet}
+         {
+           :text,
+           # String keys keep the order nodes send, with the method first.
+           Jason.encode!(%{
+             "jsonrpc" => "2.0",
+             "method" => "eth_subscription",
+             "params" => %{"subscription" => subscription, "result" => result}
+           })
+         }, fleet}
+
+    def websocket_info({:fixture_frame, text}, fleet), do: {:reply, {:text, text}, fleet}
 
     def websocket_info(:fixture_disconnect, fleet),
       do: {:reply, {:close, 1011, "scripted disconnect"}, fleet}

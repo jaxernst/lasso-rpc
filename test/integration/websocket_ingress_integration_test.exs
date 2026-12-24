@@ -11,6 +11,8 @@ defmodule Lasso.Integration.WebSocketIngressTest do
 
   alias Lasso.RPC.Transport.WebSocket.Handler
 
+  @mebibyte String.duplicate("1", 1_024 * 1_024)
+
   test "operator telemetry reports the combined bounded WebSocket memory envelope" do
     handler_id = "stream-memory-#{System.unique_integer([:positive])}"
     observer = self()
@@ -53,6 +55,8 @@ defmodule Lasso.Integration.WebSocketIngressTest do
   end
 
   test "a stalled upstream connection owner cannot accumulate unbounded frames" do
+    test_pid = self()
+
     owner =
       spawn(fn ->
         receive do
@@ -72,23 +76,31 @@ defmodule Lasso.Integration.WebSocketIngressTest do
 
     monitor = Process.monitor(owner)
     state = %{parent: owner, connection_generation: make_ref()}
-    frame = ~s({"jsonrpc":"2.0","id":1,"result":"0x1"})
+    frame = ~s({"jsonrpc":"2.0","id":1,"result":"0x#{@mebibyte}"})
 
-    for _ <- 1..128 do
-      assert {:ok, ^state} = Handler.handle_frame({:text, frame}, state)
-    end
+    reader =
+      Task.async(fn ->
+        for sent <- 1..100 do
+          assert {:ok, ^state} = Handler.handle_frame({:text, frame}, state)
+          send(test_pid, {:sent, sent})
+        end
+      end)
 
-    blocked = Task.async(fn -> Handler.handle_frame({:text, frame}, state) end)
-
+    # A frame that doesn't fit waits for the owner.
     Lasso.Test.Eventually.assert_eventually(fn ->
-      Process.info(owner, :message_queue_len) == {:message_queue_len, 129}
+      {:message_queue_len, queued} = Process.info(owner, :message_queue_len)
+      queued > 1 and queued == ingress_messages(owner) + 1
     end)
 
-    assert {:message_queue_len, 129} = Process.info(owner, :message_queue_len)
-    assert ingress_messages(owner) == 128
+    held = ingress_messages(owner)
+    next = held + 1
+    assert held <= div(Ingress.stats().owner_bytes, 1_024 * 1_024)
+    assert_receive {:sent, ^held}
+    refute_receive {:sent, ^next}, 50
 
     send(owner, :drain)
-    assert {:ok, ^state} = Task.await(blocked)
+    assert_receive {:sent, ^next}
+    Task.shutdown(reader, :brutal_kill)
     Process.exit(owner, :kill)
     assert_receive {:DOWN, ^monitor, :process, ^owner, :killed}
     assert :ok = Ingress.audit()
@@ -117,17 +129,14 @@ defmodule Lasso.Integration.WebSocketIngressTest do
     assert :ok = Ingress.send(unrelated, :unrelated_event)
 
     assert_receive :registered
-    event = {:instance_subscription_event, instance_id, key, %{"number" => "0x1"}, 1}
+    payload = %{"number" => "0x1", "extraData" => "0x" <> @mebibyte}
+    event = {:instance_subscription_event, instance_id, key, payload, 1}
 
-    for _ <- 1..128 do
-      assert :ok = InstanceSubscriptionRegistry.dispatch(instance_id, key, event)
-    end
+    assert {held, {:error, [{^consumer, _meta}]}} =
+             fill(fn -> InstanceSubscriptionRegistry.dispatch(instance_id, key, event) end)
 
-    assert {:error, [{^consumer, _meta}]} =
-             InstanceSubscriptionRegistry.dispatch(instance_id, key, event)
-
-    assert {:message_queue_len, 128} = Process.info(consumer, :message_queue_len)
-    assert ingress_messages(consumer) == 128
+    assert {:message_queue_len, ^held} = Process.info(consumer, :message_queue_len)
+    assert ingress_messages(consumer) == held
 
     stop_owner(unrelated)
 
@@ -151,18 +160,15 @@ defmodule Lasso.Integration.WebSocketIngressTest do
       if Process.alive?(pid), do: :sys.resume(pid)
     end)
 
-    payload = %{"hash" => "0x1", "number" => "0x1"}
+    payload = %{"hash" => "0x1", "number" => "0x1", "extraData" => "0x" <> @mebibyte}
 
-    for _ <- 1..128 do
-      assert :ok =
+    assert {held, {:error, :owner_bytes}} =
+             fill(fn ->
                StreamCoordinator.upstream_event(profile, 1, key, "upstream", nil, payload, 1)
-    end
+             end)
 
-    assert {:error, :owner_messages} =
-             StreamCoordinator.upstream_event(profile, 1, key, "upstream", nil, payload, 1)
-
-    assert {:message_queue_len, 128} = Process.info(pid, :message_queue_len)
-    assert ingress_messages(pid) == 128
+    assert {:message_queue_len, ^held} = Process.info(pid, :message_queue_len)
+    assert ingress_messages(pid) == held
 
     :ok = :sys.resume(pid)
     :sys.get_state(pid)
@@ -180,33 +186,35 @@ defmodule Lasso.Integration.WebSocketIngressTest do
     initial_stream = :sys.get_state(coordinator).state
     :ok = :sys.suspend(registry)
     on_exit(fn -> if Process.alive?(registry), do: :sys.resume(registry) end)
-    payload = %{"hash" => "0x1", "number" => "0x1"}
+    payload = %{"hash" => "0x1", "number" => "0x1", "extraData" => "0x" <> @mebibyte}
 
-    for _ <- 1..128 do
-      assert :ok = ClientSubscriptionRegistry.dispatch(profile, 1, key, payload)
-    end
-
-    assert {:error, :owner_messages} =
-             ClientSubscriptionRegistry.dispatch(profile, 1, key, payload)
+    assert {held, {:error, :owner_bytes}} =
+             fill(fn -> ClientSubscriptionRegistry.dispatch(profile, 1, key, payload) end)
 
     assert :ok = StreamCoordinator.upstream_event(profile, 1, key, "upstream", nil, payload, 1)
 
     state = :sys.get_state(coordinator)
     assert state.failover_status == :degraded
     assert state.state == initial_stream
-    assert ingress_messages(registry) == 128
+    assert ingress_messages(registry) == held
 
     :ok = :sys.resume(registry)
     :sys.get_state(registry)
     assert ingress_messages(registry) == 0
   end
 
+  # Repeats an admission until it is refused, and returns how many were admitted.
+  defp fill(admit, held \\ 0) do
+    case admit.() do
+      :ok -> fill(admit, held + 1)
+      refused -> {held, refused}
+    end
+  end
+
   defp ingress_messages(owner) do
-    for {shard, _bytes, entries} <- :ets.tab2list(:lasso_stream_ingress),
-        is_integer(shard),
-        {_reference, {^owner, _charge}} <- entries,
-        reduce: 0 do
-      count -> count + 1
+    case :ets.lookup(:lasso_stream_ingress, {:owner, owner}) do
+      [{_owner, _bytes, messages}] -> messages
+      [] -> 0
     end
   end
 
