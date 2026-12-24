@@ -208,7 +208,10 @@ jobs:
       - name: Start the archive with no setup variables and route JSON-RPC
         run: |
           cat dist/*.linkage.txt
-          ! grep -v '^#' dist/*.linkage.txt | tr ' ' '\n' | grep '^/' | grep -v -e '^/usr/lib/' -e '^/System/'
+          if grep -v '^#' dist/*.linkage.txt | tr ' ' '\n' | grep '^/' | grep -v -e '^/usr/lib/' -e '^/System/'; then
+            echo "::error::The archive links a library outside /usr/lib and /System"
+            exit 1
+          fi
           mkdir -p "$RUNNER_TEMP/run" && tar -xzf dist/lasso-*-macos-aarch64.tar.gz -C "$RUNNER_TEMP/run"
           /usr/bin/python3 scripts/standalone/smoke.py mock --profiles "$RUNNER_TEMP/profiles" > "$RUNNER_TEMP/mock.log" 2>&1 &
           sleep 2

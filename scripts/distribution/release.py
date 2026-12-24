@@ -129,8 +129,15 @@ The Compose attachment defaults to the version tag. For digest-pinned deployment
 '''
     (directory / "container-verification.md").write_text(report)
     assets = [directory / name for name in ["compose.yml", "container-release.json", "container-verification.md", "verification-amd64.json", "verification-arm64.json"]]
-    # Version identity was checked above; a retry may replace identical release evidence.
-    command("gh", "release", "upload", meta["tag"], "--repo", os.environ["GITHUB_REPOSITORY"], "--clobber", *map(str, assets))
+    # A published file never changes: a retry keeps whatever copy is already attached.
+    published = api(f"repos/{os.environ['GITHUB_REPOSITORY']}/releases/tags/{meta['tag']}")
+    attached = {asset["name"] for asset in published["assets"]}
+    for path in assets:
+        if path.name in attached:
+            print(f"{path.name} is already attached to {meta['tag']}; keeping the first copy")
+    missing = [str(path) for path in assets if path.name not in attached]
+    if missing:
+        command("gh", "release", "upload", meta["tag"], "--repo", os.environ["GITHUB_REPOSITORY"], *missing)
     print(meta["image"] + "@" + digest)
 
 

@@ -29,8 +29,18 @@ class PromotionTest(unittest.TestCase):
         patch.object(release, "identity", return_value=self.meta).start()
         patch.object(release, "descriptor", return_value={"digest": self.digest}).start()
         self.commands = patch.object(release, "command", return_value="").start()
-        self.api = patch.object(release, "api", return_value={"tag_name": "v0.3.4"}).start()
+        self.latest = "v0.3.4"
+        self.attached = []
+        self.api = patch.object(release, "api", side_effect=self.fake_api).start()
         self.probe = patch.object(release.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "manifest unknown")).start()
+
+    def fake_api(self, path):
+        if path.endswith("/releases/latest"):
+            return {"tag_name": self.latest}
+        return {"assets": [{"name": name} for name in self.attached]}
+
+    def uploads(self):
+        return [call.args for call in self.commands.call_args_list if call.args[:3] == ("gh", "release", "upload")]
 
     def test_refuses_replacing_an_existing_version_with_different_content(self):
         self.probe.return_value = subprocess.CompletedProcess([], 0, json.dumps({"digest": "sha256:" + "d" * 64}), "")
@@ -63,7 +73,7 @@ class PromotionTest(unittest.TestCase):
         self.commands.assert_not_called()
 
     def test_older_release_rerun_does_not_move_latest_backwards(self):
-        self.api.return_value = {"tag_name": "v0.3.5"}
+        self.latest = "v0.3.5"
         release.main()
         self.assertFalse(any(self.meta["image"] + ":latest" in call.args for call in self.commands.call_args_list))
         self.assertTrue(any(self.meta["image"] + ":v0.3.4" in call.args for call in self.commands.call_args_list))
@@ -72,7 +82,28 @@ class PromotionTest(unittest.TestCase):
         self.probe.return_value = subprocess.CompletedProcess([], 0, json.dumps({"digest": self.digest}), "")
         release.main()
         self.assertFalse(any(self.meta["image"] + ":v0.3.4" in call.args for call in self.commands.call_args_list))
-        self.assertTrue(any(call.args[:3] == ("gh", "release", "upload") for call in self.commands.call_args_list))
+        self.assertTrue(self.uploads())
+
+    def test_first_publication_attaches_every_file_without_replacing(self):
+        release.main()
+        [upload] = self.uploads()
+        self.assertNotIn("--clobber", upload)
+        self.assertEqual(
+            sorted(Path(arg).name for arg in upload[6:]),
+            ["compose.yml", "container-release.json", "container-verification.md", "verification-amd64.json", "verification-arm64.json"],
+        )
+
+    def test_retry_keeps_files_already_attached(self):
+        self.attached = ["compose.yml", "container-verification.md", "verification-amd64.json"]
+        release.main()
+        [upload] = self.uploads()
+        self.assertNotIn("--clobber", upload)
+        self.assertEqual(sorted(Path(arg).name for arg in upload[6:]), ["container-release.json", "verification-arm64.json"])
+
+    def test_retry_with_every_file_attached_uploads_nothing(self):
+        self.attached = ["compose.yml", "container-release.json", "container-verification.md", "verification-amd64.json", "verification-arm64.json"]
+        release.main()
+        self.assertEqual(self.uploads(), [])
 
 
 class SourceCiTest(unittest.TestCase):
