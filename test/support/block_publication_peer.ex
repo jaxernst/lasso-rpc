@@ -100,21 +100,33 @@ defmodule Lasso.Test.BlockPublicationPeer do
 
   def block_closures(owner), do: :persistent_term.put({Journal, :blocked_closures}, owner)
 
+  # An inventory in flight schedules the next one when it ends, replacing this
+  # delay, so the delay is set only once no inventory is running.
   def delay_reconciliation(delay_ms) do
-    :sys.replace_state(Runtime, fn state ->
-      if state.timer, do: Process.cancel_timer(state.timer)
+    state =
+      :sys.replace_state(Runtime, fn
+        %{reconciliation: ref} = state when is_reference(ref) ->
+          state
 
-      receive do
-        :reconcile -> :ok
-      after
-        0 -> :ok
-      end
+        state ->
+          if state.timer, do: Process.cancel_timer(state.timer)
 
-      observe({:reconciliation_delayed, node()})
-      %{state | timer: Process.send_after(self(), :reconcile, delay_ms)}
-    end)
+          receive do
+            :reconcile -> :ok
+          after
+            0 -> :ok
+          end
 
-    :ok
+          observe({:reconciliation_delayed, node()})
+          %{state | timer: Process.send_after(self(), :reconcile, delay_ms)}
+      end)
+
+    if is_reference(state.reconciliation) do
+      Process.sleep(10)
+      delay_reconciliation(delay_ms)
+    else
+      :ok
+    end
   end
 
   def notifications_available(value) do
