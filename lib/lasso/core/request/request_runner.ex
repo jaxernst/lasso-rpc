@@ -475,47 +475,20 @@ defmodule Lasso.RPC.RequestRunner do
     trusted? = finding.basis == :independent or not disagreed?
 
     case {state.held_logs, state.recovery, finding.verdict} do
-      {%{finding: %{verdict: @beyond} = held}, _, _} ->
-        past(held, finding, state, report)
-
-      {%{}, _recovery, {:unverified, :disabled}} ->
-        {state, %{report | recovery: nil}}
-
-      {%{finding: %{verdict: @contested}}, _, _} ->
-        contested(state, finding, report)
-
-      {%{}, _, found} when found in @complete and trusted? ->
-        {unsettled(state, disagreed?), %{report | recovery: nil}}
-
-      {%{}, _recovery, verdict} ->
-        refused(state, verdict)
-
-      {nil, {_, _}, {:contradicted, _reason}} ->
-        {:unproven, state}
-
-      {nil, {_, _}, {:unverified, reason}} when reason in @held ->
-        {:unproven, state}
-
-      {nil, {_, _}, _verdict} ->
-        {state, report}
-
-      {nil, nil, {:contradicted, reason}} ->
-        {:contradicted, reason, state}
-
-      {nil, nil, :matched} ->
-        {state, %{report | recovery: nil}}
-
-      {nil, nil, @contested} ->
-        {:gap, %{state | evidence: LogEvidence.contest(plan)}}
-
-      {nil, nil, {:unverified, reason}} when reason in @held ->
-        {:gap, state}
-
-      {nil, nil, @beyond} ->
-        {:gap, state}
-
-      {nil, nil, _unverified} ->
-        {state, report}
+      {%{finding: %{verdict: @beyond} = held}, _, _} -> past(held, finding, state, report)
+      {%{}, _recovery, {:unverified, :disabled}} -> {state, %{report | recovery: nil}}
+      {%{finding: %{verdict: @contested}}, _, _} -> contested(state, finding, report)
+      {%{}, _, found} when found in @complete and trusted? -> replaced(state, report, disagreed?)
+      {%{}, _recovery, verdict} -> refused(state, verdict)
+      {nil, {_, _}, {:contradicted, _reason}} -> {:unproven, state}
+      {nil, {_, _}, {:unverified, reason}} when reason in @held -> {:unproven, state}
+      {nil, {_, _}, _verdict} -> {state, report}
+      {nil, nil, {:contradicted, reason}} -> {:contradicted, reason, state}
+      {nil, nil, :matched} -> {state, %{report | recovery: nil}}
+      {nil, nil, @contested} -> {:gap, %{state | evidence: LogEvidence.contest(plan)}}
+      {nil, nil, {:unverified, reason}} when reason in @held -> {:gap, state}
+      {nil, nil, @beyond} -> {:gap, state}
+      {nil, nil, _unverified} -> {state, report}
     end
   end
 
@@ -526,7 +499,7 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp contested(%{evidence: %{named: :same}} = state, %{basis: :independent} = finding, report)
        when finding.verdict in @complete,
-       do: {unsettled(state, true), %{report | recovery: nil}}
+       do: replaced(state, report, true)
 
   defp contested(%{evidence: %{named: :same, vouched: true}} = state, finding, report)
        when finding.verdict == :matched do
@@ -554,10 +527,16 @@ defmodule Lasso.RPC.RequestRunner do
   # An alternate that replaces an answer whose own header named another block or never came, or
   # that is served while any header in the request named another block, settles nothing about
   # which block is on the chain, so it is served unverified.
-  defp unsettled(%{walk: %{ctx: %{log_evidence: %{verdict: :matched} = finding}}} = state, true),
-    do: put_in(state.walk.ctx.log_evidence, %{finding | verdict: @contested})
+  defp replaced(
+         %{walk: %{ctx: %{log_evidence: %{verdict: :matched} = finding}}} = state,
+         report,
+         true
+       ),
+       do:
+         {put_in(state.walk.ctx.log_evidence, %{finding | verdict: @contested}),
+          %{report | recovery: nil}}
 
-  defp unsettled(state, _disagreed?), do: state
+  defp replaced(state, report, _disagreed?), do: {state, %{report | recovery: nil}}
 
   defp refused(state, :matched), do: {:contradicted, :sources_disagree, state}
   defp refused(state, {_tag, reason}), do: {:contradicted, reason, state}
