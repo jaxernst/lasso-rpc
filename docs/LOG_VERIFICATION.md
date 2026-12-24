@@ -61,5 +61,5 @@ Changing only the port cannot create a second operator key. Two nodes on one mac
 ## Costs of turning it on
 
 - One faulty provider on a chain with two operator keys can turn an answer that `off` would serve into the retryable dispute error.
-- A provider whose header read errs or runs late adds up to the 500 ms wait to one empty answer. For the next five minutes it isn't asked to name its blocks, so its empty answers are served unverified, without that wait.
+- A provider whose header read errs or runs late adds up to the 500 ms wait to one empty answer. For the next five minutes it isn't asked to name its blocks, so its empty answers are served unverified, without that wait. That's the same five-minute record that already puts the provider last for evidence fetches and skips it for cross-checks.
 - Evidence reads count against provider plans, and never go to a provider with a `request_budget`.
