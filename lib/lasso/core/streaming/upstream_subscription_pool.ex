@@ -165,7 +165,8 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
       ) do
     with :ok <- authorize_operation(request_owner_pid, client_pid, deadline_us),
          {:ok, state} <- authorize_profile(state, admission),
-         :ok <- validate_provider_constraint(state, subscription_key, provider_constraint) do
+         :ok <- validate_provider_constraint(state, subscription_key, provider_constraint),
+         :ok <- validate_websocket_configured(state, provider_constraint) do
       subscription_id = generate_id()
 
       case register_owned_client(
@@ -449,6 +450,35 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
       true ->
         :ok
     end
+  end
+
+  # A chain whose configured providers offer no WebSocket transport can never hold an
+  # upstream subscription, so it is refused at once. The check reads configuration only:
+  # a configured WebSocket provider that is down or still connecting keeps the retry
+  # window, and an unavailable plan, such as one mid-reload, is not refused here.
+  defp validate_websocket_configured(state, nil) do
+    case subscription_capture(state) do
+      {:ok, _, %{providers: providers}} ->
+        if Enum.any?(providers, &(:ws in &1.transports)),
+          do: :ok,
+          else: {:error, no_websocket_provider_error()}
+
+      _unavailable ->
+        :ok
+    end
+  end
+
+  defp validate_websocket_configured(_state, _provider_constraint), do: :ok
+
+  defp no_websocket_provider_error do
+    JError.new(
+      -32_000,
+      "No provider on this chain has a WebSocket URL, so subscriptions aren't available.",
+      category: :no_websocket_provider,
+      retriable?: false,
+      breaker_penalty?: false,
+      data: %{reason: :no_websocket_provider}
+    )
   end
 
   defp new_heads_capable?(state, provider_id) do
