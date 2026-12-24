@@ -478,7 +478,7 @@ defmodule LassoCore.Engine do
 
         {@range_priority, _, old_cap}
         when priority == @range_priority and
-               (cap == nil or (is_integer(old_cap) and cap >= old_cap)) ->
+               (cap == nil or (is_integer(old_cap) and cap <= old_cap)) ->
           preferred
 
         _ when priority > 0 ->

@@ -242,12 +242,12 @@
 {smaller_range_cap_second, #{max_sends => 2, hedge_after_us => none, settle => first_accepted}, 100,
  [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
   {10,{result,1,{failure,a,log_range_limit,fallback,#{range_cap => 200}}},[{dispatch,2,retry,{next,{fallback,[]}},request,100}]},
-  {20,{result,2,{failure,b,log_range_limit,fallback,#{range_cap => 100}}},[{finish,#{v => 1, ending => dispatch_budget_exhausted, reply => {held,2,as_is}, sends => 2}}]}]}.
+  {20,{result,2,{failure,b,log_range_limit,fallback,#{range_cap => 100}}},[{finish,#{v => 1, ending => dispatch_budget_exhausted, reply => {held,1,as_is}, sends => 2}}]}]}.
 
 {larger_range_cap_second, #{max_sends => 2, hedge_after_us => none, settle => first_accepted}, 100,
  [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
   {10,{result,1,{failure,a,log_range_limit,fallback,#{range_cap => 100}}},[{dispatch,2,retry,{next,{fallback,[]}},request,100}]},
-  {20,{result,2,{failure,b,log_range_limit,fallback,#{range_cap => 200}}},[{finish,#{v => 1, ending => dispatch_budget_exhausted, reply => {held,1,as_is}, sends => 2}}]}]}.
+  {20,{result,2,{failure,b,log_range_limit,fallback,#{range_cap => 200}}},[{finish,#{v => 1, ending => dispatch_budget_exhausted, reply => {held,2,as_is}, sends => 2}}]}]}.
 
 {capped_advice_after_uncapped, #{max_sends => 2, hedge_after_us => none, settle => first_accepted}, 100,
  [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},

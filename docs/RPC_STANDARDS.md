@@ -49,37 +49,61 @@ exhaustion rules; existing `eth_getLogs` range advice retains precedence.
 ## Log range exhaustion
 
 When an `eth_getLogs` request encounters an upstream range or result-size refusal
-and no upstream completes it, exhaustion returns `-32005` with
+and no upstream completes it, exhaustion returns a non-retryable `-32005` with
 `data.reason: "log_range_too_large"` and `data.action: "reduce_block_range"`.
 This applies to provider, dispatch, candidate-admission and deadline exhaustion,
 including later timeouts or rate limits. Narrow the range before retrying; the
 unchanged request is not retriable. A later rate limit's retry delay is not
 attached to this range error: waiting alone does not resolve the range refusal.
+Lasso's local response-size cap returns the same error at once.
 
-A refusal is treated as a per-provider capability failure when the request
-selects exactly one block: the resolved `fromBlock` and `toBlock` are equal, or
-the filter specifies `blockHash`. Narrowing cannot resolve those refusals (for
-example, missing retained history). Lasso tries the remaining providers and
-these refusals do not contribute range advice at exhaustion. If every reached
-provider refuses, candidate or dispatch exhaustion returns `-32006`
+The message uses wording that client range splitters already match:
+
+| Case | Message |
+|---|---|
+| Block range, cap known | `Block range is too large: query exceeds max block range N for this profile's providers; reduce the eth_getLogs block range` |
+| Block range, cap unknown | `Block range is too large: query exceeds max results or max block range of this profile's providers; reduce the eth_getLogs block range` |
+| Result size, including Lasso's own response cap | `query exceeds max results: eth_getLogs response is too big for one request; reduce the block range` |
+| One block or `blockHash` | `eth_getLogs response is too big for this filter; narrow the address or topics` |
+
+When an upstream suggested a range that starts at the request's `fromBlock` and
+ends before its `toBlock`, the message ends with `Try with this block range
+[0xFROM, 0xTO]`. Lasso's own response-size cap adds
+`data.limit_fired: "response_volume"`.
+
+`data.max_block_range` is a cap measured as `toBlock - fromBlock`, like
+`capabilities.limits.max_block_range`, or `null` when no cap is known. A range
+every provider's declared cap refuses is answered by Lasso without a send, and
+there it is the largest declared cap, the widest range any provider serves (see
+[declared capabilities](ROUTING.md#declared-capabilities)). After a send, it is
+the widest cap a refusing upstream stated in its own refusal, so a client keeps
+the largest reads some provider serves. A stated block-range limit such as
+`exceed maximum block range 10000` sets it, and so does a decimal suggested
+range such as `retry with the range A-B` that meets the rule above; a hex
+suggested range only adds the `Try with this block range` suffix. No cap is
+read from a message that mentions history, historical, retain or prune, from a
+result count such as `logs matched by query exceeds limit of N`, or from a
+number directly followed by a letter or a decimal fraction, such as `10K` or `1.5M`. Lasso
+names a cap only when it is narrower than the request, so following it never
+repeats the request. A cap is a span limit, not a guarantee that every filter or
+upstream will serve that range. A successful fallback still returns its result.
+
+A one-block or `blockHash` read cannot be narrowed, so it gets
+`data.action: "narrow_filter"`, no `max_block_range` key, and
+`data.next_action` asking for a narrower address or topics filter. An upstream refusal of such a read is treated
+as a per-provider capability failure: the resolved `fromBlock` and `toBlock` are
+equal, or the filter specifies `blockHash`. Narrowing cannot resolve those
+refusals (for example, missing retained history). Lasso tries the remaining
+providers, and these refusals contribute no range advice at exhaustion. If every
+reached provider refuses, candidate or dispatch exhaustion returns `-32006`
 (`capability_violation`) with the message "This provider cannot serve eth_getLogs
 for this block; history may not be retained" and no advice data. Upstream
-narrowing instructions are not forwarded for these one-block refusals.
-A query from block
-N through N+1 selects two blocks and can still be narrowed. Multi-block queries
-and unknown spans retain the range-refusal behavior described above.
-Lasso's local response-size cap still returns range advice immediately.
+narrowing instructions are not forwarded for these one-block refusals. A query
+from block N through N+1 selects two blocks and can still be narrowed.
 
-When a range-refusing provider has an operator-configured
-`capabilities.limits.max_block_range`, `data.max_block_range` carries the smallest
-such configured cap among this request's refusals. A range every provider's
-declared cap refuses is answered by Lasso without a send, and there
-`data.max_block_range` is the largest declared cap, the widest range any provider
-serves (see [declared capabilities](ROUTING.md#declared-capabilities)). Without that configuration,
-the response gives narrowing advice without a number. Provider error wording,
-including numbers about retained history or result counts, never supplies a cap.
-A configured cap is a span limit, not a guarantee that every filter or upstream
-will serve that range. A successful fallback still returns its result.
+Rate limits and exhausted request budgets also return `-32005`; the range
+error is told apart by `data.reason` and its message, and waiting does not
+resolve it.
 
 ## Transaction sends
 
