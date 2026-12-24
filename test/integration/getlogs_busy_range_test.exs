@@ -92,6 +92,41 @@ defmodule Lasso.Integration.GetLogsBusyRangeTest do
     refute_received {:attempt, _}
   end
 
+  test "a read refused by the one provider asked, between two whose limits rule it out, is told to narrow",
+       %{chain: chain} do
+    observer = self()
+
+    [{"first", 1, 1_000}, {"asked", 2, nil}, {"third", 3, 1_000}]
+    |> Enum.map(fn {id, priority, cap} ->
+      %{
+        id: id,
+        priority: priority,
+        background_observations: false,
+        capabilities: limit(cap),
+        behavior:
+          {:conditional,
+           fn method, params, state ->
+             if method == "eth_getLogs", do: send(observer, {:attempt, id})
+
+             behavior =
+               if method == "eth_getLogs",
+                 do: {:error, JError.new(-32_000, "exceed maximum block range: 5000")},
+                 else: :healthy
+
+             Lasso.Testing.MockProviderBehavior.execute_behavior(behavior, method, params, state)
+           end}
+      }
+    end)
+    |> setup_providers(chain: chain)
+
+    error = rpc_error(chain, [%{fromBlock: "0x1000000", toBlock: "0x100176f"}])
+    assert error["code"] == -32_005, inspect(error)
+    assert error["data"]["action"] == "reduce_block_range"
+    assert_receive {:attempt, "asked"}
+    refute_received {:attempt, "first"}
+    refute_received {:attempt, "third"}
+  end
+
   defp providers(chain, names, opts) do
     observer = self()
     opts = Keyword.put(opts, :asks, :counters.new(1, []))
