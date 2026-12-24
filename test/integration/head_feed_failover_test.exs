@@ -278,7 +278,8 @@ defmodule Lasso.HeadFeedFailoverTest do
     Fleet.notify(upstream_subscription(a), header(100))
     assert_head(wire, subscription, 100)
 
-    :ok = InstanceState.record_rate_limit(instance(chain, b), :ws, 30_000)
+    :ok = InstanceState.record_refusal(instance(chain, b), :ws, 30_000)
+    assert InstanceState.read_rate_limit(instance(chain, b), :ws).rate_limited
     Fleet.drain(b)
     set_head([a, b, c], 101)
     Fleet.notify(upstream_subscription(c), header(101))
