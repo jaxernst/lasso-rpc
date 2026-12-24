@@ -14,7 +14,7 @@ defmodule Lasso.RPC.LogEvidence do
   exclusions, over HTTP unless the request pins a transport, or, for a request pinned to a
   provider, its own next candidates; never on a route with a declared request budget or a refusal
   of an evidence method. Other upstream instances go first in the selection's order, then the
-  answering one, and last, for five minutes, a route whose reads failed or ended after the wait,
+  answering one, and last, for ten seconds, a route whose reads failed or ended after the wait,
   as `LassoCore.LogEvidence.source_order/3` decides. One route's reads get at most 2 s in total.
   When they fail or their evidence does not verify, the fetch reads one more route, except for a
   numbered block above the known head, so a poll for a block that does not exist yet costs one

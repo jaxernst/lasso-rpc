@@ -816,7 +816,7 @@ three candidates instead, so a strict pin reads only its provider. The attempt's
 added when the narrowed capture still holds its instance, one route per upstream instance,
 opening a channel no request has used yet for at most 500 ms, and the fetch reads the other
 instances in the selection's order, then the answering route, and last, in the same order, every
-instance whose reads failed in the profile within five minutes
+instance whose reads failed in the profile within ten seconds
 (`LassoCore.LogEvidence.source_order/3`). Reads fail when the upstream answers with an error (an
 HTTP error, a 429 or a method refusal among them), with something unreadable, with a header for
 another block, or with evidence that does not hash to what it claims, when they run out of the
@@ -866,7 +866,7 @@ earlier attempt of it, is served as a match but unverified (`own_evidence`): it 
 send, starts no failover and is never held. For each such block, Lasso attempts a header read
 from another eligible instance of another known operator within the remaining wait, and a
 different verified hash at that height records `sources_disagree`. The headers for both blocks of a
-range are read at once, and a route whose reads failed in the last five minutes is not asked,
+range are read at once, and a route whose reads failed in the last ten seconds is not asked,
 since every such match would wait on it. The basis records which instance the evidence is
 credited to, not every one that agreed with it. Requests share a fetch only within one routing
 scope: the same pin, failover setting, upstream transport (HTTP unless the request names one)
@@ -891,7 +891,7 @@ upstream to name each numbered block its rows leave out, since an empty answer n
 its own header, read within the remaining wait, must report the evidence's hash. Another hash, a
 null block, a late or failed read, or a route that cannot serve headers leaves the match served
 as it is and unverified (`unnamed`). That header is not read from a route whose reads failed in
-the last five minutes, and a header read that errs or runs late marks the route so, as an
+the last ten seconds, and a header read that errs or runs late marks the route so, as an
 evidence fetch does. Rows in a block name its hash, so a block with a returned
 row needs no such read. Evidence for a numbered block never convicts an answer on its
 source's word alone when the answer names no row in that block, or names another block there.

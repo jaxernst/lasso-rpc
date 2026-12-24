@@ -360,10 +360,10 @@ defmodule LassoCore.LogEvidenceTest do
            ~w(c a b)},
           {"failed routes last in the given order, the answering one among them",
            [{"a", @now}, {"c", @now - 1}, {"b", nil}], ~w(b a c)},
-          {"a failure five minutes old as failed", [{"b", @now - 300_000_000}, {"a", nil}],
+          {"a failure ten seconds old as failed", [{"b", @now - 10_000_000}, {"a", nil}],
            ~w(a b)},
-          {"a failure older than five minutes as forgotten",
-           [{"b", @now - 300_000_001}, {"a", nil}], ~w(b a)}
+          {"a failure older than ten seconds as forgotten",
+           [{"b", @now - 10_000_001}, {"a", nil}], ~w(b a)}
         ] do
       test "puts #{label}" do
         assert LogEvidence.source_order(unquote(Macro.escape(routes)), "a", @now) ==

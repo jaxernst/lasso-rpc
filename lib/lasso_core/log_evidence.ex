@@ -22,7 +22,7 @@ defmodule LassoCore.LogEvidence do
   alias LassoCore.{LogCompare, LogProof}
 
   @max_span 2
-  @failed_ttl_us 300_000_000
+  @failed_ttl_us 10_000_000
 
   # The route's own doing: an error answer, an unreadable one, a header for another block,
   # evidence that does not hash to what it claims, or reads that outlast the route's time. A
@@ -89,7 +89,7 @@ defmodule LassoCore.LogEvidence do
   @doc """
   The order a fetch reads evidence routes in, each route given as its instance with when its last
   read failed, or `nil`: the routes other than the answering one in the given order, then the
-  answering one, then every route that failed within five minutes, in the given order. Some
+  answering one, then every route that failed within ten seconds, in the given order. Some
   upstreams fail every evidence read, so without this they would take a fetch's two routes again
   and again.
   """
