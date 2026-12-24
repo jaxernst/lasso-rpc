@@ -60,10 +60,9 @@ defmodule Lasso.RPC.Selection.SiblingLast do
   end
 
   @doc """
-  Who runs an upstream, inferred from a known vendor or else the endpoint's host: its last two
-  labels, erring towards "the same" so one company never passes for two. An IP stays whole and
-  a single-label host counts with its port. Separate hostnames alone don't establish separate
-  operators. Nil without a URL.
+  A key for who runs an upstream, inferred from a known vendor or else the endpoint's host: its
+  last two labels, erring towards "the same". An IP stays whole and a single-label host counts
+  with its port. One company can still appear under unrelated domains. Nil without a URL.
   """
   @spec operator(map()) :: term()
   def operator(%{} = channel) do

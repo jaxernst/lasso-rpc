@@ -85,10 +85,10 @@ chains:
 
 For client `eth_getLogs` requests, `verify_logs: full` checks filters that name one block hash
 or an inclusive numeric range of one or two blocks against those blocks' headers and receipts.
-For a numeric range of three or more blocks, Lasso compares the answer with one from a provider
-of another operator before serving it and may check evidence for the blocks where they differ, as
-[ARCHITECTURE.md](ARCHITECTURE.md#wide-log-answer-settlement) describes, and client metadata's
-`log_check.comparison` says how it was compared. A range that only one provider accepts can't be
+For a numeric range of three or more blocks, Lasso tries to compare the answer with one from a
+provider with a different inferred operator key. It may check evidence for the blocks where they
+differ, as [ARCHITECTURE.md](ARCHITECTURE.md#wide-log-answer-settlement) describes, and client
+metadata's `log_check.comparison` says how it was compared. A range that only one provider accepts can't be
 compared. Lasso serves it and marks it as not compared; ask for a smaller range to have it
 checked. Lasso waits up to 500 ms per request for missing evidence. If
 evidence is unavailable, the caller can still receive an unverified answer. If evidence

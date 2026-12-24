@@ -778,29 +778,29 @@ answer is compared only after passing it, and one that fails it is a failed atte
 ### Wide log answer settlement
 
 On a chain whose profile sets `verify_logs: full`, a client's unpinned, non-batch numeric
-`eth_getLogs` range of three or more blocks gets an attempted comparison with a provider
-inferred to have a different operator before it is served, unless `:lasso, :log_quorum` is `:observe` ([Log answer
-observation](#log-answer-observation)) or `:lasso, :log_evidence` is `false`. The runner runs
-`LassoCore.Engine` with its `{:log_quorum, settings}` policy: beside the lane's first send it
-starts a peer that repeats the client's request in a monitored helper, on a send reserved
-beyond the lane's allowance, and waits for both answers in the request process.
+`eth_getLogs` range of three or more blocks gets an attempted comparison with a provider that
+has a different inferred operator key before it is served, unless `:lasso, :log_quorum` is
+`:observe` ([Log answer observation](#log-answer-observation)) or `:lasso, :log_evidence` is
+`false`. The runner runs `LassoCore.Engine` with its `{:log_quorum, settings}` policy: beside
+the lane's first send it starts a peer that repeats the client's request in a monitored helper,
+on a send reserved beyond the lane's allowance, and waits for both answers in the request
+process.
 
 The peer is the next candidate `LassoCore.Engine.Quorum.eligible?/2` admits, as for
 observation, with two differences: a provider with a declared request budget may be the peer
 when it can take a call now and at least half its burst stays free, a floor its send's debit
-enforces atomically on the shared bucket, and a candidate whose
-tracked head is below the range's end is taken only when no other is. It must pass the same
-circuit, history and block range limits ordinary routing applies, and get a send reservation
-and provider capacity; a candidate that fails one is passed over for the next, up to 16
-candidates, and only the one chosen is sent to. Peer selection runs before the lane's send and
-reads only stored state: a candidate's circuit counts as closed only when its breaker has
-published it closed, so a breaker that is half-open or busy passes the candidate over and never
-delays the lane. Digests come from the HTTP transport's own
-read; `:lasso, :log_quorum_max_bytes` does not apply to an answer whose digests the HTTP decoder
-supplied, and limits only the fallback parse of one without them. The ordinary response limit
-and the half-of-in-flight-bytes gate bound the peer's held answer. No peer is sent from a
-WebSocket lane or while the node's attempts or response bytes in flight are over half its
-limits.
+enforces atomically on the shared bucket, and a candidate whose tracked head is below the
+range's end is taken only when no other is. It must pass the same circuit, history and block
+range limits ordinary routing applies, and get a send reservation and provider capacity; a
+candidate that fails one is passed over for the next, up to 16 candidates, and only the one
+chosen is sent to. Peer selection runs before the lane's send and reads only stored state: a
+candidate's circuit counts as closed only when its breaker has published it closed, so a
+breaker that is half-open or busy passes the candidate over and never delays the lane. Digests
+come from the HTTP transport's own read; `:lasso, :log_quorum_max_bytes` does not apply to an
+answer whose digests the HTTP decoder supplied, and limits only the fallback parse of one
+without them. The ordinary response limit and the half-of-in-flight-bytes gate bound the peer's
+held answer. No peer is sent from a WebSocket lane or while the node's attempts or response
+bytes in flight are over half its limits.
 
 The lane keeps its failover, and a lane that fails over is compared on the provider that
 answered. A peer gets up to 500 ms after the lane's answer, and waits and proofs end 50 ms
@@ -812,89 +812,95 @@ settles in time, end in a retryable `-32000` error with reason `sources_disagree
 answers are never served. A comparison that could not happen (no eligible peer, a peer that is
 late, refused or failed, a lane that failed while the peer answered) never fails the request:
 the answer at hand is served. A lane error that Lasso returns at once without a comparison,
-such as invalid params, is returned at once and the peer is cancelled; when the lane fails in
-a way failover covers and runs out of candidates, the peer's answer is awaited until the
-request's wait ends and served. A peer's failure ranks in the lane's error choice as another candidate's
-would, and a lane that runs out of candidates after a failure answers with the preferred error,
-else the failure from the latest send. The peer is sent second, where the walk without a
-comparison would have tried it, so its failure follows the lane's first and precedes the lane's
-later sends whenever each arrives. A range every provider refuses therefore ends in the same
-error as without a peer. One difference remains: a peer's terminal error only ranks and never ends the request,
-so a range error from one provider wins over invalid params from the peer, where without a
-comparison the first terminal error would end the walk.
+such as invalid params, is returned at once and the peer is cancelled; when the lane fails in a
+way failover covers and runs out of candidates, the peer's answer is awaited until the
+request's wait ends and served. A peer's failure ranks in the lane's error choice as another
+candidate's would, and a lane that runs out of candidates after a failure answers with the
+preferred error, else the failure from the latest send. A terminal error from the primary walk
+ends the request immediately. A terminal error from the peer enters error selection, so a held
+range error wins over invalid params from the peer. On exhaustion, comparison can return a held
+upstream failure where the ordinary walk reports `upstream_attempts_exhausted`. For the
+last-failure fallback, the Engine orders attempts by dispatch ID. Equal range caps retain the
+first report received.
 
-A contradicted answer is ruled out before lag is considered: two contradicted answers end in the
-dispute error, and one is never served, whichever side is short. A side whose only difference
-is a missing tail is then behind rather than in dispute when its own provider lacks the first
-missing block: its own header read in the proof found no such block, or the tracked head of the
-instance that answered, recorded with its observation time when that attempt was sent and
-fresh then by its observation's own window, is below it. Each answer keeps its own snapshot
-across failover and missing-block recovery. A header read
-showing that provider reached the block rules lag out whatever its head says, and a failed or
-missing lookup shows nothing. A tracked head or a null header is evidence of lag, not proof that
-any block is canonical. Between two answers the proof contradicted nowhere, the tail the shorter
-lacks was never compared, so the answer is marked `not_compared` with reason `behind` and
-`not_compared_from` naming the first block outside the compared prefix. The longer is served
-when the proof matched it on that block, and the lane's otherwise; the match decides which
-answer is served but does not extend the comparison.
-When the shorter answer is contradicted, the longer is served, marked `other_disproven` with
-`not_compared_from` naming the first block the shorter lacked. When the longer is contradicted, the behind lane's answer
-is served marked not compared from the first block it lacks, but a contradicted longer lane
-leaves only the peer's known-incomplete answer, so the request ends in the dispute error.
+A contradicted answer is ruled out before lag is considered: two contradicted answers end in
+the dispute error, and one is never served, whichever side is short. A side whose only
+difference is a missing tail is then behind rather than in dispute when its own provider lacks
+the first missing block: its own header read in the proof found no such block, or the tracked
+head of the instance that answered, recorded with its observation time when that attempt was
+sent and fresh then by its observation's own window, is below it. Each answer keeps its own
+snapshot across failover and missing-block recovery. A header read showing that provider
+reached the block rules lag out whatever its head says, and a failed or missing lookup shows
+nothing. A tracked head or a null header is evidence of lag, not proof that any block is
+canonical. Between two answers the proof contradicted nowhere, the tail the shorter lacks was
+never compared, so the answer is marked `not_compared` with reason `behind` and
+`not_compared_from`. For a lagging provider, `not_compared_from` is the first height at which
+only the longer answer returned logs, inclusive. Earlier returned rows agreed. The field does
+not establish how far the lagging provider had indexed. A proof at that height can select the
+answer to serve. The longer is served when the proof matched it on that block, and the lane's
+otherwise; the match decides which answer is served but does not extend the comparison. When
+the shorter answer is contradicted, the longer is served, marked `other_disproven` with
+`not_compared_from` at that same height. When the longer is contradicted, the behind lane's
+answer is served marked not compared from the first block it lacks, but a contradicted longer
+lane leaves only the peer's known-incomplete answer, so the request ends in the dispute error.
+
+Lasso infers an operator key from the known vendor or endpoint host. A third witness needs a
+key distinct from both answering keys. One company can appear under unrelated domains.
 
 A proof can also settle a difference whose other side's own header read did not arrive in time.
 When neither answer is contradicted or behind, one is served `settled` with reason
 `header_unread` only when all differing blocks fit within the eight-block proof cap, the proof
-matched that answer on every differing block with reads from an instance whose operator is
-known and answered neither side, and matched the other answer nowhere. Evidence from any
-instance of either answering operator, or from one whose operator is unknown, does not count:
-one operator's second endpoint can't vouch for its first. The proof's block reads go to every
-instance of either answering operator last. The other side's own header naming a different block, or a different
-block hash in its rows, is fork evidence and keeps the dispute; a late, missing or unreadable
-own header does not. Two answers the proof both matched stay disputed. Completeness stays
-unverified.
+matched that answer on every differing block and matched the other answer nowhere, and, at each
+differing height, the evidence came from a route with a third operator key. Different heights
+can have different evidence sources. Evidence from any instance of either answering operator,
+or from one whose operator is unknown, does not count: an endpoint can't vouch for another with
+the same key. The proof's block reads go to every instance of either answering operator last.
+The other side's own header naming a different block, or a different block hash in its rows, is
+fork evidence and keeps the dispute; a late, missing or unreadable own header does not. Two
+answers the proof both matched stay disputed. Completeness stays unverified.
 
-Answers that name different blocks at a height are told apart by one instance of a third operator. When
-neither answer is contradicted or behind and one side's rows name another block somewhere,
-Lasso reads headers by number for every differing height, all at once, from one instance of a
-known operator that answered neither side, within the request's routing scope, the proof's fetch slots and its
-deadline; an instance that does not return them all in time gives way to the next, which is
-asked for all of them again. Where an answer has no evidence yet of the block that instance
-names, such as a block in which only the other answer has rows, that block's evidence is fetched
-by hash and the answer's rows are judged against it. An answer is served `corroborated` with reason `fork` when that
-instance's validated header names, at every differing height, the block whose evidence the
-answer's rows matched there. An instance of a third operator reported this answer's block hash at every
-disputed height. Lasso served the whole answer. Range completeness and canonicality remain
-unverified. Each differing height is resolved on its own: where that instance names a block both
-answers' rows matched, they differ in what the proof does not authenticate, and the dispute
-stays. A contradiction anywhere, a height the proof's cap or deadline left unchecked, a
-header naming a third block, heights split between the sides, no header in time, or no instance
-of another known operator keeps the dispute, and the error keeps `sources_disagree`.
+Answers that name different blocks at a height are told apart by one instance of a third
+operator. When neither answer is contradicted or behind and one side's rows name another block
+somewhere, Lasso reads headers by number for every differing height, all at once, from one
+instance of a known operator that answered neither side, within the request's routing scope,
+the proof's fetch slots and its deadline; an instance that does not return them all in time
+gives way to the next, which is asked for all of them again. Where an answer has no evidence
+yet of the block that instance names, such as a block in which only the other answer has rows,
+that block's evidence is fetched by hash and the answer's rows are judged against it. An answer
+is served `corroborated` with reason `fork` when that instance's validated header names, at
+every differing height, the block whose evidence the answer's rows matched there. An instance
+of a third operator reported this answer's block hash at every disputed height. Lasso served
+the whole answer. Range completeness and canonicality remain unverified. Each differing height
+is resolved on its own: where that instance names a block both answers' rows matched, they
+differ in what the proof does not authenticate, and the dispute stays. A contradiction
+anywhere, a height the proof's cap or deadline left unchecked, a header naming a third block,
+heights split between the sides, no header in time, or no instance of another known operator
+keeps the dispute, and the error keeps `sources_disagree`.
 
 A range that only one provider accepts can't be compared. Lasso serves it and marks it as not
 compared; ask for a smaller range to have it checked.
 
 `log_check.comparison` in client metadata says what happened: `status` is `compared` (two
-operators agreed), `settled` (reason `header_unread`: proof
-from an instance of an operator that answered neither side matched the served answer on every differing block
-and the other side's own header was not read in time; without a reason, every difference was
-unread and the proof matched both answers at each), `corroborated` (reason `fork`: an instance of a third operator named the
-served answer's block at every differing height),
-`other_disproven` (evidence contradicted at least one block in the other answer; Lasso served
-the remaining answer, and completeness of the range is unverified) or `not_compared` with a
-`reason`, which is `behind`, with `not_compared_from` naming the first block outside the
-compared prefix, when the served answer's tail went uncompared because one provider lagged; `peer` names the peer's provider, and
-`differing_blocks` counts the blocks that differed and `proven_blocks` those where the proof
-reached a finding for either side, not only for the served one. Each such request also emits one
-`[:lasso, :rpc, :log_quorum, :outcome]` event with the chain, the `status` as `outcome` and the
-`reason`, which `lasso_rpc_log_comparisons_total` counts; it names no provider, host or filter.
-A reply the host rewrites carries no `comparison`, though the event still counts it.
-Agreement is not proof: completeness and contents stay `unverified` for these ranges. The
-runner settles a completed peer as a client attempt and records its normal routing effects. A
-cancelled peer contributes no breaker outcome, and a peer whose helper ends without reporting
-releases its capacity. Every lease, slot and response byte either side held is released when
-the request ends. The proof reads the answers the Engine compared, including a lane answer
-missing-block recovery restored.
+operators agreed), `settled` (reason `header_unread`: proof matched the served answer on every
+differing block, with evidence at each from a route with a third operator key, and the other
+side's own header was not read in time; without a reason, every difference was unread and the
+proof matched both answers at each), `corroborated` (reason `fork`: an instance of a third
+operator named the served answer's block at every differing height), `other_disproven`
+(evidence contradicted at least one block in the other answer; Lasso served the remaining
+answer, and completeness of the range is unverified) or `not_compared` with a `reason`, which
+is `behind`, with `not_compared_from`, when the served answer's tail went uncompared because
+one provider lagged; `peer` names the peer's provider, and `differing_blocks` counts the blocks
+that differed and `proven_blocks` those where the proof reached a finding for either side, not
+only for the served one. Each such request also emits one `[:lasso, :rpc, :log_quorum,
+:outcome]` event with the chain, the `status` as `outcome` and the `reason`, which
+`lasso_rpc_log_comparisons_total` counts; it names no provider, host or filter. A reply the
+host rewrites carries no `comparison`, though the event still counts it. Agreement is not
+proof: completeness and contents stay `unverified` for these ranges. The runner settles a
+completed peer as a client attempt and records its normal routing effects. A cancelled peer
+contributes no breaker outcome, and a peer whose helper ends without reporting releases its
+capacity. Every lease, slot and response byte either side held is released when the request
+ends. The proof reads the answers the Engine compared, including a lane answer missing-block
+recovery restored.
 
 ### Log answer observation
 
