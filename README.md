@@ -10,15 +10,15 @@
 [![Docs](https://img.shields.io/badge/docs-reference-38BDF8?style=flat-square&labelColor=19202E)](#documentation)
 [![X](https://img.shields.io/badge/follow-%40lassoRPC-19202E?style=flat-square&labelColor=19202E&logo=x&logoColor=white)](https://x.com/lassoRPC)
 
-Most of what your app reads from a blockchain comes through an RPC URL. When the provider
+Everything your app reads from a blockchain comes through an RPC URL. When the provider
 behind it is slow, down or a few blocks behind, so is your app.
 
 Lasso is an open-source, self-hosted proxy that wrangles your EVM nodes and RPC
 providers into one fast, resilient, and observable JSON-RPC endpoint. Point any JSON-RPC
 client at it in place of a provider URL. It adapts to transient failures, absorbs
-provider inconsistencies, and learns each provider's speed and limits for each kind of
-request. Use it to aggregate all your RPC infra and tune your RPC throughput and
-performance without redeploys.
+provider inconsistencies, and learns the optimal path for your app's RPC workload. Use
+it to aggregate all your RPC infra and tune your RPC throughput and performance without
+redeploys.
 
 Express routing controls right in the RPC endpoint path:
 
