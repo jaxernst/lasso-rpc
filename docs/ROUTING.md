@@ -108,6 +108,11 @@ does not check that the upstream's state reads, such as `eth_call` at
 `latest`, come from a block as new as the one it reports, so an upstream whose
 block number keeps up while its state is older stays in use.
 
+When a provider is behind, `eth_getLogs` over recent blocks can come back
+without some logs and without an error. Lasso doesn't detect this. If you need
+every log, read blocks well behind the head, or read a recent range again once
+it's older.
+
 Head comparison takes the chain's block time from the profile's
 `block_time_ms` when it sets one, even when that value is wrong for the chain.
 Otherwise it uses the value for that chain ID in the copy of
