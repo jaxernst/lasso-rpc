@@ -934,6 +934,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
               do: {descriptor, provider.priority, protocol}
 
         ReplayProbe.rank(:by_priority, [entries])
+        |> Lasso.RPC.ReadStepBack.order(filters.method)
 
       :load_balanced ->
         now_us = System.monotonic_time(:microsecond)

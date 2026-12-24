@@ -3,6 +3,7 @@ defmodule Lasso.RPC.RequestRunner do
   require Logger
   require LassoCore.Ending
 
+  alias Lasso.Config.MethodPolicy
   alias Lasso.JSONRPC.Error, as: JError
 
   alias Lasso.RPC.{
@@ -72,7 +73,8 @@ defmodule Lasso.RPC.RequestRunner do
       recovery: nil,
       evidence: nil,
       held_logs: nil,
-      bypass?: false
+      bypass?: false,
+      hung: []
     }
 
     result = step(state, {:start, %{}, [], %{}})
@@ -386,6 +388,8 @@ defmodule Lasso.RPC.RequestRunner do
         {attempt, translation} = failure(walk, observed, report.details)
         refused? = history_refusal?(walk.ctx, observed, report.details)
 
+        state = note_hang(state, observed)
+
         {state, evidence} =
           if match?(Ending.deadline(dispatch_certainty: :not_dispatched), observed.ending) do
             {release(state), %{budget_effect: :release}}
@@ -412,6 +416,7 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp accepted(%{walk: walk} = state, id, route, observed, report) do
+    step_back(walk, state.hung)
     state = record(state, observed, %{outcome: :success, category: nil, code: nil})
     state = %{state | attempts: Map.put(state.attempts, id, walk.attempt)}
 
@@ -739,6 +744,20 @@ defmodule Lasso.RPC.RequestRunner do
       exhaustion_category:
         if(Map.has_key?(translation, :range_cap), do: :log_range_limit, else: category)
     })
+  end
+
+  defp note_hang(%{walk: %{ctx: ctx, channel: channel}} = state, observed) do
+    if match?(Ending.deadline(dispatch_certainty: :dispatched), observed.ending) and
+         RequestContext.execution_safety(ctx) == :replay_safe and
+         ctx.request.budget.deadline_us >= MethodPolicy.timeout_for(ctx.method) * 1_000,
+       do: %{state | hung: [{channel.instance_id, channel.transport} | state.hung]},
+       else: state
+  end
+
+  defp step_back(%{ctx: %{method: method}, channel: channel}, hung) do
+    route = {channel.instance_id, channel.transport}
+    Lasso.RPC.ReadStepBack.answered(route, method)
+    for other <- hung -- [route], do: Lasso.RPC.ReadStepBack.hung(other, method)
   end
 
   defp record(%{walk: walk} = state, observed, attempt),
