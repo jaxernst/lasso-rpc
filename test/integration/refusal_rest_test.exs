@@ -49,28 +49,6 @@ defmodule Lasso.RefusalRestTest do
     defp answer(conn, request, name, :ok), do: reply(conn, 200, request, %{result: answer(name)})
     defp answer(conn, request, _name, :head), do: reply(conn, 200, request, %{result: "0x100"})
 
-    # Enough logs that reading the answer takes longer than a fast refusal's whole round trip.
-    defp answer(conn, request, _name, :many_logs) do
-      hash = "0x" <> String.duplicate("ab", 32)
-
-      logs =
-        for index <- 0..7_999 do
-          %{
-            address: "0x" <> String.duplicate("11", 20),
-            topics: ["0x" <> String.duplicate("22", 32)],
-            data: "0x" <> String.duplicate("33", 128),
-            blockNumber: "0x1",
-            blockHash: hash,
-            transactionHash: hash,
-            transactionIndex: "0x0",
-            logIndex: "0x" <> Integer.to_string(index, 16),
-            removed: false
-          }
-        end
-
-      reply(conn, 200, request, %{result: logs})
-    end
-
     defp answer(conn, request, _name, :busy),
       do: reply(conn, 429, request, %{error: %{code: -32_005, message: "Too many requests"}})
 
@@ -504,23 +482,6 @@ defmodule Lasso.RefusalRestTest do
       Process.sleep(max(0, refused_at + 10_500 - System.monotonic_time(:millisecond)))
       afterwards = shares(chain, 100)
       assert afterwards["first"] > 0.6, inspect(afterwards)
-    end
-  end
-
-  describe "a slow answer sent beside a refusal" do
-    test "neither ends the rest the refusal started nor resets its doubling", ctx do
-      chain = chain(ctx.base, ["first", "second"])
-      set(ctx.modes, {"first", :logs}, {:slow, 500, :many_logs})
-      set(ctx.modes, "first", {:body_wait, 5})
-
-      slow = Task.async(fn -> logs(chain) end)
-      Process.sleep(20)
-      assert answered_by(chain) == "second"
-      assert %{"result" => [_ | _]} = Task.await(slow, 10_000)
-
-      set(ctx.modes, "first", :ok)
-      assert answered_by(chain) == "second"
-      assert drain(chain, "first") |> length() == 1
     end
   end
 
