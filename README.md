@@ -10,15 +10,15 @@
 [![Docs](https://img.shields.io/badge/docs-reference-38BDF8?style=flat-square&labelColor=19202E)](#documentation)
 [![X](https://img.shields.io/badge/follow-%40lassoRPC-19202E?style=flat-square&labelColor=19202E&logo=x&logoColor=white)](https://x.com/lassoRPC)
 
-Everything your app reads from a blockchain comes through an RPC URL. When the provider
+Most of what your app reads from a blockchain comes through an RPC URL. When the provider
 behind it is slow, down or a few blocks behind, so is your app.
 
 Lasso is an open-source, self-hosted proxy that wrangles your EVM nodes and RPC
 providers into one fast, resilient, and observable JSON-RPC endpoint. Point any JSON-RPC
 client at it in place of a provider URL. It adapts to transient failures, absorbs
-provider inconsistencies, and learns the optimal path for your app's RPC workload. Use
-it to aggregate all your RPC infra and tune your RPC throughput and performance without
-redeploys.
+provider inconsistencies, and learns each provider's speed and limits for each kind of
+request. Use it to aggregate all your RPC infra and tune your RPC throughput and
+performance without redeploys.
 
 Express routing controls right in the RPC endpoint path:
 
@@ -55,9 +55,9 @@ replatforming.
 For one app with a couple of steady providers, the fallback in your client library is a
 simple, sensible choice. Lasso is built for the harder version: many services and
 chains, a mix of providers, and speeds, limits and outages that keep changing. It
-measures every provider all the time, shares what it learns with everything that calls
-it, and notices a provider that has fallen behind even when it returns no error. You
-change providers in one place, and your apps stay as they are.
+keeps measuring providers from live traffic and background checks, shares what it learns
+with every app that calls it, and notices a provider that has fallen behind even when it
+returns no error. You change providers in one place, and your apps stay as they are.
 
 ## What Lasso handles
 
@@ -159,14 +159,17 @@ profiles on port 4000. To route through your own providers, see
 [Configuration](#configuration):
 
 ```bash
-gh release download v0.15.1 --repo jaxernst/lasso-rpc --pattern 'lasso-*-linux-x86_64.*'
+gh release download v0.15.1 --repo jaxernst/lasso-rpc \
+  --pattern 'lasso-*-linux-x86_64.tar.gz' --pattern 'lasso-*-linux-x86_64.sha256'
 sha256sum -c lasso-*-linux-x86_64.sha256
 tar -xzf lasso-*-linux-x86_64.tar.gz
 lasso/bin/lasso start
 ```
 
-It runs in the foreground: stop it with Ctrl-C, or send it SIGTERM. Set `PORT`
-to serve on another port.
+`gh` needs `gh auth login` first; you can also download both files from the
+[release page](https://github.com/jaxernst/lasso-rpc/releases/tag/v0.15.1). It runs in
+the foreground: stop it with SIGTERM, or press Ctrl-C twice (the first press opens
+Erlang's break menu). Set `PORT` to serve on another port.
 
 On macOS, run the Docker image. The macOS archive for Apple silicon is unsigned
 and meant for bundling Lasso inside another application's install. If macOS
