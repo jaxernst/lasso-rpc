@@ -44,7 +44,9 @@ eligible route even for methods that cannot replay after dispatch. Transaction
 provider restrictions still apply. If every eligible route is budget-refused,
 return `-32005` with `data.reason: "upstream_request_budget_exhausted"` and
 `data.retry_after_ms` for the earliest refill. Mixed failures follow ordinary
-exhaustion rules; existing `eth_getLogs` range advice retains precedence.
+exhaustion rules; `eth_getLogs` range advice retains precedence unless the
+provider refilling is one that takes the range whole
+([log range exhaustion](#log-range-exhaustion)).
 
 ## Log range exhaustion
 
@@ -55,6 +57,27 @@ This applies to provider, dispatch, candidate-admission and deadline exhaustion,
 including later timeouts or rate limits. Narrow the range before retrying; the
 unchanged request is not retriable. A later rate limit's retry delay is not
 attached to this range error: waiting alone does not resolve the range refusal.
+
+The answer names the quickest thing that works. A provider takes the range whole
+when its declared `max_block_range` covers it; an unknown limit never does. When
+every such provider is away (resting after a rate limit, refilling its
+`request_budget`, or with an open circuit) and none refused the range:
+
+- If one is due back within 10 seconds, Lasso returns a retryable `-32005` with
+  `data.reason: "log_range_providers_busy"` and `data.retry_after_ms`, the time it
+  is due plus a small spread so clients do not return together. One rest earns
+  one such answer: a read during the same rest gets the range error below.
+- Otherwise, if a provider that is not away serves this read, Lasso returns the
+  range error. `data.max_block_range`, when the refusals named none, is the
+  largest declared cap among the providers that are not away, so the size works
+  now. `data.full_range_retry_after_ms` says when a provider that takes the whole
+  range is due back, and is absent when only an open circuit holds one, since
+  that gives no time.
+- Otherwise Lasso returns the retryable error, with the honest wait however long,
+  and no `retry_after_ms` when only an open circuit holds a provider.
+
+The range error itself carries no `retry_after_ms`, so a client that waits on that
+field narrows instead of waiting.
 
 A refusal is treated as a per-provider capability failure when the request
 selects exactly one block: the resolved `fromBlock` and `toBlock` are equal, or

@@ -28,7 +28,7 @@ defmodule Lasso.RPC.RequestPipeline do
   alias Lasso.Core.Support.CircuitBreaker.AdmissionReceipt
   alias Lasso.Core.Support.{CredentialHealth, LogRangeLimit}
   alias Lasso.JSONRPC.Error, as: JError
-  alias Lasso.Providers.{CandidateListing, ChainIdentity, ProbeCoordinator}
+  alias Lasso.Providers.{CandidateListing, ChainIdentity, InstanceState, ProbeCoordinator}
 
   alias Lasso.RPC.{
     AttemptIdentity,
@@ -64,7 +64,7 @@ defmodule Lasso.RPC.RequestPipeline do
   alias Lasso.RPC.RequestOptions
   alias Lasso.RPC.Response.Success
   alias Lasso.RPC.RoutingEvidence.Workload
-  alias LassoCore.{Analysis, Attempt, Budget, Ending, MethodKind, Request}
+  alias LassoCore.{Analysis, Attempt, Budget, Ending, Engine, MethodKind, Request}
   alias LassoCore.Request.ErrorChoice
 
   require LassoCore.Ending
@@ -1353,6 +1353,114 @@ defmodule Lasso.RPC.RequestPipeline do
          |> declared_limit_error(method)}
     end
   end
+
+  @doc """
+  The answer to a log read held on a range refusal. A provider covers the range when its
+  declared limit takes it whole; an unknown limit never does. When the covering providers are
+  away, `LassoCore.Engine.range_reply/1` chooses between a retry and the refusal with a size that
+  works now.
+  """
+  @spec range_reply(RequestContext.t(), JError.t()) :: JError.t()
+  def range_reply(
+        %{rpc_request: %{"method" => "eth_getLogs" = method, "params" => params}} = ctx,
+        error
+      ) do
+    providers = range_providers(ctx, method)
+
+    {covering, narrower} =
+      Enum.split_with(providers, fn provider ->
+        is_integer(declared_range(provider)) and
+          Capabilities.validate_params(
+            method,
+            params,
+            provider.capabilities,
+            provider_ctx(ctx, ctx.opts, provider)
+          ) == :ok
+      end)
+
+    covers = Enum.map(covering, &{&1.id, away(&1, ctx)})
+
+    free = Enum.filter(narrower, &(away(&1, ctx) == {:refused, []}))
+    facts = %{covers: Enum.map(covers, fn {id, {state, _}} -> {id, state} end), smaller_now: free != []}
+
+    case Engine.range_reply(facts) do
+      :as_is ->
+        error
+
+      {:retry, wait_ms, mark} ->
+        with {:rest, id} <- mark, {_, {_, rests}} <- List.keyfind(covers, id, 0) do
+          Enum.each(rests, fn {instance, transport, expiry} ->
+            InstanceState.answer_range_retry(instance, transport, expiry)
+          end)
+        end
+
+        LogRangeLimit.busy(spread(wait_ms))
+
+      {:range, wait_ms} ->
+        cap = free |> Enum.map(&declared_range/1) |> Enum.filter(&is_integer/1) |> Enum.max(fn -> nil end)
+        LogRangeLimit.works_now(error, cap, wait_ms)
+    end
+  end
+
+  def range_reply(_ctx, error), do: error
+
+  defp range_providers(ctx, method) do
+    providers = declared_refusal_providers(ctx, ctx.opts)
+    history = declared_history(providers, ctx, method)
+
+    Enum.filter(providers, fn provider ->
+      Capabilities.supports_method?(method, provider.capabilities) == :ok and
+        HistoryFrom.serves?(provider.history_from, history)
+    end)
+  end
+
+  defp declared_range(%{capabilities: %{limits: %{max_block_range: cap}}}) when is_integer(cap),
+    do: cap
+
+  defp declared_range(_provider), do: nil
+
+  # A provider is away while every transport it serves rests, refills its request budget or has
+  # an open circuit. It is due back at its soonest transport, and an open circuit gives no time.
+  # Otherwise it counts as refused: it took or refused this request, or another could have.
+  defp away(provider, ctx) do
+    budgets =
+      for %{provider_id: id, transport: transport, retry_after_ms: ms} <-
+            RequestContext.budget_refusals(ctx),
+          id == provider.id,
+          do: {transport, ms}
+
+    states = Enum.map(provider.transports, &transport_away(provider.instance_id, &1, budgets))
+
+    if states == [] or :free in states do
+      {:refused, []}
+    else
+      case states |> Enum.reject(&(&1 == :open)) |> Enum.min_by(&elem(&1, 1), fn -> nil end) do
+        nil -> {:open, []}
+        {:budget, ms} -> {{:budget, ms}, []}
+        {:resting, ms, answered?, _} -> {{:resting, ms, answered?}, rests(states)}
+      end
+    end
+  end
+
+  defp rests(states), do: for({:resting, _, _, rest} <- states, do: rest)
+
+  defp transport_away(instance, transport, budgets) do
+    with %{state: state} when state != :open <- InstanceState.read_circuit(instance, transport),
+         nil <- List.keyfind(budgets, transport, 0),
+         %{rate_limited: true, remaining_ms: ms, expiry_ms: expiry} <-
+           InstanceState.read_rate_limit(instance, transport) do
+      answered? = InstanceState.range_retry_answered?(instance, transport, expiry)
+      {:resting, max(ms, 0), answered?, {instance, transport, expiry}}
+    else
+      %{state: :open} -> :open
+      {^transport, ms} -> {:budget, ms}
+      %{rate_limited: false} -> :free
+    end
+  end
+
+  # Clients told the same time would come back together, so each answer adds a little.
+  defp spread(:none), do: :none
+  defp spread(wait_ms), do: wait_ms + :rand.uniform(min(1_000, max(50, div(wait_ms, 10))))
 
   defp declared_history(providers, %{routing_capture: {:ok, _, plan}, block_facts: facts}, method)
        when not is_nil(facts) do

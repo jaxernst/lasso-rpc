@@ -100,6 +100,37 @@ defmodule Lasso.Core.Support.LogRangeLimit do
     )
   end
 
+  @doc """
+  The retryable answer for a range that only providers due back soon take whole. `retry_after_ms`
+  is when one is due, or absent when none gives a time.
+  """
+  @spec busy(non_neg_integer() | :none) :: JError.t()
+  def busy(wait_ms) do
+    data = %{reason: :log_range_providers_busy}
+
+    JError.new(-32_005, "The providers that serve this eth_getLogs block range are busy; retry",
+      data: if(wait_ms == :none, do: data, else: Map.put(data, :retry_after_ms, wait_ms)),
+      category: :local_capacity_rejection,
+      retriable?: true,
+      breaker_penalty?: false,
+      source: :lasso
+    )
+  end
+
+  @doc """
+  A range refusal that names a size that works now, `cap`, when it names none, and when the
+  whole range is due back, `full_range_retry_after_ms`.
+  """
+  @spec works_now(JError.t(), pos_integer() | nil, non_neg_integer() | :none) :: JError.t()
+  def works_now(%JError{data: data} = error, cap, wait_ms) do
+    data = if is_integer(cap), do: Map.put_new(data, :max_block_range, cap), else: data
+
+    data =
+      if wait_ms == :none, do: data, else: Map.put(data, :full_range_retry_after_ms, wait_ms)
+
+    %{error | data: data}
+  end
+
   @doc "Keeps the smallest configured block cap, or uncapped narrowing advice."
   @spec keep_advice(JError.t() | nil, JError.t()) :: JError.t()
   def keep_advice(nil, error), do: error

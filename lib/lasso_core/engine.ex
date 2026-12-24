@@ -82,6 +82,7 @@ defmodule LassoCore.Engine do
 
   @recovery_margin_us 25_000
   @range_priority 3
+  @busy_retry_bound_ms 10_000
   @result_evidence %{
     missing_block: [:recovery],
     block_not_available: [:head_window, :exhaustion],
@@ -92,6 +93,70 @@ defmodule LassoCore.Engine do
   @doc "Evidence reads the runner attaches by result class."
   @spec result_evidence() :: %{atom() => [atom()]}
   def result_evidence, do: @result_evidence
+
+  @type range_cover ::
+          :refused | {:resting, non_neg_integer(), boolean()} | {:budget, non_neg_integer()} | :open
+
+  @doc """
+  Chooses the answer to a log read held on a range refusal, from the providers whose declared
+  limit covers the whole range. Each cover is `:refused` when it is not away, so it took or
+  refused this request or another could have reached it, `{:resting, wait_ms, answered?}` while it rests (`answered?` when that rest already
+  earned a retry answer), `{:budget, wait_ms}` while its request budget refills, or `:open` while
+  its circuit is open, which gives no time. `smaller_now` says whether a provider serving this
+  read takes a smaller range now.
+
+  The answer names the quickest thing that works: a retry when a cover is due back within
+  #{@busy_retry_bound_ms} ms, otherwise the range refusal when a smaller range works now, with
+  the time the whole range is due when it is known, otherwise a retry at the honest time. A
+  retry from a rest names that rest, so it earns one retry answer; a budget refills on its own.
+  The range refusal stands as it is when no provider covers the range or one refused it.
+  """
+  @spec range_reply(%{covers: [{term(), range_cover()}], smaller_now: boolean()}) ::
+          :as_is
+          | {:retry, non_neg_integer() | :none, term()}
+          | {:range, non_neg_integer() | :none}
+  def range_reply(%{covers: covers, smaller_now: smaller_now}) do
+    if covers == [] or :lists.keymember(:refused, 2, covers) do
+      :as_is
+    else
+      case soonest(covers) do
+        {wait_ms, mark} when wait_ms <= @busy_retry_bound_ms -> {:retry, wait_ms, mark}
+        _later when smaller_now -> {:range, known_wait(covers)}
+        _later -> {:retry, known_wait(covers), :none}
+      end
+    end
+  end
+
+  defp soonest(covers) do
+    :lists.foldl(
+      fn
+        {id, {:resting, wait_ms, false}}, best -> earlier({wait_ms, {:rest, id}}, best)
+        {_id, {:budget, wait_ms}}, best -> earlier({wait_ms, :none}, best)
+        _cover, best -> best
+      end,
+      :none,
+      covers
+    )
+  end
+
+  defp known_wait(covers) do
+    :lists.foldl(
+      fn
+        {_id, {:resting, wait_ms, _}}, best -> min_wait(wait_ms, best)
+        {_id, {:budget, wait_ms}}, best -> min_wait(wait_ms, best)
+        _cover, best -> best
+      end,
+      :none,
+      covers
+    )
+  end
+
+  defp earlier(candidate, :none), do: candidate
+  defp earlier({wait_ms, _} = candidate, {best_ms, _}) when wait_ms < best_ms, do: candidate
+  defp earlier(_candidate, best), do: best
+
+  defp min_wait(wait_ms, :none), do: wait_ms
+  defp min_wait(wait_ms, best), do: min(wait_ms, best)
 
   @type policy :: %{
           optional(:dispatched_error) => :replay_safe | :broadcast | :captured_broadcast,

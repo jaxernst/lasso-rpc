@@ -1,0 +1,32 @@
+{module,'Elixir.LassoCore.Engine'}.
+%% No provider declares a limit that covers the range: the refusal stands.
+{range_reply,[#{covers => [], smaller_now => true}],{ok,as_is}}.
+{range_reply,[#{covers => [], smaller_now => false}],{ok,as_is}}.
+%% A covering provider this request reached refused it: the refusal stands.
+{range_reply,[#{covers => [{a,refused},{b,{resting,800,false}}], smaller_now => true}],{ok,as_is}}.
+%% The only covering provider rests for a moment: retry when it is due, naming its rest.
+{range_reply,[#{covers => [{a,{resting,800,false}}], smaller_now => true}],{ok,{retry,800,{rest,a}}}}.
+{range_reply,[#{covers => [{a,{resting,800,false}}], smaller_now => false}],{ok,{retry,800,{rest,a}}}}.
+{range_reply,[#{covers => [{a,{resting,10000,false}}], smaller_now => true}],{ok,{retry,10000,{rest,a}}}}.
+%% A rest that already earned its retry answer: a smaller range now, with the time.
+{range_reply,[#{covers => [{a,{resting,800,true}}], smaller_now => true}],{ok,{range,800}}}.
+%% Nothing smaller works now: retry at the honest time, naming no rest.
+{range_reply,[#{covers => [{a,{resting,800,true}}], smaller_now => false}],{ok,{retry,800,none}}}.
+%% A request budget refilling within the bound: retry, every time.
+{range_reply,[#{covers => [{a,{budget,1000}}], smaller_now => true}],{ok,{retry,1000,none}}}.
+%% Due back later: a smaller range now, with the time the whole range is due.
+{range_reply,[#{covers => [{a,{resting,10001,false}}], smaller_now => true}],{ok,{range,10001}}}.
+{range_reply,[#{covers => [{a,{resting,3600000,false}}], smaller_now => true}],{ok,{range,3600000}}}.
+{range_reply,[#{covers => [{a,{budget,60000}}], smaller_now => true}],{ok,{range,60000}}}.
+%% Due back later and nothing smaller works now: retry at the honest long time.
+{range_reply,[#{covers => [{a,{resting,3600000,false}}], smaller_now => false}],{ok,{retry,3600000,none}}}.
+%% An open circuit gives no time.
+{range_reply,[#{covers => [{a,open}], smaller_now => true}],{ok,{range,none}}}.
+{range_reply,[#{covers => [{a,open}], smaller_now => false}],{ok,{retry,none,none}}}.
+{range_reply,[#{covers => [{a,open},{b,{resting,60000,false}}], smaller_now => true}],{ok,{range,60000}}}.
+%% Mixed: the soonest provider that could serve the read.
+{range_reply,[#{covers => [{a,{resting,9000,false}},{b,{resting,300,false}}], smaller_now => true}],{ok,{retry,300,{rest,b}}}}.
+{range_reply,[#{covers => [{a,{resting,300,true}},{b,{budget,2000}}], smaller_now => true}],{ok,{retry,2000,none}}}.
+{range_reply,[#{covers => [{a,{resting,300,true}},{b,{resting,4000,false}}], smaller_now => true}],{ok,{retry,4000,{rest,b}}}}.
+{range_reply,[#{covers => [{a,open},{b,{resting,500,false}}], smaller_now => false}],{ok,{retry,500,{rest,b}}}}.
+{range_reply,[#{covers => [{a,{resting,3600000,false}},{b,{resting,20000,true}}], smaller_now => true}],{ok,{range,20000}}}.

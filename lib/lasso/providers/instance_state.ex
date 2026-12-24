@@ -403,6 +403,16 @@ defmodule Lasso.Providers.InstanceState do
     end
   end
 
+  @doc "Whether the rest ending at `expiry_ms` already earned a log read's retry answer."
+  @spec range_retry_answered?(String.t(), :http | :ws, integer()) :: boolean()
+  def range_retry_answered?(instance_id, transport, expiry_ms),
+    do: safe_lookup({:range_retry_answered, instance_id, transport}) == [{{:range_retry_answered, instance_id, transport}, expiry_ms}]
+
+  @doc "Notes that the rest ending at `expiry_ms` earned a log read's retry answer."
+  @spec answer_range_retry(String.t(), :http | :ws, integer()) :: true
+  def answer_range_retry(instance_id, transport, expiry_ms),
+    do: :ets.insert(:lasso_instance_state, {{:range_retry_answered, instance_id, transport}, expiry_ms})
+
   @doc "Ends a rest when the transport answers a client read sent after the rest began."
   @spec end_rest(String.t(), :http | :ws, number()) :: boolean()
   def end_rest(instance_id, transport, sent_ms) do

@@ -917,7 +917,7 @@ defmodule Lasso.RPC.RequestRunner do
       |> RequestContext.set_executed_channel(attempt.channel)
       |> RequestContext.record_public_response_attempt(fact)
 
-    Shell.finish({:render, attempt.error}, %{ctx: ctx})
+    Shell.finish({:render, Shell.range_reply(ctx, attempt.error)}, %{ctx: ctx})
   end
 
   defp finish_held(%{kind: :head_rejected, error: error}, retry, ending, ctx, _) do

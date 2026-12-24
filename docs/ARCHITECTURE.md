@@ -617,7 +617,21 @@ of candidates, sends or time, `choose_error` in the Engine picks, in order:
 The `dispatched_error` policy changes this for transaction sends: `:broadcast` keeps the
 upstream's retry flag at the send cap, and `:captured_broadcast` answers with the last
 dispatched error whenever candidates or sends run out, ahead of steps 2 to 4, unless a mix of
-method-not-found and other answers decides. A held error keeps its attempt ID, and the runner
+method-not-found and other answers decides.
+
+A held range error is not the last word when the providers whose declared `max_block_range`
+takes the range whole are away. At the finish the shell reads, for each such provider, whether
+it rests (`InstanceState.read_rate_limit`), refills a request budget this request hit, or has an
+open circuit, and whether a provider that is not away serves the read at all.
+`LassoCore.Engine.range_reply/1` takes those facts and answers with a retry when one is due
+back within its one bound of 10 seconds, the range error with a size that works now and the
+whole range's return time otherwise, or a retry at the honest time when nothing smaller works
+now. A rest earns one retry answer, remembered against its expiry in `:lasso_instance_state`,
+so a retrying client is not told to wait twice for the same rest. The shell adds a small spread
+to the time. Rests, attempts and refusals are unchanged: this chooses only which error the
+caller gets.
+
+A held error keeps its attempt ID, and the runner
 renders it from that attempt's original code and data, so upstream error codes and revert data
 reach the caller unchanged. `LassoCore.Request.ErrorChoice` names the rendered choice: a held
 error as it is or with its retry flag cleared, an error Lasso makes, or a log read's range
