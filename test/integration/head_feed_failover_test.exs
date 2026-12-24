@@ -247,6 +247,130 @@ defmodule Lasso.HeadFeedFailoverTest do
     Rpc.close!(wire)
   end
 
+  test "a moved stream survives losing its new provider's socket when only that one has HTTP", %{
+    chain: chain
+  } do
+    [a, b] = fleets(chain, ["a", "b"], head: 100, timeout_ms: 1_000)
+    {wire, subscription} = subscribe(chain)
+    Fleet.notify(upstream_subscription(a), header(100))
+    assert_head(wire, subscription, 100)
+
+    refuse_http(a)
+    set_head([b], 101)
+    live = upstream_subscription(b)
+    assert_head(wire, subscription, 101)
+    set_head([b], 102)
+    Fleet.notify(live, header(102))
+    assert_head(wire, subscription, 102)
+    assert_moved(chain, b)
+
+    set_head([b], 105)
+    Fleet.drain(a)
+    send(live.connection, {:fixture_disconnect, 1013, "going away"})
+    for height <- 103..105, do: assert_head(wire, subscription, height)
+    Rpc.close!(wire)
+  end
+
+  test "a stream survives losing its provider's socket when only that one has HTTP", %{
+    chain: chain
+  } do
+    [a, b] = fleets(chain, ["a", "b"], head: 100, timeout_ms: 10_000)
+    refuse_http(b)
+    {wire, subscription} = subscribe(chain)
+    source = upstream_subscription(a)
+    Fleet.notify(source, header(100))
+    assert_head(wire, subscription, 100)
+
+    set_head([a], 105)
+    send(source.connection, {:fixture_disconnect, 1013, "going away"})
+    live = upstream_subscription(b)
+    for height <- 101..105, do: assert_head(wire, subscription, height)
+    Fleet.notify(live, header(106))
+    assert_head(wire, subscription, 106)
+    Rpc.close!(wire)
+  end
+
+  for {name, break} <- [{"refuses", :refuse_http}, {"hangs", :hang_http}] do
+    @tag timeout: 90_000
+    test "a recovery whose HTTP #{name} everywhere asks each provider few times and closes", %{
+      chain: chain
+    } do
+      [a, b] = fleets(chain, ["a", "b"], head: 100, timeout_ms: 10_000)
+      {wire, subscription} = subscribe(chain)
+      source = upstream_subscription(a)
+      Fleet.notify(source, header(100))
+      assert_head(wire, subscription, 100)
+
+      for fleet <- [a, b] do
+        unquote(break)(fleet)
+        Fleet.drain(fleet)
+      end
+
+      asked = Map.new([a, b], &{&1.name, length(http_reads(&1))})
+      started = System.monotonic_time(:millisecond)
+      send(source.connection, {:fixture_disconnect, 1013, "going away"})
+      ref = wire.reference
+      assert_receive {:rpc_disconnect, ^ref, %{reason: {:remote, 1011, _}}}, 60_000
+      assert System.monotonic_time(:millisecond) - started < 33_000
+
+      reads = for fleet <- [a, b], do: length(http_reads(fleet)) - asked[fleet.name]
+      assert Enum.sum(reads) > 0
+      assert Enum.max(reads) <= 4
+    end
+  end
+
+  test "a stream that failed over during its check stays where it went", %{chain: chain} do
+    [a, b, c] = fleets(chain, ["a", "b", "c"], head: 100, timeout_ms: 1_000)
+    {wire, subscription} = subscribe(chain)
+    source = upstream_subscription(a)
+    Fleet.notify(source, header(100))
+    assert_head(wire, subscription, 100)
+
+    # b is behind on its socket, so the check tries c.
+    set_head([a, c], 101)
+
+    Fleet.script(b, "eth_blockNumber", [], {
+      :respond,
+      fn
+        _request, :http -> {:answer, hex(101)}
+        _request, :ws -> {:answer, hex(100)}
+      end
+    })
+
+    live = upstream_subscription(c)
+    assert_head(wire, subscription, 101)
+
+    # The check reads 102 over HTTP before it answers.
+    hold = fn
+      %{"params" => ["0x66" | _]} -> {:hold, :check}
+      %{"params" => ["0x" <> height | _]} -> {:answer, header(String.to_integer(height, 16))}
+    end
+
+    Fleet.script(a, "eth_getBlockByNumber", [], {:respond, hold})
+    set_head([a, b, c], 102)
+    Fleet.notify(live, header(102))
+    a_pid = a.pid
+    assert_receive {:fleet, ^a_pid, %{action: {:hold, :check}}}, 5_000
+
+    Fleet.script(b, "eth_subscribe", [{:hold, :subscribing}], {:answer, "b-later"})
+    send(source.connection, {:fixture_disconnect, 1013, "going away"})
+    replacement = upstream_subscription(b)
+    serve_blocks(a, &header/1)
+    Fleet.release(a, :check, {:answer, header(102)})
+    Eventually.assert_eventually(fn -> is_nil(feed_check(chain)) end)
+    Fleet.release(b, :subscribing, {:answer, "b-live"})
+    assert_head(wire, subscription, 102)
+    on_b = %{replacement | action: {:answer, "b-live"}}
+
+    for height <- 103..105 do
+      Fleet.notify(on_b, header(height))
+      assert_head(wire, subscription, height)
+    end
+
+    assert pool_entry(chain).primary_provider_id == b.name
+    Rpc.close!(wire)
+  end
+
   test "a new subscription starts on a provider that isn't recently quiet", %{chain: chain} do
     [a, b] = fleets(chain, ["a", "b"], head: 100)
     chain |> instance(a) |> Catalog.ws_socket_id() |> HeadFeed.mark_quiet()
@@ -599,6 +723,29 @@ defmodule Lasso.HeadFeedFailoverTest do
     Fleet.script(fleet, "eth_chainId", [], {:answer, hex(chain + 1)})
     observation = chain |> instance(fleet) |> ChainIdentity.capture(Catalog.snapshot())
     :ok = ChainIdentity.record(observation, :rejected)
+  end
+
+  defp refuse_http(fleet) do
+    for method <- ["eth_getBlockByNumber", "eth_blockNumber"],
+        do:
+          Fleet.script(
+            fleet,
+            method,
+            [],
+            {:respond,
+             fn
+               _request, :http -> {:status, 503, [], "down"}
+               _request, :ws -> {:error, -32_000, "unavailable"}
+             end}
+          )
+  end
+
+  defp http_reads(fleet) do
+    Enum.filter(
+      Fleet.drain(fleet),
+      &(&1.transport == :http and
+          &1.request["method"] in ["eth_blockNumber", "eth_getBlockByNumber"])
+    )
   end
 
   defp hang_http(fleet) do

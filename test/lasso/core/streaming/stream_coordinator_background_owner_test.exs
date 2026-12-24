@@ -1868,7 +1868,8 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
           [
             primary_provider_id: "ws-old",
             max_failover_attempts: 1,
-            backfill_provider_selector: fn ^profile, ^chain_id, ["ws-old", "ws-new"] ->
+            backfill_provider_selector: fn ^profile, ^chain_id, excluded
+                                           when excluded in [["ws-old", "ws-new"], ["ws-new"]] ->
               {:error, :no_http_provider}
             end
           ]}}

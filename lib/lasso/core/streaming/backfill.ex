@@ -25,6 +25,7 @@ defmodule Lasso.Core.Streaming.Backfill do
       :excluded_providers,
       :plan,
       boundary: :http_head,
+      failed_providers: [],
       admission_retries: []
     ]
 
@@ -39,6 +40,7 @@ defmodule Lasso.Core.Streaming.Backfill do
             coverage_start: non_neg_integer() | nil,
             boundary: {:socket, String.t()} | :fixed | :http_head | :no_socket_head,
             excluded_providers: [String.t() | {String.t(), String.t()}],
+            failed_providers: [String.t()],
             admission_retries: [String.t()],
             plan: GapFiller.Plan.t()
           }
@@ -215,7 +217,7 @@ defmodule Lasso.Core.Streaming.Backfill do
                  ctx.profile,
                  ctx.chain_id,
                  ctx.plan.channel.provider_id,
-                 [ctx.plan.channel.provider_id | ctx.excluded_providers]
+                 [ctx.plan.channel.provider_id | ctx.excluded_providers] ++ ctx.failed_providers
                ) do
             {:ok, _channel} ->
               {:error, :source_behind_observed_head}

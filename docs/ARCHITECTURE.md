@@ -1060,7 +1060,8 @@ hold:
 - For a quiet feed, its last reported height still equals the height recorded when the check
   began.
 
-A move doesn't count the old provider as failed, so it can take the stream back.
+A move doesn't count the old provider as failed, so it can take the stream back. A stream that
+leaves the checked provider before the check ends stays where it went.
 
 Providers with an open circuit, resting for a rate limit or found on another chain are neither
 asked nor tried. A provider whose feed went quiet in the last five minutes is tried after the

@@ -88,13 +88,13 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
   end
 
   @doc """
-  Moves the stream to a better provider while its current one still works, replaying the missed
-  blocks through `source`. The current provider isn't counted as failed, so it can take the
-  stream back.
+  Moves the stream from a provider that still works to a better one, replaying the missed blocks
+  through `source`. The provider left isn't counted as failed, so it can take the stream back. A
+  stream that has already left it stays where it is.
   """
-  @spec move(String.t(), pos_integer(), term(), String.t(), Channel.t()) :: :ok
-  def move(profile, chain_id, key, provider_id, %Channel{} = source),
-    do: GenServer.cast(via(profile, chain_id, key), {:move, provider_id, source})
+  @spec move(String.t(), pos_integer(), term(), String.t(), String.t(), Channel.t()) :: :ok
+  def move(profile, chain_id, key, from, to, %Channel{} = source),
+    do: GenServer.cast(via(profile, chain_id, key), {:move, from, to, source})
 
   @doc """
   The last block delivered to the stream's clients, or nil before the first. A stream that is
@@ -288,17 +288,22 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     end
   end
 
-  # A move that arrives during a recovery waits for it to finish.
-  def handle_cast({:move, provider_id, source}, state) do
-    case state.failover_status do
-      :active ->
-        initiate_failover(state, nil, provider_id, source)
+  # A move that arrives while the stream recovers on the provider it leaves waits for that.
+  def handle_cast({:move, from, to, source}, state) do
+    current =
+      if state.failover_status == :active,
+        do: state.primary_provider_id,
+        else: state.failover_context && state.failover_context.new_provider_id
 
-      status when status in [:switching, :backfilling] ->
-        {:noreply, put_in(state.failover_context[:move_to], {provider_id, source})}
-
-      :degraded ->
+    cond do
+      state.failover_status == :degraded or current != from ->
         {:noreply, state}
+
+      state.failover_status == :active ->
+        initiate_failover(state, nil, to, source)
+
+      true ->
+        {:noreply, put_in(state.failover_context[:move_to], {to, source})}
     end
   end
 
@@ -947,21 +952,14 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
 
       enter_degraded_mode(state, budget)
     else
-      excluded_providers =
-        [old_provider_id, new_provider_id | Enum.map(state.failover_history, & &1.provider_id)]
-        |> Enum.reject(&is_nil/1)
-
       selected =
         if source do
           {:ok, source}
         else
-          select_backfill_provider(
-            state.backfill_provider_selector,
-            state.profile,
-            state.chain_id,
-            new_provider_id,
-            excluded_providers
-          )
+          failed = failed_providers(state, old_provider_id, new_provider_id)
+
+          with {:error, _none} <- select_failover_source(state, new_provider_id, failed),
+               do: select_failover_source(state, new_provider_id, [])
         end
 
       case selected do
@@ -1029,9 +1027,8 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
       continuity_policy: state.continuity_policy,
       allow_head_regression: false,
       minimum_head: max(state.minimum_head || 0, continuity_marker || 0),
-      excluded_providers:
-        [old_provider_id | Enum.map(state.failover_history, & &1.provider_id)]
-        |> Enum.reject(&(&1 == new_provider_id)),
+      excluded_providers: [],
+      failed_providers: failed_providers(state, old_provider_id, new_provider_id),
       plan: plan
     }
 
@@ -1720,7 +1717,17 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
         else: Enum.uniq([failed | previous.excluded_providers])
 
     queued = Enum.uniq(excluded ++ retries)
-    selection = backfill_source(capture, context.new_provider_id, queued, queued)
+    failed_providers = previous.failed_providers
+
+    selection =
+      with {:error, _none} <-
+             backfill_source(
+               capture,
+               context.new_provider_id,
+               queued ++ failed_providers,
+               queued ++ failed_providers
+             ),
+           do: backfill_source(capture, context.new_provider_id, queued, queued)
 
     # A queued source may have left the backfill routes since it was queued, so the delayed
     # retry takes the first one the same capture still allows.
@@ -1977,6 +1984,24 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     |> Selection.route("eth_subscribe")
     |> Selection.providers()
     |> Enum.count(&(:ws in &1.transports))
+  end
+
+  # A provider that failed the stream replays it only when no other can: one whose socket dropped
+  # may still serve HTTP.
+  defp failed_providers(state, old_provider_id, new_provider_id) do
+    [old_provider_id | Enum.map(state.failover_history, & &1.provider_id)]
+    |> Enum.reject(&(&1 in [nil, new_provider_id]))
+    |> Enum.uniq()
+  end
+
+  defp select_failover_source(state, preferred, failed) do
+    select_backfill_provider(
+      state.backfill_provider_selector,
+      state.profile,
+      state.chain_id,
+      preferred,
+      failed ++ [preferred]
+    )
   end
 
   defp select_backfill_provider(selector, profile, chain_id, preferred, excluded) do

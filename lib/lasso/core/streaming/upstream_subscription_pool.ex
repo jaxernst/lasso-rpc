@@ -1817,7 +1817,8 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
         reason: check.trigger
       )
 
-      StreamCoordinator.move(state.profile, state.chain_id, pool_key, provider, source)
+      from = entry.primary_provider_id
+      StreamCoordinator.move(state.profile, state.chain_id, pool_key, from, provider, source)
       put_in(state.keys[pool_key].last_head, height)
     else
       state
