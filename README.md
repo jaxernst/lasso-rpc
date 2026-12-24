@@ -96,7 +96,7 @@ returns no error. You change providers in one place, and your apps stay as they 
   strategy, latency, and retries behind any response, or watch routing live in
   the dashboard. To keep your own records, turn on
   [OpenTelemetry tracing](docs/TRACING.md): each trace names the providers
-  tried, and 1% of requests are traced by default.
+  tried, and 1% of new traces are sampled by default.
   [Prometheus metrics](docs/PROMETHEUS.md) give you totals, latency and errors
   over time.
 
@@ -176,10 +176,10 @@ It runs in the foreground: stop it with SIGTERM, or press Ctrl-C twice (the firs
 press opens Erlang's break menu). Set `PORT` to serve on another port. For Linux
 aarch64, use `linux-aarch64` in place of `linux-x86_64`.
 
-For a standalone install, leave the Docker `.env` file alone. By default,
-exporting `RELEASE_COOKIE` enables Erlang distribution, and a distributed node
-requires both `LASSO_NODE_ID` and `SECRET_KEY_BASE`. See
-[Launching a Native Release](docs/DEPLOYMENT.md#launching-a-native-release).
+For a standalone install, don't export the Docker `.env` file into your shell.
+It sets `RELEASE_COOKIE`, which turns on Erlang distribution, but not
+`LASSO_NODE_ID`, which a distributed node requires along with `SECRET_KEY_BASE`.
+See [Launching a Native Release](docs/DEPLOYMENT.md#launching-a-native-release).
 
 On macOS, run the Docker image. The macOS archive for Apple silicon is unsigned
 and meant for bundling Lasso inside another application's install. If macOS
@@ -331,7 +331,7 @@ lasso/bin/lasso start
 ```
 
 Restart the node after later edits; `reload` needs the Erlang distribution that
-a standalone node leaves off.
+the archive leaves off unless `RELEASE_COOKIE` is set.
 
 Then use `http://localhost:4000/rpc/profile/my-app/ethereum` or
 `ws://localhost:4000/ws/rpc/profile/my-app/ethereum`. In Docker, later YAML
@@ -450,7 +450,7 @@ docker compose logs --tail=100 lasso
 | Container fails to start | Look for missing environment variables or invalid YAML in the logs. Keep `public.yml`; profile filenames must match their slugs. |
 | Port 4000 is in use | Set `LASSO_PORT=4001` in `.env`, run `docker compose up -d --wait`, and use port 4001. With a standalone archive, start it with `PORT=4001`. |
 | Health passes but RPC fails | Health covers Lasso itself, not upstreams. Check provider status in the dashboard, credentials, and network access. |
-| Profile changes have no effect | Reload existing profiles on each node; a standalone node needs a restart instead. After adding a profile or changing `.env` or mounts, run `docker compose up -d --force-recreate --wait`. |
+| Profile changes have no effect | Reload existing profiles on each node; a node from the standalone archive started without `RELEASE_COOKIE` needs a restart instead. After adding a profile or changing `.env` or mounts, run `docker compose up -d --force-recreate --wait`. |
 
 ## Run from source
 
