@@ -37,14 +37,14 @@ The rule: **a known vendor's domain, else the host's last two labels, with an IP
 | IPv6 spellings | `[::1]`, `[0:0:0:0:0:0:0:1]` | **two** | one |
 | IPv4 written as IPv6 | `[::ffff:127.0.0.1]`, `127.0.0.1` | **two** | one |
 | IP against name | `127.0.0.1`, `localhost` | two | two (a stated limit) |
-| Single-label host, other ports | `http://node:8545`, `http://node:8546` | **two** | see below |
+| Single-label host, other ports | `http://node:8545`, `http://node:8546` | **two** | one (proposed below) |
 | Single-label host, default port | `http://node`, `http://node:80` | one | one |
 | IP, other ports | `127.0.0.1:8545`, `127.0.0.1:8546` | one | one |
 | Internationalised name | `bücher.example`, `xn--bcher-kva.example` | **two** | two (list a node once) |
 | Mixed URLs in one provider | `url` on `a.org`, `ws_url` on `b.org` | unknown | unknown |
 | No URL, or a URL with no host | | unknown | unknown |
 
-**To settle: single-label hosts.** Today `node:8545` and `node:8546` are two operators while `127.0.0.1:8545` and `127.0.0.1:8546` are one. The simplest rule ignores the port everywhere, so one machine on two ports is one operator. That is the safe direction, but every test fleet that runs its fake providers as `localhost` on several ports, this repository's and the indexer harness's, would need a distinct host per operator. A provider configured with `http://node:8545` and `ws://node:8546` also has an unknown operator today, and would have a known one under that rule.
+**Proposed for single-label hosts: ignore the port, as for every other host.** Today `node:8545` and `node:8546` are two operators while `127.0.0.1:8545` and `127.0.0.1:8546` are one. Ignoring it everywhere makes one machine on two ports one operator, so Lasso may leave an answer unverified but never verifies a machine against itself. Someone who runs two nodes on one machine loses verification by number between them. Every test fleet that runs its fake providers as `localhost` on several ports, this repository's and the indexer harness's, needs a distinct host per operator. A provider configured with `http://node:8545` and `ws://node:8546` also has an unknown operator today, and would have a known one under that rule.
 
 The internationalised pair stays two: making it one needs IDNA mapping, more than a few lines. The docs' "list a node once" covers it.
 
@@ -91,7 +91,7 @@ Each place where the code decides, and what it does when its input is missing, l
 
 - **Two names for one machine.** An IP address and a host name, or two host names, for one node count as two operators. List a node once.
 - **One node operator behind two providers.** Two providers that take their answers from the same node operator, under unrelated domains, count as two. Lasso can't see that.
-- **Two operators on the same wrong block.** Near the tip, two providers can both be on a block that is later replaced. Both name it, so the answer is verified.
+- **Two operators on the same wrong block.** Lasso stops asking once two operators name the same block, so an honest third provider that holds another block isn't heard and the answer is verified. This is most likely near the tip, where two providers can both be on a block that is later replaced.
 - **Blocks replaced later.** Verified describes the block the providers named during the request, not a final one.
 - **Logs outside receipts.** Completeness covers the logs the header commits to. Some chains return logs outside it, and Lasso can't tell when those are missing.
 
