@@ -315,9 +315,27 @@ defmodule Lasso.Providers.InstanceState do
     end
   end
 
-  @doc "Records quota feedback only for the originating physical breaker lifetime."
-  @spec record_rate_limit(String.t(), :http | :ws, pos_integer(), non_neg_integer(), map()) :: :ok
+  @doc """
+  Records quota feedback only for the originating physical breaker lifetime, or with a nil
+  epoch for the transport whatever its breaker.
+  """
+  @spec record_rate_limit(String.t(), :http | :ws, pos_integer(), non_neg_integer() | nil, map()) ::
+          :ok
   def record_rate_limit(instance_id, transport, ttl_ms, epoch, fields \\ %{})
+
+  def record_rate_limit(instance_id, transport, ttl_ms, nil, fields)
+      when is_binary(instance_id) and transport in [:http, :ws] and is_integer(ttl_ms) and
+             ttl_ms > 0 do
+    put_longer_rate_limit(
+      {:rate_limit, instance_id, transport},
+      Map.merge(fields, %{
+        expiry_ms: System.monotonic_time(:millisecond) + ttl_ms,
+        retry_after_ms: ttl_ms
+      })
+    )
+  end
+
+  def record_rate_limit(instance_id, transport, ttl_ms, epoch, fields)
       when is_binary(instance_id) and transport in [:http, :ws] and is_integer(ttl_ms) and
              ttl_ms > 0 and is_integer(epoch) and epoch >= 0 do
     case Snapshot.lookup(CircuitBreaker.owner({instance_id, transport})) do
@@ -346,12 +364,18 @@ defmodule Lasso.Providers.InstanceState do
   1 s, 2 s and so on up to 10 minutes. A refusal during a running rest may lengthen it to
   the asked wait but does not double it. A zero wait is no asked wait.
   """
-  @spec record_refusal(String.t(), :http | :ws, non_neg_integer() | nil, non_neg_integer()) ::
+  @spec record_refusal(String.t(), :http | :ws, non_neg_integer() | nil, non_neg_integer() | nil) ::
           pos_integer()
   def record_refusal(instance_id, transport, asked_ms, epoch) do
     now_ms = System.monotonic_time(:millisecond)
     key = {:rate_limit, instance_id, transport}
-    [{_, current} | _] = safe_lookup(key) ++ [{key, %{expiry_ms: 0}}]
+
+    [{_, current} | _] =
+      Enum.filter(safe_lookup(key), fn {_, row} ->
+        current_local_cooldown?(row, instance_id, transport)
+      end) ++
+        [{key, %{expiry_ms: 0}}]
+
     asked_ms = if asked_ms != 0, do: asked_ms
 
     if active_rate_limit?(current.expiry_ms, now_ms) do
@@ -370,17 +394,14 @@ defmodule Lasso.Providers.InstanceState do
     end
   end
 
-  @doc "Records a refusal for the transport's current breaker lifetime, as `record_refusal/4`."
+  @doc """
+  Records a refusal as `record_refusal/4` for the transport's running breaker lifetime, or
+  whatever its breaker when none is running.
+  """
   @spec record_refusal(String.t(), :http | :ws, non_neg_integer() | nil) :: :ok
   def record_refusal(instance_id, transport, asked_ms) do
-    case local_circuit_epoch(instance_id, transport) do
-      nil ->
-        :ok
-
-      epoch ->
-        record_refusal(instance_id, transport, asked_ms, epoch)
-        :ok
-    end
+    record_refusal(instance_id, transport, asked_ms, live_circuit_epoch(instance_id, transport))
+    :ok
   end
 
   @doc "Notes that an upstream of a profile's chain refused for capacity."
@@ -411,10 +432,13 @@ defmodule Lasso.Providers.InstanceState do
     end
   end
 
-  defp local_circuit_epoch(instance_id, transport) do
+  defp live_circuit_epoch(instance_id, transport) do
     case Snapshot.lookup(CircuitBreaker.owner({instance_id, transport})) do
-      {:ok, %{epoch: epoch}} -> epoch
-      _missing -> nil
+      {:ok, %{epoch: epoch, owner_pid: owner}} when is_pid(owner) ->
+        if Process.alive?(owner), do: epoch
+
+      _missing ->
+        nil
     end
   rescue
     ArgumentError -> nil
@@ -436,7 +460,7 @@ defmodule Lasso.Providers.InstanceState do
         existing_epoch = Map.get(existing, :circuit_epoch)
         epoch = Map.get(cooldown, :circuit_epoch)
 
-        same_lifetime? = is_nil(existing_epoch) or is_nil(epoch) or existing_epoch == epoch
+        same_lifetime? = is_nil(existing_epoch) or existing_epoch == epoch
 
         newer_lifetime? =
           is_integer(existing_epoch) and is_integer(epoch) and existing_epoch > epoch
