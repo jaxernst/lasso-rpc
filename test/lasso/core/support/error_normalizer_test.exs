@@ -375,12 +375,17 @@ defmodule Lasso.Core.Support.ErrorNormalizerTest do
       assert jerr.retriable? == true
     end
 
-    test "preserves original payload in data field" do
-      payload = %{status: 400, body: ~s({"message":"Invalid request"})}
+    test "keeps the status and leaves the body out of data" do
+      payload = %{
+        status: 400,
+        body: ~s({"message":"Invalid request"}),
+        content_type: "text/plain"
+      }
 
-      jerr = ErrorNormalizer.normalize({:client_error, payload}, provider_id: "test")
-
-      assert jerr.data == payload
+      for reason <- [{:client_error, payload}, {:server_error, %{payload | status: 502}}] do
+        jerr = ErrorNormalizer.normalize(reason, provider_id: "test")
+        assert jerr.data == %{status: elem(reason, 1).status}
+      end
     end
 
     test "preserves provider_id and transport" do

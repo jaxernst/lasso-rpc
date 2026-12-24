@@ -230,8 +230,10 @@ defmodule Lasso.Core.Support.ErrorNormalizer do
         normalized_json_rpc_error(code, message, data, payload, opts)
 
       {:raw, code, message} ->
+        Logger.info("Upstream server error without a JSON-RPC body", raw_answer(payload, opts))
+
         JError.new(code, message,
-          data: payload,
+          data: public_transport_data(payload),
           provider_id: provider_id,
           source: context,
           transport: transport,
@@ -276,13 +278,13 @@ defmodule Lasso.Core.Support.ErrorNormalizer do
         # Non-JSON-RPC 4xx means the RPC handler never processed the request.
         status = Map.get(payload, :status, "4xx")
 
-        Logger.warning("Reclassifying non-JSON-RPC 4xx as server_error",
-          provider_id: provider_id,
-          status: status
+        Logger.warning(
+          "Reclassifying non-JSON-RPC 4xx as server_error",
+          raw_answer(payload, opts)
         )
 
         JError.new(-32_002, "Provider infrastructure error (HTTP #{status})",
-          data: payload,
+          data: public_transport_data(payload),
           provider_id: provider_id,
           source: context,
           transport: transport,
@@ -731,13 +733,22 @@ defmodule Lasso.Core.Support.ErrorNormalizer do
   defp rate_limit_message(402), do: "Provider plan allowance exhausted"
   defp rate_limit_message(_status), do: "Rate limited by provider"
 
-  defp public_transport_data(payload) when is_map(payload) do
-    payload
-    |> Map.delete(:body)
-    |> Map.delete("body")
-  end
+  defp public_transport_data(payload) when is_map(payload),
+    do: Map.drop(payload, [:body, "body", :content_type])
 
   defp public_transport_data(payload), do: payload
+
+  # An upstream body can echo the configured URL, path or query, so the log keeps its shape only.
+  defp raw_answer(payload, opts) do
+    body = if is_map(payload), do: Map.get(payload, :body) || Map.get(payload, "body")
+
+    [
+      provider_id: Keyword.get(opts, :provider_id),
+      status: transport_status(payload),
+      body_bytes: if(is_binary(body), do: byte_size(body)),
+      content_type: if(is_map(payload), do: Map.get(payload, :content_type))
+    ]
+  end
 
   defp normalized_json_rpc_error(code, message, data, payload, opts) do
     provider_id = Keyword.get(opts, :provider_id)

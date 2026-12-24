@@ -557,6 +557,13 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
     end)
   end
 
+  defp content_type(headers) do
+    case header_values(headers, "content-type") do
+      [value | _] -> String.slice(value, 0, 100)
+      [] -> nil
+    end
+  end
+
   defp header_values(headers, wanted_name) do
     Enum.flat_map(headers, fn
       {name, value} when is_binary(name) and is_binary(value) ->
@@ -714,7 +721,7 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
     case Http.status(status) do
       :rate_limited -> {:error, {:rate_limit, rate_limit_payload(status, body, headers)}}
       :success -> {:ok, {:raw, body}}
-      :check_body -> failed_response(status, body)
+      :check_body -> failed_response(status, body, headers)
     end
   end
 
@@ -744,13 +751,15 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
     end
   end
 
-  defp failed_response(status, body) do
+  defp failed_response(status, body, headers) do
     case UpstreamResponse.parse_unary(body) do
       {:ok, %UpstreamResponse.Validated{kind: :error}} ->
         {:ok, {:raw, body}}
 
       _not_json_rpc_error ->
-        {:error, {Http.failed_status(status), %{status: status, body: body}}}
+        {:error,
+         {Http.failed_status(status),
+          %{status: status, body: body, content_type: content_type(headers)}}}
     end
   end
 
