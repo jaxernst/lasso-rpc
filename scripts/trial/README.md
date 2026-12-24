@@ -84,6 +84,20 @@ Raw counts are always printed. The check also times its own reads. If more than 
 
 `QUICK_PORT` (default 25000) moves the block of ports the check uses: 200 per setup, all on 127.0.0.1. The fake providers model limits and faults, not a network. Their delays are assumed, and the read mix is one mix among many. A different mix changes each read's cost under the plans, and so the sharing result.
 
+### On your own URLs
+
+```sh
+QUICK_OWN=plans.txt scripts/trial/run.sh quick
+```
+
+`plans.txt` has one plan per line: `<url> <units> <window ms> [<units per read>]`, for example `https://example.invalid/<key> 25 1000` for 25 requests a second. It needs at least two lines; blank lines and lines starting with `#` are skipped. Lasso and the script each send `QUICK_READS` reads (default 120) at 2 a second, through a local proxy.
+
+- **Before it sends anything** it prints the most requests the run can make, with Lasso's health checks included, and waits for you to type `yes`. That count is the proxy's budget: it forwards nothing past it, and refuses to start if it is over 5,000.
+- **What it sends:** only read-only methods, and at most 5 calls a second to any one URL. Pinned reads ask for one block a few behind the head, so two right answers are equal. The mix is the same, except that nonces replace receipts, since a receipt needs a real transaction.
+- **Where the URLs go:** nowhere outside the proxy's memory. Lasso and the script get 127.0.0.1 addresses, and the report names plans p1, p2 and so on. Lasso's profile holds those addresses and the chain id, nothing else.
+
+This can't show pooling: at 2 reads a second no plan's limit is reached. It shows that Lasso serves reads through your URLs, how its answers compare with the script's, and what each costs in upstream calls. Nobody can make a real provider fail on demand, so neither the sharing steps nor the failure cases run here. "Right" is weaker too: a latest read must be within one block of the highest head any URL has reported, and a pinned read must equal the other setup's answer. When the two disagree, both are marked, since two answers can't say which is right.
+
 ## Candidates
 
 | name | what runs |
