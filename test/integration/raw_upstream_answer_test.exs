@@ -155,7 +155,7 @@ defmodule Lasso.RawUpstreamAnswerTest do
       reply = rpc(ctx.chain, "eth_sendRawTransaction", ["0x02"])
 
       assert %{"code" => -32_000, "message" => message, "data" => data} = reply["error"]
-      assert message == "invalid key #{ctx.key} at /v3/#{ctx.key}"
+      assert message == "invalid key <redacted> at /v3/<redacted>"
       assert_send_data(data, unquote(status))
 
       rest = Jason.encode!(put_in(reply, ["error", "message"], nil))

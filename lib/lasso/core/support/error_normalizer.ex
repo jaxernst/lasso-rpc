@@ -11,7 +11,7 @@ defmodule Lasso.Core.Support.ErrorNormalizer do
 
   require Logger
 
-  alias Lasso.Core.Support.ErrorClassifier
+  alias Lasso.Core.Support.{ConfiguredValues, ErrorClassifier}
   alias Lasso.JSONRPC.Error, as: JError
   alias LassoCore.Classify.RetryAfter
 
@@ -681,7 +681,10 @@ defmodule Lasso.Core.Support.ErrorNormalizer do
       error_class: class,
       provider_id: Keyword.get(opts, :provider_id),
       transport: Keyword.get(opts, :transport),
-      detail: inspect(detail, limit: 20, printable_limit: 1_000)
+      detail:
+        detail
+        |> inspect(limit: 20, printable_limit: 1_000)
+        |> ConfiguredValues.mask(Keyword.get(opts, :configured_values, []))
     )
   end
 
