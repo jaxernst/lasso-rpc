@@ -958,8 +958,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
         else
           failed = failed_providers(state, old_provider_id, new_provider_id)
 
-          with {:error, _none} <- select_failover_source(state, new_provider_id, failed),
-               do: select_failover_source(state, new_provider_id, [])
+          replay_source(state, failed, &select_failover_source(state, new_provider_id, &1))
         end
 
       case selected do
@@ -1717,17 +1716,12 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
         else: Enum.uniq([failed | previous.excluded_providers])
 
     queued = Enum.uniq(excluded ++ retries)
-    failed_providers = previous.failed_providers
 
     selection =
-      with {:error, _none} <-
-             backfill_source(
-               capture,
-               context.new_provider_id,
-               queued ++ failed_providers,
-               queued ++ failed_providers
-             ),
-           do: backfill_source(capture, context.new_provider_id, queued, queued)
+      replay_source(state, previous.failed_providers, fn failed ->
+        excluded = queued ++ failed
+        backfill_source(capture, context.new_provider_id, excluded, excluded)
+      end)
 
     # A queued source may have left the backfill routes since it was queued, so the delayed
     # retry takes the first one the same capture still allows.
@@ -1986,12 +1980,18 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     |> Enum.count(&(:ws in &1.transports))
   end
 
-  # A provider that failed the stream replays it only when no other can: one whose socket dropped
-  # may still serve HTTP.
   defp failed_providers(state, old_provider_id, new_provider_id) do
     [old_provider_id | Enum.map(state.failover_history, & &1.provider_id)]
     |> Enum.reject(&(&1 in [nil, new_provider_id]))
     |> Enum.uniq()
+  end
+
+  # A provider that failed a `newHeads` stream replays it only when no other can: one whose socket
+  # dropped may still serve HTTP, and its blocks have to link by hash to the last one delivered.
+  defp replay_source(state, failed, select) do
+    with {:error, _reason} = none <- select.(failed) do
+      if subscription_key(state.key) == {:newHeads}, do: select.([]), else: none
+    end
   end
 
   defp select_failover_source(state, preferred, failed) do

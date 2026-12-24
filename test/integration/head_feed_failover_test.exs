@@ -290,6 +290,47 @@ defmodule Lasso.HeadFeedFailoverTest do
     Rpc.close!(wire)
   end
 
+  describe "when only the provider that just failed can replay" do
+    test "logs close rather than replay from it", %{chain: chain} do
+      {w, a, _b} = failed_source(chain, "logs")
+      serve_logs(a, 105)
+      set_head([a], 105)
+      Fleet.drain(a)
+      drop(w)
+
+      ref = w.wire.reference
+      assert_receive {:rpc_disconnect, ^ref, %{reason: {:remote, 1011, _}}}, 40_000
+      refute_received {:rpc_frame, ^ref, _}
+      refute Enum.any?(Fleet.drain(a), &(&1.request["method"] == "eth_getLogs"))
+    end
+
+    @tag timeout: 90_000
+    test "heads close when it never reaches the delivered head", %{chain: chain} do
+      {w, a, _b} = failed_source(chain, "newHeads")
+      set_head([a], 99)
+      drop(w)
+
+      ref = w.wire.reference
+      assert_receive {:rpc_disconnect, ^ref, %{reason: {:remote, 1011, _}}}, 40_000
+      refute_received {:rpc_frame, ^ref, _}
+    end
+
+    test "heads on another branch arrive as a linked reorg", %{chain: chain} do
+      {w, a, b} = failed_source(chain, "newHeads")
+      serve_blocks(a, &fork/1)
+      set_head([a], 103)
+      drop(w)
+
+      live = upstream_subscription(b)
+      heads = for _ <- 100..103, do: head(w)
+      Fleet.notify(live, fork(104))
+      heads = heads ++ [head(w)]
+
+      assert heads == Enum.map(100..104, &fork/1)
+      Rpc.close!(w.wire)
+    end
+  end
+
   for {name, break} <- [{"refuses", :refuse_http}, {"hangs", :hang_http}] do
     @tag timeout: 90_000
     test "a recovery whose HTTP #{name} everywhere asks each provider few times and closes", %{
@@ -740,6 +781,73 @@ defmodule Lasso.HeadFeedFailoverTest do
           )
   end
 
+  # A stream that delivered 98 to 100 from `a`, whose socket is about to drop. `b` takes the
+  # stream and reports 105 over its socket, but serves no HTTP.
+  defp failed_source(chain, type) do
+    [a, b] = fleets(chain, ["a", "b"], head: 100, timeout_ms: 10_000)
+    refuse_http(b)
+
+    Fleet.script(b, "eth_blockNumber", [], {
+      :respond,
+      fn
+        _request, :http -> {:status, 503, [], "down"}
+        _request, :ws -> {:answer, hex(105)}
+      end
+    })
+
+    {wire, subscription} = subscribe(chain, type)
+    source = upstream_subscription(a)
+    w = %{wire: wire, subscription: subscription, source: source}
+
+    for height <- 98..100 do
+      Fleet.notify(source, if(type == "logs", do: log(height), else: header(height)))
+      assert %{"params" => %{"subscription" => ^subscription}} = frame(wire)
+    end
+
+    {w, a, b}
+  end
+
+  defp drop(w), do: send(w.source.connection, {:fixture_disconnect, 1013, "going away"})
+
+  defp head(%{wire: wire, subscription: subscription}) do
+    assert %{"params" => %{"subscription" => ^subscription, "result" => head}} = frame(wire)
+    head
+  end
+
+  defp serve_logs(fleet, top) do
+    answer = fn %{"params" => [%{"fromBlock" => "0x" <> from, "toBlock" => "0x" <> to}]} ->
+      {:answer,
+       for(n <- String.to_integer(from, 16)..String.to_integer(to, 16)//1, n <= top, do: log(n))}
+    end
+
+    Fleet.script(fleet, "eth_getLogs", [], {:respond, answer})
+  end
+
+  defp log(height) do
+    %{
+      "address" => "0x" <> String.duplicate("1", 40),
+      "topics" => [],
+      "data" => "0x",
+      "blockNumber" => hex(height),
+      "blockHash" => header(height)["hash"],
+      "transactionHash" => header(height)["hash"],
+      "transactionIndex" => "0x0",
+      "logIndex" => "0x0",
+      "removed" => false
+    }
+  end
+
+  # Leaves the main chain after 99.
+  defp fork(99), do: header(99)
+
+  defp fork(height) when height > 99,
+    do: %{header(height) | "hash" => fork_hash(height), "parentHash" => fork(height - 1)["hash"]}
+
+  defp fork(height), do: header(height)
+
+  defp fork_hash(height),
+    do: "0x" <> String.pad_leading(Integer.to_string(height, 16), 64, "f")
+
   defp http_reads(fleet) do
     Enum.filter(
       Fleet.drain(fleet),
@@ -780,7 +888,7 @@ defmodule Lasso.HeadFeedFailoverTest do
     })
   end
 
-  defp subscribe(chain) do
+  defp subscribe(chain, type \\ "newHeads") do
     port = LassoWeb.Endpoint.config(:http)[:port]
     wire = Rpc.wire!("ws://127.0.0.1:#{port}/ws/rpc/profile/public/priority/#{chain}")
 
@@ -789,7 +897,8 @@ defmodule Lasso.HeadFeedFailoverTest do
       assert_receive {:DOWN, ^monitor, :process, _, _}, 5_000
     end)
 
-    Rpc.send!(wire, "eth_subscribe", ["newHeads"])
+    params = if type == "logs", do: ["logs", %{}], else: [type]
+    Rpc.send!(wire, "eth_subscribe", params)
     assert %{"result" => subscription} = frame(wire)
     {wire, subscription}
   end
