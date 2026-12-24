@@ -19,6 +19,8 @@ defmodule Lasso.RPC.RequestRunner do
 
   alias Lasso.RPC.RequestPipeline, as: Shell
   alias Lasso.RPC.Response.Capacity
+  alias Lasso.RPC.RoutingEvidence
+  alias Lasso.RPC.RoutingEvidence.Workload
   alias LassoCore.{Budget, Classify, Ending, Engine, Request}
 
   # Log evidence verdicts that hold an answer while the request's other candidates are tried. A
@@ -250,6 +252,7 @@ defmodule Lasso.RPC.RequestRunner do
          {:ok, budget, timeout} <-
            Budget.reserve_dispatch(ctx.request.budget, instance, transport, now, fallback),
          {:ok, lease} <- Shell.dispatch_capacity(state.capacity_adapter, walk) do
+      timeout = Budget.cap_first_try(budget, timeout, fallback, first_try_mean(walk, budget))
       state = request(state, %{ctx.request | budget: budget})
       activate(state, id, binding, Budget.attempt_deadline_us(budget, now, timeout), lease)
     else
@@ -273,6 +276,18 @@ defmodule Lasso.RPC.RequestRunner do
         refuse(state, id, binding, scope)
     end
   end
+
+  defp first_try_mean(%{ctx: ctx, channel: channel}, %{dispatch_count: 1}) do
+    workload = Workload.for_request(ctx.opts.request_origin, ctx.method)
+
+    case RoutingEvidence.batch_get_summaries([channel], channel.chain_id, workload)
+         |> RoutingEvidence.summary_for_channel(channel) do
+      %{state: state, mean_latency_ms: mean} when state != :stale -> mean
+      _ -> nil
+    end
+  end
+
+  defp first_try_mean(_walk, _budget), do: nil
 
   defp activate(state, id, binding, deadline, lease) do
     case prepare_send(state, deadline, lease) do

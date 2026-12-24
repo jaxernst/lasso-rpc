@@ -12,6 +12,8 @@ defmodule LassoCore.Budget do
   """
 
   @minimum_attempt_ms 25
+  @first_try_floor_ms 1_000
+  @first_try_mean_multiple 4
   @max_candidate_admissions 16
   @max_replay_safe_dispatches 3
 
@@ -132,6 +134,22 @@ defmodule LassoCore.Budget do
         {:ok, updated, attempt_timeout_ms(updated, remaining_ms, fallback)}
     end
   end
+
+  @doc """
+  A replay-safe read's first try, with a fallback left, waits at most four times its route's
+  recent mean answer, and never less than a second.
+  """
+  @spec cap_first_try(t(), pos_integer(), fallback(), number() | nil) :: pos_integer()
+  def cap_first_try(
+        %{execution_safety: :replay_safe, dispatch_count: 1},
+        timeout_ms,
+        :fallback_available,
+        mean_ms
+      )
+      when is_number(mean_ms) and mean_ms > 0,
+      do: min(timeout_ms, max(@first_try_floor_ms, round(mean_ms * @first_try_mean_multiple)))
+
+  def cap_first_try(_budget, timeout_ms, _fallback, _mean_ms), do: timeout_ms
 
   @doc """
   Whole milliseconds an attempt waits for its upstream from `now_us` until its deadline
