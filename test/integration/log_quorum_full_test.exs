@@ -1183,12 +1183,15 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     # one from the latest send, and the peer sent second may be a candidate the walk alone tries
     # later, such as a sibling of the lane's operator, or never sends, such as one past its
     # declared limit, where the check off answers the generic exhaustion error.
-    for {name, siblings} <- [{"three operators", []}, {"the lane's sibling second", ["a", "b"]}] do
+    for {name, siblings, sibling?} <- [
+          {"three operators", [], false},
+          {"the lane's sibling second", ["a", "b"], true}
+        ] do
       @tag timeout: 900_000
       test "and every provider refusing follow the error rule in every order, #{name}" do
         kinds = [:size, :cap, :range, :declared, :invalid, :s500, :s429]
-        siblings = unquote(siblings)
-        host = same_host(siblings)
+        host = same_host(unquote(siblings))
+        sibling? = unquote(sibling?)
 
         wrong =
           for x <- kinds,
@@ -1197,7 +1200,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
               order = [x, y, z],
               full = refused(order, "full", host),
               off = refused(order, "off", host),
-              not allowed?(order, full, off, siblings != []),
+              not allowed?(order, full, off, sibling?),
               do: {order, kind_of(full), kind_of(off)}
 
         assert wrong == []
