@@ -1271,7 +1271,7 @@ ProbeCoordinator implements exponential backoff for degraded instances to reduce
 
 - Scale-free relative latency weights with exponential-race permutation
 - Reliable upstreams are weighted on their mean latency, timeouts included; unmeasured ones follow, then unreliable ones
-- For 10 seconds after any upstream of the chain refuses for capacity, upstreams within four times the quickest mean weigh the same and slower ones less the slower they are (one at five times the quickest mean gets about a ninth of a quick one's share, one at eight times about a thousandth), so reads spread evenly over the quick providers that are not resting instead of crowding the fastest one until it refuses too
+- For 10 seconds after a routed attempt records a capacity refusal for this profile and chain, measured routes within four times the quickest mean get equal latency weights. A route at five times the quickest mean gets about a ninth of that weight, and one at eight times gets about a thousandth. This spreads reads among quick routes so the fastest one is less likely to hit its limit next.
 
 **:priority**
 
@@ -1342,18 +1342,28 @@ refusal. Any other server error keeps counting against the circuit, `Retry-After
 not. A stated wait of zero counts as none, and stated waits are capped at 10 minutes.
 HTTP 402, or wording that plainly says a day's, a month's or a plan's allowance or the
 credits are spent, rests it for an hour when it states no wait, even if it also names a
-plan tier. Anything unclear gets the ordinary doubling: a quota with none of those
-named, wording about one request's size, range or results, and any per-second or
-per-minute limit. A refusal that lands while a rest runs may lengthen it to its stated
-wait but does not double it. An answer sent after the rest began, to a client read or a
-head check, ends the rest and the doubling. A chain identity probe's refusal, HTTP 402
+plan tier. A per-second or per-minute capacity refusal other than HTTP 402, or a quota
+refusal with no clear sign that the plan is spent, uses the ordinary rest schedule. A
+limit on one request's size, range or result count alone leaves the route available.
+A refusal during a rest can extend its expiry, including when a spent plan calls for an
+hour. It does not advance the doubling schedule. A successful routed request on the
+same instance and transport, including a head check, clears the rest and resets the
+schedule if the request started at or after the time the rest began or was last
+extended. A chain identity probe's refusal, HTTP 402
 included, rests the provider by the same rule. While it rests, the provider ranks after every
 provider that is not resting, and it still serves when no other route remains. The
 rest covers that transport of that instance only, so the provider's other transport and its other chains keep serving.
 When two profiles share a provider, one profile can keep ranking it last for up to an
 hour after the other has seen it recover, though it still serves when nothing else can
-answer. With no app traffic, a provider resting for a used-up plan is not tried again
-until its hour ends.
+answer. Scheduled HTTP head checks and probes requested after a timeout skip a resting
+HTTP route. Periodic chain-identity probes can still run during the rest. A refusal the
+probe reads as capacity (HTTP 402, 403 or 429, a rate-limit JSON-RPC error code, or a
+5xx whose body says rate limit or too many requests) makes those probes back off for at least 30 seconds. A
+successful identity probe alone does not clear the routing rest.
+
+A brief rest gives a busy provider time to recover. Repeated refusals space out later
+attempts, and an exhausted plan can need much longer to refill. Keeping the route
+available as a last resort lets a read discover a top-up before the rest expires.
 
 A closed-state request timeout is neutral to the circuit, because it shows only
 that a provider was slower than that attempt's share of one request's budget. It
