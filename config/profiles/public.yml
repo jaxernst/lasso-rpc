@@ -485,8 +485,9 @@ chains:
         capabilities:
           limits:
             max_block_range: 9000
-            # Balances, calls and storage start at the Bedrock upgrade.
+            # Blocks, receipts, balances, calls and storage start at the Bedrock upgrade.
             history_from:
+              blocks: {block: 105235063}
               state: {block: 105235063}
 
       - id: "optimism_sentio"
