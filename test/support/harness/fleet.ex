@@ -308,6 +308,8 @@ defmodule Lasso.Test.Harness.Fleet do
            })
          }, fleet}
 
+    def websocket_info({:fixture_frame, text}, fleet), do: {:reply, {:text, text}, fleet}
+
     def websocket_info(:fixture_disconnect, fleet),
       do: {:reply, {:close, 1011, "scripted disconnect"}, fleet}
 

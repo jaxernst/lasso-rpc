@@ -49,6 +49,28 @@ defmodule Lasso.SubscriptionBurstTest do
     for wire <- wires, do: Rpc.close!(wire)
   end
 
+  test "a large log arrives whatever the order of its message's keys", %{
+    chain: chain,
+    upstream: upstream
+  } do
+    topic = "0x" <> String.duplicate("a", 64)
+    wire = connect(chain)
+    {_id, %{connection: connection, action: {:answer, id}}} = subscribe(wire, upstream, topic)
+    method = ~s("method":"eth_subscription")
+
+    for {order, block} <- Enum.with_index([:method_first, :params_first], 100) do
+      event = Jason.encode!(%{subscription: id, result: log(topic, block, block, 4_096)})
+      params = ~s("params":#{event})
+      keys = if order == :method_first, do: [method, params], else: [params, method]
+      send(connection, {:fixture_frame, ~s({"jsonrpc":"2.0",#{Enum.join(keys, ",")}})})
+
+      assert %{"params" => %{"result" => %{"blockNumber" => number}}} = frame(wire)
+      assert number == hex(block)
+    end
+
+    Rpc.close!(wire)
+  end
+
   @tag timeout: 60_000
   test "a client that stops reading is closed by its own limit, beside one that reads", %{
     chain: chain,
