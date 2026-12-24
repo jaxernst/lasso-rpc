@@ -322,6 +322,32 @@ defmodule Lasso.RefusalRestTest do
     end
   end
 
+  describe "a provider that answers after resting" do
+    test "gets all its reads back, and its next refusal rests a quarter second", ctx do
+      for {transport, first} <- [http: "first", ws: {"first", ctx.ws_base}] do
+        chain = chain(ctx.base, [first, "second"])
+        assert eventually_answered_by(chain, "first", 5_000), "#{transport} never served"
+        drain(chain, "first")
+        set(ctx.modes, "first", :busy)
+        asks = asks_while_reading(chain, 1_200)
+        assert length(asks) >= 3, "#{transport} asked #{length(asks)} times in 1.2 s"
+
+        set(ctx.modes, "first", :ok)
+        assert eventually_answered_by(chain, "first", 5_000), "#{transport} never came back"
+        reads = for _ <- 1..10, do: answered_by(chain)
+        assert reads == List.duplicate("first", 10), "#{transport} #{inspect(reads)}"
+
+        set(ctx.modes, "first", :busy)
+        assert answered_by(chain) == "second", "#{transport} refused"
+        set(ctx.modes, "first", :ok)
+        Process.sleep(100)
+        assert answered_by(chain) == "second", "#{transport} at 0.1 s"
+        Process.sleep(300)
+        assert answered_by(chain) == "first", "#{transport} at 0.4 s"
+      end
+    end
+  end
+
   describe "a stated wait" do
     test "is honoured from a Retry-After header and from a JSON-RPC error body", ctx do
       for mode <- [{:header_wait, "1"}, {:body_wait, 1}] do
