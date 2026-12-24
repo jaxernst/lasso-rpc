@@ -94,7 +94,10 @@ returns no error. You change providers in one place, and your apps stay as they 
   exact rules and limits.
 - **Knowing what happened.** Add `?include_meta=body` to see the provider,
   strategy, latency, and retries behind any response, or watch routing live in
-  the dashboard.
+  the dashboard. To keep your own records, scrape the
+  [Prometheus metrics](docs/PROMETHEUS.md) or turn on
+  [OpenTelemetry tracing](docs/TRACING.md), which samples 1% of requests unless
+  you raise it.
 
 ## Fit it to your apps
 
@@ -159,17 +162,23 @@ profiles on port 4000. To route through your own providers, see
 [Configuration](#configuration):
 
 ```bash
-gh release download v0.15.1 --repo jaxernst/lasso-rpc \
-  --pattern 'lasso-*-linux-x86_64.tar.gz' --pattern 'lasso-*-linux-x86_64.sha256'
-sha256sum -c lasso-*-linux-x86_64.sha256
-tar -xzf lasso-*-linux-x86_64.tar.gz
+version=0.15.1
+base="https://github.com/jaxernst/lasso-rpc/releases/download/v${version}"
+curl --fail --location --remote-name "${base}/lasso-${version}-linux-x86_64.tar.gz"
+curl --fail --location --remote-name "${base}/lasso-${version}-linux-x86_64.sha256"
+sha256sum -c "lasso-${version}-linux-x86_64.sha256"
+tar -xzf "lasso-${version}-linux-x86_64.tar.gz"
 lasso/bin/lasso start
 ```
 
-`gh` needs `gh auth login` first; you can also download both files from the
-[release page](https://github.com/jaxernst/lasso-rpc/releases/tag/v0.15.1). It runs in
-the foreground: stop it with SIGTERM, or press Ctrl-C twice (the first press opens
-Erlang's break menu). Set `PORT` to serve on another port.
+It runs in the foreground: stop it with SIGTERM, or press Ctrl-C twice (the first
+press opens Erlang's break menu). Set `PORT` to serve on another port. For Linux
+aarch64, use `linux-aarch64` in place of `linux-x86_64`.
+
+For a standalone install, leave the Docker `.env` file alone. By default,
+exporting `RELEASE_COOKIE` enables Erlang distribution, and a distributed node
+requires both `LASSO_NODE_ID` and `SECRET_KEY_BASE`. See
+[Launching a Native Release](docs/DEPLOYMENT.md#launching-a-native-release).
 
 On macOS, run the Docker image. The macOS archive for Apple silicon is unsigned
 and meant for bundling Lasso inside another application's install. If macOS
