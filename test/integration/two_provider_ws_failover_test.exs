@@ -480,17 +480,14 @@ defmodule Lasso.TwoProviderWsFailoverTest do
     instance = Lasso.Providers.Catalog.lookup_instance_id("public", chain, fleet.name)
     manager = GenServer.whereis(InstanceSubscriptionManager.via(instance))
 
-    tokens =
-      for _ <- 1..128 do
-        {:ok, token} = Ingress.reserve(:lasso_stream_ingress, manager, 256)
-        token
-      end
+    full = Ingress.stats().owner_bytes
+    {:ok, token} = Ingress.reserve(:lasso_stream_ingress, manager, full)
 
     try do
       Fleet.notify(replacement, header(103))
       assert_receive {:fleet, ^fleet_pid, %{request: %{"method" => "eth_unsubscribe"}}}, 5_000
     after
-      Enum.each(tokens, &Ingress.release/1)
+      Ingress.release(token)
     end
 
     :ok = Fleet.release(http, :replay_head, {:answer, hex(102)})
