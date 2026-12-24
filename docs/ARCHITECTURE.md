@@ -1026,11 +1026,15 @@ On provider failure mid-stream:
 
 Replay fills gaps where it can; see the `logs` limits in [CONFIGURATION.md](CONFIGURATION.md#websocket).
 
-`StreamCoordinator` hands a `logs` replay to clients only once `LogCoverage` has judged the source's
-`eth_getLogs` answer, because a source can report a height before it serves that height's logs. It
-checks the blocks made since recovery began and at least the newest 32, with `LogProof` and the block
-cache of the [log evidence check](#log-evidence-check), whatever `verify_logs` says. Recovery begins
-when Lasso notices the loss, so a socket that went silent earlier can have older blocks unchecked.
+A replay source can report a height before it serves that height's logs, so `StreamCoordinator` hands a
+`logs` replay to clients only once `LogCoverage` has judged the source's `eth_getLogs` answer. Lasso
+checks the newest 32 blocks in the replay range, or the whole range if shorter, and continues back to
+the start of recovery when needed. For a block with returned rows, it checks that every row names the
+linked header's hash. This can miss an omitted log from a block that supplied another row. For a block
+with no rows, Lasso checks the empty receipts root or the header bloom, then reads receipts if needed to
+decide whether the filter selects a log. The proofs and the block cache are those of the
+[log evidence check](#log-evidence-check), and replay uses them whatever `verify_logs` says. Recovery
+starts when Lasso notices the loss, so a socket that went silent earlier can have older blocks unchecked.
 
 A header proves its own content by its hash, but not which block is at its height. The newest one is
 therefore read from the source, after the source answered with that replay's logs. Every older one must
@@ -1039,33 +1043,42 @@ ahead of the check, one every 25 ms, and by hash where one is missing or on anot
 read by block hash, four at a time, from any provider without a request budget, the source first. A
 source with a request budget is asked for the newest header, and for one no other provider has.
 
-A read gets 3 seconds, and the provider that failed a method last is asked for it last, so a provider
-that hangs can't use up the recovery. Proven headers and receipts are kept, so a check that failed on
-one read repeats that read and not the others.
+Each read is limited to 3 seconds, inside the recovery deadline, and the provider that failed a method
+last is asked for it last. A source that takes almost that long for every read can still use up the
+time. Proven headers and receipts are kept, so a check that failed on one read repeats that read and not
+the others.
 
 A provider that drops takes all its `logs` streams with it, and their replays check the same blocks, so
 the replays of one profile share each read. One replay claims a read in `Lasso.Registry` and leaves the
 result in the evidence cache, and the others wait for it. A claim ends with the process that holds it, so
-when a reader dies the next replay reads. The newest header is shared only between replays from one source
-whose logs had all arrived when the read began. Every replay still judges its own filter.
+when a reader dies the next replay reads. The newest header is shared only for the same source and
+height. The read's start time, measured in milliseconds, must be at least the replay check's start time.
+Every replay still judges its own filter.
 
 - **Covered:** the replay is delivered.
-- **Uncovered:** a log is missing, or a proof failed this time. The replay moves to another HTTP
-  source, or waits for the same one when there is none, until the recovery deadline.
+- **Uncovered:** a log is missing, or the check couldn't be finished this time. The replay moves to
+  another HTTP source, or waits for the same one when there is none. If coverage is still missing or
+  unfinished at the recovery deadline, Lasso closes the client connection with `1011`.
 - **No proof:** one of these.
   - A block's header doesn't verify, whichever provider returned it, and at least one other than the
     source did, unless no other may be asked. The source alone is enough when the header has a field
     `LogProof` doesn't know, no header of the chain has verified since the node started, and every other
     provider fails or times out. The first such height settles it for the older ones.
-  - The source doesn't serve the newest header, or its request budget is spent.
+  - The replay source reports that the newest-header method is unsupported, or its request budget
+    prevents a header read. If the method returns no block at that height, the replay is uncovered.
   - Every provider that may be asked says that it has no `eth_getBlockReceipts`, or returns receipts in a
     layout `LogProof` doesn't know.
+  - The proof cannot interpret the log filter.
   - Every provider has a request budget, which rules it out as evidence.
 
-  A timeout, a rate limit or any other error is a failed proof instead, and so is a wrong header hash on a
-  chain whose headers have verified since the node started, unless the header has a field `LogProof`
-  doesn't know, as after a fork. A block without a proof has its logs read again by hash from the source,
-  as a consistency check, and the replay is delivered and counted.
+  A timeout, a rate limit or any other error is an unfinished check instead, and so is a wrong header
+  hash on a chain whose headers have verified since the node started, unless the header has a field
+  `LogProof` doesn't know, as after a fork.
+
+When a checked block has no rows and no proof, Lasso requests its logs by hash if it has the header and
+the source is eligible for that read. A returned row or a block-not-available error sends the replay back
+to source selection. Otherwise, if the remaining checks allow delivery, Lasso delivers the replay and
+emits `[:lasso, :subs, :replay, :unproven]`. Logs can still be missing.
 
 Several nodes behind one address can still slip through: one that lags can answer with the logs while
 another names a newest block from a side branch.
