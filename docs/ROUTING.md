@@ -103,6 +103,10 @@ from 1 to 20, the same span of time on a 250 ms chain and a 12 s chain. A route
 whose lag exceeds the band is deferred behind the others in its health tier
 until a later round measures it within the band. Client head reads and
 `newHeads` events between rounds never change a route's moving-head verdict.
+Lasso judges how far behind an upstream is from its block number only. It
+does not check that the upstream's state reads, such as `eth_call` at
+`latest`, come from a block as new as the one it reports, so an upstream whose
+block number keeps up while its state is older stays in use.
 
 Head comparison takes the chain's block time from the profile's
 `block_time_ms` when it sets one, even when that value is wrong for the chain.
