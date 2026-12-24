@@ -194,9 +194,13 @@ defmodule Lasso.RPC.AttemptProjection do
 
   defp record_rest(delta, _identity, _workload, _generation, _physical_id), do: delta
 
-  defp ends_rest?(%{kind: :success}, identity, physical_id, %{fact: %{sent_us: sent_us}})
-       when is_integer(sent_us),
-       do: InstanceState.end_rest(physical_id, identity.transport, sent_us / 1_000)
+  defp ends_rest?(%{kind: :success} = delta, identity, physical_id, event) do
+    InstanceState.end_rest(
+      physical_id,
+      identity.transport,
+      event.emitted_at_us / 1_000 - delta.latency_ms
+    )
+  end
 
   defp ends_rest?(_delta, _identity, _physical_id, _event), do: false
 

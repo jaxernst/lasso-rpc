@@ -120,7 +120,7 @@ defmodule Lasso.RPC.AttemptTerminal.Response do
     :local_safety
   ]
   @enforce_keys [:identity, :kind, :io_duration_us]
-  defstruct @enforce_keys ++ [:error_code, :error_category, :retry_after_ms, :sent_us]
+  defstruct @enforce_keys ++ [:error_code, :error_category, :retry_after_ms]
   @type t :: %__MODULE__{}
 
   @spec new(AttemptIdentity.t(), atom(), non_neg_integer(), keyword()) :: t()
@@ -153,8 +153,7 @@ defmodule Lasso.RPC.AttemptTerminal.Response do
         if(error_category,
           do: ExecutionFact.member!(error_category, :error_category, @error_categories)
         ),
-      retry_after_ms: ExecutionFact.optional_duration!(retry_after_ms, :retry_after_ms),
-      sent_us: Keyword.get(opts, :sent_us)
+      retry_after_ms: ExecutionFact.optional_duration!(retry_after_ms, :retry_after_ms)
     }
   end
 end
