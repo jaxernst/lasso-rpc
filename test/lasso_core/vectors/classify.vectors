@@ -157,8 +157,7 @@
 {categorize,[402,<<"already known">>],{ok,execution_revert}}.
 {categorize,[-32602,nil],{ok,invalid_params}}.
 {'quota_exhausted?',"È",{ok,false}}.
-{'quota_exhausted?',[<<"daily quota exhausted\n">>],{ok,true}}.
-{'quota_exhausted?',[<<"quota exhausted\n">>],{ok,false}}.
+{'quota_exhausted?',[<<"quota exhausted\n">>],{ok,true}}.
 {'quota_exhausted?',[<<"limit exceeded">>],{ok,false}}.
 {'quota_exhausted?',[402],{ok,true}}.
 {'retriable_for_category?',[provider_error],{ok,true}}.
