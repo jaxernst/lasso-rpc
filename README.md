@@ -94,10 +94,11 @@ returns no error. You change providers in one place, and your apps stay as they 
   exact rules and limits.
 - **Knowing what happened.** Add `?include_meta=body` to see the provider,
   strategy, latency, and retries behind any response, or watch routing live in
-  the dashboard. To keep your own records, scrape the
-  [Prometheus metrics](docs/PROMETHEUS.md) or turn on
-  [OpenTelemetry tracing](docs/TRACING.md), which samples 1% of requests unless
-  you raise it.
+  the dashboard. To keep your own records, turn on
+  [OpenTelemetry tracing](docs/TRACING.md): each trace names the providers
+  tried, and 1% of requests are traced by default.
+  [Prometheus metrics](docs/PROMETHEUS.md) give you totals, latency and errors
+  over time.
 
 ## Fit it to your apps
 
@@ -449,7 +450,7 @@ docker compose logs --tail=100 lasso
 | Container fails to start | Look for missing environment variables or invalid YAML in the logs. Keep `public.yml`; profile filenames must match their slugs. |
 | Port 4000 is in use | Set `LASSO_PORT=4001` in `.env`, run `docker compose up -d --wait`, and use port 4001. With a standalone archive, start it with `PORT=4001`. |
 | Health passes but RPC fails | Health covers Lasso itself, not upstreams. Check provider status in the dashboard, credentials, and network access. |
-| Profile changes have no effect | Reload existing profiles on each node. After adding a profile or changing `.env` or mounts, run `docker compose up -d --force-recreate --wait`. |
+| Profile changes have no effect | Reload existing profiles on each node; a standalone node needs a restart instead. After adding a profile or changing `.env` or mounts, run `docker compose up -d --force-recreate --wait`. |
 
 ## Run from source
 
