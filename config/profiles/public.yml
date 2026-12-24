@@ -663,22 +663,13 @@ chains:
         name: "Alchemy World Chain"
         priority: 2
         url: "https://worldchain-mainnet.g.alchemy.com/public"
+        ws_url: "wss://worldchain-mainnet.g.alchemy.com/public"
+        subscribe_new_heads: true
         capabilities:
           # Block receipt queries are refused on this endpoint.
           unsupported_methods: ["eth_getBlockReceipts"]
           limits:
             max_block_range: 98
-
-      - id: "world_quicknode"
-        name: "QuickNode World Chain"
-        priority: 3
-        url: "https://sparkling-autumn-dinghy.worldchain-mainnet.quiknode.pro"
-        request_budget:
-          requests_per_second: 1
-          burst: 1
-        capabilities:
-          limits:
-            max_block_range: 10000
 
       # Recent-blocks fallback within its published request budget.
       - id: "world_blockvectra"
