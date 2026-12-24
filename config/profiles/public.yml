@@ -311,6 +311,8 @@ chains:
         name: "PublicNode Robinhood"
         priority: 4
         url: "https://robinhood-rpc.publicnode.com"
+        ws_url: "wss://robinhood-rpc.publicnode.com"
+        subscribe_new_heads: true
         capabilities:
           limits:
             history_from: {age: 128}
@@ -472,6 +474,8 @@ chains:
         name: "PublicNode Optimism"
         priority: 2
         url: "https://optimism-rpc.publicnode.com"
+        ws_url: "wss://optimism-rpc.publicnode.com"
+        subscribe_new_heads: true
         capabilities:
           unsupported_categories: [debug, trace, txpool]
           limits:
@@ -579,6 +583,8 @@ chains:
         name: "PublicNode Unichain"
         priority: 2
         url: "https://unichain-rpc.publicnode.com"
+        ws_url: "wss://unichain-rpc.publicnode.com"
+        subscribe_new_heads: true
         capabilities:
           unsupported_categories: [debug, trace, txpool]
           limits:
