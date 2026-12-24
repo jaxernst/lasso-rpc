@@ -1123,7 +1123,7 @@ defmodule Lasso.RPC.LogEvidence do
   # the same hash.
   defp third_agrees?(plan, channel, until_us) do
     read = cross_check(plan, channel, [side_instance(plan.side)], until_us)
-    read != [] and Enum.all?(read, fn {_route, outcome} -> outcome == :same end)
+    Enum.all?(read, fn {_route, outcome} -> outcome == :same end)
   end
 
   defp side_instance({:from, instance}), do: instance
