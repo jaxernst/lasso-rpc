@@ -95,7 +95,10 @@ defmodule LassoCore.Engine do
   def result_evidence, do: @result_evidence
 
   @type range_cover ::
-          :refused | {:resting, non_neg_integer(), boolean()} | {:budget, non_neg_integer()} | :open
+          :refused
+          | {:resting, non_neg_integer(), boolean()}
+          | {:budget, non_neg_integer()}
+          | :open
 
   @doc """
   Chooses the answer to a log read held on a range refusal, from the providers whose declared
@@ -106,7 +109,7 @@ defmodule LassoCore.Engine do
   read takes a smaller range now.
 
   The answer names the quickest thing that works: a retry when a cover is due back within
-  #{@busy_retry_bound_ms} ms, otherwise the range refusal when a smaller range works now, with
+  `@busy_retry_bound_ms`, otherwise the range refusal when a smaller range works now, with
   the time the whole range is due when it is known, otherwise a retry at the honest time. A
   retry from a rest names that rest, so it earns one retry answer; a budget refills on its own.
   The range refusal stands as it is when no provider covers the range or one refused it.
@@ -116,7 +119,7 @@ defmodule LassoCore.Engine do
           | {:retry, non_neg_integer() | :none, term()}
           | {:range, non_neg_integer() | :none}
   def range_reply(%{covers: covers, smaller_now: smaller_now}) do
-    if covers == [] or :lists.keymember(:refused, 2, covers) do
+    if covers == [] or :lists.any(fn {_id, cover} -> cover == :refused end, covers) do
       :as_is
     else
       case soonest(covers) do

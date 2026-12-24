@@ -1381,7 +1381,11 @@ defmodule Lasso.RPC.RequestPipeline do
     covers = Enum.map(covering, &{&1.id, away(&1, ctx)})
 
     free = Enum.filter(narrower, &(away(&1, ctx) == {:refused, []}))
-    facts = %{covers: Enum.map(covers, fn {id, {state, _}} -> {id, state} end), smaller_now: free != []}
+
+    facts = %{
+      covers: Enum.map(covers, fn {id, {state, _}} -> {id, state} end),
+      smaller_now: free != []
+    }
 
     case Engine.range_reply(facts) do
       :as_is ->
@@ -1397,7 +1401,12 @@ defmodule Lasso.RPC.RequestPipeline do
         LogRangeLimit.busy(spread(wait_ms))
 
       {:range, wait_ms} ->
-        cap = free |> Enum.map(&declared_range/1) |> Enum.filter(&is_integer/1) |> Enum.max(fn -> nil end)
+        cap =
+          free
+          |> Enum.map(&declared_range/1)
+          |> Enum.filter(&is_integer/1)
+          |> Enum.max(fn -> nil end)
+
         LogRangeLimit.works_now(error, cap, wait_ms)
     end
   end
@@ -1419,8 +1428,8 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp declared_range(_provider), do: nil
 
-  # A provider is away while every transport it serves rests, refills its request budget or has
-  # an open circuit. It is due back at its soonest transport, and an open circuit gives no time.
+  # A provider is away while every transport this request may use rests, refills its request
+  # budget or has an open circuit. It is due back at its soonest transport, and an open circuit gives no time.
   # Otherwise it counts as refused: it took or refused this request, or another could have.
   defp away(provider, ctx) do
     budgets =
@@ -1429,7 +1438,10 @@ defmodule Lasso.RPC.RequestPipeline do
           id == provider.id,
           do: {transport, ms}
 
-    states = Enum.map(provider.transports, &transport_away(provider.instance_id, &1, budgets))
+    states =
+      for transport <- provider.transports,
+          ctx.opts.transport in [nil, transport],
+          do: transport_away(provider.instance_id, transport, budgets)
 
     if states == [] or :free in states do
       {:refused, []}

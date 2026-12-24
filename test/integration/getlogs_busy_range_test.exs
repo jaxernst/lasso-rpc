@@ -47,18 +47,28 @@ defmodule Lasso.Integration.GetLogsBusyRangeTest do
     end
   end
 
-  test "a second read during the same rest is told to narrow, with when the whole range is due",
+  test "a second read whose refusal lengthens the rest is answered from the new rest",
        %{chain: chain} do
     providers(chain, [:narrow, :wide], declared: 1_000, rest_ms: 3_000)
     assert rpc_error(chain, @range)["data"]["reason"] == "log_range_providers_busy"
     assert_receive {:attempt, "wide"}
 
     error = rpc_error(chain, @range)
-    assert error["data"]["action"] == "reduce_block_range"
+    assert error["data"]["reason"] == "log_range_providers_busy", inspect(error)
+    assert error["data"]["retry_after_ms"] in 2_900..3_300
+    assert_receive {:attempt, "wide"}
+  end
+
+  test "a second read during the same rest is told to narrow, with when the whole range is due",
+       %{chain: chain} do
+    providers(chain, [:narrow, :wide], declared: 1_000, rest_ms: 3_000, later_rest_ms: 1_000)
+    assert rpc_error(chain, @range)["data"]["reason"] == "log_range_providers_busy"
+    assert_receive {:attempt, "wide"}
+
+    error = rpc_error(chain, @range)
+    assert error["data"]["action"] == "reduce_block_range", inspect(error)
     assert error["data"]["full_range_retry_after_ms"] in 1..3_000
     refute Map.has_key?(error["data"], "retry_after_ms")
-    assert_receive {:attempt, "narrow"}
-    refute_received {:attempt, "wide"}
   end
 
   test "a long rest is answered with the range error and when the whole range is due", %{
@@ -84,6 +94,7 @@ defmodule Lasso.Integration.GetLogsBusyRangeTest do
 
   defp providers(chain, names, opts) do
     observer = self()
+    opts = Keyword.put(opts, :asks, :counters.new(1, []))
 
     names
     |> Enum.with_index(1)
@@ -119,14 +130,19 @@ defmodule Lasso.Integration.GetLogsBusyRangeTest do
   defp behavior(:narrow, "eth_getLogs", _opts),
     do: {:error, JError.new(-32_000, "range too large, max 100 blocks")}
 
-  defp behavior(:wide, "eth_getLogs", opts),
-    do:
-      {:error,
-       JError.new(429, "Too Many Requests",
-         category: :rate_limit,
-         retriable?: true,
-         data: %{retry_after_ms: opts[:rest_ms]}
-       )}
+  # The first refusal states rest_ms, later ones later_rest_ms when given.
+  defp behavior(:wide, "eth_getLogs", opts) do
+    asked = :counters.get(opts[:asks], 1)
+    :counters.add(opts[:asks], 1, 1)
+    wait_ms = if asked == 0, do: opts[:rest_ms], else: opts[:later_rest_ms] || opts[:rest_ms]
+
+    {:error,
+     JError.new(429, "Too Many Requests",
+       category: :rate_limit,
+       retriable?: true,
+       data: %{retry_after_ms: wait_ms}
+     )}
+  end
 
   defp behavior(_name, _method, _opts), do: :healthy
 
