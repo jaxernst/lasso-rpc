@@ -55,6 +55,31 @@ defmodule Lasso.ConfiguredValuesReplyTest do
     end
   end
 
+  # A connect failure whose internal reason holds the provider's URL and headers.
+  defmodule FailingClient do
+    alias Lasso.Core.Transport.AttemptProtocol
+    alias Lasso.Providers.ProviderHeaders
+    alias Lasso.RPC.Transport.HTTP.Client.Finch, as: FinchClient
+
+    def request(provider, "eth_getBalance", _params, opts) do
+      dispatch = Keyword.get(opts, :attempt_dispatch)
+      :ok = AttemptProtocol.send_confirmed(dispatch)
+
+      :ok =
+        AttemptProtocol.terminal(dispatch, :transport_failure, %{
+          reason: :connection,
+          certainty: :dispatched
+        })
+
+      {:error,
+       {:network_error,
+        {:connect_failed, %{url: provider.url, headers: ProviderHeaders.build(provider)}}}}
+    end
+
+    def request(provider, method, params, opts),
+      do: FinchClient.request(provider, method, params, opts)
+  end
+
   setup %{chain: chain} do
     client = Application.get_env(:lasso, :http_client)
     Application.put_env(:lasso, :http_client, Lasso.RPC.Transport.HTTP.Client.Finch)
@@ -95,6 +120,20 @@ defmodule Lasso.ConfiguredValuesReplyTest do
         refute_configured(reply, ctx.first)
       end)
 
+    refute_configured(log, ctx.first)
+  end
+
+  test "an error detail log line carries <redacted> for the configured values", ctx do
+    Application.put_env(:lasso, :http_client, FailingClient)
+    register(ctx, [{:first, "/v3/#{ctx.first.key}?apikey=#{ctx.first.key}", 1}])
+
+    log =
+      capture_log([level: :info, format: "$message $metadata\n", metadata: :all], fn ->
+        assert %{"error" => %{"code" => -32_004}} = http(ctx.chain, "eth_getBalance", @balance)
+      end)
+
+    assert log =~ "Error detail kept out of the client reply"
+    assert log =~ "apikey=<redacted>"
     refute_configured(log, ctx.first)
   end
 

@@ -23,6 +23,18 @@ defmodule Lasso.Core.Support.ConfiguredValuesTest do
        headers: %{"x-a" => "short7c"},
        auth_headers: %{"x-b" => "h1h2h3h4"}
      }, ["h1h2h3h4"]},
+    {"a URL password of 7 characters stays", %{url: "https://user:p4ssw0r@rpc.example"}, []},
+    {"a URL password of 8 characters is listed", %{url: "https://user:p4ssw0rd@rpc.example"},
+     ["p4ssw0rd"]},
+    {"the accept and content-type headers stay",
+     %{
+       url: "https://rpc.example",
+       headers: [
+         {"content-type", "application/json"},
+         {"accept", "application/json"},
+         {"x-a", "h1h2h3h4"}
+       ]
+     }, ["h1h2h3h4"]},
     {"the WebSocket URL is read too",
      %{url: "https://rpc.example", ws_url: "wss://rpc.example/ws/w1w2w3w4w5w6w7w8"},
      ["w1w2w3w4w5w6w7w8"]}
@@ -57,6 +69,12 @@ defmodule Lasso.Core.Support.ConfiguredValuesTest do
 
       assert {error.message, error.data} == {unquote(message), unquote(Macro.escape(data))}
     end
+  end
+
+  test "mask/2 replaces values in text and leaves it as it is with no values" do
+    text = ~s(%{url: "https://rpc.example/v3?apikey=k1k2k3k4k5"})
+    assert ConfiguredValues.mask(text, ["k1k2k3k4k5"]) =~ "apikey=<redacted>"
+    assert ConfiguredValues.mask(text, []) == text
   end
 
   test "replace/2 with no values returns the error as it is" do

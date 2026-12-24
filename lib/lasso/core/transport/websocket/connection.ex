@@ -86,7 +86,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   alias Lasso.Core.Streaming.{Ingress, InstanceEventBus, InstanceSubscriptionManager}
   alias Lasso.Core.Support.CircuitBreaker
-  alias Lasso.Core.Support.{ErrorClassifier, ErrorNormalizer}
+  alias Lasso.Core.Support.{ConfiguredValues, ErrorClassifier, ErrorNormalizer}
   alias Lasso.Core.Transport.UpstreamResponse
   alias Lasso.Core.Transport.UpstreamResponse.Validated
   alias Lasso.JSONRPC.Error, as: JError
@@ -165,6 +165,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
     state = %{
       endpoint: endpoint,
+      configured_values: ConfiguredValues.of(endpoint),
       provider_capacity: :pending,
       profile: endpoint.profile,
       socket_id: socket_id,
@@ -495,8 +496,8 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   # The client gets the normalized error; the log and telemetry keep the connect failure itself.
   defp connect_failed(state, error) do
-    jerr = normalize_connect_error(error, state.endpoint.id)
-    detail = connect_detail(error)
+    jerr = normalize_connect_error(error, state.endpoint.id, state.configured_values)
+    detail = error |> connect_detail() |> ConfiguredValues.mask(state.configured_values)
 
     Logger.warning(
       "Failed to connect to #{state.endpoint.name} (WebSocket): #{detail} (code=#{inspect(jerr.code)})"
@@ -1350,6 +1351,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     jerr =
       ErrorNormalizer.normalize({:ws_close, code, safe_reason},
         provider_id: state.endpoint.id,
+        configured_values: state.configured_values,
         transport: :ws
       )
 
@@ -1956,10 +1958,10 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     )
   end
 
-  defp normalize_connect_error(%JError{} = jerr, _endpoint_id), do: jerr
+  defp normalize_connect_error(%JError{} = jerr, _endpoint_id, _values), do: jerr
 
-  defp normalize_connect_error(other, endpoint_id),
-    do: JError.from(other, provider_id: endpoint_id, transport: :ws)
+  defp normalize_connect_error(other, id, values),
+    do: JError.from(other, provider_id: id, configured_values: values, transport: :ws)
 
   defp connect_detail(%JError{message: message}), do: message
   defp connect_detail(reason), do: inspect(reason, limit: 20, printable_limit: 1_000)

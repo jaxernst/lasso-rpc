@@ -1,11 +1,8 @@
 defmodule Lasso.Core.Support.ConfiguredValues do
   @moduledoc """
-  The configured provider values an error reply carries as `<redacted>`: the key, URL query
-  values, header values and key-like URL path segments.
-
-  The catalog lists each instance's values when it publishes. The request pipeline replaces them
-  in the error it returns, after classification and learning have read the original. Revert data
-  on code 3 and hex strings are returned as they are.
+  The configured provider values that error replies, error detail log lines and connect failure
+  telemetry carry as `<redacted>`. The catalog and transports list them once; the request pipeline
+  replaces them after classification and learning have read the original error.
   """
 
   alias Lasso.Providers.ProviderHeaders
@@ -15,7 +12,7 @@ defmodule Lasso.Core.Support.ConfiguredValues do
   @hex ~r/^0x[0-9a-fA-F]*$/
 
   @doc """
-  Lists `provider`'s values: key, query and header values of 8 or more
+  Lists `provider`'s values: key, URL password, query and header values of 8 or more
   characters, and path segments of 16 or more that are not a plain word such as a network name.
   """
   @spec of(map()) :: [String.t()]
@@ -27,8 +24,15 @@ defmodule Lasso.Core.Support.ConfiguredValues do
           do: URI.parse(url)
 
     headers =
-      for {_name, value} <- ProviderHeaders.identity_headers(provider),
+      for {name, value} <- ProviderHeaders.identity_headers(provider),
+          name not in ["accept", "content-type"],
           do: [value, credential(value)]
+
+    password =
+      for %URI{userinfo: info} <- uris,
+          is_binary(info),
+          [_user, value] <- [String.split(info, ":", parts: 2)],
+          do: [value, decode(value, &URI.decode/1)]
 
     query =
       for %URI{query: query} <- uris,
@@ -43,20 +47,22 @@ defmodule Lasso.Core.Support.ConfiguredValues do
           segment <- String.split(path, "/"),
           do: [segment, decode(segment, &URI.decode/1)]
 
-    (Enum.filter(List.flatten(headers ++ query), &(String.length(&1) >= 8)) ++
+    (Enum.filter(List.flatten(headers ++ password ++ query), &(String.length(&1) >= 8)) ++
        Enum.filter(List.flatten(path), &(String.length(&1) >= 16 and not (&1 =~ @plain_word))))
     |> Enum.uniq()
   end
 
   @doc "Replaces `values` in a JSON-RPC error's message and data."
   @spec replace(map(), [String.t()]) :: map()
-  def replace(error, []), do: error
+  def replace(%{code: 3} = error, values), do: %{error | message: mask(error.message, values)}
 
-  def replace(%{code: code, message: _, data: _} = error, values) do
-    values = Enum.sort_by(values, &byte_size/1, :desc)
-    data = if code == 3, do: error.data, else: text(error.data, values)
-    %{error | message: text(error.message, values), data: data}
-  end
+  def replace(error, values),
+    do: %{error | message: mask(error.message, values), data: mask(error.data, values)}
+
+  @doc "Replaces `values` in a string, or in the strings of a map or list."
+  @spec mask(term(), [String.t()]) :: term()
+  def mask(value, []), do: value
+  def mask(value, values), do: text(value, Enum.sort_by(values, &byte_size/1, :desc))
 
   defp text(value, values) when is_binary(value) do
     if value =~ @hex, do: value, else: String.replace(value, values, @placeholder)
