@@ -146,7 +146,9 @@ the attached one in place. Rerunning a platform's build or trust job can fail
 that platform's publish once its files are attached, because a new SBOM records
 a new creation time. If a platform is partly attached and its
 artifacts have expired, the workflow cannot finish it: completing it means
-removing a published file, which is a maintainer's decision.
+removing a published file, which is a maintainer's decision. The same holds
+for a file whose upload did not finish: the platform's publish stops and names
+it, and it has to be removed by hand before a rerun can attach it.
 
 ## Container publication contract
 
@@ -171,7 +173,8 @@ The workflow has six stages:
    the release manifest, and verification reports to the source release.
 6. **Quickstart:** download the published Compose URL, boot its default image with
    the bundled public profiles, and require health and upstream-backed block
-   numbers on every bundled chain. Attach the live-provider report to the release.
+   numbers on every bundled chain. Attach the live-provider report to the release
+   only when it passes; a failing report stays in the run's artifacts.
 
 The acceptance suite requires Docker Compose, Python 3, and Node.js 22 or newer
 for its built-in WebSocket client. These are verification-tool dependencies;
@@ -196,6 +199,10 @@ A failed verification can be rerun against its already assembled digest using
 GitHub's **Re-run failed jobs**. Rerunning all jobs rebuilds images and may yield a
 different digest. If a version was already promoted, a rebuild with different
 contents requires a new source version; never overwrite the existing version.
+A retry never replaces an attached file: it keeps the first copy, says so in the
+log and attaches only missing files. It stops instead if an attached file's upload
+did not finish, which needs removing by hand, or if the attached
+`container-release.json` names a different digest than the version tag.
 Use the run's retained platform digests, `container-release.json`, and native
 verification reports to distinguish build, access, acceptance, and promotion
 failures. Candidate tags are not supported installation references.

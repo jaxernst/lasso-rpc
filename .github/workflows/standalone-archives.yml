@@ -153,11 +153,13 @@ jobs:
             -e LASSO_PROFILES_DIR=/profiles "$IMAGE" /opt/lasso/bin/lasso start
       - name: Every native file resolves its libraries from the base image
         run: |
+          set -o pipefail
           docker exec lasso sh -c 'cat /etc/os-release | head -2; ldd --version | head -1
             find /opt/lasso -type f \( -name "*.so" -o -perm -u+x \) | while read -r f; do
               out=$(ldd "$f" 2>&1) || continue
               echo "== ${f#/opt/lasso/}"; echo "$out"
             done' | tee linkage.txt
+          grep -q '^== ' linkage.txt || { echo "::error::No native files were checked"; exit 1; }
           ! grep "not found" linkage.txt
       - name: Route JSON-RPC to the mock upstreams
         run: |
@@ -208,7 +210,11 @@ jobs:
       - name: Start the archive with no setup variables and route JSON-RPC
         run: |
           cat dist/*.linkage.txt
-          ! grep -v '^#' dist/*.linkage.txt | tr ' ' '\n' | grep '^/' | grep -v -e '^/usr/lib/' -e '^/System/'
+          grep -q 'bin/beam.smp: ' dist/*.linkage.txt || { echo "::error::The linkage list does not cover beam.smp"; exit 1; }
+          if grep -v '^#' dist/*.linkage.txt | tr ' ' '\n' | grep '^/' | grep -v -e '^/usr/lib/' -e '^/System/'; then
+            echo "::error::The archive links a library outside /usr/lib and /System"
+            exit 1
+          fi
           mkdir -p "$RUNNER_TEMP/run" && tar -xzf dist/lasso-*-macos-aarch64.tar.gz -C "$RUNNER_TEMP/run"
           /usr/bin/python3 scripts/standalone/smoke.py mock --profiles "$RUNNER_TEMP/profiles" > "$RUNNER_TEMP/mock.log" 2>&1 &
           sleep 2
@@ -326,7 +332,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          attached=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          attached=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | select(.state == "uploaded") | .name')
+          pending=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | select(.state != "uploaded") | .name')
+          unfinished=()
+          for file in dist/lasso-*.tar.gz dist/lasso-*.sha256 dist/lasso-*.spdx.json; do
+            if grep -qxF "$(basename "$file")" <<< "$pending"; then unfinished+=("$(basename "$file")"); fi
+          done
+          if ((${#unfinished[@]})); then echo "::error::Uploads that did not finish: ${unfinished[*]}; remove them by hand and rerun"; exit 1; fi
           new=()
           for file in dist/lasso-*.tar.gz dist/lasso-*.sha256 dist/lasso-*.spdx.json; do
             name=$(basename "$file")
