@@ -67,7 +67,7 @@ case "$CANDIDATES" in
       echo "downloading $NAME from $URL"
       mkdir "$OUT/release"
       if ! curl -fsSL -o "$OUT/release/$NAME.tar.gz" "$URL/$NAME.tar.gz" || ! curl -fsSL -o "$OUT/release/$NAME.sha256" "$URL/$NAME.sha256"; then
-        echo "could not download $NAME from the v$VERSION release; set LASSO_REL to a release directory" >&2
+        echo "could not download $NAME from the v$VERSION release. Each platform's archives are attached once its own checks pass, so macOS can come after Linux; try again later or set LASSO_REL to a release directory" >&2
         exit 1
       fi
       if command -v sha256sum > /dev/null; then sum="$(sha256sum "$OUT/release/$NAME.tar.gz")"; else sum="$(shasum -a 256 "$OUT/release/$NAME.tar.gz")"; fi

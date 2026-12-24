@@ -67,7 +67,7 @@ chains:
       size: xl
 
     providers:
-      - id: "ethereum_llamarpc"
+      - id: "ethereum_drpc"
         # ...
 ```
 
@@ -78,50 +78,8 @@ chains:
 | `chain_id` | integer | Yes | EIP-155 chain ID |
 | `name` | string | No | Display name (defaults to chain key) |
 | `head_policy` | string | No | `off` (default), `local` (one running instance), or `global` ([durable fleet setup](BLOCK_CONTINUITY_OPERATIONS.md)). Covers block choice, not automatic pinning of state reads. |
-| `verify_logs` | string | No | `off` (default) or `full`. See [Log verification](#log-verification). |
+| `verify_logs` | string | No | `off`, the only value this release accepts. A profile that sets `full` is refused when it loads or is published. |
 | `block_time_ms` | integer | No | Average block time in milliseconds. Head comparison uses it to credit observations and size the head band and reference window, and with `head_policy` on it sets the floor lifetime (2 s plus one block time). Without it, all of these use the value for the chain ID in the copy of `config/profiles/public.yml` that Lasso was built with (a `public.yml` edited or mounted later does not change it), or 12000 for a chain Lasso does not ship. In that last case a chain with at least two upstreams gets a warning, logged when the node first publishes the chain and again after its configuration changes or the node restarts. An explicit value always wins. Head-poll intervals and observation freshness read only this field, never the shipped value. See [Head freshness](ROUTING.md#head-freshness). |
-
-### Log verification
-
-For client `eth_getLogs` requests, `verify_logs: full` checks filters that name one block hash
-or an inclusive numeric range of one or two blocks against those blocks' headers and receipts.
-Wider ranges are never checked. Lasso waits up to 500 ms per request for missing evidence. If
-evidence is unavailable, the caller can still receive an unverified answer. If evidence
-contradicts the answer, Lasso rejects that answer and tries another eligible upstream. When
-every answer is rejected, the client gets a retryable `-32000` error,
-`Upstream logs contradict block evidence`. When upstreams return different verified header hashes for
-the same height and no eligible alternate settles the request, the default is the retryable
-`-32000` error `Upstreams disagree about this block, retry`. Lasso checks each alternate against
-the original evidence first. An alternate contradicted for a block it identifies is rejected.
-An alternate names its block at each height through its rows there or its own upstream's
-header, and one that can't is rejected. For a remaining unresolved alternate that names its own
-block, Lasso can check the whole requested range against the instance whose header conflicted.
-For each numbered height, the hash identified by the alternate's rows or its own header must
-match the corresponding block on the same side used to check all returned logs. A full match on
-evidence from an instance other than the alternate is served unverified, and so is an answer that
-matches both sides when only one is its own evidence. On the original
-side, if the alternate supplied evidence at any height, Lasso serves its full match unverified only
-when a third instance confirms the hash at each such height. That instance must differ from both
-the alternate and the instance whose header conflicted.
-
-Evidence reads count against your provider plans. To check a block named by number, Lasso reads
-its header to learn the hash. Concurrent requests in the same profile, with the same provider
-pin, failover setting, upstream transport and exclusions, can share that fetch. If
-the block may contain matching logs and its receipts are needed, the fetch also reads the
-receipts. A failed fetch can try a second source. Confirming a block hash, or cross-checking a
-match on the answering upstream's own evidence, can add a header read. During a disagreement,
-an alternate's own upstream can add a header read for a block its answer has no row in, and a
-match on its own evidence can add a header read from a third instance per such block. This
-second check can add a header read and, when needed, a receipts read per block, within the same
-500 ms wait. The
-reads go to any provider the profile lets serve `eth_getBlockByNumber`, `eth_getBlockByHash` and
-`eth_getBlockReceipts`, also one it never asks for logs, but never to a provider with a
-`request_budget`.
-
-Each profile sets the check per chain, and no bundled profile turns it on. Setting
-`config :lasso, :log_evidence, false` stops it on every profile. Client metadata's
-`log_check.verify_logs` names the level a request was checked at; a request at `off` has no such
-field.
 
 ### HTTP chain identity
 
@@ -299,6 +257,8 @@ After a `logs` replacement confirms its subscription, Lasso reads that upstream'
 Log replay fetches its range in one `eth_getLogs` request. When the upstream refuses that range as too wide, including a plan restriction that names a block range, Lasso fetches it in halves, halving again whatever is still refused, under the same recovery deadline. The halves together may hold no more response bytes than one `eth_getLogs` response (`LASSO_UPSTREAM_RESPONSE_BYTE_LIMIT`, 16 MiB by default); past that, replay fails as one oversized response would. Each half's raw response counts on its own, envelope included, so a split result can reach the cap slightly before one combined response would. Every log response stays charged to the node's upstream response-byte admission until replay has handed its logs to the subscription, or discarded them. Lasso reads the hash of the range's last block before the halves and again after them, and uses the halves only when both reads return the same hash. A changed hash fetches the whole range again at once. A missing block, as when a tip reorg shortens the chain, makes recovery wait 100 ms and then for the HTTP source to reach the boundary again before replaying the same range. Both repeat until the recovery deadline, and replay stays subject to the buffer, byte, history and ingress limits below. These limits apply:
 
 - If the HTTP source doesn't reach a `logs` replacement's head before the recovery deadline, the subscription closes with `1011` rather than skip the logs between the two. The `[:lasso, :subs, :failover, :degraded]` telemetry event reports that close with reason `boundary_unreached`, and other closes at the recovery deadline with `recovery_deadline`. The reason records that the close came while recovery waited at the boundary before replay sent anything, so a source that reaches the boundary and then stalls on its `eth_getLogs` replay also reports `boundary_unreached`.
+- A source that reports a block before it serves that block's logs can answer `eth_getLogs` for it with no logs, and replay then misses those logs without closing the subscription.
+- Replay starts at the block of the last log the stream delivered, not at the block where its upstream dropped. A `logs` stream whose last log is more blocks back than the effective allowance therefore closes with `1011` at a failover, however short the outage, so a filter that rarely matches can close at every failover.
 - A `logs` stream that has delivered no log can miss logs from before the first head the HTTP source reports, and a replacement attempt that fails starts the next one from that attempt's own first head.
 - A reorg of blocks at or below the replayed head after replay read them shows when the next held head doesn't link. The repair spends a recovery attempt, so a replacement that keeps doing it exhausts the budget and closes the subscription with `1011`.
 - A `logs` replacement whose socket reports no head, and that holds no log above the HTTP head it replayed to when replay ends, can miss logs between the HTTP source's head and the block where its subscription began.
@@ -356,15 +316,15 @@ Each provider is an entry in a chain's `providers` list.
 
 ```yaml
 providers:
-  - id: "ethereum_llamarpc"
-    name: "LlamaRPC Ethereum"
+  - id: "ethereum_drpc"
+    name: "dRPC Ethereum"
     priority: 2
-    url: "https://eth.llamarpc.com"
-    ws_url: "wss://eth.llamarpc.com"
+    url: "https://eth.drpc.org"
+    ws_url: "wss://eth.drpc.org"
     subscribe_new_heads: true
     capabilities:
       limits:
-        max_block_range: 1000
+        max_block_range: 100
 ```
 
 | Field | Type | Required | Description |

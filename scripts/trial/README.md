@@ -16,7 +16,7 @@ Runs a wallet-like JSON-RPC workload against mock upstreams whose faults you con
 scripts/trial/run.sh
 ```
 
-Lasso comes from the release this checkout names. When `LASSO_REL` is unset, `run.sh` reads the version from `mix.exs`, downloads that version's archive for your platform from its [GitHub release](https://github.com/jaxernst/lasso-rpc/releases), checks it against the published checksum and unpacks it into the results directory. It stops if the release has no archive for your platform. To test another build, set `LASSO_REL` to its release directory (the one holding `bin/lasso`).
+Lasso comes from the release this checkout names. When `LASSO_REL` is unset, `run.sh` reads the version from `mix.exs`, downloads that version's archive for your platform from its [GitHub release](https://github.com/jaxernst/lasso-rpc/releases), checks it against the published checksum and unpacks it into the results directory. It stops if the release has no archive for your platform, which for a new release can mean its macOS archive is not attached yet. To test another build, set `LASSO_REL` to its release directory (the one holding `bin/lasso`).
 
 This runs the default set (S1, S2, S2m, S3, S4, S5, S6, S9b, S9s, S9m) three times at 180 s per scenario, about 90 minutes, then writes `tables.md` and `results.json` into `scripts/trial/results/<UTC time>/`.
 

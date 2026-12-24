@@ -32,12 +32,16 @@ permissions:
 env:
   RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
 
+# A run for a tag is never cancelled, since it may be attaching files; other runs on a ref
+# replace each other.
 concurrency:
-  group: standalone-archives-${{ github.ref }}
-  cancel-in-progress: true
+  group: standalone-archives-${{ inputs.tag || github.event.release.tag_name || github.ref }}
+  cancel-in-progress: ${{ !(inputs.tag || github.event.release.tag_name) }}
 
+# Linux and macOS each build, check, attest and publish on their own path, so a missing
+# macOS runner holds back only the macOS archive. Each path runs the same steps.
 jobs:
-  build:
+  build-linux:
     strategy:
       fail-fast: false
       matrix:
@@ -46,16 +50,14 @@ jobs:
             runner: ubuntu-24.04
           - target: linux-aarch64
             runner: ubuntu-24.04-arm
-          - target: macos-aarch64
-            runner: macos-15
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
-    env:
+    env: &build-env
       TARGET: ${{ matrix.target }}
       # Linux builds run in AlmaLinux 8 so the archive needs glibc 2.28 or newer.
       BUILD_IMAGE: almalinux:8.10
       RUST_TOOLCHAIN: 1.89.0
-    steps:
+    steps: &build-steps
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ env.RELEASE_TAG }}
@@ -103,11 +105,23 @@ jobs:
           name: standalone-${{ matrix.target }}
           path: dist/
           if-no-files-found: error
-          # Only later jobs in this run read it; published archives live on the release.
-          retention-days: 1
+          # Only later jobs in this run read it, including a rerun that finishes a platform
+          # whose runner came late; published archives live on the release.
+          retention-days: 7
+
+  build-macos:
+    strategy:
+      matrix:
+        include:
+          - target: macos-aarch64
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env: *build-env
+    steps: *build-steps
 
   clean-linux:
-    needs: build
+    needs: build-linux
     strategy:
       fail-fast: false
       matrix:
@@ -139,11 +153,13 @@ jobs:
             -e LASSO_PROFILES_DIR=/profiles "$IMAGE" /opt/lasso/bin/lasso start
       - name: Every native file resolves its libraries from the base image
         run: |
+          set -o pipefail
           docker exec lasso sh -c 'cat /etc/os-release | head -2; ldd --version | head -1
             find /opt/lasso -type f \( -name "*.so" -o -perm -u+x \) | while read -r f; do
               out=$(ldd "$f" 2>&1) || continue
               echo "== ${f#/opt/lasso/}"; echo "$out"
             done' | tee linkage.txt
+          grep -q '^== ' linkage.txt || { echo "::error::No native files were checked"; exit 1; }
           ! grep "not found" linkage.txt
       - name: Route JSON-RPC to the mock upstreams
         run: |
@@ -170,7 +186,7 @@ jobs:
         run: docker logs lasso 2>&1 | tail -40
 
   clean-macos:
-    needs: build
+    needs: build-macos
     strategy:
       fail-fast: false
       matrix:
@@ -194,7 +210,11 @@ jobs:
       - name: Start the archive with no setup variables and route JSON-RPC
         run: |
           cat dist/*.linkage.txt
-          ! grep -v '^#' dist/*.linkage.txt | tr ' ' '\n' | grep '^/' | grep -v -e '^/usr/lib/' -e '^/System/'
+          grep -q 'bin/beam.smp: ' dist/*.linkage.txt || { echo "::error::The linkage list does not cover beam.smp"; exit 1; }
+          if grep -v '^#' dist/*.linkage.txt | tr ' ' '\n' | grep '^/' | grep -v -e '^/usr/lib/' -e '^/System/'; then
+            echo "::error::The archive links a library outside /usr/lib and /System"
+            exit 1
+          fi
           mkdir -p "$RUNNER_TEMP/run" && tar -xzf dist/lasso-*-macos-aarch64.tar.gz -C "$RUNNER_TEMP/run"
           /usr/bin/python3 scripts/standalone/smoke.py mock --profiles "$RUNNER_TEMP/profiles" > "$RUNNER_TEMP/mock.log" 2>&1 &
           sleep 2
@@ -214,20 +234,20 @@ jobs:
           sudo mv /opt/homebrew-hidden /opt/homebrew || true
           sudo mv /usr/local-hidden /usr/local || true
 
-  trust:
+  trust-linux:
     if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
-    needs: [build, clean-linux, clean-macos]
+    needs: [build-linux, clean-linux]
     strategy:
       fail-fast: false
       matrix:
-        target: [linux-x86_64, linux-aarch64, macos-aarch64]
+        target: [linux-x86_64, linux-aarch64]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    permissions:
+    permissions: &trust-permissions
       contents: read
       id-token: write
       attestations: write
-    steps:
+    steps: &trust-steps
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: standalone-${{ matrix.target }}
@@ -269,29 +289,86 @@ jobs:
           path: |
             dist/*.sha256
             dist/*.spdx.json
-          retention-days: 1
+          retention-days: 7
 
-  publish:
+  trust-macos:
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+    needs: [build-macos, clean-macos]
+    strategy:
+      matrix:
+        target: [macos-aarch64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions: *trust-permissions
+    steps: *trust-steps
+
+  publish-linux:
     if: inputs.tag || github.event_name == 'release'
-    needs: trust
+    needs: trust-linux
+    # A release run and a dispatch for the same tag must not upload the same names at once.
+    concurrency:
+      group: standalone-publish-${{ inputs.tag || github.event.release.tag_name }}-linux
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
-    steps:
+    env:
+      PLATFORM: linux
+    steps: &publish-steps
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: standalone-*
+          pattern: standalone-${{ env.PLATFORM }}-*
           merge-multiple: true
           path: dist
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: trust-*
+          pattern: trust-${{ env.PLATFORM }}-*
           merge-multiple: true
           path: dist
+      # A published file never changes. A rerun skips a file the release already holds with the
+      # same bytes, and fails before uploading anything if one differs.
       - name: Attach the archives, checksums and SBOMs to the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber \
-            dist/lasso-*.tar.gz dist/lasso-*.sha256 dist/lasso-*.spdx.json
+          attached=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | select(.state == "uploaded") | .name')
+          pending=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | select(.state != "uploaded") | .name')
+          unfinished=()
+          for file in dist/lasso-*.tar.gz dist/lasso-*.sha256 dist/lasso-*.spdx.json; do
+            if grep -qxF "$(basename "$file")" <<< "$pending"; then unfinished+=("$(basename "$file")"); fi
+          done
+          if ((${#unfinished[@]})); then echo "::error::Uploads that did not finish: ${unfinished[*]}; remove them by hand and rerun"; exit 1; fi
+          new=()
+          for file in dist/lasso-*.tar.gz dist/lasso-*.sha256 dist/lasso-*.spdx.json; do
+            name=$(basename "$file")
+            if grep -qxF "$name" <<< "$attached"; then
+              gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$name" --dir attached
+              cmp "$file" "attached/$name" || { echo "::error::$name is already attached with other contents"; exit 1; }
+              echo "$name is already attached with these contents"
+            else
+              new+=("$file")
+            fi
+          done
+          # Checksums and SBOMs go up first, so an attached archive always has its checksum.
+          evidence=() archives=()
+          for file in "${new[@]}"; do
+            if [[ $file == *.tar.gz ]]; then archives+=("$file"); else evidence+=("$file"); fi
+          done
+          if ((${#evidence[@]})); then gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" "${evidence[@]}"; fi
+          if ((${#archives[@]})); then gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" "${archives[@]}"; fi
+
+  publish-macos:
+    if: inputs.tag || github.event_name == 'release'
+    needs: trust-macos
+    # A release run and a dispatch for the same tag must not upload the same names at once.
+    concurrency:
+      group: standalone-publish-${{ inputs.tag || github.event.release.tag_name }}-macos
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      PLATFORM: macos
+    steps: *publish-steps

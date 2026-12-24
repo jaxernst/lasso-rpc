@@ -19,9 +19,6 @@
   # defensive programming against unexpected runtime states from external systems
   # (HTTP responses, WebSocket events, config parsing, etc.)
 
-  # WebSocket connection state handling
-  ~r"lib/lasso/core/transport/websocket/connection.ex.*pattern_match",
-
   # mint_web_socket 1.0.6 types UpgradeFailureError.headers as a nested header
   # list, while new/4 accepts and returns the flat Mint header representation.
   # That external contract collapses the successful handshake branch and its
