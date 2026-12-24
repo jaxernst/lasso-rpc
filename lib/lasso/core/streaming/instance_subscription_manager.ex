@@ -27,7 +27,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
   require Logger
 
   alias Lasso.Config.ConfigStore
-  alias Lasso.Core.Streaming.{HeadFeed, InstanceEventBus, InstanceSubscriptionRegistry}
+  alias Lasso.Core.Streaming.{InstanceEventBus, InstanceSubscriptionRegistry}
   alias Lasso.Events.Subscription
   alias Lasso.Fleet.Runtime
   alias Lasso.JSONRPC.Error, as: JError
@@ -41,7 +41,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
   @unsubscribe_retry_ms 1_000
   @teardown_grace_period_ms 60_000
   @stale_connection_cleanup_ms 300_000
-  @quiet_feed_retry_ms 30_000
+  @new_subscription_grace_ms 30_000
 
   @type sub_key :: {:newHeads} | {:logs, map()}
 
@@ -420,6 +420,9 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
       %{staleness_timer_ref: current_ref} when current_ref != timer_ref ->
         {:noreply, state}
 
+      %{marked_for_teardown_at: teardown_at} when not is_nil(teardown_at) ->
+        {:noreply, state}
+
       sub_info ->
         handle_stale_subscription(state, sub_key, sub_info)
     end
@@ -428,10 +431,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
   def handle_info(_msg, state), do: {:noreply, state}
 
   @impl true
-  def terminate(_reason, state) do
-    HeadFeed.clear_quiet(state.socket_id)
-    release_subscriptions(state)
-  end
+  def terminate(_reason, state), do: release_subscriptions(state)
 
   # Private helpers
 
@@ -796,9 +796,6 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
         state
 
       sub_info ->
-        if sub_key == {:newHeads} and not sub_info.event_received?,
-          do: HeadFeed.clear_quiet(state.socket_id)
-
         if sub_info.staleness_timer_ref do
           Process.cancel_timer(sub_info.staleness_timer_ref)
         end
@@ -859,12 +856,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     # Fan out Subscription.Stale to all profiles referencing this instance
     broadcast_stale_to_profiles(state, sub_key, stale_duration_ms)
 
-    HeadFeed.mark_quiet(state.socket_id)
-
-    # An idle subscription has no members. A consumer already registered for the acquire that
-    # follows gets a fresh one instead of a failure.
-    if is_nil(sub_info.marked_for_teardown_at),
-      do: invalidate(state, sub_key, :subscription_stale)
+    invalidate(state, sub_key, :subscription_stale)
 
     {:noreply, start_teardown(state, {sub_key, sub_info.upstream_id})}
   end
@@ -915,13 +907,8 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
       else: first_event_threshold_ms(state)
   end
 
-  # A feed that just went quiet gets longer to resume, so a paused chain doesn't cause a
-  # resubscribe at every timeout.
-  defp first_event_threshold_ms(state) do
-    if HeadFeed.recently_quiet?(state.socket_id),
-      do: max(@quiet_feed_retry_ms, state.new_heads_staleness_threshold_ms),
-      else: state.new_heads_staleness_threshold_ms
-  end
+  defp first_event_threshold_ms(state),
+    do: max(@new_subscription_grace_ms, state.new_heads_staleness_threshold_ms)
 
   defp broadcast_stale_to_profiles(state, sub_key, stale_duration_ms) do
     for instance <- state.attached,
