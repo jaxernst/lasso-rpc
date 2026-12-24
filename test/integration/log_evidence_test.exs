@@ -942,6 +942,18 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert_verdict({:unverified, :unconfirmed}, [:independent, :same_source])
   end
 
+  test "an answering provider the profile doesn't route headers to is not asked to name its block",
+       %{chain: chain} do
+    add_upstreams(chain, [{"a", [], block()}, {"b", [], block()}])
+    route(chain, %{"eth_getBlockByNumber" => %{"only" => ["b"]}})
+
+    response = get_logs(chain, %{"address" => @absent}, meta_path(chain))
+    assert response["result"] == []
+    assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+    assert_verdict({:unverified, :unnamed}, :independent)
+    refute Map.has_key?(calls(), {"a", "eth_getBlockByNumber"})
+  end
+
   test "an answering provider whose header is slow costs the wait once, not on every empty answer",
        %{chain: chain} do
     add_upstreams(chain, [{"a", [], {:slow, 2_000, block()}}, {"b", [], block()}])
