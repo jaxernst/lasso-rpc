@@ -3,7 +3,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Client do
 
   use GenServer
 
-  alias Lasso.Core.Transport.{OriginResolver, TrustedRoots}
+  alias Lasso.Core.Transport.OriginResolver
   alias Lasso.Providers.ProviderHeaders
 
   @default_connect_timeout 10_000
@@ -210,9 +210,6 @@ defmodule Lasso.RPC.Transport.WebSocket.Client do
     end
   end
 
-  defp tls_opts("wss"), do: TrustedRoots.transport_opts()
-  defp tls_opts(_scheme), do: []
-
   defp connect_address(address, uri, opts, deadline) do
     with {:ok, timeout} <- remaining_timeout(deadline),
          {:ok, conn} <-
@@ -220,12 +217,11 @@ defmodule Lasso.RPC.Transport.WebSocket.Client do
              hostname: uri.host,
              protocols: [:http1],
              transport_opts: [
-               {:timeout,
-                min(
-                  timeout,
-                  Keyword.get(opts, :connect_attempt_timeout, @default_attempt_timeout)
-                )}
-               | tls_opts(uri.scheme)
+               timeout:
+                 min(
+                   timeout,
+                   Keyword.get(opts, :connect_attempt_timeout, @default_attempt_timeout)
+                 )
              ]
            ),
          {:ok, conn, request_ref} <-
