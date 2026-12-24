@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-26
+
 ### Added
 
 - The shipped public profile adds `arbitrum_pocket`, for `eth_getLogs` ranges up to 3,000 blocks and logs back 100,000,000 blocks, about 10 months.
@@ -1029,7 +1031,8 @@ With no host hook configured, routing, replies and wire bytes are unchanged.
 - Credo and Dialyzer static analysis
 - Comprehensive test suite (unit + integration)
 
-[Unreleased]: https://github.com/jaxernst/lasso-rpc/compare/v0.15.1...HEAD
+[Unreleased]: https://github.com/jaxernst/lasso-rpc/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/jaxernst/lasso-rpc/compare/v0.15.1...v0.16.0
 [0.15.1]: https://github.com/jaxernst/lasso-rpc/compare/v0.15.0...v0.15.1
 [0.15.0]: https://github.com/jaxernst/lasso-rpc/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/jaxernst/lasso-rpc/compare/v0.13.0...v0.14.0
