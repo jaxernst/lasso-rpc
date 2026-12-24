@@ -113,6 +113,13 @@ defmodule Lasso.RPC.Transport.WebSocket.Client do
     end
   end
 
+  # A crash report shows a pending connect without its URL and headers.
+  @impl true
+  def format_status(%{message: {:continue, {:connect, _url, _opts}}} = status),
+    do: %{status | message: {:continue, :connect}}
+
+  def format_status(status), do: status
+
   @impl true
   def terminate(_reason, state) do
     if state.owner_monitor, do: Process.demonitor(state.owner_monitor, [:flush])

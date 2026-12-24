@@ -681,10 +681,7 @@ defmodule Lasso.Core.Support.ErrorNormalizer do
       error_class: class,
       provider_id: Keyword.get(opts, :provider_id),
       transport: Keyword.get(opts, :transport),
-      detail:
-        detail
-        |> inspect(limit: 20, printable_limit: 1_000)
-        |> ConfiguredValues.mask(Keyword.get(opts, :configured_values, []))
+      detail: ConfiguredValues.inspect_masked(detail, Keyword.get(opts, :configured_values, []))
     )
   end
 
