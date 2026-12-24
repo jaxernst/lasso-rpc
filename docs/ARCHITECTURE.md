@@ -1332,8 +1332,9 @@ it did when that timeout reopened the circuit. The route then ranks like any
 other half-open route, behind closed peers, until a success closes the circuit or
 refused connections reopen it. An open the probe coordinator requests keeps the
 mark, so gap filling still retries that provider for a backfill it refused. Rate
-limits never open a circuit, and they leave the success score alone. A refused
-transport rests for the wait the reply states, else for 250 ms. Each refusal after
+limits never open a circuit, and they leave the success score alone. The rules a
+rest keeps, and the faults they rule out, are in [Rests](RESTS.md). A refused
+transport rests for the wait the reply states, up to 10 minutes, else for 250 ms. Each refusal after
 that rest ends, with no answer in between, rests for the longer of its stated wait and
 a doubling rest of 500 ms, then 1 s, 2 s and so on up to 10 minutes. The stated wait
 comes from a body field or the message whatever the HTTP status, and from a
