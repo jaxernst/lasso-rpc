@@ -943,7 +943,8 @@ was only late. Such a replacement, and any alternate served after a header in th
 another block, is served unverified (`sources_disagree`): the held answer's upstream was never
 shown to hold the same block, and a block that hashes correctly is not shown to be on the chain.
 An `unreached` hold, from a provider that is behind, gives way to the first alternate that
-matches, its own evidence included, which is then served unverified (`own_evidence`). The runner retains the provisional answer and its evidence, and the Engine
+matches, its own evidence included. An own-evidence replacement for an `unreached` hold is served
+unverified (`own_evidence`); an independently supported one can verify. The runner retains the provisional answer and its evidence, and the Engine
 drives the alternate client sends through the existing retry path. If no eligible alternate
 replaces the held answer, the runner serves it unverified to a live caller, so a provider that is
 behind and answers `[]` is replaced when an honest one is available. A held `sources_disagree`
@@ -978,8 +979,9 @@ alternate's own evidence alone cannot replace a held answer for the rest of that
 held only as
 `unconfirmed`. During a dispute, such a match that names the original evidence's block at every
 height is served unverified (`sources_disagree`) when, for each height whose evidence the
-alternate supplied, a verified header from a third instance names the same hash. The third
-instance is neither the alternate nor the dispute's other side, is a route the profile allows
+alternate supplied, a verified header from a third witness names the same hash. The third
+witness has a known operator key distinct from the alternate's, the evidence source's and the
+conflicting side's, is a route the profile allows
 whose reads have not failed lately, and is read within the request's 500 ms, both heights at
 once. Another hash, or no header in time, refuses the match. A full match on original evidence
 supplied entirely by other operators needs no third header and is served unverified the same way. `LassoCore.LogEvidence.on_dispute/0` holds the choice of the error;
@@ -989,8 +991,9 @@ wrong block outweigh one honest one, and two endpoints Lasso places under differ
 can still be served by one node. A bloom with some bits set can hide a log, as above, and logs a
 chain keeps outside its receipts are not covered.
 If the caller has gone, the runner releases the answer. Outside a hold, late, failed or unreadable evidence, a crash, or a full
-node leaves the answer's bytes unchanged and unverified. A matched answer skips missing-block
-recovery, an `own_evidence` or `unnamed` one included. Neither the check nor a gap in evidence reports to the answering upstream's breaker.
+node leaves the answer's bytes unchanged and unverified. `own_evidence` and `unnamed` are
+matches for serving. Both leave `completeness` and `log_contents` unverified and do not themselves
+start failover. A matched answer skips missing-block recovery, one of these included. Neither the check nor a gap in evidence reports to the answering upstream's breaker.
 Setting `:lasso, :log_evidence` to `false` also leaves a request already running unverified
 (`disabled`); its fetches finish for the cache. Each check emits `[:lasso, :rpc, :log_evidence]`
 with its verdict, reason, evidence basis and wait, and each evidence read emits

@@ -87,10 +87,15 @@ For client `eth_getLogs` requests, `verify_logs: full` checks filters that name 
 or an inclusive numeric range of one or two blocks against those blocks' headers and receipts.
 Wider ranges are never checked.
 
-An answer is `verified` when its logs match the block's receipts and either the request named
-the block by hash or another provider names the same block now, with its own header. Lasso tells
-providers apart by the domain in their URL, or by address for an IP. Two addresses that lead to
-the same node count as two, so list a node once. On a chain with one provider, or for a pinned
+For a block named by hash, a match against that block's evidence can be verified with one
+provider. For a numbered range, each height needs matching evidence credited to a different
+inferred operator, and the answering provider must name that same hash in its rows or its own
+header. A confirming header from another operator does not upgrade a match on the answering
+operator's own evidence. A header bloom that rules out the filter can establish an empty result
+without a receipts read.
+
+Lasso tells providers apart by the domain in their URL, or by address for an IP. Two addresses
+that lead to the same node count as two, so list a node once. On a chain with one provider, or for a pinned
 request, a request by block number is therefore always unverified. Verified by number does not
 mean the block is final: a reorg can still replace it. Two providers can also take their answers
 from the same node operator, and Lasso can't see that. Completeness covers the logs the block's
@@ -112,9 +117,8 @@ For each numbered height, the hash identified by the alternate's rows or its own
 match the corresponding block on the same side used to check all returned logs. A full match on
 evidence from an instance other than the alternate is served unverified, and so is an answer that
 matches both sides when only one is its own evidence. On the original
-side, if the alternate supplied evidence at any height, Lasso serves its full match unverified only
-when a third instance confirms the hash at each such height. That instance must differ from both
-the alternate and the instance whose header conflicted.
+side, if the alternate supplied evidence at any height, Lasso serves its full match unverified only when a third witness confirms the hash at each such height. That witness needs a known
+operator key distinct from the alternate's, the evidence source's and the conflicting side's.
 
 Once upstreams name different blocks for one height, or an answer's own upstream did not
 confirm its block in time, an alternate that replaces it is served unverified: nothing showed
@@ -128,7 +132,7 @@ receipts. A failed fetch can try a second source. Confirming a block hash, cross
 match on the answering upstream's own evidence, or asking the answering upstream which block it
 holds at a height where its answer has no row, can add a header read. During a disagreement,
 an alternate's own upstream can add a header read for a block its answer has no row in, and a
-match on its own evidence can add a header read from a third instance per such block. This
+match on its own evidence can add a header read from a third witness per such block. This
 second check can add a header read and, when needed, a receipts read per block, within the same
 500 ms wait. The
 reads go to any provider the profile lets serve `eth_getBlockByNumber`, `eth_getBlockByHash` and
