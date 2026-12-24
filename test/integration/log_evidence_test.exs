@@ -630,13 +630,42 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert response["lasso_meta"]["selected_provider"]["id"] == "b"
   end
 
+  # One provider lagging on the block a reorg abandoned holds it consistently: its header,
+  # receipts and logs. Whichever provider is asked first, the caller gets the new block's logs or
+  # the retryable dispute error, never the abandoned block's logs.
+  for order <- [~w(l a h), ~w(l h a), ~w(a l h), ~w(a h l), ~w(h l a), ~w(h a l)] do
+    test "an abandoned block is never served as settled, asking #{Enum.join(order, ", ")}", %{
+      chain: chain
+    } do
+      fork = moved(block())
+      abandoned = lies(expected(), %{block()["header"]["number"] => fork})
+
+      providers = %{
+        "l" => {"l", abandoned, fork},
+        "a" => {"a", expected(), block()},
+        "h" => {"h", expected(), block()}
+      }
+
+      add_upstreams(chain, Enum.map(unquote(order), &providers[&1]), number())
+
+      response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
+
+      if Map.has_key?(response, "error") do
+        assert_dispute(response)
+      else
+        assert response["result"] == expected()
+        refute response["lasso_meta"]["selected_provider"]["id"] == "l"
+      end
+    end
+  end
+
   test "two providers on the same replaced block at the tip verify its logs", %{chain: chain} do
     fork = moved(block())
     lies = lies(expected(), %{block()["header"]["number"] => fork})
 
-    # Two providers on the same block that is later replaced is the stated limit of verified:
-    # both name the block, so its logs are verified. The honest provider comes last and is
-    # never asked to name it.
+    # Two different operators on the same block that is later replaced is the stated limit of
+    # verified, beside the abandoned-block tests above: both name the block, so its logs are
+    # verified. The honest provider comes last and is never asked to name it.
     add_upstreams(
       chain,
       [{"r1", lies, fork}, {"r2", lies, fork}, {"h", expected(), block()}],
