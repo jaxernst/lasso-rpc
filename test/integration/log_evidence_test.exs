@@ -900,6 +900,38 @@ defmodule Lasso.Integration.LogEvidenceTest do
            }
   end
 
+  test "a third provider's null header leaves a different block unconfirmed", %{chain: chain} do
+    fork = moved(block())
+
+    add_upstreams(chain, [
+      {"a", lies(expected(), %{block()["header"]["number"] => fork}), block(), no_headers()},
+      {"b", expected(), block()},
+      {"h", expected(), :null}
+    ])
+
+    get_logs(chain, %{"address" => @wanted})
+    assert_verdict({:unverified, :unconfirmed}, [:independent, :same_source])
+  end
+
+  test "an answering provider whose header is slow costs the wait once, not on every empty answer",
+       %{chain: chain} do
+    add_upstreams(chain, [{"a", [], {:slow, 2_000, block()}}, {"b", [], block()}])
+
+    times =
+      for _ <- 1..3 do
+        {us, response} =
+          :timer.tc(fn -> get_logs(chain, %{"address" => @absent}, meta_path(chain)) end)
+
+        assert response["result"] == []
+        assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+        div(us, 1_000)
+      end
+
+    assert [first, second, third] = times
+    assert first >= 400
+    assert second < 250 and third < 250, inspect(times)
+  end
+
   describe "evidence from one operator" do
     # `b` answers from a block it invented and supplies that block's evidence; `b2` shares its
     # host, so its operator. Every other upstream is its own operator.
@@ -977,7 +1009,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     test "verifies a match from a provider whose URLs name one operator", %{chain: chain} do
       add_upstreams(chain, [
-        {"a", expected(), block(), Map.merge(no_headers(), %{ws_host: "localhost"})},
+        {"a", expected(), block(), Map.merge(no_headers(), %{ws_host: "a.localhost"})},
         {"h", expected(), block(), %{host: "127.0.0.1", ws_host: "127.0.0.1"}}
       ])
 
@@ -3068,9 +3100,9 @@ defmodule Lasso.Integration.LogEvidenceTest do
           {_name, _logs, _evidence, _config} = upstream -> upstream
         end
 
-      # Each upstream is its own operator unless its config names a shared host. A `ws_host`
-      # gives it a WebSocket URL on that host and its own port.
-      {host, config} = Map.pop(config, :host, "localhost")
+      # Each upstream is its own operator, on a host of its own name, unless its config names a
+      # shared host. A `ws_host` gives it a WebSocket URL on that host and its own port.
+      {host, config} = Map.pop(config, :host, "#{name}.localhost")
       {ws_host, config} = Map.pop(config, :ws_host)
 
       ref = {__MODULE__, chain, name}

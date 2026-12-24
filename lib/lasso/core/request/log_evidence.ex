@@ -1235,9 +1235,13 @@ defmodule Lasso.RPC.LogEvidence do
 
   # An answer with no row in a numbered block never named that block, so the answering upstream's
   # own header, read within the same wait, must name the evidence's hash; anything else leaves the
-  # match unverified (`unnamed`) and served as it is.
+  # match unverified (`unnamed`) and served as it is. A route whose reads failed lately is not
+  # asked, so a slow header costs the wait once rather than on every empty answer.
   defp named({:matched, nil}, plan, rows, channel, until_us) do
-    route = if names_blocks?(plan, channel), do: channel
+    route =
+      if names_blocks?(plan, channel) and
+           not LogEvidence.failed_since?(failed_at({plan.scope, channel.instance_id}), now_us()),
+         do: channel
 
     outcomes =
       for block <- LogEvidence.unnamed(plan.selectors, plan.results, rows),
@@ -1331,17 +1335,38 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   # One header read within the answer's remaining wait; one still out then finishes on its own.
+  # An error or a late end marks the route as failed, and an answer clears the mark, as for
+  # evidence fetches; Lasso's own refusal, a crash or a block the upstream lacks changes nothing.
   defp header_at(route, plan, selector, until_us) do
     timeout_ms = max(div(until_us - now_us(), 1_000), 1)
     {pid, ref} = spawn_read(route, elem(plan.scope, 0), :header, selector, timeout_ms)
 
-    receive do
-      {:DOWN, ^ref, :process, ^pid, reason} -> read_result(reason)
-    after
-      timeout_ms ->
-        Process.demonitor(ref, [:flush])
-        {:error, :evidence_late}
+    result =
+      receive do
+        {:DOWN, ^ref, :process, ^pid, reason} -> read_result(reason)
+      after
+        timeout_ms ->
+          Process.demonitor(ref, [:flush])
+          {:error, :evidence_late}
+      end
+
+    note_header({plan.scope, :failed, route.instance_id}, result)
+    result
+  end
+
+  defp note_header(key, result) do
+    case result do
+      {:ok, _json} ->
+        :ets.delete(@table, key)
+
+      {:error, reason} when reason in [:evidence_error, :evidence_late] ->
+        :ets.insert(@table, {key, now_us()})
+
+      _says_nothing ->
+        true
     end
+  rescue
+    ArgumentError -> false
   end
 
   defp head(chain_id) do
