@@ -285,11 +285,12 @@ defmodule Lasso.Harness.RoutingSnapshotSwapTest do
                    body: %{
                      "error" => %{
                        "code" => -32_002,
-                       "data" => %{"status" => 503, "body" => "upstream-held-503"}
+                       "data" => data
                      }
                    }
                  } = Task.await(request)
 
+          assert data == %{"status" => 503}
           assert wire_calls(first, @method) == 1
           assert wire_calls(peer, @method) == 0
         after
