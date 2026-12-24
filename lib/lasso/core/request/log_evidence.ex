@@ -1078,13 +1078,18 @@ defmodule Lasso.RPC.LogEvidence do
     min(started_us + budget_us, RequestContext.deadline_us(ctx) - @delivery_reserve_us)
   end
 
-  # Before a dispute, the blocks to confirm are read again and a same-source match is cross-checked,
-  # keeping the first instance whose header named another hash. During one, the alternate's own
+  # Before a dispute, the blocks to confirm are read again, a same-source match is cross-checked,
+  # keeping the first instance whose header named another hash, and a match on others' evidence
+  # needs the answering upstream to name each numbered block its rows leave out. During one, the alternate's own
   # upstream names each numbered block its rows leave out, and those hashes bind the side that
   # settles it.
   defp settle(verdict, %{side: nil} = plan, rows, channel, until_us) do
-    checked = confirm(verdict, plan, rows, channel, until_us)
-    {verdict, conflict} = vouched(checked, plan, channel, until_us)
+    {verdict, conflict} =
+      verdict
+      |> confirm(plan, rows, channel, until_us)
+      |> vouched(plan, channel, until_us)
+      |> named(plan, rows, channel, until_us)
+
     {verdict, %{plan | conflict: conflict, disagreed: plan.disagreed or conflict != nil}}
   end
 
@@ -1212,19 +1217,37 @@ defmodule Lasso.RPC.LogEvidence do
     end
   end
 
-  # A match on a numbered block the answering upstream supplied itself rests on its own word, so
-  # one header at that number from another route, read within the same wait, must name the same
-  # hash; another hash means the sources disagree. A route whose reads failed lately is not asked,
-  # since every such match would wait on it, and no header in time leaves the match standing. The
-  # reads for both blocks start at once.
+  # A match on a numbered block the answering upstream's operator supplied rests on its own word,
+  # so it stays unverified (`own_evidence`). One header at that number from another operator, read
+  # within the same wait, can still show the sources disagree. A route whose reads failed lately
+  # is not asked, since every such match would wait on it. The reads for both blocks start at once.
   defp vouched({:matched, nil}, plan, channel, until_us) do
-    case conflict(cross_check(plan, channel, [], until_us)) do
-      nil -> {:matched, nil}
+    read = cross_check(plan, channel, [], until_us)
+
+    case conflict(read) do
+      nil when read == [] -> {:matched, nil}
+      nil -> {{:unverified, :own_evidence}, nil}
       instance -> {{:unverified, :sources_disagree}, instance}
     end
   end
 
   defp vouched(checked, _plan, _channel, _until_us), do: checked
+
+  # An answer with no row in a numbered block never named that block, so the answering upstream's
+  # own header, read within the same wait, must name the evidence's hash; anything else leaves the
+  # match unverified (`unnamed`) and served as it is.
+  defp named({:matched, nil}, plan, rows, channel, until_us) do
+    route = if names_blocks?(plan, channel), do: channel
+
+    outcomes =
+      for {selector, hash} <- LogEvidence.unnamed(plan.selectors, plan.results, rows),
+          hash != nil,
+          do: compare(plan, {selector, hash}, route, until_us)
+
+    {LogEvidence.answer_named(:matched, outcomes), nil}
+  end
+
+  defp named(checked, _plan, _rows, _channel, _until_us), do: checked
 
   # For each numbered block the answering upstream's operator supplied, the outcome of one header
   # from another usable route outside `exclude`, or `:none` without one.

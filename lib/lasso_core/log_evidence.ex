@@ -430,11 +430,10 @@ defmodule LassoCore.LogEvidence do
   defp beyond(_count, _row), do: nil
 
   @doc """
-  The finding on a verdict: whose evidence it rests on, given the instance credited with each
-  block's evidence and the answering instance, and the hashes of the blocks it was judged
-  against. The basis is `:same_source` when the answering instance supplied any block's
-  evidence, `:independent` when other upstream instances, which may share an operator, supplied
-  all of it, and `:none` without evidence.
+  The finding on a verdict: whose evidence it rests on, given who is credited with each block's
+  evidence and who answered, as the shell keys them, and the hashes of the blocks it was judged
+  against. The basis is `:same_source` when the answering key supplied any block's evidence,
+  `:independent` when others supplied all of it, and `:none` without evidence.
   """
   @spec finding(verdict(), [selector()], %{optional(selector()) => evidence()}, map(), term()) ::
           finding()
@@ -459,9 +458,21 @@ defmodule LassoCore.LogEvidence do
   end
 
   @doc """
+  A match's verdict once the answering upstream's own header was read for each numbered block its
+  rows leave out: it stands only when every one named the evidence's hash.
+  """
+  @spec answer_named(verdict(), [:same | :other | :absent | :none]) :: verdict()
+  def answer_named(verdict, outcomes) do
+    if :lists.all(fn outcome -> outcome == :same end, outcomes),
+      do: verdict,
+      else: {:unverified, :unnamed}
+  end
+
+  @doc """
   What a served answer's finding establishes, in the terms of client log metadata, with whose
-  headers it rests on: `:same_source` when any block's evidence came from the answering
-  upstream itself, `:independent` when it all came from others.
+  headers it rests on: `:same_source` when any block's evidence came from the answering side,
+  `:independent` when it all came from others. A match stays `:matched` on the answering side's
+  evidence only for a block the caller named by hash.
   """
   @spec facts(finding()) :: facts()
   def facts(%{verdict: :matched, basis: basis, blocks: blocks}) when basis != :none,

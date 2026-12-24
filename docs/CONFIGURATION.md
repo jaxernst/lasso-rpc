@@ -85,7 +85,18 @@ chains:
 
 For client `eth_getLogs` requests, `verify_logs: full` checks filters that name one block hash
 or an inclusive numeric range of one or two blocks against those blocks' headers and receipts.
-Wider ranges are never checked. Lasso waits up to 500 ms per request for missing evidence. If
+Wider ranges are never checked.
+
+An answer is `verified` when its logs match the block's receipts and either the request named
+the block by hash or another provider names the same block now, with its own header. Lasso tells
+providers apart by the domain in their URL, or by address for an IP. Two addresses that lead to
+the same node count as two, so list a node once. On a chain with one provider, or for a pinned
+request, a request by block number is therefore always unverified. Verified by number does not
+mean the block is final: a reorg can still replace it. Two providers can also take their answers
+from the same node operator, and Lasso can't see that. Completeness covers the logs the block's
+header commits to; some chains return logs outside that, and Lasso can't tell when those are
+missing.
+ Lasso waits up to 500 ms per request for missing evidence. If
 evidence is unavailable, the caller can still receive an unverified answer. If evidence
 contradicts the answer, Lasso rejects that answer and tries another eligible upstream. When
 every answer is rejected, the client gets a retryable `-32000` error,
@@ -104,19 +115,17 @@ side, if the alternate supplied evidence at any height, Lasso serves its full ma
 when a third instance confirms the hash at each such height. That instance must differ from both
 the alternate and the instance whose header conflicted.
 
-Evidence counts as independent of an answer only when another operator supplied it. Lasso infers
-an upstream's operator from a known vendor or else its endpoint's host, so a second endpoint of
-one provider never confirms, convicts or cross-checks the first, and an upstream it cannot place
-counts as the answering one's own. Once upstreams name different blocks for one height, or an
-answer's own upstream did not confirm its block in time, an alternate that replaces it is served
-unverified: nothing showed which block is on the chain.
+Once upstreams name different blocks for one height, or an answer's own upstream did not
+confirm its block in time, an alternate that replaces it is served unverified: nothing showed
+which block is on the chain.
 
 Evidence reads count against your provider plans. To check a block named by number, Lasso reads
 its header to learn the hash. Concurrent requests in the same profile, with the same provider
 pin, failover setting, upstream transport and exclusions, can share that fetch. If
 the block may contain matching logs and its receipts are needed, the fetch also reads the
-receipts. A failed fetch can try a second source. Confirming a block hash, or cross-checking a
-match on the answering upstream's own evidence, can add a header read. During a disagreement,
+receipts. A failed fetch can try a second source. Confirming a block hash, cross-checking a
+match on the answering upstream's own evidence, or asking the answering upstream which block it
+holds at a height where its answer has no row, can add a header read. During a disagreement,
 an alternate's own upstream can add a header read for a block its answer has no row in, and a
 match on its own evidence can add a header read from a third instance per such block. This
 second check can add a header read and, when needed, a receipts read per block, within the same

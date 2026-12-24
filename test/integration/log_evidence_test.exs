@@ -219,7 +219,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
       assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
       assert result == expected()
       assert_verdict({:contradicted, unquote(reason)}, :independent)
-      assert_verdict(:matched, :same_source)
+      assert_verdict({:unverified, :own_evidence}, :same_source)
 
       assert calls() == %{
                {"a", "eth_getLogs"} => 1,
@@ -261,7 +261,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert_verdict(:matched, :independent)
 
     assert %{"result" => []} = get_logs(chain, filter, "/rpc/provider/b/#{chain}")
-    assert_verdict(:matched, [:independent, :same_source])
+    assert_verdict({:unverified, :own_evidence}, :same_source)
   end
 
   test "a row invented in a block whose bloom excludes the filter is refused", %{chain: chain} do
@@ -271,12 +271,12 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert %{"result" => []} =
              get_logs(chain, %{"address" => @absent}, "/rpc/provider/b/#{chain}")
 
-    assert_verdict(:matched, :same_source)
+    assert_verdict({:unverified, :own_evidence}, :same_source)
     calls()
 
     assert %{"result" => []} = get_logs(chain, %{"address" => @absent})
     assert_verdict({:contradicted, :extra}, :independent)
-    assert_verdict(:matched, :same_source)
+    assert_verdict({:unverified, :own_evidence}, :same_source)
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
@@ -295,7 +295,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     assert %{"result" => []} = get_logs(chain, %{"address" => @absent})
     assert_verdict({:contradicted, :extra}, :independent)
-    assert_verdict(:matched, :same_source)
+    assert_verdict({:unverified, :own_evidence}, :same_source)
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
@@ -511,7 +511,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     ])
 
     get_logs(chain, %{"address" => @wanted}, "/rpc/provider/c/#{chain}")
-    assert_verdict(:matched, :same_source)
+    assert_verdict({:unverified, :own_evidence}, :same_source)
     assert calls()[{"c", "eth_getBlockReceipts"}] == 1
 
     path = "/rpc/priority/#{chain}?include_meta=body"
@@ -522,7 +522,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     flush_verdicts()
     get_logs(chain, %{"address" => @wanted}, "/rpc/provider/c/#{chain}")
-    assert_verdict(:matched, :same_source)
+    assert_verdict({:unverified, :own_evidence}, :same_source)
   end
 
   test "a two-block alternate missing a log at the undisputed height is not served", %{
@@ -759,7 +759,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
     Task.await(first, 5_000)
 
     assert pinned["result"] == []
-    assert pinned["lasso_meta"]["log_check"]["completeness"] == "verified"
+    assert pinned["lasso_meta"]["log_check"]["completeness"] == "unverified"
+    assert_verdict({:unverified, :own_evidence}, :same_source)
   end
 
   test "requests joining a fetch that reads a liar's block never verify its own answer", %{
@@ -801,7 +802,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
              get_logs(chain, %{"address" => @wanted}, "/rpc/provider/a/#{chain}")
 
     assert result == expected()
-    assert_verdict(:matched, :same_source)
+    assert_verdict({:unverified, :own_evidence}, :same_source)
   end
 
   test "a disagreement no other upstream settles ends in a retryable error", %{chain: chain} do
@@ -868,7 +869,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
     assert result == expected()
     assert_verdict({:unverified, :unreached}, :independent)
-    assert_verdict(:matched, :same_source)
+    assert_verdict({:unverified, :own_evidence}, :same_source)
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
@@ -927,6 +928,43 @@ defmodule Lasso.Integration.LogEvidenceTest do
       assert_dispute(get_logs(chain, %{"address" => @wanted}, meta_path(chain)))
     end
 
+    test "never verifies an empty answer from an upstream behind on one operator's empty block",
+         %{chain: chain} do
+      add_upstreams(chain, [{"a", [], :null}, {"b", [], without_wanted()}])
+
+      response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
+      assert response["result"] == []
+      assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+      assert_verdict({:unverified, :unnamed}, :independent)
+    end
+
+    test "serves an alternate that lacks rows past the last receipt unverified", %{chain: chain} do
+      evidence_only = %{capabilities: %{unsupported_methods: ["eth_getLogs"]}}
+
+      no_evidence = %{
+        capabilities: %{
+          unsupported_methods: [
+            "eth_getBlockByNumber",
+            "eth_getBlockByHash",
+            "eth_getBlockReceipts"
+          ]
+        }
+      }
+
+      add_upstreams(chain, [
+        {"a", bad(:past), block()},
+        {"b", expected(), block(), no_evidence},
+        {"c", [], block(), evidence_only}
+      ])
+
+      response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
+      assert response["result"] == expected()
+      assert response["lasso_meta"]["selected_provider"]["id"] == "b"
+      assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+      assert_verdict({:unverified, :beyond_receipts}, :independent)
+      assert_verdict(:matched, :independent)
+    end
+
     for {label, third} <- [
           {"alone", :none},
           {"or its second endpoint", :sibling},
@@ -981,7 +1019,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
       assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
       assert result == expected()
       assert_verdict({:unverified, :malformed_answer}, :independent)
-      assert_verdict(:matched, :same_source)
+      assert_verdict({:unverified, :own_evidence}, :same_source)
 
       assert calls() == %{
                {"a", "eth_getLogs"} => 1,
@@ -1024,7 +1062,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
     assert result == expected()
     assert_verdict({:unverified, :transaction_hash_mismatch}, :independent)
-    assert_verdict(:matched, :same_source)
+    assert_verdict({:unverified, :own_evidence}, :same_source)
     assert_verdict(:matched, :independent)
 
     assert calls() == %{
@@ -1044,7 +1082,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
     assert result == expected()
     assert_verdict({:unverified, :transaction_hash_mismatch}, :independent)
-    assert_verdict(:matched, :same_source)
+    assert_verdict({:unverified, :own_evidence}, :same_source)
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
@@ -1125,7 +1163,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
     assert result == expected()
     assert_verdict({:contradicted, :missing}, :independent)
-    assert_verdict(:matched, :same_source)
+    assert_verdict({:unverified, :own_evidence}, :same_source)
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
@@ -1143,7 +1181,12 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     assert %{"result" => []} = get_logs(chain, %{"address" => @absent})
     assert_verdict(:matched, :independent)
-    assert calls() == %{{"a", "eth_getLogs"} => 1, {"b", "eth_getBlockByNumber"} => 1}
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"a", "eth_getBlockByNumber"} => 1
+           }
   end
 
   test "slow evidence leaves the answer intact, and a later read never waits on that fetch", %{
@@ -1192,7 +1235,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     {elapsed_us, response} = :timer.tc(fn -> get_block_logs(chain, second) end)
     assert response["result"] == second["logs"]
-    assert_verdict(:matched, :same_source)
+    assert_verdict({:unverified, :own_evidence}, :same_source)
     assert elapsed_us < Lasso.RPC.LogEvidence.wait_ms() * 1_000
 
     assert calls() == %{
@@ -1217,7 +1260,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     calls()
 
     assert get_block_logs(chain, second)["result"] == second["logs"]
-    assert_verdict(:matched, :same_source)
+    assert_verdict({:unverified, :own_evidence}, :same_source)
   end
 
   test "the wait ends 50 ms before the request deadline", %{chain: chain} do
@@ -1274,7 +1317,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     add_upstreams(chain, [{"a", logs, evidence}, {"b", logs, evidence}])
 
     assert get_block_logs(chain, first, "/rpc/provider/a/#{chain}")["result"] == first["logs"]
-    assert_verdict(:matched, :same_source)
+    assert_verdict({:unverified, :own_evidence}, :same_source)
     calls()
 
     assert get_block_logs(chain, second)["result"] == second["logs"]
@@ -1299,7 +1342,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     )
 
     assert get_block_logs(chain, first)["result"] == first["logs"]
-    assert_verdict(:matched, :same_source)
+    assert_verdict({:unverified, :own_evidence}, :same_source)
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
@@ -1311,7 +1354,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     # b would come first again; its failure puts it after the answering route.
     assert get_block_logs(chain, second)["result"] == second["logs"]
-    assert_verdict(:matched, :same_source)
+    assert_verdict({:unverified, :own_evidence}, :same_source)
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
@@ -1367,7 +1410,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert {:ok, _response, _ctx} =
              Lasso.RPC.RequestPipeline.execute_via_channels(chain, "eth_getLogs", [filter], opts)
 
-    assert_verdict(:matched, :same_source)
+    assert_verdict({:unverified, :own_evidence}, :same_source)
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
@@ -1385,7 +1428,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
     assert result == expected()
-    assert_verdict(:matched, :same_source)
+    assert_verdict({:unverified, :own_evidence}, :same_source)
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
@@ -1401,7 +1444,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
     assert result == expected()
-    assert_verdict(:matched, :same_source)
+    assert_verdict({:unverified, :own_evidence}, :same_source)
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
@@ -1413,7 +1456,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     # b's failed receipts put it last, so a's header names the cached block.
     assert %{"result" => ^result} = get_logs(chain, %{"address" => @wanted})
-    assert_verdict(:matched, :same_source)
+    assert_verdict({:unverified, :own_evidence}, :same_source)
     assert calls() == %{{"a", "eth_getLogs"} => 1, {"a", "eth_getBlockByNumber"} => 1}
   end
 
@@ -1482,7 +1525,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
       assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
       assert result == expected()
-      assert_verdict(:matched, :same_source)
+      assert_verdict({:unverified, :own_evidence}, :same_source)
 
       assert calls() == %{
                {"a", "eth_getLogs"} => 1,
@@ -1533,7 +1576,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
     assert result == expected()
-    assert_verdict(:matched, :same_source)
+    assert_verdict({:unverified, :own_evidence}, :same_source)
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
@@ -1590,7 +1633,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
     assert result == expected()
-    assert_verdict(:matched, :same_source)
+    assert_verdict({:unverified, :own_evidence}, :same_source)
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
@@ -1640,7 +1683,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
              get_logs(chain, %{"address" => @wanted}, "/rpc/provider/a/#{chain}")
 
     assert result == expected()
-    assert_verdict(:matched, :same_source)
+    assert_verdict({:unverified, :own_evidence}, :same_source)
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
@@ -1675,7 +1718,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
     assert result == expected()
     assert_verdict({:contradicted, :different_block}, :independent)
-    assert_verdict(:matched, :same_source)
+    assert_verdict({:unverified, :own_evidence}, :same_source)
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
@@ -1803,7 +1846,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
     assert result == expected()
     assert_verdict({:unverified, :beyond_receipts}, :independent)
-    assert_verdict(:matched, :same_source)
+    assert_verdict({:unverified, :own_evidence}, :same_source)
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
@@ -1961,7 +2004,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
     assert result == expected()
     assert_verdict({:contradicted, :missing}, :independent)
-    assert_verdict(:matched, :same_source)
+    assert_verdict({:unverified, :own_evidence}, :same_source)
 
     # b's header names the cached block, and one header from a convicts a's answer.
     assert calls() == %{
@@ -1981,7 +2024,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     assert %{"result" => ^honest} = get_logs(chain, pair_filter(), nil, false)
     assert_verdict({:contradicted, :missing}, :independent)
-    assert_verdict(:matched, :same_source)
+    assert_verdict({:unverified, :own_evidence}, :same_source)
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
@@ -2058,7 +2101,12 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     assert %{"result" => []} = get_logs(chain, %{"address" => @absent})
     assert_verdict(:matched, :independent)
-    assert calls() == %{{"a", "eth_getLogs"} => 1, {"b", "eth_getBlockByNumber"} => 1}
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"a", "eth_getBlockByNumber"} => 1
+           }
   end
 
   test "a numbered read stays credited to the upstream that named the block for its profile", %{
@@ -2070,26 +2118,29 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
     assert result == expected()
-    assert_verdict(:matched, :same_source)
+    assert_verdict({:unverified, :own_evidence}, :same_source)
 
     get_logs(chain, %{"address" => @wanted}, "/rpc/profile/#{other}/priority/#{chain}")
-    assert_verdict(:matched, :same_source)
+    assert_verdict({:unverified, :own_evidence}, :same_source)
     calls()
 
     assert %{"result" => ^result} = get_logs(chain, %{"address" => @wanted})
-    assert_verdict(:matched, :same_source)
+    assert_verdict({:unverified, :own_evidence}, :same_source)
     assert calls() == %{{"a", "eth_getLogs"} => 1, {"a", "eth_getBlockByNumber"} => 1}
   end
 
-  test "one profile's invented empty bloom never proves another profile's false empty", %{
+  test "an all-zero bloom over receipts with logs proves no empty answer, in either profile", %{
     chain: chain
   } do
     other = other_profile(chain)
     add_upstreams(chain, [{"x", [], invented(:empty_bloom)}], nil, other)
     add_upstreams(chain, [{"a", [], block()}, {"b", expected(), block()}])
 
-    get_logs(chain, %{"address" => @wanted}, "/rpc/profile/#{other}/priority/#{chain}")
-    assert_verdict(:matched, :same_source)
+    response =
+      get_logs(chain, %{"address" => @wanted}, "/rpc/profile/#{other}/priority/#{chain}")
+
+    assert %{"error" => %{"message" => "Upstream logs contradict block evidence"}} = response
+    assert_verdict({:contradicted, :missing}, :same_source)
     calls()
 
     assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
@@ -2180,7 +2231,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert stored(chain) == []
   end
 
-  for {from, to, completeness} <- [{"off", "full", "unverified"}, {"full", "off", "verified"}] do
+  for {from, to, completeness} <- [{"off", "full", "unverified"}, {"full", "off", "unverified"}] do
     test "a request sent under #{from} keeps it when a reload sets #{to}", %{chain: chain} do
       :ok = put_chain("public", chain, unquote(from))
 
@@ -2354,12 +2405,23 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert :binary.referenced_byte_size(bloom) == 256
   end
 
-  test "client metadata reports a match and whose headers it rests on", %{chain: chain} do
+  test "client metadata reports a match on a block named by hash and whose headers it rests on",
+       %{chain: chain} do
     add_upstreams(chain, [{"a", expected(), block()}, {"b", expected(), block()}])
     hash = String.downcase(block()["header"]["hash"])
+    path = "/rpc/provider/a/#{chain}?include_meta=body"
 
-    response =
-      get_logs(chain, %{"address" => @wanted}, "/rpc/provider/a/#{chain}?include_meta=body")
+    response = get_logs(chain, %{"address" => @wanted}, path)
+
+    assert response["lasso_meta"]["log_check"] == %{
+             "filter_match" => "matched",
+             "completeness" => "unverified",
+             "log_contents" => "unverified",
+             "canonicality" => "unverified",
+             "verify_logs" => "full"
+           }
+
+    response = get_logs(chain, %{"address" => @wanted, "blockHash" => hash}, path, false)
 
     assert response["lasso_meta"]["log_check"] == %{
              "filter_match" => "matched",
@@ -2787,6 +2849,27 @@ defmodule Lasso.Integration.LogEvidenceTest do
       %{"receiptsRoot" => hash_hex(root), "logsBloom" => "0x" <> String.duplicate("ff", 256)},
       receipts,
       base
+    )
+  end
+
+  # A block at the honest one's height whose receipts hold no log of @wanted.
+  defp without_wanted do
+    receipts =
+      Enum.map(block()["receipts"], fn receipt ->
+        Map.update!(receipt, "logs", fn logs ->
+          Enum.map(logs, fn log ->
+            if String.downcase(log["address"]) == @wanted,
+              do: %{log | "address" => @absent},
+              else: log
+          end)
+        end)
+      end)
+
+    {:ok, root} = Lasso.RPC.LogProof.receipts_root(receipts)
+
+    invented(
+      %{"receiptsRoot" => hash_hex(root), "logsBloom" => "0x" <> String.duplicate("ff", 256)},
+      receipts
     )
   end
 

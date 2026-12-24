@@ -253,13 +253,19 @@ defmodule LassoCore.LogProof do
          do: {:ok, :lists.filter(fn group -> group != :any end, [addresses | topics])}
   end
 
+  # The root of an empty receipts trie, `keccak256(rlp(""))`.
+  @empty_receipts_root <<0x56E81F171BCC55A6FF8345E692C0F86E5B48E01B996CADC001622FB5E363B421::256>>
+
   @doc """
   Whether a bound header's bloom rules out every log the filter could match, given the hash
   of each value in each of the filter's groups. A positive bloom proves neither presence nor
-  count.
+  count. An all-zero bloom rules the filter out only when the receipts root is the empty one,
+  since a header's hash binds its bloom but not the bloom to its receipts; a bloom with some
+  bits set is trusted to hold every log's bits.
   """
   @spec bloom(header(), [[<<_::256>>]]) :: :ruled_out | :possible
-  def bloom(%{bloom: <<0::2048>>}, _groups), do: :ruled_out
+  def bloom(%{bloom: <<0::2048>>, receipts_root: @empty_receipts_root}, _groups), do: :ruled_out
+  def bloom(%{bloom: <<0::2048>>}, _groups), do: :possible
 
   def bloom(%{bloom: <<_::2048>> = bloom}, groups) do
     if :lists.all(

@@ -43,6 +43,10 @@ defmodule Lasso.RPC.RequestRunner do
   # Verdicts on an answer that holds every log the evidence has, so a held answer gives way to it.
   @complete [:matched, {:unverified, :beyond_receipts}, {:unverified, :bloom_only}]
 
+  # Matches that are reported unverified because no other operator named a numbered block, or the
+  # answering upstream did not name one its rows leave out, and are served as matches.
+  @unnamed [{:unverified, :own_evidence}, {:unverified, :unnamed}]
+
   # An answer with rows past its block's last receipt, which the receipts can neither prove nor
   # convict.
   @beyond {:unverified, :beyond_receipts}
@@ -77,6 +81,7 @@ defmodule Lasso.RPC.RequestRunner do
       capacity_adapter: ProviderCapacity.configured(),
       fallback: nil,
       recovery: nil,
+      recovery_evidence: nil,
       evidence: nil,
       held_logs: nil,
       bypass?: false
@@ -108,7 +113,8 @@ defmodule Lasso.RPC.RequestRunner do
 
     state = %{
       request(state, %{request | budget: budget})
-      | recovery: {id, :alternate_unavailable}
+      | recovery: {id, :alternate_unavailable},
+        recovery_evidence: ctx.log_evidence
     }
 
     case Shell.recover_missing(routes, state.walk) do
@@ -474,21 +480,50 @@ defmodule Lasso.RPC.RequestRunner do
     disagreed? = disputed? or match?(%{disagreed: true}, plan)
     trusted? = finding.basis == :independent or not disagreed?
 
-    case {state.held_logs, state.recovery, finding.verdict} do
-      {%{finding: %{verdict: @beyond} = held}, _, _} -> past(held, finding, state, report)
-      {%{}, _recovery, {:unverified, :disabled}} -> {state, %{report | recovery: nil}}
-      {%{finding: %{verdict: @contested}}, _, _} -> contested(state, finding, report)
-      {%{}, _, found} when found in @complete and trusted? -> replaced(state, report, disagreed?)
-      {%{}, _recovery, verdict} -> refused(state, verdict)
-      {nil, {_, _}, {:contradicted, _reason}} -> {:unproven, state}
-      {nil, {_, _}, {:unverified, reason}} when reason in @held -> {:unproven, state}
-      {nil, {_, _}, _verdict} -> {state, report}
-      {nil, nil, {:contradicted, reason}} -> {:contradicted, reason, state}
-      {nil, nil, :matched} -> {state, %{report | recovery: nil}}
-      {nil, nil, @contested} -> {:gap, %{state | evidence: LogEvidence.contest(plan)}}
-      {nil, nil, {:unverified, reason}} when reason in @held -> {:gap, state}
-      {nil, nil, @beyond} -> {:gap, state}
-      {nil, nil, _unverified} -> {state, report}
+    serving = if finding.verdict in @unnamed, do: :matched, else: finding.verdict
+
+    case {state.held_logs, state.recovery, serving} do
+      {%{finding: %{verdict: @beyond} = held}, _, _} ->
+        past(held, serving, finding, state, report)
+
+      {%{}, _recovery, {:unverified, :disabled}} ->
+        {state, %{report | recovery: nil}}
+
+      {%{finding: %{verdict: @contested}}, _, _} ->
+        contested(state, finding, report)
+
+      {%{}, _, found} when found in @complete and trusted? ->
+        replaced(state, report, disagreed?)
+
+      {%{}, _recovery, verdict} ->
+        refused(state, verdict)
+
+      {nil, {_, _}, {:contradicted, _reason}} ->
+        {:unproven, state}
+
+      {nil, {_, _}, {:unverified, reason}} when reason in @held ->
+        {:unproven, state}
+
+      {nil, {_, _}, _verdict} ->
+        {state, report}
+
+      {nil, nil, {:contradicted, reason}} ->
+        {:contradicted, reason, state}
+
+      {nil, nil, :matched} ->
+        {state, %{report | recovery: nil}}
+
+      {nil, nil, @contested} ->
+        {:gap, %{state | evidence: LogEvidence.contest(plan)}}
+
+      {nil, nil, {:unverified, reason}} when reason in @held ->
+        {:gap, state}
+
+      {nil, nil, @beyond} ->
+        {:gap, state}
+
+      {nil, nil, _unverified} ->
+        {state, report}
     end
   end
 
@@ -541,17 +576,21 @@ defmodule Lasso.RPC.RequestRunner do
   defp refused(state, :matched), do: {:contradicted, :sources_disagree, state}
   defp refused(state, {_tag, reason}), do: {:contradicted, reason, state}
 
-  defp past(%{blocks: blocks}, %{verdict: :matched, blocks: blocks}, state, report),
-    do: {state, %{report | recovery: nil}}
+  # A match on the held answer's blocks lacks its rows past their last receipt, which may be logs
+  # the chain keeps outside its receipts, so it is served unverified.
+  defp past(%{blocks: blocks}, :matched, %{blocks: blocks} = finding, state, report) do
+    state = put_in(state.walk.ctx.log_evidence, %{finding | verdict: @beyond})
+    {state, %{report | recovery: nil}}
+  end
 
   # No candidate is left, so the walk ends and the held original is served.
-  defp past(_held, %{verdict: @beyond}, state, _report),
+  defp past(_held, @beyond, _finding, state, _report),
     do: {:contradicted, :beyond_receipts, put_in(state.walk.rest, [])}
 
-  defp past(_held, %{verdict: :matched}, state, _report),
+  defp past(_held, :matched, _finding, state, _report),
     do: {:contradicted, :sources_disagree, state}
 
-  defp past(_held, %{verdict: {_tag, reason}}, state, _report), do: {:contradicted, reason, state}
+  defp past(_held, {_tag, reason}, _finding, state, _report), do: {:contradicted, reason, state}
 
   # The original answer stays unreleased, with its finding, until an alternate replaces it or
   # the request ends and serves it.
@@ -854,8 +893,9 @@ defmodule Lasso.RPC.RequestRunner do
     Shell.finish(:alternate_replaced, %{walk | attempt: Map.fetch!(attempts, id)})
   end
 
-  defp finish({:attempt, _}, _, %{recovery: {_, decision}, walk: walk}),
-    do: restore(decision, walk)
+  # The original is served with its own log evidence finding, not an alternate's.
+  defp finish({:attempt, _}, _, %{recovery: {_, decision}, walk: walk} = state),
+    do: restore(decision, put_in(walk.ctx.log_evidence, state.recovery_evidence))
 
   defp finish({:stopped, :caller_gone}, _, %{recovery: {_, _}, walk: walk}),
     do: restore(:caller_gone, walk)
