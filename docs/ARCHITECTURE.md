@@ -815,7 +815,13 @@ the answer at hand is served. A lane error that Lasso returns at once without a 
 such as invalid params, is returned at once and the peer is cancelled; when the lane fails in
 a way failover covers and runs out of candidates, the peer's answer is awaited until the
 request's wait ends and served. A peer's failure ranks in the lane's error choice as another candidate's
-would, so a range every provider refuses ends in the same range error as without a peer.
+would, and a lane that runs out of candidates after a failure answers with the preferred error,
+else the failure from the latest send. The peer is sent second, where the walk without a
+comparison would have tried it, so its failure follows the lane's first and precedes the lane's
+later sends whenever each arrives. A range every provider refuses therefore ends in the same
+error as without a peer. One difference remains: a peer's terminal error only ranks and never ends the request,
+so a range error from one provider wins over invalid params from the peer, where without a
+comparison the first terminal error would end the walk.
 
 A contradicted answer is ruled out before lag is considered: two contradicted answers end in the
 dispute error, and one is never served, whichever side is short. A side whose only difference
@@ -826,9 +832,11 @@ fresh then by its observation's own window, is below it. Each answer keeps its o
 across failover and missing-block recovery. A header read
 showing that provider reached the block rules lag out whatever its head says, and a failed or
 missing lookup shows nothing. A tracked head or a null header is evidence of lag, not proof that
-any block is canonical. Between two answers the proof contradicted nowhere, the longer is served
-when the proof matched it on the first block the shorter lacks, and the lane's otherwise; a
-match there supports serving the longer answer but proves nothing about the rest of its tail.
+any block is canonical. Between two answers the proof contradicted nowhere, the tail the shorter
+lacks was never compared, so the answer is marked `not_compared` with reason `behind` and
+`not_compared_from` naming the first block outside the compared prefix. The longer is served
+when the proof matched it on that block, and the lane's otherwise; the match decides which
+answer is served but does not extend the comparison.
 When the shorter answer is contradicted, the longer is served, marked `other_disproven` with
 `not_compared_from` naming the first block the shorter lacked. When the longer is contradicted, the behind lane's answer
 is served marked not compared from the first block it lacks, but a contradicted longer lane
@@ -837,42 +845,45 @@ leaves only the peer's known-incomplete answer, so the request ends in the dispu
 A proof can also settle a difference whose other side's own header read did not arrive in time.
 When neither answer is contradicted or behind, one is served `settled` with reason
 `header_unread` only when all differing blocks fit within the eight-block proof cap, the proof
-matched that answer on every differing block with reads from an instance that
-answered neither side, and matched the other answer nowhere. Evidence from either answering
-instance does not count. The other side's own header naming a different block, or a different
+matched that answer on every differing block with reads from an instance whose operator is
+known and answered neither side, and matched the other answer nowhere. Evidence from any
+instance of either answering operator, or from one whose operator is unknown, does not count:
+one operator's second endpoint can't vouch for its first. The proof's block reads go to every
+instance of either answering operator last. The other side's own header naming a different block, or a different
 block hash in its rows, is fork evidence and keeps the dispute; a late, missing or unreadable
 own header does not. Two answers the proof both matched stay disputed. Completeness stays
 unverified.
 
-Answers that name different blocks at a height are told apart by one third instance. When
+Answers that name different blocks at a height are told apart by one instance of a third operator. When
 neither answer is contradicted or behind and one side's rows name another block somewhere,
-Lasso reads headers by number for every differing height, all at once, from one instance that
-answered neither side, within the request's routing scope, the proof's fetch slots and its
+Lasso reads headers by number for every differing height, all at once, from one instance of a
+known operator that answered neither side, within the request's routing scope, the proof's fetch slots and its
 deadline; an instance that does not return them all in time gives way to the next, which is
 asked for all of them again. Where an answer has no evidence yet of the block that instance
 names, such as a block in which only the other answer has rows, that block's evidence is fetched
 by hash and the answer's rows are judged against it. An answer is served `corroborated` with reason `fork` when that
 instance's validated header names, at every differing height, the block whose evidence the
-answer's rows matched there. A third instance reported this answer's block hash at every
+answer's rows matched there. An instance of a third operator reported this answer's block hash at every
 disputed height. Lasso served the whole answer. Range completeness and canonicality remain
 unverified. Each differing height is resolved on its own: where that instance names a block both
 answers' rows matched, they differ in what the proof does not authenticate, and the dispute
 stays. A contradiction anywhere, a height the proof's cap or deadline left unchecked, a
-header naming a third block, heights split between the sides or no header in time keeps the
-dispute, and the error keeps `sources_disagree`.
+header naming a third block, heights split between the sides, no header in time, or no instance
+of another known operator keeps the dispute, and the error keeps `sources_disagree`.
 
 A range that only one provider accepts can't be compared. Lasso serves it and marks it as not
 compared; ask for a smaller range to have it checked.
 
 `log_check.comparison` in client metadata says what happened: `status` is `compared` (two
-operators agreed, or, with `reason` `behind`, the shorter side was behind, with
-`not_compared_from` naming the first block it lacked), `settled` (reason `header_unread`: proof
-from an instance that answered neither side matched the served answer on every differing block
+operators agreed), `settled` (reason `header_unread`: proof
+from an instance of an operator that answered neither side matched the served answer on every differing block
 and the other side's own header was not read in time; without a reason, every difference was
-unread and the proof matched both answers at each), `corroborated` (reason `fork`: a third instance named the
+unread and the proof matched both answers at each), `corroborated` (reason `fork`: an instance of a third operator named the
 served answer's block at every differing height),
 `other_disproven` (evidence contradicted at least one block in the other answer; Lasso served
-the remaining answer, and completeness of the range is unverified) or `not_compared` with a `reason`; `peer` names the peer's provider, and
+the remaining answer, and completeness of the range is unverified) or `not_compared` with a
+`reason`, which is `behind`, with `not_compared_from` naming the first block outside the
+compared prefix, when the served answer's tail went uncompared because one provider lagged; `peer` names the peer's provider, and
 `differing_blocks` counts the blocks that differed and `proven_blocks` those where the proof
 reached a finding for either side, not only for the served one. Each such request also emits one
 `[:lasso, :rpc, :log_quorum, :outcome]` event with the chain, the `status` as `outcome` and the

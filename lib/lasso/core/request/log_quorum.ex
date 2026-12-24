@@ -278,7 +278,7 @@ defmodule Lasso.RPC.LogQuorum do
     do:
       Quorum.lane(
         state.quorum,
-        {:answer, 1, blocks, operator(channel), :unknown},
+        {:answer, 1, blocks, SiblingLast.operator(channel), :unknown},
         :winner,
         state.served_at,
         state.deadline
@@ -289,7 +289,8 @@ defmodule Lasso.RPC.LogQuorum do
 
     %{
       state
-      | quorum: Quorum.peer(quorum, {:answer, 2, blocks(peer), operator(channel), :unknown})
+      | quorum:
+          Quorum.peer(quorum, {:answer, 2, blocks(peer), SiblingLast.operator(channel), :unknown})
     }
   end
 
@@ -415,47 +416,6 @@ defmodule Lasso.RPC.LogQuorum do
   defp blocks(_unchecked), do: :unreadable
 
   defp now_us, do: System.monotonic_time(:microsecond)
-
-  @doc """
-  Who runs an upstream, inferred from a known vendor or else the endpoint's host: its last two
-  labels, erring towards "the same" so one company never passes for two. An IP stays whole and
-  a single-label host counts with its port. Separate hostnames alone don't establish separate
-  operators. Nil without a URL.
-  """
-  @spec operator(Channel.t()) :: term()
-  def operator(%Channel{} = channel) do
-    case SiblingLast.vendor_group(channel) do
-      nil -> channel |> url() |> host_operator()
-      vendor -> {:vendor, vendor}
-    end
-  end
-
-  defp url(%Channel{template_provider_config: config, transport: transport})
-       when is_map(config) do
-    if transport == :ws,
-      do: Map.get(config, :ws_url),
-      else: Map.get(config, :url) || Map.get(config, :http_url)
-  end
-
-  defp url(_channel), do: nil
-
-  defp host_operator(url) when is_binary(url) do
-    case URI.parse(url) do
-      %URI{host: host, port: port} when is_binary(host) and host != "" ->
-        host = String.downcase(host)
-
-        cond do
-          match?({:ok, _}, :inet.parse_address(String.to_charlist(host))) -> {:host, host}
-          not String.contains?(host, ".") -> {:host, host, port}
-          true -> {:host, host |> String.split(".") |> Enum.take(-2) |> Enum.join(".")}
-        end
-
-      _no_host ->
-        nil
-    end
-  end
-
-  defp host_operator(_url), do: nil
 
   # The helper takes the next candidate `Quorum.eligible?/2` admits that the lane would not
   # demote for this method and whose tracked head isn't below the range's end, through a closed
@@ -671,7 +631,7 @@ defmodule Lasso.RPC.LogQuorum do
          else: :unchecked
 
     head = with {height, _at} <- sent_head, do: height
-    facts = %{operator: operator(channel), head: head}
+    facts = %{operator: SiblingLast.operator(channel), head: head}
     if check == {:matched, :unreadable}, do: facts, else: Map.put(facts, :log_check, check)
   end
 
@@ -733,7 +693,6 @@ defmodule Lasso.RPC.LogQuorum do
   defp status({:corroborated, reason}), do: {:corroborated, reason, nil}
   defp status(:other_disproven), do: {:other_disproven, nil, nil}
   defp status({:other_disproven, from}), do: {:other_disproven, nil, from}
-  defp status({:behind, from}), do: {:compared, :behind, from}
   defp status({:unavailable, {:behind, from}}), do: {:not_compared, :behind, from}
   defp status({:unavailable, {:peer_refused, reason}}), do: {:not_compared, flat(reason), nil}
   defp status({:unavailable, reason}), do: {:not_compared, flat(reason), nil}
@@ -752,7 +711,7 @@ defmodule Lasso.RPC.LogQuorum do
   defp candidate(channel, mode \\ :observe),
     do: %{
       provider: channel.provider_id,
-      operator: operator(channel),
+      operator: SiblingLast.operator(channel),
       transport: channel.transport,
       budget: budget(channel, mode)
     }
@@ -909,7 +868,7 @@ defmodule Lasso.RPC.LogQuorum do
   defp seen(channel, result, us, bytes, ctx) do
     %{
       provider: channel && channel.provider_id,
-      operator: channel && label(operator(channel)),
+      operator: channel && label(SiblingLast.operator(channel)),
       head: side_head(ctx, channel),
       result: result,
       us: us,
@@ -947,7 +906,7 @@ defmodule Lasso.RPC.LogQuorum do
       lane &&
         %{
           provider: lane.provider_id,
-          operator: label(operator(lane)),
+          operator: label(SiblingLast.operator(lane)),
           head: side_head(ctx, lane)
         }
 

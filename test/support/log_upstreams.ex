@@ -67,6 +67,20 @@ defmodule Lasso.Test.LogUpstreams do
       logs(conn, request, logs)
     end
 
+    # Answers once the test sends `:release` to the handler it was told about.
+    defp logs(conn, request, {:gated, logs}) do
+      receive do
+        :release -> logs(conn, request, logs)
+      end
+    end
+
+    # Answers, then tells the test the answer is on its way.
+    defp logs(conn, request, {:announced, observer, name, logs}) do
+      conn = logs(conn, request, logs)
+      send(observer, {:answered, name})
+      conn
+    end
+
     # Sends the head of the reply, then never the rest.
     defp logs(conn, request, {:cut, logs}) do
       body = Jason.encode!(%{jsonrpc: "2.0", id: request["id"], result: logs})
@@ -402,6 +416,13 @@ defmodule Lasso.Test.LogUpstreams do
 
     :ok = put_chain(chain, "full")
     chain
+  end
+
+  # Ends a chain from `new_chain/0` and its upstreams before the test does.
+  def drop_chain(chain, names) do
+    for name <- names, do: Plug.Cowboy.shutdown({__MODULE__, chain, name})
+    Lasso.ProfileChainSupervisor.stop_profile_chain("public", chain)
+    ChainHelper.remove_chain("public", chain)
   end
 
   def put_chain(chain, level),

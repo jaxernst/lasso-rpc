@@ -31,11 +31,11 @@ defmodule LassoCore.Engine.Quorum do
 
   Verdicts: `:agreed`; `:settled` when every difference is `:unread` and the proof matched both
   sides on all of them; `{:settled, :header_unread}` when the proof matched one side on every
-  differing block by evidence a third instance supplied and found nothing for the other side,
-  whose own header read did not arrive in time; `{:corroborated, :fork}` when the sides name
-  different blocks and one third instance's header by number named the served side's block,
-  and not the other side's, at every differing height, its rows matching evidence of that block
-  at each, which is agreement, not proof; `:other_disproven`, or `{:other_disproven, from}` when
+  differing block by evidence an instance of a third operator supplied and found nothing for
+  the other side, whose own header read did not arrive in time; `{:corroborated, :fork}` when
+  the sides name different blocks and one instance of a third operator, by its header by
+  number, named the served side's block, and not the other side's, at every differing height,
+  its rows matching evidence of that block at each, which is agreement, not proof; `:other_disproven`, or `{:other_disproven, from}` when
   the shorter side's tail from `from` went uncompared, when the proof contradicted only the
   other side; `{:disputed, :both_disproven | :unsettled | :proof_late}`; `{:unavailable,
   reason}`; and `:none` when there is no answer to settle.
@@ -54,12 +54,15 @@ defmodule LassoCore.Engine.Quorum do
   A side whose only difference is a missing tail, from block `from` on, is behind rather than in
   dispute when its own provider lacks `from`: its own header read in the proof found no such
   block, or its tracked head, fresh when its attempt was sent, is below it. A header read showing
-  the provider has reached `from` rules lag out whatever its head says. Between two answers the
-  proof contradicted nowhere, the longer is served as `{:behind, from}` when the proof matched it
-  on `from`, and the lane's answer as `{:unavailable, {:behind, from}}` otherwise. When the
-  shorter answer is contradicted, the longer is served as `{:other_disproven, from}`. When the longer answer is contradicted and the lane is short, the lane's answer is
-  served as `{:unavailable, {:behind, from}}`; when the lane is the longer, contradicted side, the
-  peer's short answer is known incomplete and the request ends in the dispute error.
+  the provider has reached `from` rules lag out whatever its head says. The tail from `from` on
+  was never compared, so between two answers the proof contradicted nowhere the verdict is
+  `{:unavailable, {:behind, from}}`: the longer is served when the proof matched it on `from`,
+  and the lane's answer otherwise. That match chooses the answer; it does not extend the
+  comparison. When the shorter answer is contradicted, the longer is served as
+  `{:other_disproven, from}`. When the longer answer is contradicted and the lane is short, the
+  lane's answer is served as `{:unavailable, {:behind, from}}`; when the lane is the longer,
+  contradicted side, the peer's short answer is known incomplete and the request ends in the
+  dispute error.
   """
 
   alias LassoCore.LogCompare
@@ -446,15 +449,13 @@ defmodule LassoCore.Engine.Quorum do
   end
 
   # Neither answer is disproven: the longer is served when the proof matched it where the short
-  # side stops, and the lane's otherwise.
+  # side stops, and the lane's otherwise. Either way the tail from `from` on went uncompared.
   defp lag(quorum, short, from, long, chosen) do
-    at = :lists.nth(index(chosen, from), long)
+    verdict = {:unavailable, {:behind, from}}
 
-    cond do
-      at != :matched -> own(quorum, :winner, {:unavailable, {:behind, from}})
-      short == :b -> own(quorum, :winner, {:behind, from})
-      true -> served_peer(quorum, {:behind, from})
-    end
+    if short == :a and :lists.nth(index(chosen, from), long) == :matched,
+      do: served_peer(quorum, verdict),
+      else: own(quorum, :winner, verdict)
   end
 
   # The side cut short and the first block it lacks, when every difference is a block only the

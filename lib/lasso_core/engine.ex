@@ -265,11 +265,11 @@ defmodule LassoCore.Engine do
 
   # A terminal failure answers with its own error. Range advice replaces it only at the deadline.
   # Under quorum a terminal lane error ends the request at once, as it would without a peer.
-  defp record(%{quorum: %{lane: :open}} = state, id, {:failure, _, category, :terminal, _}, _),
-    do: unanswered(state, terminal_error(hold_error(state, id, category)), :winner, true)
+  defp record(%{quorum: %{lane: :open}} = state, id, {:failure, _, _, :terminal, _}, _),
+    do: unanswered(state, {:held, id, :as_is}, :winner, true)
 
-  defp record(state, id, {:failure, _, category, :terminal, _}, _now_us),
-    do: finish(state, terminal_error(hold_error(state, id, category)), :winner)
+  defp record(state, id, {:failure, _, _, :terminal, _}, _now_us),
+    do: finish(state, {:held, id, :as_is}, :winner)
 
   defp record(
          state,
@@ -475,7 +475,7 @@ defmodule LassoCore.Engine do
 
   defp hold_error(state, id, category, cap \\ nil) do
     priority = error_priority(category)
-    %{preferred_error: preferred, method_rejected: rejected} = state
+    %{preferred_error: preferred, method_rejected: rejected, last_failure: last} = state
 
     preferred =
       case preferred do
@@ -495,8 +495,20 @@ defmodule LassoCore.Engine do
       end
 
     rejected = category == :method_not_found and rejected != false
-    %{state | last_failure: {id, category}, preferred_error: preferred, method_rejected: rejected}
+
+    %{
+      state
+      | last_failure: later(last, {id, category}),
+        preferred_error: preferred,
+        method_rejected: rejected
+    }
   end
+
+  # The last failure is the one from the latest send. A compared request's peer is sent second,
+  # in the place the walk without comparison would have tried it, so its failure follows the
+  # lane's first and precedes the lane's later sends whenever each arrives.
+  defp later({held, _} = last, {id, _}) when held > id, do: last
+  defp later(_last, failure), do: failure
 
   # A profile rule can make a shared instance's error definitive for that profile
   # while the shared classification still allows fallback.
@@ -514,8 +526,6 @@ defmodule LassoCore.Engine do
   defp error_priority(:log_range_limit), do: @range_priority
 
   defp error_priority(_category), do: 0
-
-  defp terminal_error(%{last_failure: {id, _}}), do: {:held, id, :as_is}
 
   defp choose_error(_state, {:request, :caller_abandoned} = reason), do: {:local, reason}
 
@@ -572,6 +582,16 @@ defmodule LassoCore.Engine do
        do: {:held, id, :as_is}
 
   defp choose_error(state, :fallback_exhausted), do: choose_error(state, :no_candidate)
+
+  # A compared request's peer leaves the lane's walk, so the lane can run out of candidates
+  # after a failure the walk without comparison would have answered with. An observed lane
+  # keeps the walk's own reply.
+  defp choose_error(
+         %{quorum: %{settings: %{observe: false}}, sends: sends, last_failure: {id, category}},
+         :no_candidate
+       )
+       when sends > 0 and category != :method_not_found,
+       do: {:held, id, :as_is}
 
   defp choose_error(%{sends: 0, budget_retry_at_us: at}, :no_candidate) when is_integer(at),
     do: {:local, {:upstream_request_budget_exhausted, at}}
@@ -668,8 +688,7 @@ defmodule LassoCore.Engine do
 
   defp peer_error(state, id, {:failure, _, category, _, evidence}) do
     cap = if category == :log_range_limit, do: Map.get(evidence, :range_cap)
-    %{preferred_error: preferred} = hold_error(state, id, category, cap)
-    state = %{state | preferred_error: preferred}
+    state = hold_error(state, id, category, cap)
 
     case state do
       %{quorum: %{lane: {:failed, %{terminal: false, ending: ending} = failed}} = quorum}

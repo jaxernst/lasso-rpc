@@ -45,7 +45,7 @@ defmodule Lasso.RPC.LogEvidence do
   alias Lasso.RPC.RoutingEvidence.Workload
   alias Lasso.RPC.RoutingPlan
   alias Lasso.RPC.Selection
-  alias Lasso.RPC.Selection.CandidateCursor
+  alias Lasso.RPC.Selection.{CandidateCursor, SiblingLast}
   alias LassoCore.LogEvidence
 
   @table :lasso_log_evidence
@@ -246,16 +246,16 @@ defmodule Lasso.RPC.LogEvidence do
   Each side's verdict on the named blocks of two wide `eth_getLogs` answers to `criteria`, in
   the blocks' order, read by `deadline_us` (monotonic microseconds). A block is fetched by the
   hash a side's rows all name, or by number for a fork or when no side names one hash, through
-  the same fetch, cache and route order as a covered answer; a fetch this starts reads both
-  sides' own upstreams last. A side the evidence's block leaves out is `:contradicted` only on its own upstream's
-  header, unless a header from a third upstream names another hash in time. `facts.own_source` names,
-  per side, the blocks whose evidence came from that side's own upstream, `facts.third_source`
-  the blocks whose evidence came from an upstream that answered neither side, `facts.missing` the
-  blocks that side's own upstream answered with no block, so has not reached, and
-  `facts.reached` those it answered with a header, `facts.forked` among them those whose header
-  named another block. A failed read is in none. A by-number block
-  whose evidence came from a liar's sibling can leave that liar `:matched` when the other
-  side's header fails; that changes the label of a settled answer, never the answer served.
+  the same fetch, cache and route order as a covered answer; a fetch this starts reads every
+  upstream of either side's operator last. Independence is by operator: an upstream counts as
+  a third only when its operator is known and is neither side's. A side the evidence's block
+  leaves out is `:contradicted` only on its own upstream's header, unless a header from a third
+  upstream names another hash in time. `facts.own_source` names, per side, the blocks whose
+  evidence came from an upstream of that side's operator, `facts.third_source` the blocks whose
+  evidence came from a third upstream, `facts.missing` the blocks that side's own upstream
+  answered with no block, so has not reached, and `facts.reached` those it answered with a
+  header, `facts.forked` among them those whose header named another block. A failed read is in
+  none, and evidence from an upstream whose operator is unknown is in neither source list.
   Without `verify_logs: full` every block is `:unproven` and nothing is read.
   """
   @spec prove(
@@ -281,12 +281,12 @@ defmodule Lasso.RPC.LogEvidence do
     numbers = for {number, _kind} <- blocks, do: number
     rows = block_rows(sides, numbers, deadline_us)
     selectors = Map.new(blocks, fn {number, kind} -> {number, selector(number, kind, rows)} end)
-    owners = %{lane: lane.instance_id, peer: peer.instance_id}
+    owners = %{lane: lane, peer: peer}
     candidates = {lane, evidence_routes(ctx, [])}
     scope = {ctx.chain_id, lane.profile}
     selected = Enum.uniq(Map.values(selectors))
     slots = {:proof, deadline_us}
-    plan = begin(scope, selected, criteria, candidates, share(ctx), Map.values(owners), slots)
+    plan = begin(scope, selected, criteria, candidates, share(ctx), [lane, peer], slots)
 
     plan =
       try do
@@ -296,20 +296,19 @@ defmodule Lasso.RPC.LogEvidence do
       end
 
     verdicts =
-      Map.new(owners, fn {side, _instance} ->
+      Map.new(owners, fn {side, _channel} ->
         {side, for(n <- numbers, do: {n, block_verdict(plan, selectors[n], rows[side], n)})}
       end)
 
+    operators = source_operators(plan, [lane, peer], numbers, deadline_us)
+    source_of = fn n -> Map.get(operators, plan.sources[selectors[n]], :unattributed) end
+
     own =
-      Map.new(owners, fn {side, instance} ->
-        {side, for(n <- numbers, plan.sources[selectors[n]] == instance, do: n)}
+      Map.new(owners, fn {side, channel} ->
+        {side, for(n <- numbers, source_of.(n) == SiblingLast.operator(channel), do: n)}
       end)
 
-    third_source =
-      for n <- numbers,
-          source = plan.sources[selectors[n]],
-          source != nil and source not in Map.values(owners),
-          do: n
+    third_source = for n <- numbers, independent?(source_of.(n), [lane, peer]), do: n
 
     {confirmed, reads} = confirm_sides(plan, {sides, rows}, verdicts, selectors, deadline_us)
     bound = Map.new(verdicts, fn {side, by} -> {side, bound(plan, selectors, rows[side], by)} end)
@@ -465,13 +464,13 @@ defmodule Lasso.RPC.LogEvidence do
         do: {n, hash}
   end
 
-  # Sides naming different blocks are told apart by one instance that answered neither: its
-  # headers by number for every differing block, read at once, each holding one of the node's
-  # fetch slots. An instance that does not return all of them in time gives way to the next,
-  # which is asked for all of them again, while the proof's deadline allows. Where a side has
-  # no evidence of the block that instance names, such as a block in which only the other side
-  # has rows, that block's evidence is fetched by hash and the side's rows judged against it.
-  # Per side, the blocks bound to evidence and those where the headers named the bound block.
+  # Sides naming different blocks are told apart by one instance of an operator that answered
+  # neither: its headers by number for every differing block, read at once, each holding one of
+  # the node's fetch slots. An instance that does not return all of them in time gives way to the
+  # next, which is asked for all of them again, while the proof's deadline allows. Where a side
+  # has no evidence of the block that instance names, such as a block in which only the other side
+  # has rows, that block's evidence is fetched by hash and the side's rows judged against it. Per
+  # side, the blocks bound to evidence and those where the headers named the bound block.
   defp corroborate(plan, {sides, rows}, bound, {confirmed, reads}, numbers, until_us) do
     fork? =
       reads.forked.lane != [] or reads.forked.peer != [] or
@@ -487,17 +486,17 @@ defmodule Lasso.RPC.LogEvidence do
 
     {lane, _raw} = sides.lane
     {peer, _raw} = sides.peer
-    excluded = [lane.instance_id, peer.instance_id]
 
     named =
       if candidate?,
         do:
           plan
-          |> third_routes({:number, Enum.max(numbers)}, excluded, lane, until_us)
+          |> third_routes({:number, Enum.max(numbers)}, [lane, peer], lane, until_us)
           |> named_by_one(plan, numbers, until_us),
         else: %{}
 
-    bound = if named == %{}, do: bound, else: bind(plan, rows, bound, {named, excluded}, until_us)
+    bound =
+      if named == %{}, do: bound, else: bind(plan, rows, bound, {named, [lane, peer]}, until_us)
 
     third =
       Map.new(bound, fn {side, hashes} ->
@@ -601,9 +600,13 @@ defmodule Lasso.RPC.LogEvidence do
   defp third_route(plan, {sides, rows}, {side, n, selector}, hash, until_us) do
     {channel, _raw} = sides[side]
     namers = for {other, {c, _raw}} <- sides, named_in(rows[other], n) == hash, do: c.instance_id
-    excluded = [channel.instance_id, Map.get(plan.sources, selector) | namers]
+    excluded = [Map.get(plan.sources, selector) | namers]
+    answered = for {_side, {c, _raw}} <- sides, do: c
 
-    with %Channel{} = route <- route_except(plan, {:number, n}, excluded, channel, until_us),
+    with %Channel{} = route <-
+           plan
+           |> third_routes({:number, n}, answered, channel, until_us)
+           |> Enum.find(&(&1.instance_id not in excluded)),
          false <- LogEvidence.failed_since?(failed_at({plan.scope, route.instance_id}), now_us()) do
       route
     else
@@ -902,10 +905,13 @@ defmodule Lasso.RPC.LogEvidence do
 
     until_us = now_us() + @wait_ms * 1_000
     routes = in_order(scope, routes(channel, rest, scope, selector, until_us), channel)
-    # Instances in `last` are read after every other route, in that order.
+    # Routes of the operators of the channels in `last` are read after every other route.
     routes =
-      Enum.reject(routes, &(&1.instance_id in last)) ++
-        for(id <- last, r <- routes, r.instance_id == id, do: r)
+      if last == [],
+        do: routes,
+        else:
+          Enum.filter(routes, &independent?(&1, last)) ++
+            Enum.reject(routes, &independent?(&1, last))
 
     routes = if only, do: Enum.filter(routes, &(&1.instance_id == only)), else: routes
 
@@ -1439,13 +1445,38 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   defp route_except(plan, selector, excluded, answering, until_us),
-    do: plan |> third_routes(selector, excluded, answering, until_us) |> List.first()
+    do: plan |> other_routes(selector, excluded, answering, until_us) |> List.first()
 
   # Usable routes outside `excluded`, in `in_order/3`'s order.
-  defp third_routes(plan, selector, excluded, answering, until_us) do
+  defp other_routes(plan, selector, excluded, answering, until_us) do
     {first, rest} = plan.candidates
     routes = routes(first, rest, plan.scope, selector, until_us)
     in_order(plan.scope, Enum.reject(routes, &(&1.instance_id in excluded)), answering)
+  end
+
+  # Usable routes of known operators other than those of the `answered` channels.
+  defp third_routes(plan, selector, answered, answering, until_us) do
+    plan
+    |> other_routes(selector, [], answering, until_us)
+    |> Enum.filter(&independent?(&1, answered))
+  end
+
+  # The operator of each instance the evidence may have come from: the answering channels and
+  # the routes the proof reads from. Evidence a cache holds from an instance outside them is
+  # unattributed.
+  defp source_operators(plan, answered, numbers, until_us) do
+    routes = other_routes(plan, {:number, Enum.max(numbers)}, [], hd(answered), until_us)
+    Map.new(answered ++ routes, &{&1.instance_id, SiblingLast.operator(&1)})
+  end
+
+  # Whether a route, or an operator, is independent of the `answered` channels: of a known
+  # operator that none of them has.
+  defp independent?(%Channel{} = route, answered),
+    do: independent?(SiblingLast.operator(route), answered)
+
+  defp independent?(operator, answered) do
+    operator not in [nil, :unattributed] and
+      not Enum.any?(answered, &(SiblingLast.operator(&1) == operator))
   end
 
   # One header read within the answer's remaining wait; one still out then finishes on its own.

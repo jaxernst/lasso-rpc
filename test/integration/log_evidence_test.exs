@@ -2341,7 +2341,12 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
   describe "the named blocks of two wide answers" do
     # In each case a's rows name a block that b, answering honestly from another fork, left out,
-    # and c alone serves that block's receipts.
+    # and c alone serves that block's receipts. Each upstream is its own operator, since a proof
+    # takes no evidence from another endpoint of an answering operator.
+    setup do
+      Process.put(:upstream_host, "localhost")
+      :ok
+    end
 
     test "a side whose own header names another block leaves both sides unproven there", %{
       chain: chain
@@ -2858,7 +2863,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
                    id: name,
                    name: name,
                    priority: priority,
-                   url: "http://127.0.0.1:#{:ranch.get_port(ref)}"
+                   url:
+                     "http://#{Process.get(:upstream_host, "127.0.0.1")}:#{:ranch.get_port(ref)}"
                  }),
                  validate: false
                )

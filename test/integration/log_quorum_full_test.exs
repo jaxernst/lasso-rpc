@@ -349,6 +349,130 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     end
   end
 
+  # "localhost" is one operator per port; "127.0.0.1" is one operator for every port.
+  describe "a side whose operator has a second endpoint" do
+    setup do
+      block = block()
+      empty = moved(block, %{"logsBloom" => "0x" <> String.duplicate("00", 256)})
+
+      %{
+        canonical: block,
+        side: moved(block, %{"extraData" => "0x01"}),
+        empty: empty,
+        fake: moved(block, %{"extraData" => "0x01"})
+      }
+    end
+
+    test "never lets the peer's sibling corroborate the peer's fork",
+         %{chain: chain, canonical: canonical, side: side} = context do
+      add_upstreams(
+        chain,
+        [
+          {"a", rows_of(canonical), fixture(canonical)},
+          {"b", rows_of(side), fixture(side)},
+          {"b2", rows_of(side), fixture(side)}
+        ],
+        same_host(["b", "b2"])
+      )
+
+      assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} =
+               meta(chain, block_filter())
+
+      assert_released(context)
+    end
+
+    test "serves the lane when an instance of another operator names its block",
+         %{chain: chain, canonical: canonical, side: side} = context do
+      add_upstreams(
+        chain,
+        [
+          {"a", rows_of(canonical), fixture(canonical)},
+          {"b", rows_of(side), fixture(side)},
+          {"b2", rows_of(side), fixture(side)},
+          {"c", rows_of(canonical), fixture(canonical)}
+        ],
+        same_host(["b", "b2"])
+      )
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain, block_filter())
+      assert result == rows_of(canonical)
+      assert %{"status" => "corroborated", "peer" => "b"} = meta["log_check"]["comparison"]
+      assert_released(context)
+    end
+
+    test "never lets the lane's sibling corroborate the lane's fork",
+         %{chain: chain, canonical: canonical, side: side} = context do
+      add_upstreams(
+        chain,
+        [
+          {"a", rows_of(side), fixture(side)},
+          {"a2", rows_of(side), fixture(side)},
+          {"b", rows_of(canonical), fixture(canonical)}
+        ],
+        same_host(["a", "a2"])
+      )
+
+      assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} =
+               meta(chain, block_filter())
+
+      assert_released(context)
+    end
+
+    test "with distinct operators lets the third corroborate",
+         %{chain: chain, canonical: canonical, side: side} = context do
+      add_upstreams(chain, [
+        {"a", rows_of(canonical), fixture(canonical)},
+        {"b", rows_of(side), fixture(side)},
+        {"b2", rows_of(canonical), fixture(canonical)}
+      ])
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain, block_filter())
+      assert result == rows_of(canonical)
+      assert %{"status" => "corroborated"} = meta["log_check"]["comparison"]
+      assert_released(context)
+    end
+
+    for {name, fourth?} <- [{"alone", false}, {"beside an honest fourth", true}] do
+      test "never settles the peer's fabricated rows on its sibling's evidence, #{name}",
+           %{chain: chain, empty: empty, fake: fake} = context do
+        late = Map.put(fixture(empty), :evidence_ms, 2_000)
+
+        upstreams = [
+          {"a", [], late},
+          {"b", rows_of(fake), fixture(fake)},
+          {"b2", rows_of(fake), fixture(fake)}
+        ]
+
+        upstreams =
+          if unquote(fourth?), do: upstreams ++ [{"c", [], fixture(empty)}], else: upstreams
+
+        add_upstreams(chain, upstreams, same_host(["b", "b2"]))
+
+        reply = meta(chain, block_filter())
+        refute reply["result"] == rows_of(fake)
+        refute match?(%{"status" => "settled"}, reply["lasso_meta"]["log_check"]["comparison"])
+        Process.sleep(2_500)
+        assert_released(context, :any)
+      end
+    end
+
+    test "with a third of another operator never serves fabricated rows",
+         %{chain: chain, empty: empty, fake: fake} = context do
+      late = Map.put(fixture(empty), :evidence_ms, 2_000)
+
+      add_upstreams(chain, [
+        {"a", [], late},
+        {"b", rows_of(fake), fixture(fake)},
+        {"c", [], fixture(empty)}
+      ])
+
+      reply = meta(chain, block_filter())
+      refute reply["result"] == rows_of(fake)
+      Process.sleep(2_500)
+      assert_released(context, :any)
+    end
+  end
+
   # A side whose only difference is a missing tail is behind, not in dispute, when its own
   # provider lacks the first missing block.
   # A side matched on every differing block by a third instance's evidence is served when the
@@ -421,13 +545,16 @@ defmodule Lasso.Integration.LogQuorumFullTest do
          %{chain: chain} = context do
       quiet = %{background_observations: false}
       short = rows([@from, @from + 4])
-      add_upstreams(chain, [{"a", {:slow, 400, short}, quiet}, {"b", rows(), quiet}])
+      peer = {:announced, self(), "b", rows()}
+      add_upstreams(chain, [{"a", {:gated, short}, quiet}, {"b", peer, quiet}])
       put_heights(chain, [{"a", @to - 1}, {"b", @to + 5}])
 
       path = "/rpc/priority/#{chain}?include_meta=body"
       reply = Task.async(fn -> request(chain, filter(), 5_000, path) end)
-      assert_receive {:upstream, "a", _handler}, 2_000
+      assert_receive {:upstream, "a", lane}, 2_000
       put_heights(chain, [{"a", @to + 1}])
+      assert_receive {:answered, "b"}, 2_000
+      send(lane, :release)
 
       {:ok, response} = Task.await(reply)
       assert %{"result" => result, "lasso_meta" => meta} = Jason.decode!(response.body)
@@ -506,7 +633,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert result == block["logs"]
       assert meta["selected_provider"]["id"] == "b"
 
-      assert %{"status" => "compared", "reason" => "behind", "not_compared_from" => ^number} =
+      assert %{"status" => "not_compared", "reason" => "behind", "not_compared_from" => ^number} =
                meta["log_check"]["comparison"]
 
       assert_released(context)
@@ -570,7 +697,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert %{"result" => result, "lasso_meta" => meta} = meta(chain, block_filter())
       assert result == block["logs"]
 
-      assert %{"status" => "compared", "reason" => "behind", "not_compared_from" => ^number} =
+      assert %{"status" => "not_compared", "reason" => "behind", "not_compared_from" => ^number} =
                meta["log_check"]["comparison"]
 
       assert_released(context)
@@ -826,42 +953,26 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert_released(context)
     end
 
-    for {name, refusals} <- [
-          {"result caps first", [:size, :cap, :range]},
-          {"a block range limit first", [:range, :cap, :size]},
-          {"a declared limit and two result caps", [:declared, :size, :cap]}
-        ] do
-      test "and every provider refusing the width return the range error, #{name}",
-           %{chain: chain} = context do
-        quiet = %{background_observations: false}
+    # Two differences are documented. Without a comparison a terminal error ends the walk, while
+    # a peer's only ranks. A walk with the check off that skips its last candidate on a declared
+    # limit answers the generic exhaustion error, where the compared request answers with the
+    # failure it holds.
+    @tag timeout: 600_000
+    test "and every provider refusing return the error the check off returns, in every order" do
+      kinds = [:size, :cap, :range, :declared, :invalid, :s500, :s429]
 
-        refusals =
-          for {refusal, name} <- Enum.zip(unquote(refusals), ["a", "b", "c"]) do
-            case refusal do
-              :declared ->
-                {name, rows(), Map.put(quiet, :capabilities, %{limits: %{max_block_range: 5}})}
+      undocumented =
+        for x <- kinds, y <- kinds, z <- kinds, order = [x, y, z], reduce: [] do
+          acc ->
+            full = refused(order, "full")
+            off = refused(order, "off")
 
-              :size ->
-                {name,
-                 {:error, -32_602,
-                  "Log response size exceeded. You can make eth_getLogs requests with up to a 2K block range and no limit on the response size, or you can request any block range with a cap of 10K logs in the response."},
-                 quiet}
+            if full == off or documented?(order, full, off),
+              do: acc,
+              else: [{order, full, off} | acc]
+        end
 
-              :cap ->
-                {name, logs(:range_refused), quiet}
-
-              :range ->
-                {name, {:error, -32_000, "exceed maximum block range: 5000"}, quiet}
-            end
-          end
-
-        add_upstreams(chain, refusals)
-
-        assert %{"error" => %{"code" => -32_005, "data" => %{"reason" => "log_range_too_large"}}} =
-                 meta(chain)
-
-        assert_released(context)
-      end
+      assert undocumented == []
     end
 
     test "and the peer both failing return an upstream error, never a dispute",
@@ -967,6 +1078,68 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert_released(context)
     end
   end
+
+  defp refused(order, level) do
+    chain = new_chain()
+    :ok = put_chain(chain, level)
+    add_upstreams(chain, Enum.zip_with(order, ["a", "b", "c"], &refusal/2))
+    {:ok, response} = request(chain, filter(), 8_000)
+    _ = calls()
+    drop_chain(chain, ["a", "b", "c"])
+
+    case Jason.decode!(response.body) do
+      %{"error" => error} -> Map.take(error, ["code", "message", "data"])
+      body -> {:result, body["result"]}
+    end
+  end
+
+  defp refusal(kind, name) do
+    quiet = %{background_observations: false}
+
+    case kind do
+      :declared ->
+        {name, rows(), Map.put(quiet, :capabilities, %{limits: %{max_block_range: 5}})}
+
+      :size ->
+        {name,
+         {:error, -32_602,
+          "Log response size exceeded. You can make eth_getLogs requests with up to a 2K block range and no limit on the response size, or you can request any block range with a cap of 10K logs in the response."},
+         quiet}
+
+      :cap ->
+        {name, logs(:range_refused), quiet}
+
+      :range ->
+        {name, {:error, -32_000, "exceed maximum block range: 5000"}, quiet}
+
+      :invalid ->
+        {name, logs(:invalid_params), quiet}
+
+      :s500 ->
+        {name, :server_error, quiet}
+
+      :s429 ->
+        {name, :rate_limited, quiet}
+    end
+  end
+
+  # A peer's terminal error only ranks, so a range error elsewhere wins over its invalid params.
+  defp documented?(order, full, off) when is_map(full) and is_map(off) do
+    peer_invalid? =
+      :invalid in order and range_error?(full) and off["message"] == "invalid params"
+
+    walk_exhausted? =
+      off["data"]["reason"] == "upstream_attempts_exhausted" and
+        full["data"]["reason"] != "upstream_attempts_exhausted"
+
+    peer_invalid? or walk_exhausted?
+  end
+
+  defp documented?(_order, _full, _off), do: false
+
+  defp range_error?(error), do: is_map(error) and error["data"]["reason"] == "log_range_too_large"
+
+  defp same_host(names), do: &if(&1 in names, do: "127.0.0.1", else: "localhost")
 
   # The reply, after checking that the operator event counted the comparison its metadata names.
   defp meta(chain, filter \\ filter()) do
