@@ -1334,7 +1334,9 @@ limits never open a circuit, and they leave the success score alone. The rules a
 rest keeps, and the faults they rule out, are in [Rests](RESTS.md). A refused
 transport rests for the wait the reply states, up to 10 minutes, else for 250 ms. Each refusal after
 that rest ends, with no answer in between, rests for the longer of its stated wait and
-a doubling rest of 500 ms, then 1 s, 2 s and so on up to 10 minutes. The stated wait
+a doubling rest of 500 ms, then 1 s, 2 s and so on up to 10 minutes. A refusal to a
+request that was already out when the newest refusal arrived rests at the current step and
+does not double, so one burst counts once. The stated wait
 comes from a body field or the message whatever the HTTP status, and from a
 `Retry-After` header at 402 or 429, or at 401, 403, 502, 503 or 504 when the body is
 already a refusal. Any other server error keeps counting against the circuit, `Retry-After` or
@@ -1344,21 +1346,22 @@ credits are spent, rests it for an hour when it states no wait, even if it also 
 plan tier. A per-second or per-minute capacity refusal other than HTTP 402, or a quota
 refusal with no clear sign that the plan is spent, uses the ordinary rest schedule. A
 limit on one request's size, range or result count alone leaves the route available.
-A refusal during a rest can extend its expiry, including when a spent plan calls for an
-hour. It does not advance the doubling schedule. A successful routed request on the
-same instance and transport, including a head check, clears the rest and resets the
-schedule if the request started at or after the time the rest began or was last
-extended. The start is reckoned as the time the answer arrived less the attempt's
-latency, so a slow answer sent just before a refusal can end that rest early, and the
-provider is then refused once more. A chain identity probe's refusal, HTTP 402
+A refusal during a rest can extend it, including when a spent plan calls for an
+hour. It does not advance the doubling schedule. An answer on the same instance and
+transport, to a client read or a head check, ends the rest and resets the schedule if its
+request started after the newest refusal arrived. The start is taken before the request
+checks whether its provider rests: when a client read arrives, and for a head check just
+before its schedule looks for a rest. So an answer already in flight when a refusal lands
+never ends that rest, and neither does a later attempt of a request that began before it. A chain identity probe's refusal, HTTP 402
 included, rests the provider by the same rule, also while the instance's circuit breaker is
-restarting or not yet started. A rest recorded under a breaker that has since restarted
-plays no part in the new breaker's rests. While it rests, the provider ranks after every
-provider that is not resting, and it still serves when no other route remains. The
-rest covers that transport of that instance only, so the provider's other transport and its other chains keep serving.
-When two profiles share a provider, one profile can keep ranking it last for up to an
-hour after the other has seen it recover, though it still serves when nothing else can
-answer. Scheduled HTTP head checks and probes requested after a timeout skip a resting
+restarting or not yet started, and a probe's answer ends nothing. A rest carries no breaker
+epoch: a breaker restart or a socket reconnect leaves it as it was, and removing the
+instance deletes it. `LassoCore.Rest.next/4` decides each change, and
+`InstanceState.rest/4` keeps the result in one row per instance and transport on each
+node, which every profile, route, head check, probe schedule and dashboard reads. While it
+rests, the provider ranks after every provider that is not resting, and it still serves
+when no other route remains. The rest covers that transport of that instance only, so the
+provider's other transport and its other chains keep serving. Scheduled HTTP head checks and probes requested after a timeout skip a resting
 HTTP route. Periodic chain-identity probes can still run during the rest. A refusal the
 probe reads as capacity (HTTP 402, 403 or 429, a rate-limit JSON-RPC error code, or a
 5xx whose body says rate limit or too many requests) makes those probes back off for at least 30 seconds. A

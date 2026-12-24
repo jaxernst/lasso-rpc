@@ -232,14 +232,17 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   @doc """
   Starts a poll unless one is in flight. When `answer_to` names a round, the
   outcome is sent to it as `{:round_answer, ref, instance_id, interval_ms, result}`.
+  `started_at_us` is the monotonic microsecond the poll began, its send time for rests.
   """
-  @spec poll(t(), {pid(), reference()} | nil) :: {:polling | :busy, t()}
-  def poll(state, answer_to \\ nil)
+  @spec poll(t(), {pid(), reference()} | nil, integer()) :: {:polling | :busy, t()}
+  def poll(state, answer_to \\ nil, started_at_us \\ System.monotonic_time(:microsecond))
 
-  def poll(%__MODULE__{poll_owner_pid: owner_pid} = state, _answer_to) when is_pid(owner_pid),
-    do: {:busy, state}
+  def poll(%__MODULE__{poll_owner_pid: owner_pid} = state, _answer_to, _started_at_us)
+      when is_pid(owner_pid),
+      do: {:busy, state}
 
-  def poll(%__MODULE__{} = state, answer_to), do: {:polling, start_poll_owner(state, answer_to)}
+  def poll(%__MODULE__{} = state, answer_to, started_at_us),
+    do: {:polling, start_poll_owner(state, answer_to, started_at_us)}
 
   @spec set_poll_interval(t(), pos_integer()) :: t()
   def set_poll_interval(%__MODULE__{} = state, interval_ms)
@@ -248,10 +251,10 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
 
   ## Private Functions
 
-  defp start_poll_owner(state, answer_to) do
+  defp start_poll_owner(state, answer_to, started_at_us) do
     state = %{state | last_poll_started_ms: System.system_time(:millisecond)}
 
-    case build_poll_plan(state, state.parent, answer_to) do
+    case build_poll_plan(state, state.parent, answer_to, started_at_us) do
       {:ok, plan} ->
         parent = state.parent
         instance_id = state.instance_id
@@ -287,8 +290,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
     kind, reason -> {:error, {kind, reason}}
   end
 
-  defp build_poll_plan(state, caller_pid, answer_to) do
-    started_at_us = System.monotonic_time(:microsecond)
+  defp build_poll_plan(state, caller_pid, answer_to, started_at_us) do
     started_at_ms = System.system_time(:millisecond)
 
     with {:ok, profile, provider_id} <-
@@ -556,7 +558,8 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
         failover_on_override: false,
         timeout_ms: timeout_ms,
         request_origin: :system,
-        request_id: "block-sync:#{plan.instance_id}:#{plan.started_at_us}"
+        request_id: "block-sync:#{plan.instance_id}:#{plan.started_at_us}",
+        plug_start_time: plan.started_at_us
       }
 
       case RequestPipeline.execute_owned(scope, plan.chain_id, "eth_blockNumber", [], opts) do
