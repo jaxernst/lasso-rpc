@@ -181,7 +181,12 @@ defmodule Lasso.RefusalRestTest do
   # The same plans over WebSocket: one socket per name and chain, JSON-RPC bodies only.
   defmodule WsUpstream do
     def init(req, state) do
-      state = Map.merge(state, %{name: :cowboy_req.binding(:name, req), chain: :cowboy_req.binding(:chain, req)})
+      state =
+        Map.merge(state, %{
+          name: :cowboy_req.binding(:name, req),
+          chain: :cowboy_req.binding(:chain, req)
+        })
+
       {:cowboy_websocket, req, state}
     end
 
@@ -190,9 +195,14 @@ defmodule Lasso.RefusalRestTest do
 
       reply =
         case request["method"] do
-          "eth_chainId" -> %{result: "0x" <> Integer.to_string(String.to_integer(state.chain), 16)}
-          "eth_getBalance" -> balance(state)
-          _other -> %{result: "0x100"}
+          "eth_chainId" ->
+            %{result: "0x" <> Integer.to_string(String.to_integer(state.chain), 16)}
+
+          "eth_getBalance" ->
+            balance(state)
+
+          _other ->
+            %{result: "0x100"}
         end
 
       frame = Map.merge(reply, %{jsonrpc: "2.0", id: request["id"]})
@@ -203,17 +213,35 @@ defmodule Lasso.RefusalRestTest do
     def websocket_info(_message, state), do: {:ok, state}
 
     def spent(seconds),
-      do: %{code: -32_005, message: "Monthly request quota exceeded", data: %{retry_after: seconds}}
+      do: %{
+        code: -32_005,
+        message: "Monthly request quota exceeded",
+        data: %{retry_after: seconds}
+      }
 
     defp balance(state) do
-      send(state.observer, {:called, state.name, state.chain, System.monotonic_time(:millisecond)})
+      send(
+        state.observer,
+        {:called, state.name, state.chain, System.monotonic_time(:millisecond)}
+      )
 
       case Agent.get(state.modes, &Map.get(&1, state.name, :ok)) do
-        :ok -> %{result: %{"first" => "0x1", "second" => "0x2"}[state.name]}
-        :busy -> %{error: %{code: -32_005, message: "Too many requests"}}
-        {:body_wait, seconds} -> %{error: %{code: -32_005, message: "Too many requests", data: %{retry_after: seconds}}}
-        :spent -> %{error: %{code: -32_005, message: "Monthly request quota exceeded. Upgrade your plan."}}
-        {:spent_saying, seconds} -> %{error: spent(seconds)}
+        :ok ->
+          %{result: %{"first" => "0x1", "second" => "0x2"}[state.name]}
+
+        :busy ->
+          %{error: %{code: -32_005, message: "Too many requests"}}
+
+        {:body_wait, seconds} ->
+          %{error: %{code: -32_005, message: "Too many requests", data: %{retry_after: seconds}}}
+
+        :spent ->
+          %{
+            error: %{code: -32_005, message: "Monthly request quota exceeded. Upgrade your plan."}
+          }
+
+        {:spent_saying, seconds} ->
+          %{error: spent(seconds)}
       end
     end
   end
