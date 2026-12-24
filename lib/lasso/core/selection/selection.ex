@@ -344,7 +344,6 @@ defmodule Lasso.RPC.Selection do
         protocol: pool_protocol,
         exclude: Keyword.get(opts, :exclude, []),
         include_half_open: Keyword.get(opts, :include_half_open, true),
-        exclude_rate_limited: Keyword.get(opts, :exclude_rate_limited, false),
         requires_subscribe_new_heads: Keyword.get(opts, :requires_subscribe_new_heads, false),
         workload_key: workload_key
       )

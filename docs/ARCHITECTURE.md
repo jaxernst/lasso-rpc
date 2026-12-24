@@ -390,9 +390,7 @@ so publication depends on local worker startup.
 - Dispatches events to consumers via `InstanceSubscriptionRegistry` (duplicate-key Registry),
   addressing each event to every attached instance
 - Detects stale `newHeads` at the shortest `new_heads_timeout_ms` among the profiles attached
-  through its instances, read from the socket's fleet row. The first head is due within that
-  timeout. While the socket is marked recently quiet, the first-head timeout is the greater of
-  that timeout and 30 seconds
+  through its instances, read from the socket's fleet row
 
 **UpstreamSubscriptionPool** (`Lasso.Core.Streaming.UpstreamSubscriptionPool`)
 
@@ -1055,45 +1053,7 @@ On provider failure mid-stream:
 4. Injects backfilled events into stream
 5. Subscribes to new provider
 
-Clients receive continuous event stream without gaps.
-
-### Quiet and Lagging newHeads Feeds
-
-A connected provider can stop sending heads, or keep sending old ones. `new_heads_timeout_ms`
-sets the silence threshold and, with a known block time, the lag threshold for starting a check.
-`Lasso.Core.Streaming.HeadFeed` looks for a better provider beside the stream, which keeps its
-own provider unless one is found:
-
-- **Quiet for the timeout.** The stream resubscribes on its provider at once and replays what it
-  missed over HTTP. Beside it, Lasso asks the other WebSocket providers for `eth_blockNumber` in
-  parallel, for at most 2 seconds. If the feed has sent a head and at least one provider answers,
-  Lasso tries only eligible providers reporting a greater height. If none reports one, the check
-  ends. If nobody answers or the feed has never sent a head, every eligible provider is a
-  candidate.
-- **Behind by the timeout's worth of blocks.** The head round's lag starts the same check, at
-  most every 30 seconds. Only providers at least that far ahead are tried. This needs two
-  providers with background observation, and a block time from the profile or from Lasso.
-
-Lasso tries candidates in order until one qualifies. The order is priority, after moving recently
-quiet providers and those too far ahead to replay to the end. After acquiring each candidate's
-subscription, it waits up to the timeout for the first head. The stream moves when all of these
-hold:
-
-- That head is ahead, and isn't the timeout behind the last block the stream delivered.
-- One HTTP provider serves the first and last blocks of the remaining gap. Lasso multiplies the
-  last block's successful read time by the number of blocks and proceeds if the estimate is at
-  most 15 seconds. Replay uses that provider.
-- The gap leaves a tenth of the replay allowance free.
-- For a quiet feed, its last reported height still equals the height recorded when the check
-  began.
-
-A move doesn't count the old provider as failed, so it can take the stream back.
-
-Providers with an open circuit, resting for a rate limit or found on another chain are neither
-asked nor tried. A provider whose feed went quiet in the last five minutes is tried after the
-others until it sends a head, both here and when a dropped stream picks its next provider. A
-subscription pinned to one provider stays on it, and a stream doesn't return to its earlier
-provider when that one recovers. `logs` subscriptions have no quiet check.
+Replay fills gaps where it can; see the `logs` limits in [CONFIGURATION.md](CONFIGURATION.md#websocket).
 
 ---
 

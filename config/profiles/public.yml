@@ -311,6 +311,8 @@ chains:
         name: "PublicNode Robinhood"
         priority: 4
         url: "https://robinhood-rpc.publicnode.com"
+        ws_url: "wss://robinhood-rpc.publicnode.com"
+        subscribe_new_heads: true
         capabilities:
           limits:
             history_from: {age: 128}
@@ -472,6 +474,8 @@ chains:
         name: "PublicNode Optimism"
         priority: 2
         url: "https://optimism-rpc.publicnode.com"
+        ws_url: "wss://optimism-rpc.publicnode.com"
+        subscribe_new_heads: true
         capabilities:
           unsupported_categories: [debug, trace, txpool]
           limits:
@@ -485,6 +489,10 @@ chains:
         capabilities:
           limits:
             max_block_range: 9000
+            # Blocks, receipts, balances, calls and storage start at the Bedrock upgrade.
+            history_from:
+              blocks: {block: 105235063}
+              state: {block: 105235063}
 
       - id: "optimism_sentio"
         name: "Sentio Optimism"
@@ -495,6 +503,9 @@ chains:
           unsupported_methods: ["eth_sendRawTransaction"]
           limits:
             max_block_range: 99
+            # Log history starts at the Bedrock upgrade.
+            history_from:
+              logs: {block: 105235063}
 
       - id: "optimism_drpc"
         name: "dRPC Optimism"
@@ -572,6 +583,8 @@ chains:
         name: "PublicNode Unichain"
         priority: 2
         url: "https://unichain-rpc.publicnode.com"
+        ws_url: "wss://unichain-rpc.publicnode.com"
+        subscribe_new_heads: true
         capabilities:
           unsupported_categories: [debug, trace, txpool]
           limits:
