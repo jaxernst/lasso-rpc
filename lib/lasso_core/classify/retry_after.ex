@@ -38,7 +38,7 @@ defmodule LassoCore.Classify.RetryAfter do
   def refusal_rest(0, status, message), do: refusal_rest(nil, status, message)
 
   def refusal_rest(stated, status, message) do
-    if stated || not (Classify.quota_exhausted?(status) or Classify.quota_exhausted?(message)),
+    if stated || not (Classify.plan_spent?(status) or Classify.plan_spent?(message)),
       do: stated,
       else: @spent_rest_ms
   end

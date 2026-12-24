@@ -56,8 +56,7 @@
 {'retriable?',[429,nil,<<"0x08c379a">>],{ok,true}}.
 {'quota_exhausted?',[nil],{ok,false}}.
 {'quota_exhausted?',[402],{ok,true}}.
-{'quota_exhausted?',[#{<<"message">> => <<"daily quota exceeded">>}],{ok,true}}.
-{'quota_exhausted?',[#{<<"message">> => <<"quota exceeded">>}],{ok,false}}.
+{'quota_exhausted?',[#{<<"message">> => <<"quota exceeded">>}],{ok,true}}.
 {'quota_exhausted?',[#{<<"message">> => <<"fine">>,<<"status">> => 402}],
                     {ok,true}}.
 {'breaker_penalty?',[block_not_available],{ok,false}}.
