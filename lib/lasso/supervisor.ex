@@ -2,6 +2,7 @@ defmodule Lasso.Supervisor do
   @moduledoc "Supervises one Lasso routing engine per node."
 
   use Supervisor
+  require Logger
 
   @observer_event [:lasso, :observability, :observer_unavailable]
 
@@ -28,6 +29,7 @@ defmodule Lasso.Supervisor do
   end
 
   defp initialize_engine do
+    check_trust_store!()
     Lasso.Observability.Tracing.configure(Application.get_env(:lasso, :otel_enabled, false))
 
     # Store application start time for uptime calculation
@@ -84,6 +86,44 @@ defmodule Lasso.Supervisor do
 
     Lasso.Core.Streaming.Ingress.create_tables!()
   end
+
+  # Mint verifies upstream TLS against this store. OTP keeps a store that loads; after a failed
+  # load, every new connection tries the operating system paths again.
+  defp check_trust_store! do
+    failure =
+      try do
+        _roots = :public_key.cacerts_get()
+        nil
+      rescue
+        error -> trust_store_failure(error)
+      end
+
+    case {failure, Application.get_env(:public_key, :cacerts_path)} do
+      {nil, _path} ->
+        :ok
+
+      {failure, nil} ->
+        Logger.warning(
+          "Upstream TLS cannot read the operating system's root certificates (#{failure}), " <>
+            "so it verifies against Mint's fallback, the castore root bundle. Install the " <>
+            "system's root certificates, for example the ca-certificates package."
+        )
+
+      {failure, path} ->
+        raise ArgumentError,
+              "public_key cacerts_path #{path} gives no usable root certificates: #{failure}"
+    end
+  end
+
+  # OTP 28 raises a function clause error while describing `no_cacerts_found`.
+  defp trust_store_failure(%FunctionClauseError{module: :pubkey_os_cacerts}),
+    do: "no root certificates found"
+
+  defp trust_store_failure(%ErlangError{original: {:failed_load_cacerts, reason}})
+       when is_atom(reason),
+       do: "loading them failed with #{reason}"
+
+  defp trust_store_failure(error), do: Exception.message(error)
 
   defp engine_children do
     [
@@ -241,9 +281,7 @@ defmodule Lasso.Supervisor do
       count: count,
       pool_max_idle_time: :timer.seconds(60),
       conn_opts: [
-        transport_opts:
-          [timeout: 5_000, reuse_sessions: true] ++
-            Lasso.Core.Transport.TrustedRoots.transport_opts() ++ dial_options()
+        transport_opts: [timeout: 5_000, reuse_sessions: true] ++ dial_options()
       ]
     ]
   end

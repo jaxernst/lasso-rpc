@@ -28,6 +28,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
 
   alias Lasso.Config.ConfigStore
   alias Lasso.Core.Streaming.{InstanceEventBus, InstanceSubscriptionRegistry}
+  alias Lasso.Core.Support.ConfiguredValues
   alias Lasso.Events.Subscription
   alias Lasso.Fleet.Runtime
   alias Lasso.JSONRPC.Error, as: JError
@@ -590,7 +591,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
         Logger.debug("Failed to create upstream subscription",
           socket_id: state.socket_id,
           sub_key: inspect(sub_key),
-          reason: inspect(reason)
+          reason: ConfiguredValues.inspect_masked(reason, Catalog.configured_values(instance))
         )
 
         {:reply, {:error, reason}, state}

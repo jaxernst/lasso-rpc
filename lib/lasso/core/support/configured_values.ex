@@ -7,13 +7,22 @@ defmodule Lasso.Core.Support.ConfiguredValues do
 
   alias Lasso.Providers.ProviderHeaders
 
+  # Process state keeps its values wrapped, so a stacktrace or crash report that inspects the
+  # state shows none of them.
+  @derive {Inspect, except: [:values]}
+  defstruct values: []
+
+  @type t :: %__MODULE__{values: [String.t()]}
+
   @placeholder "<redacted>"
-  @plain_word ~r/^[A-Za-z]+(?:[-_.][A-Za-z]+)*$/
+  @unprintable "<unprintable>"
+  @plain_word ~r/^[A-Za-z]{1,15}(?:[-_.][A-Za-z]{1,15})*$/
   @hex ~r/^0x[0-9a-fA-F]*$/
 
   @doc """
-  Lists `provider`'s values: key, URL password, query and header values of 8 or more
-  characters, and path segments of 16 or more that are not a plain word such as a network name.
+  Lists `provider`'s values: key, URL user and password, the Basic credential made from them,
+  query and header values of 8 or more characters, and path segments of 16 or more that are not
+  a plain word such as a network name: letters in parts of at most 15 between `-`, `_` or `.`.
   """
   @spec of(map()) :: [String.t()]
   def of(provider) when is_map(provider) do
@@ -23,15 +32,18 @@ defmodule Lasso.Core.Support.ConfiguredValues do
           is_binary(url),
           do: URI.parse(url)
 
+    basic =
+      for key <- [:url, :ws_url], do: elem(ProviderHeaders.split_url(Map.get(provider, key)), 1)
+
     headers =
-      for {name, value} <- ProviderHeaders.identity_headers(provider),
+      for {name, value} <- ProviderHeaders.identity_headers(provider) ++ List.flatten(basic),
           name not in ["accept", "content-type"],
           do: [value, credential(value)]
 
-    password =
+    userinfo =
       for %URI{userinfo: info} <- uris,
           is_binary(info),
-          [_user, value] <- [String.split(info, ":", parts: 2)],
+          value <- String.split(info, ":", parts: 2),
           do: [value, decode(value, &URI.decode/1)]
 
     query =
@@ -47,22 +59,50 @@ defmodule Lasso.Core.Support.ConfiguredValues do
           segment <- String.split(path, "/"),
           do: [segment, decode(segment, &URI.decode/1)]
 
-    (Enum.filter(List.flatten(headers ++ password ++ query), &(String.length(&1) >= 8)) ++
+    (Enum.filter(List.flatten(headers ++ userinfo ++ query), &(String.length(&1) >= 8)) ++
        Enum.filter(List.flatten(path), &(String.length(&1) >= 16 and not (&1 =~ @plain_word))))
     |> Enum.uniq()
   end
 
+  @doc "Wraps `values` for process state; inspecting the result shows none of them."
+  @spec hide([String.t()]) :: t()
+  def hide(values) when is_list(values), do: %__MODULE__{values: values}
+
   @doc "Replaces `values` in a JSON-RPC error's message and data."
-  @spec replace(map(), [String.t()]) :: map()
+  @spec replace(map(), [String.t()] | t()) :: map()
   def replace(%{code: 3} = error, values), do: %{error | message: mask(error.message, values)}
 
   def replace(error, values),
     do: %{error | message: mask(error.message, values), data: mask(error.data, values)}
 
-  @doc "Replaces `values` in a string, or in the strings of a map or list."
-  @spec mask(term(), [String.t()]) :: term()
+  @doc """
+  Replaces `values`, as given, percent-encoded and with `/` escaped as `\\/`, in a string or
+  printable charlist, or in those of a map, struct, list or tuple. Map keys stay as they are. A
+  term it cannot walk becomes `"<unprintable>"`.
+  """
+  @spec mask(term(), [String.t()] | t()) :: term()
+  def mask(value, %__MODULE__{values: values}), do: mask(value, values)
   def mask(value, []), do: value
-  def mask(value, values), do: text(value, Enum.sort_by(values, &byte_size/1, :desc))
+
+  def mask(value, values) do
+    forms = for v <- values, form <- [v, URI.encode(v), URI.encode_www_form(v)], do: form
+    forms = Enum.uniq(forms ++ Enum.map(forms, &String.replace(&1, "/", "\\/")))
+    text(value, Enum.sort_by(forms, &byte_size/1, :desc))
+  catch
+    _kind, _reason -> @unprintable
+  end
+
+  @doc """
+  Inspects `term` with `values` replaced, at most 5,000 bytes of each string, then cuts it to
+  1,000 characters. A term it cannot inspect becomes `"<unprintable>"`.
+  """
+  @spec inspect_masked(term(), [String.t()] | t()) :: String.t()
+  def inspect_masked(term, values) do
+    text = term |> mask(values) |> inspect(limit: 20, printable_limit: 5_000) |> mask(values)
+    if String.length(text) > 1_000, do: String.slice(text, 0, 1_000) <> "...", else: text
+  catch
+    _kind, _reason -> @unprintable
+  end
 
   defp text(value, values) when is_binary(value) do
     if value =~ @hex, do: value, else: String.replace(value, values, @placeholder)
@@ -71,8 +111,29 @@ defmodule Lasso.Core.Support.ConfiguredValues do
   defp text(map, values) when is_map(map) and not is_struct(map),
     do: Map.new(map, fn {key, value} -> {key, text(value, values)} end)
 
-  defp text(list, values) when is_list(list), do: Enum.map(list, &text(&1, values))
+  defp text(list, values) when is_list(list) do
+    if list != [] and List.ascii_printable?(list),
+      do: list |> List.to_string() |> text(values) |> String.to_charlist(),
+      else: walk(list, values)
+  end
+
+  defp text(tuple, values) when is_tuple(tuple),
+    do: tuple |> Tuple.to_list() |> text(values) |> List.to_tuple()
+
+  defp text(%_{} = struct, values),
+    do:
+      Enum.reduce(
+        Map.from_struct(struct),
+        struct,
+        &Map.put(&2, elem(&1, 0), text(elem(&1, 1), values))
+      )
+
   defp text(other, _values), do: other
+
+  # Walks a list cell by cell, so an improper list's tail is replaced too.
+  defp walk([head | tail], values), do: [text(head, values) | walk(tail, values)]
+  defp walk([], _values), do: []
+  defp walk(tail, values), do: text(tail, values)
 
   defp credential(value) do
     case String.split(value, " ", parts: 2) do

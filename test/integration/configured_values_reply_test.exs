@@ -6,6 +6,9 @@ defmodule Lasso.ConfiguredValuesReplyTest do
   @moduletag timeout: 30_000
 
   alias Lasso.Config.ConfigStore
+  alias Lasso.Core.Support.CircuitBreaker
+  alias Lasso.JSONRPC.Error, as: JError
+  alias Lasso.Providers.Catalog
   alias Lasso.Test.Harness.Rpc
   alias Lasso.Testing.ChainHelper
 
@@ -137,6 +140,134 @@ defmodule Lasso.ConfiguredValuesReplyTest do
     refute_configured(log, ctx.first)
   end
 
+  test "an error detail log line carries no part of a configured value at its length limit",
+       ctx do
+    Application.put_env(:lasso, :http_client, FailingClient)
+    base = "http://127.0.0.1:#{ctx.ports.first}/"
+    # A plain word segment puts the key across the 1,000th byte of the URL.
+    padding = String.duplicate("a", 990 - byte_size(base))
+    register(ctx, [{:first, "/#{padding}/#{ctx.first.key}", 1}])
+
+    log =
+      capture_log([level: :info, format: "$message $metadata\n", metadata: :all], fn ->
+        assert %{"error" => %{"code" => -32_004}} = http(ctx.chain, "eth_getBalance", @balance)
+      end)
+
+    assert log =~ "Error detail kept out of the client reply"
+    refute log =~ String.slice(ctx.first.key, 0, 8)
+  end
+
+  test "the transport registry's status names its providers without their configured values",
+       ctx do
+    path = "/v3/#{ctx.first.key}?apikey=#{ctx.first.key}"
+    register(ctx, [{:first, path, 1}])
+    provider = "first-#{ctx.chain}"
+    pid = GenServer.whereis(Lasso.RPC.TransportRegistry.via_name("public", ctx.chain))
+
+    config = %{
+      id: provider,
+      url: "http://127.0.0.1:#{ctx.ports.first}#{path}",
+      auth_headers: %{"x-api-key" => ctx.first.header}
+    }
+
+    Lasso.Test.Eventually.assert_eventually(fn ->
+      Lasso.RPC.TransportRegistry.initialize_provider_channels(
+        "public",
+        ctx.chain,
+        provider,
+        config
+      )
+
+      map_size(Map.get(:sys.get_state(pid).channels, provider, %{})) > 0
+    end)
+
+    texts = binaries(:sys.get_status(pid))
+
+    assert provider in texts
+    refute Enum.any?(texts, &(&1 =~ ctx.first.key or &1 =~ ctx.first.header))
+  end
+
+  test "a circuit event carries <redacted> for the configured values", ctx do
+    key = ctx.first.key
+    message = open_circuit(ctx, "internal error path=/v3/#{key} query=apikey=#{key}")
+
+    assert message == "internal error path=/v3/<redacted> query=apikey=<redacted>"
+  end
+
+  test "a circuit event carries no part of a configured value across its 100 character cut",
+       ctx do
+    # The key spans characters 80 to 111 of the upstream message.
+    message =
+      open_circuit(ctx, String.duplicate("x", 80) <> ctx.first.key <> String.duplicate("y", 40))
+
+    assert String.length(message) == 100
+    refute message =~ String.slice(ctx.first.key, 0, 8)
+  end
+
+  for {name, userinfo} <- [{"with an empty password", ":@"}, {"without a password", "@"}] do
+    test "an HTTP error reply carries <redacted> for a URL user #{name} and its Basic credential",
+         ctx do
+      key = ctx.first.key
+      basic = Base.encode64(key <> ":")
+      register(ctx, [{:first, "/v3", 1}], key <> unquote(userinfo))
+      answer(ctx, :first, {-32_000, "invalid key #{key} in Basic #{basic}", nil})
+
+      reply = http(ctx.chain, "eth_getBalance", @balance)
+
+      assert reply["error"]["message"] =~ "invalid key <redacted> in <redacted>"
+      refute_configured(reply, ctx.first)
+      refute Jason.encode!(reply) =~ basic
+    end
+  end
+
+  test "an HTTP error reply carries <redacted> for the Basic credential of a URL password", ctx do
+    basic = Base.encode64("lasso:" <> ctx.first.key)
+    register(ctx, [{:first, "/v3", 1}], "lasso:#{ctx.first.key}@")
+    answer(ctx, :first, {-32_000, "invalid Basic #{basic}", nil})
+
+    reply = http(ctx.chain, "eth_getBalance", @balance)
+
+    assert reply["error"]["message"] =~ "invalid <redacted>"
+    refute Jason.encode!(reply) =~ basic
+  end
+
+  test "an HTTP error reply carries <redacted> for a value the upstream percent-encodes", ctx do
+    ctx = put_in(ctx.first.header, "fake key/#{ctx.first.key}")
+    register(ctx, [{:first, "/v3", 1}])
+    answer(ctx, :first, {-32_000, "invalid key #{URI.encode_www_form(ctx.first.header)}", nil})
+
+    reply = http(ctx.chain, "eth_getBalance", @balance)
+
+    assert reply["error"]["message"] =~ "invalid key <redacted>"
+    refute_configured(reply, ctx.first)
+  end
+
+  test "an HTTP error reply carries <redacted> for a value in an escaped JSON body", ctx do
+    ctx = put_in(ctx.first.header, "fake/#{ctx.first.key}")
+    register(ctx, [{:first, "/v3", 1}])
+    body = Jason.encode!(%{"error" => "bad header #{ctx.first.header}"}, escape: :html_safe)
+    answer(ctx, :first, {-32_000, "upstream error", %{"body" => body}})
+
+    reply = http(ctx.chain, "eth_getBalance", @balance)
+
+    assert reply["error"]["data"]["body"] =~ ~s("bad header <redacted>")
+    refute_configured(reply, ctx.first)
+  end
+
+  test "an error detail log line carries <redacted> for a value that inspect escapes", ctx do
+    Application.put_env(:lasso, :http_client, FailingClient)
+    ctx = put_in(ctx.first.header, ~s(fake"#{ctx.first.key}))
+    register(ctx, [{:first, "/v3", 1}])
+
+    log =
+      capture_log([level: :info, format: "$message $metadata\n", metadata: :all], fn ->
+        assert %{"error" => %{"code" => -32_004}} = http(ctx.chain, "eth_getBalance", @balance)
+      end)
+
+    assert log =~ ~s({"x-api-key", "<redacted>"})
+    refute log =~ ctx.first.key
+  end
+
   test "a batch item, an include_meta body and the meta headers carry <redacted>", ctx do
     register(ctx, [{:first, "/v3/#{ctx.first.key}?apikey=#{ctx.first.key}", 1}])
     answer(ctx, :first, {-32_000, "invalid API key", nil})
@@ -222,6 +353,32 @@ defmodule Lasso.ConfiguredValuesReplyTest do
     assert_received {:upstream_hit, {:second, _}}
   end
 
+  # Reports an upstream error the way a host does until the provider's breaker opens, and returns
+  # the error message of the circuit event the dashboard reads.
+  defp open_circuit(ctx, message) do
+    register(ctx, [{:first, "/v3/#{ctx.first.key}?apikey=#{ctx.first.key}", 1}])
+    instance_id = Catalog.lookup_instance_id("public", ctx.chain, "first-#{ctx.chain}")
+    error = JError.new(-32_000, message, category: :server_error, retriable?: true)
+    Phoenix.PubSub.subscribe(Lasso.PubSub, Lasso.Topics.circuit_event("public", ctx.chain))
+
+    Enum.find_value(1..10, fn _ ->
+      {:ok, _state} = CircuitBreaker.record_failure_sync({instance_id, :http}, error)
+
+      receive do
+        {:circuit_breaker_event, %{to: :open, error: %{error_message: message}}} -> message
+      after
+        200 -> nil
+      end
+    end) || flunk("the circuit did not open")
+  end
+
+  # Every binary in a term, map keys and struct fields included, whatever its Inspect shows.
+  defp binaries(term) when is_binary(term), do: [term]
+  defp binaries(term) when is_map(term), do: term |> Map.to_list() |> binaries()
+  defp binaries([head | tail]), do: binaries(head) ++ binaries(tail)
+  defp binaries(term) when is_tuple(term), do: term |> Tuple.to_list() |> binaries()
+  defp binaries(_term), do: []
+
   defp made_up do
     %{
       key: Base.encode16(:crypto.strong_rand_bytes(16), case: :lower),
@@ -238,13 +395,13 @@ defmodule Lasso.ConfiguredValuesReplyTest do
   defp answer(ctx, name, answer),
     do: :persistent_term.put({Upstream, {name, ctx.chain}}, answer)
 
-  defp register(ctx, providers) do
+  defp register(ctx, providers, userinfo \\ "") do
     for {name, path, priority} <- providers do
       :ok =
         ConfigStore.register_provider_runtime("public", ctx.chain, %{
           id: "#{name}-#{ctx.chain}",
           priority: priority,
-          url: "http://127.0.0.1:#{ctx.ports[name]}#{path}",
+          url: "http://#{userinfo}127.0.0.1:#{ctx.ports[name]}#{path}",
           auth_headers: %{"x-api-key" => Map.fetch!(ctx, name).header},
           background_observations: false
         })
