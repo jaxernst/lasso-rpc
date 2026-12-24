@@ -18,9 +18,17 @@ defmodule Lasso.RefusalRestTest do
 
       case request["method"] do
         "eth_chainId" ->
-          reply(conn, 200, request, %{
-            result: "0x" <> Integer.to_string(String.to_integer(chain), 16)
-          })
+          send(opts[:observer], {:chain_id, name, chain})
+
+          case Agent.get(opts[:modes], &Map.get(&1, {name, :chain_id}, :chain)) do
+            :chain ->
+              reply(conn, 200, request, %{
+                result: "0x" <> Integer.to_string(String.to_integer(chain), 16)
+              })
+
+            mode ->
+              answer(conn, request, name, mode)
+          end
 
         "eth_getBalance" ->
           send(opts[:observer], {:called, name, chain, System.monotonic_time(:millisecond)})
@@ -65,6 +73,16 @@ defmodule Lasso.RefusalRestTest do
       conn
       |> put_resp_header("retry-after", seconds)
       |> reply(429, request, %{error: %{code: -32_005, message: "Too many requests"}})
+    end
+
+    defp answer(conn, _request, _name, {:unavailable, :text}) do
+      conn |> put_resp_header("retry-after", "2") |> send_resp(503, "Service Unavailable")
+    end
+
+    defp answer(conn, request, _name, {:unavailable, :json_rpc}) do
+      conn
+      |> put_resp_header("retry-after", "2")
+      |> reply(503, request, %{error: %{code: -32_603, message: "Internal error"}})
     end
 
     defp answer(conn, request, _name, {:body_wait, seconds}) do
@@ -243,6 +261,46 @@ defmodule Lasso.RefusalRestTest do
     end
   end
 
+  describe "a stated wait at 503" do
+    test "is read from a Retry-After header", ctx do
+      chain = chain(ctx.base, ["first", "second"])
+      set(ctx.modes, "first", {:wait_saying, 503, "2", "Too many requests"})
+      assert answered_by(chain) == "second"
+      set(ctx.modes, "first", :ok)
+      Process.sleep(1_000)
+      assert answered_by(chain) == "second"
+      Process.sleep(1_200)
+      assert answered_by(chain) == "first"
+    end
+  end
+
+  describe "a plain 503 with a Retry-After header" do
+    test "counts against the circuit as a server error", ctx do
+      chain = chain(ctx.base, ["first", "second"])
+      instance = Providers.Catalog.lookup_instance_id("public", chain, "first")
+      handler = {__MODULE__, make_ref()}
+      test_pid = self()
+
+      :ok =
+        :telemetry.attach(
+          handler,
+          [:lasso, :circuit_breaker, :failure],
+          fn _event, _count, metadata, _config ->
+            send(test_pid, {:circuit_failure, metadata.instance_id})
+          end,
+          nil
+        )
+
+      on_exit(fn -> :telemetry.detach(handler) end)
+
+      for body <- [:text, :json_rpc] do
+        set(ctx.modes, "first", {:unavailable, body})
+        assert answered_by(chain) == "second"
+        assert_receive {:circuit_failure, ^instance}, 1_000
+      end
+    end
+  end
+
   describe "a stated wait of zero" do
     test "is no stated wait", ctx do
       chain = chain(ctx.base, ["first", "second"])
@@ -343,6 +401,82 @@ defmodule Lasso.RefusalRestTest do
 
       refute_receive {:head, "first", ^chain_name}, 7_500
       assert_receive {:head, "first", ^chain_name}, 8_000
+    end
+  end
+
+  describe "a head check that answers" do
+    test "starts the doubling over", ctx do
+      set(ctx.modes, {"first", :head}, :busy)
+      chain = chain(ctx.base, ["first"], %{monitoring: %{probe_interval_ms: 1_000}})
+      chain_name = Integer.to_string(chain)
+      Process.sleep(7_000)
+
+      set(ctx.modes, {"first", :head}, :head)
+      flush_heads("first", chain_name)
+      assert_receive {:head, "first", ^chain_name}, 10_000
+      Process.sleep(200)
+
+      set(ctx.modes, {"first", :head}, :busy)
+      assert_receive {:head, "first", ^chain_name}, 3_000
+      assert_receive {:head, "first", ^chain_name}, 3_000
+    end
+  end
+
+  describe "a chain identity probe" do
+    test "rests a provider that refuses it by the same rule as a read", ctx do
+      chain = chain(ctx.base, ["first", "second"], probing())
+      chain_name = Integer.to_string(chain)
+      set(ctx.modes, {"first", :chain_id}, :busy)
+      flush_probes("first", chain_name)
+      assert_receive {:chain_id, "first", ^chain_name}, 5_000
+      set(ctx.modes, {"first", :chain_id}, :chain)
+      Process.sleep(1_500)
+      assert answered_by(chain) == "first"
+    end
+
+    test "answered 402 rests the provider for client reads too", ctx do
+      chain = chain(ctx.base, ["first", "second"], probing())
+      chain_name = Integer.to_string(chain)
+      set(ctx.modes, {"first", :chain_id}, {:spent_402, :fixed})
+      flush_probes("first", chain_name)
+      assert_receive {:chain_id, "first", ^chain_name}, 5_000
+      Process.sleep(200)
+
+      for _ <- 1..5, do: assert(answered_by(chain) == "second")
+      assert drain(chain, "first") == []
+    end
+  end
+
+  describe "an only provider whose plan is topped up" do
+    # The hour has no shorter setting. An app read reaches an only provider even while it rests,
+    # and its answer ends the rest; the probe then returns after its own 30 s rate-limit backoff.
+    test "comes back for reads, head checks and probes without a restart", ctx do
+      chain =
+        chain(ctx.base, ["first"], %{
+          monitoring: %{probe_interval_ms: 1_000, chain_identity_interval_ms: 1_000}
+        })
+
+      chain_name = Integer.to_string(chain)
+
+      for key <- ["first", {"first", :head}, {"first", :chain_id}],
+          do: set(ctx.modes, key, {:spent_402, :same})
+
+      flush_heads("first", chain_name)
+      flush_probes("first", chain_name)
+      assert_receive {:chain_id, "first", ^chain_name}, 5_000
+      assert %{"error" => %{}} = answered_by(chain)
+
+      set(ctx.modes, "first", :ok)
+      set(ctx.modes, {"first", :head}, :head)
+      set(ctx.modes, {"first", :chain_id}, :chain)
+      flush_heads("first", chain_name)
+      refute_receive {:head, "first", ^chain_name}, 2_000
+
+      assert answered_by(chain) == "first"
+      assert_receive {:head, "first", ^chain_name}, 5_000
+      assert_receive {:chain_id, "first", ^chain_name}, 35_000
+      Process.sleep(200)
+      assert answered_by(chain) == "first"
     end
   end
 
@@ -522,6 +656,16 @@ defmodule Lasso.RefusalRestTest do
       {:called, ^name, ^chain, at} -> drain(chain, name, [at | acc])
     after
       0 -> Enum.reverse(acc)
+    end
+  end
+
+  defp probing, do: %{monitoring: %{chain_identity_interval_ms: 1_000}}
+
+  defp flush_probes(name, chain) do
+    receive do
+      {:chain_id, ^name, ^chain} -> flush_probes(name, chain)
+    after
+      0 -> :ok
     end
   end
 
