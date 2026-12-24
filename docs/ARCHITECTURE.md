@@ -923,7 +923,9 @@ matches the evidence is served, as is one that holds every log the evidence has
 and the walk goes on. A checked alternate replaces an `unconfirmed`, `sources_disagree` or `transaction_hash_mismatch`
 hold only when its evidence is `independent`, so a provider, or another endpoint of its operator,
 whose answer matches a block it invented itself never does, even when the held answer's own header
-was only late. An `unreached` hold, from a provider that is behind, gives way to the first
+was only late. Such a replacement, and any alternate served after a header in the request named
+another block, is served unverified (`sources_disagree`): the held answer's upstream was never
+shown to hold the same block, and a block that hashes correctly is not shown to be on the chain. An `unreached` hold, from a provider that is behind, gives way to the first
 alternate that matches, its own evidence included. The runner retains the provisional answer and its evidence, and the Engine
 drives the alternate client sends through the existing retry path. If no eligible alternate
 replaces the held answer, the runner serves it unverified to a live caller, so a provider that is
@@ -939,8 +941,8 @@ open, an alternate settles nothing unless it names its own block at every number
 through its rows there or its own upstream's header: for each numbered height where it has no
 row, a match included, that header is read from the alternate's own route within the remaining
 wait, never from a third one. When every such header names the original evidence's hash, the
-first verdict stands: a match on evidence another instance supplied is served, `verified`
-included, and a contradiction is refused. When one names another hash, or a row names another
+first verdict stands: a match on evidence another operator supplied is served, unverified
+(`sources_disagree`), and a contradiction is refused. When one names another hash, or a row names another
 block (`different_block`), the alternate is judged on the other side: every block of the
 request read afresh from that instance, once per request, within the request's 500 ms, by
 fetches of the request's own that read no other instance, use no cached block another instance
@@ -963,7 +965,7 @@ alternate supplied, a verified header from a third instance names the same hash.
 instance is neither the alternate nor the dispute's other side, is a route the profile allows
 whose reads have not failed lately, and is read within the request's 500 ms, both heights at
 once. Another hash, or no header in time, refuses the match. A full match on original evidence
-supplied entirely by other instances needs no third header and stays `verified`. `LassoCore.LogEvidence.on_dispute/0` holds the choice of the error;
+supplied entirely by other operators needs no third header and is served unverified the same way. `LassoCore.LogEvidence.on_dispute/0` holds the choice of the error;
 `:serve_marked` serves the answer unverified as for any other hold. A check that could not
 finish never becomes this error. The check has these limits. Two upstreams that name the same
 wrong block outweigh one honest one. With no dispute, an empty answer from an upstream that is

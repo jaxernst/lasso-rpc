@@ -306,7 +306,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
            }
   end
 
-  test "a liar first gives way to an honest answer verified on the original evidence", %{
+  test "a liar first gives way to an honest answer, served unverified", %{
     chain: chain
   } do
     no_logs = %{capabilities: %{unsupported_methods: ["eth_getLogs"]}}
@@ -320,7 +320,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
     path = "/rpc/priority/#{chain}?include_meta=body"
     response = get_logs(chain, %{"address" => @absent}, path)
     assert response["result"] == []
-    assert response["lasso_meta"]["log_check"]["completeness"] == "verified"
+    assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+    refute Map.has_key?(response["lasso_meta"]["log_check"], "evidence_basis")
     assert_verdict({:unverified, :sources_disagree}, :independent)
     assert_verdict(:matched, :independent)
 
@@ -952,7 +953,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
       end
     end
 
-    test "replaces an answer whose own header is late with a match on another operator's evidence",
+    test "replaces an answer whose own header is late with a match on another operator's evidence, unverified",
          %{chain: chain} do
       add_upstreams(chain, [
         {"a", [], {:slow, 2_000, block()}},
@@ -963,8 +964,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
       response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
       assert response["result"] == expected()
       assert response["lasso_meta"]["selected_provider"]["id"] == "c"
-      assert response["lasso_meta"]["log_check"]["completeness"] == "verified"
-      assert response["lasso_meta"]["log_check"]["evidence_basis"] == "independent"
+      assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+      refute Map.has_key?(response["lasso_meta"]["log_check"], "evidence_basis")
     end
   end
 

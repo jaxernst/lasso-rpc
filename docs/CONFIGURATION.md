@@ -104,6 +104,13 @@ side, if the alternate supplied evidence at any height, Lasso serves its full ma
 when a third instance confirms the hash at each such height. That instance must differ from both
 the alternate and the instance whose header conflicted.
 
+Evidence counts as independent of an answer only when another operator supplied it. Lasso infers
+an upstream's operator from a known vendor or else its endpoint's host, so a second endpoint of
+one provider never confirms, convicts or cross-checks the first, and an upstream it cannot place
+counts as the answering one's own. Once upstreams name different blocks for one height, or an
+answer's own upstream did not confirm its block in time, an alternate that replaces it is served
+unverified: nothing showed which block is on the chain.
+
 Evidence reads count against your provider plans. To check a block named by number, Lasso reads
 its header to learn the hash. Concurrent requests in the same profile, with the same provider
 pin, failover setting, upstream transport and exclusions, can share that fetch. If
