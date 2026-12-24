@@ -80,12 +80,18 @@ defmodule Lasso.RPC.ExecutionReducer do
   def commit(%__MODULE__{} = state), do: Attempt.commit(state)
 
   @spec terminal_fact(t()) :: AttemptTerminal.t()
-  def terminal_fact(%__MODULE__{terminal: :response, terminal_event: event, identity: identity}) do
+  def terminal_fact(%__MODULE__{
+        terminal: :response,
+        terminal_event: event,
+        identity: identity,
+        observations: observations
+      }) do
     opts =
       []
       |> maybe_option(:error_code, event)
       |> maybe_option(:error_category, event)
       |> maybe_option(:retry_after_ms, event)
+      |> sent_option(observations)
 
     AttemptTerminal.Response.new(identity, event.response_kind, event.io_duration_us, opts)
   end
@@ -151,6 +157,11 @@ defmodule Lasso.RPC.ExecutionReducer do
 
   def terminal_fact(%__MODULE__{}),
     do: raise(ArgumentError, "cannot materialize without a terminal")
+
+  defp sent_option(options, %{send_started: %{event_us: sent_us}}),
+    do: Keyword.put(options, :sent_us, sent_us)
+
+  defp sent_option(options, _observations), do: options
 
   defp maybe_option(options, key, event) do
     case Map.fetch(event, key) do
