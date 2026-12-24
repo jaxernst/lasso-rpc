@@ -15,7 +15,7 @@ defmodule Lasso.Harness.ProbeRateLimitTest do
     end)
   end
 
-  test "a rate-limited identity probe without a retry hint holds its upstream for a first rest" do
+  test "a rate-limited identity probe without a retry hint holds its upstream from reads for 250 ms" do
     journey(fn tenant, [primary, backup] = fleets ->
       assert_read(tenant, fleets, primary.name)
 
@@ -51,8 +51,9 @@ defmodule Lasso.Harness.ProbeRateLimitTest do
 
   # The probe's 429 is held and timed from just before its release, so a late observer only
   # lengthens the measurement. Holding or releasing a route changes which upstreams vote on
-  # the head at the next round, so a trace differential releases the 429 midway between rounds and reads once well inside the
-  # expected hold and once well after it, each before the round that follows.
+  # the head at the next round, so a trace differential releases the 429 midway between
+  # rounds and reads once well inside the expected hold and once well after it, each before
+  # the round that follows.
   defp held_ms(tenant, fleets, fleet, backup, headers, hold_ms) do
     token = make_ref()
     pid = fleet.pid

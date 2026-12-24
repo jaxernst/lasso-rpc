@@ -1,6 +1,6 @@
 # core-failover-7
 
-- `core-failover-7` A rate-limited identity probe holds its upstream out of routing for the upstream's `Retry-After`, or for the first 250 ms refusal rest without one, and the upstream serves reads again once that cooldown ends.
+- `core-failover-7` A rate-limited identity probe holds its upstream out of routing for the upstream's `Retry-After`, and the upstream serves reads again once that wait ends. After a 429 with no wait hint, the upstream rests 250 ms for reads, doubling on each refusal with no answer in between; the probe itself is not sent to it again for 30 s.
 
 [Area and shared preconditions](README.md).
 
