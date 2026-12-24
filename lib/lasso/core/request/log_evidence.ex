@@ -1312,12 +1312,11 @@ defmodule Lasso.RPC.LogEvidence do
     end
   end
 
-  # Whether a block's evidence is the answering upstream's own: from its instance, its operator,
-  # an instance the catalog no longer holds, or none at all.
+  # Whether a block's evidence is the answering upstream's own: from its operator, an instance the
+  # catalog no longer holds, or none at all. An instance's id hashes its URLs, so the answering
+  # instance always has the answering operator or none.
   defp own?(instance, channel),
-    do:
-      instance == channel.instance_id or
-        not independent?(instance_operator(instance), [SiblingLast.operator(channel)])
+    do: not independent?(instance_operator(instance), [SiblingLast.operator(channel)])
 
   # Whether an operator is known and none of the `answered` ones, all of which must be known.
   defp independent?(operator, answered),
