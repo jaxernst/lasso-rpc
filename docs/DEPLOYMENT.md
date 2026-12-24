@@ -308,14 +308,11 @@ OpenSSL:
 
 Each platform's archives are attached once that platform's checks pass, so for a
 while after a release the Linux archives can be there before the macOS one. Until
-it is, `gh release download` reports that no assets match the pattern; use the
-previous release or try again later.
+it is, its download returns 404; use the previous release or try again later.
 
-```bash
-gh release download --repo jaxernst/lasso-rpc --pattern 'lasso-*-linux-x86_64.tar.gz'
-tar -xzf lasso-*-linux-x86_64.tar.gz
-lasso/bin/lasso start
-```
+Download, check and start the Linux archive with the commands in the
+[README Quick Start](../README.md#quick-start). For Linux aarch64, use
+`linux-aarch64` in place of `linux-x86_64`.
 
 The node serves the bundled profiles on port 4000 with no environment variables,
 as described in [Launching a Native Release](#launching-a-native-release). See
