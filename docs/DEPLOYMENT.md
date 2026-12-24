@@ -306,6 +306,11 @@ OpenSSL:
 | Linux aarch64 | `lasso-<version>-linux-aarch64.tar.gz` | glibc 2.28 or later |
 | macOS on Apple silicon | `lasso-<version>-macos-aarch64.tar.gz` | macOS 12 or later |
 
+Each platform's archives are attached once that platform's checks pass, so for a
+while after a release the Linux archives can be there before the macOS one. Until
+it is, `gh release download` reports that no assets match the pattern; use the
+previous release or try again later.
+
 ```bash
 gh release download --repo jaxernst/lasso-rpc --pattern 'lasso-*-linux-x86_64.tar.gz'
 tar -xzf lasso-*-linux-x86_64.tar.gz
@@ -346,8 +351,9 @@ Every archive has a `.sha256` file, an SPDX SBOM and build provenance. Check one
 with `gh attestation verify <archive> --repo jaxernst/lasso-rpc`. The
 `Standalone archives` workflow builds them with `scripts/standalone/`, compiling
 Erlang/OTP with OpenSSL linked in statically and the native libraries from
-source, then runs each one in bare Linux images and on clean macOS runners
-before attaching it to the release.
+source, then runs each one in bare Linux images and on clean macOS runners.
+Each archive is attached with its `.sha256` and SBOM once its platform passes,
+and an attached file is never replaced.
 
 ### Provider API Keys
 
