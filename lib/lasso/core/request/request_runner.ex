@@ -282,7 +282,7 @@ defmodule Lasso.RPC.RequestRunner do
 
     case RoutingEvidence.batch_get_summaries([channel], channel.chain_id, workload)
          |> RoutingEvidence.summary_for_channel(channel) do
-      %{state: state, mean_latency_ms: mean} when state != :stale -> mean
+      %{state: state, mean_latency_ms: mean} when state != :stale and is_number(mean) -> round(mean)
       _ -> nil
     end
   end

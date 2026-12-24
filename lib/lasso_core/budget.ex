@@ -139,15 +139,15 @@ defmodule LassoCore.Budget do
   A replay-safe read's first try, with a fallback left, waits at most four times its route's
   recent mean answer, and never less than a second.
   """
-  @spec cap_first_try(t(), pos_integer(), fallback(), number() | nil) :: pos_integer()
+  @spec cap_first_try(t(), pos_integer(), fallback(), pos_integer() | nil) :: pos_integer()
   def cap_first_try(
         %{execution_safety: :replay_safe, dispatch_count: 1},
         timeout_ms,
         :fallback_available,
         mean_ms
       )
-      when is_number(mean_ms) and mean_ms > 0,
-      do: min(timeout_ms, max(@first_try_floor_ms, round(mean_ms * @first_try_mean_multiple)))
+      when is_integer(mean_ms) and mean_ms > 0,
+      do: min(timeout_ms, max(@first_try_floor_ms, mean_ms * @first_try_mean_multiple))
 
   def cap_first_try(_budget, timeout_ms, _fallback, _mean_ms), do: timeout_ms
 
