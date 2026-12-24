@@ -78,50 +78,8 @@ chains:
 | `chain_id` | integer | Yes | EIP-155 chain ID |
 | `name` | string | No | Display name (defaults to chain key) |
 | `head_policy` | string | No | `off` (default), `local` (one running instance), or `global` ([durable fleet setup](BLOCK_CONTINUITY_OPERATIONS.md)). Covers block choice, not automatic pinning of state reads. |
-| `verify_logs` | string | No | `off` (default) or `full`. See [Log verification](#log-verification). |
+| `verify_logs` | string | No | `off`, the only value this release accepts. A profile that sets `full` is refused when it loads or is published. |
 | `block_time_ms` | integer | No | Average block time in milliseconds. Head comparison uses it to credit observations and size the head band and reference window, and with `head_policy` on it sets the floor lifetime (2 s plus one block time). Without it, all of these use the value for the chain ID in the copy of `config/profiles/public.yml` that Lasso was built with (a `public.yml` edited or mounted later does not change it), or 12000 for a chain Lasso does not ship. In that last case a chain with at least two upstreams gets a warning, logged when the node first publishes the chain and again after its configuration changes or the node restarts. An explicit value always wins. Head-poll intervals and observation freshness read only this field, never the shipped value. See [Head freshness](ROUTING.md#head-freshness). |
-
-### Log verification
-
-For client `eth_getLogs` requests, `verify_logs: full` checks filters that name one block hash
-or an inclusive numeric range of one or two blocks against those blocks' headers and receipts.
-Wider ranges are never checked. Lasso waits up to 500 ms per request for missing evidence. If
-evidence is unavailable, the caller can still receive an unverified answer. If evidence
-contradicts the answer, Lasso rejects that answer and tries another eligible upstream. When
-every answer is rejected, the client gets a retryable `-32000` error,
-`Upstream logs contradict block evidence`. When upstreams return different verified header hashes for
-the same height and no eligible alternate settles the request, the default is the retryable
-`-32000` error `Upstreams disagree about this block, retry`. Lasso checks each alternate against
-the original evidence first. An alternate contradicted for a block it identifies is rejected.
-An alternate names its block at each height through its rows there or its own upstream's
-header, and one that can't is rejected. For a remaining unresolved alternate that names its own
-block, Lasso can check the whole requested range against the instance whose header conflicted.
-For each numbered height, the hash identified by the alternate's rows or its own header must
-match the corresponding block on the same side used to check all returned logs. A full match on
-evidence from an instance other than the alternate is served unverified, and so is an answer that
-matches both sides when only one is its own evidence. On the original
-side, if the alternate supplied evidence at any height, Lasso serves its full match unverified only
-when a third instance confirms the hash at each such height. That instance must differ from both
-the alternate and the instance whose header conflicted.
-
-Evidence reads count against your provider plans. To check a block named by number, Lasso reads
-its header to learn the hash. Concurrent requests in the same profile, with the same provider
-pin, failover setting, upstream transport and exclusions, can share that fetch. If
-the block may contain matching logs and its receipts are needed, the fetch also reads the
-receipts. A failed fetch can try a second source. Confirming a block hash, or cross-checking a
-match on the answering upstream's own evidence, can add a header read. During a disagreement,
-an alternate's own upstream can add a header read for a block its answer has no row in, and a
-match on its own evidence can add a header read from a third instance per such block. This
-second check can add a header read and, when needed, a receipts read per block, within the same
-500 ms wait. The
-reads go to any provider the profile lets serve `eth_getBlockByNumber`, `eth_getBlockByHash` and
-`eth_getBlockReceipts`, also one it never asks for logs, but never to a provider with a
-`request_budget`.
-
-Each profile sets the check per chain, and no bundled profile turns it on. Setting
-`config :lasso, :log_evidence, false` stops it on every profile. Client metadata's
-`log_check.verify_logs` names the level a request was checked at; a request at `off` has no such
-field.
 
 ### HTTP chain identity
 
