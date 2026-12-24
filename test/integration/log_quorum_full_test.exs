@@ -534,47 +534,84 @@ defmodule Lasso.Integration.LogQuorumFullTest do
 
     # One provider answers logs from one node and headers by number from another: its logs are
     # honest, abandoned or missing the top block, against a header node that is right, abandoned
-    # or behind, on either side, beside an honest provider and a third instance that is right,
-    # abandoned or absent. Heads are unknown. Whatever the cell, a wrong answer is never marked
-    # other than `not_compared`, and abandoned rows are served only where the check off would
-    # serve them, as the lane's.
-    for logs <- [:honest, :stale, :below_rows],
+    # or behind, on either side, beside a provider that is honest or abandoned and a third
+    # instance that is right, abandoned or absent. The canonical top block holds rows or none,
+    # and heads are unknown or fresh above the range. Whatever the cell, a wrong answer the two
+    # sides do not share is never marked other than `not_compared`, and abandoned rows are served
+    # only where the check off would serve them, as the lane's. The one stated limit: a split
+    # provider with no rows at the top whose header node names the abandoned top block is
+    # disproven by that block's receipts, so beside an abandoned opponent the abandoned rows are
+    # served `other_disproven`.
+    for top <- [:rows, :empty],
+        logs <- [:honest, :stale, :lagging],
+        not (top == :empty and logs == :lagging),
         headers <- [:canon, :orphan, :low],
         side <- [:lane, :peer],
-        third <- [:canon, :orphan, :absent] do
-      test "a split provider's #{logs} logs with #{headers} headers on the #{side}, third #{third}",
+        other <- [:honest, :stale],
+        third <- [:canon, :orphan, :absent],
+        heads <- [:unknown, :fresh] do
+      test "split #{logs} logs, #{headers} headers on the #{side}, other #{other}, " <>
+             "third #{third}, top #{top}, heads #{heads}",
            %{chain: chain} = context do
         quiet = &Map.put(&1, :background_observations, false)
-        branch = %{honest: :canon, stale: :orphan, below_rows: :low}[unquote(logs)]
+        top = block()
+        below = at(top, block_number() - 1)
+        top_side = moved(top, %{"extraData" => "0x01"})
+        below_side = moved(below, %{"extraData" => "0x01"})
+        canon_top = if unquote(top) == :empty, do: emptied(top), else: top
+
+        branches = %{
+          canon: blocks([below, canon_top]),
+          orphan: blocks([below_side, top_side]),
+          low: blocks([below])
+        }
+
+        rows = %{
+          honest: rows_of(below) ++ rows_of(canon_top),
+          stale: rows_of(below_side) ++ rows_of(top_side),
+          lagging: rows_of(below)
+        }
+
+        on = %{honest: :canon, stale: :orphan, lagging: :low}
 
         split =
-          context.branches[branch]
+          branches[on[unquote(logs)]]
           |> fixture()
-          |> Map.put(:by_number, context.branches[unquote(headers)])
+          |> Map.put(:by_number, branches[unquote(headers)])
           |> quiet.()
 
-        faulty = {context[unquote(logs)], split}
-        honest = {context.honest, quiet.(context.canon)}
+        faulty = {rows[unquote(logs)], split}
+        other = {rows[unquote(other)], quiet.(fixture(branches[on[unquote(other)]]))}
 
         [{lane_rows, lane_up}, {peer_rows, peer_up}] =
-          if unquote(side) == :lane, do: [faulty, honest], else: [honest, faulty]
+          if unquote(side) == :lane, do: [faulty, other], else: [other, faulty]
 
         third =
           case unquote(third) do
-            :canon -> [{"c", context.honest, quiet.(context.canon)}]
-            :orphan -> [{"c", context.stale, quiet.(context.orphan)}]
+            :canon -> [{"c", rows.honest, quiet.(fixture(branches.canon))}]
+            :orphan -> [{"c", rows.stale, quiet.(fixture(branches.orphan))}]
             :absent -> []
           end
 
-        add_upstreams(chain, [{"a", lane_rows, lane_up}, {"b", peer_rows, peer_up}] ++ third)
+        upstreams = [{"a", lane_rows, lane_up}, {"b", peer_rows, peer_up}] ++ third
+        add_upstreams(chain, upstreams)
+
+        if unquote(heads) == :fresh,
+          do: put_heights(chain, for({id, _, _} <- upstreams, do: {id, block_number() + 2}))
 
         reply = meta(chain, block_filter())
-        status = get_in(reply, ["lasso_meta", "log_check", "comparison", "status"])
+        comparison = get_in(reply, ["lasso_meta", "log_check", "comparison"]) || %{}
 
         if Map.has_key?(reply, "result") do
-          assert reply["lasso_meta"]["selected_provider"]["id"] in ["a", "b"]
-          if reply["result"] != context.honest, do: assert(status == "not_compared")
-          if reply["result"] == context.stale, do: assert(lane_rows == context.stale)
+          limit? =
+            unquote(headers) == :orphan and unquote(other) == :stale and
+              (unquote(logs) == :lagging or (unquote(logs) == :honest and unquote(top) == :empty))
+
+          if reply["result"] != rows.honest and lane_rows != peer_rows and not limit?,
+            do: assert(comparison["status"] == "not_compared")
+
+          if reply["result"] == rows.stale and not limit?,
+            do: assert(lane_rows == rows.stale)
         else
           assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} = reply
         end
@@ -648,9 +685,9 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       end
     end
 
-    # A contradicted peer whose own header names a third block backs neither side, so a third
-    # instance naming another block than the lane's keeps the dispute.
-    test "a disowned peer whose own header names a third block leaves a refuted lane in dispute",
+    # A peer whose rows name a block nobody can produce is unproven, not disproven, and its own
+    # header naming a third block backs neither side, so the dispute stays.
+    test "a peer whose own header names a third block, rows on a block nobody has, stays in dispute",
          %{chain: chain} = context do
       add_upstreams(chain, [
         {"a", context.stale, context.orphan},
@@ -664,19 +701,19 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} =
                Jason.decode!(response.body)
 
-      assert_received {:outcome, %{outcome: :disputed, reason: :third_named_other}}
+      assert_received {:outcome, %{outcome: :disputed, reason: :unsettled}}
       assert_released(context, :any)
     end
 
     for {name, upstreams, expected} <- [
-          {"a peer its own header disowns serves the lane when the third instance names nothing",
+          {"a peer its own header disowns backs the lane when the third instance names nothing",
            [{"a", :honest, :canon}, {"b", :stale, :canon}, {"c", :stale, :none}],
-           {"other_disproven", nil}},
-          {"a peer its own header disowns serves the lane without a third operator",
-           [{"a", :honest, :canon}, {"b", :stale, :canon}], {"other_disproven", nil}},
-          {"a peer its own header disowns serves the lane a third instance names",
+           {"not_compared", "unsettled"}},
+          {"a peer its own header disowns backs the lane without a third operator",
+           [{"a", :honest, :canon}, {"b", :stale, :canon}], {"not_compared", "unsettled"}},
+          {"a peer its own header disowns backs the lane a third instance names",
            [{"a", :honest, :canon}, {"b", :stale, :canon}, {"c", :honest, :canon}],
-           {"other_disproven", nil}},
+           {"not_compared", "unsettled"}},
           {"sides that agree are served whatever a third instance names",
            [{"a", :honest, :canon}, {"b", :honest, :canon}, {"c", :stale, :orphan}],
            {"compared", nil}}
@@ -1037,12 +1074,13 @@ defmodule Lasso.Integration.LogQuorumFullTest do
 
   # A side whose only difference is a missing tail is behind, not in dispute, when its own
   # provider lacks the first missing block.
-  # A side matched on every differing block by a third instance's evidence is served when the
-  # other side's own header read does not arrive in time.
+  # A third instance's evidence matching one side shows its rows belong to a real block, not
+  # that the block is canonical: with the other side's own header late, the lane is served marked
+  # unsettled and the peer is never served.
   describe "a proof whose other side's header is late" do
-    for {name, lane, peer, served} <- [
-          {"settles the lane", :logs, :empty, "a"},
-          {"settles the peer", :empty, :logs, "b"}
+    for {name, lane, peer, expected} <- [
+          {"serves the lane unsettled", :logs, :empty, :served},
+          {"never serves the peer", :empty, :logs, :error}
         ] do
       test name, %{chain: chain} = context do
         block = block()
@@ -1061,12 +1099,182 @@ defmodule Lasso.Integration.LogQuorumFullTest do
           {"c", block["logs"], fixture(block)}
         ])
 
-        assert %{"result" => result, "lasso_meta" => meta} = meta(chain, block_filter())
-        assert result == block["logs"]
-        assert meta["selected_provider"]["id"] == unquote(served)
+        reply = meta(chain, block_filter())
 
-        assert %{"status" => "settled", "reason" => "header_unread"} =
-                 meta["log_check"]["comparison"]
+        case unquote(expected) do
+          :served ->
+            assert reply["result"] == block["logs"]
+            assert reply["lasso_meta"]["selected_provider"]["id"] == "a"
+
+            assert %{"status" => "not_compared", "reason" => "unsettled"} =
+                     reply["lasso_meta"]["log_check"]["comparison"]
+
+          :error ->
+            assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} = reply
+        end
+
+        assert_released(context, :any)
+      end
+    end
+  end
+
+  # Only receipts disprove an answer, and the peer is served only when the lane failed, when
+  # receipts disprove the lane, or when the lane's own provider shows it lacks the block and
+  # nothing known says otherwise. Here the lane's header node lags, is null, or stands on another
+  # branch than its logs, its reads by hash fail, the canonical top block holds rows or none, and
+  # heads are unknown or fresh above the range.
+  describe "a first provider whose header service differs from its logs" do
+    setup do
+      top = block()
+      below = at(top, block_number() - 1)
+      top_side = moved(top, %{"extraData" => "0x01"})
+      empty = emptied(top)
+
+      %{
+        rows: %{
+          full: rows_of(below) ++ rows_of(top),
+          below: rows_of(below),
+          stale: rows_of(below) ++ rows_of(top_side)
+        },
+        branches: %{
+          canon: blocks([below, top]),
+          empty: blocks([below, empty]),
+          orphan: blocks([below, top_side]),
+          lagging: blocks([below]),
+          none: blocks([])
+        }
+      }
+    end
+
+    for {name, upstreams, heads, expected} <- [
+          {"a rightly empty lane whose header lags, beside a peer and third on the orphan, " <>
+             "loses to the peer as behind when heads are unknown",
+           [
+             {"a", :below, :empty, by_number: :lagging},
+             {"b", :stale, :orphan},
+             {"c", :stale, :orphan}
+           ], :unknown, {"b", :stale, "behind"}},
+          {"the same with fresh heads ends in the error",
+           [
+             {"a", :below, :empty, by_number: :lagging},
+             {"b", :stale, :orphan},
+             {"c", :stale, :orphan}
+           ], :fresh, {:error, :header_gap}},
+          {"the same without a third ends in the error",
+           [{"a", :below, :empty, by_number: :lagging}, {"b", :stale, :orphan}], :fresh,
+           {:error, :header_gap}},
+          {"a rightly empty lane whose header node has no blocks ends in the error under fresh heads",
+           [{"a", :below, :empty, by_number: :absent}, {"b", :stale, :orphan}], :fresh,
+           {:error, :header_gap}},
+          {"a rightly empty lane with a coherent header beside a peer and third on the orphan " <>
+             "ends in the error",
+           [{"a", :below, :empty}, {"b", :stale, :orphan}, {"c", :stale, :orphan}], :fresh,
+           {:error, :unsettled}},
+          {"a lane whose logs and header both miss the top under a fresh head ends in the error",
+           [
+             {"a", :below, :canon, by_number: :lagging},
+             {"b", :full, :canon},
+             {"c", :full, :canon}
+           ], :fresh, {:error, :header_gap}},
+          {"a lane truly behind, its head below the top, loses to the complete peer",
+           [{"a", :below, :lagging}, {"b", :full, :canon}, {"c", :full, :canon}], :lane_behind,
+           {"b", :full, "behind"}},
+          {"a complete lane beside a peer whose header lags under a fresh head is served",
+           [
+             {"a", :full, :canon},
+             {"b", :below, :canon, by_number: :lagging},
+             {"c", :full, :canon}
+           ], :fresh, {"a", :full, "unsettled"}},
+          {"an honest lane on an orphan header node, its reads by hash refused, is served as a " <>
+             "canonical third backs it",
+           [
+             {"a", :full, :canon, by_number: :orphan, by_hash: :error},
+             {"b", :stale, :orphan},
+             {"c", :full, :canon, by_hash: :error}
+           ], :unknown, {"a", :full, "unsettled"}},
+          {"the same with reads by hash finding nothing",
+           [
+             {"a", :full, :canon, by_number: :orphan, by_hash: :absent},
+             {"b", :stale, :orphan},
+             {"c", :full, :canon, by_hash: :absent}
+           ], :unknown, {"a", :full, "unsettled"}},
+          {"an honest lane on an orphan header node, its reads by hash refused, without a third, " <>
+             "is never lost to the peer",
+           [{"a", :full, :canon, by_number: :orphan, by_hash: :error}, {"b", :stale, :orphan}],
+           :unknown, {:error, :unsettled}},
+          {"the same with its reads by hash finding nothing",
+           [{"a", :full, :canon, by_number: :orphan, by_hash: :absent}, {"b", :stale, :orphan}],
+           :unknown, {:error, :unsettled}},
+          {"the same with a third that refuses reads by hash and names nothing",
+           [
+             {"a", :full, :canon, by_number: :orphan, by_hash: :error},
+             {"b", :stale, :orphan},
+             {"c", :full, :none, by_hash: :error}
+           ], :unknown, {:error, :unsettled}},
+          {"an honest lane on an orphan header node with reads by hash working, without a third",
+           [{"a", :full, :canon, by_number: :orphan}, {"b", :stale, :orphan}], :unknown,
+           {:error, :unsettled}}
+        ] do
+      test name, %{chain: chain} = context do
+        quiet = %{background_observations: false}
+
+        upstreams =
+          for spec <- unquote(Macro.escape(upstreams)) do
+            {id, rows, branch, opts} =
+              case spec do
+                {id, rows, branch} -> {id, rows, branch, []}
+                {id, rows, branch, opts} -> {id, rows, branch, opts}
+              end
+
+            config =
+              context.branches[branch]
+              |> fixture()
+              |> Map.merge(quiet)
+              |> then(fn config ->
+                case opts[:by_number] do
+                  nil -> config
+                  :absent -> Map.put(config, :by_number, :absent)
+                  by_number -> Map.put(config, :by_number, context.branches[by_number])
+                end
+              end)
+              |> then(&if(opts[:by_hash], do: Map.put(&1, :by_hash, opts[:by_hash]), else: &1))
+
+            {id, context.rows[rows], config}
+          end
+
+        add_upstreams(chain, upstreams)
+
+        case unquote(heads) do
+          :unknown ->
+            :ok
+
+          :fresh ->
+            put_heights(chain, for({id, _, _} <- upstreams, do: {id, block_number() + 5}))
+
+          :lane_behind ->
+            put_heights(chain, [
+              {"a", block_number() - 1},
+              {"b", block_number() + 5},
+              {"c", block_number() + 5}
+            ])
+        end
+
+        path = "/rpc/priority/#{chain}?include_meta=body"
+        {:ok, response} = request(chain, block_filter(), 10_000, path)
+        reply = Jason.decode!(response.body)
+
+        case unquote(Macro.escape(expected)) do
+          {:error, reason} ->
+            assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} = reply
+            assert_received {:outcome, %{outcome: :disputed, reason: ^reason}}
+
+          {served, rows, reason} ->
+            assert reply["result"] == context.rows[rows]
+            assert reply["lasso_meta"]["selected_provider"]["id"] == served
+
+            assert %{"status" => "not_compared", "reason" => ^reason} =
+                     reply["lasso_meta"]["log_check"]["comparison"]
+        end
 
         assert_released(context, :any)
       end
@@ -1922,7 +2130,14 @@ defmodule Lasso.Integration.LogQuorumFullTest do
 
       %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} ->
         assert_received {:outcome, %{outcome: :disputed, reason: reason}}
-        assert reason in [:unsettled, :proof_late, :both_disproven, :third_named_other]
+
+        assert reason in [
+                 :unsettled,
+                 :proof_late,
+                 :both_disproven,
+                 :third_named_other,
+                 :header_gap
+               ]
 
       %{"error" => _error} ->
         assert_received {:outcome, %{outcome: :not_compared}}

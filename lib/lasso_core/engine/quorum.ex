@@ -35,16 +35,13 @@ defmodule LassoCore.Engine.Quorum do
   lane failure the peer's answer is awaited until its deadline and served.
 
   Verdicts: `:agreed`; `:settled` when every difference is `:unread` and the proof matched both
-  sides on all of them; `{:settled, :header_unread}` when the proof matched one side on every
-  differing block by evidence an instance of a third operator supplied and found nothing for
-  the other side, whose own header read did not arrive in time;
-  `:other_disproven`, or `{:other_disproven, from}` when the shorter side's tail from `from`
-  went uncompared, when the proof contradicted only the other side; `{:disputed,
-  :both_disproven | :unsettled | :proof_late | :third_named_other}`; `{:unavailable, reason}`;
-  and `:none` when there is no answer to settle.
+  sides on all of them; `:other_disproven`, or `{:other_disproven, from}` when the shorter
+  side's tail from `from` went uncompared, when the proof contradicted only the other side;
+  `{:disputed, :both_disproven | :unsettled | :proof_late | :third_named_other | :header_gap}`;
+  `{:unavailable, reason}`; and `:none` when there is no answer to settle.
 
-  The lane's answer is given up only when receipts disprove it, or when its own provider
-  disowns a block that nobody can produce; the shell's proof reports either as a contradiction.
+  The lane's answer is given up only when receipts disprove it, which the shell's proof reports
+  as a contradiction, or when its own provider shows it lacks the block (behind).
   A third instance naming the peer's block is no proof against the lane, since in a reorg every
   lagging provider holds the same abandoned block. The lane is served as
   `{:unavailable, :unsettled}` when another operator backs it: one instance of a third operator,
@@ -62,13 +59,12 @@ defmodule LassoCore.Engine.Quorum do
   verdict is `{:disputed, :third_named_other}`. A third header that is late or absent is evidence
   against no one.
 
-  When neither side is contradicted and neither is behind, one side is still served, as
-  `{:settled, :header_unread}`, when the proof covered every observed difference, matched that
-  side on each differing block with evidence the proof attributes to an instance that answered
-  neither side, and matched the other side nowhere; evidence without that attribution settles
-  nothing. The other side's own header read showing a different block, or a different block
-  hash in its rows, is fork evidence and keeps the dispute; a late or unreadable own header
-  does not. Two answers the proof both matched stay disputed. A block where either side has
+  When neither side is contradicted and neither is behind, the peer is never served. The lane is
+  served as `{:unavailable, :unsettled}` when the proof covered every observed difference,
+  matched the lane on each differing block with evidence the proof attributes to an instance
+  that answered neither side, and matched the peer nowhere, unless the peer's rows or own header
+  named another block. Matching receipts show rows belong to a real block, not that the block is
+  canonical. Two answers the proof both matched stay disputed. A block where either side has
   rows its receipts cannot judge, past its last receipt or in a block its bloom rules out,
   settles for neither side: when every observed difference is such a
   block, the lane's answer is served as `{:unavailable, :beyond_receipts}`, and otherwise the
@@ -437,10 +433,11 @@ defmodule LassoCore.Engine.Quorum do
     refuted != []
   end
 
-  # Neither answer is disproven nor behind: a side is served only on a complete proof that
-  # leaves the other side's header unread, or on a third instance naming its blocks. A block where
-  # either side has rows its receipts cannot judge settles for neither side: when every
-  # difference is one, the lane is served uncompared, and otherwise the dispute stays.
+  # Neither answer is disproven nor behind: only the lane is served, settled when the proof
+  # matched both sides on every unread difference, and otherwise marked unsettled where a third
+  # instance's evidence or another operator's header backs it. A block where either side has rows
+  # its receipts cannot judge settles for neither side: when every difference is one, the lane is
+  # served uncompared, and otherwise the dispute stays.
   defp undecided(%{proof: proof} = quorum, blocks, whole, lane, peer) do
     {:done, chosen, _lane, _peer, %{a: %{beyond: beyond_a}, b: %{beyond: beyond_b}}} = proof
 
@@ -457,13 +454,7 @@ defmodule LassoCore.Engine.Quorum do
       whole and matched?(lane) and matched?(peer) and unread?(blocks) ->
         own(quorum, :winner, :settled)
 
-      whole and third?(quorum, blocks, :a) ->
-        own(quorum, :winner, {:settled, :header_unread})
-
-      whole and third?(quorum, blocks, :b) ->
-        served_peer(quorum, {:settled, :header_unread})
-
-      whole and (corroborated?(quorum, :a) or backed?(quorum)) ->
+      whole and (third?(quorum, blocks) or corroborated?(quorum, :a) or backed?(quorum)) ->
         own(quorum, :winner, {:unavailable, :unsettled})
 
       true ->
@@ -471,15 +462,13 @@ defmodule LassoCore.Engine.Quorum do
     end
   end
 
-  # A side the proof matched on every differing block, each by evidence a third instance
-  # supplied, where the other side was matched on none, names no other block in its rows and its
-  # own header read named no other block: the other side's header did not arrive to contradict it.
-  defp third?(%{proof: {:done, chosen, lane, peer, sides}}, blocks, side) do
-    {served, other} = if side == :a, do: {lane, peer}, else: {peer, lane}
-    %{third: third} = sides
-    %{forked: forked} = Map.fetch!(sides, other(side))
+  # The lane, matched on every differing block by evidence a third instance supplied, where the
+  # peer was matched on none and neither its rows nor its own header named another block. That
+  # evidence shows the lane's rows belong to a real block, not that the block is canonical.
+  defp third?(%{proof: {:done, chosen, lane, peer, sides}}, blocks) do
+    %{third: third, b: %{forked: forked}} = sides
 
-    matched?(served) and not :lists.member(:matched, other) and
+    matched?(lane) and not :lists.member(:matched, peer) and
       :lists.all(
         fn {number, kind} ->
           kind != :fork and kind != :unread and :lists.member(number, third) and

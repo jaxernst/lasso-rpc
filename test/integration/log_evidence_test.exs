@@ -2753,11 +2753,13 @@ defmodule Lasso.Integration.LogEvidenceTest do
                prove(chain, [{number(), :fork}], 3_000, all_logs(), all_rows(forged))
     end
 
+    # Only receipts disprove rows: a block nobody can produce leaves them unproven, even where
+    # their own provider's header names another block.
     for {liar, honest, expected} <- [
-          {:peer, :lane, quote(do: %{lane: [:matched], peer: [:contradicted]})},
-          {:lane, :peer, quote(do: %{lane: [:contradicted], peer: [:matched]})}
+          {:peer, :lane, quote(do: %{lane: [:matched], peer: [:unproven]})},
+          {:lane, :peer, quote(do: %{lane: [:unproven], peer: [:matched]})}
         ] do
-      test "a #{liar} on another fork is contradicted by its own header", %{chain: chain} do
+      test "a #{liar} whose rows name a block nobody has stays unproven", %{chain: chain} do
         add_upstreams(chain, [{"a", [], block()}, {"b", [], block()}, {"c", [], block()}])
         rows = %{unquote(honest) => all_logs(), unquote(liar) => all_rows(invented(:absent_log))}
 

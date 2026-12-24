@@ -52,7 +52,7 @@ defmodule Lasso.Observability.PrometheusMetrics do
     behind node_busy lane_websocket no_peer peer_circuit peer_params peer_budget
     provider_capacity lane_unsent unsent peer_late peer_failed peer_range peer_refused
     lane_failed deadline unread unsettled proof_late both_disproven third_named_other header_gap no_answer
-    same_operator operator_unknown unreadable not_sent header_unread beyond_receipts)
+    same_operator operator_unknown unreadable not_sent beyond_receipts)
 
   @route_labels [:profile, :chain, :provider, :method, :transport, :origin, :outcome]
   @definitions [

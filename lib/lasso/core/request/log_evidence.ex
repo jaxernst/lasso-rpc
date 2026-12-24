@@ -49,8 +49,6 @@ defmodule Lasso.RPC.LogEvidence do
   alias Lasso.RPC.Selection.{CandidateCursor, SiblingLast}
   alias LassoCore.LogEvidence
 
-  @late_evidence [:evidence_late, :evidence_busy, :no_evidence_route]
-
   @table :lasso_log_evidence
   @wait_ms 500
   @route_ms 2_000
@@ -620,9 +618,10 @@ defmodule Lasso.RPC.LogEvidence do
 
   # A provider can answer logs from one node and headers by number from another, so its own
   # header naming another block convicts nothing by itself. Rows its own header disowns stay
-  # unproven where they match the receipts of the block they name, fetched by hash; they are
-  # contradicted where those receipts disagree, or where no instance can produce that block.
-  # A late or unstarted fetch leaves them unproven.
+  # unproven where they match the receipts of the block they name, fetched by hash, and are
+  # contradicted only where those receipts disagree. A block no instance produces, or a failed,
+  # late or unstarted fetch, leaves them unproven: a null from a third operator may only mean it
+  # is on the other branch.
   defp vouch(plan, {sides, rows}, disowned, selectors, until_us) do
     wanted =
       for {side, numbers} <- disowned,
@@ -673,11 +672,9 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   defp vouched_verdict(plan, selector, by_block, n) do
-    case {block_verdict(plan, selector, by_block, n), plan.results[selector]} do
-      {verdict, _result} when verdict in [:contradicted, :confirm] -> :contradicted
-      {_verdict, {:unverified, reason}} when reason not in @late_evidence -> :contradicted
-      _matched_or_late -> :unproven
-    end
+    if block_verdict(plan, selector, by_block, n) in [:contradicted, :confirm],
+      do: :contradicted,
+      else: :unproven
   end
 
   defp evidence_of({_kind, %{} = evidence}), do: evidence

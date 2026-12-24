@@ -20,6 +20,9 @@ defmodule Lasso.Test.LogUpstreams do
 
   defmodule Upstream do
     import Plug.Conn
+
+    @by_hash ["eth_getBlockByHash", "eth_getBlockReceipts"]
+
     def init(opts), do: opts
 
     def call(conn, opts) do
@@ -29,18 +32,22 @@ defmodule Lasso.Test.LogUpstreams do
       if request["method"] == "eth_getLogs",
         do: send(opts[:observer], {:upstream, opts[:name], self()})
 
-      case {request["method"], opts[:block], opts[:by_number]} do
+      case {request["method"], opts[:by_hash], opts[:by_number]} do
         {"eth_getBlockByNumber", _, by_number} when by_number != nil ->
           by_number(conn, request, opts, by_number)
 
-        {method, block, _by_number} ->
-          served(conn, request, opts, method, block)
+        {method, by_hash, _by_number} when by_hash != nil and method in @by_hash ->
+          by_hash(conn, request, opts, method)
+
+        {method, _by_hash, _by_number} ->
+          served(conn, request, opts, method, opts[:block])
       end
     end
 
     # A provider whose headers by number come from another node than its logs and receipts: other
-    # blocks, slow, or refused.
+    # blocks, slow, refused, or none.
     defp by_number(conn, _request, _opts, :error), do: send_resp(conn, 500, "unavailable")
+    defp by_number(conn, request, _opts, :absent), do: reply(conn, request, nil)
 
     defp by_number(conn, request, opts, {:slow, ms}) do
       Process.sleep(ms)
@@ -49,6 +56,15 @@ defmodule Lasso.Test.LogUpstreams do
 
     defp by_number(conn, request, opts, {:blocks, blocks}),
       do: by_block(conn, request, opts, "eth_getBlockByNumber", blocks)
+
+    # Reads by hash, of a header or of receipts, that find no block or are refused.
+    defp by_hash(conn, request, opts, method) do
+      case {request["params"], opts[:by_hash]} do
+        {[<<"0x", _::binary-size(64)>> | _], :absent} -> reply(conn, request, nil)
+        {[<<"0x", _::binary-size(64)>> | _], :error} -> send_resp(conn, 500, "unavailable")
+        _by_number -> served(conn, request, opts, method, opts[:block])
+      end
+    end
 
     defp served(conn, request, opts, method, block) do
       case {method, block} do
@@ -490,7 +506,7 @@ defmodule Lasso.Test.LogUpstreams do
 
       {served, config} =
         if is_map(config),
-          do: Map.split(config, [:block, :by_number, :evidence_ms, :head]),
+          do: Map.split(config, [:block, :by_number, :by_hash, :evidence_ms, :head]),
           else: {%{}, config}
 
       head = hex(Map.get(served, :head, @to + 0x100))

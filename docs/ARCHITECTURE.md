@@ -795,10 +795,19 @@ answer is compared only after passing it, and one that fails it is a failed atte
 ### Wide log answer settlement
 
 The rule fits in three sentences. The first provider's answer is given up only when receipts
-disprove it, when nobody can produce its block, or when its own provider says it hasn't reached
-the block. When both sides stand behind different blocks, the caller gets the retryable error, unless another operator
-backs the first provider's block.
-Every answer that nothing settled says so. The rest of this section says how.
+disprove it, or when its own provider says it hasn't reached the block. When both sides stand
+behind different blocks, the caller gets the retryable error, unless another operator backs the
+first provider's block. Every answer that nothing settled says so.
+
+So the peer is served in three cases only:
+
+1. The first provider failed: `not_compared` with reason `lane_failed` or `deadline`.
+2. Receipts disprove the first provider's answer, and no other operator's header refutes the
+   peer: `other_disproven`.
+3. The first provider says it hasn't reached the block, and nothing known contradicts it:
+   `not_compared` with reason `behind`.
+
+The rest of this section says how.
 
 On a chain whose profile sets `verify_logs: full`, a client's unpinned, non-batch numeric
 `eth_getLogs` range of three or more blocks gets an attempted comparison with a provider that
@@ -901,25 +910,28 @@ reads each side's own header by number from the provider that answered it, at th
 the evidence and within the proof's fetch slots and deadline. A provider can answer logs from
 one node and headers by number from another, so an own header naming another block convicts
 nothing by itself. Rows their own header disowns are judged by the receipts of the block they
-name, fetched by hash with the other side's provider asked last: matching, the side stays
-unproven; disagreeing, or where no instance produces that block, the side is contradicted. A
-late fetch convicts no one. An own header with no block at the height is that provider's lag
+name, fetched by hash with the other side's provider asked last: only receipts that disagree
+contradict the side. A block no instance produces, a failed fetch or a late one convicts no one,
+since a null from a third operator may only mean it is on the other branch. An own header with no block at the height is that provider's lag
 evidence, as the lag rule above reads it. These reads add at most two header fetches per such
 height, and one block fetch by hash per disowned block the proof did not already hold.
 
 Lasso infers an operator key from the known vendor or endpoint host. A third witness needs a
 key distinct from both answering keys. One company can appear under unrelated domains.
 
-A proof can also settle a difference whose other side's own header read did not arrive in time.
-When neither answer is contradicted or behind, one is served `settled` with reason
-`header_unread` only when all differing blocks fit within the eight-block proof cap, the proof
-matched that answer on every differing block and matched the other answer nowhere, and, at each
-differing height, the evidence came from a route with a third operator key. Different heights
+Receipts from a third operator show that rows belong to a real block, not that the block is on
+the chain, so they never serve the peer. When neither answer is contradicted or behind, the
+lane is served `not_compared` with reason `unsettled` when all differing blocks fit within the
+eight-block proof cap, the proof matched the lane on every differing block and matched the peer
+nowhere, and, at each differing height, the evidence came from a route with a third operator
+key. Different heights
 can have different evidence sources. Evidence from any instance of either answering operator,
 or from one whose operator is unknown, does not count: an endpoint can't vouch for another with
 the same key. The proof's block reads go to every instance of either answering operator last.
-The other side's own header naming a different block, or a different block hash in its rows, is
-fork evidence and keeps the dispute; a late, missing or unreadable own header does not. Two
+The peer's own header naming a different block, or a different block hash in its rows, is fork
+evidence and keeps the dispute. Where the lane's own header is late, missing or null under a
+fresh head, the peer is not served: the lane is served if it holds every row the peer has, and
+otherwise the request ends in the error. Two
 answers the proof both matched stay disputed. Completeness stays unverified.
 
 Rows a block's receipts cannot judge, at a transaction index at or past the block's last
@@ -958,10 +970,8 @@ A range that only one provider accepts can't be compared. Lasso serves it and ma
 compared; ask for a smaller range to have it checked.
 
 `log_check.comparison` in client metadata says what happened: `status` is `compared` (two
-operators agreed), `settled` (reason `header_unread`: proof matched the served answer on every
-differing block, with evidence at each from a route with a third operator key, and the other
-side's own header was not read in time; without a reason, every difference was unread and the
-proof matched both answers at each), `other_disproven`
+operators agreed), `settled` (every difference was unread and the proof matched both answers
+at each), `other_disproven`
 (evidence contradicted at least one block in the other answer; Lasso served the remaining
 answer, and completeness of the range is unverified) or `not_compared` with a `reason`, which
 is `behind`, with `not_compared_from`, when the served answer's tail went uncompared because
