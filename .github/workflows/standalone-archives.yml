@@ -297,6 +297,10 @@ jobs:
   publish-linux:
     if: inputs.tag || github.event_name == 'release'
     needs: trust-linux
+    # A release run and a dispatch for the same tag must not upload the same names at once.
+    concurrency:
+      group: standalone-publish-${{ inputs.tag || github.event.release.tag_name }}-linux
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -332,11 +336,21 @@ jobs:
               new+=("$file")
             fi
           done
-          if ((${#new[@]})); then gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" "${new[@]}"; fi
+          # Checksums and SBOMs go up first, so an attached archive always has its checksum.
+          evidence=() archives=()
+          for file in "${new[@]}"; do
+            if [[ $file == *.tar.gz ]]; then archives+=("$file"); else evidence+=("$file"); fi
+          done
+          if ((${#evidence[@]})); then gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" "${evidence[@]}"; fi
+          if ((${#archives[@]})); then gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" "${archives[@]}"; fi
 
   publish-macos:
     if: inputs.tag || github.event_name == 'release'
     needs: trust-macos
+    # A release run and a dispatch for the same tag must not upload the same names at once.
+    concurrency:
+      group: standalone-publish-${{ inputs.tag || github.event.release.tag_name }}-macos
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

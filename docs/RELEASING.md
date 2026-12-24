@@ -128,7 +128,7 @@ macOS each build, run in clean environments, get their checksum, SBOM and
 provenance, pass the downloader's verification and attach to the release on
 their own path. The Linux archives attach once every Linux check passes, and the
 macOS archive once both macOS runners pass. Hosted macOS runners are sometimes
-unavailable; that used to hold back every platform's archives, Linux included.
+unavailable, so the macOS archive can attach later than Linux.
 Container publication and the `latest` tag do not depend on this workflow.
 
 Each archive has its own `.sha256` file, so every attached file is final when it
@@ -142,7 +142,11 @@ Build artifacts are kept for 7 days, so a rerun in that time reuses the macOS
 build if it finished, and leaves the attached Linux files alone. Rerunning all
 jobs, or dispatching the workflow with the tag later, rebuilds Linux too; a
 rebuilt Linux archive whose contents differ fails the Linux publish and leaves
-the attached one in place.
+the attached one in place. Rerunning a platform's build or trust job can fail
+that platform's publish once its files are attached, because a new SBOM records
+a new creation time. If a platform is partly attached and its
+artifacts have expired, the workflow cannot finish it: completing it means
+removing a published file, which is a maintainer's decision.
 
 ## Container publication contract
 
