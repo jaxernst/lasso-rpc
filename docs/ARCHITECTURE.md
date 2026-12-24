@@ -1026,7 +1026,7 @@ On provider failure mid-stream:
 4. Injects backfilled events into stream
 5. Subscribes to new provider
 
-Clients receive continuous event stream without gaps.
+Replay fills gaps where it can; see the `logs` limits in [CONFIGURATION.md](CONFIGURATION.md#websocket).
 
 ---
 
