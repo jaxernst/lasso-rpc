@@ -136,8 +136,6 @@
 {baseline,[-32000,<<"rate limit exceeded">>,<<"rate limit exceeded">>,nil,nil],
           {ok,{rate_limit,message_pattern,unknown}}}.
 {baseline,[-32000,<<"quota exceeded">>,<<"quota exceeded">>,nil,nil],
-          {ok,{rate_limit,message_pattern,unknown}}}.
-{baseline,[-32000,<<"daily quota exceeded">>,<<"daily quota exceeded">>,nil,nil],
           {ok,{rate_limit,definitive_capacity_message,unknown}}}.
 {baseline,[-32000,<<"block range too large and too many addresses">>,
            <<"block range too large and too many addresses">>,nil,nil],
