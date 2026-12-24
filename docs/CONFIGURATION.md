@@ -96,7 +96,8 @@ mean the block is final: a reorg can still replace it. Two providers can also ta
 from the same node operator, and Lasso can't see that. Completeness covers the logs the block's
 header commits to; some chains return logs outside that, and Lasso can't tell when those are
 missing.
- Lasso waits up to 500 ms per request for missing evidence. If
+
+Lasso waits up to 500 ms per request for missing evidence. If
 evidence is unavailable, the caller can still receive an unverified answer. If evidence
 contradicts the answer, Lasso rejects that answer and tries another eligible upstream. When
 every answer is rejected, the client gets a retryable `-32000` error,
