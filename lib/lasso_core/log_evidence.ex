@@ -320,18 +320,31 @@ defmodule LassoCore.LogEvidence do
   end
 
   @doc """
-  Whether the rows name each `{number, hash}` block: at least one row there, and every row there
-  naming that hash.
+  The `{number, hash}` blocks the rows have no row in, or `:other` when a row at one of them
+  names another hash. The rows name each block they have a row in.
   """
-  @spec backs?([{non_neg_integer(), <<_::256>>}], [map()]) :: boolean()
-  def backs?(blocks, rows) do
-    :lists.all(
-      fn {number, hash} ->
-        at = :lists.filter(fn row -> row_number(row) == {:ok, number} end, rows)
-        at != [] and :lists.all(fn row -> row_hash(row) == {:ok, hash} end, at)
-      end,
-      blocks
-    )
+  @spec unbacked([{non_neg_integer(), <<_::256>>}], [map()]) ::
+          [{non_neg_integer(), <<_::256>>}] | :other
+  def unbacked(blocks, rows) do
+    at =
+      :lists.map(
+        fn {number, hash} ->
+          {number, hash, :lists.filter(fn row -> row_number(row) == {:ok, number} end, rows)}
+        end,
+        blocks
+      )
+
+    other? =
+      :lists.any(
+        fn {_number, hash, at} ->
+          not :lists.all(fn row -> row_hash(row) == {:ok, hash} end, at)
+        end,
+        at
+      )
+
+    if other?,
+      do: :other,
+      else: :lists.flatmap(fn {n, hash, at} -> if(at == [], do: [{n, hash}], else: []) end, at)
   end
 
   @doc "The numbered blocks the answer has no row in, each with its evidence's hash or `nil`."

@@ -522,15 +522,13 @@ defmodule Lasso.RPC.RequestRunner do
   defp verify_logs(state, report), do: {state, report}
 
   # Whether any header disagreed in the request, and whether a complete finding may then replace
-  # the held answer: on another operator's evidence, on a cross-checked match during a dispute, or
-  # whenever nothing disagreed.
+  # the held answer: on another operator's evidence, or whenever nothing disagreed.
   defp trust(finding, plan, held) do
     disagreed? =
       match?(%{finding: %{verdict: {:unverified, reason}}} when reason in @disputed, held) or
         match?(%{disagreed: true}, plan)
 
-    vouched? = match?(%{vouched: true}, plan) and match?(%{finding: %{verdict: @contested}}, held)
-    {disagreed?, finding.basis == :independent or vouched? or not disagreed?}
+    {disagreed?, finding.basis == :independent or not disagreed?}
   end
 
   # An alternate that replaces an answer whose own header named another block or never came, or

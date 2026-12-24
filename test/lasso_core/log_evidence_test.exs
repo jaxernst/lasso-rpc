@@ -289,15 +289,16 @@ defmodule LassoCore.LogEvidenceTest do
     assert [] = LogEvidence.named_blocks([{:hash, ctx.block.hash}], evidence, forked)
   end
 
-  test "backs?/2 needs rows at each block, every one naming its hash", ctx do
+  test "unbacked/2 lists the blocks the rows leave out, unless a row names another hash", ctx do
     hash = ctx.block.hash
+    n = ctx.number
     forked = Enum.map(ctx.logs, &Map.put(&1, "blockHash", @fork))
 
-    assert LogEvidence.backs?([{ctx.number, hash}], ctx.logs)
-    refute LogEvidence.backs?([{ctx.number, hash}], [])
-    refute LogEvidence.backs?([{ctx.number, hash}], forked)
-    refute LogEvidence.backs?([{ctx.number, hash}], ctx.logs ++ forked)
-    refute LogEvidence.backs?([{ctx.number, hash}, {ctx.number + 1, hash}], ctx.logs)
+    assert LogEvidence.unbacked([{n, hash}], ctx.logs) == []
+    assert LogEvidence.unbacked([{n, hash}], []) == [{n, hash}]
+    assert LogEvidence.unbacked([{n, hash}], forked) == :other
+    assert LogEvidence.unbacked([{n, hash}], ctx.logs ++ forked) == :other
+    assert LogEvidence.unbacked([{n, hash}, {n + 1, hash}], ctx.logs) == [{n + 1, hash}]
   end
 
   test "unnamed/3 lists each numbered block the answer has no row in, with its evidence's hash",
