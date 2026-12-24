@@ -11,10 +11,11 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   ## Health Writes
 
   Each successful poll writes `http_status: :healthy` to `{:health_block_sync, instance_id}`
-  in ETS and signals circuit breaker recovery. Failed polls write `http_status` as
-  `:degraded` (2+) or `:unhealthy` (5+). A poll whose dial the origin resolver refused
-  writes nothing and counts as no failure. This key is exclusively owned by HttpStrategy;
-  ProbeCoordinator writes to `{:health_probe, instance_id}` separately.
+  in ETS. Failed polls write `http_status` as `:degraded` (2+) or `:unhealthy` (5+). A poll
+  that Lasso refused before sending, because the origin resolver refused its dial or
+  admission refused its only route, writes nothing and counts as no failure. This key is
+  exclusively owned by HttpStrategy; ProbeCoordinator writes to `{:health_probe, instance_id}`
+  separately.
 
   ## Poll Telemetry
 
@@ -33,7 +34,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   ## Circuit Breaker Integration
 
   Goes through the shared HTTP circuit breaker keyed by `{instance_id, :http}`.
-  When the circuit is open, polling is skipped.
+  When the circuit is open, admission refuses the poll before it is sent.
   """
 
   @behaviour Lasso.BlockSync.Strategy
@@ -48,7 +49,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   alias Lasso.Providers.{Catalog, HeadEvidence, InstanceState}
   alias Lasso.RPC.AttemptTerminal
   alias Lasso.RPC.AttemptTerminal.PredispatchFailure
-  alias Lasso.RPC.{RequestOptions, RequestPipeline, Response}
+  alias Lasso.RPC.{RequestContext, RequestOptions, RequestPipeline, Response}
 
   @default_poll_interval_ms 15_000
   @default_timeout_ms 3_000
@@ -457,6 +458,15 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
 
   defp dispatched_to_plan?(_ctx, _plan), do: false
 
+  # Admission (an open or busy circuit, chain identity, provider capacity) refused the only
+  # route, so nothing reached the upstream. A deadline spent before sending still counts.
+  defp refused_before_send?(%{terminal_attempt_fact: nil} = ctx) do
+    RequestContext.dispatch_count(ctx) == 0 and
+      RequestContext.terminal_reason(ctx) != :deadline_exhausted
+  end
+
+  defp refused_before_send?(_ctx), do: false
+
   defp dispatched?(%AttemptTerminal.Response{}), do: true
   defp dispatched?(%AttemptTerminal.InvalidResponse{}), do: true
   defp dispatched?(%AttemptTerminal.TransportFailure{dispatch_certainty: :dispatched}), do: true
@@ -598,10 +608,15 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
           {:error, :local_refusal}
 
         {:error, reason, ctx} ->
-          %{
-            normalize_poll_outcome({:error, consume_poll_error(reason)})
-            | dispatched: dispatched_to_plan?(ctx, plan)
-          }
+          if refused_before_send?(ctx) do
+            consume_poll_error(reason)
+            {:error, :local_refusal}
+          else
+            %{
+              normalize_poll_outcome({:error, consume_poll_error(reason)})
+              | dispatched: dispatched_to_plan?(ctx, plan)
+            }
+          end
       end
     end
   end

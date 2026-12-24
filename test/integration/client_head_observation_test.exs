@@ -3,6 +3,7 @@ defmodule Lasso.RPC.ClientHeadObservationTest do
 
   alias Lasso.BlockSync.Registry, as: BlockSyncRegistry
   alias Lasso.BlockSync.Strategies.HttpStrategy
+  alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.Providers.{Catalog, InstanceState}
   alias Lasso.RPC.Response.Success
@@ -89,6 +90,56 @@ defmodule Lasso.RPC.ClientHeadObservationTest do
 
     assert InstanceState.read_rate_limit(instance_id, :http).remaining_ms in 4_001..5_000
     refute HttpStrategy.due?(state, System.system_time(:millisecond) + 10_000, 0)
+    HttpStrategy.stop(state)
+  end
+
+  test "a head poll that Lasso refused before sending leaves transport health as it was", %{
+    chain: chain
+  } do
+    setup_providers([
+      %{id: "poll-refused", priority: 1, behavior: :healthy, background_observations: false}
+    ])
+
+    instance_id = Catalog.lookup_instance_id("public", chain, "poll-refused")
+    CircuitBreaker.open({instance_id, :http})
+
+    Lasso.Test.Eventually.assert_eventually(fn ->
+      match?(%{state: :open}, CircuitBreaker.get_state({instance_id, :http}))
+    end)
+
+    :ets.insert(
+      :lasso_instance_state,
+      {{:health_block_sync, instance_id}, %{http_status: :healthy, last_health_check: 1}}
+    )
+
+    {:ok, state} =
+      HttpStrategy.start(chain, instance_id,
+        parent: self(),
+        poll_interval_ms: 10_000,
+        route_resolver: fn _, _ -> {:ok, "public", "poll-refused"} end
+      )
+
+    state = %{state | consecutive_failures: 1}
+
+    state =
+      Enum.reduce(1..3, state, fn _, state ->
+        assert {:polling, state} = HttpStrategy.poll(state)
+
+        assert_receive {:http_strategy, :poll_result, ^instance_id, owner_id, owner_pid, outcome},
+                       5_000
+
+        assert {:ok, state} =
+                 HttpStrategy.handle_message({:poll_result, owner_id, owner_pid, outcome}, state)
+
+        state
+      end)
+
+    assert state.consecutive_failures == 1
+
+    assert [{{:health_block_sync, ^instance_id}, %{http_status: :healthy, last_health_check: 1}}] =
+             :ets.lookup(:lasso_instance_state, {:health_block_sync, instance_id})
+
+    refute_received {:status, _, :http, _}
     HttpStrategy.stop(state)
   end
 

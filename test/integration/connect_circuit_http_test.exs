@@ -7,7 +7,7 @@ defmodule Lasso.ConnectCircuitHTTPTest do
   alias Lasso.Core.Support.CircuitBreaker.Snapshot
   alias Lasso.Core.Support.GapFiller
   alias Lasso.Providers
-  alias Lasso.Providers.Catalog
+  alias Lasso.Providers.{Catalog, InstanceState}
   alias Lasso.RPC.TransportRegistry
   alias Lasso.Test.Eventually
 
@@ -241,6 +241,36 @@ defmodule Lasso.ConnectCircuitHTTPTest do
     after
       HttpStrategy.stop(poll)
     end
+  end
+
+  @tag cooldown_ms: 60_000
+  test "head polls the upstream refuses count against its health, and ones the circuit refuses don't",
+       ctx do
+    assert %{"result" => "a"} = rpc(ctx.chain)
+    :ok = Plug.Cowboy.shutdown(ctx.a.ref)
+    {instance, :http} = breaker = breaker(ctx)
+    {:ok, poll} = HttpStrategy.start(ctx.chain, instance, poll_interval_ms: 60_000)
+
+    poll = Enum.reduce(1..2, poll, fn _, poll -> poll!(poll) end)
+    assert poll.consecutive_failures == 2
+    assert %{http_status: :degraded} = health = InstanceState.read_block_sync_health(instance)
+
+    CircuitBreaker.open(breaker)
+    Eventually.assert_eventually(fn -> CircuitBreaker.get_state(breaker).state == :open end)
+
+    # Three more counted failures would reach the unhealthy mark.
+    poll = Enum.reduce(1..3, poll, fn _, poll -> poll!(poll) end)
+    assert poll.consecutive_failures == 2
+    assert InstanceState.read_block_sync_health(instance) == health
+    HttpStrategy.stop(poll)
+  end
+
+  defp poll!(poll) do
+    {:polling, poll} = HttpStrategy.poll(poll)
+    assert_receive {:http_strategy, :poll_result, _instance, id, pid, outcome}, 5_000
+    assert %{result: {:error, _reason}} = outcome
+    {:ok, poll} = HttpStrategy.handle_message({:poll_result, id, pid, outcome}, poll)
+    poll
   end
 
   defp put_method_timeout(method, timeout_ms) do
