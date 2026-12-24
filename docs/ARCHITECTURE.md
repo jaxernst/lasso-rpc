@@ -1349,7 +1349,9 @@ A refusal during a rest can extend its expiry, including when a spent plan calls
 hour. It does not advance the doubling schedule. A successful routed request on the
 same instance and transport, including a head check, clears the rest and resets the
 schedule if the request started at or after the time the rest began or was last
-extended. A chain identity probe's refusal, HTTP 402
+extended. The start is reckoned as the time the answer arrived less the attempt's
+latency, so a slow answer sent just before a refusal can end that rest early, and the
+provider is then refused once more. A chain identity probe's refusal, HTTP 402
 included, rests the provider by the same rule. While it rests, the provider ranks after every
 provider that is not resting, and it still serves when no other route remains. The
 rest covers that transport of that instance only, so the provider's other transport and its other chains keep serving.
