@@ -893,17 +893,22 @@ null block, a late or failed read, or a route that cannot serve headers leaves t
 as it is and unverified (`unnamed`). That header is not read from a route whose reads failed in
 the last ten seconds, and a header read that errs or runs late marks the route so, as an
 evidence fetch does. Rows in a block name its hash, so a block with a returned
-row needs no such read. Evidence for a numbered block never convicts an answer on its
-source's word alone when the answer names no row in that block, or names another block there.
-At any height, such an answer is convicted only when one header read during the request reports
-the evidence's hash. That header comes from the answering upstream, whose own block then shows
-its answer wrong, or, when its route cannot be used, from the first route, as evidence reads
-order them, whose known operator is neither the answering upstream's nor the evidence source's,
-so a second endpoint of the source cannot convict an answer. The read gets the rest of the
-answer's wait. A header naming another hash leaves the answer unverified (`sources_disagree`).
-A null block from the answering upstream's own route says it has not reached the block
-(`unreached`); a late, failed or unreadable header, a null block from another route, or no such
-route leaves it `unconfirmed`.
+row needs no such read. No header proves logs wrong; only receipts do. Rows at a numbered height that name another hash
+than the evidence's are judged by that block's receipts, read by hash within the same wait. The
+header hash commits the receipts root, so any route may serve it; the instance whose header named
+the evidence's block is asked last. Receipts that refuse the rows contradict the answer, and so
+does a block no route returns (`different_block`): the rows name a block no upstream holds. An
+answer with no row in a numbered block names that block only through its own upstream's header,
+read within the remaining wait. Naming the evidence's hash, that block's receipts refuse an
+answer missing one of its logs; naming another hash, that block is read by hash and judges the
+answer the same way. A null block from the answering upstream's own route says it has not
+reached the block (`unreached`); a late, failed or unreadable header, or a route that cannot
+serve headers, leaves it `unconfirmed`. A match on the block the answer names proves its
+contents, not that the block is on the chain. One header by number, read within the same wait
+from a known operator that is neither the answering upstream's, the evidence source's nor the
+instance's that named the other block, backs it when it names the answer's hash, and the answer
+is served unverified (`sources_disagree`). Without that header the answer is held as
+`sources_disagree`, as it is when the block's evidence does not arrive in time.
 A contradiction (an omitted, altered, extra or
 reordered row) releases the answer and fails over like a typed head-policy rejection, within the
 request's pins, deadline and send budget, and exhaustion answers
@@ -928,8 +933,9 @@ goes on. For an answer held for another reason, the first alternate that
 matches the evidence is served, as is one that holds every log the evidence has
 (`beyond_receipts`, `bloom_only`) or that no check judged (`disabled`); any other is released
 and the walk goes on. A checked alternate replaces an `unconfirmed`, `sources_disagree` or `transaction_hash_mismatch`
-hold only when its evidence is `independent`, so a provider, or another endpoint of its operator,
-whose answer matches a block it invented itself never does, even when the held answer's own header
+hold only when its evidence is `independent`, or, for a `sources_disagree` hold, when its
+cross-check header names its block, so a provider, or another endpoint of its operator, whose
+answer matches a block it invented itself never does, even when the held answer's own header
 was only late. Such a replacement, and any alternate served after a header in the request named
 another block, is served unverified (`sources_disagree`): the held answer's upstream was never
 shown to hold the same block, and a block that hashes correctly is not shown to be on the chain.
@@ -942,40 +948,13 @@ behind and answers `[]` is replaced when an honest one is available. A held `sou
 answer is the exception: upstreams name different blocks at one height and none of the others
 settled it, so the caller gets the retryable `-32000 Upstreams disagree about this block, retry`
 instead, its Outcome carries `log_dispute: true`, and `[:lasso, :rpc, :log_evidence, :dispute]`
-counts it. Before that, a dispute has two sides: the original evidence, and the evidence of the
-instance whose header named the other block, which is the answering upstream, or the third
-route that confirmed or cross-checked for it. The first instance is kept when headers conflict
-at two heights. Each alternate is judged on the original evidence first. While the dispute is
-open, an alternate settles nothing unless it names its own block at every numbered height,
-through its rows there or its own upstream's header: for each numbered height where it has no
-row, a match included, that header is read from the alternate's own route within the remaining
-wait, never from a third one. When every such header names the original evidence's hash, the
-first verdict stands: a match on evidence another operator supplied is served, unverified
-(`sources_disagree`), and a contradiction is refused. When one names another hash, or a row names another
-block (`different_block`), the alternate is judged on the other side: every block of the
-request read afresh from that instance, once per request, within the request's 500 ms, by
-fetches of the request's own that read no other instance, use no cached block another instance
-supplied, and leave a cached block credited to the instance that supplied it. A full match there
-is served unverified as `sources_disagree`, never verified. When the alternate
-supplied the second side's evidence, Lasso serves it unverified only if its returned logs also
-matched the original evidence at every height and other instances supplied all of that evidence. Each side is used whole: for each numbered height, the hash
-identified by the alternate's rows or its own header must match the corresponding block on the
-same side used to check all returned logs, so an alternate naming a third block, or one block of
-each side, is not served. When any of its headers is missing,
-late, failed, or its upstream cannot serve headers, the alternate is refused, so an empty answer
-from an upstream that is behind matches neither side. With no such instance, one no longer
-eligible in the request's scope, or that side's reads failed or late, the dispute stands. Once
-any header in a request has named another block, a match on the
-alternate's own evidence alone cannot replace a held answer for the rest of that request, even one
-held only as
-`unconfirmed`. During a dispute, such a match that names the original evidence's block at every
-height is served unverified (`sources_disagree`) when, for each height whose evidence the
-alternate supplied, a verified header from a third witness names the same hash. The third
-witness has a known operator key distinct from the alternate's, the evidence source's and the
-conflicting side's, is a route the profile allows
-whose reads have not failed lately, and is read within the request's 500 ms, both heights at
-once. Another hash, or no header in time, refuses the match. A full match on original evidence
-supplied entirely by other operators needs no third header and is served unverified the same way. `LassoCore.LogEvidence.on_dispute/0` holds the choice of the error;
+counts it. Before that, the other candidates are tried. An alternate whose rows name the held
+answer's block at every disputed height, from a known operator other than the held answer's,
+stands behind it: it is judged against that block's evidence, served unverified
+(`sources_disagree`) on a match and refused on a contradiction. Any other alternate is judged
+against the original evidence as a first answer would be, and settles nothing when it disputes a
+block as well. A match on an alternate's own evidence is cross-checked by a header from another
+operator, never from the held answer's upstream. `LassoCore.LogEvidence.on_dispute/0` holds the choice of the error;
 `:serve_marked` serves the answer unverified as for any other hold. A check that could not
 finish never becomes this error. The check's limits are listed in [Log verification](LOG_VERIFICATION.md#limits).
 If the caller has gone, the runner releases the answer. Outside a hold, late, failed or unreadable evidence, a crash, or a full

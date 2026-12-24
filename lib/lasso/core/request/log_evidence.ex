@@ -25,11 +25,11 @@ defmodule Lasso.RPC.LogEvidence do
   An answer waits for evidence at most `wait_ms/0` per request, and never within 50 ms of the
   deadline. Missing or unreadable evidence leaves it unchanged and unverified.
   Within that wait, rows in a block proven only by its bloom get its receipts from a further
-  fetch, and a verdict that rests on one source's block of a numbered height is confirmed by a
-  header read now, at any height: from the answering route, or, when that route cannot be used,
-  from one whose known operator is neither the source's nor the answering one's. The same hash
-  convicts; another hash, or none in time, leaves the answer unverified. Only a contradiction rejects the answer,
-  which then fails over like a typed head-policy rejection.
+  fetch. No header proves logs wrong; only receipts do. Rows naming another block than the
+  evidence's are judged by that block's receipts, read by hash, and an answer missing a log of a
+  numbered block is refused only once its own upstream's header names the evidence's block.
+  Only a contradiction rejects the answer, which then fails over like a typed head-policy
+  rejection.
   """
 
   require Logger
@@ -60,6 +60,8 @@ defmodule Lasso.RPC.LogEvidence do
   @rows_heap_words 8_388_608
   @event [:lasso, :rpc, :log_evidence]
   @methods ["eth_getBlockByNumber", "eth_getBlockByHash", "eth_getBlockReceipts"]
+  # A block every route read answered without, or with another block.
+  @absent [:evidence_unavailable, :evidence_mismatch]
 
   @type plan :: map() | {:uncovered, atom()} | :off | nil
 
@@ -173,10 +175,10 @@ defmodule Lasso.RPC.LogEvidence do
           plan = await(plan, until_us)
           verdict = LogEvidence.judge(plan.selectors, plan.results, plan.filter, rows)
           {verdict, plan} = prove_rows(verdict, plan, rows, until_us)
-          settle(verdict, plan, rows, walk.channel, until_us)
+          settle(verdict, %{plan | backed: false, vouched: false}, rows, walk.channel, until_us)
 
         _unreadable ->
-          {{:unverified, :unreadable_answer}, %{plan | conflict: nil, named: nil, headers: []}}
+          {{:unverified, :unreadable_answer}, %{plan | backed: false, vouched: false}}
       end
 
     waited_us = now_us() - started_us
@@ -186,20 +188,21 @@ defmodule Lasso.RPC.LogEvidence do
   rescue
     error ->
       Logger.warning("Log evidence check failed: #{Exception.message(error)}")
-      {unverified(:evidence_failed), %{plan | named: nil, headers: []}}
+      {unverified(:evidence_failed), %{plan | backed: false, vouched: false}}
   end
 
   defp verify(plan, _walk), do: {unverified(:unreadable_answer), plan}
 
   defp unverified(reason), do: LogEvidence.finding({:unverified, reason}, [], %{}, %{}, nil)
 
-  # The finding with its basis judged by operator: evidence from any upstream of the answering
-  # operator, or from one whose operator is unknown, is the answer's own.
+  # The finding with its basis judged by operator over the blocks it was judged against: evidence
+  # from any upstream of the answering operator, or from one whose operator is unknown, is the
+  # answer's own.
   defp finding(verdict, selectors, results, sources, channel) do
     own = SiblingLast.operator(channel)
 
     sources =
-      Map.new(sources, fn {selector, instance} ->
+      Map.new(Map.take(sources, selectors), fn {selector, instance} ->
         operator = instance_operator(instance)
         {selector, if(independent?(operator, [own]), do: operator, else: :own)}
       end)
@@ -209,10 +212,9 @@ defmodule Lasso.RPC.LogEvidence do
 
   @doc "Stops delivery of evidence the request no longer waits for."
   @spec close(plan()) :: :ok
-  def close(%{alias: alias, owners: owners} = plan) when is_reference(alias) do
+  def close(%{alias: alias, owners: owners}) when is_reference(alias) do
     :erlang.unalias(alias)
     for {ref, _selector} <- owners, do: Process.demonitor(ref, [:flush])
-    with {:read, side} <- plan.side, do: close(side)
     :ok
   end
 
@@ -483,14 +485,10 @@ defmodule Lasso.RPC.LogEvidence do
     plan = %{
       scope: scope,
       share: share,
-      only: nil,
-      conflict: nil,
       disagreed: false,
-      named: nil,
-      headers: [],
-      agreed: false,
+      disputed: nil,
+      backed: false,
       vouched: false,
-      side: nil,
       candidates: candidates,
       selectors: selectors,
       filter: filter,
@@ -567,86 +565,13 @@ defmodule Lasso.RPC.LogEvidence do
       nil ->
         if claim_fetch() do
           %{scope: scope, candidates: candidates} = plan
-          reads = {spares(selector, head), last, plan.only}
+          reads = {spares(selector, head), last}
           pid = spawn(fn -> own(scope, identity, subscriber, candidates, reads) end)
           watch(plan, pid, selector)
         else
           put_result(plan, selector, {:unverified, :evidence_busy})
         end
     end
-  end
-
-  @doc """
-  Keeps, for an answer held because upstreams disagree about a block, the instance whose header
-  named the other block, which `second/2` reads the dispute's other side from.
-  """
-  @spec contest(plan()) :: plan()
-  def contest(%{conflict: conflict} = plan) when conflict != nil,
-    do: %{plan | side: {:from, conflict}}
-
-  def contest(plan), do: plan
-
-  @doc """
-  The finding on the walk's answer against the other side of the held dispute: the evidence for
-  every block of the request read afresh from the instance whose header conflicted, once per
-  request and within the request's wait, in fetches of its own that use no block another
-  instance supplied. With no such instance, or none eligible in the request's scope, the answer
-  is left unverified.
-  """
-  @spec second(plan(), map()) :: {LogEvidence.finding(), plan()}
-  def second(%{side: {:from, instance}} = plan, walk) do
-    side = %{
-      plan
-      | only: instance,
-        share: {:only, make_ref()},
-        results: %{},
-        sources: %{},
-        owners: %{},
-        alias: :erlang.alias()
-    }
-
-    second(%{plan | side: read_side(side)}, walk)
-  end
-
-  def second(%{side: {:read, side}} = plan, %{ctx: ctx} = walk) do
-    started_us = now_us()
-    side = await(side, wait_until(plan, ctx, started_us))
-
-    verdict =
-      case walk.attempt.decision do
-        {:ok, %Success{} = answer} -> judge_side(side, plan.headers, rows(answer))
-        _unreadable -> {:unverified, :unreadable_answer}
-      end
-
-    finding = finding(verdict, side.selectors, side.results, side.sources, walk.channel)
-    waited_us = plan.waited_us + now_us() - started_us
-    {finding, %{plan | side: {:read, side}, waited_us: waited_us}}
-  rescue
-    error ->
-      Logger.warning("Log evidence check failed: #{Exception.message(error)}")
-      {unverified(:evidence_failed), plan}
-  end
-
-  def second(%{side: {:failed, _instance}} = plan, _walk),
-    do: {unverified(:evidence_failed), plan}
-
-  def second(plan, _walk), do: {unverified(:no_evidence_route), plan}
-
-  # A side whose fetches could not start is closed and never fetched again in the request.
-  defp read_side(side) do
-    head = head(elem(side.scope, 0))
-    {:read, Enum.reduce(side.selectors, side, &fetch(&2, &1, side.filter, head))}
-  rescue
-    error ->
-      Logger.warning("Log evidence check failed: #{Exception.message(error)}")
-      close(side)
-      {:failed, side.only}
-  end
-
-  defp judge_side(side, headers, {:ok, rows}) do
-    if LogEvidence.names_side?(headers, side.results),
-      do: LogEvidence.judge(side.selectors, side.results, side.filter, rows),
-      else: {:unverified, :sources_disagree}
   end
 
   defp watch(plan, pid, selector),
@@ -705,7 +630,7 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   defp run(claim, {scope, selector}, subscriber, candidates, reads) do
-    {spares, last, only} = reads
+    {spares, last} = reads
     {channel, rest} = candidates
 
     fetch = %{
@@ -719,8 +644,7 @@ defmodule Lasso.RPC.LogEvidence do
       until_us: 0,
       header: nil,
       receipts: false,
-      reads: %{},
-      only: only
+      reads: %{}
     }
 
     until_us = now_us() + @wait_ms * 1_000
@@ -729,8 +653,6 @@ defmodule Lasso.RPC.LogEvidence do
     routes =
       Enum.reject(routes, &(&1.instance_id in last)) ++
         for(id <- last, r <- routes, r.instance_id == id, do: r)
-
-    routes = if only, do: Enum.filter(routes, &(&1.instance_id == only)), else: routes
 
     case routes do
       [route | spare] -> collect(use_route(%{fetch | spare: Enum.take(spare, spares)}, route))
@@ -818,16 +740,14 @@ defmodule Lasso.RPC.LogEvidence do
 
   # A block the node already holds under the verified header's hash needs no receipts read; it
   # stays credited to the route that named the hash. A header is kept only when nothing is cached
-  # under its hash, so repeated reads of one block neither rewrite nor recount it. A fetch that
-  # reads one instance only uses no block another instance supplied.
+  # under its hash, so repeated reads of one block neither rewrite nor recount it.
   defp read_done(fetch, :header, {:ok, json}) do
     with {:verified, header} <- LogProof.verify_header(json),
          true <- LogEvidence.names?(fetch.selector, header) do
       fetch = %{fetch | header: {header, json}}
-      only = fetch.only
 
       case Cache.get(fetch.chain_id, header.hash) do
-        {:verified, block, supplier} when only in [nil, supplier] ->
+        {:verified, block, _supplier} ->
           {:done, fetch, {:verified, block}}
 
         cached ->
@@ -849,18 +769,10 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp read_done(fetch, _kind, {:error, reason}), do: {:done, fetch, {:unverified, reason}}
 
-  # A single-instance read leaves a block another instance supplied credited to that one.
   defp read_done(fetch, :receipts, evidence) do
-    if is_nil(fetch.only) or not held?(fetch.chain_id, evidence),
-      do: Cache.put_block(fetch.chain_id, evidence, fetch.route.instance_id)
-
+    Cache.put_block(fetch.chain_id, evidence, fetch.route.instance_id)
     {:done, fetch, evidence}
   end
-
-  defp held?(chain_id, {:verified, block}),
-    do: match?({:verified, _block, _supplier}, Cache.get(chain_id, block.hash))
-
-  defp held?(_chain_id, _evidence), do: false
 
   # Receipts are read by the verified header's hash, so an upstream that has moved to another
   # block at that height lacks them instead of answering with the other block's.
@@ -1076,78 +988,172 @@ defmodule Lasso.RPC.LogEvidence do
     min(started_us + budget_us, RequestContext.deadline_us(ctx) - @delivery_reserve_us)
   end
 
-  # Before a dispute, the blocks to confirm are read again, a same-source match is cross-checked,
-  # keeping the first instance whose header named another hash, and a match on others' evidence
-  # needs the answering upstream to name each numbered block its rows leave out. During one, the alternate's own
-  # upstream names each numbered block its rows leave out, and those hashes bind the side that
-  # settles it.
-  defp settle(verdict, %{side: nil} = plan, rows, channel, until_us) do
-    {verdict, conflict} =
-      verdict
-      |> confirm(plan, rows, channel, until_us)
-      |> vouched(plan, channel, until_us)
-      |> named(plan, rows, channel, until_us)
-
-    {verdict, %{plan | conflict: conflict, disagreed: plan.disagreed or conflict != nil}}
-  end
-
-  defp settle(verdict, plan, rows, channel, until_us) do
-    route = if names_blocks?(plan, channel), do: channel
-
-    read =
-      for {selector, hash} <- LogEvidence.unnamed(plan.selectors, plan.results, rows) do
-        own = hash && header_hash(plan, selector, route, until_us)
-        {{selector, own}, outcome(own, hash)}
-      end
-
-    {headers, outcomes} = Enum.unzip(read)
-
-    named = LogEvidence.named(verdict, outcomes)
-    vouched? = named == :same and verdict == :matched and third_agrees?(plan, channel, until_us)
-
-    plan = %{
-      plan
-      | named: named,
-        headers: headers,
-        agreed: verdict == :matched,
-        vouched: vouched?
-    }
-
-    {if(outcomes == [], do: verdict, else: LogEvidence.confirmed(verdict, outcomes)), plan}
-  end
-
-  # A match on blocks the alternate supplied itself counts during a dispute only when, for each,
-  # a header from an instance that is neither the alternate nor the dispute's other side names
-  # the same hash.
-  defp third_agrees?(plan, channel, until_us) do
-    read = cross_check(plan, channel, [side_instance(plan.side)], until_us)
-    Enum.all?(read, fn {_route, outcome} -> outcome == :same end)
-  end
-
-  defp side_instance({:from, instance}), do: instance
-  defp side_instance({:read, side}), do: side.only
-  defp side_instance({:failed, instance}), do: instance
-
-  defp confirm(verdict, plan, rows, channel, until_us) do
-    case LogEvidence.to_confirm(verdict, plan.selectors, plan.results, plan.filter, rows) do
-      [] ->
-        {verdict, nil}
-
-      blocks ->
-        read =
-          for block <- blocks do
-            route = confirming_route(plan, block, channel, until_us)
-            outcome = compare(plan, block, route, until_us)
-            {route, if(outcome == :absent and route != channel, do: :none, else: outcome)}
-          end
-
-        outcomes = for {_route, outcome} <- read, do: outcome
-        {LogEvidence.confirmed(verdict, outcomes), conflict(read)}
+  # A block the answer and its evidence disagree about is judged by the receipts of the block the
+  # answer names there; a match on the answering operator's own evidence is cross-checked, and a
+  # match on others' evidence needs the answering upstream to name each numbered block its rows
+  # leave out. While a dispute is open, an alternate whose rows name each of the held answer's
+  # blocks is judged against them and backs them; any other is judged against the evidence, and
+  # settles nothing when it disputes a block too.
+  defp settle(verdict, %{disputed: nil} = plan, rows, channel, until_us) do
+    case disputes(verdict, plan, rows, channel, until_us) do
+      {:disputed, blocks} -> dispute(verdict, blocks, plan, rows, {channel, until_us})
+      {:vouched, verdict} -> {verdict, %{plan | vouched: true}}
+      {:settled, verdict} -> {named(verdict, plan, rows, channel, until_us), plan}
     end
   end
 
-  defp conflict(read),
-    do: Enum.find_value(read, fn {route, outcome} -> outcome == :other && route.instance_id end)
+  defp settle(verdict, %{disputed: disputed} = plan, rows, channel, until_us) do
+    cond do
+      not LogEvidence.backs?(disputed.blocks, rows) ->
+        case disputes(verdict, plan, rows, channel, until_us) do
+          {:disputed, _blocks} -> {{:unverified, :sources_disagree}, plan}
+          {:vouched, verdict} -> {verdict, %{plan | vouched: true}}
+          {:settled, verdict} -> {named(verdict, plan, rows, channel, until_us), plan}
+        end
+
+      independent?(SiblingLast.operator(channel), [disputed.operator]) ->
+        backed = %{plan | selectors: disputed.selectors}
+
+        case LogEvidence.judge(backed.selectors, backed.results, backed.filter, rows) do
+          :matched -> {{:unverified, :sources_disagree}, %{backed | backed: true}}
+          {:contradicted, _reason} = refused -> {refused, plan}
+          _unproven -> {{:unverified, :sources_disagree}, plan}
+        end
+
+      true ->
+        {{:unverified, :sources_disagree}, plan}
+    end
+  end
+
+  # Each disputed block with the hash the answer names there and the instance that named the
+  # other one, or the verdict when nothing is disputed.
+  defp disputes({:unverified, :different_block} = verdict, plan, rows, _channel, _until_us) do
+    case LogEvidence.named_blocks(plan.selectors, plan.results, rows) do
+      [] -> {:settled, verdict}
+      blocks -> {:disputed, for({s, hash} <- blocks, do: {s, hash, Map.get(plan.sources, s)})}
+    end
+  end
+
+  defp disputes({:contradicted, :missing} = verdict, plan, rows, channel, until_us) do
+    case LogEvidence.to_confirm(verdict, plan.selectors, plan.results, plan.filter, rows) do
+      [] -> {:settled, verdict}
+      blocks -> confirm(verdict, blocks, plan, channel, until_us)
+    end
+  end
+
+  defp disputes(:matched, plan, _rows, channel, until_us), do: vouched(plan, channel, until_us)
+  defp disputes(verdict, _plan, _rows, _channel, _until_us), do: {:settled, verdict}
+
+  # An answer with no row in a numbered block names its block only through its own upstream's
+  # header, read now: naming the evidence's block, that block's receipts refuse the answer, and
+  # naming another, that block's receipts judge it. Without a header in time, or from a route the
+  # profile keeps from headers, the answer is unverified.
+  defp confirm(verdict, blocks, plan, channel, until_us) do
+    route = if names_blocks?(plan, channel), do: channel
+
+    read =
+      for {selector, hash} <- blocks,
+          do: {selector, hash, own_header(plan, selector, route, until_us)}
+
+    case for {s, hash, named} <- read, is_binary(named), named != hash, do: s do
+      [] ->
+        outcomes = for {_s, hash, named} <- read, do: if(named == hash, do: :same, else: named)
+        {:settled, LogEvidence.confirmed(verdict, outcomes)}
+
+      others ->
+        {:disputed,
+         for({s, _hash, named} <- read, s in others, do: {s, named, Map.get(plan.sources, s)})}
+    end
+  end
+
+  defp own_header(plan, selector, %Channel{} = route, until_us) do
+    if until_us > now_us() do
+      case header_at(route, plan, selector, until_us) do
+        {:error, :evidence_unavailable} -> :absent
+        read -> read_hash(read, selector) || :none
+      end
+    else
+      :none
+    end
+  end
+
+  defp own_header(_plan, _selector, nil, _until_us), do: :none
+
+  # The answer is judged with each disputed block's evidence read by hash within the same wait,
+  # the other side's routes last. A match proves the answer's contents but not that its blocks
+  # are on the chain, so it is served unverified once another operator backs them, and otherwise
+  # held until an alternate does. Rows the receipts do not hold, or a block no route returns,
+  # refuse it; evidence that does not come in time leaves the dispute standing.
+  defp dispute(answered, blocks, plan, rows, {channel, until_us}) do
+    others = for {_s, _hash, instance} <- blocks, instance != nil, do: instance
+    named = Map.new(blocks, fn {s, hash, _instance} -> {s, {:hash, hash}} end)
+    head = head(elem(plan.scope, 0))
+    proving = %{plan | selectors: Enum.map(plan.selectors, &Map.get(named, &1, &1))}
+
+    proving =
+      named
+      |> Map.values()
+      |> Enum.uniq()
+      |> Enum.reduce(proving, fn selector, proving ->
+        case cached(proving.scope, selector, proving.filter) do
+          {:settled, evidence, source} -> settle(proving, selector, evidence, source)
+          :missing -> fetch(proving, selector, proving.filter, head, others)
+        end
+      end)
+      |> await(until_us)
+
+    {verdict, proving} =
+      proving.selectors
+      |> LogEvidence.judge(proving.results, proving.filter, rows)
+      |> prove_rows(proving, rows, until_us)
+
+    absent? =
+      Enum.any?(Map.values(named), fn selector ->
+        match?({:unverified, reason} when reason in @absent, proving.results[selector])
+      end)
+
+    held = %{proving | selectors: plan.selectors}
+
+    cond do
+      verdict == :matched -> backing(blocks, others, proving, held, {channel, until_us})
+      match?({:contradicted, _reason}, verdict) -> {verdict, held}
+      absent? or verdict == {:unverified, :different_block} -> {refusal(answered), held}
+      true -> {{:unverified, :sources_disagree}, %{held | disagreed: true}}
+    end
+  end
+
+  defp refusal({:contradicted, _reason} = verdict), do: verdict
+  defp refusal(_verdict), do: {:contradicted, :different_block}
+
+  # One header from a known operator that is neither the answering one's nor the other side's
+  # backs a block when it names the answer's hash there. A route whose reads failed lately is
+  # not asked. The reads start at once.
+  defp backing(blocks, others, proving, held, {channel, until_us}) do
+    reads =
+      for {{:number, _} = selector, hash, _instance} <- blocks do
+        route = other_route(held, {selector, hash}, channel, until_us, others)
+        {read(held, route, selector, until_us), selector, hash}
+      end
+
+    backed? =
+      Enum.all?(reads, fn {read, selector, hash} ->
+        read != nil and vouch(read, selector, hash, until_us) == :same
+      end)
+
+    disputed = %{
+      blocks: for({{:number, n}, hash, _instance} <- blocks, do: {n, hash}),
+      selectors: proving.selectors,
+      operator: SiblingLast.operator(channel),
+      instance: channel.instance_id
+    }
+
+    plan =
+      if backed?,
+        do: %{proving | backed: true, disagreed: true},
+        else: %{held | disputed: disputed, disagreed: true}
+
+    {{:unverified, :sources_disagree}, plan}
+  end
 
   # Rows in a block proven only by its bloom need its receipts, which an empty bloom excludes even
   # for a filter that admits every log, so the block is fetched again for every log within the
@@ -1185,11 +1191,6 @@ defmodule Lasso.RPC.LogEvidence do
     end
   end
 
-  defp header_hash(plan, selector, route, until_us) do
-    if until_us > now_us() and match?(%Channel{}, route),
-      do: read_hash(header_at(route, plan, selector, until_us), selector)
-  end
-
   defp header_outcome(read, selector, hash), do: outcome(read_hash(read, selector), hash)
 
   # The hash of the verified header a read returned for the block `selector` names, or `nil`.
@@ -1207,35 +1208,35 @@ defmodule Lasso.RPC.LogEvidence do
   defp outcome(hash, hash), do: :same
   defp outcome(_other, _hash), do: :other
 
-  defp confirming_route(plan, block, channel, until_us) do
-    if names_blocks?(plan, channel) do
-      channel
-    else
-      other_route(plan, block, channel, until_us)
-    end
-  end
-
   # A match on a numbered block the answering upstream's operator supplied rests on its own word,
   # so it stays unverified (`own_evidence`). One header at that number from another operator, read
-  # within the same wait, can still show the sources disagree. A route whose reads failed lately
-  # is not asked, since every such match would wait on it. The reads for both blocks start at once.
-  defp vouched({:matched, nil}, plan, channel, until_us) do
-    read = cross_check(plan, channel, [], until_us)
+  # within the same wait, naming another block disputes it, and naming the same block at each
+  # one vouches for the match. During a dispute the held answer's upstream is not asked. A route
+  # whose reads failed lately is not asked, since every such match would wait on it. The reads for
+  # both blocks start at once.
+  defp vouched(plan, channel, until_us) do
+    exclude = for %{instance: instance} <- [plan.disputed], do: instance
+    read = cross_check(plan, channel, exclude, until_us)
+    outcomes = for {_s, _hash, _route, outcome} <- read, do: outcome
 
-    case conflict(read) do
-      nil when read == [] -> {:matched, nil}
-      nil -> {{:unverified, :own_evidence}, nil}
-      instance -> {{:unverified, :sources_disagree}, instance}
+    case for {s, hash, %Channel{} = route, :other} <- read, do: {s, hash, route.instance_id} do
+      [] when read == [] -> {:settled, :matched}
+      [] when outcomes != [] -> vouch_outcome(outcomes)
+      blocks -> {:disputed, blocks}
     end
   end
 
-  defp vouched(checked, _plan, _channel, _until_us), do: checked
+  defp vouch_outcome(outcomes) do
+    if Enum.all?(outcomes, &(&1 == :same)),
+      do: {:vouched, {:unverified, :own_evidence}},
+      else: {:settled, {:unverified, :own_evidence}}
+  end
 
   # An answer with no row in a numbered block never named that block, so the answering upstream's
   # own header, read within the same wait, must name the evidence's hash; anything else leaves the
   # match unverified (`unnamed`) and served as it is. A route whose reads failed lately is not
   # asked, so a slow header costs the wait once rather than on every empty answer.
-  defp named({:matched, nil}, plan, rows, channel, until_us) do
+  defp named(:matched, plan, rows, channel, until_us) do
     route =
       if names_blocks?(plan, channel) and
            not LogEvidence.failed_since?(failed_at({plan.scope, channel.instance_id}), now_us()),
@@ -1245,13 +1246,14 @@ defmodule Lasso.RPC.LogEvidence do
       for block <- LogEvidence.unnamed(plan.selectors, plan.results, rows),
           do: compare(plan, block, route, until_us)
 
-    {LogEvidence.answer_named(:matched, outcomes), nil}
+    LogEvidence.answer_named(:matched, outcomes)
   end
 
-  defp named(checked, _plan, _rows, _channel, _until_us), do: checked
+  defp named(verdict, _plan, _rows, _channel, _until_us), do: verdict
 
-  # For each numbered block the answering upstream's operator supplied, the outcome of one header
-  # from another usable route outside `exclude`, or `:none` without one.
+  # For each numbered block the answering upstream's operator supplied, with its evidence's hash,
+  # the route of one header from another operator outside `exclude` and its outcome, or `:none`
+  # without one.
   defp cross_check(plan, channel, exclude, until_us) do
     reads =
       for {:number, _number} = selector <- plan.selectors,
@@ -1262,7 +1264,9 @@ defmodule Lasso.RPC.LogEvidence do
       end
 
     for {read, route, selector, hash} <- reads,
-        do: {route, if(read, do: vouch(read, selector, hash, until_us), else: :none)}
+        do:
+          {selector, hash, route,
+           if(read, do: vouch(read, selector, hash, until_us), else: :none)}
   end
 
   defp read(plan, %Channel{} = route, selector, until_us) do
@@ -1289,7 +1293,7 @@ defmodule Lasso.RPC.LogEvidence do
   # The first usable route, as `in_order/3` puts them, of a known operator that is neither the
   # answering route's, the evidence source's nor that of an instance in `exclude`. One operator's
   # second endpoint never vouches for its first, and an unknown operator vouches for none.
-  defp other_route(plan, {selector, _hash}, channel, until_us, exclude \\ []) do
+  defp other_route(plan, {selector, _hash}, channel, until_us, exclude) do
     others =
       for instance <- [Map.get(plan.sources, selector) | exclude], instance != nil, do: instance
 

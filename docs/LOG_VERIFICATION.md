@@ -16,6 +16,7 @@ With `verify_logs: full`, Lasso checks a client `eth_getLogs` answer for one blo
 - **By block hash.** The caller named the block. The answer is verified when it matches that block's evidence from any one provider, the answering one included. The hash removes the need for a second key; `evidence_basis` still says whose evidence it was, `same_source` or `independent`.
 - **By block number.** Lasso has to learn which block is at that height. The answer is verified when, at every height, it matches evidence credited to an operator key other than the answering provider's, and the answering provider names that same block. Evidence only under the answering provider's key leaves the answer unverified, even when a header under another key agrees.
 - **Never verified:** a pinned request or a chain with one provider, by number; an answer served after providers named different blocks at one height; an answer whose own provider did not name its block in time.
+- **Blocks named differently.** No provider's header proves logs wrong; only receipts do. When an answer names another block than its evidence, that block's receipts are read by hash and judge it. A match is served unverified once a provider of another operator names that block too, by its header or its rows, and otherwise ends in the retryable dispute error.
 - The reply carries the finding for the answer actually served. Restoring the original also restores its finding.
 
 `verified` means the logs match the block's receipts and two providers run by different operators, as far as their addresses show, named that block, or the caller named it by hash. It doesn't mean every provider was asked, or that the block is final.
@@ -62,4 +63,6 @@ Changing only the port cannot create a second operator key. Two nodes on one mac
 
 - One faulty provider on a chain with two operator keys can turn an answer that `off` would serve into the retryable dispute error.
 - A provider whose header read errs or runs late adds up to the 500 ms wait to one empty answer. For the next ten seconds it isn't asked to name its blocks, so its empty answers are served unverified, without that wait. That's the same ten-second record that already puts the provider last for evidence fetches and skips it for cross-checks. A provider late on one read in 50 still has about 96% of its empty answers verified at one empty answer every ten seconds, 82% at one a second and 35% at ten a second. One that is always late costs the wait every ten seconds, to each empty answer that arrives while its marking read is out.
+- An answer naming another block than its evidence costs one more read of that block by hash, within the same 500 ms.
+- Two providers on a block the chain later abandons back each other, so its logs can be served, unverified, even when an honest provider answered first.
 - Evidence reads count against provider plans, and never go to a provider with a `request_budget`.

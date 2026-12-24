@@ -229,23 +229,13 @@ defmodule LassoCore.LogEvidenceTest do
   end
 
   describe "to_confirm/5" do
-    test "names a block whose evidence rows naming another block dispute", ctx do
+    test "never names a block for rows naming another block", ctx do
       selector = {:number, ctx.number}
       forked = Enum.map(ctx.logs, &Map.put(&1, "blockHash", @fork))
       evidence = %{selector => {:verified, ctx.block}}
-      hash = ctx.block.hash
       verdict = {:unverified, :different_block}
-      confirm = &LogEvidence.to_confirm(verdict, [selector], &1, ctx.filter, &2)
 
-      assert [{^selector, ^hash}] = confirm.(evidence, forked)
-      assert [] = confirm.(evidence, ctx.logs)
-      assert [] = confirm.(%{}, forked)
-
-      by_hash = {:hash, hash}
-      by_hash_evidence = %{by_hash => {:verified, ctx.block}}
-
-      assert [] =
-               LogEvidence.to_confirm(verdict, [by_hash], by_hash_evidence, ctx.filter, forked)
+      assert [] = LogEvidence.to_confirm(verdict, [selector], evidence, ctx.filter, forked)
     end
 
     test "names a numbered block the answer left empty where the evidence selects a log", ctx do
@@ -273,18 +263,41 @@ defmodule LassoCore.LogEvidenceTest do
     end
   end
 
-  test "confirmed/2 refuses only when every fresh header names the evidence's hash" do
+  test "confirmed/2 refuses only when every own header names the evidence's hash" do
     missing = {:contradicted, :missing}
-    fork = {:unverified, :different_block}
 
     assert ^missing = LogEvidence.confirmed(missing, [:same, :same])
-    assert {:contradicted, :different_block} = LogEvidence.confirmed(fork, [:same])
+    assert {:unverified, :unconfirmed} = LogEvidence.confirmed(missing, [:same, :none])
+    assert {:unverified, :unconfirmed} = LogEvidence.confirmed(missing, [:absent, :none])
+    assert {:unverified, :unreached} = LogEvidence.confirmed(missing, [:same, :absent])
+  end
 
-    for verdict <- [missing, fork] do
-      assert {:unverified, :sources_disagree} = LogEvidence.confirmed(verdict, [:same, :other])
-      assert {:unverified, :sources_disagree} = LogEvidence.confirmed(verdict, [:none, :other])
-      assert {:unverified, :unconfirmed} = LogEvidence.confirmed(verdict, [:same, :none])
-    end
+  test "named_blocks/3 lists each numbered block where a row names another hash, with it", ctx do
+    selector = {:number, ctx.number}
+    next = {:number, ctx.number + 1}
+    evidence = %{selector => {:verified, ctx.block}}
+    forked = Enum.map(ctx.logs, &Map.put(&1, "blockHash", @fork))
+    fork = @fork |> String.trim_leading("0x") |> Base.decode16!(case: :mixed)
+
+    assert [{^selector, ^fork}] = LogEvidence.named_blocks([selector, next], evidence, forked)
+
+    assert [{^selector, ^fork}] =
+             LogEvidence.named_blocks([selector], evidence, ctx.logs ++ forked)
+
+    assert [] = LogEvidence.named_blocks([selector], evidence, ctx.logs)
+    assert [] = LogEvidence.named_blocks([selector], %{}, forked)
+    assert [] = LogEvidence.named_blocks([{:hash, ctx.block.hash}], evidence, forked)
+  end
+
+  test "backs?/2 needs rows at each block, every one naming its hash", ctx do
+    hash = ctx.block.hash
+    forked = Enum.map(ctx.logs, &Map.put(&1, "blockHash", @fork))
+
+    assert LogEvidence.backs?([{ctx.number, hash}], ctx.logs)
+    refute LogEvidence.backs?([{ctx.number, hash}], [])
+    refute LogEvidence.backs?([{ctx.number, hash}], forked)
+    refute LogEvidence.backs?([{ctx.number, hash}], ctx.logs ++ forked)
+    refute LogEvidence.backs?([{ctx.number, hash}, {ctx.number + 1, hash}], ctx.logs)
   end
 
   test "unnamed/3 lists each numbered block the answer has no row in, with its evidence's hash",
@@ -299,31 +312,6 @@ defmodule LassoCore.LogEvidenceTest do
 
     assert [{^next, nil}] = LogEvidence.unnamed([selector, next], evidence, ctx.logs)
     assert [] = LogEvidence.unnamed([{:hash, hash}], %{}, [])
-  end
-
-  test "named/2 needs every own header to name the evidence's block" do
-    fork = {:unverified, :different_block}
-
-    assert LogEvidence.named(:matched, []) == :same
-    assert LogEvidence.named({:contradicted, :missing}, [:same, :same]) == :same
-    assert LogEvidence.named(fork, []) == :other
-    assert LogEvidence.named(:matched, [:same, :other]) == :other
-    assert LogEvidence.named(fork, [:none]) == :none
-    assert LogEvidence.named(:matched, [:other, :none]) == :none
-  end
-
-  test "names_side?/2 needs every own header to name the evidence's hash at its block", ctx do
-    selector = {:number, ctx.number}
-    next = {:number, ctx.number + 1}
-    hash = ctx.block.hash
-    evidence = %{selector => {:verified, ctx.block}, next => {:ruled_out, %{hash: <<2::256>>}}}
-
-    assert LogEvidence.names_side?([], evidence)
-    assert LogEvidence.names_side?([{selector, hash}, {next, <<2::256>>}], evidence)
-    refute LogEvidence.names_side?([{selector, <<1::256>>}], evidence)
-    refute LogEvidence.names_side?([{selector, hash}, {next, <<1::256>>}], evidence)
-    refute LogEvidence.names_side?([{selector, hash}], %{selector => {:unverified, :late}})
-    refute LogEvidence.names_side?([{selector, nil}], %{selector => {:unverified, :late}})
   end
 
   test "held/2 refuses only a known disagreement, and only under :error" do
