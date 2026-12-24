@@ -164,6 +164,32 @@ defmodule Lasso.RawUpstreamAnswerTest do
     end
   end
 
+  test "a gateway error's retry_after_ms without Retry-After still rests the provider on eth_sendRawTransaction",
+       ctx do
+    body =
+      Jason.encode!(%{
+        error: %{
+          code: -32_005,
+          message: "rate limit exceeded",
+          data: %{retry_after_ms: 120_000}
+        }
+      })
+
+    answer(ctx, {503, body})
+    register(ctx, [{"raw", ctx.raw_url, 1}])
+
+    reply = rpc(ctx.chain, "eth_sendRawTransaction", ["0x02"])
+
+    assert %{"status" => 503, "retry_after_ms" => 120_000} = reply["error"]["data"]
+
+    rest =
+      "public"
+      |> Lasso.Providers.Catalog.lookup_instance_id(ctx.chain, "raw-#{ctx.chain}")
+      |> Lasso.Providers.InstanceState.read_rate_limit(:http)
+
+    assert rest.remaining_ms > 115_000 and rest.remaining_ms <= 120_000
+  end
+
   test "a raw HTTP 429 answer is still a rate limit", ctx do
     answer(ctx, {429, "text/plain", "rate limit exceeded"})
     register(ctx, [{"raw", ctx.raw_url, 1}])

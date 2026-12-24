@@ -85,21 +85,24 @@ defmodule Lasso.Core.Support.TransactionOutcome do
     payload = if is_map(payload), do: payload, else: %{}
     error = Lasso.Core.Transport.UpstreamResponse.gateway_error(payload[:body])
 
-    {code, message, classification_message, rejection_body} =
+    {code, message, hints, classification_message, rejection_body} =
       case error do
-        {:ok, c, m} -> {c, m, m, nil}
-        _ -> {code, message, payload[:body] || message, payload[:body]}
+        {:ok, c, m, data} -> {c, m, retry_hints(data), m, nil}
+        _ -> {code, message, %{}, payload[:body] || message, payload[:body]}
       end
 
     resolution =
       resolve(code, classification_message, Keyword.put(opts, :http_status, payload[:status]))
 
-    data = Map.take(payload, [:status])
+    data = Map.merge(hints, Map.take(payload, [:status]))
 
     data =
       case payload[:retry_after_ms] do
-        delay when is_integer(delay) -> Map.put(data, :retry_after_ms, delay)
-        _ -> data
+        delay when is_integer(delay) ->
+          data |> Map.delete("retry_after_ms") |> Map.put(:retry_after_ms, delay)
+
+        _ ->
+          data
       end
 
     Lasso.JSONRPC.Error.new(
@@ -133,6 +136,11 @@ defmodule Lasso.Core.Support.TransactionOutcome do
   def data_map(nil), do: %{}
   def data_map(data) when is_map(data), do: data
   def data_map(data), do: %{upstream_data: data}
+
+  defp retry_hints(%{"retry_after_ms" => delay}) when is_integer(delay),
+    do: %{"retry_after_ms" => delay}
+
+  defp retry_hints(_data), do: %{}
 
   @doc "The retained, bounded Retry-After hint, if present."
   @spec retry_after(Lasso.JSONRPC.Error.t()) :: non_neg_integer() | nil
