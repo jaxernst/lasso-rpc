@@ -267,11 +267,6 @@ defmodule Lasso.RPC.Transports.HTTP do
     )
   end
 
-  defp refusal_rest(jerr, header_wait_ms) do
-    (header_wait_ms || RetryAfter.from_body(%{error_data: jerr.data, error_message: jerr.message}))
-    |> RetryAfter.refusal_rest(jerr.http_status, jerr.message)
-  end
-
   defp retry_after(%JError{} = error) do
     case TransactionOutcome.retry_after(error) do
       delay when is_integer(delay) and delay >= 0 -> {:some, delay}
@@ -421,8 +416,12 @@ defmodule Lasso.RPC.Transports.HTTP do
           input.dispatch_context,
           Reply.retained_report(
             {:error, jerr.code, resolution.control_category,
-             if(resolution.control_category == :rate_limit,
-               do: refusal_rest(jerr, Map.get(input, :header_wait_ms))
+             RetryAfter.asked_rest(
+               resolution.control_category,
+               Map.get(input, :header_wait_ms),
+               jerr.http_status,
+               jerr.data,
+               jerr.message
              )},
             input.io_duration_us
           ),

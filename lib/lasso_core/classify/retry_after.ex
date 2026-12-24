@@ -43,6 +43,19 @@ defmodule LassoCore.Classify.RetryAfter do
       else: @spent_rest_ms
   end
 
+  @doc """
+  The rest a capacity refusal asks for on any transport: a header's wait, else the body's,
+  else an hour when the allowance is spent. Other categories ask for none.
+  """
+  @spec asked_rest(atom(), non_neg_integer() | nil, term(), term(), term()) ::
+          non_neg_integer() | nil
+  def asked_rest(:rate_limit, header_wait_ms, status, data, message) do
+    (header_wait_ms || from_body(%{error_data: data, error_message: message}))
+    |> refusal_rest(status, message)
+  end
+
+  def asked_rest(_category, _header_wait_ms, _status, _data, _message), do: nil
+
   @spec bounded(term()) :: non_neg_integer() | nil
   def bounded(delay) when is_integer(delay) and delay >= 0,
     do: min(delay, 600_000)
