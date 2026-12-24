@@ -107,6 +107,10 @@ defmodule Lasso.RefusalRestTest do
       })
     end
 
+    defp answer(conn, request, _name, {:spent_saying, seconds}) do
+      reply(conn, 200, request, %{error: Lasso.RefusalRestTest.WsUpstream.spent(seconds)})
+    end
+
     defp answer(conn, request, _name, :spent_at_503) do
       reply(conn, 503, request, %{
         error: %{code: -32_000, message: "Monthly request quota exceeded. Upgrade your plan."}
@@ -152,6 +156,46 @@ defmodule Lasso.RefusalRestTest do
         )
   end
 
+  # The same plans over WebSocket: one socket per name and chain, JSON-RPC bodies only.
+  defmodule WsUpstream do
+    def init(req, state) do
+      state = Map.merge(state, %{name: :cowboy_req.binding(:name, req), chain: :cowboy_req.binding(:chain, req)})
+      {:cowboy_websocket, req, state}
+    end
+
+    def websocket_handle({:text, raw}, state) do
+      request = Jason.decode!(raw)
+
+      reply =
+        case request["method"] do
+          "eth_chainId" -> %{result: "0x" <> Integer.to_string(String.to_integer(state.chain), 16)}
+          "eth_getBalance" -> balance(state)
+          _other -> %{result: "0x100"}
+        end
+
+      frame = Map.merge(reply, %{jsonrpc: "2.0", id: request["id"]})
+      {:reply, {:text, Jason.encode!(frame)}, state}
+    end
+
+    def websocket_handle(_frame, state), do: {:ok, state}
+    def websocket_info(_message, state), do: {:ok, state}
+
+    def spent(seconds),
+      do: %{code: -32_005, message: "Monthly request quota exceeded", data: %{retry_after: seconds}}
+
+    defp balance(state) do
+      send(state.observer, {:called, state.name, state.chain, System.monotonic_time(:millisecond)})
+
+      case Agent.get(state.modes, &Map.get(&1, state.name, :ok)) do
+        :ok -> %{result: %{"first" => "0x1", "second" => "0x2"}[state.name]}
+        :busy -> %{error: %{code: -32_005, message: "Too many requests"}}
+        {:body_wait, seconds} -> %{error: %{code: -32_005, message: "Too many requests", data: %{retry_after: seconds}}}
+        :spent -> %{error: %{code: -32_005, message: "Monthly request quota exceeded. Upgrade your plan."}}
+        {:spent_saying, seconds} -> %{error: spent(seconds)}
+      end
+    end
+  end
+
   setup do
     previous = Application.get_env(:lasso, :http_client)
     Application.put_env(:lasso, :http_client, Lasso.RPC.Transport.HTTP.Client.Finch)
@@ -164,7 +208,22 @@ defmodule Lasso.RefusalRestTest do
       Plug.Cowboy.http(Upstream, [modes: modes, observer: self()], ref: ref, port: 0)
 
     on_exit(fn -> Plug.Cowboy.shutdown(ref) end)
-    %{modes: modes, base: "http://127.0.0.1:#{:ranch.get_port(ref)}"}
+
+    ws_client = Application.get_env(:lasso, :ws_client_module)
+    Application.put_env(:lasso, :ws_client_module, Lasso.RPC.Transport.WebSocket.Client)
+    on_exit(fn -> Application.put_env(:lasso, :ws_client_module, ws_client) end)
+
+    ws_ref = {__MODULE__, :ws, System.unique_integer([:positive])}
+    routes = [{"/:name/:chain", WsUpstream, %{modes: modes, observer: self()}}]
+    dispatch = :cowboy_router.compile([{:_, routes}])
+    {:ok, _} = :cowboy.start_clear(ws_ref, [{:port, 0}], %{env: %{dispatch: dispatch}})
+    on_exit(fn -> :cowboy.stop_listener(ws_ref) end)
+
+    %{
+      modes: modes,
+      base: "http://127.0.0.1:#{:ranch.get_port(ref)}",
+      ws_base: "ws://127.0.0.1:#{:ranch.get_port(ws_ref)}"
+    }
   end
 
   defp chain(base, names, settings \\ %{}) do
@@ -184,7 +243,13 @@ defmodule Lasso.RefusalRestTest do
       )
 
     for {name, priority} <- Enum.with_index(names, 1) do
-      provider = %{id: name, name: name, priority: priority, url: "#{base}/#{name}/#{chain}"}
+      {name, endpoint} =
+        case name do
+          {name, "ws" <> _ = ws_base} -> {name, %{ws_url: "#{ws_base}/#{name}/#{chain}"}}
+          name -> {name, %{url: "#{base}/#{name}/#{chain}"}}
+        end
+
+      provider = Map.merge(%{id: name, name: name, priority: priority}, endpoint)
       assert {:ok, ^name} = Providers.add_provider(chain, provider, validate: false)
     end
 
@@ -297,6 +362,31 @@ defmodule Lasso.RefusalRestTest do
         set(ctx.modes, "first", {:unavailable, body})
         assert answered_by(chain) == "second"
         assert_receive {:circuit_failure, ^instance}, 1_000
+      end
+    end
+  end
+
+  describe "a refusal over WebSocket" do
+    test "rests the provider exactly as over HTTP", ctx do
+      for {transport, first} <- [http: "first", ws: {"first", ctx.ws_base}],
+          {mode, at_500, at_1200} <- [
+            {:busy, "first", "first"},
+            {{:body_wait, 1}, "second", "first"},
+            {:spent, "second", "second"},
+            {{:spent_saying, 60}, "second", "second"}
+          ] do
+        chain = chain(ctx.base, [first, "second"])
+        assert eventually_answered_by(chain, "first", 5_000), "#{transport} never served"
+        drain(chain, "first")
+        set(ctx.modes, "first", mode)
+        assert answered_by(chain) == "second", "#{transport} #{inspect(mode)}"
+        assert [_] = drain(chain, "first")
+
+        set(ctx.modes, "first", :ok)
+        Process.sleep(500)
+        assert answered_by(chain) == at_500, "#{transport} #{inspect(mode)} at 0.5 s"
+        Process.sleep(700)
+        assert answered_by(chain) == at_1200, "#{transport} #{inspect(mode)} at 1.2 s"
       end
     end
   end
