@@ -1,0 +1,322 @@
+defmodule LassoCore.LogSplit do
+  @moduledoc """
+  Whether a numeric `eth_getLogs` range is read whole, as today, or as consecutive pieces, and
+  which pieces.
+
+  Each provider is given in route order as a map: `id`, `operator` (its inferred operator key, or
+  `nil` when unknown), `declared` (its configured `max_block_range`, or `nil`), `served` (the
+  widest span it has served, or `nil`), `oldest` (the oldest block it serves logs for, or `nil`
+  for all), `rest_until` (the millisecond until which it rests, or `nil`) and `budget` (the sends
+  its typed-in request budget still admits before the deadline, or `nil` for no budget). A
+  declared span wins over a served one. A provider with neither may take any range.
+
+  A read is the inclusive range `from` to `to`, the `head` and the chain's unsettled `depth` in
+  blocks, `now_ms` and `deadline_ms`, `compare?` (whether `verify_logs: full` compares it),
+  `failed` (the providers whose whole send for this read failed) and `whole`: `:none` before the
+  whole send, `:timeout` when it ran out of time, `:failed` when it failed otherwise.
+
+  Settings are `split?`, `max_pieces` and `floor_ms`, the least time an attempt gets.
+
+  `plan/3` answers:
+
+    * `:whole`: read as today. Splitting is off, two ready providers take the range whole, or
+      one does and the read is not compared, or no provider is ready and none rests.
+    * `{:pieces, plan}`: read `plan.pieces` in order, each at most `plan.span` blocks. A piece
+      covers no seam above `head - depth`, so the unsettled tail is one piece. `plan.paired?`
+      says whether two operators take each piece, so a piece has a second try elsewhere and,
+      when compared, a peer. `plan.sends` caps the read's sends, retries and the header read
+      before serving included.
+    * `{:range, size}`: no plan fits; `size` is the widest range that would be read now, or
+      `nil` when none would.
+    * `{:busy, retry_at_ms}`: every provider that holds the range's blocks rests, so a smaller
+      read would not help and the same read works once the first rest ends.
+    * `:today`: the whole send ran out of time and what is left cannot cover the pieces, so the
+      read ends with the error it already has.
+
+  A resting provider and one whose whole send failed are left out of the plan from the start.
+  Pieces use the widest span two distinct known operators take, when the read then fits in
+  `max_pieces`, and otherwise the widest span one ready provider takes. A plan is admitted only
+  when every piece and the header read get the floor before the deadline and the budgets of the
+  providers that take the span cover every piece.
+  """
+
+  @type provider :: %{
+          id: term(),
+          operator: term() | nil,
+          declared: pos_integer() | nil,
+          served: pos_integer() | nil,
+          oldest: non_neg_integer() | nil,
+          rest_until: integer() | nil,
+          budget: non_neg_integer() | nil
+        }
+  @type read :: %{
+          from: non_neg_integer(),
+          to: non_neg_integer(),
+          head: non_neg_integer(),
+          depth: non_neg_integer(),
+          now_ms: integer(),
+          deadline_ms: integer(),
+          compare?: boolean(),
+          failed: [term()],
+          whole: :none | :timeout | :failed
+        }
+  @type settings :: %{split?: boolean(), max_pieces: pos_integer(), floor_ms: pos_integer()}
+  @type piece :: {non_neg_integer(), non_neg_integer()}
+  @type plan :: %{
+          span: pos_integer(),
+          pieces: [piece()],
+          paired?: boolean(),
+          sends: pos_integer()
+        }
+  @type decision ::
+          :whole
+          | :today
+          | {:pieces, plan()}
+          | {:range, pos_integer() | nil}
+          | {:busy, integer()}
+
+  @spare_sends 4
+
+  @doc "How the read is sent, as the module doc describes."
+  @spec plan(read(), [provider()], settings()) :: decision()
+  def plan(_read, _providers, %{split?: false}), do: :whole
+
+  def plan(%{from: from, to: to, now_ms: now_ms, compare?: compare?} = read, providers, settings) do
+    holders = holders(read, providers)
+    ready = :lists.filter(fn provider -> not resting?(provider, now_ms) end, holders)
+    takers = :lists.filter(fn provider -> takes?(provider, to - from + 1) end, ready)
+
+    cond do
+      ready == [] -> rested(holders, now_ms)
+      length(takers) >= 2 -> :whole
+      length(takers) == 1 and not compare? -> :whole
+      length(takers) == 1 -> paired(read, ready, settings)
+      true -> pieces(read, ready, settings)
+    end
+  end
+
+  @doc """
+  The widest range a refusal names: with splitting off, the widest span a ready provider
+  takes; with it on, the most pieces `plan/3` would admit times that span.
+  """
+  @spec size(read(), [provider()], settings()) :: pos_integer() | nil
+  def size(%{now_ms: now_ms} = read, providers, settings) do
+    ready =
+      :lists.filter(fn provider -> not resting?(provider, now_ms) end, holders(read, providers))
+
+    widest(read, ready, settings)
+  end
+
+  @doc """
+  The plan once its piece at `index` (from 1) is halved after a result-count or size refusal,
+  with `sends` already spent, or `:fail` when the piece is one block or the halves would pass
+  `max_pieces` or the plan's send cap.
+  """
+  @spec halve(plan(), pos_integer(), non_neg_integer(), settings()) :: {:ok, plan()} | :fail
+  def halve(%{pieces: pieces, sends: cap} = plan, index, sends, %{max_pieces: max_pieces}) do
+    case :lists.nth(index, pieces) do
+      {from, to} when to > from ->
+        middle = from + div(to - from, 2)
+        halved = replace(pieces, index, [{from, middle}, {middle + 1, to}])
+        left = length(halved) - index + 1
+
+        if length(halved) <= max_pieces and sends + left + 1 <= cap,
+          do: {:ok, %{plan | pieces: halved}},
+          else: :fail
+
+      _one_block ->
+        :fail
+    end
+  end
+
+  @doc """
+  The time the attempt at piece `index` (from 1) gets: what is left over the pieces still to
+  come, at least the floor.
+  """
+  @spec attempt_ms(plan(), pos_integer(), integer(), integer(), settings()) :: non_neg_integer()
+  def attempt_ms(%{pieces: pieces}, index, now_ms, deadline_ms, %{floor_ms: floor_ms}),
+    do: max(floor_ms, div(deadline_ms - now_ms, length(pieces) - index + 1))
+
+  defp holders(%{failed: failed} = read, providers) do
+    :lists.filter(
+      fn %{id: id} = provider -> not :lists.member(id, failed) and holds?(provider, read) end,
+      providers
+    )
+  end
+
+  defp rested(holders, now_ms) do
+    case :lists.filter(fn provider -> resting?(provider, now_ms) end, holders) do
+      [] -> :whole
+      resting -> {:busy, :lists.min(:lists.map(fn %{rest_until: until} -> until end, resting))}
+    end
+  end
+
+  # One provider takes the range whole, but a compared read has no peer for it: it is split up
+  # front when two operators take each piece, and otherwise sent whole.
+  defp paired(read, ready, settings) do
+    case spans(read, ready, settings) do
+      [{span, true} | _] -> admit(read, ready, settings, span, true, :whole)
+      _unpaired -> :whole
+    end
+  end
+
+  defp pieces(read, ready, settings) do
+    case spans(read, ready, settings) do
+      [] -> {:range, widest(read, ready, settings)}
+      [{span, paired?} | _] -> admit(read, ready, settings, span, paired?, :refuse)
+    end
+  end
+
+  defp admit(
+         %{from: from, to: to, whole: whole} = read,
+         ready,
+         settings,
+         span,
+         paired?,
+         otherwise
+       ) do
+    count = count(to - from + 1, span)
+
+    cond do
+      admitted?(read, ready, settings, span, count) ->
+        pieces = lay(from, to, span, [])
+        {:pieces, %{span: span, pieces: pieces, paired?: paired?, sends: count + @spare_sends}}
+
+      otherwise == :whole ->
+        :whole
+
+      whole == :timeout and not timely?(read, settings, count) ->
+        :today
+
+      true ->
+        {:range, widest(read, ready, settings)}
+    end
+  end
+
+  # The spans a plan may use, most preferred first: the widest two operators take, then the
+  # widest one provider takes, each only when the read fits in `max_pieces` and the unsettled
+  # tail fits in one piece.
+  defp spans(%{from: from, to: to} = read, ready, %{max_pieces: max_pieces}) do
+    tail = tail(read)
+    single = single(ready)
+    pair = pair(ready)
+
+    :lists.filter(
+      fn {span, _paired?} ->
+        is_integer(span) and span >= tail and count(to - from + 1, span) <= max_pieces
+      end,
+      [{pair, true}, {single, pair != nil and single == pair}]
+    )
+  end
+
+  defp widest(_read, ready, %{split?: false}), do: single(ready)
+
+  defp widest(read, ready, %{max_pieces: max_pieces} = settings) do
+    case single(ready) do
+      nil ->
+        nil
+
+      span ->
+        if span < tail(read) do
+          span
+        else
+          most =
+            :lists.foldl(
+              fn count, best ->
+                if admitted?(read, ready, settings, span, count), do: count, else: best
+              end,
+              0,
+              counts(max_pieces, [])
+            )
+
+          if most == 0, do: nil, else: most * span
+        end
+    end
+  end
+
+  defp admitted?(read, ready, settings, span, count),
+    do: timely?(read, settings, count) and covered?(ready, span, count)
+
+  # Every piece and the header read before serving get the floor before the deadline.
+  defp timely?(%{now_ms: now_ms, deadline_ms: deadline_ms}, %{floor_ms: floor_ms}, count),
+    do: (count + 1) * floor_ms <= deadline_ms - now_ms
+
+  defp covered?(ready, span, count) do
+    budgets =
+      :lists.flatmap(
+        fn %{budget: budget} = provider ->
+          if takes?(provider, span), do: [budget], else: []
+        end,
+        ready
+      )
+
+    cond do
+      budgets == [] -> false
+      :lists.member(nil, budgets) -> true
+      true -> :lists.sum(budgets) >= count
+    end
+  end
+
+  defp single(ready) do
+    case known(ready) do
+      [] -> nil
+      spans -> :lists.foldl(fn span, widest -> max(span, widest) end, 0, spans)
+    end
+  end
+
+  # The second widest of the operators' widest known spans, counting each known operator once.
+  defp pair(ready) do
+    widest =
+      :lists.foldl(
+        fn %{operator: operator} = provider, acc ->
+          case {operator, span(provider)} do
+            {nil, _span} -> acc
+            {_operator, nil} -> acc
+            {operator, span} -> Map.put(acc, operator, max(span, Map.get(acc, operator, 0)))
+          end
+        end,
+        %{},
+        ready
+      )
+
+    case :lists.sort(fn a, b -> a >= b end, Map.values(widest)) do
+      [_first, second | _rest] -> second
+      _fewer -> nil
+    end
+  end
+
+  defp known(ready), do: :lists.filter(fn span -> span != nil end, :lists.map(&span/1, ready))
+
+  defp span(%{declared: declared}) when is_integer(declared), do: declared
+  defp span(%{served: served}), do: served
+
+  defp takes?(provider, blocks) do
+    case span(provider) do
+      nil -> true
+      span -> span >= blocks
+    end
+  end
+
+  defp holds?(%{oldest: nil}, _read), do: true
+  defp holds?(%{oldest: oldest}, %{from: from}), do: oldest <= from
+
+  defp resting?(%{rest_until: until}, now_ms), do: is_integer(until) and until > now_ms
+
+  defp tail(%{from: from, to: to, head: head, depth: depth}) do
+    unsettled = head - depth + 1
+
+    if to < unsettled, do: 0, else: to - max(from, unsettled) + 1
+  end
+
+  defp count(blocks, span), do: div(blocks + span - 1, span)
+
+  defp counts(0, acc), do: acc
+  defp counts(n, acc), do: counts(n - 1, [n | acc])
+
+  # Pieces from the top down, so the newest piece is whole and the oldest may be short.
+  defp lay(from, to, span, acc) when to - from + 1 <= span, do: [{from, to} | acc]
+  defp lay(from, to, span, acc), do: lay(from, to - span, span, [{to - span + 1, to} | acc])
+
+  defp replace([_piece | rest], 1, with), do: with ++ rest
+  defp replace([piece | rest], index, with), do: [piece | replace(rest, index - 1, with)]
+end
