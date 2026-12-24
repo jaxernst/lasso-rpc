@@ -55,8 +55,8 @@ This puts Lasso beside a script that has every plan's limits typed in, on four f
 
 Three setups run side by side, each with its own providers: Lasso, a second copy of the same Lasso, and the script. The second copy measures noise. How far two copies of one build land apart is how large a gap has to be before it means anything.
 
-- **Sharing:** reads right as load rises. The load runs for 1 minute each at 25, 55, 70, 85 and 100 reads a second, against plans that allow about 94 together.
-- **Failures:** reads right when one provider fails, at 60% of what the plans allow. The fault hits the first plan's provider, which Lasso tries first. Each case gets its own chain in one Lasso: 30 s healthy, then 120 s of fault, counted. Cases run four at a time; `QUICK_AT_ONCE=2` suits a slower machine and takes about 17 minutes.
+- **Sharing:** reads right as load rises. The load runs for 1 minute each at 25, 55, 70, 85 and 100 reads a second, against plans that allow about 94 together. Lasso gets the four URLs and the chain id, nothing else.
+- **Failures:** reads right when one provider fails, at 60% of what the plans allow. Here Lasso also gets the block time, as the full-length rig does. The fault is on the quickest provider, which Lasso uses most; the script takes turns. Each case gets its own chain in one Lasso: 30 s healthy, then 120 s of fault, counted. Cases run four at a time; `QUICK_AT_ONCE=2` suits a slower machine and takes about 17 minutes.
 
 | case | the failing provider |
 |---|---|

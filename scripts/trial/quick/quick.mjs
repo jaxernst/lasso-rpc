@@ -29,7 +29,9 @@ async function repeat(seed) {
     launch(process.execPath, [here("./providers.mjs"), ports[s], seed, ...CHAIN_IDS], process.env, path.join(d, "providers.log"));
     await until(`http://127.0.0.1:${ports[s]}/`, 30);
     if (!name.startsWith("lasso")) return name;
-    const chains = CHAIN_IDS.map((id, k) => ({ key: `chain_${k}`, id, blockMs: BLOCK_MS,
+    // Sharing (chain 0) gives Lasso the URLs and the chain id only. Each failure chain also gets the block time, as the
+    // full-length rig does.
+    const chains = CHAIN_IDS.map((id, k) => ({ key: `chain_${k}`, id, ...(k > 0 && { blockMs: BLOCK_MS }),
       urls: NAMES.map((n, i) => [`${n}_${k}`, `http://127.0.0.1:${ports[s] + 1 + 4 * k + i}/`]) }));
     return startLasso(REL, path.join(d, "lasso"), ports[s] + 100, name, chains);
   }));
@@ -118,7 +120,7 @@ function report(results) {
   out.push(`## Sharing: reads right as load rises, on four plans that allow ${Math.round(ALLOWED)} reads a second together`, "");
   out.push(...header(["Load", ...SETUPS, "Lasso against the script"]), ...line1, "");
   out.push(`## Failures: one provider fails, at ${Math.round(FAILURES.rate)} reads a second (60% of what the plans allow)`, "",
-    `Counted: the reads scheduled during the ${FAILURES.faultS} s fault. The fault is on the first plan's provider, which Lasso tries first. Cases at a time: ${FAILURES.atOnce}.`, "");
+    `Counted: the reads scheduled during the ${FAILURES.faultS} s fault. The fault is on the quickest provider, which Lasso uses most; the script takes turns. Cases at a time: ${FAILURES.atOnce}.`, "");
   out.push(...header(["Case", ...SETUPS, "Lasso against the script", "Not right, Lasso", `Not right, ${SCRIPT}`, "Calls per read", "Calls to the failing provider"]));
   for (const c of line2.filter((c) => c.v)) {
     out.push(row([c.kase, ...SETUPS.map((s) => counts(c.per, s)), `${c.v.v}${c.v.close ? ", close" : ""} (margin ${c.v.margin})`,

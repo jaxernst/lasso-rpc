@@ -23,13 +23,13 @@ export async function until(url, seconds) {
   throw new Error(`${url} did not answer within ${seconds} s`);
 }
 
-// A profile named public, so the default route /rpc/<chain> serves it. chains: [{ key, id, blockMs, urls }], with the
-// providers in priority order.
+// A profile named public, so the default route /rpc/<chain> serves it. chains: [{ key, id, urls, blockMs? }]: each chain
+// gets its id and URLs, and block_time_ms only when it sets blockMs.
 export function profile(chains) {
   const lines = ["---", "name: Quick", "slug: public", "---", "chains:"];
   for (const c of chains) {
-    lines.push(`  ${c.key}:`, `    chain_id: ${c.id}`, `    block_time_ms: ${c.blockMs}`, "    providers:");
-    c.urls.forEach(([name, url], i) => lines.push(`      - id: ${name}`, `        url: ${url}`, `        priority: ${i + 1}`));
+    lines.push(`  ${c.key}:`, `    chain_id: ${c.id}`, ...(c.blockMs ? [`    block_time_ms: ${c.blockMs}`] : []), "    providers:");
+    for (const [name, url] of c.urls) lines.push(`      - id: ${name}`, `        url: ${url}`);
   }
   return lines.join("\n") + "\n";
 }

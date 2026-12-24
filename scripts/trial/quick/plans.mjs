@@ -22,16 +22,16 @@ export const meanCost = (name) => Object.entries(MIX).reduce((s, [m, p]) => s + 
 export const ALLOWED = NAMES.reduce((t, n) => t + PLANS[n].window.max / (PLANS[n].window.ms / 1000) / meanCost(n), 0);
 
 // The check's shape. Sharing steps through loads on one chain. Failures runs each case on its own chain at 60% of
-// ALLOWED, QUICK_AT_ONCE cases at a time, and after the healthy part the case's fault hits the first plan's provider,
-// which Lasso tries first.
+// ALLOWED, QUICK_AT_ONCE cases at a time, and after the healthy part the case's fault hits p1's provider, the quickest,
+// which Lasso uses most; the script takes turns.
 // A read is right only when its answer is right and arrives within DEADLINE_MS of its scheduled time.
 export const DEADLINE_MS = 3000, WARM_S = 10;
 // A run whose reads leave late this often can't be judged: the machine, not the setups, decided the result.
 export const LATE_MS = 100, LATE_SHARE = 0.01;
-export const SHARING = { chainId: 8453, loads: [25, 55, 70, 85, 100], stepS: 60 };
+export const SHARING = { chainId: 10, loads: [25, 55, 70, 85, 100], stepS: 60 };
 export const FAILURES = { rate: 0.6 * ALLOWED, healthyS: 30, faultS: 120, atOnce: Number(process.env.QUICK_AT_ONCE || 4),
   cases: ["none", "down", "hang-reads", "hang-all", "slow", "refuses", "behind", "ahead"],
-  chainIds: [10, 137, 42161, 100, 56, 43114, 59144, 81457] };
+  chainIds: [8453, 137, 42161, 100, 56, 43114, 59144, 81457] };
 // When failures starts, and how long each of its rounds takes, in ms after the start; and the whole run in seconds.
 export const failuresStart = () => (WARM_S + SHARING.loads.length * SHARING.stepS) * 1000 + DEADLINE_MS + 2000;
 export const failuresRound = () => (WARM_S + FAILURES.healthyS + FAILURES.faultS) * 1000 + DEADLINE_MS + 2000;
