@@ -191,6 +191,17 @@ defmodule LassoCore.LogEvidence do
     end
   end
 
+  @doc """
+  Whether a side's rows in one block include one the block's receipts in `evidence` cannot
+  judge: at or past the count of its receipts, or in a block its bloom rules out, as a log some
+  chains add outside the receipts is.
+  """
+  @spec outside_receipts?(evidence() | nil, [map()] | :unreadable) :: boolean()
+  def outside_receipts?(evidence, rows) when is_list(rows),
+    do: elem(committed(rows, %{block: evidence}), 1) != nil
+
+  def outside_receipts?(_evidence, _rows), do: false
+
   defp proven_receipts(selector, evidence, filter, rows, named?) do
     case judge([selector], %{selector => evidence}, filter, rows, :proven) do
       :matched ->

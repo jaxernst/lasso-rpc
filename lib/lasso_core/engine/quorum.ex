@@ -49,18 +49,22 @@ defmodule LassoCore.Engine.Quorum do
   `{:settled, :header_unread}`, when the proof covered every observed difference, matched that
   side on each differing block with evidence the proof attributes to an instance that answered
   neither side, and matched the other side nowhere; evidence without that attribution settles
-  nothing. Its own header read showing a different block, or a different
-  block hash in its rows, is fork evidence and keeps the dispute; a late or unreadable own
-  header does not. Two answers the proof both matched stay disputed.
+  nothing. The other side's own header read showing a different block, or a different block
+  hash in its rows, is fork evidence and keeps the dispute; a late or unreadable own header
+  does not. Two answers the proof both matched stay disputed. A block where either side has
+  rows its receipts cannot judge, past its last receipt or in a block its bloom rules out,
+  settles for neither side: when every observed difference is such a
+  block, the lane's answer is served as `{:unavailable, :beyond_receipts}`, and otherwise the
+  dispute stays.
 
   A side whose only difference is a missing tail, from block `from` on, is behind rather than in
   dispute when its own provider lacks `from`: its own header read in the proof found no such
   block, or its tracked head, fresh when its attempt was sent, is below it. A header read showing
   the provider has reached `from` rules lag out whatever its head says. The tail from `from` on
   was never compared, so between two answers the proof contradicted nowhere the verdict is
-  `{:unavailable, {:behind, from}}`: the longer is served when the proof matched it on `from`,
-  and the lane's answer otherwise. That match chooses the answer; it does not extend the
-  comparison. When the shorter answer is contradicted, the longer is served as
+  `{:unavailable, {:behind, from}}`: the longer is served when the proof matched it on `from`
+  and no third instance's header named another block at `from`, and the lane's answer
+  otherwise. That match chooses the answer; it does not extend the comparison. When the shorter answer is contradicted, the longer is served as
   `{:other_disproven, from}`. When the longer answer is contradicted and the lane is short, the
   lane's answer is served as `{:unavailable, {:behind, from}}`; when the lane is the longer,
   contradicted side, the peer's short answer is known incomplete and the request ends in the
@@ -183,17 +187,20 @@ defmodule LassoCore.Engine.Quorum do
   end
 
   # Per side, the blocks its own provider answered with no header (`missing`), with a header
-  # (`reached`) or with a header naming another block (`forked`), those whose rows matched
-  # evidence of the block they name
-  # (`bound`), and those where one third instance's header by number named that same block
-  # (`corroborated`).
+  # (`reached`) or with a header naming another block (`forked`), those where a third instance's
+  # header named a block other than the evidence's (`contested`), those whose rows matched
+  # evidence of the block they name (`bound`), those where one third instance's header by number
+  # named that same block (`corroborated`), and those where it has rows the block's receipts
+  # cannot judge (`beyond`).
   defp side_facts(facts, side),
     do: %{
       missing: numbers(facts, :missing, side),
       reached: numbers(facts, :reached, side),
       forked: numbers(facts, :forked, side),
+      contested: numbers(facts, :contested, side),
       bound: numbers(facts, :bound, side),
-      corroborated: numbers(facts, :corroborated, side)
+      corroborated: numbers(facts, :corroborated, side),
+      beyond: numbers(facts, :beyond, side)
     }
 
   # The blocks whose evidence an instance that answered neither side supplied.
@@ -201,7 +208,15 @@ defmodule LassoCore.Engine.Quorum do
   defp third(_facts), do: []
 
   defp no_facts,
-    do: %{missing: [], reached: [], forked: [], bound: [], corroborated: []}
+    do: %{
+      missing: [],
+      reached: [],
+      forked: [],
+      contested: [],
+      bound: [],
+      corroborated: [],
+      beyond: []
+    }
 
   defp numbers(facts, key, side) do
     case facts do
@@ -389,9 +404,22 @@ defmodule LassoCore.Engine.Quorum do
   end
 
   # Neither answer is disproven nor behind: a side is served only on a complete proof that
-  # leaves the other side's header unread, or on a third instance naming its blocks.
-  defp undecided(quorum, blocks, whole, lane, peer) do
+  # leaves the other side's header unread, or on a third instance naming its blocks. A block where
+  # either side has rows its receipts cannot judge settles for neither side: when every
+  # difference is one, the lane is served uncompared, and otherwise the dispute stays.
+  defp undecided(%{proof: proof} = quorum, blocks, whole, lane, peer) do
+    {:done, chosen, _lane, _peer, %{a: %{beyond: beyond_a}, b: %{beyond: beyond_b}}} = proof
+
+    beyond =
+      :lists.filter(fn {number, _kind} -> :lists.member(number, beyond_a ++ beyond_b) end, chosen)
+
     cond do
+      whole and beyond != [] and length(beyond) == length(chosen) ->
+        own(quorum, :winner, {:unavailable, :beyond_receipts})
+
+      beyond != [] ->
+        dispute(quorum, blocks, :unsettled)
+
       whole and matched?(lane) and matched?(peer) and unread?(blocks) ->
         own(quorum, :winner, :settled)
 
@@ -457,13 +485,21 @@ defmodule LassoCore.Engine.Quorum do
   end
 
   # Neither answer is disproven: the longer is served when the proof matched it where the short
-  # side stops, and the lane's otherwise. Either way the tail from `from` on went uncompared.
-  defp lag(quorum, short, from, long, chosen) do
+  # side stops and no third instance's header named another block there, and the lane's
+  # otherwise. Either way the tail from `from` on went uncompared.
+  defp lag(
+         %{proof: {:done, _, _, _, %{a: %{contested: contested}}}} = quorum,
+         short,
+         from,
+         long,
+         chosen
+       ) do
     verdict = {:unavailable, {:behind, from}}
 
-    if short == :a and :lists.nth(index(chosen, from), long) == :matched,
-      do: served_peer(quorum, verdict),
-      else: own(quorum, :winner, verdict)
+    if short == :a and :lists.nth(index(chosen, from), long) == :matched and
+         not :lists.member(from, contested),
+       do: served_peer(quorum, verdict),
+       else: own(quorum, :winner, verdict)
   end
 
   # The side cut short and the first block it lacks, when every difference is a block only the

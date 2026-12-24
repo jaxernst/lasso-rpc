@@ -832,13 +832,19 @@ the answer at hand is served. A lane error that Lasso returns at once without a 
 such as invalid params, is returned at once and the peer is cancelled; when the lane fails in a
 way failover covers and runs out of candidates, the peer's answer is awaited until the
 request's wait ends and served. A peer's failure ranks in the lane's error choice as another
-candidate's would, and a lane that runs out of candidates after a failure answers with the
-preferred error, else the failure from the latest send. A terminal error from the primary walk
-ends the request immediately. A terminal error from the peer enters error selection, so a held
-range error wins over invalid params from the peer. On exhaustion, comparison can return a held
-upstream failure where the ordinary walk reports `upstream_attempts_exhausted`. For the
-last-failure fallback, the Engine orders attempts by dispatch ID. Equal range caps retain the
-first report received.
+candidate's would. When every provider refuses, a range or size refusal from any of them,
+whether translated range advice or the provider's own message refusing the range's width or
+its result's size, wins over every other error, so a compared request never answers a 500
+over it. Between two such refusals the narrower declared cap wins, and on equal caps the
+earlier send. Otherwise the preferred error is chosen as without a comparison, else the
+failure from the latest send by dispatch ID, whichever arrives last. The peer is sent second,
+but it need not be the candidate the walk alone would try second: the walk may try a sibling
+of the lane's operator, a candidate with a declared budget or one whose head is below the
+range there first, so the latest send can name another provider's error than the check off
+would, and where the walk alone skips its last candidate on a declared limit and reports
+`upstream_attempts_exhausted`, a compared request answers with the failure it holds. A
+terminal error from the primary walk ends the request immediately. A terminal error from the
+peer enters error selection, so a held range error wins over invalid params from the peer.
 
 A contradicted answer is ruled out before lag is considered: two contradicted answers end in
 the dispute error, and one is never served, whichever side is short. A side whose only
@@ -854,8 +860,13 @@ never compared, so the answer is marked `not_compared` with reason `behind` and
 `not_compared_from`. For a lagging provider, `not_compared_from` is the first height at which
 only the longer answer returned logs, inclusive. Earlier returned rows agreed. The field does
 not establish how far the lagging provider had indexed. A proof at that height can select the
-answer to serve. The longer is served when the proof matched it on that block, and the lane's
-otherwise; the match decides which answer is served but does not extend the comparison. When
+answer to serve. The longer is served when the proof matched it on that block and the header
+of a third operator, read beside the short side's own header at no extra cost, named no
+other block there; the lane's is served otherwise. The match decides which answer is served
+but does not extend the comparison. With only two operators answering, the evidence for that
+block may be the longer side's own operator's, so a behind lane can lose to the peer's longer
+answer on the peer's own evidence; the answer is marked `not_compared` from that block either
+way. When
 the shorter answer is contradicted, the longer is served, marked `other_disproven` with
 `not_compared_from` at that same height. When the longer is contradicted, the behind lane's
 answer is served marked not compared from the first block it lacks, but a contradicted longer
@@ -875,6 +886,13 @@ the same key. The proof's block reads go to every instance of either answering o
 The other side's own header naming a different block, or a different block hash in its rows, is
 fork evidence and keeps the dispute; a late, missing or unreadable own header does not. Two
 answers the proof both matched stay disputed. Completeness stays unverified.
+
+Rows a block's receipts cannot judge, at a transaction index at or past the block's last
+receipt or in a block whose bloom rules the filter out, as logs some chains add outside the
+receipts are, settle nothing. A side never loses on them and never wins on them: a block where
+either answer has such rows is settled for neither side, and when every difference is such a
+block the lane's answer is served as without a comparison, marked `not_compared` with reason
+`beyond_receipts`. A difference elsewhere keeps the dispute.
 
 Answers that name different blocks at a height are told apart by one instance of a third
 operator. When neither answer is contradicted or behind and one side's rows name another block
@@ -906,7 +924,8 @@ operator named the served answer's block at every differing height), `other_disp
 (evidence contradicted at least one block in the other answer; Lasso served the remaining
 answer, and completeness of the range is unverified) or `not_compared` with a `reason`, which
 is `behind`, with `not_compared_from`, when the served answer's tail went uncompared because
-one provider lagged; `peer` names the peer's provider, and `differing_blocks` counts the blocks
+one provider lagged, `beyond_receipts` when every difference was in rows the receipts cannot
+judge, and `operator_unknown` when the lane's operator is unknown; `peer` names the peer's provider, and `differing_blocks` counts the blocks
 that differed and `proven_blocks` those where the proof reached a finding for either side, not
 only for the served one. Each such request also emits one `[:lasso, :rpc, :log_quorum,
 :outcome]` event with the chain, the `status` as `outcome` and the `reason`, which

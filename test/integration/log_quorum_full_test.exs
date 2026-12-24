@@ -14,6 +14,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
 
   @moduletag :integration
 
+  @deposit "0x" <> String.duplicate("dd", 20)
   @from 0x1000
   @to 0x1009
 
@@ -262,6 +263,22 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert_released(context)
     end
 
+    test "stay disputed when only an instance of unknown operator names the lane's block",
+         %{chain: chain, canonical: canonical, side: side} = context do
+      unknown = Map.put(fixture(canonical), :ws_url, "ws://127.0.0.1:1/")
+
+      add_upstreams(chain, [
+        {"a", rows_of(canonical), fixture(canonical)},
+        {"b", rows_of(side), fixture(side)},
+        {"c", rows_of(canonical), unknown}
+      ])
+
+      assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} =
+               meta(chain, block_filter())
+
+      assert_released(context)
+    end
+
     test "serve the peer when a third instance names its block, corroborated",
          %{chain: chain, canonical: canonical, side: side} = context do
       add_upstreams(chain, [
@@ -387,6 +404,109 @@ defmodule Lasso.Integration.LogQuorumFullTest do
   end
 
   # "localhost" is one operator per port; "127.0.0.1" is one operator for every port.
+  # A row at or past a block's last receipt, such as a bridge deposit some chains add to a
+  # block's logs, cannot be judged by the block's receipts, so the side with it never loses on it
+  # and never wins on it: when it is the only difference, the lane is served as with the check
+  # off.
+  describe "a side with rows past the block's receipts" do
+    for {name, complete, late, third?} <- [
+          {"the lane, against the peer and a third", "a", nil, true},
+          {"the peer, against the lane and a third", "b", nil, true},
+          {"the lane, its own evidence late", "a", "a", true},
+          {"the lane, the peer's evidence late", "a", "b", true},
+          {"the lane, against the peer only", "a", nil, false},
+          {"the peer, against the lane only", "b", nil, false}
+        ] do
+      test "beside ordinary rows is served from #{name} as with the check off",
+           %{chain: chain} = context do
+        block = block()
+        evidence = &if(&1 == unquote(late), do: late(block), else: fixture(block))
+
+        rows =
+          &if(&1 == unquote(complete),
+            do: rows_of(block) ++ [deposit(block)],
+            else: rows_of(block)
+          )
+
+        ups = [{"a", rows.("a"), evidence.("a")}, {"b", rows.("b"), evidence.("b")}]
+        ups = if unquote(third?), do: ups ++ [{"c", rows_of(block), fixture(block)}], else: ups
+        add_upstreams(chain, ups)
+
+        assert_beyond(chain, block_filter(), rows.("a"))
+        if unquote(late), do: Process.sleep(2_200)
+        assert_released(context)
+      end
+    end
+
+    for {name, complete} <- [{"the lane", "a"}, {"the peer", "b"}] do
+      test "alone in its block is served from #{name} as with the check off",
+           %{chain: chain} = context do
+        block = block()
+        filter = Map.put(block_filter(), "address", @deposit)
+        rows = &if(&1 == unquote(complete), do: [deposit(block)], else: [])
+
+        add_upstreams(chain, [
+          {"a", rows.("a"), fixture(block)},
+          {"b", rows.("b"), fixture(block)},
+          {"c", [], fixture(block)}
+        ])
+
+        assert_beyond(chain, filter, rows.("a"))
+        assert_released(context)
+      end
+    end
+
+    for {name, complete} <- [{"the lane", "a"}, {"the peer", "b"}] do
+      test "in two blocks is served from #{name} as with the check off",
+           %{chain: chain} = context do
+        canonical = block()
+        below = at(canonical, block_number() - 1)
+        both = fixture(blocks([below, canonical]))
+        short = rows_of(below) ++ rows_of(canonical)
+        full = rows_of(below) ++ [deposit(below)] ++ rows_of(canonical) ++ [deposit(canonical)]
+        rows = &if(&1 == unquote(complete), do: full, else: short)
+
+        add_upstreams(chain, [
+          {"a", rows.("a"), both},
+          {"b", rows.("b"), both},
+          {"c", short, both}
+        ])
+
+        assert_beyond(chain, block_filter(), rows.("a"))
+        assert_released(context)
+      end
+    end
+
+    # The complete providers also list the deposit's receipt, so their receipts miss the header's
+    # root and only the providers without the row give evidence.
+    for {name, complete, others} <- [
+          {"the lane, a complete third and one without the row", "a",
+           [{"c", :complete}, {"d", :short}]},
+          {"the peer, a complete third and one without the row", "b",
+           [{"c", :complete}, {"d", :short}]},
+          {"the lane and only a complete third", "a", [{"c", :complete}]},
+          {"the lane and a third without the row", "a", [{"c", :short}]}
+        ] do
+      test "whose receipts miss the root is served from #{name} as with the check off",
+           %{chain: chain} = context do
+        block = block()
+        full = {rows_of(block) ++ [deposit(block)], fixture(with_receipt(block))}
+        short = {rows_of(block), fixture(block)}
+        side = &if(&1 == unquote(complete), do: full, else: short)
+        ups = for name <- ["a", "b"], do: Tuple.insert_at(side.(name), 0, name)
+
+        rest =
+          for {name, kind} <- unquote(others),
+              do: Tuple.insert_at(if(kind == :complete, do: full, else: short), 0, name)
+
+        add_upstreams(chain, ups ++ rest)
+
+        assert_beyond(chain, block_filter(), elem(side.("a"), 0))
+        assert_released(context)
+      end
+    end
+  end
+
   describe "a side whose operator has a second endpoint" do
     setup do
       block = block()
@@ -578,27 +698,38 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert_released(context)
     end
 
+    # Routing may put the short side first or pass it over for its low head, depending on when
+    # the head evidence it reads was rebuilt, so either side can be the lane. Either way the short
+    # side's head reaches the missing tail only after its send, so a later head would end in a
+    # dispute.
     test "is judged on the head the short side had when its attempt was sent",
          %{chain: chain} = context do
       quiet = %{background_observations: false}
       short = rows([@from, @from + 4])
-      peer = {:announced, self(), "b", rows()}
-      add_upstreams(chain, [{"a", {:gated, short}, quiet}, {"b", peer, quiet}])
+      long = {:announced, self(), "b", rows()}
+      add_upstreams(chain, [{"a", {:gated, short}, quiet}, {"b", long, quiet}])
       put_heights(chain, [{"a", @to - 1}, {"b", @to + 5}])
 
       path = "/rpc/priority/#{chain}?include_meta=body"
       reply = Task.async(fn -> request(chain, filter(), 5_000, path) end)
-      assert_receive {:upstream, "a", lane}, 2_000
+      assert_receive {:upstream, "a", gated}, 2_000
       put_heights(chain, [{"a", @to + 1}])
       assert_receive {:answered, "b"}, 2_000
-      send(lane, :release)
+      send(gated, :release)
 
       {:ok, response} = Task.await(reply)
       assert %{"result" => result, "lasso_meta" => meta} = Jason.decode!(response.body)
-      assert result == short
+      served = meta["selected_provider"]["id"]
+      other = if served == "a", do: "b", else: "a"
 
-      assert %{"status" => "not_compared", "reason" => "behind", "not_compared_from" => @to} =
-               meta["log_check"]["comparison"]
+      assert %{
+               "status" => "not_compared",
+               "reason" => "behind",
+               "peer" => ^other,
+               "not_compared_from" => @to
+             } = meta["log_check"]["comparison"]
+
+      assert result == if(served == "a", do: short, else: rows())
 
       assert_released(context)
     end
@@ -672,6 +803,63 @@ defmodule Lasso.Integration.LogQuorumFullTest do
 
       assert %{"status" => "not_compared", "reason" => "behind", "not_compared_from" => ^number} =
                meta["log_check"]["comparison"]
+
+      assert_released(context)
+    end
+
+    test "serves the peer's longer answer on its own operator's evidence when no other answers",
+         %{chain: chain} = context do
+      block = block()
+      peer = moved(block, %{"extraData" => "0x01"})
+      number = block_number()
+
+      add_upstreams(chain, [
+        {"a", [], %{block: :absent, head: number - 1}},
+        {"b", rows_of(peer), fixture(peer)}
+      ])
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain, block_filter())
+      assert result == rows_of(peer)
+      assert meta["selected_provider"]["id"] == "b"
+
+      assert %{"status" => "not_compared", "reason" => "behind", "not_compared_from" => ^number} =
+               meta["log_check"]["comparison"]
+
+      assert_released(context)
+    end
+
+    test "serves the lane when another operator's header names another block where it stops",
+         %{chain: chain} = context do
+      block = block()
+      peer = moved(block, %{"extraData" => "0x01"})
+      number = block_number()
+
+      add_upstreams(chain, [
+        {"a", [], %{block: :absent, head: number - 1}},
+        {"b", rows_of(peer), fixture(peer)},
+        {"c", [], fixture(blocks([emptied(block)]))}
+      ])
+
+      assert %{"result" => [], "lasso_meta" => meta} = meta(chain, block_filter())
+      assert meta["selected_provider"]["id"] == "a"
+
+      assert %{"status" => "not_compared", "reason" => "behind", "not_compared_from" => ^number} =
+               meta["log_check"]["comparison"]
+
+      assert_released(context)
+    end
+
+    test "is an error when the lane's own header names another block where it stops",
+         %{chain: chain} = context do
+      block = block()
+      peer = moved(block, %{"extraData" => "0x01"})
+      number = block_number()
+      lane = %{fixture(emptied(block)) | head: number - 1}
+      add_upstreams(chain, [{"a", [], lane}, {"b", rows_of(peer), fixture(peer)}])
+      put_heights(chain, [{"a", number - 1}, {"b", number + 0x100}])
+
+      assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} =
+               meta(chain, block_filter())
 
       assert_released(context)
     end
@@ -990,26 +1178,30 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert_released(context)
     end
 
-    # Two differences are documented. Without a comparison a terminal error ends the walk, while
-    # a peer's only ranks. A walk with the check off that skips its last candidate on a declared
-    # limit answers the generic exhaustion error, where the compared request answers with the
-    # failure it holds.
-    @tag timeout: 600_000
-    test "and every provider refusing return the error the check off returns, in every order" do
-      kinds = [:size, :cap, :range, :declared, :invalid, :s500, :s429]
+    # A compared request may answer otherwise than the check off in two ways. A range or size
+    # refusal from any provider wins over every other error. Otherwise the last failure is the
+    # one from the latest send, and the peer sent second may be a candidate the walk alone tries
+    # later, such as a sibling of the lane's operator, or never sends, such as one past its
+    # declared limit, where the check off answers the generic exhaustion error.
+    for {name, siblings} <- [{"three operators", []}, {"the lane's sibling second", ["a", "b"]}] do
+      @tag timeout: 900_000
+      test "and every provider refusing follow the error rule in every order, #{name}" do
+        kinds = [:size, :cap, :range, :declared, :invalid, :s500, :s429]
+        siblings = unquote(siblings)
+        host = same_host(siblings)
 
-      undocumented =
-        for x <- kinds, y <- kinds, z <- kinds, order = [x, y, z], reduce: [] do
-          acc ->
-            full = refused(order, "full")
-            off = refused(order, "off")
+        wrong =
+          for x <- kinds,
+              y <- kinds,
+              z <- kinds,
+              order = [x, y, z],
+              full = refused(order, "full", host),
+              off = refused(order, "off", host),
+              not allowed?(order, full, off, siblings != []),
+              do: {order, kind_of(full), kind_of(off)}
 
-            if full == off or documented?(order, full, off),
-              do: acc,
-              else: [{order, full, off} | acc]
-        end
-
-      assert undocumented == []
+        assert wrong == []
+      end
     end
 
     test "and the peer both failing return an upstream error, never a dispute",
@@ -1116,10 +1308,48 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     end
   end
 
-  defp refused(order, level) do
+  defp assert_beyond(chain, filter, lane_rows) do
+    assert %{"result" => result, "lasso_meta" => meta} = meta(chain, filter)
+    assert result == lane_rows
+    assert meta["selected_provider"]["id"] == "a"
+
+    assert %{"status" => "not_compared", "reason" => "beyond_receipts"} =
+             meta["log_check"]["comparison"]
+  end
+
+  defp late(block), do: Map.put(fixture(block), :evidence_ms, 2_000)
+
+  # A row at the transaction index one past the block's last receipt, naming the block.
+  defp deposit(block) do
+    [row | _] = rows_of(block)
+
+    Map.merge(row, %{
+      "address" => @deposit,
+      "topics" => [],
+      "data" => "0x01",
+      "transactionIndex" => hex(length(block["receipts"])),
+      "logIndex" => hex(length(block["logs"]) + 7),
+      "transactionHash" => "0x" <> String.duplicate("ee", 32)
+    })
+  end
+
+  defp with_receipt(block) do
+    deposit = deposit(block)
+
+    receipt =
+      Map.merge(List.last(block["receipts"]), %{
+        "transactionIndex" => deposit["transactionIndex"],
+        "transactionHash" => deposit["transactionHash"],
+        "logs" => [deposit]
+      })
+
+    %{block | "receipts" => block["receipts"] ++ [receipt]}
+  end
+
+  defp refused(order, level, host) do
     chain = new_chain()
     :ok = put_chain(chain, level)
-    add_upstreams(chain, Enum.zip_with(order, ["a", "b", "c"], &refusal/2))
+    add_upstreams(chain, Enum.zip_with(order, ["a", "b", "c"], &refusal/2), host)
     {:ok, response} = request(chain, filter(), 8_000)
     _ = calls()
     drop_chain(chain, ["a", "b", "c"])
@@ -1160,21 +1390,36 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     end
   end
 
-  # A peer's terminal error only ranks, so a range error elsewhere wins over its invalid params.
-  defp documented?(order, full, off) when is_map(full) and is_map(off) do
-    peer_invalid? =
-      :invalid in order and range_error?(full) and off["message"] == "invalid params"
+  # A range refusal whose message names its limit is answered as the range advice a `:cap`
+  # refusal gets.
+  @refusals [:size, :cap, :range]
 
-    walk_exhausted? =
-      off["data"]["reason"] == "upstream_attempts_exhausted" and
-        full["data"]["reason"] != "upstream_attempts_exhausted"
+  defp allowed?(_order, same, same, _siblings?), do: true
 
-    peer_invalid? or walk_exhausted?
+  defp allowed?(order, full, off, siblings?) do
+    sent = Enum.reject(order, &(&1 == :declared))
+    kind = kind_of(full)
+
+    cond do
+      Enum.any?(sent, &(&1 in @refusals)) ->
+        kind in @refusals and (kind in sent or (kind == :cap and :range in sent))
+
+      siblings? or kind_of(off) == :exhausted ->
+        kind in sent
+
+      true ->
+        false
+    end
   end
 
-  defp documented?(_order, _full, _off), do: false
-
-  defp range_error?(error), do: is_map(error) and error["data"]["reason"] == "log_range_too_large"
+  defp kind_of(%{"data" => %{"reason" => "log_range_too_large"}}), do: :cap
+  defp kind_of(%{"data" => %{"reason" => "upstream_attempts_exhausted"}}), do: :exhausted
+  defp kind_of(%{"message" => "Log response size exceeded" <> _}), do: :size
+  defp kind_of(%{"message" => "exceed maximum block range: 5000"}), do: :range
+  defp kind_of(%{"message" => "invalid params"}), do: :invalid
+  defp kind_of(%{"code" => -32_002}), do: :s500
+  defp kind_of(%{"code" => -32_005}), do: :s429
+  defp kind_of(_reply), do: :other
 
   defp same_host(names), do: &if(&1 in names, do: "127.0.0.1", else: "localhost")
 

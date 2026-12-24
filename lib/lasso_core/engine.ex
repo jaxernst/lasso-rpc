@@ -281,10 +281,8 @@ defmodule LassoCore.Engine do
     fallback(hold_error(state, id, category), {:steered, order, decision}, now_us)
   end
 
-  defp record(state, id, {:failure, _, category, :fallback, evidence}, now_us) do
-    cap = if category == :log_range_limit, do: Map.get(evidence, :range_cap)
-    fallback(hold_error(state, id, category, cap), [], now_us)
-  end
+  defp record(state, id, {:failure, _, category, :fallback, evidence}, now_us),
+    do: fallback(hold_error(state, id, category, evidence), [], now_us)
 
   # Under quorum an accepted lane answer goes to settlement before the request finishes.
   defp record(%{quorum: %{}} = state, id, {:ok, _route, facts}, now_us),
@@ -473,8 +471,12 @@ defmodule LassoCore.Engine do
   defp settle(state, {:local, reason}),
     do: finish(state, choose_error(state, reason), {:settled, reason})
 
-  defp hold_error(state, id, category, cap \\ nil) do
-    priority = error_priority(category)
+  # Range refusals rank first; between two, the narrower cap wins, and on equal caps the earlier
+  # send, so a compared request's two concurrent first sends hold the same error whichever
+  # arrives first.
+  defp hold_error(state, id, category, evidence \\ %{}) do
+    priority = error_priority(state, category, evidence)
+    cap = if category == :log_range_limit, do: Map.get(evidence, :range_cap)
     %{preferred_error: preferred, method_rejected: rejected, last_failure: last} = state
 
     preferred =
@@ -482,10 +484,10 @@ defmodule LassoCore.Engine do
         {rank, _, _} when rank > priority ->
           preferred
 
-        {@range_priority, _, old_cap}
-        when priority == @range_priority and
-               (cap == nil or (is_integer(old_cap) and cap >= old_cap)) ->
-          preferred
+        {@range_priority, held, old_cap} when priority == @range_priority ->
+          if narrower?(cap, old_cap) or (cap == old_cap and id < held),
+            do: {priority, id, cap},
+            else: preferred
 
         _ when priority > 0 ->
           {priority, id, cap}
@@ -504,11 +506,18 @@ defmodule LassoCore.Engine do
     }
   end
 
-  # The last failure is the one from the latest send. A compared request's peer is sent second,
-  # in the place the walk without comparison would have tried it, so its failure follows the
-  # lane's first and precedes the lane's later sends whenever each arrives.
+  # The last failure is the one from the latest send, whichever arrives last.
   defp later({held, _} = last, {id, _}) when held > id, do: last
   defp later(_last, failure), do: failure
+
+  defp narrower?(cap, old_cap), do: is_integer(cap) and (old_cap == nil or cap < old_cap)
+
+  # In a compared request, a refusal of the range's width or of its result's size ranks with range
+  # advice, so the comparison's extra send never puts another provider's error in its place.
+  defp error_priority(%{quorum: %{settings: %{observe: false}}}, _category, %{refusal: true}),
+    do: @range_priority
+
+  defp error_priority(_state, category, _evidence), do: error_priority(category)
 
   # A profile rule can make a shared instance's error definitive for that profile
   # while the shared classification still allows fallback.
@@ -687,8 +696,7 @@ defmodule LassoCore.Engine do
   defp peer_error(%{quorum: %{settings: %{observe: true}}} = state, _id, _result), do: state
 
   defp peer_error(state, id, {:failure, _, category, _, evidence}) do
-    cap = if category == :log_range_limit, do: Map.get(evidence, :range_cap)
-    state = hold_error(state, id, category, cap)
+    state = hold_error(state, id, category, evidence)
 
     case state do
       %{quorum: %{lane: {:failed, %{terminal: false, ending: ending} = failed}} = quorum}

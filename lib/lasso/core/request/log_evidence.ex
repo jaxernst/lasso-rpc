@@ -268,8 +268,11 @@ defmodule Lasso.RPC.LogEvidence do
   evidence came from an upstream of that side's operator, `facts.third_source` the blocks whose
   evidence came from a third upstream, `facts.missing` the blocks that side's own upstream
   answered with no block, so has not reached, and `facts.reached` those it answered with a
-  header, `facts.forked` among them those whose header named another block. A failed read is in
-  none, and evidence from an upstream whose operator is unknown is in neither source list.
+  header, `facts.forked` among them those whose header named another block, `facts.contested`
+  the blocks where the third upstream's header read beside it named a block other than the
+  evidence's, and `facts.beyond` the blocks where that side has rows the evidence's receipts
+  cannot judge. A failed read is in none, and evidence from an upstream whose operator is unknown
+  is in neither source list.
   Without `verify_logs: full` every block is `:unproven` and nothing is read.
   """
   @spec prove(
@@ -324,6 +327,16 @@ defmodule Lasso.RPC.LogEvidence do
 
     third_source = for n <- numbers, independent?(source_of.(n), [lane, peer]), do: n
 
+    beyond =
+      Map.new(owners, fn {side, _channel} ->
+        {side,
+         for(
+           n <- numbers,
+           LogEvidence.outside_receipts?(plan.results[selectors[n]], in_block(rows[side], n)),
+           do: n
+         )}
+      end)
+
     {confirmed, reads} = confirm_sides(plan, {sides, rows}, verdicts, selectors, deadline_us)
     bound = Map.new(verdicts, fn {side, by} -> {side, bound(plan, selectors, rows[side], by)} end)
 
@@ -334,6 +347,7 @@ defmodule Lasso.RPC.LogEvidence do
       Map.merge(reads, %{
         own_source: own,
         third_source: third_source,
+        beyond: beyond,
         bound: Map.new(bound, fn {side, hashes} -> {side, Enum.sort(Map.keys(hashes))} end),
         corroborated: third
       })
@@ -383,6 +397,8 @@ defmodule Lasso.RPC.LogEvidence do
       missing: none,
       reached: none,
       forked: none,
+      contested: none,
+      beyond: none,
       bound: none,
       corroborated: none
     }
@@ -408,10 +424,17 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp named_in(_unreadable, _n), do: nil
 
-  defp block_verdict(plan, selector, by_block, number) do
-    in_block = if is_map(by_block), do: Map.get(by_block, number, []), else: by_block
-    LogEvidence.proven(selector, Map.get(plan.results, selector), plan.filter, in_block)
-  end
+  defp block_verdict(plan, selector, by_block, number),
+    do:
+      LogEvidence.proven(
+        selector,
+        Map.get(plan.results, selector),
+        plan.filter,
+        in_block(by_block, number)
+      )
+
+  defp in_block(%{} = by_block, number), do: Map.get(by_block, number, [])
+  defp in_block(unreadable, _number), do: unreadable
 
   # A side the evidence's block leaves out is wrong only when its own upstream's header, read now
   # by number, names the evidence's hash; no other source can convict it. An upstream may answer
@@ -466,7 +489,13 @@ defmodule Lasso.RPC.LogEvidence do
     missing = own_reads(verdicts, outcomes, [:absent])
     reached = own_reads(verdicts, outcomes, [:same, :other])
     forked = own_reads(verdicts, outcomes, [:other])
-    {confirmed, %{missing: missing, reached: reached, forked: forked}}
+
+    contested =
+      Map.new(verdicts, fn {side, _by} ->
+        {side, Enum.sort(for {{^side, n, :third}, :other} <- outcomes, do: n)}
+      end)
+
+    {confirmed, %{missing: missing, reached: reached, forked: forked, contested: contested}}
   end
 
   # Per side, each block where its rows matched evidence of the block they name, with that hash.

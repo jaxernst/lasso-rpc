@@ -1124,6 +1124,13 @@ defmodule LassoCore.Classify do
     end
   end
 
+  @doc "Whether an error's wording refuses the size of a result, whatever else it names."
+  @spec result_size_refusal?(String.t() | nil) :: boolean()
+  def result_size_refusal?(message) when is_binary(message),
+    do: contains_any?(String.downcase(message), @result_size_violation_patterns)
+
+  def result_size_refusal?(_message), do: false
+
   @doc "The constraint claimed by a typed application error."
   @spec constraint_kind(map()) ::
           :block_range | :result_volume | :quota_exhaustion | :archival | nil
