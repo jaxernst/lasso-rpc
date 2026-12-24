@@ -1337,14 +1337,17 @@ transport rests for the wait the reply states, else for 250 ms. Each refusal aft
 that rest ends, with no answer in between, rests for the longer of its stated wait and
 a doubling rest of 500 ms, then 1 s, 2 s and so on up to 10 minutes. The stated wait
 comes from a body field or the message whatever the HTTP status, and from a
-`Retry-After` header at 402 or 429. A stated wait of zero counts as none, and stated
-waits are capped at 10 minutes. A reply that says a quota, a credit balance or a daily
-or monthly allowance is spent, and states no wait, rests it for an hour. Wording about
-one request's size or span is never a spent allowance, and neither is wording about a
-per-second or per-minute limit unless the reply is HTTP 402 or the wording also names
-a day, a month or a plan. A refusal that lands while a rest runs may lengthen it to its
-stated wait but does not double it. An answer to a client read sent after the rest
-began ends the rest and the doubling. While it rests, the provider ranks after every
+`Retry-After` header at 402 or 429, or at 502, 503 or 504 when the body is already a
+refusal. Any other server error keeps counting against the circuit, `Retry-After` or
+not. A stated wait of zero counts as none, and stated waits are capped at 10 minutes.
+HTTP 402, or wording that plainly says a day's, a month's or a plan's allowance or the
+credits are spent, rests it for an hour when it states no wait, even if it also names a
+plan tier. Anything unclear gets the ordinary doubling: a quota with none of those
+named, wording about one request's size, range or results, and any per-second or
+per-minute limit. A refusal that lands while a rest runs may lengthen it to its stated
+wait but does not double it. An answer sent after the rest began, to a client read or a
+head check, ends the rest and the doubling. A chain identity probe's refusal, HTTP 402
+included, rests the provider by the same rule. While it rests, the provider ranks after every
 provider that is not resting, and it still serves when no other route remains. The
 rest covers that transport of that instance only, so the provider's other transport and its other chains keep serving.
 

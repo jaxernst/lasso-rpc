@@ -14,7 +14,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
     is not probed
   - Exponential backoff per-instance on failure (2s base, 30s max, ±20% jitter)
   - Rate-limited providers back off to 30s
-  - Auth-failed providers (401/402) back off to 120s
+  - Auth-failed providers (401) back off to 120s
   - An instance has at most one probe in flight
   - An instance whose request timed out is probed on the next tick, beside the
     scheduled visit, in the order instances were marked due
@@ -43,6 +43,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
   alias Lasso.Discovery.ErrorClassifier
   alias Lasso.Providers.{Catalog, ChainIdentity, InstanceState, ObservationPolicy, RestartCounter}
   alias Lasso.RPC.Transport.HTTP.Client.Finch, as: BoundedHTTP
+  alias LassoCore.Classify.RetryAfter
 
   @tick_interval_ms 200
   @default_timeout_ms 5_000
@@ -516,7 +517,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
 
     case {result, response} do
       {{^instance_id, {:rate_limited, _}}, {:ok, payload}} ->
-        InstanceState.record_rate_limit(instance_id, :http, probe_cooldown_ms(payload))
+        InstanceState.record_refusal(instance_id, :http, probe_rest_ms(payload))
 
       _ ->
         :ok
@@ -525,15 +526,13 @@ defmodule Lasso.Providers.ProbeCoordinator do
     result
   end
 
-  # The upstream's own retry hint bounds the cooldown; without one it matches a client 429's.
-  defp probe_cooldown_ms(payload) do
-    case ErrorClassifier.parse_retry_after(Map.get(payload, :headers), Map.get(payload, :body)) do
-      retry_after when is_integer(retry_after) and retry_after > 0 ->
-        min(retry_after, 2_147_483_647)
-
-      _none ->
-        @rate_limit_backoff_ms
-    end
+  # A probe's refusal rests the provider by the same rule as a client read's.
+  defp probe_rest_ms(%{status: status, body: body} = payload) do
+    payload
+    |> Map.get(:headers)
+    |> ErrorClassifier.parse_retry_after(body)
+    |> RetryAfter.bounded()
+    |> RetryAfter.refusal_rest(status, body)
   end
 
   defp handle_http_probe_response(response, instance_id, chain_id, observation) do
@@ -559,11 +558,11 @@ defmodule Lasso.Providers.ProbeCoordinator do
             {instance_id, {:failure, {:json_rpc_error, reason}}}
         end
 
-      {:ok, %{status: status}} when status in [401, 402] ->
+      {:ok, %{status: 401 = status}} ->
         write_probe_auth_failure(instance_id, status)
         {instance_id, {:auth_failed, status}}
 
-      {:ok, %{status: status}} when status in [403, 429] ->
+      {:ok, %{status: status}} when status in [402, 403, 429] ->
         write_probe_success(instance_id)
         {instance_id, {:rate_limited, status}}
 

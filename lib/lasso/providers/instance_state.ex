@@ -315,24 +315,6 @@ defmodule Lasso.Providers.InstanceState do
     end
   end
 
-  @doc "Records a bounded local transport cooldown without shortening an active cooldown."
-  @spec record_rate_limit(String.t(), :http | :ws, pos_integer()) :: :ok
-  def record_rate_limit(instance_id, transport, ttl_ms)
-      when is_binary(instance_id) and transport in [:http, :ws] and is_integer(ttl_ms) and
-             ttl_ms > 0 do
-    expiry_ms = System.monotonic_time(:millisecond) + ttl_ms
-    key = {:rate_limit, instance_id, transport}
-    cooldown = %{expiry_ms: expiry_ms, retry_after_ms: ttl_ms}
-
-    cooldown =
-      case local_circuit_epoch(instance_id, transport) do
-        nil -> cooldown
-        epoch -> Map.put(cooldown, :circuit_epoch, epoch)
-      end
-
-    put_longer_rate_limit(key, cooldown)
-  end
-
   @doc "Records quota feedback only for the originating physical breaker lifetime."
   @spec record_rate_limit(String.t(), :http | :ws, pos_integer(), non_neg_integer(), map()) :: :ok
   def record_rate_limit(instance_id, transport, ttl_ms, epoch, fields \\ %{})
@@ -385,6 +367,19 @@ defmodule Lasso.Providers.InstanceState do
       fields = %{next_rest_ms: min(max(floor_ms, 250) * 2, 600_000)}
       record_rate_limit(instance_id, transport, rest_ms, epoch, fields)
       rest_ms
+    end
+  end
+
+  @doc "Records a refusal for the transport's current breaker lifetime, as `record_refusal/4`."
+  @spec record_refusal(String.t(), :http | :ws, non_neg_integer() | nil) :: :ok
+  def record_refusal(instance_id, transport, asked_ms) do
+    case local_circuit_epoch(instance_id, transport) do
+      nil ->
+        :ok
+
+      epoch ->
+        record_refusal(instance_id, transport, asked_ms, epoch)
+        :ok
     end
   end
 

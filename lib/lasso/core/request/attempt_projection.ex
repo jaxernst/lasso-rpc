@@ -117,7 +117,7 @@ defmodule Lasso.RPC.AttemptProjection do
     workload = Workload.decode(identity.workload_key)
     physical_id = instance_id || identity.upstream_instance_id
     delta = record_rest(control_delta(event), identity, workload, generation, physical_id)
-    rest_ended? = ends_rest?(delta, identity, workload, physical_id, event)
+    rest_ended? = workload != :unknown and ends_rest?(delta, identity, physical_id, event)
 
     cond do
       identity.route_generation != generation ->
@@ -194,16 +194,15 @@ defmodule Lasso.RPC.AttemptProjection do
 
   defp record_rest(delta, _identity, _workload, _generation, _physical_id), do: delta
 
-  defp ends_rest?(%{kind: :success} = delta, identity, workload, physical_id, event) do
-    Workload.client?(workload) and
-      InstanceState.end_rest(
-        physical_id,
-        identity.transport,
-        event.emitted_at_us / 1_000 - delta.latency_ms
-      )
+  defp ends_rest?(%{kind: :success} = delta, identity, physical_id, event) do
+    InstanceState.end_rest(
+      physical_id,
+      identity.transport,
+      event.emitted_at_us / 1_000 - delta.latency_ms
+    )
   end
 
-  defp ends_rest?(_delta, _identity, _workload, _physical_id, _event), do: false
+  defp ends_rest?(_delta, _identity, _physical_id, _event), do: false
 
   @spec enqueue_diagnostic(t(), atom()) :: term()
   def enqueue_diagnostic(%__MODULE__{} = event, dispatcher \\ @dispatcher)

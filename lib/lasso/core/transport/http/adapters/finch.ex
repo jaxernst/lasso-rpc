@@ -196,7 +196,7 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
           )
 
         case result do
-          {:ok, {:raw, _body, ^lease, _status}} = retained ->
+          {:ok, {:raw, _body, ^lease, _status, _stated_ms}} = retained ->
             retained
 
           {:ok, {:raw, _body, ^lease}} = retained ->
@@ -592,9 +592,14 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
 
       {:ok, {:raw, raw_body}} ->
         case Http.retention(tracking(context), status) do
-          :plain -> {:ok, {:raw, raw_body}}
-          :leased_with_status -> {:ok, {:raw, raw_body, lease, status}}
-          :leased -> {:ok, {:raw, raw_body, lease}}
+          :plain ->
+            {:ok, {:raw, raw_body}}
+
+          :leased_with_status ->
+            {:ok, {:raw, raw_body, lease, status, ErrorNormalizer.retry_after_ms(headers, nil)}}
+
+          :leased ->
+            {:ok, {:raw, raw_body, lease}}
         end
     end
   end
