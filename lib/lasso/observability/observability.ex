@@ -94,8 +94,7 @@ defmodule Lasso.RPC.Observability do
 
   # How a wide answer compares with a second operator's: `compared` when the two agreed,
   # `settled` when they differed and proof matched the served side on every differing block
-  # without contradicting the other, `corroborated` when a third instance named the served side's
-  # block at every differing height, `other_disproven` when evidence contradicted at least one
+  # without contradicting the other, `other_disproven` when evidence contradicted at least one
   # block of the other side, or `not_compared` with the reason. Agreement is not proof, so
   # completeness and contents stay as the check left them.
   defp comparison(nil, _comparison), do: nil

@@ -447,12 +447,13 @@
   {10,{result,1,{ok,a,#{log_check => {matched,[{100,<<"0xaa">>,1700000100,1,<<"d1">>},{150,<<"0xbb">>,1700000150,2,<<"d2">>}]}, operator => <<"op-a">>}}},[{timer,200010}]},
   {20,{result,2,{ok,b,#{log_check => {matched,[{100,<<"0xaa">>,1700000100,1,<<"d1">>},{150,<<"0xcc">>,1700000150,2,<<"d9">>}]}, operator => <<"op-b">>}}},[{dispatch,3,evidence,none,{log_proof,[{150,fork}]},300020},{timer,300020}]},
   {30,{result,3,{log_proof,#{lane => [matched], peer => [unproven]}}},[{finish,#{v => 1, ending => log_disputed, reply => {local,log_disputed}, sends => 2, log_quorum => {disputed,unsettled}}}]}]}.
-%% Sides on different blocks: one third instance naming the lane's block, which its rows matched, serves it corroborated.
-{quorum_third_instance_corroborates_forked_lane, #{max_sends => 2, hedge_after_us => none, settle => {log_quorum, #{wait_us => 200000, proof_us => 300000, prove_max => 8, on_dispute => error, observe => false}}}, 1000000,
+%% Sides on different blocks: one third instance naming the lane's block, which its rows matched,
+%% serves the lane marked unsettled: another operator backing it is a count, not a proof.
+{quorum_third_instance_backing_forked_lane_serves_it_unsettled, #{max_sends => 2, hedge_after_us => none, settle => {log_quorum, #{wait_us => 200000, proof_us => 300000, prove_max => 8, on_dispute => error, observe => false}}}, 1000000,
  [{0,{start,#{log_range => {100,199}},#{},#{}},[{dispatch,1,primary,next,request,1000000},{dispatch,2,quorum,peer,request,1000000}]},
   {10,{result,1,{ok,a,#{log_check => {matched,[{100,<<"0xaa">>,1700000100,1,<<"d1">>},{150,<<"0xbb">>,1700000150,2,<<"d2">>}]}, operator => <<"op-a">>}}},[{timer,200010}]},
   {20,{result,2,{ok,b,#{log_check => {matched,[{100,<<"0xaa">>,1700000100,1,<<"d1">>},{150,<<"0xcc">>,1700000150,2,<<"d9">>}]}, operator => <<"op-b">>}}},[{dispatch,3,evidence,none,{log_proof,[{150,fork}]},300020},{timer,300020}]},
-  {30,{result,3,{log_proof,#{lane => [unproven], peer => [unproven], facts => #{forked => #{lane => [], peer => [150]}, bound => #{lane => [150], peer => []}, corroborated => #{lane => [150], peer => []}}}}},[{finish,#{v => 1, ending => winner, reply => {attempt,1}, sends => 2, log_quorum => {corroborated,fork}}}]}]}.
+  {30,{result,3,{log_proof,#{lane => [unproven], peer => [unproven], facts => #{forked => #{lane => [], peer => [150]}, bound => #{lane => [150], peer => []}, corroborated => #{lane => [150], peer => []}}}}},[{finish,#{v => 1, ending => winner, reply => {attempt,1}, sends => 2, log_quorum => {unavailable,unsettled}}}]}]}.
 %% A third instance backing the peer leaves the dispute: being outvoted is no proof against the lane.
 {quorum_third_instance_backing_the_peer_stays_disputed, #{max_sends => 2, hedge_after_us => none, settle => {log_quorum, #{wait_us => 200000, proof_us => 300000, prove_max => 8, on_dispute => error, observe => false}}}, 1000000,
  [{0,{start,#{log_range => {100,199}},#{},#{}},[{dispatch,1,primary,next,request,1000000},{dispatch,2,quorum,peer,request,1000000}]},

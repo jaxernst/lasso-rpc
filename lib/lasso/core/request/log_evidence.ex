@@ -346,7 +346,7 @@ defmodule Lasso.RPC.LogEvidence do
     bound = Map.new(verdicts, fn {side, by} -> {side, bound(plan, selectors, rows[side], by)} end)
 
     {bound, third, refuted} =
-      corroborate(plan, {sides, rows}, bound, {confirmed, reads}, numbers, deadline_us)
+      corroborate(plan, {sides, rows}, bound, {confirmed, reads, own_heads}, numbers, deadline_us)
 
     facts =
       Map.merge(reads, %{
@@ -630,8 +630,9 @@ defmodule Lasso.RPC.LogEvidence do
   # has rows, that block's evidence is fetched by hash and the side's rows judged against it. Per
   # side, the blocks bound to evidence, those where the headers named the bound block, and those
   # where they named a block the side's rows are not of: rows bound to or naming another hash, or
-  # rows that failed against the named block's evidence.
-  defp corroborate(plan, {sides, rows}, bound, {confirmed, reads}, numbers, until_us) do
+  # rows that failed against the named block's evidence. Where the other side's own header names
+  # the side's block, another operator backs it, and that instance's header refutes nothing.
+  defp corroborate(plan, {sides, rows}, bound, {confirmed, reads, own_heads}, numbers, until_us) do
     fork? =
       reads.forked.lane != [] or reads.forked.peer != [] or
         Enum.any?(numbers, fn n ->
@@ -671,6 +672,7 @@ defmodule Lasso.RPC.LogEvidence do
          for(
            {n, hash} <- Enum.sort(named),
            of <- [Map.get(hashes, n) || named_in(rows[side], n)],
+           of == nil or Map.get(own_heads, {other_side(side), n}) != of,
            (of != nil and of != hash) or {side, n} in failed,
            do: n
          )}
@@ -678,6 +680,9 @@ defmodule Lasso.RPC.LogEvidence do
 
     {bound, third, refuted}
   end
+
+  defp other_side(:lane), do: :peer
+  defp other_side(:peer), do: :lane
 
   defp named_by_one([route | routes], plan, numbers, until_us) do
     if until_us - now_us() >= 1_000 do

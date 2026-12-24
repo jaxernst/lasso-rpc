@@ -259,7 +259,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       %{canonical: block, side: moved(block, %{"extraData" => "0x01"})}
     end
 
-    test "serve the lane when a third instance names its block, corroborated",
+    test "serve the lane, unsettled, when a third instance names its block",
          %{chain: chain, canonical: canonical, side: side} = context do
       add_upstreams(chain, [
         {"a", rows_of(canonical), fixture(canonical)},
@@ -271,7 +271,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert result == rows_of(canonical)
       assert meta["selected_provider"]["id"] == "a"
 
-      assert %{"status" => "corroborated", "reason" => "fork", "peer" => "b"} =
+      assert %{"status" => "not_compared", "reason" => "unsettled", "peer" => "b"} =
                meta["log_check"]["comparison"]
 
       assert meta["log_check"]["completeness"] == "unverified"
@@ -320,7 +320,10 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       ])
 
       assert %{"result" => [], "lasso_meta" => meta} = meta(chain, block_filter())
-      assert %{"status" => "corroborated", "reason" => "fork"} = meta["log_check"]["comparison"]
+
+      assert %{"status" => "not_compared", "reason" => "unsettled"} =
+               meta["log_check"]["comparison"]
+
       assert_released(context)
     end
 
@@ -338,7 +341,10 @@ defmodule Lasso.Integration.LogQuorumFullTest do
 
       assert %{"result" => result, "lasso_meta" => meta} = meta(chain, block_filter())
       assert result == honest
-      assert %{"status" => "corroborated"} = meta["log_check"]["comparison"]
+
+      assert %{"status" => "not_compared", "reason" => "unsettled"} =
+               meta["log_check"]["comparison"]
+
       assert_released(context)
     end
 
@@ -508,6 +514,9 @@ defmodule Lasso.Integration.LogQuorumFullTest do
         below_rows: rows_of(below),
         low: fixture(blocks([below])),
         stale: rows_of(below_side) ++ rows_of(top_side),
+        other:
+          rows_of(moved(below, %{"extraData" => "0x02"})) ++
+            rows_of(moved(top, %{"extraData" => "0x02"})),
         top_stale: rows_of(below) ++ rows_of(top_side),
         canon: fixture(blocks([below, top])),
         orphan: fixture(blocks([below_side, top_side])),
@@ -517,25 +526,29 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     end
 
     # The abandoned rows are on the peer, then on the lane, with a third instance on the abandoned
-    # branch: as the peer's or lane's own block, as rows its provider's header disowns, or at the
-    # top block only. The one case served is a lane whose own provider and the third instance
-    # both still hold the abandoned branch, which is the lane's answer, as with the check off.
+    # branch: as the side's own block, as rows its provider's header disowns, or at the top block
+    # only. A side whose own header disowns its rows backs the other side's block, so the honest
+    # side is served. Where a side's own provider and the third instance both still hold the
+    # abandoned branch nothing tells the blocks apart: against the peer that is the error, and on
+    # the lane its answer is served, as with the check off, marked as settling nothing.
     for {name, upstreams, expected} <- [
           {"on the peer and the third instance",
            [{"a", :honest, :canon}, {"b", :stale, :orphan}, {"c", :stale, :orphan}], :disputed},
           {"on the lane and the third instance",
            [{"a", :stale, :orphan}, {"b", :honest, :canon}, {"c", :stale, :orphan}],
-           {:stale, "corroborated"}},
+           {"a", :stale, "not_compared"}},
           {"in peer rows its own header disowns",
-           [{"a", :honest, :canon}, {"b", :stale, :canon}, {"c", :stale, :orphan}], :disputed},
+           [{"a", :honest, :canon}, {"b", :stale, :canon}, {"c", :stale, :orphan}],
+           {"a", :honest, "other_disproven"}},
           {"in lane rows its own header disowns",
-           [{"a", :stale, :canon}, {"b", :honest, :canon}, {"c", :stale, :orphan}], :disputed},
+           [{"a", :stale, :canon}, {"b", :honest, :canon}, {"c", :stale, :orphan}],
+           {"b", :honest, "other_disproven"}},
           {"at the top of peer rows its own header disowns",
            [{"a", :honest, :canon}, {"b", :top_stale, :canon}, {"c", :top_stale, :top_orphan}],
-           :disputed},
+           {"a", :honest, "other_disproven"}},
           {"at the top of lane rows its own header disowns",
            [{"a", :top_stale, :canon}, {"b", :honest, :canon}, {"c", :top_stale, :top_orphan}],
-           :disputed}
+           {"b", :honest, "other_disproven"}}
         ] do
       test "an abandoned block after a reorg is never served as settled, #{name}",
            %{chain: chain} = context do
@@ -549,20 +562,42 @@ defmodule Lasso.Integration.LogQuorumFullTest do
 
         reply = meta(chain, block_filter())
         comparison = get_in(reply, ["lasso_meta", "log_check", "comparison"]) || %{}
-        refute comparison["status"] in ["settled", "compared", "other_disproven"]
+
+        if reply["result"] in [context.stale, context.top_stale],
+          do: assert(%{"status" => "not_compared", "reason" => "unsettled"} = comparison)
 
         case unquote(Macro.escape(expected)) do
           :disputed ->
             assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} = reply
 
-          {rows, status} ->
+          {served, rows, status} ->
             assert reply["result"] == context[rows]
-            assert reply["lasso_meta"]["selected_provider"]["id"] == "a"
+            assert reply["lasso_meta"]["selected_provider"]["id"] == served
             assert comparison["status"] == status
         end
 
         assert_released(context, :any)
       end
+    end
+
+    # A contradicted peer whose own header names a third block backs neither side, so a third
+    # instance naming another block than the lane's keeps the dispute.
+    test "a disowned peer whose own header names a third block leaves a refuted lane in dispute",
+         %{chain: chain} = context do
+      add_upstreams(chain, [
+        {"a", context.stale, context.orphan},
+        {"b", context.other, context.canon},
+        {"c", context.honest, context.canon}
+      ])
+
+      path = "/rpc/priority/#{chain}?include_meta=body"
+      {:ok, response} = request(chain, block_filter(), 5_000, path)
+
+      assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} =
+               Jason.decode!(response.body)
+
+      assert_received {:outcome, %{outcome: :disputed, reason: :third_named_other}}
+      assert_released(context, :any)
     end
 
     for {name, upstreams, expected} <- [
@@ -810,7 +845,10 @@ defmodule Lasso.Integration.LogQuorumFullTest do
 
       assert %{"result" => result, "lasso_meta" => meta} = meta(chain, block_filter())
       assert result == rows_of(canonical)
-      assert %{"status" => "corroborated", "peer" => "b"} = meta["log_check"]["comparison"]
+
+      assert %{"status" => "not_compared", "reason" => "unsettled", "peer" => "b"} =
+               meta["log_check"]["comparison"]
+
       assert_released(context)
     end
 
@@ -842,7 +880,10 @@ defmodule Lasso.Integration.LogQuorumFullTest do
 
       assert %{"result" => result, "lasso_meta" => meta} = meta(chain, block_filter())
       assert result == rows_of(canonical)
-      assert %{"status" => "corroborated"} = meta["log_check"]["comparison"]
+
+      assert %{"status" => "not_compared", "reason" => "unsettled"} =
+               meta["log_check"]["comparison"]
+
       assert_released(context)
     end
 

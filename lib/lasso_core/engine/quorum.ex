@@ -37,21 +37,21 @@ defmodule LassoCore.Engine.Quorum do
   Verdicts: `:agreed`; `:settled` when every difference is `:unread` and the proof matched both
   sides on all of them; `{:settled, :header_unread}` when the proof matched one side on every
   differing block by evidence an instance of a third operator supplied and found nothing for
-  the other side, whose own header read did not arrive in time; `{:corroborated, :fork}` when
-  the sides name different blocks and one instance of a third operator, by its header by
-  number, named the lane's block, and not the peer's, at every differing height, the lane's rows
-  matching evidence of that block at each, which is agreement, not proof;
+  the other side, whose own header read did not arrive in time;
   `:other_disproven`, or `{:other_disproven, from}` when the shorter side's tail from `from`
   went uncompared, when the proof contradicted only the other side; `{:disputed,
   :both_disproven | :unsettled | :proof_late | :third_named_other}`; `{:unavailable, reason}`;
   and `:none` when there is no answer to settle.
 
-  Only the lane may be served on a third instance's word. A third instance naming the peer's
-  block is no proof against the lane, since in a reorg every lagging provider holds the same
-  abandoned block; the peer is served over the lane only on evidence from the lane's own
-  provider or from receipts. Each side's own header is read at every height where the sides
-  name different blocks or only one has rows, and rows naming a block their own provider's
-  header does not name contradict their side.
+  The lane's answer is given up only on evidence from the lane's own provider or from receipts.
+  A third instance naming the peer's block is no proof against the lane, since in a reorg every
+  lagging provider holds the same abandoned block. Each side's own header is read at every
+  height where the sides name different blocks or only one has rows, and rows naming a block
+  their own provider's header does not name contradict their side. When the sides name
+  different blocks and one instance of a third operator, by its header by number, named the
+  lane's block, and not the peer's, at every differing height, the lane's rows matching
+  evidence of that block at each, the lane is served as `{:unavailable, :unsettled}`: that is
+  agreement, not proof.
 
   A contradicted answer is ruled out before lag is considered: two contradicted answers end in an
   error, and one is never served outside observation, whichever side is short. The side left is
@@ -456,7 +456,7 @@ defmodule LassoCore.Engine.Quorum do
         served_peer(quorum, {:settled, :header_unread})
 
       whole and corroborated?(quorum, :a) ->
-        own(quorum, :winner, {:corroborated, :fork})
+        own(quorum, :winner, {:unavailable, :unsettled})
 
       true ->
         dispute(quorum, blocks, :unsettled)
