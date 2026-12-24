@@ -15,7 +15,9 @@ defmodule LassoCore.LogSplit do
   `failed` (the providers whose whole send for this read failed) and `whole`: `:none` before the
   whole send, `:timeout` when it ran out of time, `:failed` when it failed otherwise.
 
-  Settings are `split?`, `max_pieces` and `floor_ms`, the least time an attempt gets.
+  Settings are `split?`, `max_pieces`, `floor_ms`, the least time an attempt gets, and
+  `first_try_percent`, the share of the time left the whole send gets, as
+  `LassoCore.Budget.first_try_percent/0` sets it for a first try.
 
   `plan/3` answers:
 
@@ -60,7 +62,12 @@ defmodule LassoCore.LogSplit do
           failed: [term()],
           whole: :none | :timeout | :failed
         }
-  @type settings :: %{split?: boolean(), max_pieces: pos_integer(), floor_ms: pos_integer()}
+  @type settings :: %{
+          split?: boolean(),
+          max_pieces: pos_integer(),
+          floor_ms: pos_integer(),
+          first_try_percent: pos_integer()
+        }
   @type piece :: {non_neg_integer(), non_neg_integer()}
   @type plan :: %{
           span: pos_integer(),
@@ -127,6 +134,16 @@ defmodule LassoCore.LogSplit do
       _one_block ->
         :fail
     end
+  end
+
+  @doc "The time the whole send gets: its share of the time left, at least the floor."
+  @spec whole_ms(read(), settings()) :: non_neg_integer()
+  def whole_ms(%{now_ms: now_ms, deadline_ms: deadline_ms}, %{
+        floor_ms: floor_ms,
+        first_try_percent: percent
+      }) do
+    left = deadline_ms - now_ms
+    min(left, max(floor_ms, div(left * percent, 100)))
   end
 
   @doc """

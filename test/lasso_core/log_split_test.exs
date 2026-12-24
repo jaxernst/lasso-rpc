@@ -3,7 +3,12 @@ defmodule LassoCore.LogSplitTest do
 
   alias LassoCore.LogSplit
 
-  @settings %{split?: true, max_pieces: 8, floor_ms: 250}
+  @settings %{
+    split?: true,
+    max_pieces: 8,
+    floor_ms: 250,
+    first_try_percent: LassoCore.Budget.first_try_percent()
+  }
 
   defp provider(id, span, fields \\ []) do
     Map.merge(
@@ -200,19 +205,34 @@ defmodule LassoCore.LogSplitTest do
     end
   end
 
-  describe "after a whole send ran out of time" do
+  describe "after a whole send ran out of its share of the time" do
     setup do
       %{providers: [provider("a", 50_000), provider("b", 10_000), provider("c", 10_000)]}
     end
 
-    test "pieces when the time left covers them at the floor", %{providers: providers} do
-      read = read(1, 50_000, failed: ["a"], whole: :timeout, now_ms: 3_000)
-      assert {:pieces, %{span: 10_000}} = plan(read, providers)
+    test "the whole send gets the first try's share of the time left" do
+      read = read(1, 50_000)
+
+      assert LogSplit.whole_ms(read, @settings) ==
+               div(5_000 * LassoCore.Budget.first_try_percent(), 100)
+
+      assert 4_000 == LogSplit.whole_ms(read, %{@settings | first_try_percent: 80})
     end
 
-    test "the read's own error when it doesn't", %{providers: providers} do
-      read = read(1, 50_000, failed: ["a"], whole: :timeout, now_ms: 4_000)
-      assert :today == plan(read, providers)
+    test "pieces when the time left covers them at the floor", %{providers: providers} do
+      settings = %{@settings | first_try_percent: 60}
+      timed_out = LogSplit.whole_ms(read(1, 50_000), settings)
+      read = read(1, 50_000, failed: ["a"], whole: :timeout, now_ms: timed_out)
+
+      assert {:pieces, %{span: 10_000}} = plan(read, providers, settings)
+    end
+
+    test "the read's own error, with no further calls, when it doesn't", %{providers: providers} do
+      settings = %{@settings | first_try_percent: 80}
+      timed_out = LogSplit.whole_ms(read(1, 50_000), settings)
+      read = read(1, 50_000, failed: ["a"], whole: :timeout, now_ms: timed_out)
+
+      assert :today == plan(read, providers, settings)
     end
   end
 
