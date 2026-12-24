@@ -76,15 +76,18 @@ defmodule Lasso.Core.Support.ConfiguredValues do
     do: %{error | message: mask(error.message, values), data: mask(error.data, values)}
 
   @doc """
-  Replaces `values` in a string or printable charlist, or in those of a map, struct, list or
-  tuple. Map keys stay as they are. A term it cannot walk becomes `"<unprintable>"`.
+  Replaces `values`, as given, percent-encoded and with `/` escaped as `\\/`, in a string or
+  printable charlist, or in those of a map, struct, list or tuple. Map keys stay as they are. A
+  term it cannot walk becomes `"<unprintable>"`.
   """
   @spec mask(term(), [String.t()] | t()) :: term()
   def mask(value, %__MODULE__{values: values}), do: mask(value, values)
   def mask(value, []), do: value
 
   def mask(value, values) do
-    text(value, Enum.sort_by(values, &byte_size/1, :desc))
+    forms = for v <- values, form <- [v, URI.encode(v), URI.encode_www_form(v)], do: form
+    forms = Enum.uniq(forms ++ Enum.map(forms, &String.replace(&1, "/", "\\/")))
+    text(value, Enum.sort_by(forms, &byte_size/1, :desc))
   catch
     _kind, _reason -> @unprintable
   end

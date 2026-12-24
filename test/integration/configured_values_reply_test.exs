@@ -231,6 +231,29 @@ defmodule Lasso.ConfiguredValuesReplyTest do
     refute Jason.encode!(reply) =~ basic
   end
 
+  test "an HTTP error reply carries <redacted> for a value the upstream percent-encodes", ctx do
+    ctx = put_in(ctx.first.header, "fake key/#{ctx.first.key}")
+    register(ctx, [{:first, "/v3", 1}])
+    answer(ctx, :first, {-32_000, "invalid key #{URI.encode_www_form(ctx.first.header)}", nil})
+
+    reply = http(ctx.chain, "eth_getBalance", @balance)
+
+    assert reply["error"]["message"] =~ "invalid key <redacted>"
+    refute_configured(reply, ctx.first)
+  end
+
+  test "an HTTP error reply carries <redacted> for a value in an escaped JSON body", ctx do
+    ctx = put_in(ctx.first.header, "fake/#{ctx.first.key}")
+    register(ctx, [{:first, "/v3", 1}])
+    body = Jason.encode!(%{"error" => "bad header #{ctx.first.header}"}, escape: :html_safe)
+    answer(ctx, :first, {-32_000, "upstream error", %{"body" => body}})
+
+    reply = http(ctx.chain, "eth_getBalance", @balance)
+
+    assert reply["error"]["data"]["body"] =~ ~s("bad header <redacted>")
+    refute_configured(reply, ctx.first)
+  end
+
   test "an error detail log line carries <redacted> for a value that inspect escapes", ctx do
     Application.put_env(:lasso, :http_client, FailingClient)
     ctx = put_in(ctx.first.header, ~s(fake"#{ctx.first.key}))

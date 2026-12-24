@@ -87,6 +87,13 @@ defmodule Lasso.Core.Support.ConfiguredValuesTest do
     assert ConfiguredValues.mask(text, []) == text
   end
 
+  test "mask/2 replaces a value percent-encoded and with / escaped" do
+    text = "a k+k%2Fk1k2k3 b k%20k/k1k2k3 c k k\\/k1k2k3 d k%20k\\/k1k2k3"
+
+    assert ConfiguredValues.mask(text, ["k k/k1k2k3"]) ==
+             "a <redacted> b <redacted> c <redacted> d <redacted>"
+  end
+
   test "mask/2 replaces values in the strings of a tuple and a struct" do
     assert ConfiguredValues.mask({:k, ["k1k2k3k4k5"]}, ["k1k2k3k4k5"]) == {:k, ["<redacted>"]}
 
