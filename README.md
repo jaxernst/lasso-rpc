@@ -5,16 +5,20 @@
 ### Smart RPC routing for all your nodes and providers.
 
 [![CI](https://github.com/jaxernst/lasso-rpc/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jaxernst/lasso-rpc/actions/workflows/ci.yml?query=branch%3Amain)
-[![Release](https://img.shields.io/badge/release-v0.14.0-19202E?style=flat-square&labelColor=19202E)](https://github.com/jaxernst/lasso-rpc/releases/tag/v0.14.0)
+[![Release](https://img.shields.io/badge/release-v0.15.1-19202E?style=flat-square&labelColor=19202E)](https://github.com/jaxernst/lasso-rpc/releases/tag/v0.15.1)
 [![License](https://img.shields.io/badge/license-Apache--2.0-19202E?style=flat-square&labelColor=19202E)](LICENSE.md)  
 [![Docs](https://img.shields.io/badge/docs-reference-38BDF8?style=flat-square&labelColor=19202E)](#documentation)
 [![X](https://img.shields.io/badge/follow-%40lassoRPC-19202E?style=flat-square&labelColor=19202E&logo=x&logoColor=white)](https://x.com/lassoRPC)
 
-Lasso is a self-hosted proxy that wrangles your EVM nodes and RPC providers into one
-fast, resilient, and observable JSON-RPC endpoint. Point any JSON-RPC client at it in
-place of a provider URL. It adapts to transient failures, absorbs provider inconsistencies,
-and learns the optimal path for your app's RPC workload. Use it to aggregate all your RPC
-infra and tune your RPC throughput and performance without redeploys.
+Everything your app reads from a blockchain comes through an RPC URL. When the provider
+behind it is slow, down or a few blocks behind, so is your app.
+
+Lasso is an open-source, self-hosted proxy that wrangles your EVM nodes and RPC
+providers into one fast, resilient, and observable JSON-RPC endpoint. Point any JSON-RPC
+client at it in place of a provider URL. It adapts to transient failures, absorbs
+provider inconsistencies, and learns the optimal path for your app's RPC workload. Use
+it to aggregate all your RPC infra and tune your RPC throughput and performance without
+redeploys.
 
 Express routing controls right in the RPC endpoint path:
 
@@ -24,6 +28,83 @@ Express routing controls right in the RPC endpoint path:
 /rpc/load-balanced/ethereum  -> spread requests evenly across healthy providers
 /rpc/priority/ethereum       -> your provider priority and fallback order
 ```
+
+[Quick Start](#quick-start) · [Use it from your app](#use-it-from-your-app) ·
+[Configuration](#configuration) · [Endpoints](#endpoints) ·
+[How it works](#how-it-works) · [Migration guide](docs/MIGRATION.md) ·
+[Documentation](#documentation) · [Support](SUPPORT.md)
+
+## Why Lasso
+
+Every RPC provider is a bundle of tradeoffs: latency, uptime, rate limits,
+archive depth, method support, and cost. Those tradeoffs shift by region, method,
+and hour, and "compatible" JSON-RPC APIs disagree in the details. A single URL in
+an environment variable makes all of that your application's problem.
+
+Lasso makes it the RPC layer's problem. Different providers excel at different
+work: hot reads, historical reads, log scans, subscriptions. Lasso measures that
+live and routes each request accordingly. The same URL can send a balance check to your
+fastest provider, a lookup from 2021 to the one that keeps full history, and a search
+across 50,000 blocks of logs to one that accepts a range that wide.
+
+You get redundancy without rewrites, and you scale by adding providers instead of
+replatforming.
+
+### How it compares to client-side fallback
+
+For one app with a couple of steady providers, the fallback in your client library is a
+simple, sensible choice. Lasso is built for the harder version: many services and
+chains, a mix of providers, and speeds, limits and outages that keep changing. It
+keeps measuring providers from live traffic and background checks, shares what it learns
+with every app that calls it, and notices a provider that has fallen behind even when it
+returns no error. You change providers in one place, and your apps stay as they are.
+
+## What Lasso handles
+
+- **Outages and rate limits.** Circuit breakers pull a failing provider from
+  rotation and reads fail over to the next healthy one. Recovered providers are
+  eased back in. An `eth_sendRawTransaction` is
+  [tried on up to three providers](docs/RPC_STANDARDS.md#transaction-sends), one
+  at a time. A provider that refuses it with a rate-limit or quota answer, or
+  doesn't support the method, doesn't count toward the three. Before returning
+  a rejection, Lasso looks up the transaction by its hash.
+- **Providers that fall behind.** A node a few blocks behind still answers, without
+  an error, and your app shows old data. Lasso compares each provider's newest block
+  in the background, and requests for the latest state go first to providers that
+  have kept up.
+- **Reads that agree.** Two `latest` calls can land on different blocks. Fetch one block
+  and [reuse its hash](docs/READ_AT_ONE_BLOCK.md) for every related read, and Lasso
+  keeps that block through every retry, so a balance and a nonce describe the same moment.
+- **Uneven performance.** A provider can be fast for `eth_call` and slow for
+  `eth_getLogs`. Lasso tracks latency per provider, transport, and kind of request
+  (basic reads, state, logs, trace, transactions, subscriptions), and `fastest`
+  sends each call to the quickest provider for its kind.
+- **Mixed fleets.** Providers that refuse a method, lack the history a request
+  needs, or reject a wide log range are moved behind ones that can serve it, and
+  `?include_meta=body` shows why. You can also declare pruned providers, log-range
+  caps, or no `debug` and `trace` up front.
+- **Dropped WebSockets.** Matching `newHeads` and `logs` subscriptions share one
+  upstream. When it fails, Lasso moves to another provider and backfills missed
+  blocks and logs over HTTP.
+- **Block height going backwards.** When requests move between providers, the latest
+  block can appear to drop. Turn on
+  [block regression protection](docs/BLOCK_CONTINUITY.md) for a chain
+  (`head_policy: local`; it is off by default), and latest-block responses stay at
+  or above the last one served while that block is recent. The linked page has the
+  exact rules and limits.
+- **Knowing what happened.** Add `?include_meta=body` to see the provider,
+  strategy, latency, and retries behind any response, or watch routing live in
+  the dashboard. To keep your own records, turn on
+  [OpenTelemetry tracing](docs/TRACING.md): each trace names the providers
+  tried, and 1% of new traces are sampled by default.
+  [Prometheus metrics](docs/PROMETHEUS.md) give you totals, latency and errors
+  over time.
+
+## Fit it to your apps
+
+Profiles give each app or environment its own providers, chains, and routing
+from one deployment. Run a node per region and each routes from its own
+measurements; optional clustering brings every region into one dashboard.
 
 Build custom routing pools for all your environments and configure each to optimize for
 its workload:
@@ -42,79 +123,22 @@ across Ethereum, Base, Arbitrum, BSC, Tempo, Robinhood Chain, and more.
 Add any additional EVM chain and your own providers in YAML, and Lasso will learn each
 provider's method, history and log-range limits from live traffic.
 
-The [trial kit](scripts/trial/README.md) in this repo runs a wallet-like workload
-through Lasso against mock upstreams whose faults you control, so you can check
-these claims on your own machine. `scripts/trial/live.sh --out scripts/trial/results/live-1`
-runs the [live comparison](scripts/trial/README.md#live-mainnet-comparison) on Ethereum
-mainnet instead, with read-only calls to keyless public endpoints, in about 6 minutes.
-
-[Quick Start](#quick-start) · [Use it from your app](#use-it-from-your-app) ·
-[Configuration](#configuration) · [Endpoints](#endpoints) ·
-[How it works](#how-it-works) · [Migration guide](docs/MIGRATION.md) ·
-[Documentation](#documentation) · [Support](SUPPORT.md)
-
-## Why Lasso
-
-Every RPC provider is a bundle of tradeoffs: latency, uptime, rate limits,
-archive depth, method support, and cost. Those tradeoffs shift by region, method,
-and hour, and "compatible" JSON-RPC APIs disagree in the details. A single URL in
-an environment variable makes all of that your application's problem.
-
-Lasso makes it the RPC layer's problem. Different providers excel at different
-work: hot reads, historical reads, log scans, subscriptions. Lasso measures that
-live and routes each request accordingly. You get redundancy without rewrites,
-and you scale by adding providers instead of replatforming.
-
-## What Lasso handles
-
-- **Outages and rate limits.** Circuit breakers pull a failing provider from
-  rotation and reads fail over to the next healthy one. Recovered providers are
-  eased back in. An `eth_sendRawTransaction` is
-  [tried on up to three providers](docs/RPC_STANDARDS.md#transaction-sends), one
-  at a time. A provider that refuses it with a rate-limit or quota answer, or
-  doesn't support the method, doesn't count toward the three. Before returning
-  a rejection, Lasso looks up the transaction by its hash.
-- **Uneven performance.** A provider can be fast for `eth_call` and slow for
-  `eth_getLogs`. Lasso tracks latency per provider, transport, and kind of request
-  (basic reads, state, logs, trace, transactions, subscriptions), and `fastest`
-  sends each call to the quickest provider for its kind.
-- **Mixed fleets.** Providers that refuse a method, lack the history a request
-  needs, or reject a wide log range are moved behind ones that can serve it, and
-  `?include_meta=body` shows why. You can also declare pruned providers, log-range
-  caps, or no `debug` and `trace` up front.
-- **Dropped WebSockets.** Matching `newHeads` and `logs` subscriptions share one
-  upstream. When it fails, Lasso moves to another provider and backfills missed
-  blocks and logs over HTTP.
-- **Block height going backwards.** With
-  [block regression protection](docs/BLOCK_CONTINUITY.md) turned on per chain
-  (`head_policy: local`; it is off by default), latest-block responses stay at
-  or above the live floor. After the block-age window
-  of one agreement window plus one block time, a lower head can be served
-  if it is younger than that window or has a strictly newer timestamp than
-  the floor. A floor that was future-dated at installation requires a
-  strictly newer timestamp.
-- **Knowing what happened.** Add `?include_meta=body` to see the provider,
-  strategy, latency, and retries behind any response, or watch routing live in
-  the dashboard.
-
-Profiles give each app or environment its own providers, chains, and routing
-from one deployment. Run a node per region and each routes from its own
-measurements; optional clustering brings every region into one dashboard.
-
-### Why not client-side fallback?
-
-Fallback in your client runs separately in every service and process you deploy.
-Each keeps its own picture of provider health, changing providers means a
-redeploy, and nothing records which upstream answered. Lasso moves that into one
-endpoint: shared measurements, one place to change providers, and a record of
-every routing decision.
+### Watch it route
 
 ![Lasso dashboard showing chain topology, provider health, live routing activity, and the request tester](docs/images/dashboard.png)
 
 The dashboard shows each provider's health, circuit state, block freshness, and
 latency as the node you are viewing measures them. Providers and routing live in
-YAML, and a [reload](docs/DEPLOYMENT.md#custom-profiles-and-credentials)
+YAML, and in Docker a [reload](docs/DEPLOYMENT.md#custom-profiles-and-credentials)
 applies an edit to the running node without a restart.
+
+### Check it yourself
+
+The [trial kit](scripts/trial/README.md) in this repo runs a wallet-like workload
+through Lasso against mock upstreams whose faults you control, so you can check
+these claims on your own machine. `scripts/trial/live.sh --out scripts/trial/results/live-1`
+runs the [live comparison](scripts/trial/README.md#live-mainnet-comparison) on Ethereum
+mainnet instead, with read-only calls to keyless public endpoints, in about 6 minutes.
 
 ## Quick Start
 
@@ -122,7 +146,7 @@ You need Docker with the Compose plugin, curl, and OpenSSL. Start in an empty di
 
 ```bash
 mkdir lasso && cd lasso
-curl --fail --location https://github.com/jaxernst/lasso-rpc/releases/download/v0.14.0/compose.yml --output compose.yml
+curl --fail --location https://github.com/jaxernst/lasso-rpc/releases/download/v0.15.1/compose.yml --output compose.yml
 (umask 077; printf 'SECRET_KEY_BASE=%s\nRELEASE_COOKIE=%s\n' "$(openssl rand -hex 64)" "$(openssl rand -hex 32)" > .env)
 docker compose up -d --wait
 curl --fail http://localhost:4000/api/health
@@ -133,16 +157,29 @@ and ARM64; no source checkout or build tools required.
 
 Without Docker on Linux, download the standalone archive for x86_64 or aarch64
 from the
-[v0.14.0 release](https://github.com/jaxernst/lasso-rpc/releases/tag/v0.14.0). It
+[v0.15.1 release](https://github.com/jaxernst/lasso-rpc/releases/tag/v0.15.1). It
 runs without Erlang, Docker or environment variables and serves the bundled
 profiles on port 4000. To route through your own providers, see
 [Configuration](#configuration):
 
 ```bash
-gh release download v0.14.0 --repo jaxernst/lasso-rpc --pattern 'lasso-*-linux-x86_64.tar.gz'
-tar -xzf lasso-*-linux-x86_64.tar.gz
+version=0.15.1
+base="https://github.com/jaxernst/lasso-rpc/releases/download/v${version}"
+curl --fail --location --remote-name "${base}/lasso-${version}-linux-x86_64.tar.gz"
+curl --fail --location --remote-name "${base}/lasso-${version}-linux-x86_64.sha256"
+sha256sum -c "lasso-${version}-linux-x86_64.sha256"
+tar -xzf "lasso-${version}-linux-x86_64.tar.gz"
 lasso/bin/lasso start
 ```
+
+It runs in the foreground: stop it with SIGTERM, or press Ctrl-C twice (the first
+press opens Erlang's break menu). Set `PORT` to serve on another port. For Linux
+aarch64, use `linux-aarch64` in place of `linux-x86_64`.
+
+For a standalone install, don't export the Docker `.env` file into your shell.
+It sets `RELEASE_COOKIE`, which turns on Erlang distribution, but not
+`LASSO_NODE_ID`, which a distributed node requires along with `SECRET_KEY_BASE`.
+See [Launching a Native Release](docs/DEPLOYMENT.md#launching-a-native-release).
 
 On macOS, run the Docker image. The macOS archive for Apple silicon is unsigned
 and meant for bundling Lasso inside another application's install. If macOS
@@ -294,7 +331,7 @@ lasso/bin/lasso start
 ```
 
 Restart the node after later edits; `reload` needs the Erlang distribution that
-a standalone node leaves off.
+the archive leaves off unless `RELEASE_COOKIE` is set.
 
 Then use `http://localhost:4000/rpc/profile/my-app/ethereum` or
 `ws://localhost:4000/ws/rpc/profile/my-app/ethereum`. In Docker, later YAML
@@ -411,9 +448,9 @@ docker compose logs --tail=100 lasso
 | Symptom | Check |
 |---------|-------|
 | Container fails to start | Look for missing environment variables or invalid YAML in the logs. Keep `public.yml`; profile filenames must match their slugs. |
-| Port 4000 is in use | Set `LASSO_PORT=4001` in `.env`, run `docker compose up -d --wait`, and use port 4001. |
+| Port 4000 is in use | Set `LASSO_PORT=4001` in `.env`, run `docker compose up -d --wait`, and use port 4001. With a standalone archive, start it with `PORT=4001`. |
 | Health passes but RPC fails | Health covers Lasso itself, not upstreams. Check provider status in the dashboard, credentials, and network access. |
-| Profile changes have no effect | Reload existing profiles on each node. After adding a profile or changing `.env` or mounts, run `docker compose up -d --force-recreate --wait`. |
+| Profile changes have no effect | Reload existing profiles on each node; a node from the standalone archive started without `RELEASE_COOKIE` needs a restart instead. After adding a profile or changing `.env` or mounts, run `docker compose up -d --force-recreate --wait`. |
 
 ## Run from source
 

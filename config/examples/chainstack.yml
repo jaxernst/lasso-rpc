@@ -173,6 +173,27 @@ chains:
           limits:
             history_from: {logs: {age: 750}}
 
+      - id: "base_publicnode"
+        name: "PublicNode Base"
+        priority: 4
+        url: "https://base-rpc.publicnode.com"
+        ws_url: "wss://base-rpc.publicnode.com"
+        subscribe_new_heads: false
+        capabilities:
+          unsupported_categories: [debug, trace, txpool]
+          unsupported_methods: ["eth_protocolVersion"]
+          limits:
+            history_from: {blocks: {age: 750}, debug: {age: 750}, logs: {age: 2000000}, state: {age: 750}, trace: {age: 750}}
+            max_block_range: 50000
+
+      - id: "base_tenderly"
+        name: "Tenderly Base"
+        priority: 5
+        url: "https://base.gateway.tenderly.co"
+        capabilities:
+          limits:
+            max_block_range: 10000
+
   arbitrum:
     chain_id: 42161
     name: "Arbitrum One"
@@ -225,3 +246,6 @@ chains:
         priority: 3
         url: "https://arbitrum.rpc.thirdweb.com"
         subscribe_new_heads: false
+        capabilities:
+          limits:
+            max_block_range: 999

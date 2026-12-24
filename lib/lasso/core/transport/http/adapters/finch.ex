@@ -560,6 +560,13 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
     end)
   end
 
+  defp content_type(headers) do
+    case header_values(headers, "content-type") do
+      [value | _] -> String.slice(value, 0, 100)
+      [] -> nil
+    end
+  end
+
   defp header_values(headers, wanted_name) do
     Enum.flat_map(headers, fn
       {name, value} when is_binary(name) and is_binary(value) ->
@@ -694,21 +701,15 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
     do: {:error, {:local_capacity_rejection, :dial_refused}}
 
   defp normalize_finch_error(%Finch.TransportError{reason: reason}),
-    do: {:error, {:network_error, transport_message(reason)}}
+    do: {:error, {:network_error, reason}}
 
   defp normalize_finch_error(%Finch.Error{reason: reason}),
     do: {:error, {:local_capacity_rejection, reason}}
 
   defp normalize_finch_error(%Finch.HTTPError{}),
-    do: {:error, {:network_error, "HTTP protocol error"}}
+    do: {:error, {:network_error, :http_protocol_error}}
 
   defp normalize_finch_error(reason), do: {:error, reason}
-
-  defp transport_message(:closed), do: "Connection closed"
-  defp transport_message(:econnrefused), do: "Connection refused"
-  defp transport_message(:nxdomain), do: "DNS resolution failed"
-  defp transport_message(reason) when is_atom(reason), do: "Connection error: #{reason}"
-  defp transport_message(_reason), do: "Connection error"
 
   defp bounded_error_message(message) do
     prefix = binary_part(message, 0, min(byte_size(message), 1_000))
@@ -723,7 +724,7 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
     case Http.status(status) do
       :rate_limited -> {:error, {:rate_limit, rate_limit_payload(status, body, headers)}}
       :success -> {:ok, {:raw, body}}
-      :check_body -> failed_response(status, body)
+      :check_body -> failed_response(status, body, headers)
     end
   end
 
@@ -753,13 +754,15 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
     end
   end
 
-  defp failed_response(status, body) do
+  defp failed_response(status, body, headers) do
     case UpstreamResponse.parse_unary(body) do
       {:ok, %UpstreamResponse.Validated{kind: :error}} ->
         {:ok, {:raw, body}}
 
       _not_json_rpc_error ->
-        {:error, {Http.failed_status(status), %{status: status, body: body}}}
+        {:error,
+         {Http.failed_status(status),
+          %{status: status, body: body, content_type: content_type(headers)}}}
     end
   end
 

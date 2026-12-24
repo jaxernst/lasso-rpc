@@ -375,12 +375,17 @@ defmodule Lasso.Core.Support.ErrorNormalizerTest do
       assert jerr.retriable? == true
     end
 
-    test "preserves original payload in data field" do
-      payload = %{status: 400, body: ~s({"message":"Invalid request"})}
+    test "keeps the status and leaves the body out of data" do
+      payload = %{
+        status: 400,
+        body: ~s({"message":"Invalid request"}),
+        content_type: "text/plain"
+      }
 
-      jerr = ErrorNormalizer.normalize({:client_error, payload}, provider_id: "test")
-
-      assert jerr.data == payload
+      for reason <- [{:client_error, payload}, {:server_error, %{payload | status: 502}}] do
+        jerr = ErrorNormalizer.normalize(reason, provider_id: "test")
+        assert jerr.data == %{status: elem(reason, 1).status}
+      end
     end
 
     test "preserves provider_id and transport" do
@@ -463,6 +468,58 @@ defmodule Lasso.Core.Support.ErrorNormalizerTest do
       refute auth.retriable?
       assert upstream.category == :server_error
       assert upstream.retriable?
+    end
+  end
+
+  describe "client messages for internal failures" do
+    @url "https://upstream.invalid/v3/made-up-key?apikey=made-up-key"
+
+    @vectors [
+      {:network_error, :closed, "Network error: connection closed"},
+      {:network_error, :econnrefused, "Network error: connection refused"},
+      {:network_error, :econnreset, "Network error: connection reset"},
+      {:network_error, :ehostunreach, "Network error: host unreachable"},
+      {:network_error, :enetunreach, "Network error: network unreachable"},
+      {:network_error, :nxdomain, "Network error: DNS resolution failed"},
+      {:network_error, :timeout, "Network error: timeout"},
+      {:network_error, :connection_failed, "Network error: connection failed"},
+      {:network_error, :http_protocol_error, "Network error: HTTP protocol error"},
+      {:network_error, %Mint.TransportError{reason: :econnrefused},
+       "Network error: connection refused"},
+      {:network_error, :invalid_websocket_url, "Network error"},
+      {:network_error, "Connection error", "Network error"},
+      {:network_error, %{url: @url}, "Network error"},
+      {:network_error, %ArgumentError{message: "bad target #{@url}"}, "Network error"},
+      {:ws_close, 4001, "WebSocket close (code 4001)"},
+      {:ws_disconnect, {:remote_closed, @url}, "WebSocket disconnected"},
+      {:ws_exit, {:shutdown, @url}, "WebSocket process exited"},
+      {:internal, {:upstream_crashed, @url}, "Internal error"}
+    ]
+
+    test "each class and reason maps to its fixed message" do
+      for {class, reason, message} <- @vectors do
+        assert ErrorNormalizer.client_message(class, reason) == message,
+               "#{class} #{inspect(reason)}"
+      end
+    end
+
+    test "a normalized internal reason keeps its code and leaves the reason out of the reply" do
+      cases = [
+        {{:network_error, %{url: @url}}, -32_004},
+        {{:ws_close, 4001, @url}, -32_000},
+        {{:ws_disconnect, {:remote_closed, @url}}, -32_000},
+        {{:ws_exit, {:shutdown, @url}}, -32_000},
+        {{:encode_error, "invalid byte in #{@url}"}, -32_600},
+        {{:request_build_error, "invalid target #{@url}"}, -32_600},
+        {{:upstream_crashed, @url}, -32_000}
+      ]
+
+      for {reason, code} <- cases do
+        reply = reason |> ErrorNormalizer.normalize(provider_id: "p") |> JError.to_response(1)
+
+        assert reply["error"]["code"] == code
+        refute Jason.encode!(reply) =~ "made-up-key", inspect(reason)
+      end
     end
   end
 end

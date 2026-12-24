@@ -181,7 +181,8 @@ defmodule Lasso.Supervisor do
       # Supervised bootstrap loads profiles and starts shared infrastructure.
       Lasso.Boot.InfrastructureStarter,
       Lasso.BlockPublication.Supervisor,
-      Lasso.RPC.HeadRecovery
+      {Lasso.RPC.HeadRecovery,
+       Keyword.validate!(Application.get_env(:lasso, Lasso.RPC.HeadRecovery, []), [:scan])}
     ]
   end
 

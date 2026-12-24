@@ -17,9 +17,16 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   Remote closes retain bounded, redacted `last_close` evidence in connection and
   instance WS status across recovery. Connection recovery is separate from RPC
   retry eligibility: protocol/authentication refusals park; code 1013 and
-  capacity-marked codes 1003/1008 use existing rate-limit backoff. An oversized
-  message does not park unrelated future requests. Generic policy refusal
-  remains terminal unless the peer explicitly identifies a recoverable capacity limit.
+  capacity-marked codes 1003/1008 use existing rate-limit backoff. Code 4429 and
+  capacity-marked codes 3000 or above use it only when the socket closes before
+  the stability mark, and reconnect at once after it; an authentication reason on
+  them parks either way. A provider that closes each connection just after the
+  mark is redialled 11 to 12 times a minute. A lone provider that refuses before
+  the mark leaves its subscribers with nothing to resubscribe to, so they are
+  closed with 1011 when subscription recovery gives up after 30 seconds. An
+  oversized message does not park unrelated future requests. Generic policy
+  refusal remains terminal unless the peer explicitly identifies a recoverable
+  capacity limit.
 
   ## Telemetry Events
 
@@ -486,11 +493,13 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       :erlang.raise(kind, reason, __STACKTRACE__)
   end
 
+  # The client gets the normalized error; the log and telemetry keep the connect failure itself.
   defp connect_failed(state, error) do
     jerr = normalize_connect_error(error, state.endpoint.id)
+    detail = connect_detail(error)
 
     Logger.warning(
-      "Failed to connect to #{state.endpoint.name} (WebSocket): #{jerr.message} (code=#{inspect(jerr.code)})"
+      "Failed to connect to #{state.endpoint.name} (WebSocket): #{detail} (code=#{inspect(jerr.code)})"
     )
 
     if jerr.breaker_penalty? do
@@ -504,7 +513,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
         provider_id: state.endpoint.id,
         chain_id: state.endpoint.chain_id,
         error_code: jerr.code,
-        error_message: jerr.message,
+        error_message: detail,
         retriable: jerr.retriable?,
         will_reconnect: jerr.retriable?
       }
@@ -1171,8 +1180,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
         {:ws_connect_failed, connection, generation, reason},
         %{connection: connection, connection_id: generation, connected: false} = state
       ) do
-    error = ErrorNormalizer.normalize(reason, provider_id: state.endpoint.id, transport: :ws)
-    connect_failed(%{state | connection: nil}, error)
+    connect_failed(%{state | connection: nil}, reason)
   end
 
   def handle_info({:ws_connect_failed, _connection, _generation, _reason}, state) do
@@ -1314,7 +1322,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   end
 
   def handle_info({:ws_disconnect, :close_frame, code, reason}, state) do
-    recovery = close_recovery(code, reason)
+    recovery = close_recovery(code, reason, state.connection_stable)
     safe_reason = diagnostic_close_reason(reason)
 
     Logger.debug("Connection received ws_disconnect close_frame",
@@ -1775,8 +1783,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   # Typed failures clear the client first; this exit belongs to a pending handshake.
   def handle_info({:EXIT, pid, reason}, %{connection: pid, connected: false} = state) do
-    error = ErrorNormalizer.normalize(reason, provider_id: state.endpoint.id, transport: :ws)
-    connect_failed(%{state | connection: nil}, error)
+    connect_failed(%{state | connection: nil}, reason)
   end
 
   # Handle supervisor shutdown signals - propagate cleanly
@@ -1952,7 +1959,10 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   defp normalize_connect_error(%JError{} = jerr, _endpoint_id), do: jerr
 
   defp normalize_connect_error(other, endpoint_id),
-    do: JError.from(other, provider_id: endpoint_id)
+    do: JError.from(other, provider_id: endpoint_id, transport: :ws)
+
+  defp connect_detail(%JError{message: message}), do: message
+  defp connect_detail(reason), do: inspect(reason, limit: 20, printable_limit: 1_000)
 
   defp connect_to_websocket(endpoint, parent_pid, connection_generation) do
     opts = [
@@ -1962,22 +1972,16 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       async_connect: true
     ]
 
-    case ws_client().start_link(
-           endpoint.ws_url,
-           Handler,
-           %{
-             endpoint: endpoint,
-             parent: parent_pid,
-             connection_generation: connection_generation
-           },
-           opts
-         ) do
-      {:ok, pid} ->
-        {:ok, pid}
-
-      {:error, reason} ->
-        {:error, ErrorNormalizer.normalize(reason, provider_id: endpoint.id, transport: :ws)}
-    end
+    ws_client().start_link(
+      endpoint.ws_url,
+      Handler,
+      %{
+        endpoint: endpoint,
+        parent: parent_pid,
+        connection_generation: connection_generation
+      },
+      opts
+    )
   end
 
   defp schedule_heartbeat(state) do
@@ -2042,9 +2046,9 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   defp schedule_close_recovery(state, :reconnect),
     do: schedule_reconnect(state)
 
-  defp close_recovery(1013, _reason), do: :rate_limited
+  defp close_recovery(1013, _reason, _stable), do: :rate_limited
 
-  defp close_recovery(code, reason) when code in [1003, 1008] do
+  defp close_recovery(code, reason, _stable) when code in [1003, 1008] do
     cond do
       authentication_close?(reason) -> :terminal
       capacity_close?(reason) -> :rate_limited
@@ -2052,13 +2056,19 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     end
   end
 
-  defp close_recovery(code, _reason) when code in [1002, 1007, 1010], do: :terminal
+  defp close_recovery(code, _reason, _stable) when code in [1002, 1007, 1010], do: :terminal
 
-  defp close_recovery(code, reason) when code >= 3000 do
-    if authentication_close?(reason), do: :terminal, else: :reconnect
+  # An application-code slow-down waits only when the socket never passed the stability
+  # mark; after it, reconnecting at once keeps subscriptions on a lone provider alive.
+  defp close_recovery(code, reason, stable) when code >= 3000 do
+    cond do
+      authentication_close?(reason) -> :terminal
+      not stable and (code == 4429 or capacity_close?(reason)) -> :rate_limited
+      true -> :reconnect
+    end
   end
 
-  defp close_recovery(_code, _reason), do: :reconnect
+  defp close_recovery(_code, _reason, _stable), do: :reconnect
 
   defp capacity_close?(reason) when is_binary(reason) and byte_size(reason) <= 123 do
     Regex.match?(~r/rate.?limit|too many|connection.?limit|capacity|overload|throttl/i, reason)

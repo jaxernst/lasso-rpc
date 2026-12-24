@@ -102,15 +102,6 @@ chains:
             history_from: {age: 128}
             max_block_range: 10000
 
-      - id: "ethereum_llamarpc"
-        name: "LlamaRPC Ethereum"
-        priority: 5
-        url: "https://eth.llamarpc.com"
-        capabilities:
-          limits:
-            history_from: {age: 128}
-            max_block_range: 1000
-
       - id: "ethereum_blockpi"
         name: "BlockPI Ethereum"
         priority: 7
@@ -206,7 +197,7 @@ chains:
           unsupported_methods: ["eth_protocolVersion"]
           limits:
             history_from: {blocks: {age: 750}, debug: {age: 750}, logs: {age: 2000000}, state: {age: 750}, trace: {age: 750}}
-            max_block_range: 42496
+            max_block_range: 50000
 
       - id: "base_bloxroute"
         name: "bloXroute Base"
@@ -308,15 +299,6 @@ chains:
 
     # both qualification passes; false marks endpoints with pruned history.
     providers:
-      - id: "robinhood_globalstake"
-        name: "GlobalStake Robinhood"
-        priority: 2
-        url: "https://rpc-robinhood.globalstake.io"
-        capabilities:
-          limits:
-            history_from: {age: 128}
-            max_block_range: 4096
-
       - id: "robinhood_drpc"
         name: "dRPC Robinhood"
         priority: 3
@@ -329,6 +311,8 @@ chains:
         name: "PublicNode Robinhood"
         priority: 4
         url: "https://robinhood-rpc.publicnode.com"
+        ws_url: "wss://robinhood-rpc.publicnode.com"
+        subscribe_new_heads: true
         capabilities:
           limits:
             history_from: {age: 128}
@@ -412,12 +396,18 @@ chains:
         priority: 3
         url: "https://arbitrum.rpc.thirdweb.com"
         subscribe_new_heads: false
+        capabilities:
+          limits:
+            max_block_range: 999
 
       - id: "arbitrum_blast"
         name: "Blast Arbitrum"
         priority: 4
         url: "https://arbitrum-one.public.blastapi.io"
         subscribe_new_heads: false
+        capabilities:
+          limits:
+            max_block_range: 9
 
       - id: "arbitrum_publicnode"
         name: "PublicNode Arbitrum"
@@ -432,15 +422,6 @@ chains:
           unsupported_categories: [debug, trace, txpool, filters]
           unsupported_methods: ["eth_protocolVersion"]
 
-      - id: "arbitrum_tenderly"
-        name: "Tenderly Arbitrum"
-        priority: 6
-        url: "https://arbitrum.gateway.tenderly.co"
-        subscribe_new_heads: false
-        capabilities:
-          limits:
-            history_from: {age: 6000}
-
       - id: "arbitrum_nodies"
         name: "Nodies Arbitrum"
         priority: 7
@@ -450,6 +431,20 @@ chains:
           limits:
             history_from: {age: 6000}
             max_block_range: 49
+
+      - id: "arbitrum_pocket"
+        name: "Pocket Arbitrum"
+        priority: 8
+        url: "https://arb-one.api.pocket.network"
+        subscribe_new_heads: false
+        request_budget:
+          requests_per_second: 5
+          burst: 5
+        capabilities:
+          unsupported_methods: ["eth_protocolVersion"]
+          limits:
+            history_from: {logs: {age: 100000000}}
+            max_block_range: 2999
 
   # ──────────────────────────────────────────────────────────────────────────
   # OPTIMISM (L2)
@@ -479,17 +474,25 @@ chains:
         name: "PublicNode Optimism"
         priority: 2
         url: "https://optimism-rpc.publicnode.com"
+        ws_url: "wss://optimism-rpc.publicnode.com"
+        subscribe_new_heads: true
         capabilities:
           unsupported_categories: [debug, trace, txpool]
           limits:
             history_from: {blocks: {age: 750}, debug: {age: 750}, logs: {age: 7500}, state: {age: 750}, trace: {age: 750}}
             max_block_range: 4096
 
-      # Served every log span we measured, so no range limit is declared.
       - id: "optimism_tenderly"
         name: "Tenderly Optimism"
         priority: 3
         url: "https://optimism.gateway.tenderly.co"
+        capabilities:
+          limits:
+            max_block_range: 9000
+            # Blocks, receipts, balances, calls and storage start at the Bedrock upgrade.
+            history_from:
+              blocks: {block: 105235063}
+              state: {block: 105235063}
 
       - id: "optimism_sentio"
         name: "Sentio Optimism"
@@ -500,6 +503,9 @@ chains:
           unsupported_methods: ["eth_sendRawTransaction"]
           limits:
             max_block_range: 99
+            # Log history starts at the Bedrock upgrade.
+            history_from:
+              logs: {block: 105235063}
 
       - id: "optimism_drpc"
         name: "dRPC Optimism"
@@ -577,17 +583,21 @@ chains:
         name: "PublicNode Unichain"
         priority: 2
         url: "https://unichain-rpc.publicnode.com"
+        ws_url: "wss://unichain-rpc.publicnode.com"
+        subscribe_new_heads: true
         capabilities:
           unsupported_categories: [debug, trace, txpool]
           limits:
             history_from: {blocks: {age: 1500}, debug: {age: 1500}, logs: {age: 4000}, state: {age: 1500}, trace: {age: 1500}}
             max_block_range: 4096
 
-      # Served every log span we measured, so no range limit is declared.
       - id: "unichain_tenderly"
         name: "Tenderly Unichain"
         priority: 3
         url: "https://unichain.gateway.tenderly.co"
+        capabilities:
+          limits:
+            max_block_range: 18000
 
       - id: "unichain_sentio"
         name: "Sentio Unichain"
@@ -653,20 +663,13 @@ chains:
         name: "Alchemy World Chain"
         priority: 2
         url: "https://worldchain-mainnet.g.alchemy.com/public"
+        ws_url: "wss://worldchain-mainnet.g.alchemy.com/public"
+        subscribe_new_heads: true
         capabilities:
           # Block receipt queries are refused on this endpoint.
           unsupported_methods: ["eth_getBlockReceipts"]
           limits:
             max_block_range: 98
-
-      # Served every log span we measured, so no range limit is declared.
-      - id: "world_quicknode"
-        name: "QuickNode World Chain"
-        priority: 3
-        url: "https://sparkling-autumn-dinghy.worldchain-mainnet.quiknode.pro"
-        request_budget:
-          requests_per_second: 1
-          burst: 1
 
       # Recent-blocks fallback within its published request budget.
       - id: "world_blockvectra"
@@ -921,6 +924,8 @@ chains:
         url: "https://sepolia.base.org"
         capabilities:
           unsupported_methods: ["eth_protocolVersion"]
+          limits:
+            max_block_range: 200
 
       - id: "base_sepolia_nodies"
         name: "Nodies Base Sepolia"

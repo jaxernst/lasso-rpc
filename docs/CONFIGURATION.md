@@ -67,7 +67,7 @@ chains:
       size: xl
 
     providers:
-      - id: "ethereum_llamarpc"
+      - id: "ethereum_drpc"
         # ...
 ```
 
@@ -90,7 +90,26 @@ provider with a different inferred operator key. It may check evidence for the b
 differ, as [ARCHITECTURE.md](ARCHITECTURE.md#wide-log-answer-settlement) describes, and client
 metadata's `log_check.comparison` says how it was compared. A range that only one provider accepts can't be
 compared. Lasso serves it and marks it as not compared; ask for a smaller range to have it
-checked. Lasso waits up to 500 ms per request for missing evidence. If
+checked.
+
+For a block named by hash, a match against that block's evidence can be verified with one
+provider. For a numbered range, each height needs matching evidence credited to a different
+inferred operator, and the answering provider must name that same hash in its rows or its own
+header. A confirming header from another operator does not upgrade a match on the answering
+operator's own evidence. A header bloom that rules out the filter can establish an empty result
+without a receipts read.
+
+Lasso tells providers apart by the domain in their URL, or by address for an IP. Two addresses
+that lead to the same node count as two, so list a node once. If a provider's HTTP and
+WebSocket URLs yield different operator keys, Lasso treats its operator as unknown. It cannot
+confirm another provider's block, and its own numbered answers stay unverified. On a chain with
+one provider, or for a pinned request, a request by block number is always unverified. Verified
+by number does not mean the block is final: a reorg can still replace it. Two providers can
+also take their answers from the same node operator, and Lasso can't see that. Completeness
+covers the logs the block's header commits to; some chains return logs outside that, and Lasso
+can't tell when those are missing.
+
+Lasso waits up to 500 ms per request for missing evidence. If
 evidence is unavailable, the caller can still receive an unverified answer. If evidence
 contradicts the answer, Lasso rejects that answer and tries another eligible upstream. When
 every answer is rejected, the client gets a retryable `-32000` error,
@@ -105,18 +124,22 @@ For each numbered height, the hash identified by the alternate's rows or its own
 match the corresponding block on the same side used to check all returned logs. A full match on
 evidence from an instance other than the alternate is served unverified, and so is an answer that
 matches both sides when only one is its own evidence. On the original
-side, if the alternate supplied evidence at any height, Lasso serves its full match unverified only
-when a third instance confirms the hash at each such height. That instance must differ from both
-the alternate and the instance whose header conflicted.
+side, if the alternate supplied evidence at any height, Lasso serves its full match unverified only when a third witness confirms the hash at each such height. That witness needs a known
+operator key distinct from the alternate's, the evidence source's and the conflicting side's.
+
+Once upstreams name different blocks for one height, or an answer's own upstream did not
+confirm its block in time, an alternate that replaces it is served unverified: nothing showed
+which block is on the chain.
 
 Evidence reads count against your provider plans. To check a block named by number, Lasso reads
 its header to learn the hash. Concurrent requests in the same profile, with the same provider
 pin, failover setting, upstream transport and exclusions, can share that fetch. If
 the block may contain matching logs and its receipts are needed, the fetch also reads the
-receipts. A failed fetch can try a second source. Confirming a block hash, or cross-checking a
-match on the answering upstream's own evidence, can add a header read. During a disagreement,
+receipts. A failed fetch can try a second source. Confirming a block hash, cross-checking a
+match on the answering upstream's own evidence, or asking the answering upstream which block it
+holds at a height where its answer has no row, can add a header read. During a disagreement,
 an alternate's own upstream can add a header read for a block its answer has no row in, and a
-match on its own evidence can add a header read from a third instance per such block. This
+match on its own evidence can add a header read from a third witness per such block. This
 second check can add a header read and, when needed, a receipts read per block, within the same
 500 ms wait. The
 reads go to any provider the profile lets serve `eth_getBlockByNumber`, `eth_getBlockByHash` and
@@ -304,6 +327,8 @@ After a `logs` replacement confirms its subscription, Lasso reads that upstream'
 Log replay fetches its range in one `eth_getLogs` request. When the upstream refuses that range as too wide, including a plan restriction that names a block range, Lasso fetches it in halves, halving again whatever is still refused, under the same recovery deadline. The halves together may hold no more response bytes than one `eth_getLogs` response (`LASSO_UPSTREAM_RESPONSE_BYTE_LIMIT`, 16 MiB by default); past that, replay fails as one oversized response would. Each half's raw response counts on its own, envelope included, so a split result can reach the cap slightly before one combined response would. Every log response stays charged to the node's upstream response-byte admission until replay has handed its logs to the subscription, or discarded them. Lasso reads the hash of the range's last block before the halves and again after them, and uses the halves only when both reads return the same hash. A changed hash fetches the whole range again at once. A missing block, as when a tip reorg shortens the chain, makes recovery wait 100 ms and then for the HTTP source to reach the boundary again before replaying the same range. Both repeat until the recovery deadline, and replay stays subject to the buffer, byte, history and ingress limits below. These limits apply:
 
 - If the HTTP source doesn't reach a `logs` replacement's head before the recovery deadline, the subscription closes with `1011` rather than skip the logs between the two. The `[:lasso, :subs, :failover, :degraded]` telemetry event reports that close with reason `boundary_unreached`, and other closes at the recovery deadline with `recovery_deadline`. The reason records that the close came while recovery waited at the boundary before replay sent anything, so a source that reaches the boundary and then stalls on its `eth_getLogs` replay also reports `boundary_unreached`.
+- A source that reports a block before it serves that block's logs can answer `eth_getLogs` for it with no logs, and replay then misses those logs without closing the subscription.
+- Replay starts at the block of the last log the stream delivered, not at the block where its upstream dropped. A `logs` stream whose last log is more blocks back than the effective allowance therefore closes with `1011` at a failover, however short the outage, so a filter that rarely matches can close at every failover.
 - A `logs` stream that has delivered no log can miss logs from before the first head the HTTP source reports, and a replacement attempt that fails starts the next one from that attempt's own first head.
 - A reorg of blocks at or below the replayed head after replay read them shows when the next held head doesn't link. The repair spends a recovery attempt, so a replacement that keeps doing it exhausts the budget and closes the subscription with `1011`.
 - A `logs` replacement whose socket reports no head, and that holds no log above the HTTP head it replayed to when replay ends, can miss logs between the HTTP source's head and the block where its subscription began.
@@ -361,15 +386,15 @@ Each provider is an entry in a chain's `providers` list.
 
 ```yaml
 providers:
-  - id: "ethereum_llamarpc"
-    name: "LlamaRPC Ethereum"
+  - id: "ethereum_drpc"
+    name: "dRPC Ethereum"
     priority: 2
-    url: "https://eth.llamarpc.com"
-    ws_url: "wss://eth.llamarpc.com"
+    url: "https://eth.drpc.org"
+    ws_url: "wss://eth.drpc.org"
     subscribe_new_heads: true
     capabilities:
       limits:
-        max_block_range: 1000
+        max_block_range: 100
 ```
 
 | Field | Type | Required | Description |
@@ -694,6 +719,16 @@ config :lasso, :circuit_breaker,
 `recovery_timeout` is one flat cooldown, plus up to 5% jitter. It applies after the circuit opens and again after every failed half-open attempt; it does not grow with repeated failures. A provider that stays down therefore takes about one attempt per cooldown from each breaker on each Lasso node. A rate limit never opens the circuit: until its `Retry-After` expires, the provider ranks after every provider that is not rate-limited, and it still serves when no other route remains. One successful half-open attempt closes the circuit. `success_threshold`, `category_recovery_timeouts` and `max_recovery_timeout` have no effect, and Lasso does not warn when they are set.
 
 Circuit settings take effect when provider instances start; restart Lasso after changing application configuration. YAML reload does not restart existing circuit breakers.
+
+### Head recovery scan
+
+For an embedding host only, typically a test harness that drives head observations itself:
+
+```elixir
+config :lasso, Lasso.RPC.HeadRecovery, scan: false
+```
+
+With the scan off, this node never copies its accepted floors into the recovered-heads table or broadcasts them. Peers stop receiving this node's heights, a restarting peer's repair request goes unanswered, and stale hints are never pruned. The node still merges hints broadcast by peers. Nothing hangs: local head policy only loses the recovered height it would otherwise prefer. Logs, telemetry and diagnostics do not report that the scan is off. The default is `scan: true`; any other key or value fails startup.
 
 ### Default Strategy
 

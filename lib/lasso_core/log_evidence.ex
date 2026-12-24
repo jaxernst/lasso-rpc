@@ -346,16 +346,19 @@ defmodule LassoCore.LogEvidence do
 
   @doc """
   The verdict once each block `to_confirm/5` named was read again: `:same` when the header names
-  the evidence's hash, `:other` when it names another and `:none` without a header in time. Only
-  every block agreeing refuses the answer; otherwise it is unverified and held while other
-  upstreams are tried.
+  the evidence's hash, `:other` when it names another, `:absent` when the answering upstream's
+  own header read found no such block, and `:none` without a header in time. Only every block
+  agreeing refuses the answer; otherwise it is unverified and held while other upstreams are
+  tried, as `:unreached` when the answering upstream has not reached a block and every other
+  block agreed, and as `:unconfirmed` when a header did not come.
   """
-  @spec confirmed(verdict(), [:same | :other | :none]) :: verdict()
+  @spec confirmed(verdict(), [:same | :other | :absent | :none]) :: verdict()
   def confirmed(verdict, outcomes) do
     cond do
       :lists.member(:other, outcomes) -> {:unverified, :sources_disagree}
       :lists.all(fn outcome -> outcome == :same end, outcomes) -> convicted(verdict)
-      true -> {:unverified, :unconfirmed}
+      :lists.member(:none, outcomes) -> {:unverified, :unconfirmed}
+      true -> {:unverified, :unreached}
     end
   end
 
@@ -427,11 +430,10 @@ defmodule LassoCore.LogEvidence do
   defp beyond(_count, _row), do: nil
 
   @doc """
-  The finding on a verdict: whose evidence it rests on, given the instance credited with each
-  block's evidence and the answering instance, and the hashes of the blocks it was judged
-  against. The basis is `:same_source` when the answering instance supplied any block's
-  evidence, `:independent` when other upstream instances, which may share an operator, supplied
-  all of it, and `:none` without evidence.
+  The finding on a verdict: whose evidence it rests on, given who is credited with each block's
+  evidence and who answered, as the shell keys them, and the hashes of the blocks it was judged
+  against. The basis is `:same_source` when the answering key supplied any block's evidence,
+  `:independent` when others supplied all of it, and `:none` without evidence.
   """
   @spec finding(verdict(), [selector()], %{optional(selector()) => evidence()}, map(), term()) ::
           finding()
@@ -456,9 +458,21 @@ defmodule LassoCore.LogEvidence do
   end
 
   @doc """
+  A match's verdict once the answering upstream's own header was read for each numbered block its
+  rows leave out: it stands only when every one named the evidence's hash.
+  """
+  @spec answer_named(verdict(), [:same | :other | :absent | :none]) :: verdict()
+  def answer_named(verdict, outcomes) do
+    if :lists.all(fn outcome -> outcome == :same end, outcomes),
+      do: verdict,
+      else: {:unverified, :unnamed}
+  end
+
+  @doc """
   What a served answer's finding establishes, in the terms of client log metadata, with whose
-  headers it rests on: `:same_source` when any block's evidence came from the answering
-  upstream itself, `:independent` when it all came from others.
+  headers it rests on: `:same_source` when any block's evidence came from the answering side,
+  `:independent` when it all came from others. A match stays `:matched` on the answering side's
+  evidence only for a block the caller named by hash.
   """
   @spec facts(finding()) :: facts()
   def facts(%{verdict: :matched, basis: basis, blocks: blocks}) when basis != :none,

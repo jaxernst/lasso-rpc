@@ -32,6 +32,12 @@ profile. Lasso starts its own `Lasso.PubSub`. Use one engine per BEAM node.
 If the host enables durable block publication, call
 `Lasso.BlockPublication.Operator.quiesce_local()` in the host's
 `Application.prep_stop/1` to retire the local serving grants before shutdown.
+A host that writes the journal itself wraps each write in
+`Lasso.BlockPublication.Runtime.announce(key, result)`, or broadcasts the topic and
+message `Runtime.wake/0` returns after it commits, so every runtime installs the change without
+waiting for its next inventory. A runtime that manages no scope reads the
+journal every `reconcile_interval_ms` (default: the 1 s progress tick). Inventories start that
+interval apart, counted from the previous start; one that takes longer is followed at once.
 
 Require `LassoWeb.RPCIngress` in a Phoenix router and call `http_routes()`
 on it to mount HTTP and batch under `/rpc`. Import `Phoenix.Controller.accepts/2`
@@ -174,9 +180,9 @@ chains:
     monitoring:
       probe_interval_ms: 12000
     providers:
-      - id: "ethereum_llamarpc"
-        url: "https://eth.llamarpc.com"
-        ws_url: "wss://eth.llamarpc.com"
+      - id: "ethereum_drpc"
+        url: "https://eth.drpc.org"
+        ws_url: "wss://eth.drpc.org"
 ```
 
 See `config/profiles/public.yml` for complete configuration reference.
@@ -682,17 +688,28 @@ such as a tag bound, was not, and `:unverified` when none was, also for an answe
 reached. Other methods, errors and answers replaced by a delivered error carry no such fact.
 Client metadata projects it as `log_check`, with `filter_match` set to the verdict.
 `completeness` and `log_contents` are `verified` only when the served answer matched verified
-block evidence (see [Log evidence check](#log-evidence-check)). `verify_logs` names the level
+block evidence and each checked block was named either by the caller, through a `blockHash`
+filter, or by another known operator than the answering upstream's, whose header supplied the
+evidence (see [Log evidence check](#log-evidence-check)). A numbered block whose evidence came
+from the answering upstream's operator leaves the answer unverified, so a pinned request, or one
+on a chain with a single provider, is never verified by number. Verified by number means another
+operator names the same block now, not that the block is final: a reorg can still replace it. `verify_logs` names the level
 of a request the check started for, and is absent otherwise, so a request at `off` gets the same
 `log_check` as without the check. A request at `full` can still return an unverified answer. At
 `off`, the ordinary row filter check still runs. `completeness`
 and `log_contents` concern the matching logs committed by the checked blocks' receipts.
 `transactionHash` is outside that commitment.
 `checked_blocks` lists those blocks' hashes and `evidence_basis` says to whom their evidence is
-credited. `same_source` means the answering upstream instance was credited with evidence for at
-least one checked block. `independent` means every checked block was credited to a different
-instance from the one that answered. Those instances may share an operator or backend. Both
-verdicts apply to the checked hashes; `canonicality` stays `unverified`. Any other answer,
+credited. An upstream's operator is inferred from a known vendor or else its endpoint's host, as
+`SiblingLast.operator/1` reads it, so one company under unrelated domains still counts twice.
+The key covers every URL the provider is configured with, whichever transport carried a read: a
+provider whose HTTP and WebSocket URLs yield different keys, or one of whose URLs yields none, has
+an unknown operator.
+`same_source` means evidence for at least one checked block was credited to the answering
+upstream's operator, or to an upstream whose operator is unknown; a verified answer carries it
+only for a block the caller named by hash, which the hash binds and no other operator confirmed.
+`independent` means every checked block was credited to another known operator than the
+answering upstream's. Both verdicts apply to the checked hashes; `canonicality` stays `unverified`. Any other answer,
 including a held answer served after its alternates failed, keeps all three `unverified`. A
 matched empty result shows only that no returned row broke the filter, not that the range has
 none. The projection names no address, topic, log or rejected attempt. When the
@@ -1029,11 +1046,12 @@ by hash is credited to the instance whose bytes the cache holds, since the calle
 upstream, chose the hash. The cache lives in
 `Lasso.RPC.LogEvidence.Cache`, which stores each entry encoded with `term_to_binary` and counts
 its size, so the bound covers the memory held; decoded, a response's strings can be slices of
-the whole response. A match on a block the answering upstream supplied, for this request or an
-earlier attempt of it, stands as `same_source`. For each numbered block credited to the
-answering instance, Lasso attempts a header read from another eligible instance within the
-remaining wait. A different verified hash at that height records `sources_disagree`. If no
-confirming header arrives, the match stays `same_source`. The headers for both blocks of a
+the whole response. A match on a block the caller named by hash stands whoever supplied it. A
+match on a numbered block credited to the answering upstream's operator, for this request or an
+earlier attempt of it, is served as a match but unverified (`own_evidence`): it needs no extra
+send, starts no failover and is never held. For each such block, Lasso attempts a header read
+from another eligible instance of another known operator within the remaining wait, and a
+different verified hash at that height records `sources_disagree`. The headers for both blocks of a
 range are read at once, and a route whose reads failed in the last five minutes is not asked,
 since every such match would wait on it. The basis records which instance the evidence is
 credited to, not every one that agreed with it. Requests share a fetch only within one routing
@@ -1043,28 +1061,39 @@ only within its scope, and joins only requests that have the same one.
 
 An accepted answer waits for missing evidence at most 500 ms per request, and never closer
 than 50 ms to the request deadline. A bloom that rules the filter out proves an empty answer
-for its block without receipts, but never judges rows: when rows name a block whose only
+for its block without receipts, but never judges rows. A header's hash binds its bloom but not
+the bloom to its receipts, so an all-zero bloom rules the filter out only when the receipts root
+is the empty one, and otherwise the receipts are read. A bloom with some bits set is trusted to
+hold every log's bits, so on a chain whose blooms leave some logs out, a matching log can still
+hide behind a bloom that rules the filter out. Rows are never judged by a bloom: when rows name a block whose only
 evidence is its bloom, the block is fetched again within the same wait with a filter that
 admits every log, an empty bloom included, so its receipts judge the rows, and without them in
 time the answer is unverified (`bloom_only`). Rows naming a verified block at a transaction
 index past its last receipt are not committed by its receipts root, as with logs some chains add
 outside their receipts, and leave the answer unverified (`beyond_receipts`) unless the rest of
 the answer contradicts the evidence. Otherwise `LogProof.compare` judges the whole answer
-against every requested block. Evidence for a numbered block never convicts an answer on its
+against every requested block. A match on another operator's evidence still needs the answering
+upstream to name each numbered block its rows leave out, since an empty answer names no block:
+its own header, read within the remaining wait, must report the evidence's hash. Another hash, a
+null block, a late or failed read, or a route that cannot serve headers leaves the match served
+as it is and unverified (`unnamed`). Rows in a block name its hash, so a block with a returned
+row needs no such read. Evidence for a numbered block never convicts an answer on its
 source's word alone when the answer names no row in that block, or names another block there.
 At any height, such an answer is convicted only when one header read during the request reports
 the evidence's hash. That header comes from the answering upstream, whose own block then shows
 its answer wrong, or, when its route cannot be used, from the first route, as evidence reads
-order them, that is neither the answering upstream nor the evidence's source. The read gets
-the rest of the answer's wait. A header naming another hash leaves the answer unverified
-(`sources_disagree`); no header in time leaves it `unconfirmed`, as with a provider that has not
-reached the block yet.
+order them, whose known operator is neither the answering upstream's nor the evidence source's,
+so a second endpoint of the source cannot convict an answer. The read gets the rest of the
+answer's wait. A header naming another hash leaves the answer unverified (`sources_disagree`).
+A null block from the answering upstream's own route says it has not reached the block
+(`unreached`); a late, failed or unreadable header, a null block from another route, or no such
+route leaves it `unconfirmed`.
 A contradiction (an omitted, altered, extra or
 reordered row) releases the answer and fails over like a typed head-policy rejection, within the
 request's pins, deadline and send budget, and exhaustion answers
 `-32000 Upstream logs contradict block evidence`, also when every upstream's own header names a
 block whose logs each one left out. An
-`unconfirmed`, `sources_disagree` or `transaction_hash_mismatch` answer is held, unreleased, and the request's other
+`unreached`, `unconfirmed`, `sources_disagree` or `transaction_hash_mismatch` answer is held, unreleased, and the request's other
 candidates are tried within its pins, deadline and send budget. So is a `malformed_answer`: its
 blocks are proven, but a row the proof cannot read cannot be shown to match them. While an
 answer is held, a history refusal spends one of those sends, so a caller who already has an
@@ -1072,17 +1101,25 @@ answer does not wait on every provider that pruned the block. An answer with
 rows past the last receipt (`beyond_receipts`) is held too, since one provider can add such a
 row. It gives way only to an alternate that matches the same blocks' evidence, whoever supplied
 that evidence: the rows name the block's hash and the evidence is bound to it, so a matched
-alternate holds exactly the logs that block commits to. A verified answer covers only what the
-block's header commits to, so on a chain whose nodes return logs outside the receipts, an answer
-without those logs still counts as complete. An alternate with such rows as well
+alternate holds exactly the logs that block commits to. It is served unverified
+(`beyond_receipts`), since the rows it lacks may be logs the chain keeps outside its receipts.
+Completeness covers only what the block's header commits to, so on a chain whose nodes return
+logs outside the receipts, a first answer without those logs still counts as complete, and Lasso
+cannot tell they are missing. An alternate with such rows as well
 ends the walk and the held answer is served, so such a chain pays one extra logs call for such
 an answer rather than a walk over every candidate. Any other alternate is released and the walk
 goes on. For an answer held for another reason, the first alternate that
 matches the evidence is served, as is one that holds every log the evidence has
 (`beyond_receipts`, `bloom_only`) or that no check judged (`disabled`); any other is released
-and the walk goes on. A checked alternate replaces a `sources_disagree` or `transaction_hash_mismatch` hold only when another
-upstream instance supplied its evidence, so a provider whose answer matches a block it invented
-itself never does. The runner retains the provisional answer and its evidence, and the Engine
+and the walk goes on. A checked alternate replaces an `unconfirmed`, `sources_disagree` or `transaction_hash_mismatch`
+hold only when its evidence is `independent`, so a provider, or another endpoint of its operator,
+whose answer matches a block it invented itself never does, even when the held answer's own header
+was only late. Such a replacement, and any alternate served after a header in the request named
+another block, is served unverified (`sources_disagree`): the held answer's upstream was never
+shown to hold the same block, and a block that hashes correctly is not shown to be on the chain.
+An `unreached` hold, from a provider that is behind, gives way to the first alternate that
+matches, its own evidence included. An own-evidence replacement for an `unreached` hold is served
+unverified (`own_evidence`); an independently supported one can verify. The runner retains the provisional answer and its evidence, and the Engine
 drives the alternate client sends through the existing retry path. If no eligible alternate
 replaces the held answer, the runner serves it unverified to a live caller, so a provider that is
 behind and answers `[]` is replaced when an honest one is available. A held `sources_disagree`
@@ -1097,8 +1134,8 @@ open, an alternate settles nothing unless it names its own block at every number
 through its rows there or its own upstream's header: for each numbered height where it has no
 row, a match included, that header is read from the alternate's own route within the remaining
 wait, never from a third one. When every such header names the original evidence's hash, the
-first verdict stands: a match on evidence another instance supplied is served, `verified`
-included, and a contradiction is refused. When one names another hash, or a row names another
+first verdict stands: a match on evidence another operator supplied is served, unverified
+(`sources_disagree`), and a contradiction is refused. When one names another hash, or a row names another
 block (`different_block`), the alternate is judged on the other side: every block of the
 request read afresh from that instance, once per request, within the request's 500 ms, by
 fetches of the request's own that read no other instance, use no cached block another instance
@@ -1117,26 +1154,28 @@ alternate's own evidence alone cannot replace a held answer for the rest of that
 held only as
 `unconfirmed`. During a dispute, such a match that names the original evidence's block at every
 height is served unverified (`sources_disagree`) when, for each height whose evidence the
-alternate supplied, a verified header from a third instance names the same hash. The third
-instance is neither the alternate nor the dispute's other side, is a route the profile allows
+alternate supplied, a verified header from a third witness names the same hash. The third
+witness has a known operator key distinct from the alternate's, the evidence source's and the
+conflicting side's, is a route the profile allows
 whose reads have not failed lately, and is read within the request's 500 ms, both heights at
 once. Another hash, or no header in time, refuses the match. A full match on original evidence
-supplied entirely by other instances needs no third header and stays `verified`. `LassoCore.LogEvidence.on_dispute/0` holds the choice of the error;
+supplied entirely by other operators needs no third header and is served unverified the same way. `LassoCore.LogEvidence.on_dispute/0` holds the choice of the error;
 `:serve_marked` serves the answer unverified as for any other hold. A check that could not
 finish never becomes this error. The check has these limits. Two upstreams that name the same
-wrong block outweigh one honest one. With no dispute, an empty answer from an upstream that is
-behind passes as verified if the evidence source invented a block without matching logs. A
-same-source match stands when its cross-check gets no header.
+wrong block outweigh one honest one, and two endpoints Lasso places under different operators
+can still be served by one node. A bloom with some bits set can hide a log, as above, and logs a
+chain keeps outside its receipts are not covered.
 If the caller has gone, the runner releases the answer. Outside a hold, late, failed or unreadable evidence, a crash, or a full
-node leaves the answer's bytes unchanged and unverified. A matched answer skips missing-block
-recovery. Neither the check nor a gap in evidence reports to the answering upstream's breaker.
+node leaves the answer's bytes unchanged and unverified. `own_evidence` and `unnamed` are
+matches for serving. Both leave `completeness` and `log_contents` unverified and do not themselves
+start failover. A matched answer skips missing-block recovery, one of these included. Neither the check nor a gap in evidence reports to the answering upstream's breaker.
 Setting `:lasso, :log_evidence` to `false` also leaves a request already running unverified
 (`disabled`); its fetches finish for the cache. Each check emits `[:lasso, :rpc, :log_evidence]`
 with its verdict, reason, evidence basis and wait, and each evidence read emits
 `[:lasso, :rpc, :log_evidence, :read]` once, with its method and provider. The basis is
 `:same_source` when any block's evidence, fetched or cached, is credited to the answering
-upstream instance, `:independent` when it is all credited to others, and `:none` without
-evidence. `:independent` does not mean the block is canonical: two upstreams that invent the same
+upstream's operator or to an unknown one, `:independent` when it is all credited to other known
+operators, and `:none` without evidence. `:independent` does not mean the block is canonical: two upstreams that invent the same
 block vouch for each other.
 The request keeps the verdict, basis and verified block hashes for client log metadata.
 
@@ -1192,7 +1231,7 @@ On provider failure mid-stream:
 4. Injects backfilled events into stream
 5. Subscribes to new provider
 
-Clients receive continuous event stream without gaps.
+Replay fills gaps where it can; see the `logs` limits in [CONFIGURATION.md](CONFIGURATION.md#websocket).
 
 ---
 
@@ -1462,7 +1501,9 @@ failures say the same thing about each of them.
 
 ### State Machine
 
-- **:closed** → **:open**: After `failure_threshold` consecutive failures
+- **:closed** → **:open**: After `failure_threshold` counted failures since the
+  count was last cleared. A client success clears it; a system success clears it
+  only if no client request has failed since the last success
 - **:open** → **:half_open**: After `recovery_timeout`
 - **:half_open** → **:closed**: On one successful half-open attempt
 - **:half_open** → **:open**: On any counted failure, for the same
@@ -1571,6 +1612,41 @@ connection-class route with its lease free. Without head-poll closes, a recovere
 provider would stay out of service for as long as its peer stayed healthy, and on
 `/priority` the operator's first choice would not come back.
 
+System requests cannot hold a failing circuit closed, though. A closed breaker
+remembers whether a client request has failed since the last success. A client
+success clears the failure count and that mark. A system success, such as a head
+poll's, clears the mark and keeps the count if the mark was set; otherwise it
+clears the count too. Answering `eth_blockNumber` says little about whether the
+provider serves reads, so failed reads that keep arriving between polls reach the
+threshold however often polls succeed. Without the mark, a provider that answered
+every poll while failing every read would never open while fewer than the
+threshold's worth of reads fell between two polls. Once client failures stop, the
+second successful poll after the last one clears the count. So on an idle provider
+failed polls never add up across successful ones, and a failed poll cannot join
+failed reads from before the last two successful polls to open the circuit.
+
+When failed reads arrive less often than successful polls, an interval with no
+failed read clears the accumulated count at its closing poll. The circuit can
+still open if enough failures arrive before the next reset. In one-minute CI runs
+with a successful poll every second and a five-failure threshold for server
+errors, one failing read per second opened the circuit 10 times (50 failed reads).
+One failing read every 1.5 seconds produced 40 failed reads and no opens.
+
+The mark does not say which request failed. A backup that receives only the
+failovers of a request every provider fails, such as one returning -32603
+everywhere, gets no client success to clear its count, so while that request keeps
+arriving the backups can open together even though they serve other reads well.
+If the primary then fails as well, reads can go unserved while every route is
+open. Client reads do reach a half-open backup once no closed route is left, one at
+a time, and the first success closes it. In CI runs with good reads every 100 ms
+and that request every 300 ms, 10 or 11 good reads went unserved in the first
+second after the primary failed, all within one cooldown of the backups opening,
+and every read after that was served; with the same workload, main served them all.
+A backup that still receives only that request keeps reopening while it lasts.
+While that backup is open, other reads have one fewer failover route. The count is
+also shared across error types and methods, so a provider that keeps failing one
+method opens for all of them.
+
 One success is a thin signal, and a provider that answers it and then misbehaves
 makes the circuit flap:
 
@@ -1581,9 +1657,13 @@ makes the circuit flap:
   half-open route, the next attempt closes it again a cooldown later, so a cycle
   takes about one second; beside a healthy peer the cycle is the head poll
   interval, as below.
-- **Fails reads while head polls succeed.** A head poll that finds the circuit
-  half-open closes it, failed reads reopen it, and client requests skip the
-  half-open route until the next poll. If each successful head poll closes the
+- **Fails reads while head polls succeed.** While failed reads arrive between
+  every two polls, successful polls keep them counted and the circuit opens at the
+  threshold; when they arrive less often than polls, it opens late or not at
+  all, as above.
+  Once it is open, a head poll that finds the circuit half-open closes it, failed
+  reads reopen it, and client requests skip the half-open route until the next
+  poll. If each successful head poll closes the
   circuit and enough reads fail to reopen it before the next poll, the five-error
   threshold costs at least 25 failed attempts per minute at a 12-second interval
   (the default for an unknown block time), 60 at 5 seconds (the floor of the
@@ -1882,7 +1962,7 @@ X-Lasso-Meta: eyJ2ZXJzaW9u... (base64url JSON)
   "lasso_meta": {
     "request_id": "uuid",
     "strategy": "fastest",
-    "selected_provider": { "id": "ethereum_llamarpc" }
+    "selected_provider": { "id": "ethereum_drpc" }
   }
 }
 ```
@@ -1974,6 +2054,15 @@ end
 **Non-retriable**:
 
 - `:invalid_params`, `:invalid_request`, `:parse_error`, `:user_error`, `:client_error`
+
+A JSON-RPC error with code 429 is `:rate_limit` whatever its message, since it
+carries HTTP 429 in the error envelope; a message about some other failure would
+otherwise count a provider's own throttling against its circuit. Explicit
+execution-revert and invalid-argument wording still outranks the code, because the
+caller caused that error. The whole message `request limit reached` is `:rate_limit`
+under any code that is not definitive. It is matched only whole, ignoring case,
+surrounding whitespace and one trailing period, because the same words also end
+block-range and gas-limit refusals.
 
 **No circuit breaker penalty**:
 

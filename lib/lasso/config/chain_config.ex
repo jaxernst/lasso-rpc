@@ -46,22 +46,6 @@ defmodule Lasso.Config.ChainConfig do
     `:url` and `:ws_url` excluded so they don't leak through
     `Logger.inspect`, crash dumps, or LiveDashboard.
     """
-    @derive {Jason.Encoder,
-             only: [
-               :id,
-               :name,
-               :priority,
-               :url,
-               :ws_url,
-               :capabilities,
-               :subscribe_new_heads,
-               :background_observations,
-               :request_budget,
-               :observation_overrides,
-               :chain_identity_interval_ms,
-               :block_poll_interval_ms,
-               :sharing_mode
-             ]}
     @sensitive_fields [:url, :ws_url, :api_key, :credentials, :headers, :auth_headers]
     @derive {Inspect, except: @sensitive_fields}
     @type t :: %__MODULE__{

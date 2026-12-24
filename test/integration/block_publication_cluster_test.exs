@@ -3,6 +3,7 @@ defmodule Lasso.BlockPublication.ClusterTest do
   use Lasso.Test.PublicationDBCase
   import Ecto.Query
   alias Lasso.Test.BlockPublicationPeer, as: Peer
+  alias Lasso.BlockPublication.Operator
   alias Lasso.BlockPublication.Postgres, as: BlockPublicationJournal
   alias Lasso.Test.LocalPeers
 
@@ -80,9 +81,11 @@ defmodule Lasso.BlockPublication.ClusterTest do
 
     Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
       assert {:ok, _} =
-               BlockPublicationJournal.command(
+               Operator.record_external_fence(
                  key,
-                 {:fence, "b", unfenced_boot, "Previous application was stopped by this test"}
+                 "b",
+                 unfenced_boot,
+                 "Previous application was stopped by this test"
                )
     end)
 
@@ -90,7 +93,7 @@ defmodule Lasso.BlockPublication.ClusterTest do
     assert :ok == :erpc.call(b, Lasso.BlockPublication.Runtime, :quiesce, [])
 
     Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
-      assert {:ok, _} = BlockPublicationJournal.command(key, {:remove_fenced_member, "b"})
+      assert {:ok, _} = Operator.remove_fenced_member(key, "b")
     end)
 
     for node <- [a, c], do: :erpc.call(node, Peer, :set_height, [key, 105])
@@ -99,7 +102,7 @@ defmodule Lasso.BlockPublication.ClusterTest do
     previous =
       Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
         previous = BlockPublicationJournal.get(key)
-        assert {:ok, _} = BlockPublicationJournal.command(key, :disable)
+        assert {:ok, _} = Operator.disable(key)
         previous
       end)
 
@@ -114,14 +117,14 @@ defmodule Lasso.BlockPublication.ClusterTest do
     end
 
     Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
-      assert {:ok, _} = BlockPublicationJournal.command(key, :enable)
+      assert {:ok, _} = Operator.enable(key)
     end)
 
     eventually(fn -> reads([a, c], key) == [ok: 106, ok: 106] end)
 
     Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
-      assert {:ok, _} = BlockPublicationJournal.command(key, {:add_member, "never-joined"})
-      assert {:ok, _} = BlockPublicationJournal.command(key, :disable)
+      assert {:ok, _} = Operator.add_member(key, "never-joined")
+      assert {:ok, _} = Operator.disable(key)
     end)
 
     eventually(fn -> reads([a, c], key) == [:unmanaged, :unmanaged] end)
@@ -130,9 +133,9 @@ defmodule Lasso.BlockPublication.ClusterTest do
       assert BlockPublicationJournal.get(key)["minimum_height"] == 106
 
       assert {:ok, %{"phase" => "disabled"}} =
-               BlockPublicationJournal.command(key, {:remove_fenced_member, "never-joined"})
+               Operator.remove_fenced_member(key, "never-joined")
 
-      assert {:ok, %{"phase" => "active"}} = BlockPublicationJournal.command(key, :enable)
+      assert {:ok, %{"phase" => "active"}} = Operator.enable(key)
     end)
 
     for node <- [a, c], do: :erpc.call(node, Peer, :set_height, [key, 107])
@@ -215,7 +218,7 @@ defmodule Lasso.BlockPublication.ClusterTest do
     :erpc.call(c, Peer, :notifications_available, [false])
 
     Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
-      assert {:ok, _} = BlockPublicationJournal.command(key, :disable)
+      assert {:ok, _} = Operator.disable(key)
     end)
 
     eventually(fn ->
@@ -236,10 +239,11 @@ defmodule Lasso.BlockPublication.ClusterTest do
       state = BlockPublicationJournal.get(key)
 
       assert {:ok, %{"phase" => "disabled", "minimum_height" => 107}} =
-               BlockPublicationJournal.command(
+               Operator.record_external_fence(
                  key,
-                 {:fence, "c", state["members"]["c"],
-                  "Runtime quiescence permanently closed its serving gate"}
+                 "c",
+                 state["members"]["c"],
+                 "Runtime quiescence permanently closed its serving gate"
                )
     end)
 
@@ -262,9 +266,12 @@ defmodule Lasso.BlockPublication.ClusterTest do
       end)
     end)
 
-    for {node, member} <- Enum.zip(nodes, members) do
+    # The second instance joins under a member name other than its node ID.
+    for {node, member, node_id} <- Enum.zip([nodes, members, [nil, "closure-host-b"]]) do
       for key <- keys, do: :erpc.call(node, Peer, :set_height, [key, 100])
-      assert :ok == :erpc.call(node, Peer, :configure, [member, members, hd(keys)])
+
+      assert :ok ==
+               :erpc.call(node, Peer, :configure, [member, members, hd(keys), [node_id: node_id]])
     end
 
     eventually(fn -> Enum.all?(keys, &(reads(nodes, &1) == [ok: 100, ok: 100])) end)
@@ -429,6 +436,155 @@ defmodule Lasso.BlockPublication.ClusterTest do
     end)
   end
 
+  test "fleet pushes wake the runtime and a scope created during an inventory is read once it ends" do
+    [a, b] = nodes = LocalPeers.start(2, "wake", peer_env())
+    key = {"wake-" <> Ecto.UUID.generate(), 1}
+    {profile, _} = key
+
+    on_exit(fn ->
+      Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
+        Repo.delete_all(from(p in BlockPublicationJournal, where: p.profile == ^profile))
+      end)
+    end)
+
+    for {node, member} <- Enum.zip(nodes, ["a", "b"]),
+        do: assert(:ok == :erpc.call(node, Peer, :configure, [member, ["a", "b"], key]))
+
+    runtime = :erpc.call(a, Process, :whereis, [Lasso.BlockPublication.Runtime])
+
+    for _ <- 1..5 do
+      :erpc.call(a, Phoenix.PubSub, :local_broadcast, [
+        Lasso.PubSub,
+        Lasso.Topics.config_profile_changes(),
+        {:fleet_updated, :erpc.call(a, Lasso.Fleet.SystemView, :current, [])}
+      ])
+    end
+
+    assert %{} = :erpc.call(a, :sys, :get_state, [Lasso.BlockPublication.Runtime])
+    assert :erpc.call(a, Process, :whereis, [Lasso.BlockPublication.Runtime]) == runtime
+
+    # b manages no scope, so only an announcement read at once, not its 60 s idle
+    # inventory, can install the scope within the deadline below. A reconcile sent
+    # while b's startup inventory runs is dropped, so the read is held only after it.
+    eventually(fn ->
+      is_nil(:erpc.call(b, :sys, :get_state, [Lasso.BlockPublication.Runtime]).reconciliation)
+    end)
+
+    :erpc.call(b, Peer, :block_changes, [self()])
+    :erpc.call(b, :erlang, :send, [Lasso.BlockPublication.Runtime, :reconcile])
+    assert_receive {:journal_changes_waiting, ^b, read_worker, {:ok, _}}, 2_000
+
+    try do
+      Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
+        assert {:ok, _} = BlockPublicationJournal.ensure(key, ["a", "b"], 60_000)
+      end)
+
+      :erpc.call(b, :erlang, :send, [Lasso.BlockPublication.Runtime, :publication_changed])
+    after
+      :erpc.call(b, Peer, :block_changes, [nil])
+      send(read_worker, :continue)
+    end
+
+    eventually(
+      fn ->
+        state = :erpc.call(b, :sys, :get_state, [Lasso.BlockPublication.Runtime])
+        Map.has_key?(state.snapshots, key)
+      end,
+      10
+    )
+  end
+
+  test "a slow inventory delays a missed commit by at most one tick plus its duration" do
+    [_, b] = nodes = LocalPeers.start(2, "slow", peer_env())
+    key = {"slow-" <> Ecto.UUID.generate(), 1}
+    {profile, _} = key
+
+    Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
+      assert {:ok, _} = BlockPublicationJournal.ensure(key, ["a", "b"], 60_000)
+    end)
+
+    on_exit(fn ->
+      Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
+        Repo.delete_all(from(p in BlockPublicationJournal, where: p.profile == ^profile))
+      end)
+    end)
+
+    for {node, member} <- Enum.zip(nodes, ["a", "b"]),
+        do: assert(:ok == :erpc.call(node, Peer, :configure, [member, ["a", "b"], key]))
+
+    eventually(fn -> reads(nodes, key) == [ok: 100, ok: 100] end)
+
+    # b reads an unannounced commit only through its inventory, which takes 1.5 s.
+    :ok = :erpc.call(b, Peer, :notifications_available, [false])
+    :erpc.call(b, Peer, :delay_changes, [1_500])
+    :erpc.call(b, Peer, :observe_commands, [self()])
+    assert_receive {:journal_changes, ^b, _}, 2_000
+    first = System.monotonic_time(:millisecond)
+    assert_receive {:journal_changes, ^b, _}, 2_500
+    second = System.monotonic_time(:millisecond)
+    assert (second - first) in 1_500..1_900
+
+    {:ok, %{"revision" => revision}} =
+      Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
+        BlockPublicationJournal.command(key, {:max_age, 90_000})
+      end)
+
+    committed = System.monotonic_time(:millisecond)
+    installed = await_revision(b, key, revision, [])
+    assert installed.at - committed <= 1_500 + 100 + 300
+    assert Enum.all?(installed.reads, &(&1 == {:ok, 100}))
+  end
+
+  test "every node serves again within two ticks of an operator enable" do
+    [a, _] = nodes = LocalPeers.start(2, "enable", peer_env())
+    key = {"enable-" <> Ecto.UUID.generate(), 1}
+    {profile, _} = key
+
+    Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
+      assert {:ok, _} = BlockPublicationJournal.ensure(key, ["a", "b"], 60_000)
+    end)
+
+    on_exit(fn ->
+      Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
+        Repo.delete_all(from(p in BlockPublicationJournal, where: p.profile == ^profile))
+      end)
+    end)
+
+    for {node, member} <- Enum.zip(nodes, ["a", "b"]),
+        do:
+          assert(
+            :ok ==
+              :erpc.call(node, Peer, :configure, [member, ["a", "b"], key, [interval_ms: 1_000]])
+          )
+
+    eventually(fn -> reads(nodes, key) == [ok: 100, ok: 100] end)
+
+    windows =
+      for _ <- 1..3 do
+        assert {:ok, _} = :erpc.call(a, Operator, :disable, [key])
+        eventually(fn -> Enum.all?(reads(nodes, key), &(not match?({:ok, _}, &1))) end)
+        started = System.monotonic_time(:millisecond)
+        assert {:ok, _} = :erpc.call(a, Operator, :enable, [key])
+        eventually(fn -> reads(nodes, key) == [ok: 100, ok: 100] end, 500, 10)
+        System.monotonic_time(:millisecond) - started
+      end
+
+    assert Enum.max(windows) < 2_500, "enable-to-serve windows #{inspect(windows)} ms"
+  end
+
+  defp await_revision(node, key, revision, reads) do
+    reads = [:erpc.call(node, Peer, :read, [key]) | reads]
+
+    cond do
+      :erpc.call(node, Lasso.BlockPublication.Gate, :revision, [key]) >= revision ->
+        %{at: System.monotonic_time(:millisecond), reads: reads}
+
+      length(reads) < 400 ->
+        Process.sleep(10)
+        await_revision(node, key, revision, reads)
+    end
+  end
+
   defp flush_commands(key) do
     receive do
       {:journal_command, _, ^key, _} -> flush_commands(key)
@@ -449,13 +605,13 @@ defmodule Lasso.BlockPublication.ClusterTest do
   end
 
   defp reads(nodes, key), do: Enum.map(nodes, &:erpc.call(&1, Peer, :read, [key]))
-  defp eventually(fun, attempts \\ 150)
-  defp eventually(fun, 0), do: assert(fun.())
+  defp eventually(fun, attempts \\ 150, pause_ms \\ 100)
+  defp eventually(fun, 0, _pause_ms), do: assert(fun.())
 
-  defp eventually(fun, attempts) do
+  defp eventually(fun, attempts, pause_ms) do
     unless fun.() do
-      Process.sleep(100)
-      eventually(fun, attempts - 1)
+      Process.sleep(pause_ms)
+      eventually(fun, attempts - 1, pause_ms)
     end
   end
 end

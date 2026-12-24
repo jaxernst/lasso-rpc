@@ -373,6 +373,17 @@ defmodule Lasso.Test.LogUpstreams do
 
   def at(base, number), do: moved(base, %{"number" => hex(number)})
 
+  # `base` at its height with no logs: receipts that hold none, under a root they rebuild and an
+  # all-zero bloom.
+  def emptied(base) do
+    receipts = Enum.map(base["receipts"], &Map.put(&1, "logs", []))
+    {:ok, root} = Lasso.RPC.LogProof.receipts_root(receipts)
+    root = "0x" <> Base.encode16(root, case: :lower)
+    bloom = "0x" <> String.duplicate("00", 256)
+    block = moved(base, %{"logsBloom" => bloom, "receiptsRoot" => root})
+    %{block | "receipts" => receipts, "logs" => []}
+  end
+
   # The rows `block` holds, named by its height and hash.
   def rows_of(%{"header" => header} = block) do
     named = %{"blockNumber" => header["number"], "blockHash" => header["hash"]}

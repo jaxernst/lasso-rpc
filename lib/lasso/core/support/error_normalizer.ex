@@ -129,7 +129,9 @@ defmodule Lasso.Core.Support.ErrorNormalizer do
     context = Keyword.get(opts, :context, :transport)
     transport = Keyword.get(opts, :transport)
 
-    JError.new(-32_004, "Network error: #{inspect(reason)}",
+    if transport_reason(reason) == :error, do: log_detail(:network_error, reason, opts)
+
+    JError.new(-32_004, client_message(:network_error, reason),
       provider_id: provider_id,
       source: context,
       transport: transport,
@@ -186,9 +188,10 @@ defmodule Lasso.Core.Support.ErrorNormalizer do
     provider_id = Keyword.get(opts, :provider_id)
     context = Keyword.get(opts, :context, :transport)
     transport = Keyword.get(opts, :transport)
+    log_detail(:encode_error, reason, opts)
 
     JError.new(-32_600, "JSON-RPC request could not be encoded",
-      data: %{reason: reason},
+      data: %{reason: :encode_error},
       provider_id: provider_id,
       source: context,
       transport: transport,
@@ -202,9 +205,10 @@ defmodule Lasso.Core.Support.ErrorNormalizer do
     provider_id = Keyword.get(opts, :provider_id)
     context = Keyword.get(opts, :context, :transport)
     transport = Keyword.get(opts, :transport)
+    log_detail(:request_build_error, reason, opts)
 
     JError.new(-32_600, "HTTP request configuration is invalid",
-      data: %{reason: reason},
+      data: %{reason: :request_build_error},
       provider_id: provider_id,
       source: context,
       transport: transport,
@@ -226,8 +230,10 @@ defmodule Lasso.Core.Support.ErrorNormalizer do
         normalized_json_rpc_error(code, message, data, payload, opts)
 
       {:raw, code, message} ->
+        Logger.info("Upstream server error without a JSON-RPC body", raw_answer(payload, opts))
+
         JError.new(code, message,
-          data: payload,
+          data: public_transport_data(payload),
           provider_id: provider_id,
           source: context,
           transport: transport,
@@ -272,13 +278,13 @@ defmodule Lasso.Core.Support.ErrorNormalizer do
         # Non-JSON-RPC 4xx means the RPC handler never processed the request.
         status = Map.get(payload, :status, "4xx")
 
-        Logger.warning("Reclassifying non-JSON-RPC 4xx as server_error",
-          provider_id: provider_id,
-          status: status
+        Logger.warning(
+          "Reclassifying non-JSON-RPC 4xx as server_error",
+          raw_answer(payload, opts)
         )
 
         JError.new(-32_002, "Provider infrastructure error (HTTP #{status})",
-          data: payload,
+          data: public_transport_data(payload),
           provider_id: provider_id,
           source: context,
           transport: transport,
@@ -548,7 +554,9 @@ defmodule Lasso.Core.Support.ErrorNormalizer do
 
       _ ->
         # Unknown/abnormal - treat as network/transient
-        JError.new(-32_000, "WebSocket close (code #{code}): #{inspect(reason)}",
+        log_detail(:ws_close, reason, opts)
+
+        JError.new(-32_000, client_message(:ws_close, code),
           provider_id: provider_id,
           source: :transport,
           transport: :ws,
@@ -565,11 +573,11 @@ defmodule Lasso.Core.Support.ErrorNormalizer do
     normalize({:ws_close, code, msg}, opts)
   end
 
-  # Generic WebSocket disconnect
-  def normalize({:ws_disconnect, reason}, opts) do
+  # The connection logs the disconnect and exit reasons itself.
+  def normalize({:ws_disconnect, _reason}, opts) do
     provider_id = Keyword.get(opts, :provider_id)
 
-    JError.new(-32_000, "WebSocket disconnected: #{inspect(reason)}",
+    JError.new(-32_000, client_message(:ws_disconnect, nil),
       provider_id: provider_id,
       source: :transport,
       transport: :ws,
@@ -579,11 +587,10 @@ defmodule Lasso.Core.Support.ErrorNormalizer do
     )
   end
 
-  # WebSocket process exited (via :EXIT message from linked process)
-  def normalize({:ws_exit, reason}, opts) do
+  def normalize({:ws_exit, _reason}, opts) do
     provider_id = Keyword.get(opts, :provider_id)
 
-    JError.new(-32_000, "WebSocket process exited: #{inspect(reason)}",
+    JError.new(-32_000, client_message(:ws_exit, nil),
       provider_id: provider_id,
       source: :transport,
       transport: :ws,
@@ -621,14 +628,60 @@ defmodule Lasso.Core.Support.ErrorNormalizer do
     provider_id = Keyword.get(opts, :provider_id)
     context = Keyword.get(opts, :context, :unknown)
     transport = Keyword.get(opts, :transport)
+    log_detail(:internal, other, opts)
 
-    JError.new(-32_000, "Unknown error: #{inspect(other)}",
+    JError.new(-32_000, client_message(:internal, nil),
       provider_id: provider_id,
       source: context,
       transport: transport,
       category: :unknown_error,
       retriable?: true,
       breaker_penalty?: true
+    )
+  end
+
+  @transport_reasons %{
+    closed: "connection closed",
+    econnrefused: "connection refused",
+    econnreset: "connection reset",
+    ehostunreach: "host unreachable",
+    enetunreach: "network unreachable",
+    nxdomain: "DNS resolution failed",
+    timeout: "timeout",
+    connection_failed: "connection failed",
+    http_protocol_error: "HTTP protocol error"
+  }
+
+  @doc """
+  The message a client receives for an internal failure of `class`.
+
+  An internal reason never reaches the client: only a known transport reason or a close
+  code refines the class's fixed message, and everything else stays in Lasso's log.
+  """
+  @spec client_message(:network_error | :ws_close | :ws_disconnect | :ws_exit | :internal, term()) ::
+          String.t()
+  def client_message(:network_error, reason) do
+    case transport_reason(reason) do
+      {:ok, text} -> "Network error: " <> text
+      :error -> "Network error"
+    end
+  end
+
+  def client_message(:ws_close, code) when is_integer(code), do: "WebSocket close (code #{code})"
+  def client_message(:ws_disconnect, _reason), do: "WebSocket disconnected"
+  def client_message(:ws_exit, _reason), do: "WebSocket process exited"
+  def client_message(:internal, _reason), do: "Internal error"
+
+  defp transport_reason(%Mint.TransportError{reason: reason}), do: transport_reason(reason)
+  defp transport_reason(reason) when is_atom(reason), do: Map.fetch(@transport_reasons, reason)
+  defp transport_reason(_reason), do: :error
+
+  defp log_detail(class, detail, opts) do
+    Logger.info("Error detail kept out of the client reply",
+      error_class: class,
+      provider_id: Keyword.get(opts, :provider_id),
+      transport: Keyword.get(opts, :transport),
+      detail: inspect(detail, limit: 20, printable_limit: 1_000)
     )
   end
 
@@ -680,13 +733,22 @@ defmodule Lasso.Core.Support.ErrorNormalizer do
   defp rate_limit_message(402), do: "Provider plan allowance exhausted"
   defp rate_limit_message(_status), do: "Rate limited by provider"
 
-  defp public_transport_data(payload) when is_map(payload) do
-    payload
-    |> Map.delete(:body)
-    |> Map.delete("body")
-  end
+  defp public_transport_data(payload) when is_map(payload),
+    do: Map.drop(payload, [:body, "body", :content_type])
 
   defp public_transport_data(payload), do: payload
+
+  # An upstream body can echo the configured URL, path or query, so the log keeps its shape only.
+  defp raw_answer(payload, opts) do
+    body = if is_map(payload), do: Map.get(payload, :body) || Map.get(payload, "body")
+
+    [
+      provider_id: Keyword.get(opts, :provider_id),
+      status: transport_status(payload),
+      body_bytes: if(is_binary(body), do: byte_size(body)),
+      content_type: if(is_map(payload), do: Map.get(payload, :content_type))
+    ]
+  end
 
   defp normalized_json_rpc_error(code, message, data, payload, opts) do
     provider_id = Keyword.get(opts, :provider_id)

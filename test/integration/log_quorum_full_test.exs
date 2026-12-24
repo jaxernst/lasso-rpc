@@ -245,7 +245,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
 
     test "serve the side without rows where a third instance names its empty block",
          %{chain: chain, canonical: canonical} = context do
-      empty = moved(canonical, %{"logsBloom" => "0x" <> String.duplicate("00", 256)})
+      empty = emptied(canonical)
       side = moved(canonical, %{"extraData" => "0x01"})
 
       add_upstreams(chain, [
@@ -353,7 +353,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
   describe "a side whose operator has a second endpoint" do
     setup do
       block = block()
-      empty = moved(block, %{"logsBloom" => "0x" <> String.duplicate("00", 256)})
+      empty = emptied(block)
 
       %{
         canonical: block,

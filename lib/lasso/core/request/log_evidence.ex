@@ -27,8 +27,8 @@ defmodule Lasso.RPC.LogEvidence do
   Within that wait, rows in a block proven only by its bloom get its receipts from a further
   fetch, and a verdict that rests on one source's block of a numbered height is confirmed by a
   header read now, at any height: from the answering route, or, when that route cannot be used,
-  from one that is neither the source nor the answering one. The same hash convicts; another
-  hash, or none in time, leaves the answer unverified. Only a contradiction rejects the answer,
+  from one whose known operator is neither the source's nor the answering one's. The same hash
+  convicts; another hash, or none in time, leaves the answer unverified. Only a contradiction rejects the answer,
   which then fails over like a typed head-policy rejection.
   """
 
@@ -36,6 +36,7 @@ defmodule Lasso.RPC.LogEvidence do
 
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Transport.LogBlocks
+  alias Lasso.Providers.Catalog
   alias Lasso.RPC.{ChainState, Channel, LogProof, RequestContext, RequestOptions}
   alias Lasso.RPC.LogEvidence.Cache
   alias Lasso.RPC.ProviderKnowledge.{Effects, Evidence}
@@ -181,8 +182,7 @@ defmodule Lasso.RPC.LogEvidence do
       end
 
     waited_us = now_us() - started_us
-    answering = walk.channel.instance_id
-    finding = LogEvidence.finding(verdict, plan.selectors, plan.results, plan.sources, answering)
+    finding = finding(verdict, plan.selectors, plan.results, plan.sources, walk.channel)
     emit(verdict, finding.basis, waited_us, walk)
     {finding, %{plan | waited_us: plan.waited_us + waited_us}}
   rescue
@@ -194,6 +194,20 @@ defmodule Lasso.RPC.LogEvidence do
   defp verify(plan, _walk), do: {unverified(:unreadable_answer), plan}
 
   defp unverified(reason), do: LogEvidence.finding({:unverified, reason}, [], %{}, %{}, nil)
+
+  # The finding with its basis judged by operator: evidence from any upstream of the answering
+  # operator, or from one whose operator is unknown, is the answer's own.
+  defp finding(verdict, selectors, results, sources, channel) do
+    own = SiblingLast.operator(channel)
+
+    sources =
+      Map.new(sources, fn {selector, instance} ->
+        operator = instance_operator(instance)
+        {selector, if(independent?(operator, [own]), do: operator, else: :own)}
+      end)
+
+    LogEvidence.finding(verdict, selectors, results, sources, :own)
+  end
 
   @doc "Stops delivery of evidence the request no longer waits for."
   @spec close(plan()) :: :ok
@@ -795,8 +809,7 @@ defmodule Lasso.RPC.LogEvidence do
         _unreadable -> {:unverified, :unreadable_answer}
       end
 
-    answering = walk.channel.instance_id
-    finding = LogEvidence.finding(verdict, side.selectors, side.results, side.sources, answering)
+    finding = finding(verdict, side.selectors, side.results, side.sources, walk.channel)
     waited_us = plan.waited_us + now_us() - started_us
     {finding, %{plan | side: {:read, side}, waited_us: waited_us}}
   rescue
@@ -1259,13 +1272,18 @@ defmodule Lasso.RPC.LogEvidence do
     min(started_us + budget_us, RequestContext.deadline_us(ctx) - @delivery_reserve_us)
   end
 
-  # Before a dispute, the blocks to confirm are read again and a same-source match is cross-checked,
-  # keeping the first instance whose header named another hash. During one, the alternate's own
+  # Before a dispute, the blocks to confirm are read again, a same-source match is cross-checked,
+  # keeping the first instance whose header named another hash, and a match on others' evidence
+  # needs the answering upstream to name each numbered block its rows leave out. During one, the alternate's own
   # upstream names each numbered block its rows leave out, and those hashes bind the side that
   # settles it.
   defp settle(verdict, %{side: nil} = plan, rows, channel, until_us) do
-    checked = confirm(verdict, plan, rows, channel, until_us)
-    {verdict, conflict} = vouched(checked, plan, channel, until_us)
+    {verdict, conflict} =
+      verdict
+      |> confirm(plan, rows, channel, until_us)
+      |> vouched(plan, channel, until_us)
+      |> named(plan, rows, channel, until_us)
+
     {verdict, %{plan | conflict: conflict, disagreed: plan.disagreed or conflict != nil}}
   end
 
@@ -1315,7 +1333,8 @@ defmodule Lasso.RPC.LogEvidence do
         read =
           for block <- blocks do
             route = confirming_route(plan, block, channel, until_us)
-            {route, compare(plan, block, route, until_us)}
+            outcome = compare(plan, block, route, until_us)
+            {route, if(outcome == :absent and route != channel, do: :none, else: outcome)}
           end
 
         outcomes = for {_route, outcome} <- read, do: outcome
@@ -1350,8 +1369,17 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp prove_rows(verdict, plan, _rows, _until_us), do: {verdict, plan}
 
-  defp compare(plan, {selector, hash}, route, until_us),
-    do: outcome(header_hash(plan, selector, route, until_us), hash)
+  # A header read answered with no block is `:absent`: the upstream has not reached it.
+  defp compare(plan, {selector, hash}, route, until_us) do
+    if until_us > now_us() and match?(%Channel{}, route) do
+      case header_at(route, plan, selector, until_us) do
+        {:error, :evidence_unavailable} -> :absent
+        read -> header_outcome(read, selector, hash)
+      end
+    else
+      :none
+    end
+  end
 
   defp header_hash(plan, selector, route, until_us) do
     if until_us > now_us() and match?(%Channel{}, route),
@@ -1387,26 +1415,43 @@ defmodule Lasso.RPC.LogEvidence do
     end
   end
 
-  # A match on a numbered block the answering upstream supplied itself rests on its own word, so
-  # one header at that number from another route, read within the same wait, must name the same
-  # hash; another hash means the sources disagree. A route whose reads failed lately is not asked,
-  # since every such match would wait on it, and no header in time leaves the match standing. The
-  # reads for both blocks start at once.
+  # A match on a numbered block the answering upstream's operator supplied rests on its own word,
+  # so it stays unverified (`own_evidence`). One header at that number from another operator, read
+  # within the same wait, can still show the sources disagree. A route whose reads failed lately
+  # is not asked, since every such match would wait on it. The reads for both blocks start at once.
   defp vouched({:matched, nil}, plan, channel, until_us) do
-    case conflict(cross_check(plan, channel, [], until_us)) do
-      nil -> {:matched, nil}
+    read = cross_check(plan, channel, [], until_us)
+
+    case conflict(read) do
+      nil when read == [] -> {:matched, nil}
+      nil -> {{:unverified, :own_evidence}, nil}
       instance -> {{:unverified, :sources_disagree}, instance}
     end
   end
 
   defp vouched(checked, _plan, _channel, _until_us), do: checked
 
-  # For each numbered block the answering upstream supplied itself, the outcome of one header
+  # An answer with no row in a numbered block never named that block, so the answering upstream's
+  # own header, read within the same wait, must name the evidence's hash; anything else leaves the
+  # match unverified (`unnamed`) and served as it is.
+  defp named({:matched, nil}, plan, rows, channel, until_us) do
+    route = if names_blocks?(plan, channel), do: channel
+
+    outcomes =
+      for block <- LogEvidence.unnamed(plan.selectors, plan.results, rows),
+          do: compare(plan, block, route, until_us)
+
+    {LogEvidence.answer_named(:matched, outcomes), nil}
+  end
+
+  defp named(checked, _plan, _rows, _channel, _until_us), do: checked
+
+  # For each numbered block the answering upstream's operator supplied, the outcome of one header
   # from another usable route outside `exclude`, or `:none` without one.
   defp cross_check(plan, channel, exclude, until_us) do
     reads =
       for {:number, _number} = selector <- plan.selectors,
-          Map.get(plan.sources, selector) == channel.instance_id,
+          own?(Map.get(plan.sources, selector), channel),
           {kind, %{hash: hash}} when kind in [:verified, :ruled_out] <- [plan.results[selector]] do
         route = other_route(plan, {selector, hash}, channel, until_us, exclude)
         {read(plan, route, selector, until_us), route, selector, hash}
@@ -1437,15 +1482,38 @@ defmodule Lasso.RPC.LogEvidence do
     end
   end
 
-  # The first usable route, as `in_order/3` puts them, that is neither the evidence's source, the
-  # answering route nor one in `exclude`.
+  # The first usable route, as `in_order/3` puts them, of a known operator that is neither the
+  # answering route's, the evidence source's nor that of an instance in `exclude`. One operator's
+  # second endpoint never vouches for its first, and an unknown operator vouches for none.
   defp other_route(plan, {selector, _hash}, channel, until_us, exclude \\ []) do
-    excluded = [Map.get(plan.sources, selector), channel.instance_id | exclude]
-    route_except(plan, selector, excluded, channel, until_us)
+    others =
+      for instance <- [Map.get(plan.sources, selector) | exclude], instance != nil, do: instance
+
+    answered = [SiblingLast.operator(channel) | Enum.map(others, &instance_operator/1)]
+    {first, rest} = plan.candidates
+    routes = routes(first, rest, plan.scope, selector, until_us)
+
+    plan.scope
+    |> in_order(routes, channel)
+    |> Enum.find(&independent?(SiblingLast.operator(&1), answered))
   end
 
-  defp route_except(plan, selector, excluded, answering, until_us),
-    do: plan |> other_routes(selector, excluded, answering, until_us) |> List.first()
+  defp instance_operator(instance) do
+    case Catalog.get_instance(instance) do
+      {:ok, config} ->
+        SiblingLast.operator(%{template_provider_config: config})
+
+      _unknown ->
+        nil
+    end
+  end
+
+  # Whether a block's evidence is the answering upstream's own: from its instance, its operator,
+  # an instance the catalog no longer holds, or none at all.
+  defp own?(instance, channel),
+    do:
+      instance == channel.instance_id or
+        not independent?(instance_operator(instance), [SiblingLast.operator(channel)])
 
   # Usable routes outside `excluded`, in `in_order/3`'s order.
   defp other_routes(plan, selector, excluded, answering, until_us) do
@@ -1469,15 +1537,18 @@ defmodule Lasso.RPC.LogEvidence do
     Map.new(answered ++ routes, &{&1.instance_id, SiblingLast.operator(&1)})
   end
 
-  # Whether a route, or an operator, is independent of the `answered` channels: of a known
-  # operator that none of them has.
+  # Whether a route, or an operator, is independent of the `answered` channels or operators: of
+  # a known operator none of them has, when every one of theirs is known.
   defp independent?(%Channel{} = route, answered),
     do: independent?(SiblingLast.operator(route), answered)
 
   defp independent?(operator, answered) do
-    operator not in [nil, :unattributed] and
-      not Enum.any?(answered, &(SiblingLast.operator(&1) == operator))
+    answered = Enum.map(answered, &operator_of/1)
+    operator not in [nil, :unattributed] and nil not in answered and operator not in answered
   end
+
+  defp operator_of(%Channel{} = channel), do: SiblingLast.operator(channel)
+  defp operator_of(operator), do: operator
 
   # One header read within the answer's remaining wait; one still out then finishes on its own.
   defp header_at(route, plan, selector, until_us) do

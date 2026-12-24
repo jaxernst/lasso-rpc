@@ -825,7 +825,8 @@ defmodule Lasso.RPC.RequestPipeline do
     projection =
       breaker_neutral(ExecutionProjector.qualify(outcome.projection, qualification), ctx)
 
-    _control_result = CircuitBreaker.report_canonical(walk.receipt, outcome.fact, projection)
+    origin = ctx.opts.request_origin
+    _ = CircuitBreaker.report_canonical(walk.receipt, outcome.fact, projection, origin)
     :ok = request_probe(probe, channel)
 
     _projection_result =
@@ -889,7 +890,10 @@ defmodule Lasso.RPC.RequestPipeline do
     qualification = Request.qualification(elem(decision, 0))
     projection = ExecutionProjector.qualify(outcome.projection, qualification)
     projection = %{projection | breaker_effect: :none}
-    _control_result = CircuitBreaker.report_canonical(walk.receipt, outcome.fact, projection)
+
+    _control_result =
+      CircuitBreaker.report_canonical(walk.receipt, outcome.fact, projection, :system)
+
     {disposition, rejection} = disposition(decision)
 
     {%{observed | breaker_effect: :none},
@@ -2594,7 +2598,7 @@ defmodule Lasso.RPC.RequestPipeline do
       JError.new(-32_602, "Invalid JSON-RPC request payload",
         category: :invalid_params,
         retriable?: false,
-        data: %{reason: inspect(reason, limit: 4, printable_limit: 256)}
+        data: %{reason: payload_reason(reason)}
       )
 
     prepared_error(
@@ -2602,6 +2606,9 @@ defmodule Lasso.RPC.RequestPipeline do
       RequestContext.put_terminal_reason(ctx, :invalid_request)
     )
   end
+
+  defp payload_reason(reason) when is_atom(reason), do: reason
+  defp payload_reason(_reason), do: :unencodable
 
   # A request free to use either transport waits on its socket's first connect only when the
   # provider gives it no HTTP channel.
