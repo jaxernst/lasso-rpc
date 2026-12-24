@@ -165,7 +165,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
     state = %{
       endpoint: endpoint,
-      configured_values: ConfiguredValues.of(endpoint),
+      configured_values: endpoint |> ConfiguredValues.of() |> ConfiguredValues.hide(),
       provider_capacity: :pending,
       profile: endpoint.profile,
       socket_id: socket_id,
@@ -497,7 +497,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   # The client gets the normalized error; the log and telemetry keep the connect failure itself.
   defp connect_failed(state, error) do
     jerr = normalize_connect_error(error, state.endpoint.id, state.configured_values)
-    detail = error |> connect_detail() |> ConfiguredValues.mask(state.configured_values)
+    detail = connect_detail(error, state.configured_values)
 
     Logger.warning(
       "Failed to connect to #{state.endpoint.name} (WebSocket): #{detail} (code=#{inspect(jerr.code)})"
@@ -813,6 +813,11 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   def handle_call({:queue_transport, _id, _generation, _token, _encoded}, _from, state),
     do: {:reply, {:error, :stale_connection}, state}
+
+  # An unexpected call or message still stops the connection. It raises outside the clause
+  # match, so the crash report's stacktrace carries no arguments.
+  def handle_call(request, _from, state),
+    do: raise(ArgumentError, "unexpected call: " <> unexpected(request, state))
 
   @impl true
   def handle_cast({:cancel_transport, transport_id, generation, token}, state) do
@@ -1287,11 +1292,14 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   end
 
   def handle_info({:ws_error, error}, state) do
-    Logger.error("WebSocket error: #{inspect(error)}")
+    Logger.error(
+      "WebSocket error: #{ConfiguredValues.inspect_masked(error, state.configured_values)}"
+    )
 
     jerr =
       ErrorNormalizer.normalize(error,
         provider_id: state.endpoint.id,
+        configured_values: state.configured_values,
         context: :transport,
         transport: :ws
       )
@@ -1324,7 +1332,9 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   def handle_info({:ws_disconnect, :close_frame, code, reason}, state) do
     recovery = close_recovery(code, reason, state.connection_stable)
-    safe_reason = diagnostic_close_reason(reason)
+
+    safe_reason =
+      reason |> ConfiguredValues.mask(state.configured_values) |> diagnostic_close_reason()
 
     Logger.debug("Connection received ws_disconnect close_frame",
       provider_id: state.endpoint.id,
@@ -1462,7 +1472,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   def handle_info({:ws_disconnect, :error, reason}, state) do
     Logger.debug("Connection received ws_disconnect error",
       provider_id: state.endpoint.id,
-      reason: inspect(reason)
+      reason: ConfiguredValues.inspect_masked(reason, state.configured_values)
     )
 
     try do
@@ -1489,7 +1499,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
         )
 
       Logger.warning(
-        "WebSocket disconnected unexpectedly: #{inspect(reason)}, " <>
+        "WebSocket disconnected unexpectedly: #{ConfiguredValues.inspect_masked(reason, state.configured_values)}, " <>
           "was_stable=#{was_stable}, had_active_traffic=#{had_pending} (provider: #{state.endpoint.id})"
       )
 
@@ -1538,7 +1548,11 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       {:noreply, release_connection_lease(state)}
     rescue
       e ->
-        Logger.error("Error in ws_disconnect error handler: #{inspect(e)}")
+        Logger.error(
+          "Error in ws_disconnect error handler: " <>
+            ConfiguredValues.inspect_masked(e, state.configured_values)
+        )
+
         reraise e, __STACKTRACE__
     end
   end
@@ -1712,7 +1726,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   def handle_info({:EXIT, pid, reason}, %{connection: pid, connected: true} = state) do
     Logger.debug("WebSocket client process exited",
       provider_id: state.endpoint.id,
-      reason: inspect(reason)
+      reason: ConfiguredValues.inspect_masked(reason, state.configured_values)
     )
 
     # Check if we've already handled this disconnect via :ws_disconnect message
@@ -1740,7 +1754,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       )
 
     Logger.warning(
-      "WebSocket client exited unexpectedly (via :EXIT): #{inspect(reason)}, " <>
+      "WebSocket client exited unexpectedly (via :EXIT): #{ConfiguredValues.inspect_masked(reason, state.configured_values)}, " <>
         "was_stable=#{was_stable}, had_active_traffic=#{had_pending} (provider: #{state.endpoint.id})"
     )
 
@@ -1801,16 +1815,53 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   def handle_info({:EXIT, _pid, reason}, state) do
     Logger.debug("Received EXIT from old/unknown process",
       provider_id: state.endpoint.id,
-      reason: inspect(reason)
+      reason: ConfiguredValues.inspect_masked(reason, state.configured_values)
     )
 
     {:noreply, state}
   end
 
+  def handle_info(message, state),
+    do: raise(ArgumentError, "unexpected message: " <> unexpected(message, state))
+
+  defp unexpected(term, state),
+    do: ConfiguredValues.inspect_masked(term, state.configured_values)
+
+  # A crash report shows the socket's identity and connection status, and its last message and
+  # exit reason with the configured values replaced.
+  @impl true
+  def format_status(%{state: %{configured_values: values} = state} = status) do
+    Map.new(status, fn
+      {:state, _state} ->
+        {:state, status_state(state)}
+
+      {key, value} when key in [:message, :reason, :log] ->
+        {key, ConfiguredValues.mask(value, values)}
+
+      entry ->
+        entry
+    end)
+  end
+
+  def format_status(status), do: status
+
+  defp status_state(state) do
+    state
+    |> Map.take([
+      :socket_id,
+      :profile,
+      :connected,
+      :connection_id,
+      :connection_stable,
+      :last_close
+    ])
+    |> Map.put(:endpoint, Map.take(state.endpoint, [:id, :name, :chain_id, :chain_name]))
+  end
+
   @impl true
   def terminate(reason, state) do
     Logger.info(
-      "Terminating WebSocket connection #{state.endpoint.id}, reason: #{inspect(reason)}"
+      "Terminating WebSocket connection #{state.endpoint.id}, reason: #{ConfiguredValues.inspect_masked(reason, state.configured_values)}"
     )
 
     if is_pid(state.connection), do: Process.exit(state.connection, :shutdown)
@@ -1939,7 +1990,10 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
         {:noreply, new_state}
 
       {:error, reason} ->
-        Logger.error("Failed to decode WebSocket message: #{inspect(reason)}")
+        Logger.error(
+          "Failed to decode WebSocket message: #{ConfiguredValues.inspect_masked(reason, state.configured_values)}"
+        )
+
         {:noreply, state}
     end
   end
@@ -1963,8 +2017,10 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   defp normalize_connect_error(other, id, values),
     do: JError.from(other, provider_id: id, configured_values: values, transport: :ws)
 
-  defp connect_detail(%JError{message: message}), do: message
-  defp connect_detail(reason), do: inspect(reason, limit: 20, printable_limit: 1_000)
+  defp connect_detail(%JError{message: message}, values),
+    do: ConfiguredValues.mask(message, values)
+
+  defp connect_detail(reason, values), do: ConfiguredValues.inspect_masked(reason, values)
 
   defp connect_to_websocket(endpoint, parent_pid, connection_generation) do
     opts = [
@@ -2812,7 +2868,11 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   end
 
   defp handle_websocket_message(message, state) do
-    Logger.debug("Received unexpected message from #{state.endpoint.id}: #{inspect(message)}")
+    Logger.debug(
+      "Received unexpected message from #{state.endpoint.id}: " <>
+        ConfiguredValues.inspect_masked(message, state.configured_values)
+    )
+
     {:ok, state}
   end
 

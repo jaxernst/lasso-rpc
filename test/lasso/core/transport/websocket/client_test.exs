@@ -84,6 +84,61 @@ defmodule Lasso.RPC.Transport.WebSocket.ClientTest do
     stop_server(server)
   end
 
+  test "a connected client's status carries no URL key or header value" do
+    server = start_server(self())
+    key = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+    header = "fake-" <> Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
+
+    assert {:ok, client} =
+             Client.start_link(
+               "ws://status.example.test:#{server.port}/v3/#{key}?apikey=#{key}",
+               Handler,
+               %{owner: self()},
+               owner: self(),
+               resolver: fn _host -> {:ok, [{127, 0, 0, 1}]} end,
+               extra_headers: [{"x-api-key", header}]
+             )
+
+    assert_receive :connected, 1_000
+    assert_receive {:handshake, request}, 1_000
+    assert request.headers["x-api-key"] == header
+
+    status = inspect(:sys.get_status(client), limit: :infinity, printable_limit: :infinity)
+
+    refute status =~ key
+    refute status =~ header
+    stop_server(server)
+  end
+
+  test "a crash while connecting reports the connect without its URL or headers" do
+    Process.flag(:trap_exit, true)
+    key = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+    header = "fake-" <> Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
+
+    log =
+      ExUnit.CaptureLog.capture_log([level: :error], fn ->
+        assert {:ok, client} =
+                 Client.start_link(
+                   "ws://status.example.test:1/v3/#{key}?apikey=#{key}",
+                   Handler,
+                   %{owner: self()},
+                   owner: self(),
+                   async_connect: true,
+                   resolver: fn _host -> {:ok, [{127, 0, 0, 1}]} end,
+                   address_orderer: fn _addresses -> raise "orderer failed" end,
+                   extra_headers: [{"x-api-key", header}]
+                 )
+
+        assert_receive {:EXIT, ^client, _reason}, 1_000
+        Process.sleep(50)
+      end)
+
+    assert log =~ "orderer failed"
+    assert log =~ "{:continue, :connect}"
+    refute log =~ key
+    refute log =~ header
+  end
+
   test "preserves a close frame received in the same batch as a ping" do
     server = start_server(self())
 

@@ -19,7 +19,11 @@ defmodule Lasso.JSONRPC.Error do
   - `source` - Where the error originated (:jsonrpc, :transport, etc.)
   - `transport` - Which transport generated this error (:http, :ws)
   - `resolution` - Internal body-free classification provenance; excluded from JSON serialization
+
+  Inspecting an error, as a log line does, leaves out `message`, `data` and `raw_response`.
   """
+
+  @derive {Inspect, except: [:message, :data, :raw_response]}
 
   @derive {Jason.Encoder,
            only: [

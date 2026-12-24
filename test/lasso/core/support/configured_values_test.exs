@@ -13,6 +13,9 @@ defmodule Lasso.Core.Support.ConfiguredValuesTest do
      []},
     {"a path segment of 16 characters is listed",
      %{url: "https://rpc.example/v3/a1b2c3d4e5f6g7h8"}, ["a1b2c3d4e5f6g7h8"]},
+    {"a network name stays and a letters-only key of 22 characters is listed",
+     %{url: "https://rpc.example/arbitrum-one-mainnet/vKqTzRmWbXcYhLpNsDfGjA"},
+     ["vKqTzRmWbXcYhLpNsDfGjA"]},
     {"a network name of 16 or more characters stays",
      %{url: "https://rpc.example/arbitrum-one-mainnet/polygon_zkevm_cardona"}, []},
     {"the api key and its bearer header are listed",
@@ -23,9 +26,16 @@ defmodule Lasso.Core.Support.ConfiguredValuesTest do
        headers: %{"x-a" => "short7c"},
        auth_headers: %{"x-b" => "h1h2h3h4"}
      }, ["h1h2h3h4"]},
-    {"a URL password of 7 characters stays", %{url: "https://user:p4ssw0r@rpc.example"}, []},
+    {"a URL password of 7 characters stays and its Basic credential is listed",
+     %{url: "https://user:p4ssw0r@rpc.example"}, ["Basic dXNlcjpwNHNzdzBy", "dXNlcjpwNHNzdzBy"]},
     {"a URL password of 8 characters is listed", %{url: "https://user:p4ssw0rd@rpc.example"},
-     ["p4ssw0rd"]},
+     ["p4ssw0rd", "Basic dXNlcjpwNHNzdzByZA==", "dXNlcjpwNHNzdzByZA=="]},
+    {"a URL user of 8 characters is listed with an empty password",
+     %{url: "https://k1k2k3k4k5:@rpc.example"},
+     ["k1k2k3k4k5", "Basic azFrMmszazRrNTo=", "azFrMmszazRrNTo="]},
+    {"a URL user of 8 characters is listed without a password",
+     %{url: "https://k1k2k3k4k5@rpc.example"},
+     ["k1k2k3k4k5", "Basic azFrMmszazRrNTo=", "azFrMmszazRrNTo="]},
     {"the accept and content-type headers stay",
      %{
        url: "https://rpc.example",
@@ -75,6 +85,41 @@ defmodule Lasso.Core.Support.ConfiguredValuesTest do
     text = ~s(%{url: "https://rpc.example/v3?apikey=k1k2k3k4k5"})
     assert ConfiguredValues.mask(text, ["k1k2k3k4k5"]) =~ "apikey=<redacted>"
     assert ConfiguredValues.mask(text, []) == text
+  end
+
+  test "mask/2 replaces values in the strings of a tuple and a struct" do
+    assert ConfiguredValues.mask({:k, ["k1k2k3k4k5"]}, ["k1k2k3k4k5"]) == {:k, ["<redacted>"]}
+
+    assert ConfiguredValues.mask(%URI{path: "/v3/k1k2k3k4k5"}, ["k1k2k3k4k5"]) ==
+             %URI{path: "/v3/<redacted>"}
+  end
+
+  test "mask/2 walks an improper list, a struct with fields of its own and a deep term" do
+    values = ["k1k2k3k4k5"]
+
+    assert ConfiguredValues.mask(["a k1k2k3k4k5" | "b k1k2k3k4k5"], values) ==
+             ["a <redacted>" | "b <redacted>"]
+
+    assert ConfiguredValues.mask({~c"key k1k2k3k4k5", ["x", ~c"k1k2k3k4k5"]}, values) ==
+             {~c"key <redacted>", ["x", ~c"<redacted>"]}
+
+    odd = Map.put(%URI{path: ["/v3/" | "k1k2k3k4k5"]}, :extra, {:k, "k1k2k3k4k5"})
+
+    masked = ConfiguredValues.mask(odd, values)
+    assert masked.path == ["/v3/" | "<redacted>"]
+    assert Map.fetch!(masked, :extra) == {:k, "<redacted>"}
+
+    deep = Enum.reduce(1..5_000, "k1k2k3k4k5", &[{&1, %{"v" => &2}}])
+    refute inspect(ConfiguredValues.mask(deep, values), limit: :infinity) =~ "k1k2k3k4k5"
+    refute ConfiguredValues.inspect_masked(deep, values) =~ "k1k2k3k4k5"
+  end
+
+  test "mask/2 and inspect_masked/2 return <unprintable> instead of raising" do
+    assert ConfiguredValues.mask("bad key k1k2k3k4k5", [:not_a_string]) == "<unprintable>"
+    assert ConfiguredValues.inspect_masked({:k, "k1k2k3k4k5"}, [:not_a_string]) == "<unprintable>"
+
+    assert ConfiguredValues.inspect_masked(["a " | "k1k2k3k4k5"], ["k1k2k3k4k5"]) ==
+             ~s(["a " | "<redacted>"])
   end
 
   test "replace/2 with no values returns the error as it is" do
