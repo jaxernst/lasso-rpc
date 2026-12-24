@@ -866,11 +866,20 @@ other block there; the lane's is served otherwise. The match decides which answe
 but does not extend the comparison. With only two operators answering, the evidence for that
 block may be the longer side's own operator's, so a behind lane can lose to the peer's longer
 answer on the peer's own evidence; the answer is marked `not_compared` from that block either
-way. When
-the shorter answer is contradicted, the longer is served, marked `other_disproven` with
-`not_compared_from` at that same height. When the longer is contradicted, the behind lane's
-answer is served marked not compared from the first block it lacks, but a contradicted longer
-lane leaves only the peer's known-incomplete answer, so the request ends in the dispute error.
+way. When the shorter answer is contradicted, the longer is served, marked `other_disproven`
+with `not_compared_from` at that same height. When the longer is contradicted, the behind
+lane's answer is served marked not compared from the first block it lacks, but a contradicted
+longer lane leaves only the peer's known-incomplete answer, so the request ends in the dispute
+error.
+
+A contradicted side does not by itself make the other side right. When sides name different
+blocks, the proof already reads one third operator's headers by number at the differing
+heights. If that header names a block the remaining side's rows are not of (rows naming or bound
+to another hash, or rows that evidence of the named block contradicts), there is evidence
+against both answers, and the request ends in the dispute error with reason
+`third_named_other`. A late or absent third header counts against no one, and the rule adds no
+read. The cost falls where the third operator shares the contradicted side's fork: an honest
+side that would have been served becomes the retryable error.
 
 Lasso infers an operator key from the known vendor or endpoint host. A third witness needs a
 key distinct from both answering keys. One company can appear under unrelated domains.

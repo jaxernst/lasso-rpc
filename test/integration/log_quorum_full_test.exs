@@ -401,6 +401,78 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} = meta(chain, wide)
       assert_released(context)
     end
+
+    # One side is disproven below on its own header, and the sides name different blocks at the
+    # top. A third instance's header there decides whether the side left may be served.
+    for {name, lane_side?} <- [{"the lane", true}, {"the peer", false}] do
+      test "stay disputed when #{name} is left over a disproven side and a third instance names another block",
+           %{chain: chain, canonical: canonical, side: side} = context do
+        below = at(canonical, block_number() - 1)
+        other = moved(canonical, %{"extraData" => "0x02"})
+        left = {rows_of(below) ++ rows_of(side), fixture(blocks([below, side]))}
+        disproven = {rows_of(other), fixture(blocks([below, other]))}
+        {a, b} = if unquote(lane_side?), do: {left, disproven}, else: {disproven, left}
+
+        add_upstreams(chain, [
+          {"a", elem(a, 0), elem(a, 1)},
+          {"b", elem(b, 0), elem(b, 1)},
+          {"c", rows_of(below) ++ rows_of(canonical), fixture(blocks([below, canonical]))}
+        ])
+
+        assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} =
+                 meta(chain, block_filter())
+
+        assert_released(context)
+      end
+    end
+
+    test "stay disputed when the lane left has no rows where a third instance names a block with rows",
+         %{chain: chain, canonical: canonical, side: side} = context do
+      below = at(canonical, block_number() - 1)
+      other = moved(canonical, %{"extraData" => "0x02"})
+
+      add_upstreams(chain, [
+        {"a", rows_of(below), fixture(blocks([below, emptied(side)]))},
+        {"b", rows_of(other), fixture(blocks([below, other]))},
+        {"c", rows_of(below) ++ rows_of(canonical), fixture(blocks([below, canonical]))}
+      ])
+
+      assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} =
+               meta(chain, block_filter())
+
+      assert_released(context)
+    end
+
+    for {name, third} <- [
+          {"names its block", :names},
+          {"has no header there", :silent},
+          {"is absent", :none}
+        ] do
+      test "serve the side left over a disproven side when the third instance #{name}",
+           %{chain: chain, canonical: canonical} = context do
+        below = at(canonical, block_number() - 1)
+        other = moved(canonical, %{"extraData" => "0x02"})
+        honest = rows_of(below) ++ rows_of(canonical)
+
+        third =
+          case unquote(third) do
+            :names -> [{"c", honest, fixture(blocks([below, canonical]))}]
+            :silent -> [{"c", honest, fixture(blocks([]))}]
+            :none -> []
+          end
+
+        add_upstreams(chain, [
+          {"a", honest, fixture(blocks([below, canonical]))},
+          {"b", rows_of(other), fixture(blocks([below, other]))} | third
+        ])
+
+        assert %{"result" => result, "lasso_meta" => meta} = meta(chain, block_filter())
+        assert result == honest
+        assert meta["selected_provider"]["id"] == "a"
+        assert %{"status" => "other_disproven"} = meta["log_check"]["comparison"]
+        assert_released(context)
+      end
+    end
   end
 
   # "localhost" is one operator per port; "127.0.0.1" is one operator for every port.
@@ -1440,7 +1512,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
 
       %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} ->
         assert_received {:outcome, %{outcome: :disputed, reason: reason}}
-        assert reason in [:unsettled, :proof_late, :both_disproven]
+        assert reason in [:unsettled, :proof_late, :both_disproven, :third_named_other]
 
       %{"error" => _error} ->
         assert_received {:outcome, %{outcome: :not_compared}}

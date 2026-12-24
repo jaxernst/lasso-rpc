@@ -37,13 +37,19 @@ defmodule LassoCore.Engine.Quorum do
   the other side, whose own header read did not arrive in time; `{:corroborated, :fork}` when
   the sides name different blocks and one instance of a third operator, by its header by
   number, named the served side's block, and not the other side's, at every differing height,
-  its rows matching evidence of that block at each, which is agreement, not proof; `:other_disproven`, or `{:other_disproven, from}` when
-  the shorter side's tail from `from` went uncompared, when the proof contradicted only the
-  other side; `{:disputed, :both_disproven | :unsettled | :proof_late}`; `{:unavailable,
-  reason}`; and `:none` when there is no answer to settle.
+  its rows matching evidence of that block at each, which is agreement, not proof;
+  `:other_disproven`, or `{:other_disproven, from}` when the shorter side's tail from `from`
+  went uncompared, when the proof contradicted only the other side; `{:disputed,
+  :both_disproven | :unsettled | :proof_late | :third_named_other}`; `{:unavailable, reason}`;
+  and `:none` when there is no answer to settle.
 
   A contradicted answer is ruled out before lag is considered: two contradicted answers end in an
-  error, and one is never served outside observation, whichever side is short.
+  error, and one is never served outside observation, whichever side is short. The side left is
+  served over a contradicted one only when no instance of a third operator, by its header by
+  number, named a block at a differing height that the side's rows are not of: rows bound to or
+  naming another hash, or rows its evidence contradicts. With evidence against both sides the
+  verdict is `{:disputed, :third_named_other}`. A third header that is late or absent is evidence
+  against no one.
 
   When neither side is contradicted and neither is behind, one side is still served, as
   `{:settled, :header_unread}`, when the proof covered every observed difference, matched that
@@ -190,8 +196,8 @@ defmodule LassoCore.Engine.Quorum do
   # (`reached`) or with a header naming another block (`forked`), those where a third instance's
   # header named a block other than the evidence's (`contested`), those whose rows matched
   # evidence of the block they name (`bound`), those where one third instance's header by number
-  # named that same block (`corroborated`), and those where it has rows the block's receipts
-  # cannot judge (`beyond`).
+  # named that same block (`corroborated`) or a block the side's rows are not of (`refuted`), and
+  # those where it has rows the block's receipts cannot judge (`beyond`).
   defp side_facts(facts, side),
     do: %{
       missing: numbers(facts, :missing, side),
@@ -200,6 +206,7 @@ defmodule LassoCore.Engine.Quorum do
       contested: numbers(facts, :contested, side),
       bound: numbers(facts, :bound, side),
       corroborated: numbers(facts, :corroborated, side),
+      refuted: numbers(facts, :refuted, side),
       beyond: numbers(facts, :beyond, side)
     }
 
@@ -215,6 +222,7 @@ defmodule LassoCore.Engine.Quorum do
       contested: [],
       bound: [],
       corroborated: [],
+      refuted: [],
       beyond: []
     }
 
@@ -371,7 +379,9 @@ defmodule LassoCore.Engine.Quorum do
 
   # One contradicted block disproves its side, and an answer proven wrong is served only under
   # observation. Disproven answers are ruled out first, whichever side lags; lag only chooses
-  # between the answers left.
+  # between the answers left. The side left is served over a disproven one only when no third
+  # instance's header named, at a differing height, a block its rows are not of: with evidence
+  # against both sides, the dispute stays.
   defp settle(%{peer: {:answer, peer_id, _, _, _}} = quorum, blocks, chosen, lane, peer) do
     case {:lists.member(:contradicted, lane), :lists.member(:contradicted, peer), behind(quorum)} do
       {true, true, _} ->
@@ -380,20 +390,18 @@ defmodule LassoCore.Engine.Quorum do
       {false, true, {:a, from}} ->
         own(quorum, :winner, {:unavailable, {:behind, from}})
 
-      {false, true, {:b, from}} ->
-        own(quorum, :winner, {:other_disproven, from})
-
-      {false, true, :none} ->
-        own(quorum, :winner, :other_disproven)
+      {false, true, lag} ->
+        if refuted?(quorum, :a),
+          do: unsettled(quorum, :third_named_other),
+          else: own(quorum, :winner, disproven(lag))
 
       {true, false, {:b, _from}} ->
         refuse(quorum, :unsettled)
 
-      {true, false, {:a, from}} ->
-        reply(quorum, {:attempt, peer_id}, :winner, :winner, {:other_disproven, from})
-
-      {true, false, :none} ->
-        reply(quorum, {:attempt, peer_id}, :winner, :winner, :other_disproven)
+      {true, false, lag} ->
+        if refuted?(quorum, :b),
+          do: refuse(quorum, :third_named_other),
+          else: reply(quorum, {:attempt, peer_id}, :winner, :winner, disproven(lag))
 
       {false, false, {short, from}} ->
         lag(quorum, short, from, if(short == :a, do: peer, else: lane), chosen)
@@ -401,6 +409,14 @@ defmodule LassoCore.Engine.Quorum do
       {false, false, :none} ->
         undecided(quorum, blocks, length(chosen) == length(blocks), lane, peer)
     end
+  end
+
+  defp disproven({_short, from}), do: {:other_disproven, from}
+  defp disproven(:none), do: :other_disproven
+
+  defp refuted?(%{proof: {:done, _, _, _, sides}}, side) do
+    %{refuted: refuted} = Map.fetch!(sides, side)
+    refuted != []
   end
 
   # Neither answer is disproven nor behind: a side is served only on a complete proof that
