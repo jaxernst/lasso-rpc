@@ -10,10 +10,11 @@ defmodule LassoCore.LogSplit do
   its typed-in request budget still admits before the deadline, or `nil` for no budget). A
   declared span wins over a served one. A provider with neither may take any range.
 
-  A read is the inclusive range `from` to `to`, the `head` and the chain's unsettled `depth` in
-  blocks, `now_ms` and `deadline_ms`, `compare?` (whether `verify_logs: full` compares it),
-  `failed` (the providers whose whole send for this read failed) and `whole`: `:none` before the
-  whole send, `:timeout` when it ran out of time, `:failed` when it failed otherwise.
+  A read is the inclusive range `from` to `to`, the `head`, the chain's `block_time_ms`, `now_ms`
+  and `deadline_ms`, `compare?` (whether `verify_logs: full` compares it), `failed` (the providers
+  whose whole send for this read failed) and `whole`: `:none` before the whole send, `:timeout`
+  when it ran out of time, `:failed` when it failed otherwise. The chain's unsettled depth is
+  `depth/1` blocks below the head.
 
   Settings are `split?`, `max_pieces`, `floor_ms`, the least time an attempt gets, and
   `first_try_percent`, the share of the time left the whole send gets, as
@@ -24,7 +25,7 @@ defmodule LassoCore.LogSplit do
     * `:whole`: read as today. Splitting is off, two ready providers take the range whole, or
       one does and the read is not compared, or no provider is ready and none rests.
     * `{:pieces, plan}`: read `plan.pieces` in order, each at most `plan.span` blocks. A piece
-      covers no seam above `head - depth`, so the unsettled tail is one piece. `plan.paired?`
+      covers no seam inside the unsettled depth, so the unsettled tail is one piece. `plan.paired?`
       says whether two operators take each piece, so a piece has a second try elsewhere and,
       when compared, a peer. `plan.sends` caps the read's sends, retries and the header read
       before serving included.
@@ -55,7 +56,7 @@ defmodule LassoCore.LogSplit do
           from: non_neg_integer(),
           to: non_neg_integer(),
           head: non_neg_integer(),
-          depth: non_neg_integer(),
+          block_time_ms: pos_integer(),
           now_ms: integer(),
           deadline_ms: integer(),
           compare?: boolean(),
@@ -83,6 +84,10 @@ defmodule LassoCore.LogSplit do
           | {:busy, integer()}
 
   @spare_sends 4
+  @unsettled_ms 60_000
+  # The deepest reorg recorded on Ethereum, seven blocks on its beacon chain, so a slow chain's
+  # depth is never shallower.
+  @min_depth 7
 
   @doc "How the read is sent, as the module doc describes."
   @spec plan(read(), [provider()], settings()) :: decision()
@@ -135,6 +140,13 @@ defmodule LassoCore.LogSplit do
         :fail
     end
   end
+
+  @doc """
+  How many blocks below the head a chain can still change: about a minute of blocks, at least
+  the deepest reorg recorded on a slow chain. A seam is a risk only there.
+  """
+  @spec depth(pos_integer()) :: pos_integer()
+  def depth(block_time_ms), do: max(@min_depth, div(@unsettled_ms, block_time_ms))
 
   @doc "The time the whole send gets: its share of the time left, at least the floor."
   @spec whole_ms(read(), settings()) :: non_neg_integer()
@@ -319,8 +331,8 @@ defmodule LassoCore.LogSplit do
 
   defp resting?(%{rest_until: until}, now_ms), do: is_integer(until) and until > now_ms
 
-  defp tail(%{from: from, to: to, head: head, depth: depth}) do
-    unsettled = head - depth + 1
+  defp tail(%{from: from, to: to, head: head, block_time_ms: block_time_ms}) do
+    unsettled = head - depth(block_time_ms) + 1
 
     if to < unsettled, do: 0, else: to - max(from, unsettled) + 1
   end

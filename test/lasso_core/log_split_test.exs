@@ -31,7 +31,7 @@ defmodule LassoCore.LogSplitTest do
         from: from,
         to: to,
         head: to + 100_000,
-        depth: 64,
+        block_time_ms: 2_000,
         now_ms: 0,
         deadline_ms: 5_000,
         compare?: false,
@@ -190,18 +190,24 @@ defmodule LassoCore.LogSplitTest do
   end
 
   describe "the newest blocks" do
-    test "the unsettled tail is one piece, with no seam above head - depth" do
+    test "a chain can change about a minute of blocks below its head, never fewer than seven" do
+      assert 1_000 == LogSplit.depth(60)
+      assert 30 == LogSplit.depth(2_000)
+      assert 7 == LogSplit.depth(12_000)
+    end
+
+    test "the unsettled tail is one piece, with no seam inside the depth" do
       providers = [provider("a", 2_001), provider("b", 2_001)]
-      read = read(1, 5_000, head: 5_000, depth: 1_000)
+      read = read(1, 5_000, head: 5_000, block_time_ms: 60)
 
       assert {:pieces, plan} = plan(read, providers)
       assert {from, 5_000} = :lists.last(plan.pieces)
-      assert from <= read.head - read.depth + 1
+      assert from <= 5_000 - 1_000 + 1
     end
 
     test "a tail wider than every ready span is refused, naming that span" do
       providers = [provider("a", 2_001), provider("b", 101)]
-      assert {:range, 2_001} == plan(read(1, 5_000, head: 5_000, depth: 3_000), providers)
+      assert {:range, 2_001} == plan(read(1, 5_000, head: 5_000, block_time_ms: 20), providers)
     end
   end
 
