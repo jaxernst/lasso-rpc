@@ -47,7 +47,7 @@ defmodule Lasso.Observability.PrometheusMetrics do
     breaker_admission_timeout breaker_unavailable
     no_providers_configured providers_excluded
     transport_unavailable archive_required no_eligible_providers
-    recovery_deadline boundary_unreached)
+    recovery_deadline boundary_unreached logs_missing logs_unfinished)
 
   @route_labels [:profile, :chain, :provider, :method, :transport, :origin, :outcome]
   @definitions [

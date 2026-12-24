@@ -86,6 +86,16 @@ defmodule Lasso.TwoProviderWsFailoverTest do
 
       Fleet.script(
         fleet,
+        "eth_getBlockByHash",
+        [],
+        {:respond,
+         fn %{"params" => ["0x" <> hash | _]} ->
+           {:answer, header(String.to_integer(hash, 16))}
+         end}
+      )
+
+      Fleet.script(
+        fleet,
         "eth_getBlockByNumber",
         [],
         {:respond,
@@ -111,6 +121,8 @@ defmodule Lasso.TwoProviderWsFailoverTest do
 
     assert :ok = Lasso.Testing.ChainHelper.ensure_chain_exists(chain, profile: "public")
 
+    # These headers don't hash to their hash, which Lasso takes from a single provider only when no
+    # other may be asked.
     for {fleet, priority} <- Enum.with_index(fleets, 1) do
       priority =
         if context[:connection_cooldown] && priority <= 2, do: 3 - priority, else: priority
@@ -121,7 +133,10 @@ defmodule Lasso.TwoProviderWsFailoverTest do
         ws_url: if(priority <= 2 or context[:third_replacement], do: fleet.ws_url),
         priority: priority,
         subscribe_new_heads: true,
-        background_observations: false
+        background_observations: false,
+        capabilities: %{
+          unsupported_methods: if(priority <= 2, do: ["eth_getBlockByHash"], else: [])
+        }
       }
 
       assert :ok = ConfigStore.register_provider_runtime("public", chain, config)

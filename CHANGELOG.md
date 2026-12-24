@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A `logs` subscription that fails over now checks that the replay source's logs cover the newest blocks before delivering them: the blocks made since recovery began, and at least the newest 32. A source that reports a block before it serves the block's logs, or leaves one out, gives way to another source or is waited for, and Lasso closes the client's connection with `1011` if none can show its logs are complete by the recovery deadline, 30 seconds after the failover began. The client gets nothing from that subscription in the meantime. Before, it got the logs with a gap and no sign of it. `[:lasso, :subs, :failover, :degraded]` then says `logs_missing` when a log was shown to be missing, or `logs_unfinished` when the check couldn't be finished. Where no proof is possible, as on Tempo and for some blocks on World Chain with the shipped profile, Lasso reads the logs again by block hash as a consistency check, then replays them with a warning although some may be missing, and `[:lasso, :subs, :replay, :unproven]` counts it. Checking 32 blocks takes 32 to 40 `eth_getBlockByNumber` requests, plus one `eth_getBlockReceipts` for each block without logs whose bloom admits the filter, and one `eth_getLogs` by hash for each block without proof. Filters of one profile that fail over together share the header and receipts reads. All of them count against your provider plans. See [WebSocket configuration](docs/CONFIGURATION.md#websocket).
+
 ## [0.16.0] - 2026-12-26
 
 ### Added

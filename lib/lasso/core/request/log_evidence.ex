@@ -1354,9 +1354,13 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp peek(_source, _until_us, _n, acc), do: Enum.reverse(acc)
 
-  # A provider with a declared request budget is never read for evidence, whatever its role,
-  # nor one that refuses a method the read needs, by declaration or as learned for system reads.
-  defp usable?(%Channel{} = channel, methods \\ @methods) do
+  @doc """
+  Whether a provider may be read for evidence with `methods`. One with a declared request budget
+  never is, whatever its role, nor one that refuses a method, by declaration or as learned for
+  system reads.
+  """
+  @spec usable?(Channel.t(), [String.t()]) :: boolean()
+  def usable?(%Channel{} = channel, methods \\ @methods) do
     not budgeted?(channel.template_provider_config) and
       Enum.all?(methods, fn method ->
         AdapterFilter.method_supported?(channel, method) and

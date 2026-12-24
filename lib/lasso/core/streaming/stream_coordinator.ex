@@ -373,6 +373,15 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
 
   @impl true
   def handle_info(
+        {:replay_uncovered, owner_id, owner_pid, reason},
+        %{failover_status: :backfilling, failover_context: context} = state
+      )
+      when context.backfill_owner_id == owner_id and context.backfill_owner_pid == owner_pid do
+    {:noreply, put_in(state.failover_context.backfill_context.uncovered, reason)}
+  end
+
+  @impl true
+  def handle_info(
         {:backfill_result, owner_id, owner_pid, result},
         %{failover_status: :backfilling, failover_context: context} = state
       )
@@ -830,6 +839,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
         excluded_providers: [http_provider],
         allow_head_regression: true,
         minimum_head: state.minimum_head,
+        lost_at: lost_at(state),
         plan: plan
       }
 
@@ -977,6 +987,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
       excluded_providers:
         [old_provider_id | Enum.map(state.failover_history, & &1.provider_id)]
         |> Enum.reject(&(&1 == new_provider_id)),
+      lost_at: lost_at(state),
       plan: plan
     }
 
@@ -1803,17 +1814,28 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
 
   # A deadline, expired-repair or no-provider close with less time left than a request needs
   # ended at its deadline. One still waiting at a fixed boundary before replay sent anything had an HTTP
-  # source that never reached the replacement's head.
+  # source that never reached the replacement's head, unless its logs were read and not covered.
   defp deadline_reason(%{recovery_deadline_us: deadline_us} = state)
        when is_integer(deadline_us) do
     cond do
-      recovery_remaining_ms(deadline_us) >= ExecutionEnvelope.minimum_attempt_ms() -> nil
-      waiting_at_fixed_boundary?(state) -> :boundary_unreached
-      true -> :recovery_deadline
+      recovery_remaining_ms(deadline_us) >= ExecutionEnvelope.minimum_attempt_ms() ->
+        nil
+
+      uncovered = uncovered(state) ->
+        if uncovered == :missing, do: :logs_missing, else: :logs_unfinished
+
+      waiting_at_fixed_boundary?(state) ->
+        :boundary_unreached
+
+      true ->
+        :recovery_deadline
     end
   end
 
   defp deadline_reason(_state), do: nil
+
+  defp uncovered(%{failover_context: %{backfill_context: %{uncovered: uncovered}}}), do: uncovered
+  defp uncovered(_state), do: nil
 
   defp waiting_at_fixed_boundary?(%{
          failover_status: :backfilling,
@@ -1851,6 +1873,12 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
 
   defp subscription_key({:route, _route, key}), do: key
   defp subscription_key(key), do: key
+
+  # When this recovery started, in Unix seconds, to compare with block timestamps.
+  defp lost_at(%{recovery_started_at_ms: started_at_ms}) do
+    now_ms = System.monotonic_time(:millisecond)
+    div(System.system_time(:millisecond) - (now_ms - (started_at_ms || now_ms)), 1_000)
+  end
 
   defp continuity_marker(state) do
     case subscription_key(state.key) do

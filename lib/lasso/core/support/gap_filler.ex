@@ -100,6 +100,22 @@ defmodule Lasso.Core.Support.GapFiller do
 
   def ensure_blocks(%Plan{}, _from, _to), do: {:ok, []}
 
+  @doc """
+  Passes one read's decoded result to `consume` and returns `{:ok, value}` with what it returns.
+  The response stays charged to upstream admission until `consume` returns.
+  """
+  @spec read(Plan.t(), String.t(), list(), (term() -> value)) :: {:ok, value} | {:error, term()}
+        when value: var
+  def read(%Plan{} = plan, method, params, consume) do
+    with {:ok, result, _bytes, held} <- held_request(plan, method, params) do
+      try do
+        {:ok, consume.(result)}
+      after
+        release(held, :backfill_consumed)
+      end
+    end
+  end
+
   @spec ensure_logs(Plan.t(), map(), pos_integer(), pos_integer()) ::
           {:ok, list()} | {:error, term()}
   def ensure_logs(%Plan{} = plan, filter, from_n, to_n),
@@ -264,12 +280,7 @@ defmodule Lasso.Core.Support.GapFiller do
     end
   end
 
-  defp request(plan, method, params) do
-    with {:ok, result, _bytes, held} <- held_request(plan, method, params) do
-      release(held, :backfill_consumed)
-      {:ok, result}
-    end
-  end
+  defp request(plan, method, params), do: read(plan, method, params, & &1)
 
   # A decoded result keeps its response lease, returned as `held` for the caller to release,
   # with its size: the raw bytes the transport caps, or the encoded size of a requester's
@@ -310,7 +321,8 @@ defmodule Lasso.Core.Support.GapFiller do
           {:ok, result, result |> Jason.encode_to_iodata!() |> IO.iodata_length(), []}
 
         {:error, reason, ctx} ->
-          reason = Response.Capacity.discard(reason, :backfill_consumed)
+          reason =
+            reason |> Response.Capacity.discard(:backfill_consumed) |> name_spent_budget(ctx)
 
           if connection_admission?(plan, ctx),
             do: {:error, {:connection_admission, reason}},
@@ -321,6 +333,16 @@ defmodule Lasso.Core.Support.GapFiller do
       end
     end
   end
+
+  # Discarding an error drops its data, and nothing else in it says that Lasso's own request budget
+  # for the upstream refused the request.
+  defp name_spent_budget(%JError{} = error, ctx) do
+    if RequestContext.terminal_reason(ctx) == :upstream_request_budget_exhausted,
+      do: %{error | data: %{reason: :upstream_request_budget_exhausted}},
+      else: error
+  end
+
+  defp name_spent_budget(reason, _ctx), do: reason
 
   defp connection_admission?(plan, ctx) do
     RequestContext.terminal_reason(ctx) == :circuit_open and

@@ -65,14 +65,27 @@ defmodule Lasso.ReplayCoverageTest do
         {:respond,
          fn request ->
            [filter] = request["params"]
-           from = String.to_integer(String.trim_leading(filter["fromBlock"], "0x"), 16)
-           to = String.to_integer(String.trim_leading(filter["toBlock"], "0x"), 16)
+           logs = [log(101), log(102), log(103), log(104)]
 
            {:answer,
-            Enum.filter([log(101), log(102), log(103), log(104)], fn event ->
-              n = String.to_integer(String.trim_leading(event["blockNumber"], "0x"), 16)
-              n >= from and n <= to
-            end)}
+            case filter do
+              %{"blockHash" => hash} ->
+                Enum.filter(logs, &(&1["blockHash"] == hash))
+
+              %{"fromBlock" => from, "toBlock" => to} ->
+                range = decode(from)..decode(to)//1
+                Enum.filter(logs, &(decode(&1["blockNumber"]) in range))
+            end}
+         end}
+      )
+
+      Fleet.script(
+        fleet,
+        "eth_getBlockByHash",
+        [],
+        {:respond,
+         fn %{"params" => ["0x" <> hash | _]} ->
+           {:answer, header(String.to_integer(hash, 16))}
          end}
       )
 
@@ -103,6 +116,8 @@ defmodule Lasso.ReplayCoverageTest do
 
     assert :ok = Lasso.Testing.ChainHelper.ensure_chain_exists(chain, profile: "public")
 
+    # These headers don't hash to their hash, which Lasso takes from a single provider only when no
+    # other may be asked.
     for {fleet, priority} <- Enum.with_index(fleets, 1) do
       config = %{
         id: fleet.name,
@@ -110,7 +125,10 @@ defmodule Lasso.ReplayCoverageTest do
         ws_url: fleet.ws_url,
         priority: priority,
         subscribe_new_heads: true,
-        background_observations: false
+        background_observations: false,
+        capabilities: %{
+          unsupported_methods: if(priority <= 2, do: ["eth_getBlockByHash"], else: [])
+        }
       }
 
       assert :ok = ConfigStore.register_provider_runtime("public", chain, config)
@@ -291,6 +309,8 @@ defmodule Lasso.ReplayCoverageTest do
       "data" => "0x"
     }
   end
+
+  defp decode("0x" <> digits), do: String.to_integer(digits, 16)
 
   defp frame!(wire) do
     ref = wire.reference

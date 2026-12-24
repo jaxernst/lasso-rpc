@@ -7,9 +7,11 @@ defmodule Lasso.Core.Streaming.Backfill do
   require Logger
 
   alias Lasso.Config.MethodPolicy
-  alias Lasso.Core.Streaming.Ingress
+  alias Lasso.Core.Streaming.{Ingress, LogCoverage}
   alias Lasso.Core.Support.{ContinuityPolicy, GapFiller}
   alias Lasso.RPC.TransportRegistry
+
+  @longest_uncovered_wait_ms 4_000
 
   defmodule Context do
     @moduledoc false
@@ -23,9 +25,13 @@ defmodule Lasso.Core.Streaming.Backfill do
       :minimum_head,
       :coverage_start,
       :excluded_providers,
+      :lost_at,
+      :coverage,
+      :uncovered,
       :plan,
       boundary: :http_head,
-      admission_retries: []
+      admission_retries: [],
+      uncovered_wait_ms: 500
     ]
 
     @type t :: %__MODULE__{
@@ -40,6 +46,10 @@ defmodule Lasso.Core.Streaming.Backfill do
             boundary: {:socket, String.t()} | :fixed | :http_head | :no_socket_head,
             excluded_providers: [String.t() | {String.t(), String.t()}],
             admission_retries: [String.t()],
+            lost_at: integer(),
+            coverage: :ets.table() | nil,
+            uncovered: :missing | :unfinished | nil,
+            uncovered_wait_ms: pos_integer(),
             plan: GapFiller.Plan.t()
           }
   end
@@ -74,7 +84,7 @@ defmodule Lasso.Core.Streaming.Backfill do
   # within the method's own deadline, a `newHeads` replacement and a live repair, which keeps
   # its subscription, end replay at the HTTP source's head once it reaches the minimum.
   defp execute_backfill(ctx, key, continuity_marker, continuity_snapshot, owner_id, select_retry) do
-    ctx
+    %{ctx | coverage: LogCoverage.new(), uncovered: nil}
     |> settle_boundary(owner_id)
     |> replay(key, continuity_marker, continuity_snapshot, owner_id, select_retry)
   end
@@ -158,10 +168,35 @@ defmodule Lasso.Core.Streaming.Backfill do
           Process.sleep(min(100, recovery_remaining_ms(ctx.plan.deadline_us)))
           replay(ctx, key, continuity_marker, continuity_snapshot, owner_id, select_retry)
 
+        {:error, {:logs_uncovered, reason}} ->
+          ctx = report_uncovered(ctx, owner_id, reason)
+
+          with :wait <- wait_for_source(ctx, select_retry, ctx.uncovered_wait_ms) do
+            wait_ms = min(ctx.uncovered_wait_ms * 2, @longest_uncovered_wait_ms)
+
+            replay(
+              %{ctx | uncovered_wait_ms: wait_ms},
+              key,
+              continuity_marker,
+              continuity_snapshot,
+              owner_id,
+              select_retry
+            )
+          end
+
         {:error, _reason} = error ->
           error
       end
     end
+  end
+
+  # The coordinator closes a stream at its deadline, so it hears why the replay is still held. Once
+  # a source is shown to lack a log, a later check of it that can't finish doesn't undo that.
+  defp report_uncovered(%Context{uncovered: :missing} = ctx, _owner_id, _reason), do: ctx
+
+  defp report_uncovered(ctx, owner_id, reason) do
+    send(ctx.plan.caller_pid, {:replay_uncovered, owner_id, self(), reason})
+    %{ctx | uncovered: reason}
   end
 
   defp backfill_blocks(ctx, key, last, snapshot, owner_id, head) do
@@ -211,20 +246,26 @@ defmodule Lasso.Core.Streaming.Backfill do
           {:error, :source_behind_observed_head}
 
         true ->
-          case select_retry.(
-                 ctx.profile,
-                 ctx.chain_id,
-                 ctx.plan.channel.provider_id,
-                 [ctx.plan.channel.provider_id | ctx.excluded_providers]
-               ) do
-            {:ok, _channel} ->
-              {:error, :source_behind_observed_head}
-
-            {:error, :no_http_provider} ->
-              Process.sleep(min(100, recovery_remaining_ms(ctx.plan.deadline_us)))
-              fetch_covered_head(ctx, select_retry, first_head)
-          end
+          with :wait <- wait_for_source(ctx, select_retry, 100),
+               do: fetch_covered_head(ctx, select_retry, first_head)
       end
+    end
+  end
+
+  # A source that is behind gives way to another, or is waited for when there is none.
+  defp wait_for_source(ctx, select_retry, wait_ms) do
+    case select_retry.(
+           ctx.profile,
+           ctx.chain_id,
+           ctx.plan.channel.provider_id,
+           [ctx.plan.channel.provider_id | ctx.excluded_providers]
+         ) do
+      {:ok, _channel} ->
+        {:error, :source_behind_observed_head}
+
+      {:error, :no_http_provider} ->
+        Process.sleep(min(wait_ms, recovery_remaining_ms(ctx.plan.deadline_us)))
+        :wait
     end
   end
 
@@ -477,8 +518,35 @@ defmodule Lasso.Core.Streaming.Backfill do
       removals = Enum.map(orphaned_logs, &Map.put(&1, "removed", true))
 
       GapFiller.with_logs(ctx.plan, filter, replay_from, to_n, fn logs ->
-        emit_backfill_events(ctx.plan, owner_id, provider_id, removals ++ logs)
+        with :ok <- check_coverage(ctx, filter, logs, replay_from, to_n),
+             do: emit_backfill_events(ctx.plan, owner_id, provider_id, removals ++ logs)
       end)
+    end
+  end
+
+  # Logs that agree with every read are replayed even where some of their blocks have no proof.
+  defp check_coverage(ctx, filter, logs, from_n, to_n) do
+    case LogCoverage.check(ctx.plan, ctx.coverage, filter, logs, from_n, to_n, ctx.lost_at) do
+      :covered ->
+        :ok
+
+      uncovered when uncovered in [:missing, :unfinished] ->
+        {:error, {:logs_uncovered, uncovered}}
+
+      {:no_proof, reason} ->
+        Logger.warning("Replayed logs without proof that they are complete: #{reason}",
+          chain_id: ctx.chain_id,
+          provider_id: ctx.plan.channel.provider_id
+        )
+
+        :telemetry.execute([:lasso, :subs, :replay, :unproven], %{count: 1}, %{
+          profile: ctx.profile,
+          chain_id: ctx.chain_id,
+          provider_id: ctx.plan.channel.provider_id,
+          reason: reason
+        })
+
+        :ok
     end
   end
 

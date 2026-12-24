@@ -421,7 +421,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
         {"eth_getLogs", [_filter]} ->
           {:ok, [old], %{}}
 
-        {"eth_getBlockByNumber", ["0x64", false]} ->
+        {"eth_getBlockBy" <> _, [id, false]} when id in ["0x64", "0xold-100"] ->
           {:ok, %{"number" => "0x64", "hash" => "0xold-100", "parentHash" => "0xold-99"}, %{}}
       end
     end
@@ -656,6 +656,14 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
 
         {"eth_getBlockByNumber", ["0x64", false]} ->
           {:ok, %{"number" => "0x64", "hash" => "0xcanonical-100"}, %{}}
+
+        {"eth_getBlockBy" <> _, [id, false]} when id in ["0x65", "0xcanonical-101"] ->
+          {:ok,
+           %{
+             "number" => "0x65",
+             "hash" => "0xcanonical-101",
+             "parentHash" => "0xcanonical-100"
+           }, %{}}
       end
     end
 
@@ -2093,11 +2101,14 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
 
       case {opts.provider_override, method, params} do
         {"ws-new", "eth_blockNumber", []} -> {:ok, "0xb", %{}}
+        {_, "eth_getBlockByHash", ["0x11", false]} -> {:ok, new_head(11), %{}}
         {"http-bad", _, _} -> bad.(opts)
+        {"http-good", "eth_getLogs", [%{"blockHash" => "0x10"}]} -> {:ok, [], %{}}
         {"http-good", "eth_getLogs", _} -> {:ok, [log_event(11, "0x11")], %{}}
         {"http-good", "eth_blockNumber", []} -> {:ok, "0xb", %{}}
         {"http-good", "eth_getBlockByNumber", ["0xa", false]} -> {:ok, new_head(10), %{}}
         {"http-good", "eth_getBlockByNumber", ["0xb", false]} -> {:ok, new_head(11), %{}}
+        {"ws-" <> _, "eth_getBlockByNumber", _} -> {:error, :upstream_failed, %{}}
       end
     end
 
