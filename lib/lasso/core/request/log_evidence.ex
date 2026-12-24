@@ -27,8 +27,8 @@ defmodule Lasso.RPC.LogEvidence do
   Within that wait, rows in a block proven only by its bloom get its receipts from a further
   fetch, and a verdict that rests on one source's block of a numbered height is confirmed by a
   header read now, at any height: from the answering route, or, when that route cannot be used,
-  from one that is neither the source nor the answering one. The same hash convicts; another
-  hash, or none in time, leaves the answer unverified. Only a contradiction rejects the answer,
+  from one whose known operator is neither the source's nor the answering one's. The same hash
+  convicts; another hash, or none in time, leaves the answer unverified. Only a contradiction rejects the answer,
   which then fails over like a typed head-policy rejection.
   """
 
@@ -36,6 +36,7 @@ defmodule Lasso.RPC.LogEvidence do
 
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Transport.LogBlocks
+  alias Lasso.Providers.Catalog
   alias Lasso.RPC.{ChainState, Channel, LogProof, RequestContext, RequestOptions}
   alias Lasso.RPC.LogEvidence.Cache
   alias Lasso.RPC.ProviderKnowledge.{Effects, Evidence}
@@ -45,7 +46,6 @@ defmodule Lasso.RPC.LogEvidence do
   alias Lasso.RPC.RoutingEvidence.Workload
   alias Lasso.RPC.RoutingPlan
   alias Lasso.RPC.Selection
-  alias Lasso.Providers.Catalog
   alias Lasso.RPC.Selection.{CandidateCursor, SiblingLast}
   alias LassoCore.LogEvidence
 
