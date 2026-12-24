@@ -85,7 +85,9 @@ chains:
 
 For client `eth_getLogs` requests, `verify_logs: full` checks filters that name one block hash
 or an inclusive numeric range of one or two blocks against those blocks' headers and receipts.
-Wider ranges are never checked.
+Wider ranges are never checked. `verified` means the logs match the block's receipts and two
+providers named that block, or you named it by hash. It doesn't mean every provider was asked, or
+that the block is final: near the tip, two providers can both be on a block that is later replaced.
 
 For a block named by hash, a match against that block's evidence can be verified with one
 provider. For a numbered range, each height needs matching evidence credited to a different
@@ -98,9 +100,8 @@ Lasso tells providers apart by the domain in their URL, or by address for an IP.
 that lead to the same node count as two, so list a node once. If a provider's HTTP and
 WebSocket URLs yield different operator keys, Lasso treats its operator as unknown. It cannot
 confirm another provider's block, and its own numbered answers stay unverified. On a chain with
-one provider, or for a pinned request, a request by block number is always unverified. Verified
-by number does not mean the block is final: a reorg can still replace it. Two providers can
-also take their answers from the same node operator, and Lasso can't see that. Completeness
+one provider, or for a pinned request, a request by block number is always unverified. Two
+providers can also take their answers from the same node operator, and Lasso can't see that. Completeness
 covers the logs the block's header commits to; some chains return logs outside that, and Lasso
 can't tell when those are missing.
 

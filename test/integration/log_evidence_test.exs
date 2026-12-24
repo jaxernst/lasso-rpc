@@ -630,6 +630,26 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert response["lasso_meta"]["selected_provider"]["id"] == "b"
   end
 
+  test "two providers on the same replaced block at the tip verify its logs", %{chain: chain} do
+    fork = moved(block())
+    lies = lies(expected(), %{block()["header"]["number"] => fork})
+
+    # Two providers on the same block that is later replaced is the stated limit of verified:
+    # both name the block, so its logs are verified. The honest provider comes last and is
+    # never asked to name it.
+    add_upstreams(
+      chain,
+      [{"r1", lies, fork}, {"r2", lies, fork}, {"h", expected(), block()}],
+      number()
+    )
+
+    response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
+    assert response["result"] == lies
+    assert response["lasso_meta"]["selected_provider"]["id"] == "r1"
+    assert response["lasso_meta"]["log_check"]["completeness"] == "verified"
+    refute Enum.any?(Map.keys(calls()), &match?({"h", _}, &1))
+  end
+
   test "the dispute's other instance never confirms an alternate's own evidence", %{chain: chain} do
     fork = moved(block())
     number = block()["header"]["number"]
