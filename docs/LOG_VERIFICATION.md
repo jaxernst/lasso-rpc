@@ -24,6 +24,8 @@ With `verify_logs: full`, Lasso checks a client `eth_getLogs` answer for one blo
 
 The host is first put into one normal form: lower case, without a trailing dot, without its port. Then the key is **a known vendor's domain, else the host's last two labels; an IP address is keyed by its value.** Every URL of a provider (`url`, `http_url`, `ws_url`) must give the same key, or the provider has none.
 
+The known vendors are listed in `lib/lasso/core/selection/sibling_last.ex`. Each entry is a domain of exactly two labels, so adding one can only merge keys, for example when a vendor uses several domains. It can never split one operator into two.
+
 A host that can't be normalized safely gets no key: a non-ASCII host, and a numeric host that only a loose IP parser accepts. Such a provider still serves requests, but its answers are never verified by number and it confirms no one.
 
 | Host form | Example | Key |
