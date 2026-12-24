@@ -1337,8 +1337,8 @@ transport rests for the wait the reply states, else for 250 ms. Each refusal aft
 that rest ends, with no answer in between, rests for the longer of its stated wait and
 a doubling rest of 500 ms, then 1 s, 2 s and so on up to 10 minutes. The stated wait
 comes from a body field or the message whatever the HTTP status, and from a
-`Retry-After` header at 402 or 429, or at 502, 503 or 504 when the body is already a
-refusal. Any other server error keeps counting against the circuit, `Retry-After` or
+`Retry-After` header at 402 or 429, or at 401, 403, 502, 503 or 504 when the body is
+already a refusal. Any other server error keeps counting against the circuit, `Retry-After` or
 not. A stated wait of zero counts as none, and stated waits are capped at 10 minutes.
 HTTP 402, or wording that plainly says a day's, a month's or a plan's allowance or the
 credits are spent, rests it for an hour when it states no wait, even if it also names a
