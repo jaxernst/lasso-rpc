@@ -249,6 +249,11 @@ defmodule Lasso.Telemetry do
         description: "Buffered fork heads suppressed after canonical HTTP reconciliation",
         tags: [:profile, :chain_id]
       ),
+      counter("lasso.subs.replay.unproven.count",
+        event_name: [:lasso, :subs, :replay, :unproven],
+        description: "Log replays delivered with a checked block that has no proof",
+        tags: [:profile, :chain_id, :provider_id, :reason]
+      ),
       counter("lasso.stream.continuity_budget.rejected.count",
         event_name: [:lasso, :stream, :continuity_budget, :rejected],
         description: "Node-wide WebSocket continuity byte admission rejections",

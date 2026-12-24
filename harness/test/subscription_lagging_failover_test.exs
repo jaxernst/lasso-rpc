@@ -440,6 +440,11 @@ defmodule Lasso.Harness.SubscriptionLaggingFailoverTest do
     providers =
       Map.new([a, b], &{&1.name, %{"ws_url" => &1.ws_url, "subscribe_new_heads" => true}})
 
+    # These headers don't hash to their hash, which Lasso takes from a single provider only when no
+    # other may be asked.
+    no_other = %{"unsupported_methods" => ["eth_getBlockByHash"]}
+    providers = put_in(providers, [a.name, "capabilities"], no_other)
+
     tenant = Tenant.open!([a, b], providers: providers, chain: Keyword.get(opts, :chain, %{}))
     held = Settle.listen([:lasso, :subs, :recovery, :event_held])
     released = Settle.listen([:lasso, :upstream_admission, :released])
@@ -993,7 +998,8 @@ defmodule Lasso.Harness.SubscriptionLaggingFailoverTest do
 
   defp record_log_request(
          w,
-         %{request: %{"method" => "eth_getLogs", "params" => [filter]}} = report
+         %{request: %{"method" => "eth_getLogs", "params" => [%{"fromBlock" => _} = filter]}} =
+           report
        ) do
     if id(w, report) == :b,
       do: %{
@@ -1042,6 +1048,16 @@ defmodule Lasso.Harness.SubscriptionLaggingFailoverTest do
 
     Fleet.script(
       fleet,
+      "eth_getBlockByHash",
+      [],
+      respond.(fn %{"params" => [hash | _]}, s ->
+        n = height_of(id, hash, s)
+        {:answer, if(n, do: block(id, n, s))}
+      end)
+    )
+
+    Fleet.script(
+      fleet,
       "eth_getBlockByNumber",
       [],
       respond.(fn %{"params" => [tag | _]}, s ->
@@ -1070,10 +1086,14 @@ defmodule Lasso.Harness.SubscriptionLaggingFailoverTest do
       "eth_getLogs",
       [],
       respond.(fn %{"params" => [filter | _]}, s ->
-        from = hex(filter["fromBlock"])
-        to = hex(filter["toBlock"])
+        by_hash = filter["blockHash"]
+        from = if by_hash, do: height_of(id, by_hash, s), else: hex(filter["fromBlock"])
+        to = if by_hash, do: from, else: hex(filter["toBlock"])
 
         cond do
+          by_hash != nil ->
+            {:answer, logs_in(id, from..to//1, s)}
+
           id == :b and s.logs_range != nil and to - from + 1 > s.logs_range ->
             {code, message} = s.refusal
             {:error, code, message}
@@ -1094,6 +1114,9 @@ defmodule Lasso.Harness.SubscriptionLaggingFailoverTest do
       respond.(fn _, _ -> {:answer, "0x#{id}#{Lasso.Test.Harness.Unique.integer()}"} end)
     )
   end
+
+  defp height_of(id, hash, state),
+    do: Enum.find(0..state[id], &(hash(branch(id, &1, state), &1) == hash))
 
   defp logs_in(id, range, state) do
     Enum.flat_map(range, fn n ->

@@ -793,7 +793,7 @@ the runner accepts it, through `Lasso.RPC.LogProof`. `LassoCore.LogEvidence` dec
 the verdict. A request is covered when its filter names one `blockHash`, or an
 inclusive numeric range covering one or two blocks, and `LogProof` can read its criteria. Any
 other filter is served as before and reported unverified. System reads (gap filling, probes,
-host reads) are not checked. Setting `:lasso, :log_evidence` to `false` stops the check on every
+host reads) are not checked here; [log replay](#failover-with-gap-filling) has its own check. Setting `:lasso, :log_evidence` to `false` stops the check on every
 profile, whatever `verify_logs` says, and never turns it on; it is read per request, so it takes
 effect on a running node.
 
@@ -1025,6 +1025,53 @@ On provider failure mid-stream:
 5. Subscribes to new provider
 
 Replay fills gaps where it can; see the `logs` limits in [CONFIGURATION.md](CONFIGURATION.md#websocket).
+
+`StreamCoordinator` hands a `logs` replay to clients only once `LogCoverage` has judged the source's
+`eth_getLogs` answer, because a source can report a height before it serves that height's logs. It
+checks the blocks made since recovery began and at least the newest 32, with `LogProof` and the block
+cache of the [log evidence check](#log-evidence-check), whatever `verify_logs` says. Recovery begins
+when Lasso notices the loss, so a socket that went silent earlier can have older blocks unchecked.
+
+A header proves its own content by its hash, but not which block is at its height. The newest one is
+therefore read from the source, after the source answered with that replay's logs. Every older one must
+be its child's `parentHash`, and then neither its sender nor its age matters. Headers are read by number
+ahead of the check, one every 25 ms, and by hash where one is missing or on another branch. Receipts are
+read by block hash, four at a time, from any provider without a request budget, the source first. A
+source with a request budget is asked for the newest header, and for one no other provider has.
+
+A read gets 3 seconds, and the provider that failed a method last is asked for it last, so a provider
+that hangs can't use up the recovery. Proven headers and receipts are kept, so a check that failed on
+one read repeats that read and not the others.
+
+A provider that drops takes all its `logs` streams with it, and their replays check the same blocks, so
+the replays of one profile share each read. One replay claims a read in `Lasso.Registry` and leaves the
+result in the evidence cache, and the others wait for it. A claim ends with the process that holds it, so
+when a reader dies the next replay reads. The newest header is shared only between replays from one source
+whose logs had all arrived when the read began. Every replay still judges its own filter.
+
+- **Covered:** the replay is delivered.
+- **Uncovered:** a log is missing, or a proof failed this time. The replay moves to another HTTP
+  source, or waits for the same one when there is none, until the recovery deadline.
+- **No proof:** one of these.
+  - A block's header doesn't verify, whichever provider returned it, and at least one other than the
+    source did, unless no other may be asked. The source alone is enough when the header has a field
+    `LogProof` doesn't know, no header of the chain has verified since the node started, and every other
+    provider fails or times out. The first such height settles it for the older ones.
+  - The source doesn't serve the newest header, or its request budget is spent.
+  - Every provider that may be asked says that it has no `eth_getBlockReceipts`, or returns receipts in a
+    layout `LogProof` doesn't know.
+  - Every provider has a request budget, which rules it out as evidence.
+
+  A timeout, a rate limit or any other error is a failed proof instead, and so is a wrong header hash on a
+  chain whose headers have verified since the node started, unless the header has a field `LogProof`
+  doesn't know, as after a fork. A block without a proof has its logs read again by hash from the source,
+  as a consistency check, and the replay is delivered and counted.
+
+Several nodes behind one address can still slip through: one that lags can answer with the logs while
+another names a newest block from a side branch.
+
+The 32 is a fixed number of blocks, not a time. It comes from measured gaps on Ethereum, the
+furthest 23 blocks below the source's own head.
 
 ---
 

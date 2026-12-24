@@ -201,6 +201,7 @@ defmodule Lasso.Observability.TelemetryContractTest do
           [:lasso, :subs, :reorg_repair, :started],
           [:lasso, :subs, :reorg_repair, :completed],
           [:lasso, :subs, :reorg_repair, :stale_head_dropped],
+          [:lasso, :subs, :replay, :unproven],
           [:lasso, :upstream_subscriptions, :orphaned_event],
           [:lasso_web, :dashboard, :cache],
           [:lasso_web, :dashboard, :cluster_rpc],

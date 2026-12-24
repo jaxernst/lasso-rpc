@@ -52,15 +52,41 @@ defmodule Lasso.RPC.LogEvidence.Cache do
 
   @doc "Keeps a verified header."
   @spec put_header(pos_integer(), map(), term()) :: :ok
-  def put_header(chain_id, %{hash: hash} = header, source),
-    do: put({chain_id, :header, hash}, {source, header})
+  def put_header(chain_id, %{hash: hash} = header, source) do
+    note_verifiable(chain_id)
+    put({chain_id, :header, hash}, {source, header})
+  end
 
   @doc "Keeps a verified block; any other evidence is ignored."
   @spec put_block(pos_integer(), term(), term()) :: :ok
-  def put_block(chain_id, {:verified, %{hash: hash} = block}, source),
-    do: put({chain_id, :block, hash}, {source, block})
+  def put_block(chain_id, {:verified, %{hash: hash} = block}, source) do
+    note_verifiable(chain_id)
+    put({chain_id, :block, hash}, {source, block})
+  end
 
   def put_block(_chain_id, _evidence, _source), do: :ok
+
+  @doc "Whether a header of this chain has verified on this node since it started."
+  @spec verifiable?(pos_integer()) :: boolean()
+  def verifiable?(chain_id) do
+    :ets.member(@table, {:verifiable, chain_id})
+  rescue
+    ArgumentError -> false
+  end
+
+  defp note_verifiable(chain_id) do
+    :ets.insert_new(@table, {{:verifiable, chain_id}, true})
+  rescue
+    ArgumentError -> false
+  end
+
+  @doc "Keeps what one read ended with, for others that need the same block now."
+  @spec put_read(pos_integer(), term(), term()) :: :ok
+  def put_read(chain_id, key, ended), do: put({chain_id, :read, key}, ended)
+
+  @doc "What the last read under a key ended with."
+  @spec get_read(pos_integer(), term()) :: {:ok, term()} | :none
+  def get_read(chain_id, key), do: lookup({chain_id, :read, key})
 
   defp lookup(key) do
     case :ets.lookup(@table, key) do
