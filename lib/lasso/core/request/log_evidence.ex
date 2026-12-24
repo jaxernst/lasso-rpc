@@ -1240,9 +1240,8 @@ defmodule Lasso.RPC.LogEvidence do
     route = if names_blocks?(plan, channel), do: channel
 
     outcomes =
-      for {selector, hash} <- LogEvidence.unnamed(plan.selectors, plan.results, rows),
-          hash != nil,
-          do: compare(plan, {selector, hash}, route, until_us)
+      for block <- LogEvidence.unnamed(plan.selectors, plan.results, rows),
+          do: compare(plan, block, route, until_us)
 
     {LogEvidence.answer_named(:matched, outcomes), nil}
   end
@@ -1304,22 +1303,21 @@ defmodule Lasso.RPC.LogEvidence do
   defp instance_operator(instance) do
     case Catalog.get_instance(instance) do
       {:ok, config} ->
-        transport = if Map.get(config, :url), do: :http, else: :ws
-        SiblingLast.operator(%{template_provider_config: config, transport: transport})
+        SiblingLast.operator(%{template_provider_config: config})
 
       _unknown ->
         nil
     end
   end
 
-  # Whether an operator is known and none of the `answered` ones, all of which must be known.
-  defp own?(nil, _channel), do: false
-
+  # Whether a block's evidence is the answering upstream's own: from its instance, its operator,
+  # an instance the catalog no longer holds, or none at all.
   defp own?(instance, channel),
     do:
       instance == channel.instance_id or
         not independent?(instance_operator(instance), [SiblingLast.operator(channel)])
 
+  # Whether an operator is known and none of the `answered` ones, all of which must be known.
   defp independent?(operator, answered),
     do: operator != nil and nil not in answered and operator not in answered
 

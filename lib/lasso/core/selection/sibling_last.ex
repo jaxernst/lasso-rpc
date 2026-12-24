@@ -50,24 +50,42 @@ defmodule Lasso.RPC.Selection.SiblingLast do
 
   @doc "The known vendor whose host serves the channel's URL, or nil."
   @spec vendor_group(map()) :: atom() | nil
-  def vendor_group(channel) do
-    url = url(channel)
+  def vendor_group(channel), do: channel |> url() |> url_vendor()
 
-    if is_binary(url) and byte_size(url) <= 2_048 do
-      host = URI.parse(url).host
-      if is_binary(host), do: known_vendor(String.downcase(host))
-    end
+  defp url_vendor(url) when is_binary(url) and byte_size(url) <= 2_048 do
+    host = URI.parse(url).host
+    if is_binary(host), do: known_vendor(String.downcase(host))
   end
+
+  defp url_vendor(_url), do: nil
+
+  @url_names [:url, :http_url, :ws_url, "url", "http_url", "ws_url"]
 
   @doc """
   A key for who runs an upstream, inferred from a known vendor or else the endpoint's host: its
   last two labels, erring towards "the same". An IP stays whole and a single-label host counts
-  with its port. One company can still appear under unrelated domains. Nil without a URL.
+  with its port. One company can still appear under unrelated domains. The key covers every URL
+  the provider is configured with, whichever transport the channel uses: nil without a URL, and
+  nil when one of them yields no key or two of them yield different keys.
   """
   @spec operator(map()) :: term()
-  def operator(%{} = channel) do
-    case vendor_group(channel) do
-      nil -> channel |> url() |> host_operator()
+  def operator(%{template_provider_config: config}) when is_map(config) do
+    keys =
+      for {_name, url} when url != nil <- Map.take(config, @url_names),
+          uniq: true,
+          do: url_operator(url)
+
+    case keys do
+      [key] -> key
+      _none_or_mixed -> nil
+    end
+  end
+
+  def operator(_channel), do: nil
+
+  defp url_operator(url) do
+    case url_vendor(url) do
+      nil -> host_operator(url)
       vendor -> {:vendor, vendor}
     end
   end

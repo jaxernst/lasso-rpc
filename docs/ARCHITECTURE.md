@@ -702,6 +702,9 @@ and `log_contents` concern the matching logs committed by the checked blocks' re
 `checked_blocks` lists those blocks' hashes and `evidence_basis` says to whom their evidence is
 credited. An upstream's operator is inferred from a known vendor or else its endpoint's host, as
 `SiblingLast.operator/1` reads it, so one company under unrelated domains still counts twice.
+The key covers every URL the provider is configured with, whichever transport carried a read: a
+provider whose HTTP and WebSocket URLs yield different keys, or one of whose URLs yields none, has
+an unknown operator.
 `same_source` means evidence for at least one checked block was credited to the answering
 upstream's operator, or to an upstream whose operator is unknown; a verified answer carries it
 only for a block the caller named by hash, which the hash binds and no other operator confirmed.

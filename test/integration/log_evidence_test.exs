@@ -928,6 +928,45 @@ defmodule Lasso.Integration.LogEvidenceTest do
       assert_dispute(get_logs(chain, %{"address" => @wanted}, meta_path(chain)))
     end
 
+    # `m`'s HTTP URL is its own operator's, but its WebSocket URL is on the answering host.
+    test "never verifies a match on evidence from a provider whose URLs name two operators",
+         %{chain: chain} do
+      add_upstreams(chain, [
+        {"a", expected(), block(), Map.merge(no_headers(), %{host: "127.0.0.1"})},
+        {"m", expected(), block(), %{ws_host: "127.0.0.1"}}
+      ])
+
+      response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
+      assert response["result"] == expected()
+      assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+      assert_verdict({:unverified, :own_evidence}, :same_source)
+    end
+
+    test "never verifies a match answered by a provider whose URLs name two operators",
+         %{chain: chain} do
+      add_upstreams(chain, [
+        {"a", expected(), block(), Map.merge(no_headers(), %{ws_host: "127.0.0.1"})},
+        {"h", expected(), block(), %{host: "127.0.0.1"}}
+      ])
+
+      response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
+      assert response["result"] == expected()
+      assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+      assert_verdict({:unverified, :own_evidence}, :same_source)
+    end
+
+    test "verifies a match from a provider whose URLs name one operator", %{chain: chain} do
+      add_upstreams(chain, [
+        {"a", expected(), block(), Map.merge(no_headers(), %{ws_host: "localhost"})},
+        {"h", expected(), block(), %{host: "127.0.0.1", ws_host: "127.0.0.1"}}
+      ])
+
+      response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
+      assert response["result"] == expected()
+      assert response["lasso_meta"]["log_check"]["completeness"] == "verified"
+      assert_verdict(:matched, :independent)
+    end
+
     test "never verifies an empty answer from an upstream behind on one operator's empty block",
          %{chain: chain} do
       add_upstreams(chain, [{"a", [], :null}, {"b", [], without_wanted()}])
@@ -2852,6 +2891,16 @@ defmodule Lasso.Integration.LogEvidenceTest do
     )
   end
 
+  defp invented(changes, receipts), do: invented(changes, receipts, block())
+
+  defp invented(changes, receipts, base) do
+    header = Map.merge(base["header"], changes)
+    {:ok, encoded, _claim} = LassoCore.LogProof.header(header)
+    header = Map.put(header, "hash", hash_hex(ExKeccak.hash_256(encoded)))
+    {:verified, _block} = Lasso.RPC.LogProof.verify_block(header, receipts)
+    %{"header" => header, "receipts" => receipts}
+  end
+
   # A block at the honest one's height whose receipts hold no log of @wanted.
   defp without_wanted do
     receipts =
@@ -2871,16 +2920,6 @@ defmodule Lasso.Integration.LogEvidenceTest do
       %{"receiptsRoot" => hash_hex(root), "logsBloom" => "0x" <> String.duplicate("ff", 256)},
       receipts
     )
-  end
-
-  defp invented(changes, receipts), do: invented(changes, receipts, block())
-
-  defp invented(changes, receipts, base) do
-    header = Map.merge(base["header"], changes)
-    {:ok, encoded, _claim} = LassoCore.LogProof.header(header)
-    header = Map.put(header, "hash", hash_hex(ExKeccak.hash_256(encoded)))
-    {:verified, _block} = Lasso.RPC.LogProof.verify_block(header, receipts)
-    %{"header" => header, "receipts" => receipts}
   end
 
   # A block at `base`'s height with its receipts and another hash, as on a side branch.
@@ -3009,8 +3048,10 @@ defmodule Lasso.Integration.LogEvidenceTest do
           {_name, _logs, _evidence, _config} = upstream -> upstream
         end
 
-      # Each upstream is its own operator unless its config names a shared host.
+      # Each upstream is its own operator unless its config names a shared host. A `ws_host`
+      # gives it a WebSocket URL on that host and its own port.
       {host, config} = Map.pop(config, :host, "localhost")
+      {ws_host, config} = Map.pop(config, :ws_host)
 
       ref = {__MODULE__, chain, name}
 
@@ -3031,6 +3072,9 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
       on_exit(fn -> Plug.Cowboy.shutdown(ref) end)
 
+      port = :ranch.get_port(ref)
+      config = if ws_host, do: Map.put(config, :ws_url, "ws://#{ws_host}:#{port}"), else: config
+
       assert {:ok, ^name} =
                Providers.add_provider(
                  profile,
@@ -3039,7 +3083,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
                    id: name,
                    name: name,
                    priority: priority,
-                   url: "http://#{host}:#{:ranch.get_port(ref)}"
+                   url: "http://#{host}:#{port}"
                  }),
                  validate: false
                )
