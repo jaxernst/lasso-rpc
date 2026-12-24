@@ -671,17 +671,6 @@ chains:
           limits:
             max_block_range: 98
 
-      - id: "world_quicknode"
-        name: "QuickNode World Chain"
-        priority: 3
-        url: "https://sparkling-autumn-dinghy.worldchain-mainnet.quiknode.pro"
-        request_budget:
-          requests_per_second: 1
-          burst: 1
-        capabilities:
-          limits:
-            max_block_range: 10000
-
       # Recent-blocks fallback within its published request budget.
       - id: "world_blockvectra"
         name: "BlockVectra World Chain"
