@@ -60,13 +60,13 @@ defmodule Lasso.Integration.LogQuorumTest do
   end
 
   test "a lane that differs from its peer is still the answer", %{chain: chain} = context do
-    add_upstreams(chain, [{"a", rows()}, {"b", tl(rows())}])
+    add_upstreams(chain, [{"a", tl(rows())}, {"b", rows()}])
 
-    assert Jason.decode!(get_logs(chain))["result"] == rows()
+    assert Jason.decode!(get_logs(chain))["result"] == tl(rows())
     assert calls() == %{"a" => 1, "b" => 1}
     assert {_, %{verdict: :disputed, reason: :unsettled, disproven: []} = report} = report()
 
-    assert [%{block: @from, kind: {:only, :a}, lane: :unproven, peer: :unproven}] =
+    assert [%{block: @from, kind: {:only, :b}, lane: :unproven, peer: :unproven}] =
              report.differences
 
     assert_released(context)
@@ -157,7 +157,7 @@ defmodule Lasso.Integration.LogQuorumTest do
   test "a proof that runs out of time leaves the block unproven", %{chain: chain} = context do
     block = block()
     slow = Map.put(fixture(block), :evidence_ms, 800)
-    add_upstreams(chain, [{"a", block["logs"], slow}, {"b", [], slow}])
+    add_upstreams(chain, [{"a", [], slow}, {"b", block["logs"], slow}])
 
     get_logs(chain, block_filter())
 
@@ -464,7 +464,9 @@ defmodule Lasso.Integration.LogQuorumTest do
 
     get_logs(chain, %{filter() | "fromBlock" => hex(head - 99), "toBlock" => hex(head)})
 
-    assert {_, %{verdict: :disputed, lane: %{provider: "a"}} = report} = report()
+    assert {_, %{verdict: :unavailable, reason: :unsettled, lane: %{provider: "a"}} = report} =
+             report()
+
     assert [%{block: ^head, kind: {:only, :a}, behind_head: 0}] = report.differences
     assert %{head: 0} = report.lane
     assert %{head: 0} = report.peer

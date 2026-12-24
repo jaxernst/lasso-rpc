@@ -820,7 +820,7 @@ without them. The ordinary response limit and the half-of-in-flight-bytes gate b
 held answer. No peer is sent from a WebSocket lane or while the node's attempts or response
 bytes in flight are over half its limits.
 
-The lane keeps its failover, and a lane that fails over is compared on the provider that
+The lane keeps its failover, except to the provider the peer holds, and a lane that fails over is compared on the provider that
 answered. A peer gets up to 500 ms after the lane's answer, and waits and proofs end 50 ms
 before the request deadline. Equal answers are served. A difference is proven for up to eight
 blocks by `LogEvidence.prove/5`, whose fetches hold at most 8 of the node's 32 evidence slots
@@ -881,7 +881,16 @@ to another hash, or rows that evidence of the named block contradicts), there is
 against both answers, and the request ends in the dispute error with reason
 `third_named_other`. A late or absent third header counts against no one, and the rule adds no
 read. The cost falls where the third operator shares the contradicted side's fork: an honest
-side that would have been served becomes the retryable error.
+lane that would have been served becomes the retryable error. Lasso accepts that cost because
+two providers agreeing prove nothing against a third: in a reorg every lagging provider holds
+the same abandoned block, so a third header naming the peer's block is as likely lag as truth.
+
+At every height where the answers name different blocks or only one has rows, the proof also
+reads each side's own header by number from the provider that answered it, at the same time as
+the evidence and within the proof's fetch slots and deadline. Rows naming a block their own
+provider's header does not name contradict their side. An own header with no block at the
+height is that provider's lag evidence, whatever its tracked head says. These reads add at
+most two fetches per such height.
 
 Lasso infers an operator key from the known vendor or endpoint host. A third witness needs a
 key distinct from both answering keys. One company can appear under unrelated domains.
@@ -914,7 +923,9 @@ gives way to the next, which is asked for all of them again. Where an answer has
 yet of the block that instance names, such as a block in which only the other answer has rows,
 that block's evidence is fetched by hash and the answer's rows are judged against it. An answer
 is served `corroborated` with reason `fork` when that instance's validated header names, at
-every differing height, the block whose evidence the answer's rows matched there. An instance
+every differing height, the block whose evidence the answer's rows matched there. Only the
+lane's answer is served this way: the peer replaces the lane only on evidence from the lane's
+own provider or from receipts, so a third instance naming the peer's block keeps the dispute. An instance
 of a third operator reported this answer's block hash at every disputed height. Lasso served
 the whole answer. Range completeness and canonicality remain unverified. Each differing height
 is resolved on its own: where that instance names a block both answers' rows matched, they
@@ -922,6 +933,11 @@ differ in what the proof does not authenticate, and the dispute stays. A contrad
 anywhere, a height the proof's cap or deadline left unchecked, a header naming a third block,
 heights split between the sides, no header in time, or no instance of another known operator
 keeps the dispute, and the error keeps `sources_disagree`.
+
+When a proof ends late or settles nothing and every difference is a block in which only the
+lane's answer has rows, the lane's answer holds everything the peer's does. It is served marked
+`not_compared` with reason `proof_late` or `unsettled`: the check did not finish. Rows the peer
+holds and the lane lacks keep the dispute.
 
 A range that only one provider accepts can't be compared. Lasso serves it and marks it as not
 compared; ask for a smaller range to have it checked.
@@ -931,12 +947,13 @@ operators agreed), `settled` (reason `header_unread`: proof matched the served a
 differing block, with evidence at each from a route with a third operator key, and the other
 side's own header was not read in time; without a reason, every difference was unread and the
 proof matched both answers at each), `corroborated` (reason `fork`: an instance of a third
-operator named the served answer's block at every differing height), `other_disproven`
+operator named the lane's block at every differing height), `other_disproven`
 (evidence contradicted at least one block in the other answer; Lasso served the remaining
 answer, and completeness of the range is unverified) or `not_compared` with a `reason`, which
 is `behind`, with `not_compared_from`, when the served answer's tail went uncompared because
 one provider lagged, `beyond_receipts` when every difference was in rows the receipts cannot
-judge, and `operator_unknown` when the lane's operator is unknown; `peer` names the peer's provider, and `differing_blocks` counts the blocks
+judge, `proof_late` or `unsettled` when the check did not finish and every difference was a
+block only the lane holds rows in, and `operator_unknown` when the lane's operator is unknown; `peer` names the peer's provider, and `differing_blocks` counts the blocks
 that differed and `proven_blocks` those where the proof reached a finding for either side, not
 only for the served one. Each such request also emits one `[:lasso, :rpc, :log_quorum,
 :outcome]` event with the chain, the `status` as `outcome` and the `reason`, which

@@ -2558,7 +2558,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
       calls = calls()
       assert calls[{"b", "eth_getBlockByNumber"}] == 1
       assert calls[{"c", "eth_getBlockByNumber"}] == 1
-      refute Map.has_key?(calls, {"a", "eth_getBlockByNumber"})
+      assert calls[{"a", "eth_getBlockByNumber"}] == 1
     end
 
     test "an honest side without rows stays unproven when no header comes in time", %{
@@ -2596,13 +2596,15 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
       on_exit(fn -> :telemetry.detach(handler) end)
 
-      # The first block's evidence is cached; the second's is still out at the deadline.
+      # The first block's evidence is cached; the second's is still out at the deadline. Own
+      # headers are read at the start, beside the evidence, so the cached block still convicts.
       both = [{other_number(), {:only, :lane}}, {number(), {:only, :lane}}]
       lane = other_block()["logs"] ++ all_logs()
 
-      assert {%{peer: [:unproven, :unproven]}, ms} = prove(chain, both, 150, lane)
+      assert {%{peer: [:unproven, :contradicted]}, ms} = prove(chain, both, 150, lane)
       # Each wait rounds down to whole milliseconds, so it can end just before the deadline.
       assert ms >= 140
+      flush_reads()
       refute_receive {:read, "eth_getBlockByNumber"}, 150
     end
 
@@ -2685,7 +2687,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
       assert {%{lane: [:matched], peer: [:unproven]}, _ms} =
                prove(chain, [{number(), {:only, :lane}}])
 
-      refute Map.has_key?(calls(), {"a", "eth_getBlockByNumber"})
+      assert calls()[{"a", "eth_getBlockByNumber"}] == 1
     end
 
     test "a side whose own header names the block it left out is contradicted", %{chain: chain} do
@@ -3138,5 +3140,13 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     assert response.status == 200
     Jason.decode!(response.body)
+  end
+
+  defp flush_reads do
+    receive do
+      {:read, _method} -> flush_reads()
+    after
+      0 -> :ok
+    end
   end
 end

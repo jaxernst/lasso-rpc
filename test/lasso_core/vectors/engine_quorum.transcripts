@@ -54,6 +54,12 @@
   {20,{result,2,{ok,b,#{log_check => {matched,[{100,<<"0xaa">>,1700000100,1,<<"d1">>},{150,<<"0xbb">>,1700000150,2,<<"d9">>}]}, operator => <<"op-b">>}}},[{dispatch,3,evidence,none,{log_proof,[{150,content}]},300020},{timer,300020}]},
   {300020,timeout,[{cancel,3,winner},{finish,#{v => 1, ending => log_disputed, reply => {local,log_disputed}, sends => 2, log_quorum => {disputed,proof_late}}}]},
   {300100,{result,3,{log_proof,#{lane => [matched], peer => [contradicted]}}},[]}]}.
+%% A late proof takes no answer away: a lane holding every row of the peer's is served, marked.
+{quorum_proof_late_lane_holding_every_row_is_served, #{max_sends => 2, hedge_after_us => none, settle => {log_quorum, #{wait_us => 200000, proof_us => 300000, prove_max => 8, on_dispute => error, observe => false}}}, 1000000,
+ [{0,{start,#{log_range => {100,199}},#{},#{}},[{dispatch,1,primary,next,request,1000000},{dispatch,2,quorum,peer,request,1000000}]},
+  {10,{result,1,{ok,a,#{log_check => {matched,[{100,<<"0xaa">>,1700000100,1,<<"d1">>},{150,<<"0xbb">>,1700000150,2,<<"d2">>}]}, operator => <<"op-a">>}}},[{timer,200010}]},
+  {20,{result,2,{ok,b,#{log_check => {matched,[{100,<<"0xaa">>,1700000100,1,<<"d1">>}]}, operator => <<"op-b">>}}},[{dispatch,3,evidence,none,{log_proof,[{150,{only,a}}]},300020},{timer,300020}]},
+  {300020,timeout,[{cancel,3,winner},{finish,#{v => 1, ending => winner, reply => {attempt,1}, sends => 2, log_quorum => {unavailable,proof_late}}}]}]}.
 {quorum_unread_proof_matches_both, #{max_sends => 2, hedge_after_us => none, settle => {log_quorum, #{wait_us => 200000, proof_us => 300000, prove_max => 8, on_dispute => error, observe => false}}}, 1000000,
  [{0,{start,#{log_range => {100,199}},#{},#{}},[{dispatch,1,primary,next,request,1000000},{dispatch,2,quorum,peer,request,1000000}]},
   {10,{result,1,{ok,a,#{log_check => {matched,[{100,<<"0xaa">>,1700000100,1,<<"d1">>},{150,<<"0xbb">>,1700000150,2,<<"d2">>}]}, operator => <<"op-a">>}}},[{timer,200010}]},
@@ -97,6 +103,12 @@
  [{0,{start,#{log_range => {100,199}},#{},#{}},[{dispatch,1,primary,next,request,1000000},{dispatch,2,quorum,peer,request,1000000}]},
   {5,{result,1,{failure,a,network_error,fallback,#{}}},[{dispatch,3,retry,{next,{fallback,[]}},request,1000000}]},
   {10,{result,2,{ok,b,#{log_check => {matched,[{100,<<"0xaa">>,1700000100,1,<<"d1">>},{150,<<"0xbb">>,1700000150,2,<<"d2">>}]}, operator => <<"op-b">>}}},[]},
+  {20,{result,3,{ok,c,#{log_check => {matched,[{100,<<"0xaa">>,1700000100,1,<<"d1">>},{150,<<"0xbb">>,1700000150,2,<<"d2">>}]}, operator => <<"op-c">>}}},[{finish,#{v => 1, ending => winner, reply => {attempt,3}, sends => 3, log_quorum => agreed}}]}]}.
+%% A peer that finishes while the lane is open is held: the lane still fails over, and its retry is compared.
+{quorum_peer_held_while_lane_fails_over, #{max_sends => 2, hedge_after_us => none, settle => {log_quorum, #{wait_us => 200000, proof_us => 300000, prove_max => 8, on_dispute => error, observe => false}}}, 1000000,
+ [{0,{start,#{log_range => {100,199}},#{},#{}},[{dispatch,1,primary,next,request,1000000},{dispatch,2,quorum,peer,request,1000000}]},
+  {5,{result,2,{ok,b,#{log_check => {matched,[{100,<<"0xaa">>,1700000100,1,<<"d1">>},{150,<<"0xbb">>,1700000150,2,<<"d2">>}]}, operator => <<"op-b">>}}},[]},
+  {10,{result,1,{failure,a,network_error,fallback,#{}}},[{dispatch,3,retry,{next,{fallback,[]}},request,1000000}]},
   {20,{result,3,{ok,c,#{log_check => {matched,[{100,<<"0xaa">>,1700000100,1,<<"d1">>},{150,<<"0xbb">>,1700000150,2,<<"d2">>}]}, operator => <<"op-c">>}}},[{finish,#{v => 1, ending => winner, reply => {attempt,3}, sends => 3, log_quorum => agreed}}]}]}.
 {quorum_lane_retry_same_operator, #{max_sends => 2, hedge_after_us => none, settle => {log_quorum, #{wait_us => 200000, proof_us => 300000, prove_max => 8, on_dispute => error, observe => false}}}, 1000000,
  [{0,{start,#{log_range => {100,199}},#{},#{}},[{dispatch,1,primary,next,request,1000000},{dispatch,2,quorum,peer,request,1000000}]},
@@ -333,11 +345,11 @@
   {10,{result,1,{ok,a,#{log_check => {matched,[{100,<<"0xaa">>,1700000100,1,<<"d1">>},{150,<<"0xbb">>,1700000150,2,<<"d2">>},{190,<<"0xcc">>,1700000190,1,<<"d3">>}]}, operator => <<"op-a">>}}},[{timer,200010}]},
   {20,{result,2,{ok,b,#{log_check => {matched,[{100,<<"0xaa">>,1700000100,1,<<"d1">>},{150,<<"0xbb">>,1700000150,2,<<"d2">>}]}, operator => <<"op-b">>, head => 180}}},[{dispatch,3,evidence,none,{log_proof,[{190,{only,a}}]},300020},{timer,300020}]},
   {30,{result,3,{log_proof,#{lane => [contradicted], peer => [unproven]}}},[{finish,#{v => 1, ending => log_disputed, reply => {local,log_disputed}, sends => 2, log_quorum => {disputed,unsettled}}}]}]}.
-{quorum_short_side_reached_the_block_stays_disputed, #{max_sends => 2, hedge_after_us => none, settle => {log_quorum, #{wait_us => 200000, proof_us => 300000, prove_max => 8, on_dispute => error, observe => false}}}, 1000000,
+{quorum_short_side_reached_the_block_serves_the_lane_uncompared, #{max_sends => 2, hedge_after_us => none, settle => {log_quorum, #{wait_us => 200000, proof_us => 300000, prove_max => 8, on_dispute => error, observe => false}}}, 1000000,
  [{0,{start,#{log_range => {100,199}},#{},#{}},[{dispatch,1,primary,next,request,1000000},{dispatch,2,quorum,peer,request,1000000}]},
   {10,{result,1,{ok,a,#{log_check => {matched,[{100,<<"0xaa">>,1700000100,1,<<"d1">>},{150,<<"0xbb">>,1700000150,2,<<"d2">>},{190,<<"0xcc">>,1700000190,1,<<"d3">>}]}, operator => <<"op-a">>}}},[{timer,200010}]},
   {20,{result,2,{ok,b,#{log_check => {matched,[{100,<<"0xaa">>,1700000100,1,<<"d1">>},{150,<<"0xbb">>,1700000150,2,<<"d2">>}]}, operator => <<"op-b">>, head => 300}}},[{dispatch,3,evidence,none,{log_proof,[{190,{only,a}}]},300020},{timer,300020}]},
-  {30,{result,3,{log_proof,#{lane => [unproven], peer => [unproven]}}},[{finish,#{v => 1, ending => log_disputed, reply => {local,log_disputed}, sends => 2, log_quorum => {disputed,unsettled}}}]}]}.
+  {30,{result,3,{log_proof,#{lane => [unproven], peer => [unproven]}}},[{finish,#{v => 1, ending => winner, reply => {attempt,1}, sends => 2, log_quorum => {unavailable,unsettled}}}]}]}.
 {quorum_short_side_reached_the_block_proven_wrong, #{max_sends => 2, hedge_after_us => none, settle => {log_quorum, #{wait_us => 200000, proof_us => 300000, prove_max => 8, on_dispute => error, observe => false}}}, 1000000,
  [{0,{start,#{log_range => {100,199}},#{},#{}},[{dispatch,1,primary,next,request,1000000},{dispatch,2,quorum,peer,request,1000000}]},
   {10,{result,1,{ok,a,#{log_check => {matched,[{100,<<"0xaa">>,1700000100,1,<<"d1">>},{150,<<"0xbb">>,1700000150,2,<<"d2">>},{190,<<"0xcc">>,1700000190,1,<<"d3">>}]}, operator => <<"op-a">>}}},[{timer,200010}]},
@@ -385,12 +397,13 @@
   {10,{result,1,{ok,a,#{log_check => {matched,[{100,<<"0xaa">>,1700000100,1,<<"d1">>},{150,<<"0xbb">>,1700000150,2,<<"d2">>}]}, operator => <<"op-a">>, head => 160}}},[{timer,200010}]},
   {20,{result,2,{ok,b,#{log_check => {matched,[{100,<<"0xaa">>,1700000100,1,<<"d1">>},{150,<<"0xbb">>,1700000150,2,<<"d2">>},{170,<<"0xdd">>,1700000170,1,<<"d5">>},{190,<<"0xcc">>,1700000190,1,<<"d3">>}]}, operator => <<"op-b">>, head => 300}}},[{dispatch,3,evidence,none,{log_proof,[{170,{only,b}},{190,{only,b}}]},300020},{timer,300020}]},
   {30,{result,3,{log_proof,#{lane => [unproven,unproven], peer => [contradicted,unproven]}}},[{finish,#{v => 1, ending => winner, reply => {attempt,1}, sends => 2, log_quorum => {unavailable,{behind,170}}}}]}]}.
-%% A header read showing the short side reached the block rules lag out, whatever its head says.
+%% A header read showing the short side reached the block rules lag out, whatever its head says. A
+%% lane holding every row the peer has is then served with the comparison unavailable.
 {quorum_reached_header_overrides_lower_head, #{max_sends => 2, hedge_after_us => none, settle => {log_quorum, #{wait_us => 200000, proof_us => 300000, prove_max => 8, on_dispute => error, observe => false}}}, 1000000,
  [{0,{start,#{log_range => {100,199}},#{},#{}},[{dispatch,1,primary,next,request,1000000},{dispatch,2,quorum,peer,request,1000000}]},
   {10,{result,1,{ok,a,#{log_check => {matched,[{100,<<"0xaa">>,1700000100,1,<<"d1">>},{150,<<"0xbb">>,1700000150,2,<<"d2">>},{170,<<"0xdd">>,1700000170,1,<<"d5">>},{190,<<"0xcc">>,1700000190,1,<<"d3">>}]}, operator => <<"op-a">>, head => 300}}},[{timer,200010}]},
   {20,{result,2,{ok,b,#{log_check => {matched,[{100,<<"0xaa">>,1700000100,1,<<"d1">>},{150,<<"0xbb">>,1700000150,2,<<"d2">>}]}, operator => <<"op-b">>, head => 160}}},[{dispatch,3,evidence,none,{log_proof,[{170,{only,a}},{190,{only,a}}]},300020},{timer,300020}]},
-  {30,{result,3,{log_proof,#{lane => [matched,unproven], peer => [unproven,unproven], facts => #{reached => #{lane => [], peer => [170]}}}}},[{finish,#{v => 1, ending => log_disputed, reply => {local,log_disputed}, sends => 2, log_quorum => {disputed,unsettled}}}]}]}.
+  {30,{result,3,{log_proof,#{lane => [matched,unproven], peer => [unproven,unproven], facts => #{reached => #{lane => [], peer => [170]}}}}},[{finish,#{v => 1, ending => winner, reply => {attempt,1}, sends => 2, log_quorum => {unavailable,unsettled}}}]}]}.
 {quorum_reached_header_overrides_lower_head_of_lane, #{max_sends => 2, hedge_after_us => none, settle => {log_quorum, #{wait_us => 200000, proof_us => 300000, prove_max => 8, on_dispute => error, observe => false}}}, 1000000,
  [{0,{start,#{log_range => {100,199}},#{},#{}},[{dispatch,1,primary,next,request,1000000},{dispatch,2,quorum,peer,request,1000000}]},
   {10,{result,1,{ok,a,#{log_check => {matched,[{100,<<"0xaa">>,1700000100,1,<<"d1">>},{150,<<"0xbb">>,1700000150,2,<<"d2">>}]}, operator => <<"op-a">>, head => 160}}},[{timer,200010}]},
@@ -440,12 +453,12 @@
   {10,{result,1,{ok,a,#{log_check => {matched,[{100,<<"0xaa">>,1700000100,1,<<"d1">>},{150,<<"0xbb">>,1700000150,2,<<"d2">>}]}, operator => <<"op-a">>}}},[{timer,200010}]},
   {20,{result,2,{ok,b,#{log_check => {matched,[{100,<<"0xaa">>,1700000100,1,<<"d1">>},{150,<<"0xcc">>,1700000150,2,<<"d9">>}]}, operator => <<"op-b">>}}},[{dispatch,3,evidence,none,{log_proof,[{150,fork}]},300020},{timer,300020}]},
   {30,{result,3,{log_proof,#{lane => [unproven], peer => [unproven], facts => #{forked => #{lane => [], peer => [150]}, bound => #{lane => [150], peer => []}, corroborated => #{lane => [150], peer => []}}}}},[{finish,#{v => 1, ending => winner, reply => {attempt,1}, sends => 2, log_quorum => {corroborated,fork}}}]}]}.
-%% The same for the peer.
-{quorum_third_instance_corroborates_forked_peer, #{max_sends => 2, hedge_after_us => none, settle => {log_quorum, #{wait_us => 200000, proof_us => 300000, prove_max => 8, on_dispute => error, observe => false}}}, 1000000,
+%% A third instance backing the peer leaves the dispute: being outvoted is no proof against the lane.
+{quorum_third_instance_backing_the_peer_stays_disputed, #{max_sends => 2, hedge_after_us => none, settle => {log_quorum, #{wait_us => 200000, proof_us => 300000, prove_max => 8, on_dispute => error, observe => false}}}, 1000000,
  [{0,{start,#{log_range => {100,199}},#{},#{}},[{dispatch,1,primary,next,request,1000000},{dispatch,2,quorum,peer,request,1000000}]},
   {10,{result,1,{ok,a,#{log_check => {matched,[{100,<<"0xaa">>,1700000100,1,<<"d1">>},{150,<<"0xbb">>,1700000150,2,<<"d2">>}]}, operator => <<"op-a">>}}},[{timer,200010}]},
   {20,{result,2,{ok,b,#{log_check => {matched,[{100,<<"0xaa">>,1700000100,1,<<"d1">>},{150,<<"0xcc">>,1700000150,2,<<"d9">>}]}, operator => <<"op-b">>}}},[{dispatch,3,evidence,none,{log_proof,[{150,fork}]},300020},{timer,300020}]},
-  {30,{result,3,{log_proof,#{lane => [unproven], peer => [unproven], facts => #{forked => #{lane => [150], peer => []}, bound => #{lane => [], peer => [150]}, corroborated => #{lane => [], peer => [150]}}}}},[{finish,#{v => 1, ending => winner, reply => {attempt,2}, sends => 2, log_quorum => {corroborated,fork}}}]}]}.
+  {30,{result,3,{log_proof,#{lane => [unproven], peer => [unproven], facts => #{forked => #{lane => [150], peer => []}, bound => #{lane => [], peer => [150]}, corroborated => #{lane => [], peer => [150]}}}}},[{finish,#{v => 1, ending => log_disputed, reply => {local,log_disputed}, sends => 2, log_quorum => {disputed,unsettled}}}]}]}.
 %% Sides on the same block corroborate nothing: a header naming that block can't tell their rows apart.
 {quorum_corroborated_facts_without_fork_stay_disputed, #{max_sends => 2, hedge_after_us => none, settle => {log_quorum, #{wait_us => 200000, proof_us => 300000, prove_max => 8, on_dispute => error, observe => false}}}, 1000000,
  [{0,{start,#{log_range => {100,199}},#{},#{}},[{dispatch,1,primary,next,request,1000000},{dispatch,2,quorum,peer,request,1000000}]},

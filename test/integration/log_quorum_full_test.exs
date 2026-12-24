@@ -89,11 +89,25 @@ defmodule Lasso.Integration.LogQuorumFullTest do
 
     test "that differ with nothing to prove it end in a retryable error",
          %{chain: chain} = context do
-      add_upstreams(chain, [{"a", rows()}, {"b", tl(rows())}])
+      add_upstreams(chain, [{"a", tl(rows())}, {"b", rows()}])
 
       assert %{"error" => error} = meta(chain)
       assert %{"code" => -32_000, "data" => %{"reason" => "sources_disagree"}} = error
       assert calls() == %{"a" => 1, "b" => 1}
+      assert_released(context)
+    end
+
+    test "serve the lane's answer as not compared when it holds every row of the peer's and nothing proves either",
+         %{chain: chain} = context do
+      add_upstreams(chain, [{"a", rows()}, {"b", tl(rows())}])
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain)
+      assert result == rows()
+      assert meta["selected_provider"]["id"] == "a"
+
+      assert %{"status" => "not_compared", "reason" => "unsettled"} =
+               meta["log_check"]["comparison"]
+
       assert_released(context)
     end
   end
@@ -205,7 +219,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     test "that runs out of time ends in a retryable error", %{chain: chain} = context do
       block = block()
       slow = Map.put(fixture(block), :evidence_ms, 800)
-      add_upstreams(chain, [{"a", block["logs"], slow}, {"b", [], slow}])
+      add_upstreams(chain, [{"a", [], slow}, {"b", block["logs"], slow}])
 
       {elapsed_us, reply} = :timer.tc(fn -> meta(chain, block_filter()) end)
       assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} = reply
@@ -213,7 +227,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
 
       # Evidence reads still out at the deadline finish for the cache.
       Process.sleep(1_500)
-      assert_released(context)
+      assert_released(context, :any)
     end
   end
 
@@ -227,7 +241,8 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     add_upstreams(chain, [{"a", block["logs"], fixture(block)}, {"b", [], fixture(block)}])
 
     {elapsed_us, reply} = :timer.tc(fn -> meta(chain, block_filter()) end)
-    assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} = reply
+    assert %{"lasso_meta" => %{"log_check" => %{"comparison" => comparison}}} = reply
+    assert %{"status" => "not_compared"} = comparison
     assert elapsed_us > 400_000
 
     one = %{"fromBlock" => hex(block_number()), "toBlock" => hex(block_number())}
@@ -279,7 +294,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert_released(context)
     end
 
-    test "serve the peer when a third instance names its block, corroborated",
+    test "stay disputed when a third instance names the peer's block",
          %{chain: chain, canonical: canonical, side: side} = context do
       add_upstreams(chain, [
         {"a", rows_of(side), fixture(side)},
@@ -287,12 +302,8 @@ defmodule Lasso.Integration.LogQuorumFullTest do
         {"c", rows_of(canonical), fixture(canonical)}
       ])
 
-      assert %{"result" => result, "lasso_meta" => meta} = meta(chain, block_filter())
-      assert result == rows_of(canonical)
-      assert meta["selected_provider"]["id"] == "b"
-
-      assert %{"status" => "corroborated", "reason" => "fork"} =
-               meta["log_check"]["comparison"]
+      assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} =
+               meta(chain, block_filter())
 
       assert_released(context)
     end
@@ -480,6 +491,180 @@ defmodule Lasso.Integration.LogQuorumFullTest do
   # block's logs, cannot be judged by the block's receipts, so the side with it never loses on it
   # and never wins on it: when it is the only difference, the lane is served as with the check
   # off.
+  # Each side's own header is read at the heights where the sides differ. Rows that their own
+  # provider's header does not name disprove that side, and a third instance may back only the
+  # lane: agreement between the peer and a third instance is no proof, since in a reorg every
+  # lagging provider holds the same abandoned block. The lane's rows here are canonical over
+  # [below, top] unless a case says otherwise; "stale" rows are of an abandoned branch.
+  describe "a side read against its own header" do
+    setup do
+      top = block()
+      below = at(top, block_number() - 1)
+      top_side = moved(top, %{"extraData" => "0x01"})
+      below_side = moved(below, %{"extraData" => "0x01"})
+
+      %{
+        honest: rows_of(below) ++ rows_of(top),
+        below_rows: rows_of(below),
+        low: fixture(blocks([below])),
+        stale: rows_of(below_side) ++ rows_of(top_side),
+        top_stale: rows_of(below) ++ rows_of(top_side),
+        canon: fixture(blocks([below, top])),
+        orphan: fixture(blocks([below_side, top_side])),
+        top_orphan: fixture(blocks([below, top_side])),
+        none: fixture(blocks([]))
+      }
+    end
+
+    # The abandoned rows are on the peer, then on the lane, with a third instance on the abandoned
+    # branch: as the peer's or lane's own block, as rows its provider's header disowns, or at the
+    # top block only. The one case served is a lane whose own provider and the third instance
+    # both still hold the abandoned branch, which is the lane's answer, as with the check off.
+    for {name, upstreams, expected} <- [
+          {"on the peer and the third instance",
+           [{"a", :honest, :canon}, {"b", :stale, :orphan}, {"c", :stale, :orphan}], :disputed},
+          {"on the lane and the third instance",
+           [{"a", :stale, :orphan}, {"b", :honest, :canon}, {"c", :stale, :orphan}],
+           {:stale, "corroborated"}},
+          {"in peer rows its own header disowns",
+           [{"a", :honest, :canon}, {"b", :stale, :canon}, {"c", :stale, :orphan}], :disputed},
+          {"in lane rows its own header disowns",
+           [{"a", :stale, :canon}, {"b", :honest, :canon}, {"c", :stale, :orphan}], :disputed},
+          {"at the top of peer rows its own header disowns",
+           [{"a", :honest, :canon}, {"b", :top_stale, :canon}, {"c", :top_stale, :top_orphan}],
+           :disputed},
+          {"at the top of lane rows its own header disowns",
+           [{"a", :top_stale, :canon}, {"b", :honest, :canon}, {"c", :top_stale, :top_orphan}],
+           :disputed}
+        ] do
+      test "an abandoned block after a reorg is never served as settled, #{name}",
+           %{chain: chain} = context do
+        add_upstreams(
+          chain,
+          for(
+            {id, rows, headers} <- unquote(Macro.escape(upstreams)),
+            do: {id, context[rows], context[headers]}
+          )
+        )
+
+        reply = meta(chain, block_filter())
+        comparison = get_in(reply, ["lasso_meta", "log_check", "comparison"]) || %{}
+        refute comparison["status"] in ["settled", "compared", "other_disproven"]
+
+        case unquote(Macro.escape(expected)) do
+          :disputed ->
+            assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} = reply
+
+          {rows, status} ->
+            assert reply["result"] == context[rows]
+            assert reply["lasso_meta"]["selected_provider"]["id"] == "a"
+            assert comparison["status"] == status
+        end
+
+        assert_released(context, :any)
+      end
+    end
+
+    for {name, upstreams, expected} <- [
+          {"a peer its own header disowns serves the lane when the third instance names nothing",
+           [{"a", :honest, :canon}, {"b", :stale, :canon}, {"c", :stale, :none}],
+           {"other_disproven", nil}},
+          {"a peer its own header disowns serves the lane without a third operator",
+           [{"a", :honest, :canon}, {"b", :stale, :canon}], {"other_disproven", nil}},
+          {"a peer its own header disowns serves the lane a third instance names",
+           [{"a", :honest, :canon}, {"b", :stale, :canon}, {"c", :honest, :canon}],
+           {"other_disproven", nil}},
+          {"sides that agree are served whatever a third instance names",
+           [{"a", :honest, :canon}, {"b", :honest, :canon}, {"c", :stale, :orphan}],
+           {"compared", nil}}
+        ] do
+      test name, %{chain: chain} = context do
+        add_upstreams(
+          chain,
+          for(
+            {id, rows, headers} <- unquote(Macro.escape(upstreams)),
+            do: {id, context[rows], context[headers]}
+          )
+        )
+
+        reply = meta(chain, block_filter())
+        refute reply["result"] == context.stale
+        refute reply["result"] == context.top_stale
+
+        case unquote(Macro.escape(expected)) do
+          :disputed ->
+            assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} = reply
+
+          {status, reason} ->
+            assert %{"result" => result, "lasso_meta" => meta} = reply
+            assert result == context.honest
+            assert meta["selected_provider"]["id"] == "a"
+            assert %{"status" => ^status} = comparison = meta["log_check"]["comparison"]
+            assert comparison["reason"] == reason
+        end
+
+        assert_released(context, :any)
+      end
+    end
+
+    test "a peer whose own header lacks the lane's top block is behind, whatever the heads say",
+         %{chain: chain} = context do
+      quiet = &Map.put(&1, :background_observations, false)
+      low = quiet.(context.low)
+
+      add_upstreams(chain, [
+        {"a", context.honest, quiet.(context.canon)},
+        {"b", context.below_rows, low},
+        {"c", context.below_rows, low}
+      ])
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain, block_filter())
+      assert result == context.honest
+
+      assert %{"status" => "not_compared", "reason" => "behind"} =
+               meta["log_check"]["comparison"]
+
+      assert_released(context, :any)
+    end
+
+    test "a lane holding every row of a peer that reached its blocks is served when the third evidence is late",
+         %{chain: chain} = context do
+      quiet = &Map.put(&1, :background_observations, false)
+
+      add_upstreams(chain, [
+        {"a", context.honest, quiet.(context.canon)},
+        {"b", context.below_rows, quiet.(context.canon)},
+        {"c", context.honest, Map.put(quiet.(context.canon), :evidence_ms, 2_000)}
+      ])
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain, block_filter())
+      assert result == context.honest
+
+      assert %{"status" => "not_compared", "reason" => "unsettled"} =
+               meta["log_check"]["comparison"]
+
+      Process.sleep(2_500)
+      assert_released(context, :any)
+    end
+
+    test "a peer holding rows the lane lacks stays an error when the third evidence is late",
+         %{chain: chain} = context do
+      quiet = &Map.put(&1, :background_observations, false)
+
+      add_upstreams(chain, [
+        {"a", context.below_rows, quiet.(context.canon)},
+        {"b", context.honest, quiet.(context.canon)},
+        {"c", context.honest, Map.put(quiet.(context.canon), :evidence_ms, 2_000)}
+      ])
+
+      assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} =
+               meta(chain, block_filter())
+
+      Process.sleep(2_500)
+      assert_released(context, :any)
+    end
+  end
+
   describe "a side with rows past the block's receipts" do
     for {name, complete, late, third?} <- [
           {"the lane, against the peer and a third", "a", nil, true},
@@ -758,14 +943,19 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert_released(context)
     end
 
-    test "is an error when the short side's head has reached the missing tail",
+    test "is not behind when the short side's head has reached the missing tail",
          %{chain: chain} = context do
       quiet = %{background_observations: false}
       short = rows([@from, @from + 4])
       add_upstreams(chain, [{"a", rows(), quiet}, {"b", short, quiet}])
       put_heights(chain, [{"a", @to + 5}, {"b", @to + 5}])
 
-      assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} = meta(chain)
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain)
+      assert result == rows()
+
+      assert %{"status" => "not_compared", "reason" => "unsettled"} =
+               meta["log_check"]["comparison"]
+
       assert calls() == %{"a" => 1, "b" => 1}
       assert_released(context)
     end
@@ -806,14 +996,19 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert_released(context)
     end
 
-    test "is an error when the short side's lower head is stale", %{chain: chain} = context do
+    test "is not behind when the short side's lower head is stale", %{chain: chain} = context do
       quiet = %{background_observations: false}
       short = rows([@from, @from + 4])
       add_upstreams(chain, [{"a", rows(), quiet}, {"b", short, quiet}])
       put_heights(chain, [{"a", @to + 5}])
       put_stale_height(chain, "b", @to - 1)
 
-      assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} = meta(chain)
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain)
+      assert result == rows()
+
+      assert %{"status" => "not_compared", "reason" => "unsettled"} =
+               meta["log_check"]["comparison"]
+
       assert calls() == %{"a" => 1, "b" => 1}
       assert_released(context)
     end
@@ -1118,7 +1313,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     max = Application.get_env(:lasso, :log_quorum_max_bytes)
     on_exit(fn -> restore(:log_quorum_max_bytes, max) end)
     Application.put_env(:lasso, :log_quorum_max_bytes, 64)
-    add_upstreams(chain, [{"a", rows()}, {"b", tl(rows())}])
+    add_upstreams(chain, [{"a", tl(rows())}, {"b", rows()}])
 
     assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} = meta(chain)
     assert calls() == %{"a" => 1, "b" => 1}

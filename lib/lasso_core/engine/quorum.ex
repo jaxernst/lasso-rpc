@@ -21,7 +21,10 @@ defmodule LassoCore.Engine.Quorum do
   answer is served at once as `{:unavailable, :operator_unknown}` without waiting for one.
   An `:unread` block is no disagreement, since the digest cannot tell whether its rows differ:
   when the proof is late or inconclusive and every difference is `:unread`, the answer is
-  served with the comparison unavailable. An answer proven wrong is never served outside
+  served with the comparison unavailable. When the proof is late or inconclusive and every
+  difference is a block only the lane holds rows in, the lane's answer holds everything the
+  peer's does and is served as `{:unavailable, :proof_late}` or `{:unavailable, :unsettled}`.
+  An answer proven wrong is never served outside
   observation, so two contradicted answers end in an error. Whether an unresolved disagreement
   returns an error or serves the lane's answer marked is `on_dispute`: `:error` or
   `:serve_marked`. With `observe: true` the lane's own reply is always served and the verdict
@@ -36,12 +39,19 @@ defmodule LassoCore.Engine.Quorum do
   differing block by evidence an instance of a third operator supplied and found nothing for
   the other side, whose own header read did not arrive in time; `{:corroborated, :fork}` when
   the sides name different blocks and one instance of a third operator, by its header by
-  number, named the served side's block, and not the other side's, at every differing height,
-  its rows matching evidence of that block at each, which is agreement, not proof;
+  number, named the lane's block, and not the peer's, at every differing height, the lane's rows
+  matching evidence of that block at each, which is agreement, not proof;
   `:other_disproven`, or `{:other_disproven, from}` when the shorter side's tail from `from`
   went uncompared, when the proof contradicted only the other side; `{:disputed,
   :both_disproven | :unsettled | :proof_late | :third_named_other}`; `{:unavailable, reason}`;
   and `:none` when there is no answer to settle.
+
+  Only the lane may be served on a third instance's word. A third instance naming the peer's
+  block is no proof against the lane, since in a reorg every lagging provider holds the same
+  abandoned block; the peer is served over the lane only on evidence from the lane's own
+  provider or from receipts. Each side's own header is read at every height where the sides
+  name different blocks or only one has rows, and rows naming a block their own provider's
+  header does not name contradict their side.
 
   A contradicted answer is ruled out before lag is considered: two contradicted answers end in an
   error, and one is never served outside observation, whichever side is short. The side left is
@@ -448,9 +458,6 @@ defmodule LassoCore.Engine.Quorum do
       whole and corroborated?(quorum, :a) ->
         own(quorum, :winner, {:corroborated, :fork})
 
-      whole and corroborated?(quorum, :b) ->
-        served_peer(quorum, {:corroborated, :fork})
-
       true ->
         dispute(quorum, blocks, :unsettled)
     end
@@ -583,12 +590,20 @@ defmodule LassoCore.Engine.Quorum do
 
   defp unread?(blocks), do: :lists.all(fn {_number, kind} -> kind == :unread end, blocks)
 
-  # Unread blocks are no disagreement: the digest could not tell whether their rows differ.
+  # Unread blocks are no disagreement: the digest could not tell whether their rows differ. A
+  # check that did not finish takes no answer away: when every difference is a block only the
+  # lane holds rows in, the lane's answer holds everything the peer's does and is served with the
+  # comparison unavailable.
   defp dispute(quorum, blocks, reason) do
-    if unread?(blocks),
-      do: own(quorum, :winner, {:unavailable, :unread}),
-      else: unsettled(quorum, reason)
+    cond do
+      unread?(blocks) -> own(quorum, :winner, {:unavailable, :unread})
+      lane_holds_all?(blocks) -> own(quorum, :winner, {:unavailable, reason})
+      true -> unsettled(quorum, reason)
+    end
   end
+
+  defp lane_holds_all?(blocks),
+    do: :lists.all(fn {_number, kind} -> kind == {:only, :a} end, blocks)
 
   defp unsettled(%{settings: %{on_dispute: :error}} = quorum, reason), do: refuse(quorum, reason)
   defp unsettled(quorum, reason), do: own(quorum, :winner, {:disputed, reason})
