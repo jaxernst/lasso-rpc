@@ -25,6 +25,7 @@ defmodule Lasso.RawUpstreamAnswerTest do
         {"eth_getLogs", :healthy} -> result(conn, request, [])
         {_method, :healthy} -> result(conn, request, "0x64")
         {_method, {status, content_type, text}} -> raw(conn, status, content_type, text)
+        {_method, {status, body}} -> send_resp(conn, status, body)
       end
     end
 
@@ -109,6 +110,8 @@ defmodule Lasso.RawUpstreamAnswerTest do
       assert log =~ "body_bytes="
       assert log =~ "content_type=#{unquote(content_type)}"
       refute log =~ ctx.key
+      refute log =~ unquote(text)
+      refute log =~ "/v3/"
     end
 
     test "a raw HTTP #{status} answer to #{method} still fails over to the next upstream",
@@ -122,6 +125,45 @@ defmodule Lasso.RawUpstreamAnswerTest do
     end
   end
 
+  for {status, message} <- [{401, "Upstream rejected request"}, {503, "Upstream server error"}] do
+    test "a raw HTTP #{status} answer to eth_sendRawTransaction keeps its code, message and status only",
+         ctx do
+      answer(ctx, {unquote(status), "text/plain", "nonce too low"})
+      register(ctx, [{"raw", ctx.raw_url, 1}])
+
+      reply = rpc(ctx.chain, "eth_sendRawTransaction", ["0x02"])
+
+      assert %{"code" => -32_000, "message" => unquote(message), "data" => data} = reply["error"]
+      assert_send_data(data, unquote(status))
+      refute Jason.encode!(reply) =~ ctx.key
+    end
+
+    test "a gateway error over HTTP #{status} to eth_sendRawTransaction keeps its message and status only",
+         ctx do
+      body =
+        Jason.encode!(%{
+          error: %{
+            code: -32_000,
+            message: "invalid key #{ctx.key} at /v3/#{ctx.key}",
+            data: %{url: "https://h/v3/#{ctx.key}"}
+          }
+        })
+
+      answer(ctx, {unquote(status), body})
+      register(ctx, [{"raw", ctx.raw_url, 1}])
+
+      reply = rpc(ctx.chain, "eth_sendRawTransaction", ["0x02"])
+
+      assert %{"code" => -32_000, "message" => message, "data" => data} = reply["error"]
+      assert message == "invalid key #{ctx.key} at /v3/#{ctx.key}"
+      assert_send_data(data, unquote(status))
+
+      rest = Jason.encode!(put_in(reply, ["error", "message"], nil))
+      refute rest =~ ctx.key
+      refute rest =~ "/v3/"
+    end
+  end
+
   test "a raw HTTP 429 answer is still a rate limit", ctx do
     answer(ctx, {429, "text/plain", "rate limit exceeded"})
     register(ctx, [{"raw", ctx.raw_url, 1}])
@@ -130,6 +172,20 @@ defmodule Lasso.RawUpstreamAnswerTest do
 
     assert %{"code" => -32_005} = reply["error"]
     refute Jason.encode!(reply) =~ ctx.key
+  end
+
+  defp assert_send_data(data, status) do
+    assert %{
+             "status" => ^status,
+             "code" => "provider_error",
+             "error_type" => "transaction_rejection",
+             "retryable" => retryable,
+             "next_action" => next_action,
+             "request_id" => request_id
+           } = data
+
+    assert map_size(data) == 6
+    assert is_boolean(retryable) and is_binary(next_action) and is_binary(request_id)
   end
 
   defp answer(ctx, answer), do: :persistent_term.put({Upstream, {:raw, ctx.chain}}, answer)

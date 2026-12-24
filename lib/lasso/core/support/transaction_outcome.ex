@@ -85,25 +85,21 @@ defmodule Lasso.Core.Support.TransactionOutcome do
     payload = if is_map(payload), do: payload, else: %{}
     error = Lasso.Core.Transport.UpstreamResponse.gateway_error(payload[:body])
 
-    {code, message, data, classification_message, rejection_body} =
+    {code, message, classification_message, rejection_body} =
       case error do
-        {:ok, c, m, data} ->
-          {c, m, data, m, nil}
-
-        _ ->
-          {code, message, Map.take(payload, [:status]), payload[:body] || message, payload[:body]}
+        {:ok, c, m} -> {c, m, m, nil}
+        _ -> {code, message, payload[:body] || message, payload[:body]}
       end
 
     resolution =
       resolve(code, classification_message, Keyword.put(opts, :http_status, payload[:status]))
 
+    data = Map.take(payload, [:status])
+
     data =
       case payload[:retry_after_ms] do
-        delay when is_integer(delay) ->
-          data |> data_map() |> Map.delete("retry_after_ms") |> Map.put(:retry_after_ms, delay)
-
-        _ ->
-          data
+        delay when is_integer(delay) -> Map.put(data, :retry_after_ms, delay)
+        _ -> data
       end
 
     Lasso.JSONRPC.Error.new(

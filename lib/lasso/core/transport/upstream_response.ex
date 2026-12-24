@@ -222,14 +222,14 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
   def rejection({:legacy, _kind}), do: {:invalid, :unexpected_notification}
 
   @doc "Extracts a bare gateway error, excluding JSON-RPC envelopes and contradictory results."
-  @spec gateway_error(binary() | nil) :: {:ok, integer(), binary(), term()} | :error
+  @spec gateway_error(binary() | nil) :: {:ok, integer(), binary()} | :error
   def gateway_error(body) when is_binary(body) do
     case Jason.decode(body) do
-      {:ok, %{"error" => %{"code" => code, "message" => message} = error} = envelope}
+      {:ok, %{"error" => %{"code" => code, "message" => message}} = envelope}
       when is_integer(code) and is_binary(message) and
              not is_map_key(envelope, "jsonrpc") and not is_map_key(envelope, "id") and
              not is_map_key(envelope, "result") ->
-        {:ok, code, message, Map.get(error, "data")}
+        {:ok, code, message}
 
       _ ->
         :error
