@@ -32,7 +32,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
   - `{:health_block_sync, id}` — HttpStrategy (block sync polling)
   - `{:health_routing, id}` — Observability (real request outcomes)
   - `{:ws_status, id}` — WebSocket Connection
-  - `{:rate_limit, id, transport}` — Observability + ProbeCoordinator (write-if-earlier)
+  - `{:rest, id, transport}` — `InstanceState.rest/4`, for every source of a refusal or answer
   """
 
   use GenServer

@@ -18,7 +18,7 @@ defmodule Lasso.RPC.RequestPipeline.Observability do
   alias Lasso.Core.Support.ErrorClassification
   alias Lasso.Events.Provider
   alias Lasso.JSONRPC.Error, as: JError
-  alias Lasso.RPC.{Channel, RateLimitState, RequestContext, RoutingEvidence}
+  alias Lasso.RPC.{Channel, RequestContext, RoutingEvidence}
   alias Lasso.RPC.RoutingEvidence.AttemptEvent
 
   @type telemetry_metadata :: %{
@@ -258,7 +258,7 @@ defmodule Lasso.RPC.RequestPipeline.Observability do
          _result,
          _profile
        ) do
-    report_success_to_ets(event.upstream_instance_id, event.transport)
+    report_success_to_ets(event.upstream_instance_id)
   end
 
   defp update_live_instance_state(
@@ -271,7 +271,6 @@ defmodule Lasso.RPC.RequestPipeline.Observability do
 
     report_failure_to_ets(
       event.upstream_instance_id,
-      event.transport,
       jerr,
       profile,
       event.chain_id,
@@ -293,10 +292,8 @@ defmodule Lasso.RPC.RequestPipeline.Observability do
     )
   end
 
-  defp report_success_to_ets(instance_id, transport) do
+  defp report_success_to_ets(instance_id) do
     now = System.system_time(:millisecond)
-
-    clear_expired_rate_limit(instance_id, transport)
 
     existing =
       case :ets.lookup(:lasso_instance_state, {:health_routing, instance_id}) do
@@ -316,24 +313,9 @@ defmodule Lasso.RPC.RequestPipeline.Observability do
     :ets.insert(:lasso_instance_state, {{:health_routing, instance_id}, merged})
   end
 
-  defp report_failure_to_ets(instance_id, transport, jerr, profile, chain_id, provider_id) do
+  defp report_failure_to_ets(instance_id, jerr, profile, chain_id, provider_id) do
     cond do
       jerr.category == :rate_limit ->
-        retry_after_ms = RateLimitState.extract_retry_after(jerr.data)
-        now_ms = System.monotonic_time(:millisecond)
-        new_expiry = now_ms + (retry_after_ms || 30_000)
-
-        case :ets.lookup(:lasso_instance_state, {:rate_limit, instance_id, transport}) do
-          [{_, %{expiry_ms: existing}}] when existing >= new_expiry ->
-            :ok
-
-          _ ->
-            :ets.insert(:lasso_instance_state, {
-              {:rate_limit, instance_id, transport},
-              %{expiry_ms: new_expiry, retry_after_ms: retry_after_ms || 30_000}
-            })
-        end
-
         publish_provider_event(profile, chain_id, provider_id, :rate_limited)
 
       not ErrorClassification.breaker_penalty?(jerr.category) ->
@@ -364,18 +346,6 @@ defmodule Lasso.RPC.RequestPipeline.Observability do
         if new_status == :unhealthy do
           publish_provider_event(profile, chain_id, provider_id, :unhealthy)
         end
-    end
-  end
-
-  defp clear_expired_rate_limit(instance_id, transport) do
-    now_ms = System.monotonic_time(:millisecond)
-
-    case :ets.lookup(:lasso_instance_state, {:rate_limit, instance_id, transport}) do
-      [{_, %{expiry_ms: expiry}}] when expiry <= now_ms ->
-        :ets.delete(:lasso_instance_state, {:rate_limit, instance_id, transport})
-
-      _ ->
-        :ok
     end
   end
 
