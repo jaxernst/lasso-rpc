@@ -11,7 +11,7 @@
 // behind the best of the others, or ahead of all the others on two checks in a row, since one provider alone can't
 // vouch for a block. A skipped plan gets no reads unless every plan is skipped.
 import { setTimeout as sleep } from "node:timers/promises";
-import { PLANS, NAMES, Window } from "./plans.mjs";
+import { PLANS, Window } from "./plans.mjs";
 import { BLOCK_MS } from "./chain.mjs";
 
 const TIMEOUT = 1500, REST_MS = 1000, MAX_REST_MS = 60_000, MARGIN = 0.95;
@@ -30,9 +30,9 @@ export async function send(url, method, params, ms) {
 }
 const refusal = (e) => e.status === 429 || e.status === 403 || /limit|quota|credits|too many/i.test(e.message);
 
-export function script(urlOf, { checks = false } = {}) {
-  const ps = NAMES.map((name) => ({ name, plan: PLANS[name], url: urlOf(name), until: 0, rest: REST_MS, head: null, ahead: 0, skip: false,
-    window: new Window({ ms: PLANS[name].window.ms, max: PLANS[name].window.max * MARGIN }) }));
+export function script(urlOf, { checks = false, plans = PLANS } = {}) {
+  const ps = Object.keys(plans).map((name) => ({ name, plan: plans[name], url: urlOf(name), until: 0, rest: REST_MS, head: null, ahead: 0, skip: false,
+    window: new Window({ ms: plans[name].window.ms, max: plans[name].window.max * MARGIN }) }));
   const rest = (p, ms) => { p.until = Date.now() + (ms || p.rest); p.rest = Math.min(p.rest * 2, MAX_REST_MS); };
   if (checks) {
     const check = async () => {

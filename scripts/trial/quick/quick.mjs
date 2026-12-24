@@ -1,7 +1,8 @@
 // The quick check: Lasso against a script with every limit typed in, on four plans, in about 11 minutes.
 // node quick.mjs <results dir>, with LASSO_REL set to a release directory. QUICK_SCRIPT=script-c swaps the script,
 // REPEATS runs the whole check again with the next seed, QUICK_AT_ONCE sets how many failure cases run at a time
-// (default 4; 2 suits a slow machine), QUICK_PORT moves the ports (default 25000).
+// (default 4; 2 suits a slow machine), QUICK_PORT moves the ports (default 25000). QUICK_OWN runs own-URL mode
+// instead (see own.mjs).
 //
 // It judges nothing when the machine was too busy: if more than LATE_SHARE of all reads left more than LATE_MS after
 // their scheduled time, the timing came from the machine, not from the setups.
@@ -13,12 +14,17 @@ import path from "node:path";
 import { NAMES, ALLOWED, DEADLINE_MS, SHARING, FAILURES, CHAIN_IDS, LATE_MS, LATE_SHARE, failuresStart, failuresRound, runSeconds } from "./plans.mjs";
 import { BLOCK_MS } from "./chain.mjs";
 import { launch, exited, until, startLasso, stopAll } from "./lasso.mjs";
+import { own } from "./own.mjs";
 
 const OUT = path.resolve(process.argv[2]), REL = path.resolve(process.env.LASSO_REL ?? "");
 const SCRIPT = process.env.QUICK_SCRIPT ?? "script", REPEATS = Number(process.env.REPEATS || 1), BASE = Number(process.env.QUICK_PORT || 25000);
 const SETUPS = ["lasso", "lasso-again", SCRIPT];
 const here = (f) => new URL(f, import.meta.url).pathname;
 if (!fs.existsSync(path.join(REL, "bin/lasso"))) { console.error(`no Lasso release at LASSO_REL=${REL}`); process.exit(1); }
+if (process.env.QUICK_OWN) {
+  fs.mkdirSync(OUT, { recursive: true });
+  process.exit(await own(OUT, REL, { file: process.env.QUICK_OWN, reads: Number(process.env.QUICK_READS || 120), basePort: BASE, scriptName: SCRIPT }));
+}
 
 async function repeat(seed) {
   const dir = path.join(OUT, `r${seed}`);
