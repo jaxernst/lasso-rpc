@@ -154,7 +154,7 @@ defmodule Lasso.RPC.Transports.HTTP do
             io_start_us
           )
 
-        {:ok, {:raw, raw_bytes, lease, status}} ->
+        {:ok, {:raw, raw_bytes, lease, status, stated_ms}} ->
           validate_received_response(
             raw_bytes,
             lease,
@@ -163,7 +163,7 @@ defmodule Lasso.RPC.Transports.HTTP do
             dispatch_context,
             deadline_us,
             io_start_us,
-            status
+            {status, stated_ms}
           )
 
         {:error, reason} ->
@@ -202,7 +202,7 @@ defmodule Lasso.RPC.Transports.HTTP do
          dispatch_context,
          deadline_us,
          io_start_us,
-         http_status \\ nil
+         {http_status, header_wait_ms} \\ {nil, nil}
        ) do
     received_at_us = System.monotonic_time(:microsecond)
     tune_response_heap()
@@ -231,6 +231,7 @@ defmodule Lasso.RPC.Transports.HTTP do
     settle_raw_response(%{
       validation: validation,
       http_status: http_status,
+      header_wait_ms: header_wait_ms,
       raw_bytes: raw_bytes,
       response_lease: lease,
       method: Map.get(channel, :method),
@@ -266,9 +267,8 @@ defmodule Lasso.RPC.Transports.HTTP do
     )
   end
 
-  defp refusal_rest(jerr) do
-    %{error_data: jerr.data, error_message: jerr.message}
-    |> RetryAfter.from_body()
+  defp refusal_rest(jerr, header_wait_ms) do
+    (header_wait_ms || RetryAfter.from_body(%{error_data: jerr.data, error_message: jerr.message}))
     |> RetryAfter.refusal_rest(jerr.http_status, jerr.message)
   end
 
@@ -421,7 +421,9 @@ defmodule Lasso.RPC.Transports.HTTP do
           input.dispatch_context,
           Reply.retained_report(
             {:error, jerr.code, resolution.control_category,
-             if(resolution.control_category == :rate_limit, do: refusal_rest(jerr))},
+             if(resolution.control_category == :rate_limit,
+               do: refusal_rest(jerr, Map.get(input, :header_wait_ms))
+             )},
             input.io_duration_us
           ),
           input.validated_at_us
