@@ -663,6 +663,8 @@ chains:
         name: "Alchemy World Chain"
         priority: 2
         url: "https://worldchain-mainnet.g.alchemy.com/public"
+        ws_url: "wss://worldchain-mainnet.g.alchemy.com/public"
+        subscribe_new_heads: true
         capabilities:
           # Block receipt queries are refused on this endpoint.
           unsupported_methods: ["eth_getBlockReceipts"]
