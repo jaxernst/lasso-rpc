@@ -210,6 +210,7 @@ jobs:
       - name: Start the archive with no setup variables and route JSON-RPC
         run: |
           cat dist/*.linkage.txt
+          grep -q 'bin/beam.smp: ' dist/*.linkage.txt || { echo "::error::The linkage list does not cover beam.smp"; exit 1; }
           if grep -v '^#' dist/*.linkage.txt | tr ' ' '\n' | grep '^/' | grep -v -e '^/usr/lib/' -e '^/System/'; then
             echo "::error::The archive links a library outside /usr/lib and /System"
             exit 1
@@ -331,7 +332,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          attached=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          attached=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | select(.state == "uploaded") | .name')
+          unfinished=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | select(.state != "uploaded" and (.name | startswith("lasso-"))) | .name')
+          if [[ -n $unfinished ]]; then echo "::error::Uploads that did not finish: $unfinished; remove them by hand and rerun"; exit 1; fi
           new=()
           for file in dist/lasso-*.tar.gz dist/lasso-*.sha256 dist/lasso-*.spdx.json; do
             name=$(basename "$file")

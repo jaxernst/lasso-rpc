@@ -131,7 +131,15 @@ The Compose attachment defaults to the version tag. For digest-pinned deployment
     assets = [directory / name for name in ["compose.yml", "container-release.json", "container-verification.md", "verification-amd64.json", "verification-arm64.json"]]
     # A published file never changes: a retry keeps whatever copy is already attached.
     published = api(f"repos/{os.environ['GITHUB_REPOSITORY']}/releases/tags/{meta['tag']}")
-    attached = {asset["name"] for asset in published["assets"]}
+    attached = set()
+    for asset in published["assets"]:
+        if asset["name"] in {path.name for path in assets} and asset["state"] != "uploaded":
+            raise ValueError(f"{asset['name']} is attached to {meta['tag']} but its upload did not finish; remove it by hand and rerun")
+        attached.add(asset["name"])
+    if "container-release.json" in attached:
+        kept = json.loads(command("gh", "release", "download", meta["tag"], "--repo", os.environ["GITHUB_REPOSITORY"], "--pattern", "container-release.json", "--output", "-"))
+        if kept["digest"] != digest:
+            raise ValueError(f"The attached container-release.json names {kept['digest']}, not the published {digest}")
     for path in assets:
         if path.name in attached:
             print(f"{path.name} is already attached to {meta['tag']}; keeping the first copy")
