@@ -69,7 +69,7 @@ or subscription keys.
 | `lasso_websocket_connections_total` | Physical connection/disconnection events; no active subscription count | chain, instance_id, event; route filters use provider_info |
 | `lasso_subscription_events_total` / `lasso_subscription_recovery_duration_seconds` | Failover, reorg repair, drops and slow-consumer termination | available profile/chain/provider, kind/reason |
 | `lasso_stream_budget_bytes` / `_messages` / `_owners` | Continuity reservations and queued deliveries | kind where applicable |
-| `lasso_stream_ingress_bytes` / `_messages` / `_rejections_total` | Internal ingress reservations and cumulative losses | node-local |
+| `lasso_stream_ingress_bytes` / `_messages` / `_rejections_total` | Internal ingress held at the last audit, every 100 ms, and cumulative losses | node-local |
 | `lasso_stream_memory_bytes` | Combined used bytes and configured reservation limit | kind=used/limit |
 | `lasso_stream_budget_rejections_total` | Continuity reservation rejection events | kind=stream_bytes/delivery_bytes/delivery_messages; bounded reason |
 | `lasso_credential_health_events_total` | Credential active/recovered transitions; not an active-alert gauge | provider, status |
