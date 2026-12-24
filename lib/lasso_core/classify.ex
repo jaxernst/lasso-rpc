@@ -590,6 +590,8 @@ defmodule LassoCore.Classify do
 
   @per_second_or_minute ~r/\bper[\s-]+(?:second|minute|sec|min)\b|\/\s*(?:second|minute|sec|min)\b|\b(?:rps|rpm)\b/
 
+  @quota_scope ~r/daily|monthly|quota|credits|plan allowance|usage limit for your current plan|billing period/
+
   @allowance_scope ~r/\b(?:day|daily|month|monthly|credits?)\b|\bplan allowance\b|\b(?:limit|quota|allowance) (?:for|of|on) (?:your|the) (?:current )?plan\b/
 
   @doc """
@@ -611,7 +613,7 @@ defmodule LassoCore.Classify do
   def quota_exhausted?(message) when is_binary(message) do
     message = message |> bounded_message() |> String.downcase()
 
-    :lists.any(&affirmative_quota_exhaustion?/1, String.split(message, ~r/[.;!]|\bbut\b/)) and
+    spent_clause?(message, @allowance_scope) and
       not contains_any?(message, @one_request_patterns) and
       not Regex.match?(@per_second_or_minute, message)
   end
@@ -622,7 +624,14 @@ defmodule LassoCore.Classify do
   @spec provider_billing?(binary()) :: boolean()
   def provider_billing?(message), do: Regex.match?(@provider_billing_pattern, message)
 
-  defp affirmative_quota_exhaustion?(clause) do
+  defp spent_clause?(message, scope) do
+    :lists.any(
+      &affirmative_quota_exhaustion?(&1, scope),
+      String.split(message, ~r/[.;!]|\bbut\b/)
+    )
+  end
+
+  defp affirmative_quota_exhaustion?(clause, scope) do
     negated? = Regex.match?(~r/\b(?:not|never|without)\b|\b\w+n(?:'|’)t\b/, clause)
 
     exhausted? =
@@ -636,7 +645,7 @@ defmodule LassoCore.Classify do
         "used up"
       ])
 
-    exhausted? and Regex.match?(@allowance_scope, clause) and not negated?
+    exhausted? and Regex.match?(scope, clause) and not negated?
   end
 
   @doc """
@@ -1031,8 +1040,10 @@ defmodule LassoCore.Classify do
     :lists.any(&pattern_matches?(message, &1), patterns)
   end
 
+  # Any spent quota marks a rate limit as definitive, even one too unclear to rest an hour.
   defp definitive_rate_limit_message?(message) do
-    contains_any?(message, @definitive_rate_limit_patterns) or quota_exhausted?(message)
+    contains_any?(message, @definitive_rate_limit_patterns) or
+      spent_clause?(message |> bounded_message() |> String.downcase(), @quota_scope)
   end
 
   defp block_not_available_match?(msg) do

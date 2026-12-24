@@ -1390,6 +1390,10 @@ head check, ends the rest and the doubling. A chain identity probe's refusal, HT
 included, rests the provider by the same rule. While it rests, the provider ranks after every
 provider that is not resting, and it still serves when no other route remains. The
 rest covers that transport of that instance only, so the provider's other transport and its other chains keep serving.
+When two profiles share a provider, one profile can keep ranking it last for up to an
+hour after the other has seen it recover, though it still serves when nothing else can
+answer. With no app traffic, a provider resting for a used-up plan is not tried again
+until its hour ends.
 
 A closed-state request timeout is neutral to the circuit, because it shows only
 that a provider was slower than that attempt's share of one request's budget. It
