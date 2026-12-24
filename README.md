@@ -128,7 +128,7 @@ provider's method, history and log-range limits from live traffic.
 
 The dashboard shows each provider's health, circuit state, block freshness, and
 latency as the node you are viewing measures them. Providers and routing live in
-YAML, and a [reload](docs/DEPLOYMENT.md#custom-profiles-and-credentials)
+YAML, and in Docker a [reload](docs/DEPLOYMENT.md#custom-profiles-and-credentials)
 applies an edit to the running node without a restart.
 
 ### Check it yourself
