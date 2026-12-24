@@ -43,15 +43,16 @@ defmodule LassoCore.Engine.Quorum do
   :both_disproven | :unsettled | :proof_late | :third_named_other}`; `{:unavailable, reason}`;
   and `:none` when there is no answer to settle.
 
-  The lane's answer is given up only on evidence from the lane's own provider or from receipts.
+  The lane's answer is given up only when receipts disprove it, or when its own provider
+  disowns a block that nobody can produce; the shell's proof reports either as a contradiction.
   A third instance naming the peer's block is no proof against the lane, since in a reorg every
-  lagging provider holds the same abandoned block. Each side's own header is read at every
-  height where the sides name different blocks or only one has rows, and rows naming a block
-  their own provider's header does not name contradict their side. When the sides name
-  different blocks and one instance of a third operator, by its header by number, named the
-  lane's block, and not the peer's, at every differing height, the lane's rows matching
-  evidence of that block at each, the lane is served as `{:unavailable, :unsettled}`: that is
-  agreement, not proof.
+  lagging provider holds the same abandoned block. The lane is served as
+  `{:unavailable, :unsettled}` when another operator backs it: one instance of a third operator,
+  by its header by number, named the lane's block, and not the peer's, at every differing
+  height, the lane's rows matching evidence of that block at each, or a header of another
+  operator, the peer's own included, named the block the lane's rows name at every difference
+  but those where only the lane has rows (`backed`). That is agreement, not proof. Nothing backs
+  the peer.
 
   A contradicted answer is ruled out before lag is considered: two contradicted answers end in an
   error, and one is never served outside observation, whichever side is short. The side left is
@@ -75,8 +76,11 @@ defmodule LassoCore.Engine.Quorum do
 
   A side whose only difference is a missing tail, from block `from` on, is behind rather than in
   dispute when its own provider lacks `from`: its own header read in the proof found no such
-  block, or its tracked head, fresh when its attempt was sent, is below it. A header read showing
-  the provider has reached `from` rules lag out whatever its head says. The tail from `from` on
+  block, or its tracked head, fresh when its attempt was sent, is below it. Two calls to one
+  provider can land on machines a block apart, so a null header shows lag only when nothing
+  known contradicts it: a fresh head at or above `from`, or a header that provider returned at
+  or above `from`, rules lag out, and a dispute that lag would otherwise have settled is
+  reported as `{:disputed, :header_gap}`. The tail from `from` on
   was never compared, so between two answers the proof contradicted nowhere the verdict is
   `{:unavailable, {:behind, from}}`: the longer is served when the proof matched it on `from`
   and no third instance's header named another block at `from`, and the lane's answer
@@ -206,8 +210,10 @@ defmodule LassoCore.Engine.Quorum do
   # (`reached`) or with a header naming another block (`forked`), those where a third instance's
   # header named a block other than the evidence's (`contested`), those whose rows matched
   # evidence of the block they name (`bound`), those where one third instance's header by number
-  # named that same block (`corroborated`) or a block the side's rows are not of (`refuted`), and
-  # those where it has rows the block's receipts cannot judge (`beyond`).
+  # named that same block (`corroborated`) or a block the side's rows are not of (`refuted`),
+  # those where a header of another operator than the side's, a third instance's or the other
+  # side's own, named the block its rows name (`backed`), and those where it has rows the block's
+  # receipts cannot judge (`beyond`).
   defp side_facts(facts, side),
     do: %{
       missing: numbers(facts, :missing, side),
@@ -216,6 +222,7 @@ defmodule LassoCore.Engine.Quorum do
       contested: numbers(facts, :contested, side),
       bound: numbers(facts, :bound, side),
       corroborated: numbers(facts, :corroborated, side),
+      backed: numbers(facts, :backed, side),
       refuted: numbers(facts, :refuted, side),
       beyond: numbers(facts, :beyond, side)
     }
@@ -232,6 +239,7 @@ defmodule LassoCore.Engine.Quorum do
       contested: [],
       bound: [],
       corroborated: [],
+      backed: [],
       refuted: [],
       beyond: []
     }
@@ -455,7 +463,7 @@ defmodule LassoCore.Engine.Quorum do
       whole and third?(quorum, blocks, :b) ->
         served_peer(quorum, {:settled, :header_unread})
 
-      whole and corroborated?(quorum, :a) ->
+      whole and (corroborated?(quorum, :a) or backed?(quorum)) ->
         own(quorum, :winner, {:unavailable, :unsettled})
 
       true ->
@@ -479,6 +487,16 @@ defmodule LassoCore.Engine.Quorum do
         end,
         chosen
       ) and length(chosen) == length(blocks)
+  end
+
+  # The lane is backed where another operator's header named the block its rows name at every
+  # difference but those where only the lane has rows. Nothing backs the peer.
+  defp backed?(%{proof: {:done, chosen, _lane, _peer, %{a: %{backed: backed}}}}) do
+    backed != [] and
+      :lists.all(
+        fn {number, kind} -> kind == {:only, :a} or :lists.member(number, backed) end,
+        chosen
+      )
   end
 
   # Sides that name different blocks are told apart by one third instance: a side whose rows
@@ -527,18 +545,31 @@ defmodule LassoCore.Engine.Quorum do
 
   # The side cut short and the first block it lacks, when every difference is a block only the
   # other side holds and the short side's own provider is known not to have the first of them.
-  defp behind(%{compared: {:differ, [{from, _} | _] = blocks, short}} = quorum)
-       when short in [:a, :b] do
-    long = other(short)
-    tail? = :lists.all(fn {_number, kind} -> kind == {:only, long} end, blocks)
-    if tail? and missing?(quorum, short, from), do: {short, from}, else: :none
+  defp behind(quorum) do
+    case lag_of(quorum) do
+      {:behind, short, from} -> {short, from}
+      _other -> :none
+    end
   end
 
-  defp behind(_quorum), do: :none
+  # The short side of a missing tail, as `{:behind, side, from}` when its own provider lacks
+  # `from`, or `{:gap, side, from}` when its own header read found no block at `from` but its
+  # fresh head or a header it returned at or above `from` shows the provider has it there.
+  defp lag_of(%{compared: {:differ, [{from, _} | _] = blocks, short}} = quorum)
+       when short in [:a, :b] do
+    long = other(short)
 
-  # Lag is shown by the side's own header read finding no block at `from`, or by a fresh tracked
-  # head below it, and never against a header read showing its provider has reached `from`.
-  defp missing?(%{proof: proof} = quorum, side, from) do
+    if :lists.all(fn {_number, kind} -> kind == {:only, long} end, blocks),
+      do: {lacks(quorum, short, from), short, from},
+      else: :none
+  end
+
+  defp lag_of(_quorum), do: :none
+
+  # A null own header at `from` shows lag unless something already known says the provider has
+  # the block: a tracked head at or above it, fresh when the attempt was sent, or a header its
+  # provider returned at or above it. Without a null header, only a fresh head below `from` does.
+  defp lacks(%{proof: proof} = quorum, side, from) do
     head =
       case Map.fetch!(quorum, if(side == :a, do: :lane, else: :peer)) do
         {:answer, _, _, _, head} -> head
@@ -551,8 +582,15 @@ defmodule LassoCore.Engine.Quorum do
         _not_done -> no_facts()
       end
 
-    not :lists.member(from, reached) and
-      (:lists.member(from, absent) or (is_integer(head) and head < from))
+    has? =
+      (is_integer(head) and head >= from) or :lists.any(fn number -> number >= from end, reached)
+
+    cond do
+      has? and :lists.member(from, absent) -> :gap
+      has? -> :reached
+      :lists.member(from, absent) or is_integer(head) -> :behind
+      true -> :unknown
+    end
   end
 
   defp served_peer(%{peer: {:answer, id, _, _, _}} = quorum, verdict),
@@ -598,7 +636,16 @@ defmodule LassoCore.Engine.Quorum do
     cond do
       unread?(blocks) -> own(quorum, :winner, {:unavailable, :unread})
       lane_holds_all?(blocks) -> own(quorum, :winner, {:unavailable, reason})
-      true -> unsettled(quorum, reason)
+      true -> unsettled(quorum, gap(quorum, reason))
+    end
+  end
+
+  # A dispute that a null own header would have made lag, had nothing shown its provider has the
+  # block, is reported as `:header_gap`.
+  defp gap(quorum, reason) do
+    case lag_of(quorum) do
+      {:gap, _side, _from} -> :header_gap
+      _other -> reason
     end
   end
 

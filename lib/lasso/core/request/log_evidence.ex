@@ -49,6 +49,8 @@ defmodule Lasso.RPC.LogEvidence do
   alias Lasso.RPC.Selection.{CandidateCursor, SiblingLast}
   alias LassoCore.LogEvidence
 
+  @late_evidence [:evidence_late, :evidence_busy, :no_evidence_route]
+
   @table :lasso_log_evidence
   @wait_ms 500
   @route_ms 2_000
@@ -345,7 +347,7 @@ defmodule Lasso.RPC.LogEvidence do
 
     bound = Map.new(verdicts, fn {side, by} -> {side, bound(plan, selectors, rows[side], by)} end)
 
-    {bound, third, refuted} =
+    {bound, third, refuted, named_by_third} =
       corroborate(plan, {sides, rows}, bound, {confirmed, reads, own_heads}, numbers, deadline_us)
 
     facts =
@@ -355,6 +357,7 @@ defmodule Lasso.RPC.LogEvidence do
         beyond: beyond,
         bound: Map.new(bound, fn {side, hashes} -> {side, Enum.sort(Map.keys(hashes))} end),
         corroborated: third,
+        backed: backed(own_heads, named_by_third, rows, numbers),
         refuted: refuted
       })
 
@@ -407,6 +410,7 @@ defmodule Lasso.RPC.LogEvidence do
       beyond: none,
       bound: none,
       corroborated: none,
+      backed: none,
       refuted: none
     }
 
@@ -496,8 +500,8 @@ defmodule Lasso.RPC.LogEvidence do
     end
   end
 
-  # A side whose own header names another block than its rows is contradicted there: its
-  # provider itself says those rows are not of the block it holds. A side the evidence's block
+  # A side whose own header names another block than its rows is judged by the receipts of the
+  # block its rows name (`vouch/5`), not by that header. A side the evidence's block
   # leaves out is wrong only when its own upstream's header names the evidence's hash; no other
   # source can convict it. An upstream may answer its header from another node or a cache, so a
   # header from a third upstream, neither the side's, nor the evidence's source, nor one whose
@@ -560,13 +564,14 @@ defmodule Lasso.RPC.LogEvidence do
       end)
 
     moved = for {{_side, n, :own}, :other} <- outcomes, do: n
+    vouched = vouch(plan, {sides, rows}, disowned, selectors, until_us)
 
     confirmed =
       Map.new(verdicts, fn {side, by} ->
         {side,
          for {n, verdict} <- by do
            if n in disowned[side],
-             do: :contradicted,
+             do: vouched[{side, n}],
              else:
                after_header(
                  verdict,
@@ -613,6 +618,71 @@ defmodule Lasso.RPC.LogEvidence do
     {confirmed, %{missing: missing, reached: reached, forked: forked, contested: contested}}
   end
 
+  # A provider can answer logs from one node and headers by number from another, so its own
+  # header naming another block convicts nothing by itself. Rows its own header disowns stay
+  # unproven where they match the receipts of the block they name, fetched by hash; they are
+  # contradicted where those receipts disagree, or where no instance can produce that block.
+  # A late or unstarted fetch leaves them unproven.
+  defp vouch(plan, {sides, rows}, disowned, selectors, until_us) do
+    wanted =
+      for {side, numbers} <- disowned,
+          n <- numbers,
+          do: {side, n, named_in(rows[side], n)}
+
+    have = fn {_side, n, hash} ->
+      match?(%{hash: ^hash}, evidence_of(plan.results[selectors[n]]))
+    end
+
+    {held, missing} = Enum.split_with(wanted, have)
+
+    fetched =
+      if missing == [] or until_us - now_us() < 1_000 do
+        nil
+      else
+        selected = Enum.uniq(for {_side, _n, hash} <- missing, do: {:hash, hash})
+        # The side's own provider served those rows, so only the other side's comes last.
+        last = Enum.uniq(for {side, _n, _hash} <- missing, do: elem(sides[other_side(side)], 0))
+
+        fetch =
+          begin(
+            plan.scope,
+            selected,
+            plan.filter,
+            plan.candidates,
+            plan.share,
+            last,
+            plan.slots
+          )
+
+        try do
+          await(fetch, until_us)
+        after
+          close(fetch)
+        end
+      end
+
+    Map.new(held, fn {side, n, _hash} ->
+      {{side, n}, vouched_verdict(plan, selectors[n], rows[side], n)}
+    end)
+    |> Map.merge(
+      Map.new(missing, fn {side, n, hash} ->
+        {{side, n},
+         if(fetched, do: vouched_verdict(fetched, {:hash, hash}, rows[side], n), else: :unproven)}
+      end)
+    )
+  end
+
+  defp vouched_verdict(plan, selector, by_block, n) do
+    case {block_verdict(plan, selector, by_block, n), plan.results[selector]} do
+      {verdict, _result} when verdict in [:contradicted, :confirm] -> :contradicted
+      {_verdict, {:unverified, reason}} when reason not in @late_evidence -> :contradicted
+      _matched_or_late -> :unproven
+    end
+  end
+
+  defp evidence_of({_kind, %{} = evidence}), do: evidence
+  defp evidence_of(_result), do: nil
+
   # Per side, each block where its rows matched evidence of the block they name, with that hash.
   defp bound(plan, selectors, by_block, by) do
     for {n, :matched} <- by,
@@ -630,8 +700,8 @@ defmodule Lasso.RPC.LogEvidence do
   # has rows, that block's evidence is fetched by hash and the side's rows judged against it. Per
   # side, the blocks bound to evidence, those where the headers named the bound block, and those
   # where they named a block the side's rows are not of: rows bound to or naming another hash, or
-  # rows that failed against the named block's evidence. Where the other side's own header names
-  # the side's block, another operator backs it, and that instance's header refutes nothing.
+  # rows that failed against the named block's evidence. Where the peer's own header names the
+  # lane's block, another operator backs the lane, and that instance's header refutes nothing there.
   defp corroborate(plan, {sides, rows}, bound, {confirmed, reads, own_heads}, numbers, until_us) do
     fork? =
       reads.forked.lane != [] or reads.forked.peer != [] or
@@ -672,17 +742,32 @@ defmodule Lasso.RPC.LogEvidence do
          for(
            {n, hash} <- Enum.sort(named),
            of <- [Map.get(hashes, n) || named_in(rows[side], n)],
-           of == nil or Map.get(own_heads, {other_side(side), n}) != of,
+           side == :peer or of == nil or Map.get(own_heads, {:peer, n}) != of,
            (of != nil and of != hash) or {side, n} in failed,
            do: n
          )}
       end)
 
-    {bound, third, refuted}
+    {bound, third, refuted, named}
   end
 
   defp other_side(:lane), do: :peer
   defp other_side(:peer), do: :lane
+
+  # Per side, the blocks where a header of another operator, the third instance's by number or
+  # the other side's own, named the block the side's rows name.
+  defp backed(own_heads, named, rows, numbers) do
+    Map.new([lane: :peer, peer: :lane], fn {side, other} ->
+      {side,
+       for(
+         n <- numbers,
+         block <- [named_in(rows[side], n)],
+         block != nil,
+         block in [Map.get(named, n), Map.get(own_heads, {other, n})],
+         do: n
+       )}
+    end)
+  end
 
   defp named_by_one([route | routes], plan, numbers, until_us) do
     if until_us - now_us() >= 1_000 do

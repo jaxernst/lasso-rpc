@@ -794,9 +794,10 @@ answer is compared only after passing it, and one that fails it is a failed atte
 
 ### Wide log answer settlement
 
-The rule fits in three sentences. The first provider's answer is given up only on evidence
-from its own provider or from receipts. When both sides stand behind different blocks, the
-caller gets the retryable error, unless another operator backs the first provider's block.
+The rule fits in three sentences. The first provider's answer is given up only when receipts
+disprove it, when nobody can produce its block, or when its own provider says it hasn't reached
+the block. When both sides stand behind different blocks, the caller gets the retryable error, unless another operator
+backs the first provider's block.
 Every answer that nothing settled says so. The rest of this section says how.
 
 On a chain whose profile sets `verify_logs: full`, a client's unpinned, non-batch numeric
@@ -861,8 +862,12 @@ head of the instance that answered, recorded with its observation time when that
 sent and fresh then by its observation's own window, is below it. Each answer keeps its own
 snapshot across failover and missing-block recovery. A header read showing that provider
 reached the block rules lag out whatever its head says, and a failed or missing lookup shows
-nothing. A tracked head or a null header is evidence of lag, not proof that any block is
-canonical. Between two answers the proof contradicted nowhere, the tail the shorter lacks was
+nothing. Two calls to one provider can land on machines a block or two apart, so a null header
+shows lag only when nothing known contradicts it: a fresh tracked head at or above the block,
+or a header that provider returned at or above it, rules lag out, and a request that would
+otherwise have ended behind ends in the dispute error with reason `header_gap` unless the lane
+holds every row the peer has. A tracked head or a null header is evidence of lag, not proof
+that any block is canonical. Between two answers the proof contradicted nowhere, the tail the shorter lacks was
 never compared, so the answer is marked `not_compared` with reason `behind` and
 `not_compared_from`. For a lagging provider, `not_compared_from` is the first height at which
 only the longer answer returned logs, inclusive. Earlier returned rows agreed. The field does
@@ -884,8 +889,8 @@ blocks, the proof already reads one third operator's headers by number at the di
 heights. If that header names a block the remaining side's rows are not of (rows naming or bound
 to another hash, or rows that evidence of the named block contradicts), there is evidence
 against both answers, and the request ends in the dispute error with reason
-`third_named_other`, unless the contradicted side's own header names the remaining side's block
-there: that provider itself then backs it. A late or absent third header counts against no one,
+`third_named_other`, unless the remaining side is the lane and the peer's own header names the
+lane's block there: another operator then backs it. A late or absent third header counts against no one,
 and the rule adds no read. The cost falls where the third operator shares the contradicted side's fork: an honest
 lane that would have been served becomes the retryable error. Lasso accepts that cost because
 two providers agreeing prove nothing against a third: in a reorg every lagging provider holds
@@ -893,10 +898,14 @@ the same abandoned block, so a third header naming the peer's block is as likely
 
 At every height where the answers name different blocks or only one has rows, the proof also
 reads each side's own header by number from the provider that answered it, at the same time as
-the evidence and within the proof's fetch slots and deadline. Rows naming a block their own
-provider's header does not name contradict their side. An own header with no block at the
-height is that provider's lag evidence, whatever its tracked head says. These reads add at
-most two fetches per such height.
+the evidence and within the proof's fetch slots and deadline. A provider can answer logs from
+one node and headers by number from another, so an own header naming another block convicts
+nothing by itself. Rows their own header disowns are judged by the receipts of the block they
+name, fetched by hash with the other side's provider asked last: matching, the side stays
+unproven; disagreeing, or where no instance produces that block, the side is contradicted. A
+late fetch convicts no one. An own header with no block at the height is that provider's lag
+evidence, as the lag rule above reads it. These reads add at most two header fetches per such
+height, and one block fetch by hash per disowned block the proof did not already hold.
 
 Lasso infers an operator key from the known vendor or endpoint host. A third witness needs a
 key distinct from both answering keys. One company can appear under unrelated domains.
@@ -929,9 +938,11 @@ gives way to the next, which is asked for all of them again. Where an answer has
 yet of the block that instance names, such as a block in which only the other answer has rows,
 that block's evidence is fetched by hash and the answer's rows are judged against it. When that
 instance's validated header names, at every differing height, the block whose evidence the
-lane's rows matched there, the lane's answer is served marked `not_compared` with reason
-`unsettled`: another operator backs it, but backing is a count, not a proof. A third instance
-naming the peer's block keeps the dispute. Each differing height
+lane's rows matched there, or a header of another operator than the lane's, that instance's or
+the peer's own, names the block the lane's rows name at every difference but those where only
+the lane has rows, the lane's answer is served marked `not_compared` with reason `unsettled`:
+another operator backs it, but backing is a count, not a proof. Nothing backs the peer: a third
+instance naming the peer's block keeps the dispute. Each differing height
 is resolved on its own: where that instance names a block both answers' rows matched, they
 differ in what the proof does not authenticate, and the dispute stays. A contradiction
 anywhere, a height the proof's cap or deadline left unchecked, a header naming a third block,

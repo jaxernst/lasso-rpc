@@ -29,7 +29,29 @@ defmodule Lasso.Test.LogUpstreams do
       if request["method"] == "eth_getLogs",
         do: send(opts[:observer], {:upstream, opts[:name], self()})
 
-      case {request["method"], opts[:block]} do
+      case {request["method"], opts[:block], opts[:by_number]} do
+        {"eth_getBlockByNumber", _, by_number} when by_number != nil ->
+          by_number(conn, request, opts, by_number)
+
+        {method, block, _by_number} ->
+          served(conn, request, opts, method, block)
+      end
+    end
+
+    # A provider whose headers by number come from another node than its logs and receipts: other
+    # blocks, slow, or refused.
+    defp by_number(conn, _request, _opts, :error), do: send_resp(conn, 500, "unavailable")
+
+    defp by_number(conn, request, opts, {:slow, ms}) do
+      Process.sleep(ms)
+      served(conn, request, opts, "eth_getBlockByNumber", opts[:block])
+    end
+
+    defp by_number(conn, request, opts, {:blocks, blocks}),
+      do: by_block(conn, request, opts, "eth_getBlockByNumber", blocks)
+
+    defp served(conn, request, opts, method, block) do
+      case {method, block} do
         {"eth_chainId", _} -> reply(conn, request, "0x" <> Integer.to_string(opts[:chain], 16))
         {"eth_getLogs", _} -> logs(conn, request, opts[:logs])
         {"eth_getBlock" <> _, :absent} -> reply(conn, request, nil)
@@ -468,7 +490,7 @@ defmodule Lasso.Test.LogUpstreams do
 
       {served, config} =
         if is_map(config),
-          do: Map.split(config, [:block, :evidence_ms, :head]),
+          do: Map.split(config, [:block, :by_number, :evidence_ms, :head]),
           else: {%{}, config}
 
       head = hex(Map.get(served, :head, @to + 0x100))

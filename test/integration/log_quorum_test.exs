@@ -168,8 +168,9 @@ defmodule Lasso.Integration.LogQuorumTest do
     assert wait < 1_200_000
 
     # Evidence reads still out at the deadline finish for the cache: a header, then receipts.
+    # The own-header reads are slowed alike and may be cut off there.
     Process.sleep(1_500)
-    assert_released(context)
+    assert_released(context, :any)
   end
 
   test "a slow peer is cut off by the wait and its bytes come back", %{chain: chain} = context do
