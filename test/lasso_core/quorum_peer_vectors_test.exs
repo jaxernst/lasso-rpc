@@ -30,8 +30,9 @@ defmodule LassoCore.QuorumPeerVectorsTest do
           {:none, [{7, :content, {:unasked, :unasked}}, {9, {:only, :a}, {:unasked, :unasked}}]},
           {{:done, [{9, {:only, :a}}], [:matched], [:contradicted],
             %{
-              a: %{missing: [], reached: [], forked: [], own: []},
-              b: %{missing: [], reached: [], forked: [], own: []}
+              a: %{missing: [], reached: [], forked: [], bound: [], corroborated: []},
+              b: %{missing: [], reached: [], forked: [], bound: [], corroborated: []},
+              third: []
             }},
            [{7, :content, {:unasked, :unasked}}, {9, {:only, :a}, {:matched, :contradicted}}]}
         ] do

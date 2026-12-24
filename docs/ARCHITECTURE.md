@@ -829,15 +829,15 @@ missing lookup shows nothing. A tracked head or a null header is evidence of lag
 any block is canonical. Between two answers the proof contradicted nowhere, the longer is served
 when the proof matched it on the first block the shorter lacks, and the lane's otherwise; a
 match there supports serving the longer answer but proves nothing about the rest of its tail.
-When the shorter answer is contradicted, the longer is served, marked `settled` when the proof
-matched it on every differing block. When the longer is contradicted, the behind lane's answer
+When the shorter answer is contradicted, the longer is served, marked `other_disproven` with
+`not_compared_from` naming the first block the shorter lacked. When the longer is contradicted, the behind lane's answer
 is served marked not compared from the first block it lacks, but a contradicted longer lane
 leaves only the peer's known-incomplete answer, so the request ends in the dispute error.
 
 A proof can also settle a difference whose other side's own header read did not arrive in time.
 When neither answer is contradicted or behind, one is served `settled` with reason
-`header_unread` when the proof covered every observed difference, including any past its
-eight-block cap, matched that answer on every differing block with reads from an instance that
+`header_unread` only when all differing blocks fit within the eight-block proof cap, the proof
+matched that answer on every differing block with reads from an instance that
 answered neither side, and matched the other answer nowhere. Evidence from either answering
 instance does not count. The other side's own header naming a different block, or a different
 block hash in its rows, is fork evidence and keeps the dispute; a late, missing or unreadable
@@ -855,7 +855,9 @@ by hash and the answer's rows are judged against it. An answer is served `corrob
 instance's validated header names, at every differing height, the block whose evidence the
 answer's rows matched there. A third instance reported this answer's block hash at every
 disputed height. Lasso served the whole answer. Range completeness and canonicality remain
-unverified. A contradiction anywhere, a height the proof's cap or deadline left unchecked, a
+unverified. Each differing height is resolved on its own: where that instance names a block both
+answers' rows matched, they differ in what the proof does not authenticate, and the dispute
+stays. A contradiction anywhere, a height the proof's cap or deadline left unchecked, a
 header naming a third block, heights split between the sides or no header in time keeps the
 dispute, and the error keeps `sources_disagree`.
 
@@ -864,12 +866,15 @@ compared; ask for a smaller range to have it checked.
 
 `log_check.comparison` in client metadata says what happened: `status` is `compared` (two
 operators agreed, or, with `reason` `behind`, the shorter side was behind, with
-`not_compared_from` naming the first block it lacked), `settled` (proof decided every differing block; reason `header_unread` when the other side's
-own header was not read in time), `corroborated` (reason `fork`: a third instance named the
+`not_compared_from` naming the first block it lacked), `settled` (reason `header_unread`: proof
+from an instance that answered neither side matched the served answer on every differing block
+and the other side's own header was not read in time; without a reason, every difference was
+unread and the proof matched both answers at each), `corroborated` (reason `fork`: a third instance named the
 served answer's block at every differing height),
-`other_disproven` (served because the other side was disproven, with some differing block left
-unproven) or `not_compared` with a `reason`; `peer` names the peer's provider, and
-`differing_blocks` and `proven_blocks` count blocks. Each such request also emits one
+`other_disproven` (evidence contradicted at least one block in the other answer; Lasso served
+the remaining answer, and completeness of the range is unverified) or `not_compared` with a `reason`; `peer` names the peer's provider, and
+`differing_blocks` counts the blocks that differed and `proven_blocks` those where the proof
+reached a finding for either side, not only for the served one. Each such request also emits one
 `[:lasso, :rpc, :log_quorum, :outcome]` event with the chain, the `status` as `outcome` and the
 `reason`, which `lasso_rpc_log_comparisons_total` counts; it names no provider, host or filter.
 A reply the host rewrites carries no `comparison`, though the event still counts it.

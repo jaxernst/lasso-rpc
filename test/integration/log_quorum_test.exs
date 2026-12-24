@@ -145,7 +145,7 @@ defmodule Lasso.Integration.LogQuorumTest do
     body = get_logs(chain, block_filter())
     assert Jason.decode!(body)["result"] == block["logs"]
 
-    assert {_, %{verdict: :settled, disproven: ["b"]} = report} = report()
+    assert {_, %{verdict: :other_disproven, disproven: ["b"]} = report} = report()
 
     assert [%{block: number, kind: {:only, :a}, lane: :matched, peer: :contradicted}] =
              report.differences

@@ -249,7 +249,8 @@ defmodule Lasso.RPC.LogEvidence do
   the same fetch, cache and route order as a covered answer; a fetch this starts reads both
   sides' own upstreams last. A side the evidence's block leaves out is `:contradicted` only on its own upstream's
   header, unless a header from a third upstream names another hash in time. `facts.own_source` names,
-  per side, the blocks whose evidence came from that side's own upstream, `facts.missing` the
+  per side, the blocks whose evidence came from that side's own upstream, `facts.third_source`
+  the blocks whose evidence came from an upstream that answered neither side, `facts.missing` the
   blocks that side's own upstream answered with no block, so has not reached, and
   `facts.reached` those it answered with a header, `facts.forked` among them those whose header
   named another block. A failed read is in none. A by-number block
@@ -304,6 +305,12 @@ defmodule Lasso.RPC.LogEvidence do
         {side, for(n <- numbers, plan.sources[selectors[n]] == instance, do: n)}
       end)
 
+    third_source =
+      for n <- numbers,
+          source = plan.sources[selectors[n]],
+          source != nil and source not in Map.values(owners),
+          do: n
+
     {confirmed, reads} = confirm_sides(plan, {sides, rows}, verdicts, selectors, deadline_us)
     bound = Map.new(verdicts, fn {side, by} -> {side, bound(plan, selectors, rows[side], by)} end)
 
@@ -313,6 +320,7 @@ defmodule Lasso.RPC.LogEvidence do
     facts =
       Map.merge(reads, %{
         own_source: own,
+        third_source: third_source,
         bound: Map.new(bound, fn {side, hashes} -> {side, Enum.sort(Map.keys(hashes))} end),
         corroborated: third
       })
@@ -358,6 +366,7 @@ defmodule Lasso.RPC.LogEvidence do
 
     facts = %{
       own_source: none,
+      third_source: [],
       missing: none,
       reached: none,
       forked: none,

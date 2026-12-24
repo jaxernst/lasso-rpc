@@ -98,7 +98,8 @@ defmodule Lasso.Integration.LogQuorumFullTest do
   end
 
   describe "a proof" do
-    test "that disproves the peer serves the lane, settled", %{chain: chain} = context do
+    test "that disproves the peer serves the lane as the other disproven",
+         %{chain: chain} = context do
       block = block()
       add_upstreams(chain, [{"a", block["logs"], fixture(block)}, {"b", [], fixture(block)}])
 
@@ -107,7 +108,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert calls() == %{"a" => 1, "b" => 1}
 
       assert %{
-               "status" => "settled",
+               "status" => "other_disproven",
                "peer" => "b",
                "differing_blocks" => 1,
                "proven_blocks" => 1
@@ -116,7 +117,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert_released(context)
     end
 
-    test "that disproves the lane serves the peer's answer, settled",
+    test "that disproves the lane serves the peer's answer as the other disproven",
          %{chain: chain} = context do
       block = block()
       add_upstreams(chain, [{"a", [], fixture(block)}, {"b", block["logs"], fixture(block)}])
@@ -125,7 +126,10 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert result == block["logs"]
       assert meta["selected_provider"]["id"] == "b"
       assert calls() == %{"a" => 1, "b" => 1}
-      assert %{"status" => "settled", "proven_blocks" => 1} = meta["log_check"]["comparison"]
+
+      assert %{"status" => "other_disproven", "proven_blocks" => 1} =
+               meta["log_check"]["comparison"]
+
       assert_released(context)
     end
 
@@ -467,12 +471,12 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert meta["selected_provider"]["id"] == "b"
       assert calls() == %{"a" => 1, "b" => 1, "c" => 1}
 
-      assert %{"status" => "settled", "peer" => "b"} = meta["log_check"]["comparison"]
+      assert %{"status" => "other_disproven", "peer" => "b"} = meta["log_check"]["comparison"]
 
       assert_released(context)
     end
 
-    test "is settled for the peer's longer answer when the proof decides the tail",
+    test "serves the peer's longer answer as the other disproven when the proof decides the tail",
          %{chain: chain} = context do
       block = block()
       number = block_number()
@@ -485,7 +489,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert meta["selected_provider"]["id"] == "b"
       assert calls() == %{"a" => 1, "b" => 1}
 
-      assert %{"status" => "settled", "peer" => "b", "proven_blocks" => 1} ==
+      assert %{"status" => "other_disproven", "peer" => "b", "proven_blocks" => 1} ==
                Map.delete(meta["log_check"]["comparison"], "differing_blocks")
 
       assert_released(context)
