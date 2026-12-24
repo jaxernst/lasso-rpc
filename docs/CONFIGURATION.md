@@ -95,14 +95,14 @@ operator's own evidence. A header bloom that rules out the filter can establish 
 without a receipts read.
 
 Lasso tells providers apart by the domain in their URL, or by address for an IP. Two addresses
-that lead to the same node count as two, so list a node once. If a provider's HTTP and WebSocket
-URLs yield different operator keys, Lasso treats its operator as unknown. It cannot confirm
-another provider's block, and its own numbered answers stay unverified. On a chain with one provider, or for a pinned
-request, a request by block number is therefore always unverified. Verified by number does not
-mean the block is final: a reorg can still replace it. Two providers can also take their answers
-from the same node operator, and Lasso can't see that. Completeness covers the logs the block's
-header commits to; some chains return logs outside that, and Lasso can't tell when those are
-missing.
+that lead to the same node count as two, so list a node once. If a provider's HTTP and
+WebSocket URLs yield different operator keys, Lasso treats its operator as unknown. It cannot
+confirm another provider's block, and its own numbered answers stay unverified. On a chain with
+one provider, or for a pinned request, a request by block number is always unverified. Verified
+by number does not mean the block is final: a reorg can still replace it. Two providers can
+also take their answers from the same node operator, and Lasso can't see that. Completeness
+covers the logs the block's header commits to; some chains return logs outside that, and Lasso
+can't tell when those are missing.
 
 Lasso waits up to 500 ms per request for missing evidence. If
 evidence is unavailable, the caller can still receive an unverified answer. If evidence
