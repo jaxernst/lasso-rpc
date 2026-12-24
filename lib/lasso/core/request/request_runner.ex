@@ -466,20 +466,7 @@ defmodule Lasso.RPC.RequestRunner do
     {finding, plan} = LogEvidence.check(plan, walk)
     state = %{state | evidence: plan, walk: %{walk | ctx: %{walk.ctx | log_evidence: finding}}}
 
-    disputed? =
-      match?(
-        %{finding: %{verdict: {:unverified, reason}}} when reason in @disputed,
-        state.held_logs
-      )
-
-    disagreed? = disputed? or match?(%{disagreed: true}, plan)
-
-    vouched? =
-      match?(%{vouched: true}, plan) and
-        match?(%{finding: %{verdict: @contested}}, state.held_logs)
-
-    trusted? = finding.basis == :independent or vouched? or not disagreed?
-
+    {disagreed?, trusted?} = trust(finding, plan, state.held_logs)
     backed? = match?(%{backed: true}, plan)
 
     serving = if finding.verdict in @unnamed, do: :matched, else: finding.verdict
@@ -533,6 +520,18 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp verify_logs(state, report), do: {state, report}
+
+  # Whether any header disagreed in the request, and whether a complete finding may then replace
+  # the held answer: on another operator's evidence, on a cross-checked match during a dispute, or
+  # whenever nothing disagreed.
+  defp trust(finding, plan, held) do
+    disagreed? =
+      match?(%{finding: %{verdict: {:unverified, reason}}} when reason in @disputed, held) or
+        match?(%{disagreed: true}, plan)
+
+    vouched? = match?(%{vouched: true}, plan) and match?(%{finding: %{verdict: @contested}}, held)
+    {disagreed?, finding.basis == :independent or vouched? or not disagreed?}
+  end
 
   # An alternate that replaces an answer whose own header named another block or never came, or
   # that is served while any header in the request named another block, settles nothing about
