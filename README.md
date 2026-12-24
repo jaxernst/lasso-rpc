@@ -94,7 +94,11 @@ returns no error. You change providers in one place, and your apps stay as they 
   exact rules and limits.
 - **Knowing what happened.** Add `?include_meta=body` to see the provider,
   strategy, latency, and retries behind any response, or watch routing live in
-  the dashboard.
+  the dashboard. To keep your own records, turn on
+  [OpenTelemetry tracing](docs/TRACING.md): each trace names the providers
+  tried, and 1% of new traces are sampled by default.
+  [Prometheus metrics](docs/PROMETHEUS.md) give you totals, latency and errors
+  over time.
 
 ## Fit it to your apps
 
@@ -125,7 +129,7 @@ provider's method, history and log-range limits from live traffic.
 
 The dashboard shows each provider's health, circuit state, block freshness, and
 latency as the node you are viewing measures them. Providers and routing live in
-YAML, and a [reload](docs/DEPLOYMENT.md#custom-profiles-and-credentials)
+YAML, and in Docker a [reload](docs/DEPLOYMENT.md#custom-profiles-and-credentials)
 applies an edit to the running node without a restart.
 
 ### Check it yourself
@@ -159,17 +163,23 @@ profiles on port 4000. To route through your own providers, see
 [Configuration](#configuration):
 
 ```bash
-gh release download v0.15.1 --repo jaxernst/lasso-rpc \
-  --pattern 'lasso-*-linux-x86_64.tar.gz' --pattern 'lasso-*-linux-x86_64.sha256'
-sha256sum -c lasso-*-linux-x86_64.sha256
-tar -xzf lasso-*-linux-x86_64.tar.gz
+version=0.15.1
+base="https://github.com/jaxernst/lasso-rpc/releases/download/v${version}"
+curl --fail --location --remote-name "${base}/lasso-${version}-linux-x86_64.tar.gz"
+curl --fail --location --remote-name "${base}/lasso-${version}-linux-x86_64.sha256"
+sha256sum -c "lasso-${version}-linux-x86_64.sha256"
+tar -xzf "lasso-${version}-linux-x86_64.tar.gz"
 lasso/bin/lasso start
 ```
 
-`gh` needs `gh auth login` first; you can also download both files from the
-[release page](https://github.com/jaxernst/lasso-rpc/releases/tag/v0.15.1). It runs in
-the foreground: stop it with SIGTERM, or press Ctrl-C twice (the first press opens
-Erlang's break menu). Set `PORT` to serve on another port.
+It runs in the foreground: stop it with SIGTERM, or press Ctrl-C twice (the first
+press opens Erlang's break menu). Set `PORT` to serve on another port. For Linux
+aarch64, use `linux-aarch64` in place of `linux-x86_64`.
+
+For a standalone install, don't export the Docker `.env` file into your shell.
+It sets `RELEASE_COOKIE`, which turns on Erlang distribution, but not
+`LASSO_NODE_ID`, which a distributed node requires along with `SECRET_KEY_BASE`.
+See [Launching a Native Release](docs/DEPLOYMENT.md#launching-a-native-release).
 
 On macOS, run the Docker image. The macOS archive for Apple silicon is unsigned
 and meant for bundling Lasso inside another application's install. If macOS
@@ -321,7 +331,7 @@ lasso/bin/lasso start
 ```
 
 Restart the node after later edits; `reload` needs the Erlang distribution that
-a standalone node leaves off.
+the archive leaves off unless `RELEASE_COOKIE` is set.
 
 Then use `http://localhost:4000/rpc/profile/my-app/ethereum` or
 `ws://localhost:4000/ws/rpc/profile/my-app/ethereum`. In Docker, later YAML
@@ -440,7 +450,7 @@ docker compose logs --tail=100 lasso
 | Container fails to start | Look for missing environment variables or invalid YAML in the logs. Keep `public.yml`; profile filenames must match their slugs. |
 | Port 4000 is in use | Set `LASSO_PORT=4001` in `.env`, run `docker compose up -d --wait`, and use port 4001. With a standalone archive, start it with `PORT=4001`. |
 | Health passes but RPC fails | Health covers Lasso itself, not upstreams. Check provider status in the dashboard, credentials, and network access. |
-| Profile changes have no effect | Reload existing profiles on each node. After adding a profile or changing `.env` or mounts, run `docker compose up -d --force-recreate --wait`. |
+| Profile changes have no effect | Reload existing profiles on each node; a node from the standalone archive started without `RELEASE_COOKIE` needs a restart instead. After adding a profile or changing `.env` or mounts, run `docker compose up -d --force-recreate --wait`. |
 
 ## Run from source
 

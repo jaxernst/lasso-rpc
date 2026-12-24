@@ -14,7 +14,6 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
   alias Lasso.Config.ConfigStore
   alias Lasso.Core.Support.GapFiller
   alias Lasso.Events.Subscription
-  alias Lasso.Providers.{Catalog, ChainIdentity}
 
   alias Lasso.RPC.{Channel, ExecutionEnvelope, Selection}
 
@@ -22,7 +21,6 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     Backfill,
     ClientSubscriptionRegistry,
     ContinuityBudget,
-    HeadFeed,
     Ingress,
     ReplayWindow,
     StreamState
@@ -85,27 +83,6 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
       when is_binary(profile) and is_integer(chain_id) and chain_id > 0 and
              is_binary(provider_id) do
     GenServer.cast(via(profile, chain_id, key), {:upstream_established, provider_id})
-  end
-
-  @doc """
-  Moves the stream to a better provider while its current one still works, replaying the missed
-  blocks through `source`. The current provider isn't counted as failed, so it can take the
-  stream back.
-  """
-  @spec move(String.t(), pos_integer(), term(), String.t(), Channel.t()) :: :ok
-  def move(profile, chain_id, key, provider_id, %Channel{} = source),
-    do: GenServer.cast(via(profile, chain_id, key), {:move, provider_id, source})
-
-  @doc """
-  The last block delivered to the stream's clients, or nil before the first. A stream that is
-  recovering has no settled answer.
-  """
-  @spec last_delivered(String.t(), pos_integer(), term()) ::
-          {:ok, non_neg_integer() | nil} | {:error, :recovering | :unavailable}
-  def last_delivered(profile, chain_id, key) do
-    GenServer.call(via(profile, chain_id, key), :last_delivered, 1_000)
-  catch
-    :exit, _reason -> {:error, :unavailable}
   end
 
   # GenServer callbacks
@@ -201,16 +178,6 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
   end
 
   @impl true
-  def handle_call(:last_delivered, _from, state) do
-    reply =
-      if state.failover_status == :active,
-        do: {:ok, continuity_marker(state)},
-        else: {:error, :recovering}
-
-    {:reply, reply, state}
-  end
-
-  @impl true
   def handle_cast({:stream_ingress, token, message}, state) do
     Ingress.consume(token, fn -> handle_cast(message, state) end)
   end
@@ -284,20 +251,6 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
           provider_id: failed_id
         )
 
-        {:noreply, state}
-    end
-  end
-
-  # A move that arrives during a recovery waits for it to finish.
-  def handle_cast({:move, provider_id, source}, state) do
-    case state.failover_status do
-      :active ->
-        initiate_failover(state, nil, provider_id, source)
-
-      status when status in [:switching, :backfilling] ->
-        {:noreply, put_in(state.failover_context[:move_to], {provider_id, source})}
-
-      :degraded ->
         {:noreply, state}
     end
   end
@@ -686,7 +639,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
   end
 
   # Standard failover initiation with empty buffer
-  defp initiate_failover(state, old_provider_id, new_provider_id, source \\ nil) do
+  defp initiate_failover(state, old_provider_id, new_provider_id) do
     state = refresh_failover_config(state)
 
     deadline_us =
@@ -701,7 +654,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     }
 
     if is_binary(new_provider_id || old_provider_id) do
-      begin_failover(state, old_provider_id, new_provider_id || old_provider_id, [], source)
+      begin_failover(state, old_provider_id, new_provider_id || old_provider_id)
     else
       enter_degraded_mode(state, failover_budget(state))
     end
@@ -925,8 +878,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
 
   # A live repair's triggering logs stay held through every replacement attempt of this
   # recovery, since replay cannot rebuild a branch the HTTP source does not serve.
-  # A move names the HTTP `source` it proved able to replay.
-  defp begin_failover(state, old_provider_id, new_provider_id, held_logs \\ [], source \\ nil) do
+  defp begin_failover(state, old_provider_id, new_provider_id, held_logs \\ []) do
     Logger.info("Initiating failover: #{old_provider_id} -> #{new_provider_id}",
       chain_id: state.chain_id,
       key: inspect(state.key)
@@ -951,20 +903,13 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
         [old_provider_id, new_provider_id | Enum.map(state.failover_history, & &1.provider_id)]
         |> Enum.reject(&is_nil/1)
 
-      selected =
-        if source do
-          {:ok, source}
-        else
-          select_backfill_provider(
-            state.backfill_provider_selector,
-            state.profile,
-            state.chain_id,
-            new_provider_id,
-            excluded_providers
-          )
-        end
-
-      case selected do
+      case select_backfill_provider(
+             state.backfill_provider_selector,
+             state.profile,
+             state.chain_id,
+             new_provider_id,
+             excluded_providers
+           ) do
         {:ok, channel} ->
           start_replacement(
             state,
@@ -1210,13 +1155,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
           duration_ms
         )
 
-        case state.failover_context do
-          %{move_to: {next, source}} when next != provider_id ->
-            initiate_failover(final_state, nil, next, source)
-
-          _settled ->
-            {:noreply, final_state}
-        end
+        {:noreply, final_state}
 
       # Replay through the gap's top fills the missing heights by number, as replay through the
       # boundary does, without spending a recovery attempt.
@@ -1891,39 +1830,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     Enum.count(history, fn entry -> entry.failed_at > cutoff end)
   end
 
-  # Providers in the order `HeadFeed.prefer_live/1` gives: live, then recently quiet, then any.
   defp pick_next_provider(state, excluded, opts \\ []) do
-    {quiet, rejected} = doubtful_providers(state)
-
-    [quiet ++ rejected, rejected, []]
-    |> Enum.uniq()
-    |> Enum.find_value({:error, :no_providers}, fn doubtful ->
-      with {:error, _none} <- select_next_provider(state, doubtful ++ excluded, opts), do: nil
-    end)
-  end
-
-  defp doubtful_providers(state) do
-    with {:newHeads} <- subscription_key(state.key),
-         {:ok, _snapshot, plan} <-
-           Selection.capture(state.profile, state.chain_id, state.profile_admission) do
-      rejected =
-        for %{id: id, instance_id: instance_id} <- plan.providers,
-            ChainIdentity.check(instance_id, :ws) != :ok,
-            do: id
-
-      quiet =
-        for %{id: id, instance_id: instance_id} <- plan.providers,
-            id not in rejected,
-            HeadFeed.recently_quiet?(Catalog.ws_socket_id(instance_id)),
-            do: id
-
-      {quiet, rejected}
-    else
-      _logs_or_withdrawn -> {[], []}
-    end
-  end
-
-  defp select_next_provider(state, excluded, opts) do
     include_half_open = Keyword.get(opts, :include_half_open, true)
 
     case Selection.select_provider(
