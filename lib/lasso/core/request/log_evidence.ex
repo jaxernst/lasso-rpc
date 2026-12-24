@@ -649,8 +649,6 @@ defmodule Lasso.RPC.LogEvidence do
       else: {:unverified, :sources_disagree}
   end
 
-  defp judge_side(_side, _headers, _unreadable), do: {:unverified, :unreadable_answer}
-
   defp watch(plan, pid, selector),
     do: %{plan | owners: Map.put(plan.owners, Process.monitor(pid), selector)}
 
