@@ -1353,7 +1353,9 @@ schedule if the request started at or after the time the rest began or was last
 extended. The start is reckoned as the time the answer arrived less the attempt's
 latency, so a slow answer sent just before a refusal can end that rest early, and the
 provider is then refused once more. A chain identity probe's refusal, HTTP 402
-included, rests the provider by the same rule. While it rests, the provider ranks after every
+included, rests the provider by the same rule, also while the instance's circuit breaker is
+restarting or not yet started. A rest recorded under a breaker that has since restarted
+plays no part in the new breaker's rests. While it rests, the provider ranks after every
 provider that is not resting, and it still serves when no other route remains. The
 rest covers that transport of that instance only, so the provider's other transport and its other chains keep serving.
 When two profiles share a provider, one profile can keep ranking it last for up to an

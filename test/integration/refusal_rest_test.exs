@@ -1,6 +1,7 @@
 defmodule Lasso.RefusalRestTest do
   use ExUnit.Case, async: false
 
+  alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Providers
   alias Lasso.Testing.ChainHelper
 
@@ -591,6 +592,79 @@ defmodule Lasso.RefusalRestTest do
     end
   end
 
+  describe "a provider whose breaker stops" do
+    test "rests for a probe's refusal while stopped, until its stated wait runs out", ctx do
+      {chain, probed_at} = probe_refused_while_stopped(ctx, "2")
+
+      for _ <- 1..10, do: assert(answered_by(chain) == "second")
+      assert drain(chain, "first") == []
+
+      Process.sleep(max(probed_at + 1_500 - now_ms(), 0))
+      assert answered_by(chain) == "second"
+      Process.sleep(max(probed_at + 2_400 - now_ms(), 0))
+      assert answered_by(chain) == "first"
+    end
+
+    test "ends a probe's rest from while stopped when it answers a read sent after", ctx do
+      {chain, _probed_at} = probe_refused_while_stopped(ctx, "5")
+      assert answered_by(chain) == "second"
+
+      set(ctx.modes, "second", :busy)
+      assert answered_by(chain) == "first"
+      set(ctx.modes, "second", :ok)
+      Process.sleep(400)
+      assert answered_by(chain) == "first"
+    end
+
+    test "keeps doubling and first rests after a probe's rest from while stopped", ctx do
+      {chain, probed_at} = probe_refused_while_stopped(ctx, "2")
+      set(ctx.modes, "first", :busy)
+      asks = asks_while_reading(chain, 4_000)
+      gaps = asks |> Enum.chunk_every(2, 1, :discard) |> Enum.map(fn [a, b] -> b - a end)
+
+      assert [first_ask | _] = asks
+      assert first_ask >= probed_at + 1_900, "asked #{first_ask - probed_at} ms after the probe"
+      assert length(gaps) == 2, "gaps #{inspect(gaps)}"
+
+      for {gap, rest} <- Enum.zip(gaps, [500, 1_000]),
+          do: assert(gap >= rest - 20 and gap < rest + 300, "gaps #{inspect(gaps)}")
+
+      set(ctx.modes, "first", :ok)
+      assert eventually_answered_by(chain, "first", 3_000)
+      set(ctx.modes, "first", :busy)
+      assert answered_by(chain) == "second"
+      set(ctx.modes, "first", :ok)
+      Process.sleep(100)
+      assert answered_by(chain) == "second"
+      Process.sleep(300)
+      assert answered_by(chain) == "first"
+    end
+
+    test "a probe's rest from before it stopped leaves the next breaker's refusal its own rest",
+         ctx do
+      chain = chain(ctx.base, ["first", "second"], probing())
+      chain_name = Integer.to_string(chain)
+      assert eventually_answered_by(chain, "first", 5_000)
+      set(ctx.modes, {"first", :chain_id}, {:header_wait, "5"})
+      flush_probes("first", chain_name)
+      assert_receive {:chain_id, "first", ^chain_name}, 5_000
+      set(ctx.modes, {"first", :chain_id}, :chain)
+      Process.sleep(100)
+      assert answered_by(chain) == "second"
+
+      set(ctx.modes, "first", :busy)
+      restart_breaker(chain, "first")
+      drain(chain, "first")
+      assert answered_by(chain) == "second"
+      assert [_] = drain(chain, "first")
+      set(ctx.modes, "first", :ok)
+      Process.sleep(100)
+      assert answered_by(chain) == "second"
+      Process.sleep(300)
+      assert answered_by(chain) == "first"
+    end
+  end
+
   describe "an only provider whose plan is topped up" do
     # The hour has no shorter setting. An app read reaches an only provider even while it rests,
     # and its answer ends the rest; the probe then returns after its own 30 s rate-limit backoff.
@@ -812,6 +886,38 @@ defmodule Lasso.RefusalRestTest do
       0 -> :ok
     end
   end
+
+  defp probe_refused_while_stopped(ctx, wait) do
+    chain = chain(ctx.base, ["first", "second"], probing())
+    chain_name = Integer.to_string(chain)
+    assert eventually_answered_by(chain, "first", 5_000)
+    drain(chain, "first")
+
+    restart_breaker(chain, "first", fn ->
+      set(ctx.modes, {"first", :chain_id}, {:header_wait, wait})
+      flush_probes("first", chain_name)
+      assert_receive {:chain_id, "first", ^chain_name}, 5_000
+      probed_at = now_ms()
+      set(ctx.modes, {"first", :chain_id}, :chain)
+      Process.sleep(100)
+      {chain, probed_at}
+    end)
+  end
+
+  defp restart_breaker(chain, name, while_stopped \\ fn -> :ok end) do
+    instance_id = Providers.Catalog.lookup_instance_id("public", chain, name)
+    supervisor = Lasso.Providers.InstanceSupervisor.via_name(instance_id)
+    :ok = Supervisor.terminate_child(supervisor, {:circuit, :http})
+    result = while_stopped.()
+    {:ok, _pid} = Supervisor.restart_child(supervisor, {:circuit, :http})
+    # A restarted breaker starts half-open; close it so reads see only the rest.
+    breaker = CircuitBreaker.owner({instance_id, :http})
+    CircuitBreaker.close(breaker)
+    %{state: :closed} = CircuitBreaker.get_state(breaker)
+    result
+  end
+
+  defp now_ms, do: System.monotonic_time(:millisecond)
 
   defp flush_heads(name, chain) do
     receive do
