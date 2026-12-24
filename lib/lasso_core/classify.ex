@@ -590,15 +590,15 @@ defmodule LassoCore.Classify do
 
   @per_second_or_minute ~r/\bper[\s-]+(?:second|minute|sec|min)\b|\/\s*(?:second|minute|sec|min)\b|\b(?:rps|rpm)\b/
 
-  @doc """
-  Returns true when a response unambiguously reports an exhausted allowance.
+  @allowance_scope ~r/\b(?:day|daily|month|monthly|credits?)\b|\bplan allowance\b|\b(?:limit|quota|allowance) (?:for|of|on) (?:your|the) (?:current )?plan\b/
 
-  Bare throttling messages do not qualify because they should retain the normal
-  retry cadence. Windowed limits, depleted credits, HTTP 402, and exhausted
-  plan or quota messages qualify for longer-lived capacity handling. A limit per
-  second or per minute refills by itself, so its wording qualifies only when it also
-  names a day, a month or a plan. A refusal about one request's size or span never
-  qualifies, because another request may be served.
+  @doc """
+  Returns true when a response plainly reports a spent allowance: HTTP 402, or wording
+  that says a day's, a month's or a plan's allowance, or the credits, are used up.
+
+  Anything unclear does not qualify and keeps the ordinary retry cadence: bare
+  throttling, a quota with no day, month, plan or credits named, any limit per second
+  or per minute, and any refusal about one request's size, range or results.
   """
   @spec quota_exhausted?(map() | integer() | String.t()) :: boolean()
   def quota_exhausted?(402), do: true
@@ -613,8 +613,7 @@ defmodule LassoCore.Classify do
 
     :lists.any(&affirmative_quota_exhaustion?/1, String.split(message, ~r/[.;!]|\bbut\b/)) and
       not contains_any?(message, @one_request_patterns) and
-      (not Regex.match?(@per_second_or_minute, message) or
-         contains_any?(message, ["day", "daily", "month", "plan"]))
+      not Regex.match?(@per_second_or_minute, message)
   end
 
   def quota_exhausted?(_value), do: false
@@ -637,18 +636,7 @@ defmodule LassoCore.Classify do
         "used up"
       ])
 
-    quota_scope? =
-      contains_any?(clause, [
-        "daily",
-        "monthly",
-        "quota",
-        "credits",
-        "plan allowance",
-        "usage limit for your current plan",
-        "billing period"
-      ])
-
-    exhausted? and quota_scope? and not negated?
+    exhausted? and Regex.match?(@allowance_scope, clause) and not negated?
   end
 
   @doc """
