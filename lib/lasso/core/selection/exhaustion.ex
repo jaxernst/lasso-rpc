@@ -188,8 +188,7 @@ defmodule Lasso.RPC.Selection.Exhaustion do
 
     health = InstanceState.read_health(provider.instance_id)
 
-    rate_limit =
-      InstanceState.read_rate_limit(provider.instance_id, transport, include_learned: false)
+    rate_limit = InstanceState.read_rate_limit(provider.instance_id, transport)
 
     reasons =
       []

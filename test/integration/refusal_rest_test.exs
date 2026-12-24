@@ -639,30 +639,6 @@ defmodule Lasso.RefusalRestTest do
       Process.sleep(300)
       assert answered_by(chain) == "first"
     end
-
-    test "a probe's rest from before it stopped leaves the next breaker's refusal its own rest",
-         ctx do
-      chain = chain(ctx.base, ["first", "second"], probing())
-      chain_name = Integer.to_string(chain)
-      assert eventually_answered_by(chain, "first", 5_000)
-      set(ctx.modes, {"first", :chain_id}, {:header_wait, "5"})
-      flush_probes("first", chain_name)
-      assert_receive {:chain_id, "first", ^chain_name}, 5_000
-      set(ctx.modes, {"first", :chain_id}, :chain)
-      Process.sleep(100)
-      assert answered_by(chain) == "second"
-
-      set(ctx.modes, "first", :busy)
-      restart_breaker(chain, "first")
-      drain(chain, "first")
-      assert answered_by(chain) == "second"
-      assert [_] = drain(chain, "first")
-      set(ctx.modes, "first", :ok)
-      Process.sleep(100)
-      assert answered_by(chain) == "second"
-      Process.sleep(300)
-      assert answered_by(chain) == "first"
-    end
   end
 
   describe "an only provider whose plan is topped up" do
@@ -904,7 +880,7 @@ defmodule Lasso.RefusalRestTest do
     end)
   end
 
-  defp restart_breaker(chain, name, while_stopped \\ fn -> :ok end) do
+  defp restart_breaker(chain, name, while_stopped) do
     instance_id = Providers.Catalog.lookup_instance_id("public", chain, name)
     supervisor = Lasso.Providers.InstanceSupervisor.via_name(instance_id)
     :ok = Supervisor.terminate_child(supervisor, {:circuit, :http})

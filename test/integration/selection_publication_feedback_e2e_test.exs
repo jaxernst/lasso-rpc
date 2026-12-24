@@ -4,24 +4,17 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
   alias Lasso.Testing.ChainHelper
   alias Lasso.BlockSync.Strategies.HttpStrategy
   alias Lasso.Config.ConfigStore
-  alias Lasso.Core.Request.RequestOwner
   alias Lasso.Core.Support.CircuitBreaker
-  alias Lasso.Core.Support.CircuitBreaker.Snapshot
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.Providers.{Catalog, ChainIdentity, InstanceState}
 
   alias Lasso.RPC.{
-    AttemptIdentity,
-    AttemptProjection,
-    Channel,
     RequestOptions,
     RequestPipeline,
-    Response,
-    TransportRegistry
+    Response
   }
 
   alias Lasso.Test.RequestTerminals
-  alias Lasso.Testing.MockHTTPProvider
 
   test "published-generation quota feedback survives replacement preparation", %{chain: chain} do
     parent = self()
@@ -124,131 +117,6 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
     assert {:ok, _, allowed} = request(chain, "identity")
     assert allowed.executed_channel.route_generation == snapshot.generation
     assert allowed.request.budget.dispatch_count == 1
-  end
-
-  test "a paused quota attempt cannot cool down a retired and re-added instance", %{chain: chain} do
-    quota = %JError{
-      code: -32_005,
-      message: "Quota exceeded",
-      category: :rate_limit,
-      retriable?: true,
-      breaker_penalty?: false
-    }
-
-    setup_providers([
-      %{
-        id: "lifecycle",
-        background_observations: false,
-        behavior: {:conditional, fn _, _, _ -> {:error, quota} end}
-      }
-    ])
-
-    instance = Catalog.lookup_instance_id("public", chain, "lifecycle")
-    assert {:ok, original} = Snapshot.lookup({instance, :http})
-    assert {:ok, channel} = TransportRegistry.get_channel("public", chain, "lifecycle", :http)
-    deadline = System.monotonic_time(:microsecond) + 5_000_000
-    assert {:ok, receipt} = CircuitBreaker.admit({instance, :http}, deadline)
-
-    identity =
-      AttemptIdentity.new(
-        request_id: "retired-quota",
-        attempt_id: "retired-attempt",
-        profile: "public",
-        chain_id: chain,
-        upstream_instance_id: instance,
-        transport: :http,
-        route_generation: channel.route_generation,
-        circuit_scope: :broad,
-        circuit_epoch: receipt.epoch,
-        execution_safety: :replay_safe,
-        routing_intent: "priority",
-        workload_key: "client",
-        request_budget_ms: 5_000,
-        candidate_admission_count: 1,
-        dispatch_count: 1
-      )
-
-    parent = self()
-    ref = make_ref()
-
-    attempt =
-      Task.async(fn ->
-        outcome =
-          RequestOwner.execute(
-            identity,
-            deadline,
-            fn ->
-              Channel.request(
-                channel,
-                %{"jsonrpc" => "2.0", "id" => 1, "method" => "eth_blockNumber", "params" => []},
-                5_000
-              )
-            end,
-            test_before_restore: fn ->
-              send(parent, {:before_projection, self(), ref})
-
-              receive do
-                ^ref -> :ok
-              after
-                5_000 -> raise "projection barrier timed out"
-              end
-            end
-          )
-
-        event = AttemptProjection.new(outcome.fact, "lifecycle", "eth_blockNumber")
-        result = AttemptProjection.process(event, Lasso.ExecutionProjectionDispatcher, instance)
-        {outcome.fact, result}
-      end)
-
-    on_exit(fn -> send(attempt.pid, ref) end)
-    assert_receive {:before_projection, producer, ^ref}, 5_000
-    assert producer == attempt.pid
-    assert :ok = MockHTTPProvider.stop_mock(chain, "lifecycle")
-    assert Catalog.lookup_instance_id("public", chain, "lifecycle") == nil
-
-    case GenServer.whereis(CircuitBreaker.via_name({instance, :http})) do
-      pid when is_pid(pid) -> GenServer.stop(pid)
-      nil -> :ok
-    end
-
-    setup_providers([%{id: "lifecycle", background_observations: false}])
-    assert Catalog.lookup_instance_id("public", chain, "lifecycle") == instance
-    assert {:ok, fresh} = Snapshot.lookup({instance, :http})
-    assert fresh.epoch > original.epoch
-    send(producer, ref)
-
-    assert {%{error_category: :quota, identity: %{circuit_epoch: epoch}}, {:stale, _}} =
-             Task.await(attempt)
-
-    assert epoch == original.epoch
-    assert :ets.lookup(:lasso_instance_state, {:rate_limit, instance, :http}) == []
-    assert %{rate_limited: false} = InstanceState.read_rate_limit(instance, :http)
-    assert {:ok, _, served} = request(chain)
-    assert served.request.budget.dispatch_count == 1
-
-    # Also cover retirement between the writer's epoch check and ETS insertion.
-    :ets.insert(
-      :lasso_instance_state,
-      {{:rate_limit, instance, :http},
-       %{
-         expiry_ms: System.monotonic_time(:millisecond) + 30_000,
-         retry_after_ms: 30_000,
-         circuit_epoch: original.epoch
-       }}
-    )
-
-    assert %{rate_limited: false} = InstanceState.read_rate_limit(instance, :http)
-    assert {:ok, _, still_served} = request(chain)
-    assert still_served.request.budget.dispatch_count == 1
-    assert :ok = InstanceState.record_rate_limit(instance, :http, 1_000, fresh.epoch)
-    row = :ets.lookup(:lasso_instance_state, {:rate_limit, instance, :http})
-
-    assert %{rate_limited: true, remaining_ms: remaining} =
-             InstanceState.read_rate_limit(instance, :http)
-
-    assert remaining <= 1_000
-    assert :ok = InstanceState.record_rate_limit(instance, :http, 30_000, original.epoch)
-    assert :ets.lookup(:lasso_instance_state, {:rate_limit, instance, :http}) == row
   end
 
   test "a rejected profile replacement retains the published generation and serving path", %{

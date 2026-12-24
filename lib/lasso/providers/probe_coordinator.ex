@@ -485,6 +485,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
       Jason.encode!(%{"jsonrpc" => "2.0", "method" => "eth_chainId", "params" => [], "id" => 1})
 
     request = Finch.build(:post, url, headers, body)
+    sent_ms = System.monotonic_time(:millisecond)
 
     result =
       run_probe_request(fn ->
@@ -499,7 +500,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
                 _ -> nil
               end
           ],
-          &handle_probe_response_with_cooldown(&1, instance_id, chain_id, observation)
+          &handle_probe_response_with_cooldown(&1, instance_id, chain_id, observation, sent_ms)
         )
       end)
 
@@ -512,12 +513,12 @@ defmodule Lasso.Providers.ProbeCoordinator do
     end
   end
 
-  defp handle_probe_response_with_cooldown(response, instance_id, chain_id, observation) do
+  defp handle_probe_response_with_cooldown(response, instance_id, chain_id, observation, sent_ms) do
     result = handle_http_probe_response(response, instance_id, chain_id, observation)
 
     case {result, response} do
       {{^instance_id, {:rate_limited, _}}, {:ok, payload}} ->
-        InstanceState.record_refusal(instance_id, :http, probe_rest_ms(payload))
+        InstanceState.rest(instance_id, :http, {:refused, probe_rest_ms(payload)}, sent_ms)
 
       _ ->
         :ok
