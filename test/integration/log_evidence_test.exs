@@ -1116,6 +1116,33 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert_verdict({:contradicted, :different_block}, :independent)
   end
 
+  test "an answering provider the profile doesn't route headers to never confirms a missing log",
+       %{chain: chain} do
+    add_upstreams(chain, [{"a", [], block()}, {"b", expected(), block()}])
+    route(chain, %{"eth_getBlockByNumber" => %{"only" => ["b"]}})
+
+    response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
+    assert response["result"] == []
+    assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+    assert_verdict({:unverified, :unconfirmed}, :independent)
+    refute Map.has_key?(calls(), {"a", "eth_getBlockByNumber"})
+  end
+
+  test "a block the cross-check disputed is backed by an operator other than the one that disputed it",
+       %{chain: chain} do
+    add_upstreams(chain, [
+      {"a", expected(), block()},
+      {"a2", :server_error, block(), %{host: "a.localhost"}},
+      {"c", :server_error, split_block()},
+      {"d", :server_error, block()}
+    ])
+
+    response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
+    assert response["result"] == expected()
+    assert response["lasso_meta"]["selected_provider"]["id"] == "a"
+    assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+  end
+
   test "an answering provider the profile doesn't route headers to is not asked to name its block",
        %{chain: chain} do
     add_upstreams(chain, [{"a", [], block()}, {"b", [], block()}])
