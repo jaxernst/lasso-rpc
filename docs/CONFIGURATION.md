@@ -562,13 +562,13 @@ Each provider covers the chains below with one key. A chain or WebSocket address
 
 | Name | Chains | WebSocket |
 |------|--------|-----------|
-| `alchemy` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, arbitrum-sepolia, optimism, bsc, unichain, world, tempo, robinhood | ethereum, ethereum-sepolia, arbitrum, optimism |
+| `alchemy` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, arbitrum-sepolia, optimism, bsc, unichain, world, tempo, robinhood | all |
 | `infura` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, arbitrum-sepolia, optimism, bsc, unichain, robinhood | all but unichain |
 | `ankr` | ethereum, ethereum-sepolia, base, arbitrum, optimism, bsc, world, robinhood | all |
 | `drpc` | all 12 | all |
 | `tenderly` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, arbitrum-sepolia, optimism, unichain, tempo | all |
 | `blockpi` | ethereum, ethereum-sepolia, base, base-sepolia, optimism, bsc, unichain, robinhood | all |
-| `dwellir` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, optimism, bsc, world, tempo, robinhood | ethereum, ethereum-sepolia, base, base-sepolia, optimism, robinhood |
+| `dwellir` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, optimism, bsc, world, tempo, robinhood | all |
 | `thirdweb` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, arbitrum-sepolia, optimism, bsc, unichain | none |
 | `chainstack` | ethereum, ethereum-sepolia, base, arbitrum, optimism (multichain auth token) | ethereum, base |
 

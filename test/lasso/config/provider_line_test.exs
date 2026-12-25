@@ -50,9 +50,11 @@ defmodule Lasso.Config.ProviderLineTest do
       assert Enum.map(chains["world"].providers, & &1.id) == ["alchemy", "drpc"]
       assert url(chains["world"], "drpc") == "https://lb.drpc.live/worldchain/#{@other}"
       assert ws(chains["world"], "drpc") == "wss://lb.drpc.org/worldchain/#{@other}"
-      assert ws(base, "alchemy") == nil
-      assert ws(chains["world"], "alchemy") == nil
-      assert ws(chains["unichain"], "alchemy") == nil
+      assert ws(base, "alchemy") == "wss://base-mainnet.g.alchemy.com/v2/#{@key}"
+      assert ws(chains["world"], "alchemy") == "wss://worldchain-mainnet.g.alchemy.com/v2/#{@key}"
+
+      assert ws(chains["unichain"], "alchemy") ==
+               "wss://unichain-mainnet.g.alchemy.com/v2/#{@key}"
     end
 
     test "public adds the shipped free providers in list order", ctx do
@@ -287,7 +289,8 @@ defmodule Lasso.Config.ProviderLineTest do
              "id" => "alchemy",
              "name" => "Alchemy",
              "priority" => 1,
-             "url" => "https://base-mainnet.g.alchemy.com"
+             "url" => "https://base-mainnet.g.alchemy.com",
+             "ws_url" => "wss://base-mainnet.g.alchemy.com"
            }
 
     refute out =~ "KEYplanted"
@@ -308,7 +311,8 @@ defmodule Lasso.Config.ProviderLineTest do
       for {id, chain, url, ws} <- [
             {"alchemy", "arbitrum", "https://arb-mainnet.g.alchemy.com/v2/K",
              "wss://arb-mainnet.g.alchemy.com/v2/K"},
-            {"alchemy", "bsc", "https://bnb-mainnet.g.alchemy.com/v2/K", nil},
+            {"alchemy", "bsc", "https://bnb-mainnet.g.alchemy.com/v2/K",
+             "wss://bnb-mainnet.g.alchemy.com/v2/K"},
             {"alchemy", "ethereum", "https://eth-mainnet.g.alchemy.com/v2/K",
              "wss://eth-mainnet.g.alchemy.com/v2/K"},
             {"infura", "base", "https://base-mainnet.infura.io/v3/K",
@@ -329,8 +333,10 @@ defmodule Lasso.Config.ProviderLineTest do
             {"chainstack", "optimism", "https://optimism-mainnet.core.chainstack.com/K", nil},
             {"chainstack", "base", "https://base-mainnet.core.chainstack.com/K",
              "wss://base-mainnet.core.chainstack.com/K"},
-            {"dwellir", "arbitrum", "https://api-arbitrum-mainnet-archive.n.dwellir.com/K", nil},
-            {"dwellir", "world", "https://api-worldchain-mainnet.n.dwellir.com/K", nil}
+            {"dwellir", "arbitrum", "https://api-arbitrum-mainnet-archive.n.dwellir.com/K",
+             "wss://api-arbitrum-mainnet-archive.n.dwellir.com/K"},
+            {"dwellir", "world", "https://api-worldchain-mainnet.n.dwellir.com/K",
+             "wss://api-worldchain-mainnet.n.dwellir.com/K"}
           ] do
         provider = ProviderTable.provider(ProviderTable.fetch(id), chain, "K")
         assert provider["url"] == url

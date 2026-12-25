@@ -30,14 +30,24 @@ defmodule Lasso.Config.ProviderTable do
       name: "Alchemy",
       docs: [
         "https://www.alchemy.com/docs/reference/node-supported-chains",
-        "https://www.alchemy.com/docs/reference/subscription-api",
-        "https://www.alchemy.com/docs/reference/subscription-api-endpoints"
+        "https://www.alchemy.com/rpc/ethereum",
+        "https://www.alchemy.com/rpc/ethereum-sepolia",
+        "https://www.alchemy.com/rpc/base",
+        "https://www.alchemy.com/rpc/base-sepolia",
+        "https://www.alchemy.com/rpc/arbitrum",
+        "https://www.alchemy.com/rpc/arbitrum-sepolia",
+        "https://www.alchemy.com/rpc/optimism",
+        "https://www.alchemy.com/rpc/bnb",
+        "https://www.alchemy.com/rpc/unichain",
+        "https://www.alchemy.com/rpc/worldchain",
+        "https://www.alchemy.com/rpc/tempo",
+        "https://www.alchemy.com/rpc/robinhood"
       ],
-      # WebSocket on the chains the Subscription API page and the docs' examples name.
       read_on: ~D[2026-12-25],
       http: "https://{network}.g.alchemy.com/v2/{key}",
+      # Each chain's /rpc page prints its WebSocket address with the key.
       ws: "wss://{network}.g.alchemy.com/v2/{key}",
-      ws_chains: ["ethereum", "ethereum-sepolia", "arbitrum", "optimism"],
+      ws_chains: :all,
       chains: %{
         "ethereum" => "eth-mainnet",
         "ethereum-sepolia" => "eth-sepolia",
@@ -185,20 +195,16 @@ defmodule Lasso.Config.ProviderTable do
         "https://www.dwellir.com/docs/tempo",
         "https://www.dwellir.com/docs/robinhood",
         "https://www.dwellir.com/docs/world-chain",
-        "https://www.dwellir.com/docs/llms.txt"
+        "https://www.dwellir.com/docs/llms.txt",
+        "https://www.dwellir.com/networks/arbitrum",
+        "https://www.dwellir.com/networks/binance-smart-chain",
+        "https://www.dwellir.com/networks/tempo",
+        "https://www.dwellir.com/networks/world-chain"
       ],
       read_on: ~D[2026-12-25],
       http: "https://{network}.n.dwellir.com/{key}",
       ws: "wss://{network}.n.dwellir.com/{key}",
-      # WebSocket where the chain's page shows it.
-      ws_chains: [
-        "ethereum",
-        "ethereum-sepolia",
-        "base",
-        "base-sepolia",
-        "optimism",
-        "robinhood"
-      ],
+      ws_chains: :all,
       chains: %{
         "ethereum" => "api-ethereum-mainnet",
         "ethereum-sepolia" => "api-ethereum-sepolia",
