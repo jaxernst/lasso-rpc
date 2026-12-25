@@ -39,7 +39,7 @@ The peer is served in three cases only:
 
 1. The lane failed: `not_compared` with reason `lane_failed` or `deadline`.
 2. Receipts disprove the lane's answer, and no other operator's header refutes the peer: `other_disproven`.
-3. The lane's own provider says it hasn't reached the block, and nothing known contradicts it: `not_compared` with reason `behind`.
+3. The lane's own provider says it hasn't reached the block, nothing known contradicts it, and the proof matched the peer at that height with no third operator's header naming another block there: `not_compared` with reason `behind`.
 
 - **Disproof.** An answer is disproven when its rows disagree with the receipts of the block they name, or when it leaves out logs that the receipts of the block its own provider's header names hold. One disproven height disproves the answer, however many other heights went unchecked. Two disproven answers end in the dispute error (`both_disproven`), and a disproven answer is never served, whichever side is short. A header never disproves rows: rows their own provider's header disowns are judged by the receipts of the block they name. A block no provider produces, a failed read or a late one convicts no one, since a null may only mean a provider is on the other branch.
 - **A third operator against both.** A disproven side doesn't make the other right. When a third operator's header names a block the remaining side's rows aren't of, the request ends in the dispute error (`third_named_other`), unless the remaining side is the lane and the peer's own header names the lane's block there. A late or absent third header counts against no one.
@@ -58,6 +58,7 @@ Costs of the wide check:
 - An honest lane becomes the retryable error when a third operator shares the other side's abandoned block. In a reorg every lagging provider holds the same abandoned block, so a third header naming the peer's block is as likely lag as truth.
 - An honest lane whose block no other operator backs, beside a peer on another block that receipts can't disprove, becomes the retryable error.
 - Two operators on the same wrong block agree, and the answer is served `compared`.
+- With only two operators, a peer on an abandoned block whose header service is slow or refuses reads can't back the lane with its own header, so an honest lane becomes the retryable error during a reorg.
 
 ## Operator keys
 

@@ -534,22 +534,30 @@ defmodule Lasso.Integration.LogQuorumFullTest do
 
     # One provider answers logs from one node and headers by number from another: its logs are
     # honest, abandoned or missing the top block, against a header node that is right, abandoned
-    # or behind, on either side, beside a provider that is honest or abandoned and a third
-    # instance that is right, abandoned or absent. The canonical top block holds rows or none,
-    # and heads are unknown or fresh above the range. Whatever the cell, a wrong answer the two
-    # sides do not share is never marked other than `not_compared`, and abandoned rows are served
-    # only where the check off would serve them, as the lane's. The one stated limit: a split
-    # provider with no rows at the top whose header node names the abandoned top block is
-    # disproven by that block's receipts, so beside an abandoned opponent the abandoned rows are
-    # served `other_disproven`.
+    # or behind, on either side. Its opponent is right, holds an abandoned top block, or is behind,
+    # and a third instance is right, abandoned or absent. The canonical top block holds rows or
+    # none, so honest logs may be rightly empty there, and heads are unknown or known, with a
+    # behind opponent's head below the range, so that it is never the peer. Whatever the cell:
+    #
+    # - a wrong answer is marked `not_compared` unless the lane and the peer share it;
+    # - an honest lane is never replaced by another answer;
+    # - an honest lane that a canonical third backs, or that holds every row of every other
+    #   provider's, never ends in the error, where off would have served it.
+    #
+    # The stated limits, each a rule of the check: a split provider without rows at the top whose
+    # header node names the abandoned top block another provider holds is disproven by that
+    # block's receipts, so the abandoned rows may be served `other_disproven` or end in the error;
+    # a lane without rows at the top whose header node lacks the top block is behind under unknown
+    # heads, so the longer answer is served `not_compared`, and under known heads ends in the
+    # `header_gap` error, which backing does not lift.
     for top <- [:rows, :empty],
         logs <- [:honest, :stale, :lagging],
         not (top == :empty and logs == :lagging),
         headers <- [:canon, :orphan, :low],
         side <- [:lane, :peer],
-        other <- [:honest, :stale],
+        other <- [:honest, :top_stale, :behind],
         third <- [:canon, :orphan, :absent],
-        heads <- [:unknown, :fresh] do
+        heads <- [:unknown, :known] do
       test "split #{logs} logs, #{headers} headers on the #{side}, other #{other}, " <>
              "third #{third}, top #{top}, heads #{heads}",
            %{chain: chain} = context do
@@ -563,16 +571,25 @@ defmodule Lasso.Integration.LogQuorumFullTest do
         branches = %{
           canon: blocks([below, canon_top]),
           orphan: blocks([below_side, top_side]),
+          top_orphan: blocks([below, top_side]),
           low: blocks([below])
         }
 
         rows = %{
           honest: rows_of(below) ++ rows_of(canon_top),
           stale: rows_of(below_side) ++ rows_of(top_side),
-          lagging: rows_of(below)
+          top_stale: rows_of(below) ++ rows_of(top_side),
+          lagging: rows_of(below),
+          behind: rows_of(below)
         }
 
-        on = %{honest: :canon, stale: :orphan, lagging: :low}
+        on = %{
+          honest: :canon,
+          stale: :orphan,
+          top_stale: :top_orphan,
+          lagging: :low,
+          behind: :low
+        }
 
         split =
           branches[on[unquote(logs)]]
@@ -596,24 +613,46 @@ defmodule Lasso.Integration.LogQuorumFullTest do
         upstreams = [{"a", lane_rows, lane_up}, {"b", peer_rows, peer_up}] ++ third
         add_upstreams(chain, upstreams)
 
-        if unquote(heads) == :fresh,
-          do: put_heights(chain, for({id, _, _} <- upstreams, do: {id, block_number() + 2}))
+        if unquote(heads) == :known do
+          behind = if unquote(side) == :lane, do: "b", else: "a"
+
+          put_heights(
+            chain,
+            for {id, _, _} <- upstreams do
+              if unquote(other) == :behind and id == behind,
+                do: {id, block_number() - 1},
+                else: {id, block_number() + 2}
+            end
+          )
+        end
 
         reply = meta(chain, block_filter())
         comparison = get_in(reply, ["lasso_meta", "log_check", "comparison"]) || %{}
+        honest_lane? = lane_rows == rows.honest
+        others = for {id, rows, _up} <- upstreams, id != "a", do: rows
+
+        short? =
+          unquote(logs) == :lagging or (unquote(logs) == :honest and unquote(top) == :empty)
+
+        abandoned? =
+          unquote(headers) == :orphan and short? and
+            (unquote(other) == :top_stale or unquote(third) == :orphan)
+
+        lag? = unquote(side) == :lane and unquote(headers) == :low and short?
 
         if Map.has_key?(reply, "result") do
-          limit? =
-            unquote(headers) == :orphan and unquote(other) == :stale and
-              (unquote(logs) == :lagging or (unquote(logs) == :honest and unquote(top) == :empty))
+          shared? = Enum.member?(others, reply["result"]) and reply["result"] == lane_rows
 
-          if reply["result"] != rows.honest and lane_rows != peer_rows and not limit?,
+          if reply["result"] != rows.honest and not shared? and not abandoned?,
             do: assert(comparison["status"] == "not_compared")
 
-          if reply["result"] == rows.stale and not limit?,
-            do: assert(lane_rows == rows.stale)
+          if honest_lane? and not abandoned? and not (lag? and unquote(heads) == :unknown),
+            do: assert(reply["result"] == rows.honest)
         else
           assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} = reply
+          holds_all? = Enum.all?(others, &(&1 -- lane_rows == []))
+          excused? = abandoned? or (lag? and unquote(heads) == :known)
+          refute honest_lane? and not excused? and (unquote(third) == :canon or holds_all?)
         end
 
         assert_released(context, :any)
