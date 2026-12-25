@@ -85,7 +85,9 @@ returns no error. You change providers in one place, and your apps stay as they 
   caps, or no `debug` and `trace` up front.
 - **Dropped WebSockets.** Matching `newHeads` and `logs` subscriptions share one
   upstream. When it fails, Lasso moves to another provider and backfills missed
-  blocks and logs over HTTP.
+  blocks and logs over HTTP. A `logs` subscription can still miss events if the
+  provider used for backfill reports a block before it can return that block’s
+  logs.
 - **Block height going backwards.** When requests move between providers, the latest
   block can appear to drop. Turn on
   [block regression protection](docs/BLOCK_CONTINUITY.md) for a chain
