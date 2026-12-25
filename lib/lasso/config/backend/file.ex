@@ -41,7 +41,7 @@ defmodule Lasso.Config.Backend.File do
 
   require Logger
 
-  alias Lasso.Config.{ChainConfig, FileSchema, ProfileId}
+  alias Lasso.Config.{ChainConfig, FileSchema, ProfileId, ProviderLine}
   alias Lasso.Fleet.Document
 
   @type state :: %{
@@ -98,6 +98,28 @@ defmodule Lasso.Config.Backend.File do
       |> load_all_profiles_from_files()
     else
       {:error, {:profiles_dir_missing, profiles_dir}}
+    end
+  end
+
+  @doc """
+  Each profile's chains as loading sees them, after its provider line is expanded.
+  Call it once `validate_all/1` has accepted the directory.
+  """
+  @spec expanded_chains(String.t()) :: [{String.t(), map()}]
+  def expanded_chains(profiles_dir) when is_binary(profiles_dir) do
+    for path <- list_profile_files(profiles_dir) do
+      slug = Path.basename(path, ".yml")
+      {:ok, body} = path |> File.read!() |> profile_body()
+      {slug, ProviderLine.expand(body, slug)["chains"]}
+    end
+  end
+
+  defp profile_body(content) do
+    if String.starts_with?(String.trim(content), "---") do
+      [_frontmatter, body] = String.split(content, ~r/\r?\n---\r?\n/, parts: 2)
+      YamlElixir.read_from_string(body)
+    else
+      YamlElixir.read_from_string(content)
     end
   end
 
@@ -238,8 +260,9 @@ defmodule Lasso.Config.Backend.File do
         frontmatter = String.replace_prefix(String.trim(frontmatter_with_marker), "---", "")
 
         with {:ok, meta} <- YamlElixir.read_from_string(frontmatter),
-             {:ok, chains_data} <- YamlElixir.read_from_string(chains_yaml),
+             {:ok, body} <- YamlElixir.read_from_string(chains_yaml),
              :ok <- FileSchema.validate_metadata!(meta),
+             chains_data = ProviderLine.expand(body, meta["slug"]),
              :ok <- FileSchema.validate_body!(chains_data),
              {:ok, chains} <- parse_chains_data(chains_data, meta["slug"]) do
           {:ok,
@@ -264,8 +287,9 @@ defmodule Lasso.Config.Backend.File do
   defp parse_legacy_format(content) do
     # Legacy format: just chains (from chains.yml migration)
     with {:ok, yaml_data} <- YamlElixir.read_from_string(content),
+         slug = legacy_slug(yaml_data),
+         yaml_data = ProviderLine.expand(yaml_data, slug),
          :ok <- FileSchema.validate_legacy!(yaml_data),
-         slug = yaml_data["slug"] || "public",
          {:ok, chains} <- parse_chains_data(yaml_data, slug) do
       {:ok,
        %{
@@ -281,6 +305,9 @@ defmodule Lasso.Config.Backend.File do
        }}
     end
   end
+
+  defp legacy_slug(%{"slug" => slug}) when is_binary(slug), do: slug
+  defp legacy_slug(_yaml_data), do: "public"
 
   defp parse_chains_data(%{"chains" => chains_data}, slug) when is_map(chains_data) do
     FileSchema.validate_chains!(chains_data)

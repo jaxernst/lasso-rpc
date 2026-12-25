@@ -510,6 +510,60 @@ applies `max_block_age` or the chain cutoff, whichever is stricter. Partial
 coverage clears even the chain cutoff for that resource and logs a warning
 showing how to declare the depth explicitly.
 
+## One-line provider setup
+
+One line sets up every chain an account serves:
+
+```sh
+LASSO_PROVIDERS="alchemy://${ALCHEMY_API_KEY},drpc://${DRPC_KEY}"
+```
+
+With `LASSO_PROVIDERS` set, the public profile, which the default routes such as `/rpc/base` use, serves only the providers it names, on every chain each one serves. Add `public` to the list to keep the shipped free providers too. The providers the public profile file lists are not used. Unset or blank, nothing changes.
+
+A profile file takes the same line as a top-level `providers` list, next to `chains`. An entry can be a mapping with `url` and `only` to choose its chains:
+
+```yaml
+---
+name: Keyed
+slug: keyed
+---
+providers:
+  - url: alchemy://${ALCHEMY_API_KEY}
+    only: [base, ethereum]
+  - infura://${INFURA_API_KEY}
+  - public
+chains:
+  base:
+    block_time_ms: 2000          # your own chain settings win
+    providers:
+      - id: my_node              # and so do your own providers
+        url: http://my-node:8545
+        priority: 0
+```
+
+The line becomes ordinary provider entries when the profile loads, and again on every reload:
+
+- Each entry adds a provider named after it, such as `alchemy`, on each chain. Priority follows the order of the list, from 1 on each chain, and `public` adds the free providers in their shipped order. The priority strategy uses it (see [Priority routing](ROUTING.md#priority)); other strategies choose as they do for any provider.
+- Chain settings, such as `chain_id`, block time, monitoring and WebSocket settings, come from the shipped public profile. A chain the profile writes keeps its own settings over them, and a provider with the same `id` replaces the line's.
+- The line fills in no `capabilities` or `request_budget`. Declared limits refuse requests no provider can serve, and a provider's published limits depend on the account's plan.
+- `lasso check-config --expand` prints each profile's chains with the line expanded, endpoints cut to their scheme and host, and keys, headers and `api_key` values replaced by `<redacted>`.
+
+Errors name the entry by its position, such as `LASSO_PROVIDERS[2]` or `profile.keyed.providers[1].only[2]`, and never print its text: an unknown provider (with the known names), an empty key, a key under 16 characters, a chain the provider doesn't serve, a provider listed twice, or an unresolved `${VAR}`. A key is percent-encoded into the address, so `/`, `+` and other reserved characters are safe.
+
+Each provider covers the chains below with one key. A chain or WebSocket address is listed only when the provider's own docs show it; `lib/lasso/config/provider_table.ex` records the pages and the date they were read. Providers that issue one address per endpoint, such as QuickNode, keep a hand-written entry.
+
+| Name | Chains | WebSocket |
+|------|--------|-----------|
+| `alchemy` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, arbitrum-sepolia, optimism, bsc, unichain, world, tempo, robinhood | ethereum |
+| `infura` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, arbitrum-sepolia, optimism, bsc, unichain, robinhood | all but unichain |
+| `ankr` | ethereum, ethereum-sepolia, base, arbitrum, optimism, bsc, world, robinhood | world, robinhood |
+| `drpc` | ethereum, base, arbitrum, optimism, bsc, robinhood | none |
+| `tenderly` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, arbitrum-sepolia, optimism, unichain, tempo | all |
+| `blockpi` | ethereum, ethereum-sepolia, base, base-sepolia, optimism, bsc, unichain, robinhood | none |
+| `dwellir` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, optimism, bsc, world, tempo, robinhood | ethereum, ethereum-sepolia, base, base-sepolia, optimism, robinhood |
+| `thirdweb` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, arbitrum-sepolia, optimism, bsc, unichain | none |
+| `chainstack` | ethereum, ethereum-sepolia, base, arbitrum, optimism, bsc, unichain (multichain auth token) | all |
+
 ## Provider Credentials
 
 Use your own provider API keys alongside public providers:

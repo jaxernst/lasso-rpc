@@ -1,0 +1,234 @@
+defmodule Lasso.Config.ProviderLine do
+  @moduledoc """
+  Expands a provider line into ordinary chain and provider entries before a profile is
+  validated.
+
+  A line lists `<provider>://<key>` entries, and `public` for the shipped free providers.
+  It comes from `LASSO_PROVIDERS` for the public profile, or from a profile's top-level
+  `providers` list, where an entry may also be a mapping with `url` and `only`. Each
+  entry adds its provider on every chain it serves, or on the chains `only` names, with
+  priority following the order of the list. Chain settings come from the shipped public
+  profile; a chain or provider the profile writes itself wins over them.
+
+  `LASSO_PROVIDERS` replaces the providers the public profile file lists, so the default
+  routes serve only the named providers.
+
+  Errors name the entry's position and never its text, which can hold a key.
+  """
+
+  alias Lasso.Config.{ChainConfig, ProviderTable}
+
+  @env "LASSO_PROVIDERS"
+  @entry_fields ["url", "only"]
+  # Keys are hidden by the configured-value replacement, which recognizes path segments
+  # of 16 or more characters. Every provider in the table issues longer keys.
+  @min_key_length 16
+
+  @doc "Returns `body` with its provider line expanded into `chains`, or unchanged without one."
+  @spec expand(term(), String.t() | nil) :: term()
+  def expand(body, slug) when is_map(body) do
+    case line(body, slug) do
+      nil ->
+        body
+
+      {path, items, chains} ->
+        entries = parse(items, path)
+        body |> Map.delete("providers") |> Map.put("chains", build(entries, chains))
+    end
+  end
+
+  def expand(body, _slug), do: body
+
+  defp line(body, slug) do
+    env = System.get_env(@env)
+
+    cond do
+      slug == "public" and is_binary(env) and String.trim(env) != "" ->
+        chains = Map.new(own_chains(body, slug), fn {name, chain} -> {name, settings(chain)} end)
+        {@env, String.split(env, ","), chains}
+
+      Map.has_key?(body, "providers") ->
+        {"profile.#{slug}.providers", body["providers"], own_chains(body, slug)}
+
+      true ->
+        nil
+    end
+  end
+
+  defp own_chains(body, slug) do
+    case Map.get(body, "chains") do
+      nil -> %{}
+      chains when is_map(chains) -> chains
+      _ -> invalid!("profile.#{slug}.chains", "expected mapping")
+    end
+  end
+
+  defp settings(chain) when is_map(chain), do: Map.delete(chain, "providers")
+  defp settings(chain), do: chain
+
+  defp parse(items, path) when is_list(items) do
+    entries =
+      for {item, index} <- Enum.with_index(items, 1),
+          entry <- entry(item, "#{path}[#{index}]"),
+          do: entry
+
+    if entries == [], do: invalid!(path, "lists no providers")
+
+    case Enum.find(Enum.with_index(entries), fn {entry, index} ->
+           Enum.any?(Enum.take(entries, index), &(&1.id == entry.id))
+         end) do
+      nil ->
+        entries
+
+      {entry, _index} ->
+        invalid!(
+          entry.path,
+          "#{entry.id} is listed twice; list it once and use only to choose its chains"
+        )
+    end
+  end
+
+  defp parse(_items, path), do: invalid!(path, "expected a list")
+
+  defp entry(text, path) when is_binary(text) do
+    case String.trim(text) do
+      "" -> if String.starts_with?(path, @env), do: [], else: invalid!(path, "empty entry")
+      text -> [spec(text, nil, path)]
+    end
+  end
+
+  defp entry(%{} = item, path) when not is_struct(item) do
+    case Enum.find(Map.keys(item), &(&1 not in @entry_fields)) do
+      nil -> :ok
+      _field -> invalid!(path, "unsupported field; expected url and only")
+    end
+
+    case {item["url"], item["only"]} do
+      {url, only} when is_binary(url) and is_list(only) and only != [] ->
+        [spec(String.trim(url), only, path)]
+
+      {url, nil} when is_binary(url) ->
+        [spec(String.trim(url), nil, path)]
+
+      {url, _only} when is_binary(url) ->
+        invalid!(path <> ".only", "expected a nonempty list of chain names")
+
+      _ ->
+        invalid!(path <> ".url", "expected <provider>://<key> or public")
+    end
+  end
+
+  defp entry(_item, path),
+    do: invalid!(path, "expected <provider>://<key>, public, or a mapping with url and only")
+
+  defp spec(text, only, path) do
+    text = ChainConfig.substitute_env_vars(text)
+
+    case ChainConfig.unresolved_env_vars(text) do
+      [] -> :ok
+      names -> invalid!(path, "unresolved environment variable #{Enum.join(names, ", ")}")
+    end
+
+    entry =
+      case String.split(text, "://", parts: 2) do
+        ["public"] -> %{id: "public", row: nil, key: nil, chains: ProviderTable.public_chains()}
+        [name, key] -> keyed(ProviderTable.fetch(name), key, path)
+        _ -> invalid!(path, "expected <provider>://<key> or public")
+      end
+
+    Map.merge(entry, %{path: path, chains: only(only, entry, path)})
+  end
+
+  defp keyed(nil, _key, path) do
+    names = Enum.map_join(ProviderTable.rows(), ", ", & &1.id)
+    invalid!(path, "unknown provider; expected one of #{names}, or public")
+  end
+
+  defp keyed(row, key, path) do
+    cond do
+      key == "" ->
+        invalid!(path, "#{row.id} has an empty key")
+
+      String.length(key) < @min_key_length ->
+        invalid!(path, "#{row.id} key is shorter than #{@min_key_length} characters")
+
+      true ->
+        %{id: row.id, row: row, key: key, chains: Map.keys(row.chains)}
+    end
+  end
+
+  defp only(nil, entry, _path), do: entry.chains
+
+  defp only(names, entry, path) do
+    for {name, index} <- Enum.with_index(names, 1) do
+      cond do
+        name in entry.chains ->
+          name
+
+        is_binary(name) and name =~ ~r/^[a-z0-9][a-z0-9-]{0,63}$/ ->
+          invalid!(
+            "#{path}.only[#{index}]",
+            "#{entry.id} has no #{name} chain; it serves #{Enum.join(Enum.sort(entry.chains), ", ")}"
+          )
+
+        true ->
+          invalid!("#{path}.only[#{index}]", "expected a chain name")
+      end
+    end
+  end
+
+  defp build(entries, own) do
+    names = Enum.uniq(Map.keys(own) ++ Enum.flat_map(entries, & &1.chains))
+
+    for name <- names, chain = chain(name, entries, Map.get(own, name)), into: %{} do
+      {name, chain}
+    end
+  end
+
+  # A chain the profile writes keeps its own settings and providers; the line fills in the
+  # rest. A chain left without providers is dropped.
+  defp chain(name, entries, own) when is_map(own) or is_nil(own) do
+    own = own || %{}
+
+    own_providers =
+      case Map.get(own, "providers", []) do
+        providers when is_list(providers) -> providers
+        _ -> invalid!("chains.#{name}.providers", "expected list")
+      end
+
+    own_ids = for %{"id" => id} <- own_providers, do: id
+
+    line =
+      entries
+      |> Enum.filter(&(name in &1.chains))
+      |> Enum.flat_map(&providers(&1, name))
+      |> Enum.with_index(1)
+      |> Enum.map(fn {provider, priority} -> Map.put(provider, "priority", priority) end)
+      |> Enum.reject(&(&1["id"] in own_ids))
+
+    case own_providers ++ line do
+      [] ->
+        nil
+
+      providers ->
+        name
+        |> ProviderTable.chain_settings()
+        |> merge(Map.delete(own, "providers"))
+        |> Map.put("providers", providers)
+    end
+  end
+
+  defp chain(_name, _entries, own), do: own
+
+  defp providers(%{row: nil}, chain), do: ProviderTable.public_providers(chain)
+  defp providers(%{row: row, key: key}, chain), do: [ProviderTable.provider(row, chain, key)]
+
+  defp merge(shipped, own),
+    do:
+      Map.merge(shipped, own, fn
+        _key, %{} = a, %{} = b -> merge(a, b)
+        _key, _a, b -> b
+      end)
+
+  defp invalid!(path, reason), do: throw({:invalid_profile_config, path, reason})
+end

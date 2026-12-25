@@ -1,0 +1,296 @@
+defmodule Lasso.Config.ProviderLineTest do
+  @moduledoc """
+  Loads profile directories through the file backend with a provider line, from
+  `LASSO_PROVIDERS` or a profile's `providers` list, and checks the providers, chains
+  and errors it gives. Expected addresses are typed from each provider's docs.
+  """
+  use ExUnit.Case, async: false
+
+  alias Lasso.Config.Backend.File, as: FileBackend
+  alias Lasso.Config.ProviderTable
+  alias Lasso.Operator.Commands
+
+  @moduletag :tmp_dir
+
+  @key "lineKEYplanted0123456789abcdef"
+  @other "otherKEYplanted9876543210fedcba"
+  @shipped "config/profiles/public.yml"
+
+  setup do
+    previous = System.get_env("LASSO_PROVIDERS")
+
+    on_exit(fn ->
+      if previous,
+        do: System.put_env("LASSO_PROVIDERS", previous),
+        else: System.delete_env("LASSO_PROVIDERS")
+
+      System.delete_env("LINE_TEST_KEY")
+    end)
+
+    System.delete_env("LASSO_PROVIDERS")
+    :ok
+  end
+
+  describe "LASSO_PROVIDERS" do
+    test "the public profile serves only the named providers on every chain they serve", ctx do
+      dir = shipped_dir(ctx)
+      System.put_env("LASSO_PROVIDERS", "alchemy://#{@key}, drpc://#{@other}")
+
+      chains = public!(dir).chains
+
+      assert Enum.sort(Map.keys(chains)) ==
+               Enum.sort(~w(ethereum ethereum-sepolia base base-sepolia arbitrum
+                 arbitrum-sepolia optimism bsc unichain world tempo robinhood))
+
+      base = chains["base"]
+      assert Enum.map(base.providers, &{&1.id, &1.priority}) == [{"alchemy", 1}, {"drpc", 2}]
+      assert url(base, "alchemy") == "https://base-mainnet.g.alchemy.com/v2/#{@key}"
+      assert url(base, "drpc") == "https://lb.drpc.live/base/#{@other}"
+
+      assert Enum.map(chains["world"].providers, & &1.id) == ["alchemy"]
+      assert Enum.map(chains["base-sepolia"].providers, & &1.id) == ["alchemy"]
+    end
+
+    test "public adds the shipped free providers in list order", ctx do
+      dir = shipped_dir(ctx)
+      System.put_env("LASSO_PROVIDERS", "drpc://#{@key},public")
+
+      chains = public!(dir).chains
+      shipped = shipped_chains()
+
+      assert Enum.sort(Map.keys(chains)) == Enum.sort(Map.keys(shipped))
+
+      for {name, chain} <- chains do
+        free = for p <- shipped[name]["providers"], do: p["id"]
+
+        keyed =
+          if name in ~w(ethereum base arbitrum optimism bsc robinhood), do: ["drpc"], else: []
+
+        assert Enum.map(chain.providers, & &1.id) == keyed ++ free
+        priorities = Enum.map(chain.providers, & &1.priority)
+        assert priorities == Enum.sort(priorities)
+      end
+    end
+
+    test "chain settings come from the shipped public profile", ctx do
+      dir = profile_dir(ctx, "chains: {}\n")
+      System.put_env("LASSO_PROVIDERS", "alchemy://#{@key}")
+
+      shipped = shipped_chains()["base"]
+      base = public!(dir).chains["base"]
+
+      assert base.chain_id == 8453
+      assert base.block_time_ms == shipped["block_time_ms"]
+      assert base.websocket.new_heads_timeout_ms == shipped["websocket"]["new_heads_timeout_ms"]
+      assert base.topology.color == shipped["ui-topology"]["color"]
+    end
+
+    test "unset or blank, the public profile loads as written", ctx do
+      dir = shipped_dir(ctx)
+
+      for value <- [nil, "", "  "] do
+        if value, do: System.put_env("LASSO_PROVIDERS", value)
+
+        for {name, chain} <- public!(dir).chains do
+          written = for p <- shipped_chains()[name]["providers"], do: {p["id"], p["url"]}
+          assert Enum.map(chain.providers, &{&1.id, &1.url}) == written
+        end
+      end
+    end
+
+    test "keys with reserved characters are percent-encoded in the path", ctx do
+      dir = shipped_dir(ctx)
+
+      for key <- ["plant/key+mark0123456789==", "plant key%41#?&=0123456789"] do
+        System.put_env("LASSO_PROVIDERS", "infura://#{key}")
+        url = url(public!(dir).chains["ethereum"], "infura")
+        %URI{host: "mainnet.infura.io", path: "/v3/" <> segment} = URI.parse(url)
+
+        refute segment =~ "/"
+        assert URI.decode(segment) == key
+      end
+    end
+  end
+
+  describe "a profile's providers list" do
+    test "only, order and hand-written entries", ctx do
+      System.put_env("LINE_TEST_KEY", @key)
+
+      write!(ctx.tmp_dir, "keyed", """
+      providers:
+        - url: tenderly://${LINE_TEST_KEY}
+          only: [base, ethereum]
+        - infura://#{@other}
+      chains:
+        base:
+          block_time_ms: 1000
+          providers:
+            - id: infura
+              url: https://my-node.example/rpc
+              priority: 0
+      """)
+
+      chains = profile!(ctx.tmp_dir, "keyed").chains
+
+      assert Enum.map(chains["base"].providers, &{&1.id, &1.priority}) ==
+               [{"infura", 0}, {"tenderly", 1}]
+
+      assert url(chains["base"], "infura") == "https://my-node.example/rpc"
+      assert chains["base"].block_time_ms == 1000
+      assert chains["base"].chain_id == 8453
+
+      ethereum = chains["ethereum"]
+
+      assert Enum.map(ethereum.providers, &{&1.id, &1.priority}) == [
+               {"tenderly", 1},
+               {"infura", 2}
+             ]
+
+      assert url(ethereum, "tenderly") == "https://mainnet.gateway.tenderly.co/#{@key}"
+      assert ws(ethereum, "tenderly") == "wss://mainnet.gateway.tenderly.co/#{@key}"
+      assert ws(ethereum, "infura") == "wss://mainnet.infura.io/ws/v3/#{@other}"
+
+      assert Enum.map(chains["unichain"].providers, & &1.id) == ["infura"]
+      assert ws(chains["unichain"], "infura") == nil
+    end
+  end
+
+  describe "errors name the entry and never its text" do
+    for {line, field, message} <- [
+          {"alchemy://K, alchmy://K", "LASSO_PROVIDERS[2]",
+           "unknown provider; expected one of alchemy, infura"},
+          {"K", "LASSO_PROVIDERS[1]", "expected <provider>://<key> or public"},
+          {"ankr://", "LASSO_PROVIDERS[1]", "ankr has an empty key"},
+          {"ankr://short", "LASSO_PROVIDERS[1]", "ankr key is shorter than 16 characters"},
+          {"drpc://K, ankr://K, drpc://K", "LASSO_PROVIDERS[3]", "drpc is listed twice"},
+          {"public,public", "LASSO_PROVIDERS[2]", "public is listed twice"},
+          {"ankr://${LINE_TEST_ABSENT}", "LASSO_PROVIDERS[1]",
+           "unresolved environment variable LINE_TEST_ABSENT"},
+          {",", "LASSO_PROVIDERS", "lists no providers"}
+        ] do
+      test "#{message}", ctx do
+        dir = shipped_dir(ctx)
+        System.put_env("LASSO_PROVIDERS", String.replace(unquote(line), "K", @key))
+
+        assert {:error, {_file, {:invalid_profile_config, unquote(field), reason}} = error} =
+                 FileBackend.validate_all(dir)
+
+        assert reason =~ unquote(message)
+        refute inspect(error) =~ "KEYplanted"
+      end
+    end
+
+    test "a chain the provider doesn't serve", ctx do
+      write!(ctx.tmp_dir, "keyed", """
+      providers:
+        - url: drpc://#{@key}
+          only: [base, world]
+      """)
+
+      assert {:error, {_file, {:invalid_profile_config, field, reason}} = error} =
+               FileBackend.validate_all(ctx.tmp_dir)
+
+      assert field == "profile.keyed.providers[1].only[2]"
+      assert reason =~ "drpc has no world chain; it serves arbitrum, base, bsc"
+      refute inspect(error) =~ @key
+    end
+  end
+
+  test "check-config --expand prints the result with endpoints cut to their origin", ctx do
+    dir = shipped_dir(ctx)
+    System.put_env("LASSO_PROVIDERS", "alchemy://#{@key},public")
+
+    out = Commands.expanded_config(dir)
+    expanded = Jason.decode!(out)
+
+    base = expanded["public"]["chains"]["base"]
+    assert base["block_time_ms"] == shipped_chains()["base"]["block_time_ms"]
+
+    assert hd(base["providers"]) == %{
+             "id" => "alchemy",
+             "name" => "Alchemy",
+             "priority" => 1,
+             "url" => "https://base-mainnet.g.alchemy.com"
+           }
+
+    refute out =~ "KEYplanted"
+  end
+
+  describe "the table" do
+    test "serves only chains the shipped public profile knows, from dated docs" do
+      for row <- ProviderTable.rows() do
+        assert row.chains |> Map.keys() |> Enum.all?(&(&1 in ProviderTable.public_chains())),
+               row.id
+
+        assert [_ | _] = row.docs
+        assert %Date{} = row.read_on
+      end
+    end
+
+    test "builds each provider's documented address" do
+      for {id, chain, url, ws} <- [
+            {"alchemy", "arbitrum", "https://arb-mainnet.g.alchemy.com/v2/K", nil},
+            {"alchemy", "ethereum", "https://eth-mainnet.g.alchemy.com/v2/K",
+             "wss://eth-mainnet.g.alchemy.com/v2/K"},
+            {"infura", "base", "https://base-mainnet.infura.io/v3/K",
+             "wss://base-mainnet.infura.io/ws/v3/K"},
+            {"ankr", "ethereum-sepolia", "https://rpc.ankr.com/eth_sepolia/K", nil},
+            {"ankr", "world", "https://rpc.ankr.com/worldchain/K",
+             "wss://rpc.ankr.com/worldchain/ws/K"},
+            {"drpc", "optimism", "https://lb.drpc.live/optimism/K", nil},
+            {"tenderly", "arbitrum-sepolia", "https://arbitrum-sepolia.gateway.tenderly.co/K",
+             "wss://arbitrum-sepolia.gateway.tenderly.co/K"},
+            {"blockpi", "unichain", "https://unichain.blockpi.network/v1/rpc/K", nil},
+            {"dwellir", "base", "https://api-base-mainnet-archive.n.dwellir.com/K",
+             "wss://api-base-mainnet-archive.n.dwellir.com/K"},
+            {"thirdweb", "bsc", "https://56.rpc.thirdweb.com/K", nil},
+            {"chainstack", "optimism", "https://optimism-mainnet.core.chainstack.com/K",
+             "wss://optimism-mainnet.core.chainstack.com/K"}
+          ] do
+        provider = ProviderTable.provider(ProviderTable.fetch(id), chain, "K")
+        assert provider["url"] == url
+        assert provider["ws_url"] == ws
+      end
+    end
+  end
+
+  defp shipped_dir(ctx) do
+    File.cp!(@shipped, Path.join(ctx.tmp_dir, "public.yml"))
+    ctx.tmp_dir
+  end
+
+  defp profile_dir(ctx, body) do
+    File.write!(
+      Path.join(ctx.tmp_dir, "public.yml"),
+      "---\nname: Public\nslug: public\n---\n" <> body
+    )
+
+    ctx.tmp_dir
+  end
+
+  defp write!(dir, slug, body) do
+    unless File.exists?(Path.join(dir, "public.yml")),
+      do:
+        File.write!(
+          Path.join(dir, "public.yml"),
+          "---\nname: Public\nslug: public\n---\nchains: {}\n"
+        )
+
+    File.write!(Path.join(dir, "#{slug}.yml"), "---\nname: #{slug}\nslug: #{slug}\n---\n" <> body)
+  end
+
+  defp public!(dir), do: profile!(dir, "public")
+
+  defp profile!(dir, slug) do
+    {:ok, specs} = FileBackend.validate_all(dir)
+    Enum.find(specs, &(&1.slug == slug))
+  end
+
+  defp shipped_chains do
+    [_meta, body] = @shipped |> File.read!() |> String.split(~r/\r?\n---\r?\n/, parts: 2)
+    YamlElixir.read_from_string!(body)["chains"]
+  end
+
+  defp url(chain, id), do: Enum.find(chain.providers, &(&1.id == id)).url
+  defp ws(chain, id), do: Enum.find(chain.providers, &(&1.id == id)).ws_url
+end

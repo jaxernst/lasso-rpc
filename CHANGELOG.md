@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **One-line provider setup.** `LASSO_PROVIDERS="alchemy://KEY,drpc://KEY"` makes the public profile, and so the default routes, serve only those accounts, on every chain each provider serves; `public` in the list adds the shipped free providers. A profile file takes the same line as a top-level `providers` list, where an entry can be a mapping with `only` to choose its chains. Order sets priority, chain settings come from the shipped public profile, and a chain or provider the profile writes itself wins. Alchemy, Infura, Ankr, dRPC, Tenderly, BlockPI, Dwellir, thirdweb and Chainstack are supported, on the chains and WebSocket addresses their docs show. `lasso check-config --expand` prints the result with endpoints cut to their host and keys redacted. Errors name the entry's position and never its text. Without the variable or a `providers` list, profiles load exactly as before. See [One-line provider setup](docs/CONFIGURATION.md#one-line-provider-setup).
+
 ## [0.16.0] - 2026-12-26
 
 ### Added
