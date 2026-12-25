@@ -15,14 +15,14 @@ defmodule Lasso.Providers.ChainSleep do
   sleeps.
 
   `awake?/2` is the one place that decides. Waking and falling asleep both run in this
-  process, so they never interleave.
+  process, so they never interleave. A request never waits on it: a wake is a cast, and
+  while its tables can't be read, every chain counts as awake.
   """
 
   use GenServer
 
   alias Lasso.BlockSync.Registry, as: Heights
   alias Lasso.Config.{ChainConfig, ConfigStore}
-  alias Lasso.Core.Streaming.ClientSubscriptionRegistry
   alias Lasso.Providers.{Catalog, ObservationPolicy}
 
   @table __MODULE__
@@ -32,8 +32,8 @@ defmodule Lasso.Providers.ChainSleep do
   @settle_cap_ms 15_000
 
   # @table rows are {{profile, chain_id}, last_active_ms, settling_until_ms}; a row means
-  # awake. @running rows are {{key, ref}, pid}, one per running client request; a request
-  # whose process died without saying so is dropped by the sweep. @settling rows are
+  # awake. @running rows are {{key, ref}, pid}, one per running client request or open
+  # client subscription; one whose process died without saying so is dropped by the sweep. @settling rows are
   # {{chain_id, instance_id}, key}, one per upstream whose first block check after a wake
   # hasn't ended.
 
@@ -44,8 +44,11 @@ defmodule Lasso.Providers.ChainSleep do
   @spec awake?(String.t() | nil, ChainConfig.t() | pos_integer()) :: boolean()
   def awake?(_profile, %ChainConfig{sleeps: false}), do: true
 
-  def awake?(profile, %ChainConfig{chain_id: chain_id}),
-    do: :ets.member(@table, {profile, chain_id})
+  def awake?(profile, %ChainConfig{chain_id: chain_id}) do
+    :ets.member(@table, {profile, chain_id})
+  rescue
+    ArgumentError -> true
+  end
 
   def awake?(profile, chain_id) when is_integer(chain_id) do
     case ConfigStore.get_chain(profile, chain_id) do
@@ -64,6 +67,8 @@ defmodule Lasso.Providers.ChainSleep do
       [{_key, _last, until}] -> until > now()
       [] -> false
     end
+  rescue
+    ArgumentError -> false
   end
 
   @doc "An observation policy for `chain` in `profile`, switched off while the chain sleeps."
@@ -80,19 +85,36 @@ defmodule Lasso.Providers.ChainSleep do
   """
   @spec begin(String.t() | nil, pos_integer()) :: {{String.t(), pos_integer()}, reference()} | nil
   def begin(profile, chain_id) do
+    hold(profile, chain_id, make_ref(), self())
+  end
+
+  @doc "Records an open client subscription, waking the chain first if it sleeps."
+  @spec subscribed(String.t(), pos_integer(), String.t(), pid()) :: :ok
+  def subscribed(profile, chain_id, subscription_id, client_pid) do
+    hold(profile, chain_id, {:subscription, subscription_id}, client_pid)
+    :ok
+  end
+
+  @doc "Records that a client subscription closed; the quiet time counts from now."
+  @spec unsubscribed(String.t(), pos_integer(), String.t()) :: :ok
+  def unsubscribed(profile, chain_id, subscription_id),
+    do: done({{profile, chain_id}, {:subscription, subscription_id}})
+
+  defp hold(profile, chain_id, ref, pid) do
     case ConfigStore.get_chain(profile, chain_id) do
       {:ok, %ChainConfig{sleeps: true}} ->
         key = {profile, chain_id}
-        ref = make_ref()
-        # Recorded before the chain is touched, so a sweep that finds no running request
-        # has also seen the touch, or the touch finds the chain asleep and wakes it.
-        :ets.insert(@running, {{key, ref}, self()})
+        # Recorded before the chain is touched, so a sweep that finds nothing running has
+        # also seen the touch, or the touch finds the chain asleep and wakes it.
+        :ets.insert(@running, {{key, ref}, pid})
         active(key)
         {key, ref}
 
       _ ->
         nil
     end
+  rescue
+    ArgumentError -> nil
   end
 
   @doc "Marks the request `begin/2` returned the token for as ended."
@@ -103,11 +125,9 @@ defmodule Lasso.Providers.ChainSleep do
     :ets.delete(@running, {key, ref})
     :ets.update_element(@table, key, {2, now()})
     :ok
+  rescue
+    ArgumentError -> :ok
   end
-
-  @doc "Wakes the chain for a client subscription, or keeps it awake."
-  @spec touch(String.t(), pos_integer()) :: :ok
-  def touch(profile, chain_id), do: done(begin(profile, chain_id))
 
   @doc false
   # Tests shorten the time to sleep; it is not a setting.
@@ -121,7 +141,7 @@ defmodule Lasso.Providers.ChainSleep do
 
   defp active(key) do
     unless :ets.update_element(@table, key, {2, now()}),
-      do: GenServer.call(__MODULE__, {:wake, key})
+      do: GenServer.cast(__MODULE__, {:wake, key})
   end
 
   @doc false
@@ -131,6 +151,8 @@ defmodule Lasso.Providers.ChainSleep do
       [{_, key}] -> send(__MODULE__, {:checked, key}) && :ok
       [] -> :ok
     end
+  rescue
+    ArgumentError -> :ok
   end
 
   def handle_event(_event, _measurements, _metadata, _config), do: :ok
@@ -156,7 +178,7 @@ defmodule Lasso.Providers.ChainSleep do
   def terminate(_reason, _timer), do: :telemetry.detach(__MODULE__)
 
   @impl true
-  def handle_call({:wake, {profile, chain_id} = key}, _from, timer) do
+  def handle_cast({:wake, {profile, chain_id} = key}, timer) do
     if :ets.insert_new(@table, {key, now(), now() + @settle_cap_ms}) do
       forget(key)
 
@@ -167,10 +189,9 @@ defmodule Lasso.Providers.ChainSleep do
       emit(:woke, key)
     end
 
-    {:reply, :ok, timer}
+    {:noreply, timer}
   end
 
-  @impl true
   def handle_cast(:reschedule, timer), do: {:noreply, schedule(timer)}
 
   @impl true
@@ -186,9 +207,9 @@ defmodule Lasso.Providers.ChainSleep do
   end
 
   # A running request or an open subscription keeps the chain awake and restarts its quiet
-  # time; so does a subscription count that can't be read.
-  defp sweep({profile, chain_id} = key, last, cutoff) do
-    if running?(key) or subscriptions(profile, chain_id) != 0 do
+  # time.
+  defp sweep(key, last, cutoff) do
+    if running?(key) do
       :ets.update_element(@table, key, {2, now()})
     else
       if last <= cutoff and :ets.select_delete(@table, [{{key, last, :_}, [], [true]}]) == 1,
@@ -204,12 +225,6 @@ defmodule Lasso.Providers.ChainSleep do
 
     for [ref, _pid] <- dead, do: :ets.delete(@running, {key, ref})
     live != [] or dead != []
-  end
-
-  defp subscriptions(profile, chain_id) do
-    ClientSubscriptionRegistry.count(profile, chain_id)
-  catch
-    :exit, _ -> :unknown
   end
 
   defp fall_asleep({profile, chain_id} = key) do

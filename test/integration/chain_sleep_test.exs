@@ -9,6 +9,7 @@ defmodule Lasso.ChainSleepIntegrationTest do
   alias Lasso.Config.Backend.File, as: FileBackend
   alias Lasso.Config.ConfigStore
   alias Lasso.Operator.Commands
+  alias Lasso.Core.Streaming.ClientSubscriptionRegistry
   alias Lasso.Providers.ChainSleep
 
   @moduletag :integration
@@ -304,18 +305,52 @@ defmodule Lasso.ChainSleepIntegrationTest do
     assert_receive {:chain, :slept}, 4 * @sleep_after_ms
   end
 
-  test "a subscription count that can't be read keeps the chain awake", %{dir: dir} do
-    start!(dir, "alpha://#{key(:alpha)}")
-    registry = subscribe!()
-    assert_receive {:chain, :woke}, 2_000
+  test "a wake is answered in normal time while a subscription registry is suspended", %{
+    dir: dir
+  } do
+    File.write!(Path.join(dir, "keyed.yml"), """
+    ---
+    name: Keyed
+    slug: keyed
+    ---
+    providers:
+      - beta://#{key(:beta)}
+    """)
 
+    start!(dir, "alpha://#{key(:alpha)}")
+    assert %{"result" => "0x1"} = rpc("/rpc/profile/keyed/base", "eth_getBalance", @balance)
+    registry = GenServer.whereis(ClientSubscriptionRegistry.via("keyed", 8453))
+    assert is_pid(registry)
     :sys.suspend(registry)
     on_exit(fn -> if Process.alive?(registry), do: :sys.resume(registry) end)
-    refute_receive {:chain, :slept}, 7_000
 
+    # Sweeps run meanwhile; the public chain sleeps, and a request wakes it.
+    Process.sleep(2 * @sleep_after_ms)
+    refute ChainSleep.awake?("public", 8453)
+    {ms, reply} = timed(fn -> rpc("/rpc/base", "eth_getBalance", @balance) end)
+    assert %{"result" => "0x1"} = reply
+    assert ms < 1_000
     :sys.resume(registry)
-    :ok = unsubscribe!()
-    assert_receive {:chain, :slept}, 2_000
+  end
+
+  test "requests are answered with the sleep process gone, and its restart checks chains in use",
+       %{dir: dir} do
+    start!(dir, "alpha://#{key(:alpha)}")
+    pid = GenServer.whereis(ChainSleep)
+    [supervisor | _] = Process.info(pid, :dictionary) |> elem(1) |> Keyword.fetch!(:"$ancestors")
+    :ok = Supervisor.terminate_child(supervisor, ChainSleep)
+    on_exit(fn -> Supervisor.restart_child(supervisor, ChainSleep) end)
+
+    {ms, reply} = timed(fn -> rpc("/rpc/base", "eth_getBalance", @balance) end)
+    assert %{"result" => "0x1"} = reply
+    assert ms < 1_000
+
+    {:ok, _} = Supervisor.restart_child(supervisor, ChainSleep)
+    ChainSleep.put_sleep_after(@sleep_after_ms)
+    flush()
+    assert %{"result" => "0x1"} = rpc("/rpc/base", "eth_getBalance", @balance)
+    assert_receive {:chain, :woke}, 2_000
+    assert_receive {:hit, :alpha, "eth_blockNumber"}, 5_000
   end
 
   test "a chain sleeps 30 quiet minutes after a subscription closes, not after it opened",
@@ -347,6 +382,12 @@ defmodule Lasso.ChainSleepIntegrationTest do
     # Reads keep the chain awake while the slow, failing check ends.
     for _ <- 1..8, do: rpc("/rpc/base", "eth_getBalance", @balance) && Process.sleep(200)
     assert get("/api/ready?chain=base").status == 503
+  end
+
+  defp timed(fun) do
+    started = System.monotonic_time(:millisecond)
+    result = fun.()
+    {System.monotonic_time(:millisecond) - started, result}
   end
 
   defp subscribe! do
