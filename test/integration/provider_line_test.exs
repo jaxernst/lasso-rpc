@@ -1,9 +1,10 @@
 defmodule Lasso.ProviderLineIntegrationTest do
   @moduledoc """
   Starts Lasso on a profile directory with `LASSO_PROVIDERS` naming mock providers, and
-  checks what the default routes serve and that no output carries a key: replies,
-  include_meta, log lines at debug level, Lasso's telemetry events, metrics, the dashboard, process
-  state, reload and check-config errors and `--expand`.
+  checks what the default routes serve and that no output carries a key: HTTP and
+  WebSocket replies, include_meta, log lines at debug level, crash reports, Lasso's
+  telemetry events, exported traces, metrics, the dashboard, process state, reload and
+  check-config errors and `--expand`.
   """
   use ExUnit.Case, async: false
 
@@ -12,6 +13,11 @@ defmodule Lasso.ProviderLineIntegrationTest do
   alias Lasso.Config.Backend.File, as: FileBackend
   alias Lasso.Config.ConfigStore
   alias Lasso.Operator.Commands
+  alias Lasso.Providers.Catalog
+  alias Lasso.Test.Harness.Rpc
+
+  require Record
+  Record.defrecordp(:span, Record.extract(:span, from_lib: "opentelemetry/include/otel_span.hrl"))
 
   @moduletag :integration
   @moduletag :tmp_dir
@@ -20,7 +26,8 @@ defmodule Lasso.ProviderLineIntegrationTest do
   @keys %{
     alpha: "plantALPHAkey0123456789abcdefXYZ",
     beta: "plant/beta+key0123456789==",
-    closed: "plant gamma%41#?&key0123456789"
+    closed: "plant gamma%41#?&key0123456789",
+    delta: "plantDELTA/close+key0123456789xyz"
   }
   @balance ["0x0000000000000000000000000000000000000001", "latest"]
 
@@ -67,6 +74,63 @@ defmodule Lasso.ProviderLineIntegrationTest do
     end
   end
 
+  # A WebSocket upstream that serves subscriptions, refuses the upgrade echoing its path, or
+  # closes at once with a reason that echoes it.
+  defmodule WSUpstream do
+    def init(req, %{mode: :reject} = state) do
+      body = "invalid key at " <> :cowboy_req.path(req)
+      {:ok, :cowboy_req.reply(401, %{"content-type" => "text/plain"}, body, req), state}
+    end
+
+    def init(req, state),
+      do: {:cowboy_websocket, req, Map.put(state, :path, :cowboy_req.path(req))}
+
+    def websocket_init(%{mode: :close} = state),
+      do: {:reply, {:close, 4001, "invalid key at " <> state.path}, state}
+
+    def websocket_init(state), do: {:ok, state}
+
+    def websocket_handle({:text, raw}, state) do
+      request = Jason.decode!(raw)
+
+      if request["method"] == "eth_subscribe",
+        do: send(state.test_pid, {:upstream_subscribe, self()})
+
+      answer =
+        case request["method"] do
+          "eth_subscribe" -> %{result: "0xs1"}
+          "eth_unsubscribe" -> %{result: true}
+          "eth_chainId" -> %{result: "0x2105"}
+          "eth_blockNumber" -> %{result: "0x64"}
+          _ -> %{error: %{code: -32_001, message: "invalid key at " <> state.path}}
+        end
+
+      reply = Map.merge(%{jsonrpc: "2.0", id: request["id"]}, answer)
+      {:reply, {:text, Jason.encode!(reply)}, state}
+    end
+
+    def websocket_handle(_frame, state), do: {:ok, state}
+
+    def websocket_info({:head, number}, state) do
+      head = %{
+        "number" => "0x" <> Integer.to_string(number, 16),
+        "hash" => "0x" <> String.duplicate("a", 63) <> Integer.to_string(rem(number, 10)),
+        "parentHash" => "0x" <> String.duplicate("b", 64),
+        "timestamp" => "0x" <> Integer.to_string(System.system_time(:second), 16)
+      }
+
+      notification = %{
+        jsonrpc: "2.0",
+        method: "eth_subscription",
+        params: %{subscription: "0xs1", result: head}
+      }
+
+      {:reply, {:text, Jason.encode!(notification)}, state}
+    end
+
+    def websocket_info(_message, state), do: {:ok, state}
+  end
+
   setup %{tmp_dir: dir} do
     ports =
       for name <- [:alpha, :beta, :free], into: %{} do
@@ -79,8 +143,21 @@ defmodule Lasso.ProviderLineIntegrationTest do
     {:ok, closed} = :inet.port(socket)
     :gen_tcp.close(socket)
 
+    ws_ports =
+      for {name, mode} <- [alpha: :serve, beta: :reject, delta: :close], into: %{} do
+        ref = {__MODULE__, :ws, name}
+        state = %{mode: mode, test_pid: self()}
+        dispatch = :cowboy_router.compile([{:_, [{"/[...]", WSUpstream, state}]}])
+        {:ok, _} = :cowboy.start_clear(ref, [{:port, 0}], %{env: %{dispatch: dispatch}})
+        on_exit(fn -> :cowboy.stop_listener(ref) end)
+        {name, :ranch.get_port(ref)}
+      end
+
+    http_ports = ports |> Map.put(:closed, closed) |> Map.put(:delta, ports.alpha)
+    ws_ports = Map.put(ws_ports, :closed, closed)
+
     rows =
-      for {name, port} <- Map.put(ports, :closed, closed), name != :free do
+      for name <- [:alpha, :beta, :closed, :delta] do
         id = Atom.to_string(name)
 
         %{
@@ -88,9 +165,9 @@ defmodule Lasso.ProviderLineIntegrationTest do
           name: String.capitalize(id),
           docs: ["https://example.invalid/#{id}"],
           read_on: ~D[2026-12-24],
-          http: "http://127.0.0.1:#{port}/{network}/{key}",
-          ws: nil,
-          ws_chains: [],
+          http: "http://127.0.0.1:#{http_ports[name]}/{network}/{key}",
+          ws: "ws://127.0.0.1:#{ws_ports[name]}/{network}/{key}",
+          ws_chains: :all,
           chains: %{"base" => "base"}
         }
       end
@@ -111,7 +188,7 @@ defmodule Lasso.ProviderLineIntegrationTest do
     original_store = :sys.get_state(ConfigStore)
 
     saved =
-      for key <- [:provider_table, :http_client, :method_timeouts],
+      for key <- [:provider_table, :http_client, :method_timeouts, :ws_client_module],
           do: {key, Application.get_env(:lasso, key)}
 
     level = Logger.level()
@@ -140,6 +217,7 @@ defmodule Lasso.ProviderLineIntegrationTest do
     Application.put_env(:lasso, :provider_table, rows)
     Application.put_env(:lasso, :http_client, Lasso.RPC.Transport.HTTP.Client.Finch)
     Application.put_env(:lasso, :method_timeouts, %{"eth_getBalance" => 300})
+    Application.put_env(:lasso, :ws_client_module, Lasso.RPC.Transport.WebSocket.Client)
     {:ok, backend} = FileBackend.init(profiles_dir: dir, legacy_config_path: dir <> "/absent")
 
     :sys.replace_state(ConfigStore, fn state ->
@@ -166,17 +244,74 @@ defmodule Lasso.ProviderLineIntegrationTest do
     assert {:ok, _} = Commands.check_config(dir)
   end
 
+  test "one line gives a working newHeads subscription over the provider's WebSocket" do
+    System.put_env("LASSO_PROVIDERS", "alpha://#{@keys.alpha}")
+    assert :ok = ConfigStore.reload()
+
+    wire = Rpc.wire!(url("/ws/rpc/base", "ws"))
+    on_exit(fn -> if Process.alive?(wire.pid), do: Rpc.close!(wire) end)
+    Rpc.send!(wire, "eth_subscribe", ["newHeads"], 1)
+    assert %{"id" => 1, "result" => subscription} = frame()
+    assert is_binary(subscription)
+
+    assert_receive {:upstream_subscribe, upstream}, 5_000
+
+    assert Enum.find_value(1..20, fn n ->
+             send(upstream, {:head, 1_000 + n})
+
+             receive do
+               {:rpc_frame, _, {:text, raw}} ->
+                 case Jason.decode!(raw) do
+                   %{"method" => "eth_subscription", "params" => %{"result" => head}} -> head
+                   _ -> nil
+                 end
+             after
+               300 -> nil
+             end
+           end),
+           "no newHeads notification reached the client"
+  end
+
   test "no output carries a key, on success or failure", %{dir: dir} do
     events = collect_telemetry()
+    traced = Application.get_env(:lasso, :otel_enabled, false)
+    Lasso.Observability.Tracing.configure(true)
+    :ok = :otel_batch_processor.set_exporter(:otel_exporter_pid, self())
+
+    on_exit(fn ->
+      Lasso.Observability.Tracing.configure(traced)
+      :otel_batch_processor.set_exporter(:none)
+    end)
 
     log =
       capture_log([level: :debug, format: "$message $metadata\n", metadata: :all], fn ->
         System.put_env(
           "LASSO_PROVIDERS",
-          "alpha://#{@keys.alpha}, beta://#{@keys.beta}, closed://#{@keys.closed}"
+          "alpha://#{@keys.alpha}, beta://#{@keys.beta}, closed://#{@keys.closed}, " <>
+            "delta://#{@keys.delta}"
         )
 
         assert :ok = ConfigStore.reload()
+
+        # WebSocket failures: a refused upgrade and a close that echo the path, and a refused
+        # connection, both from Lasso's own connections and from pinned client subscriptions.
+        sockets =
+          for id <- ["beta", "delta", "closed"] do
+            wire = Rpc.wire!(url("/ws/rpc/provider/#{id}/base", "ws"))
+            Rpc.send!(wire, "eth_subscribe", ["newHeads"], 1)
+
+            reply =
+              receive do
+                {:rpc_frame, _, frame} -> frame
+              after
+                5_000 -> :no_reply
+              end
+
+            Rpc.close!(wire)
+            inspect(reply)
+          end
+
+        Process.sleep(1_000)
 
         :persistent_term.put({Upstream, :alpha}, :bad_key)
         :persistent_term.put({Upstream, :beta}, :slow)
@@ -210,6 +345,19 @@ defmodule Lasso.ProviderLineIntegrationTest do
 
         expand = Commands.expanded_config(dir)
 
+        # A crash report from a process holding the instance's configuration.
+        instance = Catalog.lookup_instance_id("public", 8453, "alpha")
+        worker = GenServer.whereis(Lasso.BlockSync.Worker.via(8453, instance))
+        assert is_pid(worker)
+        ref = Process.monitor(worker)
+        catch_exit(GenServer.call(worker, {:crash_report_probe, self()}))
+        assert_receive {:DOWN, ^ref, :process, ^worker, _}, 5_000
+
+        :otel_tracer_provider.force_flush()
+        Process.sleep(500)
+        spans = drain_spans([])
+        assert spans != []
+
         System.put_env("LASSO_PROVIDERS", "alpha://#{@keys.alpha}, alpha://#{@keys.alpha}")
         assert {:error, reload_error} = ConfigStore.reload()
         System.put_env("LASSO_PROVIDERS", "#{@keys.beta}://alpha, closed://#{@keys.closed}")
@@ -219,6 +367,8 @@ defmodule Lasso.ProviderLineIntegrationTest do
 
         outputs = [
           replies: Enum.map(replies ++ [failover], &[&1.body, inspect(&1.headers)]),
+          sockets: sockets,
+          traces: inspect(spans, limit: :infinity),
           pages: Enum.map(pages, &[&1.body, inspect(&1.headers)]),
           state: state,
           expand: expand,
@@ -230,6 +380,7 @@ defmodule Lasso.ProviderLineIntegrationTest do
       end)
 
     assert log =~ "Forwarding RPC method"
+    assert log =~ "crash_report_probe"
     refute_keys(log, :log)
   end
 
@@ -274,6 +425,22 @@ defmodule Lasso.ProviderLineIntegrationTest do
     events
   end
 
+  defp frame(timeout \\ 5_000) do
+    receive do
+      {:rpc_frame, _, {:text, raw}} -> Jason.decode!(raw)
+    after
+      timeout -> flunk("no WebSocket frame")
+    end
+  end
+
+  defp drain_spans(spans) do
+    receive do
+      {:span, record} -> drain_spans([span(record) | spans])
+    after
+      0 -> spans
+    end
+  end
+
   defp flush do
     receive do
       {:hit, _, _} -> flush()
@@ -299,5 +466,6 @@ defmodule Lasso.ProviderLineIntegrationTest do
     response
   end
 
-  defp url(path), do: "http://127.0.0.1:#{LassoWeb.Endpoint.config(:http)[:port]}#{path}"
+  defp url(path, scheme \\ "http"),
+    do: "#{scheme}://127.0.0.1:#{LassoWeb.Endpoint.config(:http)[:port]}#{path}"
 end

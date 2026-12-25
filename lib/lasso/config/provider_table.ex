@@ -5,7 +5,8 @@ defmodule Lasso.Config.ProviderTable do
   Each row gives the HTTP address pattern and, where the provider documents one, the
   WebSocket pattern. `{network}` is the provider's name for the chain and `{key}` the
   percent-encoded key. `docs` lists the provider's pages the patterns were read from on
-  `read_on`. A chain or WebSocket address those pages don't show is left out.
+  `read_on`. A chain is listed when the provider's own pages name its address or list the
+  chain under a documented pattern; a chain they don't is left out.
 
   Chain settings and the free providers come from the shipped public profile, read when
   Lasso is compiled, so a chain's block time, monitoring and WebSocket settings are kept
@@ -29,12 +30,14 @@ defmodule Lasso.Config.ProviderTable do
       name: "Alchemy",
       docs: [
         "https://www.alchemy.com/docs/reference/node-supported-chains",
-        "https://www.alchemy.com/docs/reference/subscription-api"
+        "https://www.alchemy.com/docs/reference/subscription-api",
+        "https://www.alchemy.com/docs/reference/subscription-api-endpoints"
       ],
-      read_on: ~D[2026-12-24],
+      # WebSocket on the chains the Subscription API page and the docs' examples name.
+      read_on: ~D[2026-12-25],
       http: "https://{network}.g.alchemy.com/v2/{key}",
       ws: "wss://{network}.g.alchemy.com/v2/{key}",
-      ws_chains: ["ethereum"],
+      ws_chains: ["ethereum", "ethereum-sepolia", "base", "arbitrum", "optimism"],
       chains: %{
         "ethereum" => "eth-mainnet",
         "ethereum-sepolia" => "eth-sepolia",
@@ -85,10 +88,10 @@ defmodule Lasso.Config.ProviderTable do
       id: "ankr",
       name: "Ankr",
       docs: ["https://www.ankr.com/docs/rpc-service/chains/chains-list/"],
-      read_on: ~D[2026-12-24],
+      read_on: ~D[2026-12-25],
       http: "https://rpc.ankr.com/{network}/{key}",
       ws: "wss://rpc.ankr.com/{network}/ws/{key}",
-      ws_chains: ["robinhood", "world"],
+      ws_chains: :all,
       chains: %{
         "ethereum" => "eth",
         "ethereum-sepolia" => "eth_sepolia",
@@ -105,22 +108,25 @@ defmodule Lasso.Config.ProviderTable do
       name: "dRPC",
       docs: [
         "https://drpc.org/docs/gettingstarted/firstrequest",
-        "https://drpc.org/docs/base-api",
-        "https://drpc.org/docs/arbitrum-api",
-        "https://drpc.org/docs/optimism-api",
-        "https://drpc.org/docs/bsc-api",
-        "https://drpc.org/docs/robinhood-api"
+        "https://drpc.org/docs/subscriptions/evm",
+        "https://drpc.org/chainlist"
       ],
-      read_on: ~D[2026-12-24],
+      read_on: ~D[2026-12-25],
       http: "https://lb.drpc.live/{network}/{key}",
-      ws: nil,
-      ws_chains: [],
+      ws: "wss://lb.drpc.org/{network}/{key}",
+      ws_chains: :all,
       chains: %{
         "ethereum" => "ethereum",
+        "ethereum-sepolia" => "sepolia",
         "base" => "base",
+        "base-sepolia" => "base-sepolia",
         "arbitrum" => "arbitrum",
+        "arbitrum-sepolia" => "arbitrum-sepolia",
         "optimism" => "optimism",
         "bsc" => "bsc",
+        "unichain" => "unichain",
+        "world" => "worldchain",
+        "tempo" => "tempo-mainnet",
         "robinhood" => "robinhood"
       }
     },
@@ -148,12 +154,14 @@ defmodule Lasso.Config.ProviderTable do
       id: "blockpi",
       name: "BlockPI",
       docs: [
-        "https://docs.blockpi.io/basic-tutorials/wallet-set-up/manually-add-network-in-metamask"
+        "https://docs.blockpi.io/basic-tutorials/wallet-set-up/manually-add-network-in-metamask",
+        "https://docs.blockpi.io/basic-tutorials/best-practices",
+        "https://docs.blockpi.io/build/supported-networks-and-advanced-features"
       ],
-      read_on: ~D[2026-12-24],
+      read_on: ~D[2026-12-25],
       http: "https://{network}.blockpi.network/v1/rpc/{key}",
-      ws: nil,
-      ws_chains: [],
+      ws: "wss://{network}.blockpi.network/v1/ws/{key}",
+      ws_chains: :all,
       chains: %{
         "ethereum" => "ethereum",
         "ethereum-sepolia" => "ethereum-sepolia",
@@ -176,12 +184,13 @@ defmodule Lasso.Config.ProviderTable do
         "https://www.dwellir.com/docs/bsc",
         "https://www.dwellir.com/docs/tempo",
         "https://www.dwellir.com/docs/robinhood",
-        "https://www.dwellir.com/docs/world-chain"
+        "https://www.dwellir.com/docs/world-chain",
+        "https://www.dwellir.com/docs/llms.txt"
       ],
-      read_on: ~D[2026-12-24],
+      read_on: ~D[2026-12-25],
       http: "https://{network}.n.dwellir.com/{key}",
       ws: "wss://{network}.n.dwellir.com/{key}",
-      ws_chains: ["ethereum", "ethereum-sepolia", "base", "base-sepolia", "optimism", "robinhood"],
+      ws_chains: :all,
       chains: %{
         "ethereum" => "api-ethereum-mainnet",
         "ethereum-sepolia" => "api-ethereum-sepolia",

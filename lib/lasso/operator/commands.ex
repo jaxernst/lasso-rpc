@@ -65,7 +65,9 @@ defmodule Lasso.Operator.Commands do
         IO.puts("Configuration valid: #{count} profiles")
 
         with {:ok, dir} <- resolve_profiles_dir(nil) do
-          dir |> FileBackend.unloaded_profile_warnings() |> Enum.each(&IO.puts("Warning: #{&1}"))
+          (FileBackend.unloaded_profile_warnings(dir) ++ FileBackend.line_warnings(dir))
+          |> Enum.each(&IO.puts("Warning: #{&1}"))
+
           if opts[:expand], do: IO.puts(expanded_config(dir))
         end
 

@@ -39,6 +39,40 @@ defmodule Lasso.Config.ProviderLine do
 
   def expand(body, _slug), do: body
 
+  @doc """
+  With `LASSO_PROVIDERS` set, a warning naming the providers the public profile file lists
+  that the line leaves out and the shipped public profile doesn't have, such as the
+  operator's own node. Ids only; nil when there are none.
+  """
+  @spec left_out_warning(term(), String.t() | nil) :: String.t() | nil
+  def left_out_warning(body, "public") when is_map(body) do
+    with env when is_binary(env) <- System.get_env(@env),
+         false <- String.trim(env) == "",
+         chains when is_map(chains) <- Map.get(body, "chains"),
+         [_ | _] = ids <- left_out(chains) do
+      "#{@env} is set, so the public profile leaves out providers its file lists: " <>
+        Enum.join(ids, ", ")
+    else
+      _ -> nil
+    end
+  end
+
+  def left_out_warning(_body, _slug), do: nil
+
+  defp left_out(chains) do
+    shipped =
+      for chain <- ProviderTable.public_chains(),
+          provider <- ProviderTable.public_providers(chain),
+          into: MapSet.new(),
+          do: provider["id"]
+
+    for {_name, %{"providers" => providers}} when is_list(providers) <- chains,
+        %{"id" => id} when is_binary(id) <- providers,
+        not MapSet.member?(shipped, id),
+        uniq: true,
+        do: id
+  end
+
   defp line(body, slug) do
     env = System.get_env(@env)
 

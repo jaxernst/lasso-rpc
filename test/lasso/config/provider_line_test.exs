@@ -47,8 +47,11 @@ defmodule Lasso.Config.ProviderLineTest do
       assert url(base, "alchemy") == "https://base-mainnet.g.alchemy.com/v2/#{@key}"
       assert url(base, "drpc") == "https://lb.drpc.live/base/#{@other}"
 
-      assert Enum.map(chains["world"].providers, & &1.id) == ["alchemy"]
-      assert Enum.map(chains["base-sepolia"].providers, & &1.id) == ["alchemy"]
+      assert Enum.map(chains["world"].providers, & &1.id) == ["alchemy", "drpc"]
+      assert url(chains["world"], "drpc") == "https://lb.drpc.live/worldchain/#{@other}"
+      assert ws(chains["world"], "drpc") == "wss://lb.drpc.org/worldchain/#{@other}"
+      assert ws(base, "alchemy") == "wss://base-mainnet.g.alchemy.com/v2/#{@key}"
+      assert ws(chains["unichain"], "alchemy") == nil
     end
 
     test "public adds the shipped free providers in list order", ctx do
@@ -63,10 +66,7 @@ defmodule Lasso.Config.ProviderLineTest do
       for {name, chain} <- chains do
         free = for p <- shipped[name]["providers"], do: p["id"]
 
-        keyed =
-          if name in ~w(ethereum base arbitrum optimism bsc robinhood), do: ["drpc"], else: []
-
-        assert Enum.map(chain.providers, & &1.id) == keyed ++ free
+        assert Enum.map(chain.providers, & &1.id) == ["drpc" | free]
         priorities = Enum.map(chain.providers, & &1.priority)
         assert priorities == Enum.sort(priorities)
       end
@@ -96,6 +96,33 @@ defmodule Lasso.Config.ProviderLineTest do
           assert Enum.map(chain.providers, &{&1.id, &1.url}) == written
         end
       end
+    end
+
+    test "a warning names the file's own providers it leaves out, by id only", ctx do
+      profile_dir(ctx, """
+      chains:
+        base:
+          chain_id: 8453
+          providers:
+            - id: my_node
+              url: http://my-node.example/#{@other}
+            - id: base_publicnode
+              url: https://base-rpc.publicnode.com
+      """)
+
+      System.put_env("LASSO_PROVIDERS", "alchemy://#{@key}")
+
+      log = ExUnit.CaptureLog.capture_log(fn -> public!(ctx.tmp_dir) end)
+      assert [warning] = FileBackend.line_warnings(ctx.tmp_dir)
+
+      assert warning ==
+               "LASSO_PROVIDERS is set, so the public profile leaves out providers its file lists: my_node"
+
+      assert log =~ warning
+      refute log =~ "my-node.example"
+
+      System.delete_env("LASSO_PROVIDERS")
+      assert FileBackend.line_warnings(ctx.tmp_dir) == []
     end
 
     test "keys with reserved characters are percent-encoded in the path", ctx do
@@ -183,7 +210,7 @@ defmodule Lasso.Config.ProviderLineTest do
     test "a chain the provider doesn't serve", ctx do
       write!(ctx.tmp_dir, "keyed", """
       providers:
-        - url: drpc://#{@key}
+        - url: tenderly://#{@key}
           only: [base, world]
       """)
 
@@ -191,7 +218,7 @@ defmodule Lasso.Config.ProviderLineTest do
                FileBackend.validate_all(ctx.tmp_dir)
 
       assert field == "profile.keyed.providers[1].only[2]"
-      assert reason =~ "drpc has no world chain; it serves arbitrum, base, bsc"
+      assert reason =~ "tenderly has no world chain; it serves arbitrum, arbitrum-sepolia, base"
       refute inspect(error) =~ @key
     end
   end
@@ -210,7 +237,8 @@ defmodule Lasso.Config.ProviderLineTest do
              "id" => "alchemy",
              "name" => "Alchemy",
              "priority" => 1,
-             "url" => "https://base-mainnet.g.alchemy.com"
+             "url" => "https://base-mainnet.g.alchemy.com",
+             "ws_url" => "wss://base-mainnet.g.alchemy.com"
            }
 
     refute out =~ "KEYplanted"
@@ -229,18 +257,23 @@ defmodule Lasso.Config.ProviderLineTest do
 
     test "builds each provider's documented address" do
       for {id, chain, url, ws} <- [
-            {"alchemy", "arbitrum", "https://arb-mainnet.g.alchemy.com/v2/K", nil},
+            {"alchemy", "arbitrum", "https://arb-mainnet.g.alchemy.com/v2/K",
+             "wss://arb-mainnet.g.alchemy.com/v2/K"},
+            {"alchemy", "bsc", "https://bnb-mainnet.g.alchemy.com/v2/K", nil},
             {"alchemy", "ethereum", "https://eth-mainnet.g.alchemy.com/v2/K",
              "wss://eth-mainnet.g.alchemy.com/v2/K"},
             {"infura", "base", "https://base-mainnet.infura.io/v3/K",
              "wss://base-mainnet.infura.io/ws/v3/K"},
-            {"ankr", "ethereum-sepolia", "https://rpc.ankr.com/eth_sepolia/K", nil},
+            {"ankr", "ethereum-sepolia", "https://rpc.ankr.com/eth_sepolia/K",
+             "wss://rpc.ankr.com/eth_sepolia/ws/K"},
             {"ankr", "world", "https://rpc.ankr.com/worldchain/K",
              "wss://rpc.ankr.com/worldchain/ws/K"},
-            {"drpc", "optimism", "https://lb.drpc.live/optimism/K", nil},
+            {"drpc", "tempo", "https://lb.drpc.live/tempo-mainnet/K",
+             "wss://lb.drpc.org/tempo-mainnet/K"},
             {"tenderly", "arbitrum-sepolia", "https://arbitrum-sepolia.gateway.tenderly.co/K",
              "wss://arbitrum-sepolia.gateway.tenderly.co/K"},
-            {"blockpi", "unichain", "https://unichain.blockpi.network/v1/rpc/K", nil},
+            {"blockpi", "unichain", "https://unichain.blockpi.network/v1/rpc/K",
+             "wss://unichain.blockpi.network/v1/ws/K"},
             {"dwellir", "base", "https://api-base-mainnet-archive.n.dwellir.com/K",
              "wss://api-base-mainnet-archive.n.dwellir.com/K"},
             {"thirdweb", "bsc", "https://56.rpc.thirdweb.com/K", nil},

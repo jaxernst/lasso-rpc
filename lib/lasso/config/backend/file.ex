@@ -114,6 +114,20 @@ defmodule Lasso.Config.Backend.File do
     end
   end
 
+  @doc "Warnings about the public profile's provider line, for `lasso check-config`."
+  @spec line_warnings(String.t()) :: [String.t()]
+  def line_warnings(profiles_dir) when is_binary(profiles_dir) do
+    path = Path.join(profiles_dir, "public.yml")
+
+    with true <- File.exists?(path),
+         {:ok, body} <- path |> File.read!() |> profile_body(),
+         warning when is_binary(warning) <- ProviderLine.left_out_warning(body, "public") do
+      [warning]
+    else
+      _ -> []
+    end
+  end
+
   defp profile_body(content) do
     if String.starts_with?(String.trim(content), "---") do
       [_frontmatter, body] = String.split(content, ~r/\r?\n---\r?\n/, parts: 2)
@@ -262,6 +276,7 @@ defmodule Lasso.Config.Backend.File do
         with {:ok, meta} <- YamlElixir.read_from_string(frontmatter),
              {:ok, body} <- YamlElixir.read_from_string(chains_yaml),
              :ok <- FileSchema.validate_metadata!(meta),
+             :ok <- warn_left_out(body, meta["slug"]),
              chains_data = ProviderLine.expand(body, meta["slug"]),
              :ok <- FileSchema.validate_body!(chains_data),
              {:ok, chains} <- parse_chains_data(chains_data, meta["slug"]) do
@@ -288,6 +303,7 @@ defmodule Lasso.Config.Backend.File do
     # Legacy format: just chains (from chains.yml migration)
     with {:ok, yaml_data} <- YamlElixir.read_from_string(content),
          slug = legacy_slug(yaml_data),
+         :ok <- warn_left_out(yaml_data, slug),
          yaml_data = ProviderLine.expand(yaml_data, slug),
          :ok <- FileSchema.validate_legacy!(yaml_data),
          {:ok, chains} <- parse_chains_data(yaml_data, slug) do
@@ -304,6 +320,11 @@ defmodule Lasso.Config.Backend.File do
          chains: chains
        }}
     end
+  end
+
+  defp warn_left_out(body, slug) do
+    if warning = ProviderLine.left_out_warning(body, slug), do: Logger.warning(warning)
+    :ok
   end
 
   defp legacy_slug(%{"slug" => slug}) when is_binary(slug), do: slug
