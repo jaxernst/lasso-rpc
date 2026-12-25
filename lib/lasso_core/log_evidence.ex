@@ -162,7 +162,33 @@ defmodule LassoCore.LogEvidence do
         end
 
       {:unverified, _reason} = unverified ->
-        unverified
+        contradiction(selectors, evidence, filter, rows) || unverified
+    end
+  end
+
+  # With some block's evidence missing, the rows at each block whose evidence is in hand are still
+  # judged against it, so a contradiction there refuses the answer. A block the answer has no row
+  # in is left to the missing evidence.
+  defp contradiction(selectors, evidence, filter, rows) when is_list(rows) do
+    :lists.foldl(
+      fn selector, found -> found || contradicted_at(selector, evidence, filter, rows) end,
+      nil,
+      selectors
+    )
+  end
+
+  defp contradiction(_selectors, _evidence, _filter, _rows), do: nil
+
+  defp contradicted_at(selector, evidence, filter, rows) do
+    with {kind, %{number: number}} = found when kind in [:verified, :ruled_out] <-
+           Map.get(evidence, selector),
+         [_ | _] = in_block <-
+           :lists.filter(fn row -> row_number(row) == {:ok, number} end, rows),
+         {:contradicted, _reason} = contradicted <-
+           judge([selector], %{selector => found}, filter, in_block, :proven) do
+      contradicted
+    else
+      _unproven -> nil
     end
   end
 

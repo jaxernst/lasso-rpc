@@ -174,6 +174,34 @@ defmodule LassoCore.LogEvidenceTest do
                LogEvidence.judge([first, second], failed, filter, ctx.logs)
     end
 
+    for {label, step} <- [{"after", 1}, {"before", -1}] do
+      test "rows its receipts contradict are refused beside a block #{label} it whose evidence is missing",
+           ctx do
+        proven = {:number, ctx.number}
+        missing = {:number, ctx.number + unquote(step)}
+        selectors = Enum.sort_by([proven, missing], &elem(&1, 1))
+        low = ctx.number + min(unquote(step), 0)
+        filter = %{ctx.filter | "fromBlock" => hex(low), "toBlock" => hex(low + 1)}
+
+        evidence = %{
+          proven => {:verified, ctx.block},
+          missing => {:unverified, :evidence_unavailable}
+        }
+
+        altered =
+          List.update_at(ctx.logs, -1, &Map.put(&1, "data", "0x" <> String.duplicate("ff", 32)))
+
+        assert {:contradicted, _reason} =
+                 LogEvidence.judge(selectors, evidence, filter, altered)
+
+        assert {:unverified, :evidence_unavailable} =
+                 LogEvidence.judge(selectors, evidence, filter, ctx.logs)
+
+        assert {:unverified, :evidence_unavailable} =
+                 LogEvidence.judge(selectors, evidence, filter, [])
+      end
+    end
+
     test "an unreadable row never hides that the rows name another block", ctx do
       selector = {:number, ctx.number}
       evidence = %{selector => {:verified, ctx.block}}

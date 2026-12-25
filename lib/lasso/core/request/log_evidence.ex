@@ -61,7 +61,6 @@ defmodule Lasso.RPC.LogEvidence do
   @event [:lasso, :rpc, :log_evidence]
   @methods ["eth_getBlockByNumber", "eth_getBlockByHash", "eth_getBlockReceipts"]
   # A block every route read answered without, or with another block.
-  @absent [:evidence_unavailable, :evidence_mismatch]
 
   @type plan :: map() | {:uncovered, atom()} | :off | nil
 
@@ -643,8 +642,7 @@ defmodule Lasso.RPC.LogEvidence do
       until_us: 0,
       header: nil,
       receipts: false,
-      reads: %{},
-      failure: nil
+      reads: %{}
     }
 
     until_us = now_us() + @wait_ms * 1_000
@@ -695,24 +693,15 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   # A route that fails, runs out of time or returns evidence that does not verify gives way to
-  # the spare, if the fetch has one. A block is reported absent only when every route read
-  # answered without it, so a spare's null after a failed or late route keeps that failure.
-  defp next_route(%{spare: [route]} = fetch, {:unverified, reason} = evidence) do
+  # the spare, if the fetch has one.
+  defp next_route(%{spare: [route]} = fetch, {:unverified, _reason} = evidence) do
     note_route(fetch, evidence)
-    failure = if reason in @absent, do: fetch.failure, else: fetch.failure || evidence
-    collect(use_route(%{fetch | spare: [], failure: failure}, route))
+    collect(use_route(%{fetch | spare: []}, route))
   end
 
   defp next_route(fetch, evidence) do
     note_route(fetch, evidence)
-
-    case {evidence, fetch.failure} do
-      {{:unverified, reason}, {:unverified, _} = failure} when reason in @absent ->
-        finish(fetch, failure)
-
-      _evidence ->
-        finish(fetch, evidence)
-    end
+    finish(fetch, evidence)
   end
 
   # When the route's reads failed, or ended after the wait, later fetches in the scope read it
@@ -1005,7 +994,7 @@ defmodule Lasso.RPC.LogEvidence do
   # and is then judged against them.
   defp settle(verdict, %{disputed: nil} = plan, rows, channel, until_us) do
     case disputes(verdict, plan, rows, channel, until_us) do
-      {:disputed, blocks} -> dispute(verdict, blocks, plan, rows, {channel, until_us})
+      {:disputed, blocks} -> dispute(blocks, plan, rows, {channel, until_us})
       {:settled, verdict} -> {named(verdict, plan, rows, channel, until_us), plan}
     end
   end
@@ -1016,9 +1005,8 @@ defmodule Lasso.RPC.LogEvidence do
       backed = %{plan | selectors: disputed.selectors}
 
       case LogEvidence.judge(backed.selectors, backed.results, backed.filter, rows) do
-        :matched -> {{:unverified, :sources_disagree}, %{backed | backed: true}}
         {:contradicted, _reason} = refused -> {refused, plan}
-        _unproven -> {{:unverified, :sources_disagree}, plan}
+        _unrefuted -> {{:unverified, :sources_disagree}, %{backed | backed: true}}
       end
     else
       {{:unverified, :sources_disagree}, plan}
@@ -1094,11 +1082,10 @@ defmodule Lasso.RPC.LogEvidence do
   defp own_header(_plan, _selector, nil, _until_us), do: :none
 
   # The answer is judged with each disputed block's evidence read by hash within the same wait,
-  # the other side's routes last. A match proves the answer's contents but not that its blocks
-  # are on the chain, so it is served unverified once another operator backs them, and otherwise
-  # held until an alternate does. Rows the receipts do not hold, or a block no route returns,
-  # refuse it; evidence that does not come in time leaves the dispute standing.
-  defp dispute(answered, blocks, plan, rows, {channel, until_us}) do
+  # the other side's routes last. Only those receipts can refuse it. Matched or unproven, since a
+  # null or a failed read says nothing about a block, it is served unverified once another
+  # operator backs its blocks, and otherwise held until an alternate does.
+  defp dispute(blocks, plan, rows, {channel, until_us}) do
     others = for {_s, _hash, instance} <- blocks, instance != nil, do: instance
     named = Map.new(blocks, fn {s, hash, _instance} -> {s, {:hash, hash}} end)
     head = head(elem(plan.scope, 0))
@@ -1121,23 +1108,13 @@ defmodule Lasso.RPC.LogEvidence do
       |> LogEvidence.judge(proving.results, proving.filter, rows)
       |> prove_rows(proving, rows, until_us)
 
-    absent? =
-      Enum.any?(Map.values(named), fn selector ->
-        match?({:unverified, reason} when reason in @absent, proving.results[selector])
-      end)
-
     held = %{proving | selectors: plan.selectors}
 
-    cond do
-      verdict == :matched -> backing(blocks, others, proving, held, {channel, until_us})
-      match?({:contradicted, _reason}, verdict) -> {verdict, held}
-      absent? or verdict == {:unverified, :different_block} -> {refusal(answered), held}
-      true -> {{:unverified, :sources_disagree}, held_disputed(held, blocks, proving, channel)}
+    case verdict do
+      {:contradicted, _reason} -> {verdict, held}
+      _unrefuted -> backing(blocks, others, proving, held, {channel, until_us})
     end
   end
-
-  defp refusal({:contradicted, _reason} = verdict), do: verdict
-  defp refusal(_verdict), do: {:contradicted, :different_block}
 
   # One header from a known operator that is neither the answering one's nor the other side's
   # backs a block when it names the answer's hash there. A route whose reads failed lately is
