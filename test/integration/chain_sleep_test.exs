@@ -94,7 +94,9 @@ defmodule Lasso.ChainSleepIntegrationTest do
       }
 
       params = %{subscription: "0xs1", result: head}
-      {:reply, {:text, Jason.encode!(%{jsonrpc: "2.0", method: "eth_subscription", params: params})},
+
+      {:reply,
+       {:text, Jason.encode!(%{jsonrpc: "2.0", method: "eth_subscription", params: params})},
        state}
     end
 
