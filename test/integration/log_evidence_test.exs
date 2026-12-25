@@ -1060,6 +1060,103 @@ defmodule Lasso.Integration.LogEvidenceTest do
     end
   end
 
+  test "a two-block answer with the second block's logs first is refused", %{chain: chain} do
+    [first, second] = pair()
+    honest = first["logs"] ++ second["logs"]
+    evidence = {:blocks, pair_blocks()}
+
+    add_upstreams(
+      chain,
+      [{"a", second["logs"] ++ first["logs"], evidence}, {"b", honest, evidence}],
+      pair_head()
+    )
+
+    response = get_logs(chain, pair_filter(), meta_path(chain), false)
+    assert response["result"] == honest
+    assert response["lasso_meta"]["selected_provider"]["id"] == "b"
+    assert_verdict({:contradicted, :order}, :independent)
+  end
+
+  test "rows leaving out a log at one block refuse at once, whatever the own header at the other",
+       %{chain: chain} do
+    [first, second] = pair()
+    honest = first["logs"] ++ second["logs"]
+    only_first = {:blocks, %{first["header"]["number"] => first}}
+
+    add_upstreams(
+      chain,
+      [{"a", tl(first["logs"]), only_first}, {"b", honest, {:blocks, pair_blocks()}}],
+      pair_head()
+    )
+
+    response = get_logs(chain, pair_filter(), meta_path(chain), false)
+    assert response["result"] == honest
+    assert_verdict({:contradicted, :missing}, :independent)
+  end
+
+  # The answer's rows name a side block at the first height and it has none at the second, where
+  # the evidence holds logs; what its own header says at the second height decides.
+  for {own, outcome} <- [{:same, :refused}, {:third, :error}, {:slow, :error}] do
+    test "an answer omitting a block inside a dispute, own header #{own}, is #{outcome}",
+         %{chain: chain} do
+      [first, second] = pair()
+      side = moved(first)
+      rows = Enum.map(first["logs"], &Map.put(&1, "blockHash", side["header"]["hash"]))
+      n1 = first["header"]["number"]
+      n2 = second["header"]["number"]
+
+      own =
+        case unquote(own) do
+          :same -> {:blocks, %{n1 => side, n2 => second}}
+          :third -> {:blocks, %{n1 => side, n2 => moved(second, "0x03")}}
+          :slow -> {:slow_at, n2, 2_000, {:blocks, %{n1 => side, n2 => second}}}
+        end
+
+      honest = first["logs"] ++ second["logs"]
+      right = {:blocks, pair_blocks()}
+
+      add_upstreams(
+        chain,
+        [{"a", rows, own}, {"b", honest, right}, {"c", honest, right}],
+        pair_head()
+      )
+
+      response = get_logs(chain, pair_filter(), meta_path(chain), false)
+
+      case unquote(outcome) do
+        :refused ->
+          assert response["result"] == honest
+          assert_verdict({:contradicted, :missing}, :independent)
+
+        :error ->
+          assert_dispute(response)
+          refute_received {:verdict, _, %{provider_id: "a", verdict: :contradicted}}
+      end
+    end
+  end
+
+  test "an answer omitting a block whose own header names a third one stays held though its side block is backed",
+       %{chain: chain} do
+    [first, second] = pair()
+    side = moved(first)
+    rows = Enum.map(first["logs"], &Map.put(&1, "blockHash", side["header"]["hash"]))
+    n1 = first["header"]["number"]
+    n2 = second["header"]["number"]
+    no_logs = %{capabilities: %{unsupported_methods: ["eth_getLogs"]}}
+
+    add_upstreams(
+      chain,
+      [
+        {"a", rows, {:blocks, %{n1 => side, n2 => moved(second, "0x03")}}},
+        {"b", first["logs"] ++ second["logs"], {:blocks, pair_blocks()}},
+        {"c", [], {:blocks, %{n1 => side, n2 => second}}, no_logs}
+      ],
+      pair_head()
+    )
+
+    assert_dispute(get_logs(chain, pair_filter(), meta_path(chain), false))
+  end
+
   for strategy <- ["priority", "load-balanced"] do
     test "one forked provider of three never turns a right answer into an error, #{strategy}",
          %{chain: chain} do

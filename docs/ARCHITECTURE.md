@@ -885,16 +885,20 @@ admits every log, an empty bloom included, so its receipts judge the rows, and w
 time the answer is unverified (`bloom_only`). Rows naming a verified block at a transaction
 index past its last receipt are not committed by its receipts root, as with logs some chains add
 outside their receipts, and leave the answer unverified (`beyond_receipts`) unless the rest of
-the answer contradicts the evidence. Otherwise `LogProof.compare` judges the whole answer
-against every requested block. A match on another operator's evidence still needs the answering
+the answer contradicts the evidence. Otherwise `LogProof.compare` judges the answer. In a range
+of two blocks each block gets its own verdict, from its own evidence and the rows at its number,
+and the range takes the first in this order: a contradiction, rows naming another block, a log
+missing where the answer has no row, missing evidence, a match. When both blocks' evidence is in
+hand the whole answer is judged too, for its order across the blocks and for rows outside them.
+So a conflict at one block opens a dispute, and a contradiction there refuses the answer, while
+the other block's evidence is missing. A match on another operator's evidence still needs the answering
 upstream to name each numbered block its rows leave out, since an empty answer names no block:
 its own header, read within the remaining wait, must report the evidence's hash. Another hash, a
 null block, a late or failed read, or a route that cannot serve headers leaves the match served
 as it is and unverified (`unnamed`). That header is not read from a route whose reads failed in
 the last ten seconds, and a header read that errs or runs late marks the route so, as an
 evidence fetch does. Rows in a block name its hash, so a block with a returned row needs no such
-read. Only receipts refuse rows, and receipts in hand at one height judge the rows there even
-when another height's evidence is missing. Rows at a numbered height that name another hash than
+read. Only receipts refuse rows. Rows at a numbered height that name another hash than
 the evidence's are judged by that block's receipts, read by hash within the same wait; the
 header hash commits the receipts root, so any route may serve them, and the instance whose header
 named the evidence's block is asked last. An answer with no row in a numbered block names that

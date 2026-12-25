@@ -314,11 +314,7 @@ defmodule LassoCore.LogEvidenceTest do
 
   for first <- @states, second <- @states do
     test "a two-block range with the first block #{first} and the second #{second}" do
-      [low, high] =
-        for fixture <- load(@pair_path)["blocks"] do
-          {:verified, block} = Shell.verify_block(fixture["header"], fixture["receipts"])
-          {block, fixture["logs"]}
-        end
+      [low, high] = pair_blocks()
 
       states = [{low, unquote(first)}, {high, unquote(second)}]
       selectors = for {{block, _logs}, _state} <- states, do: {:number, block.number}
@@ -372,6 +368,40 @@ defmodule LassoCore.LogEvidenceTest do
                  matched: :matched
                }[worst]
     end
+  end
+
+  test "a two-block answer with the second block's logs first is refused, though each block matches" do
+    [{low, low_logs}, {high, high_logs}] = pair_blocks()
+    selectors = [{:number, low.number}, {:number, high.number}]
+
+    evidence = %{
+      {:number, low.number} => {:verified, low},
+      {:number, high.number} => {:verified, high}
+    }
+
+    filter = %{"fromBlock" => hex(low.number), "toBlock" => hex(high.number)}
+
+    assert :matched = LogEvidence.judge(selectors, evidence, filter, low_logs ++ high_logs)
+
+    assert {:contradicted, :order} =
+             LogEvidence.judge(selectors, evidence, filter, high_logs ++ low_logs)
+  end
+
+  test "rows naming another block where only the bloom is in hand still name it, beside missing evidence",
+       ctx do
+    ruled = {:number, ctx.number}
+    missing = {:number, ctx.number + 1}
+    filter = %{ctx.filter | "toBlock" => hex(ctx.number + 1)}
+
+    evidence = %{
+      ruled => {:ruled_out, ctx.header},
+      missing => {:unverified, :evidence_unavailable}
+    }
+
+    rows = Enum.map(ctx.logs, &Map.put(&1, "blockHash", @fork))
+
+    assert {:unverified, :different_block} =
+             LogEvidence.judge([ruled, missing], evidence, filter, rows)
   end
 
   test "named_blocks/3 lists each numbered block where a row names another hash, with it", ctx do
@@ -543,6 +573,13 @@ defmodule LassoCore.LogEvidenceTest do
   end
 
   defp load(path), do: path |> File.read!() |> :zlib.gunzip() |> Jason.decode!()
+
+  defp pair_blocks do
+    for fixture <- load(@pair_path)["blocks"] do
+      {:verified, block} = Shell.verify_block(fixture["header"], fixture["receipts"])
+      {block, fixture["logs"]}
+    end
+  end
 
   defp rows_in(state, _logs) when state in [:omission_named, :omission_unread], do: []
   defp rows_in(:other_block, logs), do: Enum.map(logs, &Map.put(&1, "blockHash", @fork))
