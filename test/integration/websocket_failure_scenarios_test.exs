@@ -36,20 +36,34 @@ defmodule Lasso.Integration.WebSocketFailureScenarioTest do
     :ok
   end
 
-  for {code, reason, recovery} <- [
-        {1002, "Protocol error", :terminal},
-        {1008, "Authentication failed api_key=fixture_secret_0123456789", :terminal},
-        {4003, "Unauthorized authorization: Bearer abc123 password=\"two words\"", :terminal},
-        {4003, ~s({"error":"Unauthorized","token":"abc123"}), :terminal},
-        {4003, "Unauthorized auth=abc123", :terminal},
-        {1000, "Normal close pass=abc123", :reconnect},
-        {1009, "Message too big", :reconnect},
-        {1008, "Too many connections", :rate_limited}
-      ] do
-    @tag ws_close_recovery: %{code: code, reason: reason, recovery: recovery}
+  # A stable socket passed the stability mark before the close; an unstable one never did.
+  for {stability, rows} <- [
+        stable: [
+          {1002, "Protocol error", :terminal},
+          {1008, "Authentication failed api_key=fixture_secret_0123456789", :terminal},
+          {4003, "Unauthorized authorization: Bearer abc123 password=\"two words\"", :terminal},
+          {4003, ~s({"error":"Unauthorized","token":"abc123"}), :terminal},
+          {4003, "Unauthorized auth=abc123", :terminal},
+          {1000, "Normal close pass=abc123", :reconnect},
+          {1009, "Message too big", :reconnect},
+          {4000, "Server restarting", :reconnect},
+          {1008, "Too many connections", :rate_limited},
+          {4008, "Too many connections", :reconnect},
+          {4429, "Rate limit exceeded", :reconnect},
+          {4429, "Unauthorized", :terminal}
+        ],
+        unstable: [
+          {4008, "Too many connections", :rate_limited},
+          {4008, "Unauthorized: too many connections", :terminal},
+          {4429, "Rate limit exceeded", :rate_limited},
+          {4429, "", :rate_limited}
+        ]
+      ],
+      {code, reason, recovery} <- rows do
+    @tag ws_close: {code, reason, stability, recovery}
     @tag timeout: 90_000
-    test "remote close #{code}/#{reason} retains evidence and uses #{recovery}", c do
-      %{code: code, reason: reason, recovery: recovery} = c.ws_close_recovery
+    test "remote close #{code}/#{reason} on a #{stability} socket uses #{recovery}", c do
+      {code, reason, stability, recovery} = c.ws_close
       setup_providers([%{id: "close_healthy", profile: "public", behavior: :healthy}])
       assert_rpc_and_health(c.chain)
 
@@ -60,12 +74,19 @@ defmodule Lasso.Integration.WebSocketFailureScenarioTest do
             do: {name, pid}
 
       assert owners != []
-      endpoint = build_endpoint(c.chain, "close_evidence")
+      stability_ms = if stability == :stable, do: 0, else: 60_000
+      endpoint = build_endpoint(c.chain, "close_evidence", stability_ms: stability_ms)
       {connection, endpoint} = start_connection_with_cb(endpoint)
       Lasso.Test.Eventually.assert_eventually(fn -> :sys.get_state(connection).connected end)
       before = :sys.get_state(connection)
       transport = before.connection
       instance = resolve_instance_id(endpoint)
+
+      {:ok, scheduled} =
+        TelemetrySync.attach_collector(
+          [:lasso, :websocket, :reconnect_scheduled],
+          match: [provider_id: endpoint.id]
+        )
 
       log =
         ExUnit.CaptureLog.capture_log(fn ->
@@ -91,41 +112,52 @@ defmodule Lasso.Integration.WebSocketFailureScenarioTest do
         refute status.last_close.reason =~ secret
       end
 
-      if recovery == :terminal do
-        state = :sys.get_state(connection)
-        refute state.connected
-        assert state.reconnect_ref == nil
-        assert state.reconnect_attempts == before.reconnect_attempts
-      else
-        remaining =
-          case :sys.get_state(connection).reconnect_ref do
-            ref when is_reference(ref) -> Process.read_timer(ref) || 0
-            nil -> 0
-          end
+      cond do
+        recovery == :terminal ->
+          state = :sys.get_state(connection)
+          refute state.connected
+          assert state.reconnect_ref == nil
+          assert state.reconnect_attempts == before.reconnect_attempts
 
-        Lasso.Test.Eventually.assert_eventually(
-          fn ->
-            state = :sys.get_state(connection)
-            state.connected and state.connection != transport
-          end,
-          timeout: remaining + 5_000
-        )
+        # The 1008 row waits the delay out end to end; application codes only check
+        # that the same delay was scheduled.
+        recovery == :rate_limited and code >= 3000 ->
+          assert {:ok, %{delay_ms: 60_000}, %{reason: :rate_limited}} =
+                   TelemetrySync.await_event(scheduled, timeout: 2_000)
 
-        assert %{status: :connected, last_close: last_close} =
-                 Lasso.Providers.InstanceState.read_socket_status(instance)
+        true ->
+          remaining =
+            case :sys.get_state(connection).reconnect_ref do
+              ref when is_reference(ref) -> Process.read_timer(ref) || 0
+              nil -> 0
+            end
 
-        assert last_close == status.last_close
+          Lasso.Test.Eventually.assert_eventually(
+            fn ->
+              state = :sys.get_state(connection)
+              state.connected and state.connection != transport
+            end,
+            timeout: remaining + 5_000
+          )
 
-        send(
-          connection,
-          {:ws_disconnect_event, transport, before.connection_id,
-           {:ws_disconnect, :close_frame, 1008, "Unauthorized"}}
-        )
+          assert %{status: :connected, last_close: last_close} =
+                   Lasso.Providers.InstanceState.read_socket_status(instance)
 
-        :sys.get_state(connection)
-        assert Lasso.Providers.InstanceState.read_socket_status(instance).last_close == last_close
+          assert last_close == status.last_close
+
+          send(
+            connection,
+            {:ws_disconnect_event, transport, before.connection_id,
+             {:ws_disconnect, :close_frame, 1008, "Unauthorized"}}
+          )
+
+          :sys.get_state(connection)
+
+          assert Lasso.Providers.InstanceState.read_socket_status(instance).last_close ==
+                   last_close
       end
 
+      TelemetrySync.stop_collector(scheduled)
       assert_rpc_and_health(c.chain)
       for {name, pid} <- owners, do: assert(Process.whereis(name) == pid and Process.alive?(pid))
       assert Process.alive?(connection)
@@ -171,7 +203,7 @@ defmodule Lasso.Integration.WebSocketFailureScenarioTest do
 
   defp start_connection_with_cb(endpoint) do
     # Start circuit breaker for the endpoint
-    circuit_breaker_config = %{failure_threshold: 5, recovery_timeout: 200, success_threshold: 1}
+    circuit_breaker_config = %{failure_threshold: 5, recovery_timeout: 200}
     instance_id = resolve_instance_id(endpoint)
 
     {:ok, _cb_pid} =

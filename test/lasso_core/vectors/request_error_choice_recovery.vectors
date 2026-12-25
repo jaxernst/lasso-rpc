@@ -1,0 +1,10 @@
+%% LassoCore.Request.ErrorChoice: each term after the first is {Function, Args, Result}, where Result
+%% is {ok, Value} or {raise, Class, Reason}. The exhaustion message states the earliest recovery in
+%% whole seconds rounded up, so it never names a wait shorter than the breaker's real one.
+{module,'Elixir.LassoCore.Request.ErrorChoice'}.
+{recovery_wait,[1],{ok,{retry_after,1,1}}}.
+{recovery_wait,[999],{ok,{retry_after,999,1}}}.
+{recovery_wait,[1000],{ok,{retry_after,1000,1}}}.
+{recovery_wait,[1001],{ok,{retry_after,1001,2}}}.
+{recovery_wait,[1999],{ok,{retry_after,1999,2}}}.
+{recovery_wait,[60000],{ok,{retry_after,60000,60}}}.

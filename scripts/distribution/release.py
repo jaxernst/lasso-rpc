@@ -17,6 +17,11 @@ def api(path):
     return json.loads(command("gh", "api", path))
 
 
+def release_branch(tag):
+    """The patch branch a tag may be cut from: v0.15.1 comes from release/v0.15.x."""
+    return "release/" + tag.rsplit(".", 1)[0] + ".x"
+
+
 def identity(tag):
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
         raise ValueError("Select a stable release tag such as v0.3.4")
@@ -29,9 +34,10 @@ def identity(tag):
     version = re.search(r'version:\s*"([^"]+)"', base64.b64decode(source["content"]).decode()).group(1)
     if tag != "v" + version:
         raise ValueError("Tag and application version disagree")
+    branches = ("main", release_branch(tag))
     runs = api(f"repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&status=success&per_page=100")["workflow_runs"]
-    if not any(r["head_sha"] == sha and r["event"] == "push" and r["head_branch"] == "main" and r["conclusion"] == "success" for r in runs):
-        raise ValueError("The exact released commit needs a successful main-branch CI run")
+    if not any(r["head_sha"] == sha and r["event"] == "push" and r["head_branch"] in branches and r["conclusion"] == "success" for r in runs):
+        raise ValueError(f"The exact released commit needs a successful CI run from a push to {branches[0]} or {branches[1]}")
     return {"tag": tag, "version": version, "revision": sha, "image": "ghcr.io/" + repo.lower(), "source": "https://github.com/" + repo}
 
 
@@ -123,8 +129,23 @@ The Compose attachment defaults to the version tag. For digest-pinned deployment
 '''
     (directory / "container-verification.md").write_text(report)
     assets = [directory / name for name in ["compose.yml", "container-release.json", "container-verification.md", "verification-amd64.json", "verification-arm64.json"]]
-    # Version identity was checked above; a retry may replace identical release evidence.
-    command("gh", "release", "upload", meta["tag"], "--repo", os.environ["GITHUB_REPOSITORY"], "--clobber", *map(str, assets))
+    # A published file never changes: a retry keeps whatever copy is already attached.
+    published = api(f"repos/{os.environ['GITHUB_REPOSITORY']}/releases/tags/{meta['tag']}")
+    attached = set()
+    for asset in published["assets"]:
+        if asset["name"] in {path.name for path in assets} and asset["state"] != "uploaded":
+            raise ValueError(f"{asset['name']} is attached to {meta['tag']} but its upload did not finish; remove it by hand and rerun")
+        attached.add(asset["name"])
+    if "container-release.json" in attached:
+        kept = json.loads(command("gh", "release", "download", meta["tag"], "--repo", os.environ["GITHUB_REPOSITORY"], "--pattern", "container-release.json", "--output", "-"))
+        if kept["digest"] != digest:
+            raise ValueError(f"The attached container-release.json names {kept['digest']}, not the published {digest}")
+    for path in assets:
+        if path.name in attached:
+            print(f"{path.name} is already attached to {meta['tag']}; keeping the first copy")
+    missing = [str(path) for path in assets if path.name not in attached]
+    if missing:
+        command("gh", "release", "upload", meta["tag"], "--repo", os.environ["GITHUB_REPOSITORY"], *missing)
     print(meta["image"] + "@" + digest)
 
 

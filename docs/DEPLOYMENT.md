@@ -41,7 +41,7 @@ requires Docker Compose and OpenSSL for generating local secrets:
 
 ```bash
 mkdir lasso && cd lasso
-curl --fail --location https://github.com/jaxernst/lasso-rpc/releases/download/v0.14.0/compose.yml --output compose.yml
+curl --fail --location https://github.com/jaxernst/lasso-rpc/releases/download/v0.16.0/compose.yml --output compose.yml
 (umask 077; printf 'SECRET_KEY_BASE=%s\nRELEASE_COOKIE=%s\n' "$(openssl rand -hex 64)" "$(openssl rand -hex 32)" > .env)
 docker compose up -d --wait
 curl --fail http://localhost:4000/api/health
@@ -306,11 +306,13 @@ OpenSSL:
 | Linux aarch64 | `lasso-<version>-linux-aarch64.tar.gz` | glibc 2.28 or later |
 | macOS on Apple silicon | `lasso-<version>-macos-aarch64.tar.gz` | macOS 12 or later |
 
-```bash
-gh release download --repo jaxernst/lasso-rpc --pattern 'lasso-*-linux-x86_64.tar.gz'
-tar -xzf lasso-*-linux-x86_64.tar.gz
-lasso/bin/lasso start
-```
+Each platform's archives are attached once that platform's checks pass, so for a
+while after a release the Linux archives can be there before the macOS one. Until
+it is, its download returns 404; use the previous release or try again later.
+
+Download, check and start the Linux archive with the commands in the
+[README Quick Start](../README.md#quick-start). For Linux aarch64, use
+`linux-aarch64` in place of `linux-x86_64`.
 
 The node serves the bundled profiles on port 4000 with no environment variables,
 as described in [Launching a Native Release](#launching-a-native-release). See
@@ -346,8 +348,9 @@ Every archive has a `.sha256` file, an SPDX SBOM and build provenance. Check one
 with `gh attestation verify <archive> --repo jaxernst/lasso-rpc`. The
 `Standalone archives` workflow builds them with `scripts/standalone/`, compiling
 Erlang/OTP with OpenSSL linked in statically and the native libraries from
-source, then runs each one in bare Linux images and on clean macOS runners
-before attaching it to the release.
+source, then runs each one in bare Linux images and on clean macOS runners.
+Each archive is attached with its `.sha256` and SBOM once its platform passes,
+and an attached file is never replaced.
 
 ### Provider API Keys
 
@@ -414,6 +417,18 @@ for series limits, units, and the versioned Grafana dashboard.
 Lasso serves HTTP. Terminate TLS at your reverse proxy or load balancer. Set `PHX_HOST` to your public hostname. Production URL generation defaults to HTTPS; set `PHX_SCHEME=http` when serving locally without a TLS proxy.
 
 Lasso closes an idle HTTP connection after 65 seconds. Where your proxy allows it, set its upstream idle timeout below that so a request never lands on a closing connection.
+
+### Upstream TLS trust
+
+HTTPS and WSS upstreams are verified against the operating system's root store, as OTP's `:public_key.cacerts_get/0` loads it, with the hostname checked. That includes every root an administrator added to the store, such as a company's traffic-inspection root. On Linux OTP reads the first bundle it finds, `/etc/ssl/certs/ca-certificates.crt` on Debian and in the Lasso image; on macOS it reads the system root and System keychains. On macOS that is every certificate in those keychains, whatever their trust settings.
+
+Lasso reads the store when it starts, before any upstream connects. OTP keeps a store that loads until the node stops:
+
+- The store loads: upstream connections are verified against it.
+- The store is empty or unreadable and `cacerts_path` is set: Lasso refuses to start and names the path and the reason.
+- The store is empty or unreadable and `cacerts_path` is not set: Lasso starts and logs one warning. Upstream connections are then verified against Mint's fallback, the castore root bundle. OTP keeps no failed load, so every new connection tries the operating system's paths again. Once the system's root certificates are installed, for example with the `ca-certificates` package, new connections use the operating system's store without a restart and without a log line. Connections already open keep the roots they were verified against.
+
+No connection is made unverified. Lasso has no setting that narrows the list. To trust fewer roots, give the node a smaller bundle at the operating system's path, or point OTP at one with `ERL_FLAGS="-public_key cacerts_path '\"/path/to/roots.pem\"'"`. A change to a store that loaded takes effect when the node restarts.
 
 ### Reverse proxy examples
 

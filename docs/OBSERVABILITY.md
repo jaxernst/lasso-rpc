@@ -117,6 +117,23 @@ Set `observer_pid` to your collector process first. Telemetry handlers run
 synchronously in the emitting process: keep them short and offload blocking
 work. Detach with `:telemetry.detach("lasso-request-observer")`.
 
+A head policy emits `[:lasso, :rpc, :head_policy, :refused]` once for each
+upstream answer it refuses, and once when it refuses to choose a block at all.
+It counts refusals, not requests a client sees refused: a request that a later
+upstream answers still counts each earlier refusal. The measurement is
+`count: 1`. Metadata holds `reason` (the same string as the error's
+`data.reason`), `mode` (the chain's configured policy: `local`, `global` or
+`off`), `profile` and `chain_id`. `mode: "off"` appears while a publication
+still guards a chain whose policy is off. The event is not exported on
+`/metrics`; attach a handler to count it.
+
+HTTP head polling emits `[:lasso, :block_sync, :poll, :completed]` once for
+each poll confirmed dispatched to its planned route, with `duration_ms` and the
+route's `chain_id`, `instance_id`, `profile`, `provider_id`, `outcome`, the
+error's category as `error_category` and the decoded `height`. A poll refused locally or
+cancelled emits nothing, so a handler can record what each node saw of each
+upstream's head.
+
 The [pipeline observability module](../lib/lasso/core/request/request_pipeline/observability.ex)
 and [circuit breaker](../lib/lasso/core/support/circuit_breaker.ex) define
 additional failure, exhaustion, slow-request, and state-transition events.
@@ -193,11 +210,31 @@ fact: code, redacted reason, recovery disposition, observation time, and whether
 reconnection was scheduled at that close. It survives reconnection and resets
 when the connection owner is replaced.
 
-Protocol and authentication refusals park the connection. Code 1013 and
-capacity-marked codes 1003/1008 use the existing 60-second delay; other recoverable
-closes use the circuit-aware backoff. An oversized message remains nonretryable as an RPC but
-allows future WebSocket traffic to reconnect. Logs and telemetry use the same
-bounded, redacted reason.
+Protocol and authentication refusals park the connection. Code 1013, and codes
+1003 and 1008 whose reason mentions a rate limit, "too many", a connection
+limit, capacity, overload or throttling, in any case, wait the existing
+60-second delay before reconnecting. Codes 3000 and above with such a reason,
+and code 4429 with any reason, an empty one included, wait that delay only when
+the socket closes before its 5-second stability mark: the provider is refusing
+the connection. A close after the mark reconnects at once, so a subscription on
+a lone provider usually survives it. An authentication refusal parks the
+connection on any of these codes, before the mark or after, even when the
+reason also names a capacity limit, such as 4008 "Unauthorized: too many
+connections". It is a reason that says unauthorized, forbidden, authentication,
+authorization or auth failed, denied, rejected or required, an invalid or
+expired API key or token, or access denied. Other recoverable closes use the
+ordinary reconnect backoff, whose first reconnect is immediate, the same whether
+or not the circuit is open. A provider that accepts each connection and closes
+it just after the 5-second mark is redialled 11 to 12 times a minute. An
+oversized message remains nonretryable as an RPC but allows future WebSocket
+traffic to reconnect. Logs and telemetry use the same bounded, redacted reason.
+
+A socket waiting out a slow-down close comes back after about 60 seconds. Until
+then, Lasso moves each subscription on it to another WebSocket provider for the
+chain if there is one. If there is none, Lasso retries the same provider for 30
+seconds and then closes each client WebSocket subscribed through it with code
+1011 "Lasso subscription continuity exhausted", before the socket returns; the
+client has to reconnect and subscribe again.
 
 ## Block freshness
 

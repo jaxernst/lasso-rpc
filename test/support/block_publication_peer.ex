@@ -18,6 +18,7 @@ defmodule Lasso.Test.BlockPublicationPeer do
     def changes(revisions) do
       Lasso.Test.BlockPublicationPeer.observe({:journal_changes, node(), Map.keys(revisions)})
 
+      Process.sleep(:persistent_term.get({__MODULE__, :changes_delay_ms}, 0))
       blocked = :persistent_term.get({__MODULE__, :blocked_changes}, nil)
 
       revisions =
@@ -99,21 +100,33 @@ defmodule Lasso.Test.BlockPublicationPeer do
 
   def block_closures(owner), do: :persistent_term.put({Journal, :blocked_closures}, owner)
 
+  # An inventory in flight schedules the next one when it ends, replacing this
+  # delay, so the delay is set only once no inventory is running.
   def delay_reconciliation(delay_ms) do
-    :sys.replace_state(Runtime, fn state ->
-      if state.timer, do: Process.cancel_timer(state.timer)
+    state =
+      :sys.replace_state(Runtime, fn
+        %{reconciliation: ref} = state when is_reference(ref) ->
+          state
 
-      receive do
-        :reconcile -> :ok
-      after
-        0 -> :ok
-      end
+        state ->
+          if state.timer, do: Process.cancel_timer(state.timer)
 
-      observe({:reconciliation_delayed, node()})
-      %{state | timer: Process.send_after(self(), :reconcile, delay_ms)}
-    end)
+          receive do
+            :reconcile -> :ok
+          after
+            0 -> :ok
+          end
 
-    :ok
+          observe({:reconciliation_delayed, node()})
+          %{state | timer: Process.send_after(self(), :reconcile, delay_ms)}
+      end)
+
+    if is_reference(state.reconciliation) do
+      Process.sleep(10)
+      delay_reconciliation(delay_ms)
+    else
+      :ok
+    end
   end
 
   def notifications_available(value) do
@@ -128,6 +141,8 @@ defmodule Lasso.Test.BlockPublicationPeer do
     :ok
   end
 
+  def delay_changes(delay_ms), do: :persistent_term.put({Journal, :changes_delay_ms}, delay_ms)
+
   def changes_available(value), do: :persistent_term.put({Journal, :changes_available}, value)
 
   def journal_available(value), do: :persistent_term.put({Journal, :available}, value)
@@ -135,17 +150,26 @@ defmodule Lasso.Test.BlockPublicationPeer do
   def block_history(keys, owner),
     do: :persistent_term.put({Journal, :blocked_history}, {Map.from_keys(keys, true), owner})
 
-  def configure(member, members, key) do
-    Application.put_env(:lasso, :node_id, member)
-    :persistent_term.put({Lasso.Cluster.Topology, :self_node_id}, member)
+  def configure(member, members, key, opts \\ []) do
+    {node_id, opts} = Keyword.pop(opts, :node_id)
+    Application.put_env(:lasso, :node_id, node_id || member)
+    :persistent_term.put({Lasso.Cluster.Topology, :self_node_id}, node_id || member)
     set_height(key, 100)
     :ok = Supervisor.terminate_child(Lasso.Supervisor, Lasso.BlockPublication.Supervisor)
 
-    Application.put_env(:lasso, :block_publication,
-      members: members,
-      journal: Journal,
-      probe: __MODULE__,
-      interval_ms: 100
+    Application.put_env(
+      :lasso,
+      :block_publication,
+      Keyword.merge(
+        [
+          members: members,
+          journal: Journal,
+          probe: __MODULE__,
+          interval_ms: 100,
+          reconcile_interval_ms: 60_000
+        ] ++ if(node_id, do: [member: member], else: []),
+        opts
+      )
     )
 
     {:ok, _} = Supervisor.restart_child(Lasso.Supervisor, Lasso.BlockPublication.Supervisor)

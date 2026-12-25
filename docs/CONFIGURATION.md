@@ -67,7 +67,7 @@ chains:
       size: xl
 
     providers:
-      - id: "ethereum_llamarpc"
+      - id: "ethereum_drpc"
         # ...
 ```
 
@@ -78,24 +78,104 @@ chains:
 | `chain_id` | integer | Yes | EIP-155 chain ID |
 | `name` | string | No | Display name (defaults to chain key) |
 | `head_policy` | string | No | `off` (default), `local` (one running instance), or `global` ([durable fleet setup](BLOCK_CONTINUITY_OPERATIONS.md)). Covers block choice, not automatic pinning of state reads. |
-| `block_time_ms` | integer | No | Average block time in milliseconds. Sets the bounded profile-head reference window and supports legacy chain-wide time alignment. |
+| `verify_logs` | string | No | `off`, the only value this release accepts. A profile that sets `full` is refused when it loads or is published. |
+| `block_time_ms` | integer | No | Average block time in milliseconds. Head comparison uses it to credit observations and size the head band and reference window, and with `head_policy` on it sets the floor lifetime (2 s plus one block time). Without it, all of these use the value for the chain ID in the copy of `config/profiles/public.yml` that Lasso was built with (a `public.yml` edited or mounted later does not change it), or 12000 for a chain Lasso does not ship. In that last case a chain with at least two upstreams gets a warning, logged when the node first publishes the chain and again after its configuration changes or the node restarts. An explicit value always wins. Head-poll intervals and observation freshness read only this field, never the shipped value. See [Head freshness](ROUTING.md#head-freshness). |
 
 ### HTTP chain identity
 
 The configured `chain_id` is the expected identity of every provider on that
 chain. A background HTTP `eth_chainId` probe that returns a readable, different
 chain ID rejects the provider. An empty, null or malformed answer is an ordinary
-probe failure and leaves identity as it was. Once observed, a rejection blocks HTTP dispatch even while the
-provider's circuit is closed; requests can fail over to another eligible route.
+probe failure and leaves identity as it was. Once observed, a rejection blocks the
+provider's HTTP and WebSocket dispatch even while its circuits are closed; requests
+can fail over to another eligible route.
 A later matching probe clears the identity rejection without resetting circuit
 state. Transport errors, rate limits, and JSON-RPC errors cannot clear it.
+While a provider is rejected, Lasso rechecks its identity every 5 minutes, or at
+its `chain_identity_interval_ms` when that is shorter. This one check runs even
+when periodic identity probes are off (`background_observations: false`, a
+reserved provider or a small request budget): a refused provider sends nothing,
+so no timed-out request would ask for a probe, and without the recheck the
+refusal could not end. It costs at most about 290 `eth_chainId` calls a day per
+rejected provider.
 
 Identity observations are local to the physical endpoint (chain, URLs, and
 authentication). Rejection survives unrelated configuration changes; stale probe
 completions cannot clear it. A changed or newly configured endpoint has no identity
 verdict and keeps normal admission behavior until observed. This is protection
 against observed misconfiguration, not mandatory verification before first use.
-HTTP observations do not establish the identity of a separate WebSocket URL.
+The probe runs over HTTP, and its rejection also refuses a separate WebSocket URL
+that serves the right chain, since a refused read is safer than a wrong answer. A
+matching HTTP probe does not verify a separate WebSocket URL.
+
+A provider that switches to a different chain while Lasso is running is caught
+at its next identity probe: the scheduled one every `chain_identity_interval_ms`
+(30 minutes by default), or sooner if a routed request to it times out and
+schedules one. A switch to a taller chain is caught sooner. Lasso compares each
+HTTP head it polls from a provider with the provider's last polled head, credited
+with the blocks the chain made (from `block_time_ms`) since that head was first
+seen, and with every other provider's fresh head on the chain (observed within
+`monitoring.evidence_freshness_ms`) whose identity is not rejected. A head more
+than an hour of blocks above the first, or above all of the second, asks for an identity probe at once,
+without the spacing that follows a due probe. Heads that client reads report
+never stand in for the provider's last polled head. Nothing else changes: the
+head counts and the provider keeps its place until the probe answers.
+
+A switch is stopped within one HTTP head poll plus the check. The next poll
+comes within `http_heads_interval_ms` (by default `max(2 × block_time_ms, 5 s)`),
+or, while the provider's `newHeads` evidence is fresh, within
+`http_backup_interval_ms` (three times the normal interval when unset, and a
+minute on chains created with current defaults). With
+`http_backup_interval_ms: 0` and fresh `newHeads` evidence there is no early
+check, only the scheduled one. The check
+normally answers in under a second, up to the 5 s probe timeout, and still waits
+for the probe coordinator's 2 s floor between probes of a provider, its failure
+backoff and any rate-limit cooldown.
+
+A different chain rejects the provider as above. A matching chain is not asked
+about its peers again until one of its heads is no higher than a peer's; a
+further jump of more than an hour above its own last head asks again. A probe
+without a verdict (a rate limit, an error or a timeout) is asked again at the
+provider's next far head, paced by the probe backoff. A provider back from an
+outage is credited with the blocks made meanwhile. A switch to a shorter chain needs no
+probe: the provider reads as lagging and its peers serve the head. With
+`chain_identity_interval_ms: 0` scheduled probes stop, but a far head still asks.
+
+Limits:
+
+- Only HTTP polls are checked; a `newHeads` head does not trigger the check. A
+  rejection stops the provider's HTTP and WebSocket reads and its HTTP head
+  polls, keeps its `newHeads` head out of head rounds and the head snapshot, and
+  starts a new upstream subscription on another provider. Subscriptions already
+  running on the provider stay there, and a subscription's failover can still
+  choose it.
+- Until the check answers, the head counts. In a profile with two
+  head-observing upstreams, a taller wrong chain sets the mark the other is
+  measured against, so Lasso treats the right provider as behind and can send
+  `latest` reads to the wrong chain. With three or more, a head more than the
+  agreement band (at most 20 blocks) above their lower median cannot set the mark.
+- A right chain can be checked again and again: a provider catching up over
+  several polls asks at each far step; a chain
+  much faster than its `block_time_ms`, polled every minute while `newHeads` is
+  fresh, asks every other poll; and a provider whose head flaps to `0x0` and back
+  is compared with its peers again at each return.
+- A far-ahead provider whose `eth_chainId` keeps failing is probed about every
+  30 s, and each failure counts toward its health, so it reads as unhealthy
+  after about a minute.
+- Under `head_policy: local`, a tall block served before the check raises the
+  profile's floor; after the rejection it gives way to a younger head once its
+  block is older than the agreement window (2 s) plus one block time.
+- After a rejection, the healthy providers' lags measured against the tall head
+  stay until they go stale, which reorders reads but refuses none.
+- Behind a gateway that balances across backends, the probe can reach a backend
+  on the right chain and verify while reads reach one on another chain; Lasso
+  cannot tell them apart.
+- A client that read the wrong chain's higher `latest` before the check may keep
+  waiting for that height until the client restarts.
+
+A shorter `chain_identity_interval_ms` narrows the scheduled window at the cost
+of one `eth_chainId` call per upstream per interval: 48 a day at the default, 288
+a day at 5 minutes, plus any probes that request timeouts or far heads ask for.
 
 ### Monitoring
 
@@ -177,6 +257,8 @@ After a `logs` replacement confirms its subscription, Lasso reads that upstream'
 Log replay fetches its range in one `eth_getLogs` request. When the upstream refuses that range as too wide, including a plan restriction that names a block range, Lasso fetches it in halves, halving again whatever is still refused, under the same recovery deadline. The halves together may hold no more response bytes than one `eth_getLogs` response (`LASSO_UPSTREAM_RESPONSE_BYTE_LIMIT`, 16 MiB by default); past that, replay fails as one oversized response would. Each half's raw response counts on its own, envelope included, so a split result can reach the cap slightly before one combined response would. Every log response stays charged to the node's upstream response-byte admission until replay has handed its logs to the subscription, or discarded them. Lasso reads the hash of the range's last block before the halves and again after them, and uses the halves only when both reads return the same hash. A changed hash fetches the whole range again at once. A missing block, as when a tip reorg shortens the chain, makes recovery wait 100 ms and then for the HTTP source to reach the boundary again before replaying the same range. Both repeat until the recovery deadline, and replay stays subject to the buffer, byte, history and ingress limits below. These limits apply:
 
 - If the HTTP source doesn't reach a `logs` replacement's head before the recovery deadline, the subscription closes with `1011` rather than skip the logs between the two. The `[:lasso, :subs, :failover, :degraded]` telemetry event reports that close with reason `boundary_unreached`, and other closes at the recovery deadline with `recovery_deadline`. The reason records that the close came while recovery waited at the boundary before replay sent anything, so a source that reaches the boundary and then stalls on its `eth_getLogs` replay also reports `boundary_unreached`.
+- A source that reports a block before it serves that block's logs can answer `eth_getLogs` for it with no logs, and replay then misses those logs without closing the subscription.
+- Replay starts at the block of the last log the stream delivered, not at the block where its upstream dropped. A `logs` stream whose last log is more blocks back than the effective allowance therefore closes with `1011` at a failover, however short the outage, so a filter that rarely matches can close at every failover.
 - A `logs` stream that has delivered no log can miss logs from before the first head the HTTP source reports, and a replacement attempt that fails starts the next one from that attempt's own first head.
 - A reorg of blocks at or below the replayed head after replay read them shows when the next held head doesn't link. The repair spends a recovery attempt, so a replacement that keeps doing it exhausts the budget and closes the subscription with `1011`.
 - A `logs` replacement whose socket reports no head, and that holds no log above the HTTP head it replayed to when replay ends, can miss logs between the HTTP source's head and the block where its subscription began.
@@ -234,15 +316,15 @@ Each provider is an entry in a chain's `providers` list.
 
 ```yaml
 providers:
-  - id: "ethereum_llamarpc"
-    name: "LlamaRPC Ethereum"
+  - id: "ethereum_drpc"
+    name: "dRPC Ethereum"
     priority: 2
-    url: "https://eth.llamarpc.com"
-    ws_url: "wss://eth.llamarpc.com"
+    url: "https://eth.drpc.org"
+    ws_url: "wss://eth.drpc.org"
     subscribe_new_heads: true
     capabilities:
       limits:
-        max_block_range: 1000
+        max_block_range: 100
 ```
 
 | Field | Type | Required | Description |
@@ -358,7 +440,7 @@ All strategies are subject to health-based tiering after initial ranking. The pi
 
 Open-circuit providers are excluded entirely. Within each tier, the strategy's ranking is preserved; load-balanced replay-safe fallback gives distinct physical instances a first pass before alternate transports, subject to the cursor's candidate bound and explicit recovered-head preference. See [load-balanced semantics](ROUTING.md#load-balanced) for limits and tradeoffs.
 
-Exception: a connection-class HTTP circuit in half-open with a free probation lease and no rate limit keeps its ordinary strategy ranking instead of being deferred behind closed circuits.
+Exception: a connection-class HTTP circuit in half-open with its lease free and no rate limit keeps its ordinary strategy ranking instead of being deferred behind closed circuits.
 
 This ensures healthy providers receive traffic first while allowing recovering providers to gradually reintegrate. See [ROUTING.md](ROUTING.md#health-based-tiering) for detailed behavior and examples.
 
@@ -560,12 +642,23 @@ Upstream HTTP responses are streamed under these limits. The byte budget initial
 
 ```elixir
 config :lasso, :circuit_breaker,
-  failure_threshold: 5,     # Aggregate failure threshold; category thresholds also apply
-  success_threshold: 2,     # Consecutive successes to close
-  recovery_timeout: 60_000  # Base ms before half-open; category/backoff rules also apply
+  failure_threshold: 5,    # Aggregate failure threshold; category thresholds also apply
+  recovery_timeout: 1_000  # Cooldown in ms before an open circuit admits one attempt
 ```
 
+`recovery_timeout` is one flat cooldown, plus up to 5% jitter. It applies after the circuit opens and again after every failed half-open attempt; it does not grow with repeated failures. A provider that stays down therefore takes about one attempt per cooldown from each breaker on each Lasso node. A rate limit never opens the circuit: until its `Retry-After` expires, the provider ranks after every provider that is not rate-limited, and it still serves when no other route remains. One successful half-open attempt closes the circuit. `success_threshold`, `category_recovery_timeouts` and `max_recovery_timeout` have no effect, and Lasso does not warn when they are set.
+
 Circuit settings take effect when provider instances start; restart Lasso after changing application configuration. YAML reload does not restart existing circuit breakers.
+
+### Head recovery scan
+
+For an embedding host only, typically a test harness that drives head observations itself:
+
+```elixir
+config :lasso, Lasso.RPC.HeadRecovery, scan: false
+```
+
+With the scan off, this node never copies its accepted floors into the recovered-heads table or broadcasts them. Peers stop receiving this node's heights, a restarting peer's repair request goes unanswered, and stale hints are never pruned. The node still merges hints broadcast by peers. Nothing hangs: local head policy only loses the recovered height it would otherwise prefer. Logs, telemetry and diagnostics do not report that the scan is off. The default is `scan: true`; any other key or value fails startup.
 
 ### Default Strategy
 

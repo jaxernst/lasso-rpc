@@ -29,6 +29,11 @@ defmodule Lasso.ConnectCircuitHTTPTest do
         end
       end
 
+      if body["method"] == "web3_clientVersion" and Agent.get(opts[:hang], & &1) == opts[:name] do
+        send(opts[:owner], {:hung_read, opts[:name]})
+        Process.sleep(2_000)
+      end
+
       result =
         case body["method"] do
           "eth_chainId" -> "0x" <> Integer.to_string(opts[:chain], 16)
@@ -41,9 +46,11 @@ defmodule Lasso.ConnectCircuitHTTPTest do
     end
   end
 
-  setup do
+  setup ctx do
+    if ctx[:cooldown_ms], do: Lasso.Test.CircuitBreakerHelper.put_cooldown(ctx.cooldown_ms)
     chain = 800_000_000 + rem(System.unique_integer([:positive]), 100_000_000)
     hold = start_supervised!({Agent, fn -> false end})
+    hang = start_supervised!(Supervisor.child_spec({Agent, fn -> nil end}, id: :hang))
     previous = Application.get_env(:lasso, :http_client)
     Application.put_env(:lasso, :http_client, Lasso.RPC.Transport.HTTP.Client.Finch)
 
@@ -57,7 +64,7 @@ defmodule Lasso.ConnectCircuitHTTPTest do
     upstreams =
       for {name, priority} <- [{"a", 1}, {"b", 2}] do
         ref = {__MODULE__, chain, name}
-        opts = [owner: self(), name: name, chain: chain, hold: hold]
+        opts = [owner: self(), name: name, chain: chain, hold: hold, hang: hang]
         {:ok, _} = Plug.Cowboy.http(Upstream, opts, ref: ref, port: 0)
         port = :ranch.get_port(ref)
         id = "connect-#{chain}-#{name}"
@@ -90,9 +97,11 @@ defmodule Lasso.ConnectCircuitHTTPTest do
       ChainHelper.remove_chain("public", chain)
     end)
 
-    %{chain: chain, a: hd(upstreams), hold: hold}
+    %{chain: chain, a: hd(upstreams), hold: hold, hang: hang}
   end
 
+  # A three-second cooldown leaves room for the open-circuit checks on a slow runner.
+  @tag cooldown_ms: 3_000
   test "refused connections stop leading traffic and recover promptly after repeated probation",
        ctx do
     assert %{"result" => "a"} = rpc(ctx.chain)
@@ -119,14 +128,16 @@ defmodule Lasso.ConnectCircuitHTTPTest do
     # All three requests must actually attempt the refused endpoint.
     for _ <- 1..3, do: assert_receive(:connect_a, 1_000)
     remaining = CircuitBreaker.get_recovery_time_remaining(breaker)
-    assert remaining > 0 and remaining <= 1_050
+    assert remaining > 0 and remaining <= 3_150
 
-    for _ <- 1..20, do: assert(rpc(ctx.chain)["result"] == "b")
+    # A few requests well inside the cooldown show the open circuit is routed around.
+    for _ <- 1..5, do: assert(rpc(ctx.chain)["result"] == "b")
     assert CircuitBreaker.get_state(breaker).state == :open
     refute_receive :connect_a, 0
 
-    # Forced requests exercise the same leased probation used by head polls.
-    for expected <- [2_000, 4_000, 4_000] do
+    # Forced requests exercise the same half-open lease used by head polls. Every failed
+    # half-open attempt reopens for the same cooldown.
+    for expected <- [3_000, 3_000, 3_000] do
       Eventually.assert_eventually(
         fn -> CircuitBreaker.get_state(breaker).state == :half_open end,
         timeout: 5_000
@@ -148,6 +159,37 @@ defmodule Lasso.ConnectCircuitHTTPTest do
     Eventually.assert_eventually(fn -> CircuitBreaker.get_state(breaker).state == :closed end)
     assert System.monotonic_time(:millisecond) - started < 6_000
     assert %{"result" => "a"} = rpc(ctx.chain)
+  end
+
+  @tag cooldown_ms: 1_000
+  test "a refused route that connects and then hangs falls behind its peer after one trial",
+       ctx do
+    put_method_timeout("web3_clientVersion", 300)
+    assert %{"result" => "a"} = rpc(ctx.chain)
+    :ok = Plug.Cowboy.shutdown(ctx.a.ref)
+    breaker = breaker(ctx)
+    for _ <- 1..3, do: assert(rpc(ctx.chain)["result"] == "b")
+    Eventually.assert_eventually(fn -> CircuitBreaker.get_state(breaker).state == :open end)
+    assert {:ok, %{opened_by_category: :connect_failure}} = Snapshot.lookup(breaker)
+
+    Agent.update(ctx.hang, fn _ -> "a" end)
+    {:ok, _} = Plug.Cowboy.http(Upstream, ctx.a.opts, ref: ctx.a.ref, port: ctx.a.port)
+
+    Eventually.assert_eventually(
+      fn -> CircuitBreaker.get_state(breaker).state == :half_open end,
+      timeout: 3_000
+    )
+
+    # The free lease keeps the route's priority slot, so the next request tries it first.
+    rpc(ctx.chain)
+    assert_receive {:hung_read, "a"}, 1_000
+
+    Eventually.assert_eventually(fn ->
+      match?({:ok, %{state: :half_open, opened_by_category: nil}}, Snapshot.lookup(breaker))
+    end)
+
+    for _ <- 1..5, do: assert(rpc(ctx.chain)["result"] == "b")
+    refute_receive {:hung_read, "a"}, 100
   end
 
   test "backfill retains an admission refusal when a head poll closes the circuit before reread",
@@ -199,6 +241,17 @@ defmodule Lasso.ConnectCircuitHTTPTest do
     after
       HttpStrategy.stop(poll)
     end
+  end
+
+  defp put_method_timeout(method, timeout_ms) do
+    previous = Application.get_env(:lasso, :method_timeouts)
+    Application.put_env(:lasso, :method_timeouts, Map.put(previous || %{}, method, timeout_ms))
+
+    on_exit(fn ->
+      if previous,
+        do: Application.put_env(:lasso, :method_timeouts, previous),
+        else: Application.delete_env(:lasso, :method_timeouts)
+    end)
   end
 
   defp breaker(ctx), do: {Catalog.lookup_instance_id("public", ctx.chain, ctx.a.id), :http}

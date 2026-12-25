@@ -1,6 +1,7 @@
 defmodule Lasso.Providers.Catalog do
   @moduledoc "Immutable provider indexes published with the committed fleet."
 
+  alias Lasso.Core.Support.ConfiguredValues
   alias Lasso.Fleet
   alias Lasso.Fleet.Tables
   alias Lasso.RPC.{RoutingPlan, TransportRegistry}
@@ -64,8 +65,11 @@ defmodule Lasso.Providers.Catalog do
                scope: Map.fetch!(scopes, profile)
            }), rows}
 
-        {{:instance, _} = key, config}, {plans, rows} ->
-          {plans, Map.put(rows, key, attach_budget(config, buckets))}
+        {{:instance, id} = key, config}, {plans, rows} ->
+          {plans,
+           rows
+           |> Map.put(key, attach_budget(config, buckets))
+           |> Map.put({:configured_values, id}, ConfiguredValues.of(config))}
 
         {key, value}, {plans, rows} ->
           {plans, Map.put(rows, key, value)}
@@ -85,15 +89,16 @@ defmodule Lasso.Providers.Catalog do
 
     %{
       provider
-      | config: Map.put(config, :learning_subjects, {plan.profile, plan.chain_id, subjects})
+      | config: %{config | learning_subjects: {plan.profile, plan.chain_id, subjects}}
     }
   end
 
   defp attach_budget(config, buckets),
-    do:
+    do: %{
       config
-      |> Map.delete(:request_budget_identity)
-      |> Map.put(:request_budget_handle, Map.get(buckets, config.request_budget_identity))
+      | request_budget_identity: nil,
+        request_budget_handle: Map.get(buckets, config.request_budget_identity)
+    }
 
   @doc false
   @spec get_routing_plan(snapshot(), String.t(), pos_integer()) ::
@@ -155,6 +160,10 @@ defmodule Lasso.Providers.Catalog do
       instance -> {:ok, instance}
     end
   end
+
+  @doc "The configured values an error reply from the instance carries as `<redacted>`."
+  @spec configured_values(String.t()) :: [String.t()]
+  def configured_values(instance_id), do: lookup({:configured_values, instance_id}, [])
 
   @doc """
   Gets the list of profiles that reference an instance.

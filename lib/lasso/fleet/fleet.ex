@@ -7,6 +7,7 @@ defmodule Lasso.Fleet do
 
   alias Lasso.Config.{ChainConfig, ConfigValidator, ObservationConfig}
   alias Lasso.Core.Transport.UpstreamAdmission
+  alias Lasso.Fleet.{Instance, Socket}
   alias Lasso.Providers.{HeadEvidence, InstanceId, ProviderHeaders}
   alias Lasso.RPC.{BoundedIdentifier, RoutingPlan}
 
@@ -83,9 +84,28 @@ defmodule Lasso.Fleet do
   defp chain_warnings(profiles) do
     for {profile, chains} <- profiles,
         {chain_id, chain} <- chains,
-        reason = chain_warning(chain.providers),
-        not is_nil(reason),
-        do: %{kind: :chain_config, profile: profile, chain: chain_id, reason: reason}
+        warning <- [config_warning(chain.providers), block_time_warning(chain_id, chain)],
+        warning,
+        do: Map.merge(warning, %{profile: profile, chain: chain_id})
+  end
+
+  defp config_warning(providers) do
+    case chain_warning(providers) do
+      nil -> nil
+      reason -> %{kind: :chain_config, reason: reason}
+    end
+  end
+
+  # Head comparison assumes 12 s blocks for a chain that sets no block time and that Lasso
+  # ships no block time for. A chain with one upstream has no heads to compare.
+  defp block_time_warning(_chain_id, %{providers: providers}) when length(providers) < 2,
+    do: nil
+
+  defp block_time_warning(chain_id, chain) do
+    case HeadEvidence.block_time_ms(chain_id, chain.block_time_ms) do
+      {:default, _block_time_ms} -> %{kind: :block_time_unset}
+      _known -> nil
+    end
   end
 
   defp chain_warning([]), do: :no_providers
@@ -220,6 +240,7 @@ defmodule Lasso.Fleet do
         ws_url: provider.ws_url
       }
     })
+    |> then(&struct!(Instance, &1))
   end
 
   defp ws_socket_id(_profile, _chain_id, %{ws_url: nil}), do: nil
@@ -252,7 +273,7 @@ defmodule Lasso.Fleet do
               do: profiles[profile][owner.chain_id].websocket.new_heads_timeout_ms
         )
 
-      Map.put(rows, {:ws_socket, socket}, %{
+      Map.put(rows, {:ws_socket, socket}, %Socket{
         chain_id: owner.chain_id,
         name: owner.name,
         ws_url: owner.ws_url,
@@ -314,7 +335,7 @@ defmodule Lasso.Fleet do
         chain_id,
         Enum.map(providers, & &1.instance_id),
         for(provider <- providers, provider.observes_heads?, do: provider.instance_id),
-        HeadEvidence.policy(chain_config.block_time_ms)
+        HeadEvidence.policy(chain_id, chain_config.block_time_ms)
       )
 
     %RoutingPlan{
@@ -323,6 +344,7 @@ defmodule Lasso.Fleet do
       generation: 0,
       providers: providers,
       routing: chain_config.routing,
+      verify_logs: Map.get(chain_config, :verify_logs, "off"),
       provider_priorities: Map.new(providers, &{&1.id, &1.priority}),
       head_scope: head_scope
     }
@@ -419,6 +441,11 @@ defmodule Lasso.Fleet do
         not Lasso.RPC.HeadPolicy.valid_mode?(Map.get(chain, :head_policy, "off"))
       end) ->
         {:error, :invalid_head_policy}
+
+      Enum.any?(chains, fn {_, chain} ->
+        Map.get(chain, :verify_logs, "off") not in ChainConfig.log_check_levels()
+      end) ->
+        {:error, :invalid_verify_logs}
 
       Enum.any?(chains, fn {_, chain} -> Map.get(chain, :head_policy) == "global" end) and
           not global_publication? ->

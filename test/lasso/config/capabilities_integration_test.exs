@@ -14,6 +14,7 @@ defmodule Lasso.Config.CapabilitiesIntegrationTest do
   use ExUnit.Case, async: true
 
   alias Lasso.Config.Backend.File, as: FileBackend
+  alias Lasso.RPC.Providers.Capabilities
 
   @profiles_dir "config/profiles"
 
@@ -26,6 +27,18 @@ defmodule Lasso.Config.CapabilitiesIntegrationTest do
     test "public.yml loads and all capabilities pass validation" do
       assert {:ok, profile} = load_profile("public")
       validate_profile_capabilities(profile)
+    end
+
+    test "every chain in public.yml has a provider that serves eth_getLogs" do
+      assert {:ok, profile} = load_profile("public")
+
+      for {chain, chain_config} <- profile.chains do
+        assert Enum.any?(
+                 chain_config.providers,
+                 &(Capabilities.supports_method?("eth_getLogs", &1.capabilities) == :ok)
+               ),
+               "no provider on #{chain} serves eth_getLogs"
+      end
     end
 
     test "all profiles have consistent capabilities for same-provider instances" do
@@ -69,7 +82,7 @@ defmodule Lasso.Config.CapabilitiesIntegrationTest do
       end
     end
 
-    test "PublicNode providers with category declarations block filters, debug and trace" do
+    test "PublicNode providers with category declarations block debug and trace" do
       for profile_slug <- list_profile_slugs() do
         {:ok, profile} = load_profile(profile_slug)
 
@@ -77,10 +90,6 @@ defmodule Lasso.Config.CapabilitiesIntegrationTest do
             provider <- chain_config.providers,
             String.contains?(provider.id, "publicnode"),
             %{unsupported_categories: categories} <- [provider.capabilities] do
-          assert :filters in categories,
-                 "#{profile_slug}/#{chain}/#{provider.id}: PublicNode must block :filters category, " <>
-                   "got: #{inspect(categories)}"
-
           assert :debug in categories,
                  "#{profile_slug}/#{chain}/#{provider.id}: PublicNode must block :debug category"
 

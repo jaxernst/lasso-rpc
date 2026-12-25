@@ -84,6 +84,8 @@
             {ok,[]}}.
 {'unavailable?',[none,none,rate_limit],{ok,false}}.
 {'unavailable?',[some,none,provider_error],{ok,true}}.
+{'unavailable?',[some,none,local_capacity_rejection],{ok,true}}.
+{'unavailable?',[some,some,local_capacity_rejection],{ok,false}}.
 {initial,[[#{profile => <<"leaf">>,transport => http,route_generation => 1,
              chain_id => 1,instance_id => <<"b1">>,provider_id => <<"b">>}]],
          {ok,absent}}.

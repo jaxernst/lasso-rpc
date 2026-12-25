@@ -60,8 +60,9 @@ defmodule Lasso.RPC.TransportRegistry do
   require Logger
 
   alias Lasso.Config.ConfigStore
+  alias Lasso.Core.Support.ConfiguredValues
   alias Lasso.JSONRPC.Error, as: JError
-  alias Lasso.Providers.{InstanceId, InstanceState}
+  alias Lasso.Providers.{Catalog, InstanceId, InstanceState}
   alias Lasso.RPC.{Channel, RoutingPlan}
 
   # ETS table for lockless channel lookups in hot path
@@ -443,6 +444,32 @@ defmodule Lasso.RPC.TransportRegistry do
   end
 
   # GenServer implementation
+
+  # A crash report names each provider's transports, not its channels' addresses, headers or
+  # configured values, and shows its last message and exit reason with those values replaced.
+  @impl true
+  def format_status(%{state: %__MODULE__{channels: channels} = state} = status)
+      when is_map(channels) do
+    values =
+      for {_id, by_transport} <- channels,
+          {_transport, %{instance_id: id}} <- by_transport,
+          is_binary(id),
+          value <- Catalog.configured_values(id),
+          do: value
+
+    Map.new(status, fn
+      {:state, _state} ->
+        {:state, %{state | channels: Map.new(channels, &{elem(&1, 0), Map.keys(elem(&1, 1))})}}
+
+      {key, value} when key in [:message, :reason, :log] ->
+        {key, ConfiguredValues.mask(value, values)}
+
+      entry ->
+        entry
+    end)
+  end
+
+  def format_status(status), do: status
 
   @impl true
   def init({profile, chain_id, chain_config, legacy_chain_name})
@@ -881,7 +908,8 @@ defmodule Lasso.RPC.TransportRegistry do
     :api_key,
     :headers,
     :auth_headers,
-    :identity_config
+    :identity_config,
+    :request_budget
   ]
   @template_provider_keys @template_provider_keys ++
                             Enum.map(@template_provider_keys, &Atom.to_string/1)

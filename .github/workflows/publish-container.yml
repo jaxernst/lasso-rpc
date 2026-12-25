@@ -249,8 +249,17 @@ jobs:
           name: quickstart-published
           path: ${{ runner.temp }}/quickstart-published.json
           if-no-files-found: error
+      # Only a passing report is attached; a failing one stays in the run's artifacts.
       - name: Attach quickstart evidence to the release
-        if: always()
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber "$RUNNER_TEMP/quickstart-published.json"
+        run: |
+          state=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | select(.name == "quickstart-published.json") | .state')
+          if [[ $state == uploaded ]]; then
+            echo "quickstart-published.json is already attached to $RELEASE_TAG; keeping the first copy"
+          elif [[ -n $state ]]; then
+            echo "::error::quickstart-published.json is attached to $RELEASE_TAG but its upload did not finish; remove it by hand and rerun"
+            exit 1
+          else
+            gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" "$RUNNER_TEMP/quickstart-published.json"
+          fi

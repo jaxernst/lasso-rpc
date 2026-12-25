@@ -16,7 +16,7 @@ Runs a wallet-like JSON-RPC workload against mock upstreams whose faults you con
 scripts/trial/run.sh
 ```
 
-Lasso comes from the release this checkout names. When `LASSO_REL` is unset, `run.sh` reads the version from `mix.exs`, downloads that version's archive for your platform from its [GitHub release](https://github.com/jaxernst/lasso-rpc/releases), checks it against the published checksum and unpacks it into the results directory. It stops if the release has no archive for your platform. To test another build, set `LASSO_REL` to its release directory (the one holding `bin/lasso`).
+Lasso comes from the release this checkout names. When `LASSO_REL` is unset, `run.sh` reads the version from `mix.exs`, downloads that version's archive for your platform from its [GitHub release](https://github.com/jaxernst/lasso-rpc/releases), checks it against the published checksum and unpacks it into the results directory. It stops if the release has no archive for your platform, which for a new release can mean its macOS archive is not attached yet. To test another build, set `LASSO_REL` to its release directory (the one holding `bin/lasso`).
 
 This runs the default set (S1, S2, S2m, S3, S4, S5, S6, S9b, S9s, S9m) three times at 180 s per scenario, about 90 minutes, then writes `tables.md` and `results.json` into `scripts/trial/results/<UTC time>/`.
 
@@ -425,9 +425,21 @@ The URLs are written into the configuration files under `results/<run>/`. If the
 scripts/trial/live.sh --out scripts/trial/results/live-<name>
 ```
 
-`live.sh` runs Lasso, the pinned baseline router and client in `live/pins.json`, and each upstream alone against Ethereum mainnet through a recording proxy, on three read-only app workloads defined in `live/apps.mjs`. Upstreams are the keyless public endpoints from `config/profiles/public.yml`. `--help` lists every option and environment variable. Bear in mind:
+`live.sh` runs Lasso, the pinned baseline router and client in `live/pins.json`, and each upstream alone against Ethereum mainnet through a recording proxy, on three read-only app workloads defined in `live/apps.mjs`. Upstreams are the keyless public endpoints from `config/profiles/public.yml`. A default run takes about 6 minutes: 30 s of settling, then a short warm-up round and 8 scored rounds of about 35 s each, plus downloads on the first run. `--help` lists every option and environment variable.
 
-- `--mock` runs against two local mock upstreams instead of mainnet, and `--pilot` marks a small exploratory run. Neither writes `ROUTING_PROOF_OUTPUT`. A mock run starts only the direct candidates (`direct-mock1`, `direct-mock2`) unless `--candidates` names the others, as listed in `--help`; naming them downloads and starts Lasso and the pinned router and client against the mocks too.
+It needs:
+
+- Node.js 22 or later, the version CI uses.
+- macOS on Apple silicon or Linux on x86_64 or aarch64, the platforms with a pinned Lasso archive.
+- npm. The first run that includes the pinned client installs it from `live/viem/package-lock.json` with `npm ci --ignore-scripts`.
+- Network access to GitHub releases for the pinned Lasso archive and router binary, to the npm registry, and to the upstreams. Downloads are kept in `LIVE_CACHE` and checked against `live/pins.json` on every run.
+- `tar`, and against real upstreams `lsof`, which the runner uses to check that nothing listens beyond loopback.
+
+A default `--mock` run starts only the direct candidates, so it needs no downloads, npm or network.
+
+Bear in mind:
+
+- `--mock` runs against two local mock upstreams instead of mainnet, and `--pilot` marks a small exploratory run. Neither writes `ROUTING_PROOF_OUTPUT`. A mock run starts only the direct candidates (`direct-mock1`, `direct-mock2`) unless `--candidates` names the others, as listed in `--help`, or is `all`; naming them downloads and starts Lasso and the pinned router and client against the mocks too.
 - `ROUTING_PROOF_DIR` overrides `--out`.
 - `--region` or `LIVE_REGION` sets the recorded region; without either it is `unspecified`.
 - Against real upstreams, the gap, dispatch and rate-limit caps have fixed bounds. The proxy forwards read-only methods only and holds every sender to an upstream that answers 429 for its `Retry-After` time.
@@ -440,6 +452,18 @@ Each run directory keeps `summary.json`, `provenance.json`, `frozen/` (configs a
 `node --test scripts/trial/live/live.test.mjs` runs the scoring and mock tests. `LIVE_FULL_MOCK=1 LASSO_ARCHIVE=<archive>` adds one that starts every router against the mocks.
 
 Configs in `frozen/` hold placeholders instead of addresses and ports: `{{proxy:<upstream>}}` for an upstream's proxy URL, `{{port}}` for the candidate's own port, and `{{closed}}` for a loopback port kept closed. Their hashes are therefore the same on every machine and in every run directory, and `run-config/` holds the same files with the placeholders filled in.
+
+To check before a real run that every candidate starts on your machine, run them all against the mocks:
+
+```sh
+scripts/trial/live.sh --mock --candidates all --out scripts/trial/results/mock-all
+```
+
+It downloads what a real run needs, so the first time takes longer; after that it takes about a minute. It prints `viem ready`, then the same round and verdict lines as below, with `60/60 actions sent` per round, and exits 0. Its verdicts are `inconclusive` too, because the second mock's wrong answers leave more than 10% of actions unverifiable.
+
+A healthy default `--mock` run takes about 15 seconds and exits 0. It prints the run directory, both mocks as `eligible`, the warm-up round, 8 round lines with every action sent (`24/24 actions sent` for the two default candidates), one verdict line per workload and the summary path. Every verdict is `inconclusive`, and that is expected. Lasso runs only when `--candidates` names it, and the second mock answers every 7th state read wrongly, so the reference reads often disagree and more than 10% of each candidate's actions are unverifiable. A run with fewer `--rounds` can also fall below the verdict floor.
+
+`<candidate> call counts disagree (counter N, log N, categorized N)` means the run counted that candidate's upstream dispatches three ways and got different numbers: the proxy's counter, the forwarded lines in `calls.ndjson` (in an injected run both also include the calls a fault absorbed), and the lines scoring sorted into setup, teardown, requests, retries, hedges and probes. The proxy logs every dispatch it counts, including those still in flight when it closes, so the three should match. When they do not, the call evidence is incomplete and every workload in the run is inconclusive. Check that `calls.ndjson` is complete and is the file the run wrote; a rescore takes the counter from `provenance.json` and the log from `calls.ndjson`. If `log` and `categorized` differ, the scoring code dropped or double-counted a dispatch, and rescoring the run directory reproduces it.
 
 ### Daily run on GitHub Actions
 

@@ -14,7 +14,7 @@ defmodule Lasso.RPC.Selection.HeadSuitabilityTest do
       |> Enum.map(&Catalog.lookup_instance_id("public", chain, &1))
 
     answer_at = 30_000
-    policy = HeadEvidence.policy(250)
+    policy = HeadEvidence.policy(chain, 250)
 
     references = [
       observation(chain, "reference-a", 10_000, answer_at - 1),
@@ -37,7 +37,7 @@ defmodule Lasso.RPC.Selection.HeadSuitabilityTest do
 
   test "a reference bounds answers through the last millisecond of freshness", %{chain: chain} do
     observed_at = 1_000
-    policy = HeadEvidence.policy(250)
+    policy = HeadEvidence.policy(chain, 250)
 
     reports = [
       observation(chain, "reference-a", 10_000, observed_at),

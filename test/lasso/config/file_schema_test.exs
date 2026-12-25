@@ -42,6 +42,34 @@ defmodule Lasso.Config.FileSchemaTest do
     end
   end
 
+  test "verify_logs is off unless set, and any other level is refused by name", ctx do
+    write_profile(ctx, body())
+    assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
+    assert spec.chains["local"].verify_logs == "off"
+
+    write_profile(ctx, body("url: https://rpc.example.com", "verify_logs: full"))
+
+    assert {:error, {:invalid_profile_config, path, reason}} =
+             FileBackend.load(ctx.backend, "public")
+
+    assert path =~ "verify_logs"
+    assert reason =~ "isn't available in this release"
+
+    for value <- ["true", "FULL", "partial"] do
+      write_profile(ctx, body("url: https://rpc.example.com", "verify_logs: #{value}"))
+
+      assert {:error, {:invalid_profile_config, path, _reason}} =
+               FileBackend.load(ctx.backend, "public")
+
+      assert path =~ "verify_logs"
+    end
+
+    for value <- ["yes", "full"] do
+      published = put_in(spec.chains["local"].verify_logs, value)
+      assert {:error, :invalid_verify_logs} = Lasso.Fleet.validate_profile_spec(published, false)
+    end
+  end
+
   test "shipped profiles pass strict validation", _ctx do
     assert {:ok, profiles} = FileBackend.load_all(%{profiles_dir: "config/profiles"})
     assert Enum.any?(profiles, &(&1.slug == "public"))

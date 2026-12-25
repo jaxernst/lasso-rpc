@@ -26,9 +26,9 @@ defmodule Lasso.RPC.RequestPipeline do
   alias Lasso.Core.Request.{ExecutionScope, RequestOwner, TransactionConfirmation}
   alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Core.Support.CircuitBreaker.AdmissionReceipt
-  alias Lasso.Core.Support.{CredentialHealth, LogRangeLimit}
+  alias Lasso.Core.Support.{ConfiguredValues, CredentialHealth, LogRangeLimit}
   alias Lasso.JSONRPC.Error, as: JError
-  alias Lasso.Providers.{CandidateListing, ChainIdentity, ProbeCoordinator}
+  alias Lasso.Providers.{CandidateListing, Catalog, ChainIdentity, ProbeCoordinator}
 
   alias Lasso.RPC.{
     AttemptIdentity,
@@ -612,7 +612,7 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   def effect(:log_identity_rejection, %{channel: channel, ctx: ctx} = walk) do
-    Logger.warning("HTTP provider chain identity rejected, skipping",
+    Logger.warning("Provider chain identity rejected, skipping",
       instance_id: channel.instance_id,
       request_id: ctx.request_id
     )
@@ -795,13 +795,15 @@ defmodule Lasso.RPC.RequestPipeline do
 
   @doc """
   Sends the activated attempt and reports its outcome to the breaker, projections and
-  knowledge. A failure the breaker counts after a timeout or deadline asks for a probe.
+  knowledge. An attempt whose projected breaker effect is a failure and that timed out or
+  ran into its deadline asks for a probe.
   """
   def send_candidate(
         %{channel: channel, ctx: ctx, attempt: {timeout_ms, knowledge_dispatch}} = walk
       ) do
     outcome = run_owned_attempt(channel, ctx, walk, timeout_ms)
     {:attempted, observed} = observe_attempt(outcome, channel, ctx)
+    observed = breaker_neutral(observed, ctx)
     attempt = new_attempt(outcome, channel, knowledge_dispatch)
 
     probe =
@@ -812,8 +814,12 @@ defmodule Lasso.RPC.RequestPipeline do
 
     {decision, ctx} = qualify_response(outcome, ctx, channel)
     qualification = Request.qualification(elem(decision, 0))
-    projection = ExecutionProjector.qualify(outcome.projection, qualification)
-    _control_result = CircuitBreaker.report_canonical(walk.receipt, outcome.fact, projection)
+
+    projection =
+      breaker_neutral(ExecutionProjector.qualify(outcome.projection, qualification), ctx)
+
+    origin = ctx.opts.request_origin
+    _ = CircuitBreaker.report_canonical(walk.receipt, outcome.fact, projection, origin)
     :ok = request_probe(probe, channel)
 
     _projection_result =
@@ -854,6 +860,15 @@ defmodule Lasso.RPC.RequestPipeline do
      }, %{walk | ctx: ctx, attempt: %{attempt | decision: decision, projection: projection}}}
   end
 
+  # A log evidence read checks another request's answer. Its outcome says nothing the breaker
+  # should act on, so it neither opens nor closes the route's breaker and asks for no probe.
+  defp breaker_neutral(%{breaker_effect: _} = effect, %{
+         opts: %{observation_activity: :log_evidence}
+       }),
+       do: %{effect | breaker_effect: :none}
+
+  defp breaker_neutral(effect, _ctx), do: effect
+
   @doc "Admits the walk's channel: its parameters, then its breaker."
   def admit(%{ctx: ctx, channel: channel} = walk, bypass?) do
     %{"method" => method, "params" => params} = ctx.rpc_request
@@ -881,7 +896,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp admit_breaker(%{channel: %Channel{instance_id: instance_id} = channel, ctx: ctx} = walk)
        when is_binary(instance_id) do
-    case CircuitBreaker.admit(breaker_id(channel), RequestContext.deadline_us(ctx)) do
+    case admit_circuit(breaker_id(channel), ctx) do
       {:ok, receipt} ->
         {:ok, %{walk | receipt: receipt}}
 
@@ -899,6 +914,13 @@ defmodule Lasso.RPC.RequestPipeline do
 
     {:error, :unidentified}
   end
+
+  # A log evidence read reports as neutral, so it cannot settle a half-open circuit; that trial
+  # stays free for a request that can.
+  defp admit_circuit(id, %{opts: %{observation_activity: :log_evidence}} = ctx),
+    do: CircuitBreaker.admit_closed(id, RequestContext.deadline_us(ctx))
+
+  defp admit_circuit(id, ctx), do: CircuitBreaker.admit(id, RequestContext.deadline_us(ctx))
 
   defp breaker_id(%Channel{transport: :ws, raw_channel: %{socket_id: socket_id}}),
     do: {socket_id, :ws}
@@ -1656,15 +1678,16 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  # A block hash names a block that already exists. Any other selector counts
-  # when its lowest fixed block is below the phase's accepted head.
-  def historical_state_read?(%{block_facts: %{resource: resource} = facts} = ctx)
-      when resource in [:state, :proofs, :traces] do
+  # Reads of history a full node may prune: state, proofs, traces and logs. A block
+  # hash names a block that already exists; any other selector is judged by its
+  # lowest fixed block.
+  def prunable_history_read?(%{block_facts: %{resource: resource} = facts} = ctx, exact?)
+      when resource in [:state, :proofs, :traces, :logs] do
     match?(%{block: {:hash, _}}, facts) or
-      Lasso.RPC.RequestFacts.before_reference?(ctx.request_facts)
+      Lasso.RPC.RequestFacts.history_block?(ctx.request_facts, exact?)
   end
 
-  def historical_state_read?(_ctx), do: false
+  def prunable_history_read?(_ctx, _exact?), do: false
 
   defp qualify_response(
          %{fact: %AttemptTerminal.Response{kind: :success}, result: {:ok, result, _io_ms}},
@@ -1736,6 +1759,10 @@ defmodule Lasso.RPC.RequestPipeline do
     {reason, _latency_ms} = owner_error(outcome)
     maybe_exclude_provider_for_method_not_found(rest, channel, reason)
   end
+
+  @doc "The candidates a history refusal leaves: none of its provider's, so a read asks it once."
+  def history_fallback_source(%{attempt: %{channel: channel}, rest: rest}),
+    do: exclude_provider(rest, channel)
 
   defp owner_error(%{result: result, fact: fact}),
     do: Attempt.owner_error(result, fact_latency_ms(fact))
@@ -2232,6 +2259,7 @@ defmodule Lasso.RPC.RequestPipeline do
     :ok = MissingBlock.finish(status, value, ctx)
     :ok = ShadowAgreement.record(ctx)
     {request_terminal, terminal} = decide_request_terminal(status, value, ctx, replaced_attempt?)
+    reply = configured_reply(value, ctx)
 
     ctx = %{
       ctx
@@ -2255,12 +2283,15 @@ defmodule Lasso.RPC.RequestPipeline do
 
     route = request_projection_route(ctx)
     account_id = ctx.account_id
+    log_evidence = ctx.log_evidence
+    verify_logs = ctx.verify_logs
     ctx = release_execution_payloads(ctx)
 
     outcome =
       ctx
       |> RequestOutcome.finish(terminal, request_terminal.elapsed_us)
       |> RequestOutcome.put_log_filter_check(status, value)
+      |> RequestOutcome.put_log_evidence(status, log_evidence, verify_logs)
 
     RequestProjection.record_and_enqueue(
       request_terminal,
@@ -2272,8 +2303,21 @@ defmodule Lasso.RPC.RequestPipeline do
       diagnostic
     )
 
-    {status, value, %{ctx | outcome: outcome}}
+    {status, reply, %{ctx | outcome: outcome}}
   end
+
+  defp configured_reply(%JError{} = error, ctx) do
+    values =
+      for %{channel: %{instance_id: id}} <- RequestContext.attempted_channels(ctx),
+          is_binary(id),
+          value <- Catalog.configured_values(id),
+          uniq: true,
+          do: value
+
+    ConfiguredValues.replace(error, values)
+  end
+
+  defp configured_reply(value, _ctx), do: value
 
   defp clear_synthesized_provenance(%JError{category: :indeterminate_dispatch}, ctx) do
     replaced? =
@@ -2502,7 +2546,7 @@ defmodule Lasso.RPC.RequestPipeline do
       JError.new(-32_602, "Invalid JSON-RPC request payload",
         category: :invalid_params,
         retriable?: false,
-        data: %{reason: inspect(reason, limit: 4, printable_limit: 256)}
+        data: %{reason: payload_reason(reason)}
       )
 
     prepared_error(
@@ -2510,6 +2554,9 @@ defmodule Lasso.RPC.RequestPipeline do
       RequestContext.put_terminal_reason(ctx, :invalid_request)
     )
   end
+
+  defp payload_reason(reason) when is_atom(reason), do: reason
+  defp payload_reason(_reason), do: :unencodable
 
   # A request free to use either transport waits on its socket's first connect only when the
   # provider gives it no HTTP channel.
@@ -2551,15 +2598,17 @@ defmodule Lasso.RPC.RequestPipeline do
           candidates()
   defp maybe_exclude_provider_for_method_not_found(rest_channels, channel, %JError{
          category: :method_not_found
-       }) do
-    case rest_channels do
-      %CandidateCursor{} = cursor -> CandidateCursor.exclude_provider(cursor, channel.provider_id)
-      channels -> Enum.reject(channels, &(&1.provider_id == channel.provider_id))
-    end
-  end
+       }),
+       do: exclude_provider(rest_channels, channel)
 
   defp maybe_exclude_provider_for_method_not_found(rest_channels, _channel, _reason),
     do: rest_channels
+
+  defp exclude_provider(%CandidateCursor{} = cursor, channel),
+    do: CandidateCursor.exclude_provider(cursor, channel.provider_id)
+
+  defp exclude_provider(channels, channel),
+    do: Enum.reject(channels, &(&1.provider_id == channel.provider_id))
 
   defp deduplicate_attempted_instances(channels, ctx) do
     Enum.reject(channels, fn channel ->

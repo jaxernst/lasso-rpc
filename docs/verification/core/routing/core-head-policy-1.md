@@ -25,3 +25,5 @@ HTTP reads on both 200 ms and 12 s chains. Reads below a live floor retry, and r
 expired floor retry if the lower head is stale and its timestamp has not advanced. Rollbacks
 and corrections can recover after the lifetime when the lower head is fresh or its timestamp
 has advanced. A future-dated floor ages from installation and requires a strictly newer timestamp to reseat.
+On chain 42161 with `block_time_ms` unset, and again with it set to 250, an agreed rollback heals
+once the 2.25 s lifetime from the shipped 250 ms block time ends.

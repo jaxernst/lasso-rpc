@@ -45,6 +45,8 @@ attempt() {
   printf '%s  workloads.json\n%s  plan.json\n' aaaa bbbb > "$d/frozen/SHA256SUMS"
   echo "unlisted" > "$d/frozen/unlisted.yml"
   echo "{\"t\": 1.5, \"tag\": \"lasso\", \"rpcError\": {\"code\": -32000, \"message\": \"header not found at $secret\"}}" > "$d/calls.ndjson"
+  echo "{\"t\": 1.6, \"tag\": \"lasso\", \"status\": 200, \"replyError\": \"write failed near $secret\"}" >> "$d/calls.ndjson"
+  echo "{\"t\": 1.7, \"tag\": \"lasso\", \"cancelled\": true, \"error\": \"proxy closed\"}" >> "$d/calls.ndjson"
   echo "{\"round\": 1, \"requests\": [{\"error\": \"rpc -32000: header not found at $secret\"}, {\"error\": null}]}" > "$d/requests.ndjson"
   echo "{\"key\": \"k\", \"agreed\": false, \"answers\": [\"0xab\", {\"error\": \"eth_call: -32000 reverted at $secret\"}]}" > "$d/references.ndjson"
   echo '{"round": 1, "outcome": "useful"}' > "$d/outcomes.ndjson"
@@ -138,7 +140,9 @@ days/evidence/$run/throttles.ndjson"
 ok "an accepted day stores exactly the allow-listed files"
 
 [[ -z $(git --git-dir="$bare" grep -l "$secret" "$branch" || true) ]] || fail "provider text reached the branch: $(git --git-dir="$bare" grep -l "$secret" "$branch")"
-show "days/evidence/$run/calls.ndjson" | jq -e '.rpcError == {code: -32000, category: "server_error"}' > /dev/null || fail "calls.ndjson rpcError is not code and category"
+show "days/evidence/$run/calls.ndjson" | jq -se '.[0].rpcError == {code: -32000, category: "server_error"}' > /dev/null || fail "calls.ndjson rpcError is not code and category"
+show "days/evidence/$run/calls.ndjson" | jq -se '.[1].replyError == "error text withheld (other)" and .[2].error == "proxy closed"' > /dev/null ||
+  fail "calls.ndjson replyError is not redacted, or the runner's own close reason was not kept"
 show "days/evidence/$run/requests.ndjson" | jq -e '.requests == [{error: "rpc -32000 (server_error)"}, {error: null}]' > /dev/null || fail "requests.ndjson errors are not code and category"
 show "days/evidence/$run/throttles.ndjson" | jq -e '.body == {code: 429, category: "rate_limited"}' > /dev/null || fail "throttles.ndjson body is not code and category"
 reason=$(show "days/evidence/$run/provenance.json" | jq -r '.upstreams[0].reason')

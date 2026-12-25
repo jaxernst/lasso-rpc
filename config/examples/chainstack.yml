@@ -84,7 +84,7 @@ chains:
         subscribe_new_heads: true
         capabilities:
           limits:
-            max_block_range: 10000
+            max_block_range: 100
           error_rules:
             - code: 30
               message_contains: "timeout on the free tier"
@@ -104,9 +104,9 @@ chains:
         ws_url: "wss://ethereum-rpc.publicnode.com"
         subscribe_new_heads: true
         capabilities:
-          unsupported_categories: [debug, trace, txpool, eip4844, filters]
+          unsupported_categories: [debug, trace, txpool, eip4844]
           limits:
-            history_from: {age: 128}
+            history_from: {blocks: {age: 128}, debug: {age: 128}, logs: {age: 9000}, state: {age: 128}, trace: {age: 128}}
           error_rules:
             - code: -32701
               category: capability_violation
@@ -116,11 +116,11 @@ chains:
   base:
     chain_id: 8453
     name: "Base Mainnet"
-    block_time_ms: 2000
+    block_time_ms: 200
 
     monitoring:
       probe_interval_ms: 5000
-      lag_alert_threshold_blocks: 5
+      lag_alert_threshold_blocks: 20
 
     websocket:
       subscribe_new_heads: true
@@ -169,6 +169,30 @@ chains:
         request_budget:
           requests_per_second: 5
           burst: 5
+        capabilities:
+          limits:
+            history_from: {logs: {age: 750}}
+
+      - id: "base_publicnode"
+        name: "PublicNode Base"
+        priority: 4
+        url: "https://base-rpc.publicnode.com"
+        ws_url: "wss://base-rpc.publicnode.com"
+        subscribe_new_heads: false
+        capabilities:
+          unsupported_categories: [debug, trace, txpool]
+          unsupported_methods: ["eth_protocolVersion"]
+          limits:
+            history_from: {blocks: {age: 750}, debug: {age: 750}, logs: {age: 2000000}, state: {age: 750}, trace: {age: 750}}
+            max_block_range: 50000
+
+      - id: "base_tenderly"
+        name: "Tenderly Base"
+        priority: 5
+        url: "https://base.gateway.tenderly.co"
+        capabilities:
+          limits:
+            max_block_range: 10000
 
   arbitrum:
     chain_id: 42161
@@ -215,10 +239,13 @@ chains:
         capabilities:
           limits:
             history_from: {blocks: {age: 6000}, logs: {age: 6000}, state: {age: 6000}}
-            max_block_range: 10000
+            max_block_range: 100
 
       - id: "arbitrum_thirdweb"
         name: "thirdweb Arbitrum"
         priority: 3
         url: "https://arbitrum.rpc.thirdweb.com"
         subscribe_new_heads: false
+        capabilities:
+          limits:
+            max_block_range: 1000

@@ -9,7 +9,6 @@ defmodule Lasso.Config.EffectiveRuntimePolicyTest do
 
     Application.put_env(:lasso, :circuit_breaker,
       failure_threshold: 9,
-      success_threshold: 4,
       recovery_timeout: 1234
     )
 
@@ -43,8 +42,7 @@ defmodule Lasso.Config.EffectiveRuntimePolicyTest do
     state = :sys.get_state(Lasso.Core.Support.CircuitBreaker.via_name(breaker))
 
     assert state.failure_threshold == 9
-    assert state.success_threshold == 4
-    assert state.base_recovery_timeout == 1234
+    assert state.recovery_timeout == 1234
   end
 
   test "an existing stream captures active profile backfill policy when recovery begins" do

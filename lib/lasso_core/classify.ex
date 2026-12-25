@@ -95,6 +95,10 @@ defmodule LassoCore.Classify do
   @client_error_code -32_003
   @server_error_code -32_002
 
+  # Geth, Reth and Nethermind: the request exceeds a limit the server sets, such as simulated
+  # blocks or calls. Another upstream may set a higher one.
+  @server_limit_exceeded -38_026
+
   # ===========================================================================
   # EIP-1193 Provider Error Codes
   # ===========================================================================
@@ -148,9 +152,32 @@ defmodule LassoCore.Classify do
   @state_window ~r/^\s*request declined: this endpoint will not serve this request\.?\s*$/
   @state_window_data ~r/^\s*historical state read beyond the state window is not served by this endpoint\.?\s*$/
 
+  # go-ethereum core/history/historymode.go, and reth's fixed text.
+  @pruned_history ~r/\Apruned history unavailable\z/
+  # reth crates/rpc/rpc-eth-types/src/error/mod.rs.
+  @pruned_history_window ~r/\Apruned history unavailable: requested (\d+), earliest available (\d+)\z/
+  # Erigon rpc/jsonrpc/eth_api.go.
+  @pruned_old_data_window Regex.compile!(
+                            "\\Aold data not available due to pruning: requested block (\\d+), " <>
+                              "(?:blocks are|history is) available from block (\\d+)\\z",
+                            ""
+                          )
+  # Erigon rpc/jsonrpc/eth_receipts.go, v3.1 to v3.3.
+  @pruned_old_data ~r/\Aold data not available due to pruning\z/
+
+  # A node behind the requested block that names both heights. The latest block it names must be
+  # lower than the requested one.
+  @beyond_node_latest ~r/\A\s*block (\d{1,20}) is beyond the latest block (\d{1,20}) of this node, retry later\.?\s*\z/
+
   @definitive_rate_limit_patterns [
     "chain is not available on free plan"
   ]
+
+  # JSON-RPC code 429 carries HTTP 429 in the error envelope.
+  @too_many_requests 429
+
+  # Matched only as the whole message: the same words also end block-range and gas-limit wording.
+  @request_limit_reached ~r/^\s*request limit reached\.?\s*$/
 
   # Patterns indicating transient/retriable server errors
   # These are provider-specific errors that should trigger failover
@@ -251,7 +278,10 @@ defmodule LassoCore.Classify do
     "unknown block number",
     "block is out of range",
     "unsupported block number",
-    "block range extends beyond current head block"
+    "block range extends beyond current head block",
+    # A gateway's code 1 when no upstream behind it has reached the block
+    :upstream_height_below,
+    :beyond_node_latest
   ]
 
   @capability_violation_patterns [
@@ -275,6 +305,13 @@ defmodule LassoCore.Classify do
     # PublicNode
     "this range of parameters is not supported",
     {"exceeds maximum block range", :block_span},
+    # geth with --rpc.rangelimit: "exceed maximum block range: 10000"
+    {:exceed_maximum_block_range, :block_span},
+    # "eth_getLogs is limited to 5,000 block range" (BlockPI),
+    # or "eth_getLogs is limited to a 5,000 range"
+    {:getlogs_limited_block_range, :block_span},
+    # "block range greater than 1000 max"
+    {:block_range_greater_than_max, :block_span},
     "invalid block range",
     {"max is 1k blocks", :block_span},
     {"eth_getlogs requests with up to", :block_span},
@@ -293,6 +330,10 @@ defmodule LassoCore.Classify do
     "pruned",
     # Geth pruned data
     "missing trie node",
+    # A gateway's code 27 for state older than any it holds
+    "first available state",
+    # A gateway's code 1 when the block is older than an upstream retains
+    :upstream_lower_bound_above,
     # Feature availability
     "tracing not enabled",
     "debug not available",
@@ -303,6 +344,12 @@ defmodule LassoCore.Classify do
     "not available",
     "not enabled",
     "does not support",
+    # A gateway's -32611 for a method its request filter blocks
+    "rejected due to request filter settings",
+    # A disabled method or namespace under -32600, and a node that runs only built-in tracers
+    :method_not_allowed,
+    :namespace_disabled,
+    "custom tracers are not allowed",
     # Parameter range limits (provider-specific)
     "unsupported parameter range",
     "unsupported param range",
@@ -322,7 +369,9 @@ defmodule LassoCore.Classify do
     "paid tier",
     "feature not enabled",
     "node is syncing",
-    "state not available"
+    "state not available",
+    # Nethermind's -32002 for a block whose state it no longer holds
+    "no state available"
   ]
 
   # Only these capability rules identify a block-span dimension. Generic
@@ -330,9 +379,11 @@ defmodule LassoCore.Classify do
   @block_span_patterns for {pattern, :block_span} <- @capability_violation_patterns,
                            do: pattern
 
-  # Affirmative plan restrictions may override Invalid Request. A tier name or
+  # Affirmative plan or method restrictions may override Invalid Request. A tier name or
   # upgrade phrase alone is insufficient: either can appear in a quoted input.
   @plan_restriction_patterns [
+    :method_not_allowed,
+    :namespace_disabled,
     "you can make eth_getlogs requests with up to",
     "free tier max block range is",
     "free tier maximum block range is",
@@ -381,6 +432,11 @@ defmodule LassoCore.Classify do
 
   defp categorize_evidence(code, _message) when code in @definitive_error_codes do
     classify_by_code(code)
+  end
+
+  defp categorize_evidence(@too_many_requests, message) do
+    {category, _path, _claim} = do_categorize(@too_many_requests, message)
+    category
   end
 
   defp categorize_evidence(code, message) when is_binary(message) do
@@ -467,6 +523,21 @@ defmodule LassoCore.Classify do
   defp do_categorize(code, _message)
        when code in @definitive_error_codes,
        do: {classify_by_code(code), :definitive_code, :unknown}
+
+  # Explicit execution and argument evidence outranks the code, as it outranks provider phrases.
+  defp do_categorize(@too_many_requests, message) when is_binary(message) do
+    {message, _complete?} = claim_message(message)
+
+    case classify_message(message) do
+      {category, _claim} when category in [:execution_revert, :invalid_params] ->
+        {category, :message_pattern, :unknown}
+
+      _capacity ->
+        if definitive_rate_limit_message?(message),
+          do: {:rate_limit, :definitive_capacity_message, :unknown},
+          else: {:rate_limit, :code_based, :unknown}
+    end
+  end
 
   defp do_categorize(code, message) when is_binary(message) do
     {message, complete?} = claim_message(message)
@@ -708,7 +779,9 @@ defmodule LassoCore.Classify do
   @doc """
   The static classification of an error before any provider rule: its category, the path
   that chose it and the constraint it claims. An HTTP 401 or 403 turns a definitive
-  invalid-request or parse-error code into a credential refusal.
+  invalid-request or parse-error code into a credential refusal. An HTTP 502, 503 or 504 turns
+  an otherwise unclassified server error into a server error that a provider rule may still
+  override.
   """
   @spec baseline(integer() | nil, term(), term(), term(), term()) ::
           {atom(), atom(), constraint_claim()}
@@ -795,6 +868,10 @@ defmodule LassoCore.Classify do
        when status in [401, 403] and category in [:invalid_request, :parse_error],
        do: {credential_refusal_category(message), :http_status}
 
+  defp status_baseline(status, _message, :unclassified_server_error, :code_based)
+       when status in [502, 503, 504],
+       do: {:server_error, :gateway_status}
+
   defp status_baseline(_status, _message, category, path), do: {category, path}
 
   defp credential_refusal_category(message) do
@@ -834,13 +911,19 @@ defmodule LassoCore.Classify do
       contains_any?(message_lower, @execution_revert_patterns) ->
         {:execution_revert, :unknown}
 
+      # A provider that serves only address-scoped log filters words its refusal of a valid
+      # filter without one as an argument error; another provider may serve the filter.
+      String.contains?(message_lower, "missing required field 'address' for log filter") ->
+        {:capability_violation, :unknown}
+
       # Explicit argument validation outranks provider phrases embedded in an
       # invalid value or accompanying guidance.
       contains_any?(message_lower, @invalid_params_patterns) ->
         {:invalid_params, :unknown}
 
       # Provider capacity signals
-      contains_any?(message_lower, @rate_limit_patterns) ->
+      Regex.match?(@request_limit_reached, message_lower) or
+          contains_any?(message_lower, @rate_limit_patterns) ->
         {:rate_limit, :unknown}
 
       contains_any?(message_lower, ["unsupported subscription", "timeout on the free tier"]) ->
@@ -905,6 +988,38 @@ defmodule LassoCore.Classify do
   defp pattern_matches?(message, :ranges_over),
     do: Regex.match?(~r/\branges over [0-9]+ blocks are not supported\b/, message)
 
+  defp pattern_matches?(message, :exceed_maximum_block_range),
+    do: Regex.match?(~r/\bexceed maximum block range[: =]+\d[\d,]*\b/, message)
+
+  defp pattern_matches?(message, :getlogs_limited_block_range),
+    do:
+      Regex.match?(
+        ~r/\beth_getlogs is limited to\s+(?:an?\s+)?\d[\d,]*\s+(?:block\s+)?range\b/,
+        message
+      )
+
+  defp pattern_matches?(message, :block_range_greater_than_max),
+    do: Regex.match?(~r/\bblock range greater than\s+\d[\d,]*\s+max\b/, message)
+
+  defp pattern_matches?(message, :method_not_allowed),
+    do: Regex.match?(~r/\bmethod [a-z][a-z0-9]*_\w+ not allowed\b/, message)
+
+  defp pattern_matches?(message, :namespace_disabled),
+    do: Regex.match?(~r/\bis found (?:but the|in) namespace\b/, message)
+
+  defp pattern_matches?(message, :upstream_height_below),
+    do: Regex.match?(~r/\bupstream height \d+ is less than \d+/, message)
+
+  defp pattern_matches?(message, :beyond_node_latest) do
+    case Regex.run(@beyond_node_latest, message, capture: :all_but_first) do
+      [requested, latest] -> String.to_integer(requested) > String.to_integer(latest)
+      _no_match -> false
+    end
+  end
+
+  defp pattern_matches?(message, :upstream_lower_bound_above),
+    do: Regex.match?(~r/\bupstream lower height \d+ of type [a-z]+ is greater than \d+/, message)
+
   defp pattern_matches?(message, pattern), do: String.contains?(message, pattern)
 
   defp contains_any?(message, patterns) do
@@ -952,6 +1067,7 @@ defmodule LassoCore.Classify do
   defp classify_by_code(code) do
     cond do
       code == @evm_execution_error -> :execution_revert
+      code == @server_limit_exceeded -> :capability_violation
       code in @jsonrpc_standard_codes -> classify_jsonrpc_standard(code)
       code in @ethereum_extension_codes -> classify_ethereum_extension(code)
       code in @eip1193_codes -> classify_eip1193_error(code)
@@ -1053,10 +1169,29 @@ defmodule LassoCore.Classify do
          (String.contains?(msg, "not") or String.contains?(msg, "upgrade") or
             String.contains?(msg, "plan") or String.contains?(msg, "require"))) or
       (String.contains?(msg, "historical") and
-         (String.contains?(msg, "not") or String.contains?(msg, "unavailable")))
+         (String.contains?(msg, "not") or String.contains?(msg, "unavailable"))) or
+      upstream_state_trace?(msg)
   end
 
   def state_unavailable?(_), do: false
+
+  # A gateway's code 1 ends with a trace after "Cause - " of each upstream it passed over, as
+  # "<id> - <cause>" joined by "; ". The gateway's open-source selector cuts that trace, not the
+  # whole message, at 200 bytes with no marker, so a 200-byte trace may hide an upstream. Only a
+  # shorter trace in which every upstream's oldest retained state is above the request says the
+  # state is gone; the bound each names is a prediction, so only the refused block is learned.
+  defp upstream_state_trace?("no available upstreams to process a request. cause - " <> trace)
+       when byte_size(trace) < 200 do
+    :lists.all(
+      &Regex.match?(
+        ~r/\A\S+ - upstream lower height \d+ of type state is greater than \d+\z/,
+        &1
+      ),
+      String.split(trace, "; ")
+    )
+  end
+
+  defp upstream_state_trace?(_msg), do: false
 
   @doc """
   Whether an error is exactly one of the known refusals of blocks older than an upstream's
@@ -1070,6 +1205,37 @@ defmodule LassoCore.Classify do
     do: exact?(@state_window, message) and exact?(@state_window_data, data)
 
   def history_refusal?(_code, _message, _data), do: false
+
+  @doc """
+  Whether an error is exactly an execution client's pruned-history refusal or an old-block
+  window refusal. A client text that names both blocks matches only when the requested block
+  is below the earliest one it serves.
+  """
+  @spec exact_history_refusal?(map()) :: boolean()
+  def exact_history_refusal?(%{code: code, message: message} = error)
+      when is_binary(message) and byte_size(message) <= 512 do
+    history_refusal?(code, message, Map.get(error, :data)) or
+      pruned_history?(code, message)
+  end
+
+  def exact_history_refusal?(_error), do: false
+
+  defp pruned_history?(4444, message),
+    do: Regex.match?(@pruned_history, message) or below_earliest?(@pruned_history_window, message)
+
+  defp pruned_history?(-32_000, message),
+    do:
+      below_earliest?(@pruned_old_data_window, message) or
+        Regex.match?(@pruned_old_data, message)
+
+  defp pruned_history?(_code, _message), do: false
+
+  defp below_earliest?(pattern, message) do
+    case Regex.run(pattern, message, capture: :all_but_first) do
+      [requested, earliest] -> String.to_integer(requested) < String.to_integer(earliest)
+      _no_match -> false
+    end
+  end
 
   defp exact?(pattern, text) when is_binary(text) and byte_size(text) <= 512,
     do: Regex.match?(pattern, String.downcase(text))

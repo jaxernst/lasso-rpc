@@ -25,9 +25,7 @@ defmodule Lasso.Providers.SocketSupervisor do
     children = [
       %{
         id: {:circuit, :ws},
-        start:
-          {CircuitBreaker, :start_link,
-           [{{socket_id, :ws}, CircuitBreaker.transport_config(:ws)}]},
+        start: {CircuitBreaker, :start_link, [{{socket_id, :ws}, CircuitBreaker.config()}]},
         shutdown: 5_000
       },
       %{
