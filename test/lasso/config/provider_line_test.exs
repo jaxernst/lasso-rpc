@@ -50,7 +50,8 @@ defmodule Lasso.Config.ProviderLineTest do
       assert Enum.map(chains["world"].providers, & &1.id) == ["alchemy", "drpc"]
       assert url(chains["world"], "drpc") == "https://lb.drpc.live/worldchain/#{@other}"
       assert ws(chains["world"], "drpc") == "wss://lb.drpc.org/worldchain/#{@other}"
-      assert ws(base, "alchemy") == "wss://base-mainnet.g.alchemy.com/v2/#{@key}"
+      assert ws(base, "alchemy") == nil
+      assert ws(chains["world"], "alchemy") == nil
       assert ws(chains["unichain"], "alchemy") == nil
     end
 
@@ -286,8 +287,7 @@ defmodule Lasso.Config.ProviderLineTest do
              "id" => "alchemy",
              "name" => "Alchemy",
              "priority" => 1,
-             "url" => "https://base-mainnet.g.alchemy.com",
-             "ws_url" => "wss://base-mainnet.g.alchemy.com"
+             "url" => "https://base-mainnet.g.alchemy.com"
            }
 
     refute out =~ "KEYplanted"
@@ -330,8 +330,7 @@ defmodule Lasso.Config.ProviderLineTest do
             {"chainstack", "base", "https://base-mainnet.core.chainstack.com/K",
              "wss://base-mainnet.core.chainstack.com/K"},
             {"dwellir", "arbitrum", "https://api-arbitrum-mainnet-archive.n.dwellir.com/K", nil},
-            {"dwellir", "world", "https://api-worldchain-mainnet.n.dwellir.com/K",
-             "wss://api-worldchain-mainnet.n.dwellir.com/K"}
+            {"dwellir", "world", "https://api-worldchain-mainnet.n.dwellir.com/K", nil}
           ] do
         provider = ProviderTable.provider(ProviderTable.fetch(id), chain, "K")
         assert provider["url"] == url

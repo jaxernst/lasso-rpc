@@ -6,8 +6,7 @@ defmodule Lasso.Config.ProviderTable do
   WebSocket pattern. `{network}` is the provider's name for the chain and `{key}` the
   percent-encoded key. `docs` lists the provider's pages the patterns were read from on
   `read_on`. A chain is listed when the provider's own pages name its address or list the
-  chain under a documented pattern, or when connecting confirmed it; any other chain is
-  left out.
+  chain under a documented pattern; any other chain is left out.
 
   Chain settings and the free providers come from the shipped public profile, read when
   Lasso is compiled, so a chain's block time, monitoring and WebSocket settings are kept
@@ -34,12 +33,11 @@ defmodule Lasso.Config.ProviderTable do
         "https://www.alchemy.com/docs/reference/subscription-api",
         "https://www.alchemy.com/docs/reference/subscription-api-endpoints"
       ],
-      # WebSocket on the chains the Subscription API page and the docs' examples name, and
-      # on World Chain, confirmed by connecting.
+      # WebSocket on the chains the Subscription API page and the docs' examples name.
       read_on: ~D[2026-12-25],
       http: "https://{network}.g.alchemy.com/v2/{key}",
       ws: "wss://{network}.g.alchemy.com/v2/{key}",
-      ws_chains: ["ethereum", "ethereum-sepolia", "base", "arbitrum", "optimism", "world"],
+      ws_chains: ["ethereum", "ethereum-sepolia", "arbitrum", "optimism"],
       chains: %{
         "ethereum" => "eth-mainnet",
         "ethereum-sepolia" => "eth-sepolia",
@@ -192,15 +190,14 @@ defmodule Lasso.Config.ProviderTable do
       read_on: ~D[2026-12-25],
       http: "https://{network}.n.dwellir.com/{key}",
       ws: "wss://{network}.n.dwellir.com/{key}",
-      # WebSocket where the chain's page shows it, and on World Chain, confirmed by connecting.
+      # WebSocket where the chain's page shows it.
       ws_chains: [
         "ethereum",
         "ethereum-sepolia",
         "base",
         "base-sepolia",
         "optimism",
-        "robinhood",
-        "world"
+        "robinhood"
       ],
       chains: %{
         "ethereum" => "api-ethereum-mainnet",
