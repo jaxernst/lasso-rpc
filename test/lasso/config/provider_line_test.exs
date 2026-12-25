@@ -125,6 +125,23 @@ defmodule Lasso.Config.ProviderLineTest do
       assert FileBackend.line_warnings(ctx.tmp_dir) == []
     end
 
+    test "the warning names the file's own providers list by position", ctx do
+      System.put_env("LINE_TEST_KEY", @other)
+
+      profile_dir(ctx, """
+      providers:
+        - infura://${LINE_TEST_KEY}
+        - public
+      chains: {}
+      """)
+
+      System.put_env("LASSO_PROVIDERS", "alchemy://#{@key}")
+
+      assert FileBackend.line_warnings(ctx.tmp_dir) == [
+               "LASSO_PROVIDERS is set, so the public profile leaves out providers its file lists: providers[1], providers[2]"
+             ]
+    end
+
     test "keys with reserved characters are percent-encoded in the path", ctx do
       dir = shipped_dir(ctx)
 
@@ -238,6 +255,10 @@ defmodule Lasso.Config.ProviderLineTest do
           {"K", "LASSO_PROVIDERS[1]", "expected <provider>://<key> or public"},
           {"ankr://", "LASSO_PROVIDERS[1]", "ankr has an empty key"},
           {"ankr://short", "LASSO_PROVIDERS[1]", "ankr key is shorter than 16 characters"},
+          {"ankr://abcdefghijklmno-pqrstuvwxyzabcd", "LASSO_PROVIDERS[1]",
+           "ankr key is made only of letters"},
+          {"alchemy://AbcDefGhiJklMno_PqrStuVwxYzAbc", "LASSO_PROVIDERS[1]",
+           "alchemy key is made only of letters"},
           {"drpc://K, ankr://K, drpc://K", "LASSO_PROVIDERS[3]", "drpc is listed twice"},
           {"public,public", "LASSO_PROVIDERS[2]", "public is listed twice"},
           {"ankr://${LINE_TEST_ABSENT}", "LASSO_PROVIDERS[1]",
@@ -253,7 +274,24 @@ defmodule Lasso.Config.ProviderLineTest do
 
         assert reason =~ unquote(message)
         refute inspect(error) =~ "KEYplanted"
+        refute inspect(error) =~ "pqrstuvwxyz"
+        refute inspect(error) =~ "PqrStuVwx"
       end
+    end
+
+    test "a chain name Lasso doesn't know is given by position alone", ctx do
+      write!(ctx.tmp_dir, "keyed", """
+      providers:
+        - url: tenderly://#{@key}
+          only: [base, typed-#{@other}]
+      """)
+
+      assert {:error, {_file, {:invalid_profile_config, field, reason} = error}} =
+               FileBackend.validate_all(ctx.tmp_dir)
+
+      assert field == "profile.keyed.providers[1].only[2]"
+      assert reason == "expected a chain name"
+      refute inspect(error) =~ @other
     end
 
     test "a chain the provider doesn't serve", ctx do
@@ -326,8 +364,12 @@ defmodule Lasso.Config.ProviderLineTest do
             {"dwellir", "base", "https://api-base-mainnet-archive.n.dwellir.com/K",
              "wss://api-base-mainnet-archive.n.dwellir.com/K"},
             {"thirdweb", "bsc", "https://56.rpc.thirdweb.com/K", nil},
-            {"chainstack", "optimism", "https://optimism-mainnet.core.chainstack.com/K",
-             "wss://optimism-mainnet.core.chainstack.com/K"}
+            {"chainstack", "optimism", "https://optimism-mainnet.core.chainstack.com/K", nil},
+            {"chainstack", "base", "https://base-mainnet.core.chainstack.com/K",
+             "wss://base-mainnet.core.chainstack.com/K"},
+            {"dwellir", "arbitrum", "https://api-arbitrum-mainnet-archive.n.dwellir.com/K", nil},
+            {"dwellir", "world", "https://api-worldchain-mainnet.n.dwellir.com/K",
+             "wss://api-worldchain-mainnet.n.dwellir.com/K"}
           ] do
         provider = ProviderTable.provider(ProviderTable.fetch(id), chain, "K")
         assert provider["url"] == url

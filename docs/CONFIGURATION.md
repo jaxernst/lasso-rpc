@@ -543,9 +543,11 @@ chains:
 
 In a one-line YAML list, quote entries that use `${...}`, since YAML reads an unquoted `{` there as the start of a mapping: `providers: ["alchemy://${ALCHEMY_API_KEY}"]`.
 
-The line becomes ordinary provider entries when the profile loads, and again on every reload:
+The line becomes ordinary provider entries when the profile loads, and again on every reload. A reload keeps the `LASSO_PROVIDERS` the node started with, so restart the node after changing it; `check-config` reads the variable from the shell it runs in.
 
-- Each entry adds a provider named after it, such as `alchemy`, on each chain. Priority follows the order of the list, from 1 on each chain, and `public` adds the free providers in their shipped order. The priority strategy uses it (see [Priority routing](ROUTING.md#priority)); other strategies choose as they do for any provider.
+The line expands by these rules:
+
+- Each entry adds a provider named after it, such as `alchemy`, on each chain. Priority follows the order of the list, from 1 on each chain, and `public` adds the free providers in their shipped order. A hand-written provider without a `priority` ranks after the line's. The priority strategy uses it (see [Priority routing](ROUTING.md#priority)); other strategies choose as they do for any provider.
 - Chain settings, such as `chain_id`, block time, monitoring and WebSocket settings, come from the shipped public profile. A chain the profile writes keeps its own settings over them, and a provider with the same `id` replaces the line's.
 - The line fills in no `capabilities` or `request_budget`. Declared limits refuse requests no provider can serve, and a provider's published limits depend on the account's plan.
 - `lasso check-config --expand` prints each profile's chains with the line expanded, endpoints cut to their scheme and host, and keys, headers and `api_key` values replaced by `<redacted>`.
@@ -556,21 +558,23 @@ The address with the key reaches the HTTP client, so a handler attached to Finch
 
 A chain whose providers all come from the line sleeps until a client needs it: every chain `LASSO_PROVIDERS` sets up, and a profile's chains that list no providers of their own. A chain written in a profile with its own providers never sleeps. Asleep, the chain gets no block checks, chain identity checks or `newHeads`, so one key on many chains spends its plan only where it's used. Readiness stays ready, and the dashboard shows the chain as asleep. After a wake, readiness stays ready until the first round of block checks has ended, or for 15 seconds at most, then reports as for any chain. The first request or subscription wakes it: the request is routed at once, and the checks start alongside it. The dashboard, metrics, readiness checks, `check-config` and `eth_chainId`, which Lasso answers itself, don't wake it. A chain goes back to sleep after 30 quiet minutes: no request running or arriving and no client subscription open, counted from the last request or the last subscription's close. Heights seen before a sleep are forgotten, so none counts as fresh after it wakes; a provider's rest and a used-up allowance are kept. For the first moments after a chain wakes, Lasso can't tell which provider is behind.
 
-Errors name the entry by its position, such as `LASSO_PROVIDERS[2]` or `profile.keyed.providers[1].only[2]`, and never print its text: an unknown provider (with the known names), an empty key, a key under 16 characters, a chain the provider doesn't serve, a provider listed twice, or an unresolved `${VAR}`. A key is percent-encoded into the address, so `/`, `+` and other reserved characters are safe.
+Errors name the entry by its position, such as `LASSO_PROVIDERS[2]` or `profile.keyed.providers[1].only[2]`, and never print its text: an unknown provider (with the known names), an empty key, a key under 16 characters or made only of letters and `-`, `_` or `.` (Lasso couldn't hide it), a chain the provider doesn't serve, a provider listed twice, or an unresolved `${VAR}`. A key is percent-encoded into the address, so `/`, `+` and other reserved characters are safe.
 
-Each provider covers the chains below with one key. A chain or WebSocket address is listed only when the provider's own docs show it, or list the chain under an address pattern they document; `lib/lasso/config/provider_table.ex` records the pages and the date they were read. Providers that issue one address per endpoint, such as QuickNode, keep a hand-written entry.
+With a Chainstack multichain auth token, each chain needs a node attached to the token's endpoint; a chain without one answers `401`.
+
+Each provider covers the chains below with one key. A chain or WebSocket address is listed only when it is shown in the provider's docs, listed there under an address pattern they document, or confirmed by connecting; `lib/lasso/config/provider_table.ex` records the pages and the date they were read. Providers that issue one address per endpoint, such as QuickNode, keep a hand-written entry.
 
 | Name | Chains | WebSocket |
 |------|--------|-----------|
-| `alchemy` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, arbitrum-sepolia, optimism, bsc, unichain, world, tempo, robinhood | ethereum, ethereum-sepolia, base, arbitrum, optimism |
+| `alchemy` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, arbitrum-sepolia, optimism, bsc, unichain, world, tempo, robinhood | ethereum, ethereum-sepolia, base, arbitrum, optimism, world |
 | `infura` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, arbitrum-sepolia, optimism, bsc, unichain, robinhood | all but unichain |
 | `ankr` | ethereum, ethereum-sepolia, base, arbitrum, optimism, bsc, world, robinhood | all |
 | `drpc` | all 12 | all |
 | `tenderly` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, arbitrum-sepolia, optimism, unichain, tempo | all |
 | `blockpi` | ethereum, ethereum-sepolia, base, base-sepolia, optimism, bsc, unichain, robinhood | all |
-| `dwellir` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, optimism, bsc, world, tempo, robinhood | all |
+| `dwellir` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, optimism, bsc, world, tempo, robinhood | ethereum, ethereum-sepolia, base, base-sepolia, optimism, robinhood, world |
 | `thirdweb` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, arbitrum-sepolia, optimism, bsc, unichain | none |
-| `chainstack` | ethereum, ethereum-sepolia, base, arbitrum, optimism, bsc, unichain (multichain auth token) | all |
+| `chainstack` | ethereum, ethereum-sepolia, base, arbitrum, optimism (multichain auth token) | ethereum, base |
 
 ## Provider Credentials
 

@@ -6,7 +6,8 @@ defmodule Lasso.Config.ProviderTable do
   WebSocket pattern. `{network}` is the provider's name for the chain and `{key}` the
   percent-encoded key. `docs` lists the provider's pages the patterns were read from on
   `read_on`. A chain is listed when the provider's own pages name its address or list the
-  chain under a documented pattern; a chain they don't is left out.
+  chain under a documented pattern, or when connecting confirmed it; any other chain is
+  left out.
 
   Chain settings and the free providers come from the shipped public profile, read when
   Lasso is compiled, so a chain's block time, monitoring and WebSocket settings are kept
@@ -33,11 +34,12 @@ defmodule Lasso.Config.ProviderTable do
         "https://www.alchemy.com/docs/reference/subscription-api",
         "https://www.alchemy.com/docs/reference/subscription-api-endpoints"
       ],
-      # WebSocket on the chains the Subscription API page and the docs' examples name.
+      # WebSocket on the chains the Subscription API page and the docs' examples name, and
+      # on World Chain, confirmed by connecting.
       read_on: ~D[2026-12-25],
       http: "https://{network}.g.alchemy.com/v2/{key}",
       ws: "wss://{network}.g.alchemy.com/v2/{key}",
-      ws_chains: ["ethereum", "ethereum-sepolia", "base", "arbitrum", "optimism"],
+      ws_chains: ["ethereum", "ethereum-sepolia", "base", "arbitrum", "optimism", "world"],
       chains: %{
         "ethereum" => "eth-mainnet",
         "ethereum-sepolia" => "eth-sepolia",
@@ -190,7 +192,16 @@ defmodule Lasso.Config.ProviderTable do
       read_on: ~D[2026-12-25],
       http: "https://{network}.n.dwellir.com/{key}",
       ws: "wss://{network}.n.dwellir.com/{key}",
-      ws_chains: :all,
+      # WebSocket where the chain's page shows it, and on World Chain, confirmed by connecting.
+      ws_chains: [
+        "ethereum",
+        "ethereum-sepolia",
+        "base",
+        "base-sepolia",
+        "optimism",
+        "robinhood",
+        "world"
+      ],
       chains: %{
         "ethereum" => "api-ethereum-mainnet",
         "ethereum-sepolia" => "api-ethereum-sepolia",
@@ -227,19 +238,24 @@ defmodule Lasso.Config.ProviderTable do
     %{
       id: "chainstack",
       name: "Chainstack",
-      docs: ["https://docs.chainstack.com/docs/multichain-api"],
-      read_on: ~D[2026-12-24],
+      docs: [
+        "https://docs.chainstack.com/docs/multichain-api",
+        "https://docs.chainstack.com/docs/evm-node-connection-http-vs-websocket",
+        "https://docs.chainstack.com/docs/ethereum-dencun-rundown-with-examples",
+        "https://docs.chainstack.com/docs/base-streaming-transactions",
+        "https://docs.chainstack.com/reference/arbitrum-tracetransaction",
+        "https://docs.chainstack.com/docs/optimism-streaming-transactions-flashblocks"
+      ],
+      read_on: ~D[2026-12-25],
       http: "https://{network}.core.chainstack.com/{key}",
       ws: "wss://{network}.core.chainstack.com/{key}",
-      ws_chains: :all,
+      ws_chains: ["ethereum", "base"],
       chains: %{
         "ethereum" => "ethereum-mainnet",
         "ethereum-sepolia" => "ethereum-sepolia",
         "base" => "base-mainnet",
         "arbitrum" => "arbitrum-mainnet",
-        "optimism" => "optimism-mainnet",
-        "bsc" => "bsc-mainnet",
-        "unichain" => "unichain-mainnet"
+        "optimism" => "optimism-mainnet"
       }
     }
   ]

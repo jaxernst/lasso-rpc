@@ -27,7 +27,8 @@ defmodule Lasso.ProviderLineIntegrationTest do
     alpha: "plantALPHAkey0123456789abcdefXYZ",
     beta: "plant/beta+key0123456789==",
     closed: "plant gamma%41#?&key0123456789",
-    delta: "plantDELTA/close+key0123456789xyz"
+    delta: "plantDELTA/close+key0123456789xyz",
+    letters: "abcdefghijklmno-pqrstuvwxyzabcd"
   }
   @balance ["0x0000000000000000000000000000000000000001", "latest"]
 
@@ -153,11 +154,16 @@ defmodule Lasso.ProviderLineIntegrationTest do
         {name, :ranch.get_port(ref)}
       end
 
-    http_ports = ports |> Map.put(:closed, closed) |> Map.put(:delta, ports.alpha)
-    ws_ports = Map.put(ws_ports, :closed, closed)
+    http_ports =
+      ports
+      |> Map.put(:closed, closed)
+      |> Map.put(:delta, ports.alpha)
+      |> Map.put(:letters, ports.alpha)
+
+    ws_ports = ws_ports |> Map.put(:closed, closed) |> Map.put(:letters, ws_ports.alpha)
 
     rows =
-      for name <- [:alpha, :beta, :closed, :delta] do
+      for name <- [:alpha, :beta, :closed, :delta, :letters] do
         id = Atom.to_string(name)
 
         %{
@@ -365,6 +371,10 @@ defmodule Lasso.ProviderLineIntegrationTest do
         System.put_env("LASSO_PROVIDERS", @keys.closed)
         assert {:error, bare_error} = Commands.check_config(dir)
 
+        # A key Lasso couldn't hide is refused at load.
+        System.put_env("LASSO_PROVIDERS", "alpha://#{@keys.alpha}, letters://#{@keys.letters}")
+        assert {:error, letters_error} = ConfigStore.reload()
+
         outputs = [
           replies: Enum.map(replies ++ [failover], &[&1.body, inspect(&1.headers)]),
           sockets: sockets,
@@ -372,7 +382,7 @@ defmodule Lasso.ProviderLineIntegrationTest do
           pages: Enum.map(pages, &[&1.body, inspect(&1.headers)]),
           state: state,
           expand: expand,
-          errors: inspect([reload_error, check_error, bare_error]),
+          errors: inspect([reload_error, check_error, bare_error, letters_error]),
           telemetry: inspect(Agent.get(events, & &1), limit: :infinity)
         ]
 

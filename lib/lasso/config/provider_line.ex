@@ -17,11 +17,13 @@ defmodule Lasso.Config.ProviderLine do
   """
 
   alias Lasso.Config.{ChainConfig, ProviderTable}
+  alias Lasso.Core.Support.ConfiguredValues
 
   @env "LASSO_PROVIDERS"
   @entry_fields ["url", "only"]
-  # Keys are hidden by the configured-value replacement, which recognizes path segments
-  # of 16 or more characters. Every provider in the table issues longer keys.
+  # Keys are hidden by the configured-value replacement, which recognizes a path segment
+  # of 16 or more characters that isn't a plain word. Every provider in the table issues
+  # keys it recognizes.
   @min_key_length 16
 
   @doc "Returns `body` with its provider line expanded into `chains`, or unchanged without one."
@@ -73,16 +75,24 @@ defmodule Lasso.Config.ProviderLine do
   def left_out_warning(body, "public") when is_map(body) do
     with env when is_binary(env) <- System.get_env(@env),
          false <- String.trim(env) == "",
-         chains when is_map(chains) <- Map.get(body, "chains"),
-         [_ | _] = ids <- left_out(chains) do
+         [_ | _] = left <-
+           left_out(Map.get(body, "chains")) ++ own_line(Map.get(body, "providers")) do
       "#{@env} is set, so the public profile leaves out providers its file lists: " <>
-        Enum.join(ids, ", ")
+        Enum.join(left, ", ")
     else
       _ -> nil
     end
   end
 
   def left_out_warning(_body, _slug), do: nil
+
+  # The file's own provider line, named by position since an entry holds a key.
+  defp own_line(items) when is_list(items),
+    do: for({_item, index} <- Enum.with_index(items, 1), do: "providers[#{index}]")
+
+  defp own_line(_items), do: []
+
+  defp left_out(chains) when not is_map(chains), do: []
 
   defp left_out(chains) do
     shipped =
@@ -211,9 +221,23 @@ defmodule Lasso.Config.ProviderLine do
       String.length(key) < @min_key_length ->
         invalid!(path, "#{row.id} key is shorter than #{@min_key_length} characters")
 
+      not hidden?(row, key) ->
+        invalid!(
+          path,
+          "#{row.id} key is made only of letters and - _ . so Lasso couldn't hide it in " <>
+            "replies and logs"
+        )
+
       true ->
         %{id: row.id, row: row, key: key, chains: Map.keys(row.chains)}
     end
+  end
+
+  # Whether the configured-value replacement would hide the key in this row's addresses.
+  defp hidden?(row, key) do
+    provider = ProviderTable.provider(row, row.chains |> Map.keys() |> hd(), key)
+    values = ConfiguredValues.of(%{url: provider["url"], ws_url: provider["ws_url"]})
+    key in values or URI.encode(key, &URI.char_unreserved?/1) in values
   end
 
   defp only(nil, entry, _path), do: entry.chains
@@ -224,7 +248,7 @@ defmodule Lasso.Config.ProviderLine do
         name in entry.chains ->
           name
 
-        is_binary(name) and name =~ ~r/^[a-z0-9][a-z0-9-]{0,63}$/ ->
+        name in ProviderTable.public_chains() ->
           invalid!(
             "#{path}.only[#{index}]",
             "#{entry.id} has no #{name} chain; it serves #{Enum.join(Enum.sort(entry.chains), ", ")}"
