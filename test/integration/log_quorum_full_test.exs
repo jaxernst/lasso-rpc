@@ -443,6 +443,23 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       end
     end
 
+    test "serve the lane left over a disproven peer whose own header names the lane's block where a third instance names another",
+         %{chain: chain, canonical: canonical, side: side} = context do
+      below = at(canonical, block_number() - 1)
+      other = moved(canonical, %{"extraData" => "0x02"})
+      left = rows_of(below) ++ rows_of(side)
+
+      add_upstreams(chain, [
+        {"a", left, fixture(blocks([below, side]))},
+        {"b", rows_of(other), fixture(blocks([below, side]))},
+        {"c", rows_of(below) ++ rows_of(canonical), fixture(blocks([below, canonical]))}
+      ])
+
+      assert %{"result" => ^left, "lasso_meta" => meta} = meta(chain, block_filter())
+      assert %{"status" => "other_disproven"} = meta["log_check"]["comparison"]
+      assert_released(context)
+    end
+
     test "stay disputed when the lane left has no rows where a third instance names a block with rows",
          %{chain: chain, canonical: canonical, side: side} = context do
       below = at(canonical, block_number() - 1)
