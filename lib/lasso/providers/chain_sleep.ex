@@ -202,9 +202,9 @@ defmodule Lasso.Providers.ChainSleep do
     live != [] or dead != []
   end
 
-  # A registry that doesn't answer counts as holding subscriptions.
+  # A registry that doesn't answer within 100 ms counts as holding subscriptions.
   defp subscriptions?({profile, chain_id}) do
-    ClientSubscriptionRegistry.count(profile, chain_id) > 0
+    ClientSubscriptionRegistry.count(profile, chain_id, 100) > 0
   catch
     :exit, _ -> true
   end

@@ -348,6 +348,38 @@ defmodule Lasso.ChainSleepIntegrationTest do
     assert_receive {:chain, :slept}, 4 * @sleep_after_ms
   end
 
+  test "a woken chain's first check starts within a second while two subscription registries are suspended",
+       %{dir: dir} do
+    for slug <- ["first", "second"] do
+      File.write!(Path.join(dir, "#{slug}.yml"), """
+      ---
+      name: #{slug}
+      slug: #{slug}
+      ---
+      providers:
+        - beta://#{key(:beta)}
+      """)
+    end
+
+    start!(dir, "alpha://#{key(:alpha)}")
+
+    registries =
+      for slug <- ["first", "second"] do
+        assert %{"result" => "0x1"} = rpc("/rpc/profile/#{slug}/base", "eth_getBalance", @balance)
+        registry = GenServer.whereis(ClientSubscriptionRegistry.via(slug, 8453))
+        :sys.suspend(registry)
+        registry
+      end
+
+    on_exit(fn -> for r <- registries, Process.alive?(r), do: :sys.resume(r) end)
+    Process.sleep(2 * @sleep_after_ms)
+    flush()
+
+    assert %{"result" => "0x1"} = rpc("/rpc/base", "eth_getBalance", @balance)
+    assert_receive {:hit, :alpha, "eth_blockNumber"}, 1_000
+    for r <- registries, do: :sys.resume(r)
+  end
+
   test "a wake is answered in normal time while a subscription registry is suspended", %{
     dir: dir
   } do
@@ -408,7 +440,7 @@ defmodule Lasso.ChainSleepIntegrationTest do
     assert_receive {:chain, :slept}, 4 * @sleep_after_ms
   end
 
-  test "readiness stays ready from a wake until the first block checks end, then reports as before",
+  test "readiness stays ready for 15 s after a wake, then reports as before",
        %{dir: dir} do
     start!(dir, "alpha://#{key(:alpha)}")
 

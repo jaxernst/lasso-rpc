@@ -123,11 +123,12 @@ defmodule Lasso.Core.Streaming.ClientSubscriptionRegistry do
   end
 
   @doc "The number of client subscriptions open on the chain; 0 when none was ever opened."
-  @spec count(String.t(), pos_integer()) :: non_neg_integer()
-  def count(profile, chain_id) when is_binary(profile) and is_integer(chain_id) do
+  @spec count(String.t(), pos_integer(), timeout()) :: non_neg_integer()
+  def count(profile, chain_id, timeout \\ 5_000)
+      when is_binary(profile) and is_integer(chain_id) do
     case GenServer.whereis(via(profile, chain_id)) do
       nil -> 0
-      pid -> GenServer.call(pid, :count)
+      pid -> GenServer.call(pid, :count, timeout)
     end
   end
 
