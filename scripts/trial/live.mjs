@@ -637,7 +637,8 @@ async function main() {
         const scheduledMs = startMs + i * o.gapMs;
         const record = { round, block, workload: s.app.id, action: s.a, seq: s.seq, candidate: s.cand, scheduledMs };
         records.push(record);
-        if (!stopped) { await sleep(scheduledMs - clock()); stopped = checkStop(); }
+        // A timer can fire a little early, so sleep again until the scheduled time has passed.
+        if (!stopped) { while (clock() < scheduledMs) await sleep(scheduledMs - clock()); stopped = checkStop(); }
         if (stopped) { record.sent = false; continue; }
         const stages = materialize(s.app.actions[s.a], block);
         for (const r of stages.flat()) requests.set(requestKey(r.method, r.params), r);

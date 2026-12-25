@@ -654,8 +654,7 @@ test("a completed mock run exits 0 with a valid summary and never writes ROUTING
   assert.equal(summary.scoringVersion, 3);
   assert.ok(summary.host.cpus > 0 && summary.host.loadAverage.start.length === 3);
   const rec = JSON.parse(fs.readFileSync(path.join(out, "requests.ndjson"), "utf8").split("\n")[0]);
-  // A timer can wake up to 1 ms early, so a read may start just before its scheduled time; latency still counts from schedAt.
-  assert.ok(rec.schedAt > 0 && rec.doneAt > rec.schedAt && rec.requests.every((q) => q.sentAt > rec.schedAt - 2 && q.doneAt >= q.sentAt), JSON.stringify(rec));
+  assert.ok(rec.schedAt > 0 && rec.doneAt > rec.schedAt && rec.requests.every((q) => q.sentAt >= rec.schedAt && q.doneAt >= q.sentAt), JSON.stringify(rec));
   assert.ok(summary.workloads.every((w) => w.verdict === "inconclusive" && w.winners.length === 0));
   for (const f of ["calls.ndjson", "requests.ndjson", "references.ndjson", "outcomes.ndjson", "warmup.ndjson", "provenance.json", "frozen/SHA256SUMS"]) assert.ok(fs.existsSync(path.join(out, f)), f);
   const provenanceText = fs.readFileSync(path.join(out, "provenance.json"), "utf8");
