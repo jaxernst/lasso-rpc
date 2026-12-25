@@ -60,8 +60,6 @@ defmodule Lasso.RPC.LogEvidence do
   @rows_heap_words 8_388_608
   @event [:lasso, :rpc, :log_evidence]
   @methods ["eth_getBlockByNumber", "eth_getBlockByHash", "eth_getBlockReceipts"]
-  # A block every route read answered without, or with another block.
-
   @type plan :: map() | {:uncovered, atom()} | :off | nil
 
   @spec create_table!() :: atom()

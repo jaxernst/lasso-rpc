@@ -109,7 +109,7 @@ defmodule Lasso.RPC.Selection.SiblingLast do
   defp url(_channel), do: nil
 
   # A `%` in the host and port, after any user info, as in an IPv6 zone.
-  @zoned ~r{^[^:/?#]*://(?:[^/?#]*@)?[^/?#]*%}
+  @zoned ~r{^[^:/?#]*://[^/?#]*%[^/?#@]*(?:[/?#]|\z)}
 
   defp normal_host(url) when is_binary(url) and byte_size(url) <= 2_048 do
     case URI.parse(url) do
