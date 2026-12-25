@@ -77,7 +77,7 @@ defmodule Lasso.Providers.Readiness do
         ) ->
           nil
 
-        not ChainSleep.awake?(profile, chain_id) ->
+        not ChainSleep.awake?(profile, chain_id) or ChainSleep.settling?(profile, chain_id) ->
           nil
 
         true ->

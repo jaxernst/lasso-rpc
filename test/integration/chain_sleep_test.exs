@@ -32,9 +32,12 @@ defmodule Lasso.ChainSleepIntegrationTest do
       state = :persistent_term.get({__MODULE__, opts[:name]}, %{})
       Process.sleep(get_in(state, [:delay, method]) || 0)
 
-      case {method, state[:refuse]} do
+      case {method, state[:refuse] || state[:heads]} do
         {"eth_chainId", _} ->
           reply(conn, 200, request, %{result: "0x2105"})
+
+        {"eth_blockNumber", :error} ->
+          reply(conn, 200, request, %{error: %{code: -32_603, message: "internal error"}})
 
         {"eth_blockNumber", _} ->
           reply(conn, 200, request, %{result: hex(state[:height] || 100)})
@@ -251,6 +254,129 @@ defmodule Lasso.ChainSleepIntegrationTest do
     refute_received {:chain, _}
   end
 
+  test "a request whose HTTP client disconnects doesn't keep the chain awake", %{dir: dir} do
+    start!(dir, "alpha://#{key(:alpha)}")
+    :persistent_term.put({Upstream, :alpha}, %{delay: %{"eth_getBalance" => 6_000}})
+
+    body = Jason.encode!(%{jsonrpc: "2.0", method: "eth_getBalance", params: @balance, id: 1})
+    port = LassoWeb.Endpoint.config(:http)[:port]
+    {:ok, socket} = :gen_tcp.connect(~c"127.0.0.1", port, [:binary, active: false])
+
+    :ok =
+      :gen_tcp.send(socket, [
+        "POST /rpc/base HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\n",
+        "content-length: #{byte_size(body)}\r\n\r\n",
+        body
+      ])
+
+    assert_receive {:chain, :woke}, 2_000
+    assert_receive {:hit, :alpha, "eth_getBalance"}, 2_000
+    :gen_tcp.close(socket)
+
+    assert_receive {:chain, :slept}, 2_500
+  end
+
+  test "a request whose WebSocket client vanishes doesn't keep the chain awake", %{dir: dir} do
+    start!(dir, "alpha://#{key(:alpha)}")
+    :persistent_term.put({Upstream, :alpha}, %{delay: %{"eth_getBalance" => 6_000}})
+
+    wire = Lasso.Test.Harness.Rpc.wire!(url("/ws/rpc/base", "ws"))
+    Lasso.Test.Harness.Rpc.send!(wire, "eth_getBalance", @balance, 1)
+    assert_receive {:chain, :woke}, 2_000
+    assert_receive {:hit, :alpha, "eth_getBalance"}, 2_000
+    Process.unlink(wire.pid)
+    Process.exit(wire.pid, :kill)
+
+    assert_receive {:chain, :slept}, 2_500
+  end
+
+  test "a request process killed outright doesn't keep the chain awake", %{dir: dir} do
+    start!(dir, "alpha://#{key(:alpha)}")
+
+    request =
+      spawn(fn ->
+        ChainSleep.begin("public", 8453)
+        Process.sleep(:infinity)
+      end)
+
+    assert_receive {:chain, :woke}, 2_000
+    Process.exit(request, :kill)
+    assert_receive {:chain, :slept}, 4 * @sleep_after_ms
+  end
+
+  test "a subscription count that can't be read keeps the chain awake", %{dir: dir} do
+    start!(dir, "alpha://#{key(:alpha)}")
+    registry = subscribe!()
+    assert_receive {:chain, :woke}, 2_000
+
+    :sys.suspend(registry)
+    on_exit(fn -> if Process.alive?(registry), do: :sys.resume(registry) end)
+    refute_receive {:chain, :slept}, 7_000
+
+    :sys.resume(registry)
+    :ok = unsubscribe!()
+    assert_receive {:chain, :slept}, 2_000
+  end
+
+  test "a chain sleeps 30 quiet minutes after a subscription closes, not after it opened",
+       %{dir: dir} do
+    start!(dir, "alpha://#{key(:alpha)}")
+    subscribe!()
+    assert_receive {:chain, :woke}, 2_000
+    refute_receive {:chain, :slept}, 4 * @sleep_after_ms
+
+    :ok = unsubscribe!()
+    refute_receive {:chain, :slept}, div(@sleep_after_ms, 2)
+    assert_receive {:chain, :slept}, 4 * @sleep_after_ms
+  end
+
+  test "readiness stays ready from a wake until the first block checks end, then reports as before",
+       %{dir: dir} do
+    start!(dir, "alpha://#{key(:alpha)}")
+
+    :persistent_term.put({Upstream, :alpha}, %{
+      heads: :error,
+      delay: %{"eth_blockNumber" => 1_000}
+    })
+
+    assert %{"result" => "0x1"} = rpc("/rpc/base", "eth_getBalance", @balance)
+    assert get("/api/ready?chain=base").status == 200
+
+    # The first round failed: readiness says so, as it does for any chain.
+    assert_receive {:hit, :alpha, "eth_blockNumber"}, 3_000
+    # Reads keep the chain awake while the slow, failing check ends.
+    for _ <- 1..8, do: rpc("/rpc/base", "eth_getBalance", @balance) && Process.sleep(200)
+    assert get("/api/ready?chain=base").status == 503
+  end
+
+  defp subscribe! do
+    via = Lasso.Core.Streaming.ClientSubscriptionRegistry.via("public", 8453)
+    registry = GenServer.whereis(via)
+    assert is_pid(registry)
+
+    :ok =
+      Lasso.Core.Streaming.ClientSubscriptionRegistry.add_client(
+        "public",
+        8453,
+        "sleep-test-subscription",
+        self(),
+        {:newHeads}
+      )
+
+    registry
+  end
+
+  defp unsubscribe! do
+    {:ok, _key} =
+      Lasso.Core.Streaming.ClientSubscriptionRegistry.remove_client(
+        "public",
+        8453,
+        "sleep-test-subscription"
+      )
+
+    :ok
+  end
+
   defp start!(dir, line) do
     File.write!(
       Path.join(dir, "public.yml"),
@@ -315,5 +441,6 @@ defmodule Lasso.ChainSleepIntegrationTest do
     response
   end
 
-  defp url(path), do: "http://127.0.0.1:#{LassoWeb.Endpoint.config(:http)[:port]}#{path}"
+  defp url(path, scheme \\ "http"),
+    do: "#{scheme}://127.0.0.1:#{LassoWeb.Endpoint.config(:http)[:port]}#{path}"
 end
