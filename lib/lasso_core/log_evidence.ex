@@ -151,46 +151,84 @@ defmodule LassoCore.LogEvidence do
           :request | :proven
         ) :: verdict()
   def judge(selectors, evidence, filter, rows, scope \\ :request) do
-    case blocks(selectors, evidence, []) do
-      {:ok, blocks} ->
-        {committed, reason} = committed(rows, evidence)
-        reason = reason || if(repeated?(rows), do: :malformed_answer)
+    whole =
+      case blocks(selectors, evidence, []) do
+        {:ok, blocks} -> compared(blocks, evidence, filter, rows, scope)
+        {:unverified, _reason} = unverified -> unverified
+      end
 
-        case verdict(LogProof.compare(blocks, filter, committed, scope)) do
-          :matched when reason != nil -> {:unverified, reason}
-          verdict -> verdict
-        end
+    case selectors do
+      [_, _ | _] when is_list(rows) ->
+        first_ranked([ranked(whole, []) | heights(selectors, evidence, filter, rows)])
 
-      {:unverified, _reason} = unverified ->
-        contradiction(selectors, evidence, filter, rows) || unverified
+      _one ->
+        whole
     end
   end
 
-  # With some block's evidence missing, the rows at each block whose evidence is in hand are still
-  # judged against it, so a contradiction there refuses the answer. A block the answer has no row
-  # in is left to the missing evidence.
-  defp contradiction(selectors, evidence, filter, rows) when is_list(rows) do
-    :lists.foldl(
-      fn selector, found -> found || contradicted_at(selector, evidence, filter, rows) end,
-      nil,
+  defp compared(blocks, evidence, filter, rows, scope) do
+    {committed, reason} = committed(rows, evidence)
+    reason = reason || if(repeated?(rows), do: :malformed_answer)
+
+    case verdict(LogProof.compare(blocks, filter, committed, scope)) do
+      :matched when reason != nil -> {:unverified, reason}
+      verdict -> verdict
+    end
+  end
+
+  # Each requested block is judged on its own evidence and its own rows, whatever the other
+  # block's evidence, and the range takes the first verdict in this order: a contradiction, a row
+  # naming another block, a log missing where the answer has no row (which its own upstream's
+  # header must confirm), missing evidence, a match. The whole answer is judged too when every
+  # block's evidence is in hand, for rows outside the blocks and their order across them.
+  defp heights(selectors, evidence, filter, rows) do
+    :lists.map(
+      fn selector ->
+        case Map.get(evidence, selector) do
+          {kind, %{number: number}} = found when kind in [:verified, :ruled_out] ->
+            in_block = :lists.filter(fn row -> row_number(row) == {:ok, number} end, rows)
+            ranked(at_height(selector, found, filter, in_block), in_block)
+
+          found ->
+            ranked(judge([selector], %{selector => found}, filter, [], :proven), [])
+        end
+      end,
       selectors
     )
   end
 
-  defp contradiction(_selectors, _evidence, _filter, _rows), do: nil
-
-  defp contradicted_at(selector, evidence, filter, rows) do
-    with {kind, %{number: number}} = found when kind in [:verified, :ruled_out] <-
-           Map.get(evidence, selector),
-         [_ | _] = in_block <-
-           :lists.filter(fn row -> row_number(row) == {:ok, number} end, rows),
-         {:contradicted, _reason} = contradicted <-
-           judge([selector], %{selector => found}, filter, in_block, :proven) do
-      contradicted
-    else
-      _unproven -> nil
-    end
+  # Rows at the block that do not all name its evidence's hash name another block there.
+  defp at_height(selector, found, filter, [_ | _] = in_block) do
+    if named_hash(in_block) == evidence_hash(found),
+      do: judge([selector], %{selector => found}, filter, in_block, :proven),
+      else: {:unverified, :different_block}
   end
+
+  defp at_height(selector, found, filter, []),
+    do: judge([selector], %{selector => found}, filter, [], :proven)
+
+  defp ranked({:contradicted, :missing} = verdict, []), do: {2, verdict}
+  defp ranked({:contradicted, _reason} = verdict, _rows), do: {0, verdict}
+  defp ranked({:unverified, :different_block} = verdict, _rows), do: {1, verdict}
+  defp ranked({:unverified, _reason} = verdict, _rows), do: {3, verdict}
+  defp ranked(:matched, _rows), do: {4, :matched}
+
+  defp first_ranked([first | rest]) do
+    {_rank, verdict} =
+      :lists.foldl(
+        fn {rank, _} = next, {best, _} = kept -> if rank < best, do: next, else: kept end,
+        first,
+        rest
+      )
+
+    verdict
+  end
+
+  defp refused_height?([_, _ | _] = selectors, evidence, filter, rows),
+    do:
+      :lists.any(fn {rank, _verdict} -> rank == 0 end, heights(selectors, evidence, filter, rows))
+
+  defp refused_height?(_selectors, _evidence, _filter, _rows), do: false
 
   @doc """
   One side's verdict on one block named inside a wide answer, given the block's evidence under
@@ -278,7 +316,7 @@ defmodule LassoCore.LogEvidence do
   The numbered blocks, with their evidence's hash, whose hash the answering upstream's own
   header must report before missing logs refuse the answer: the blocks the answer has no row in
   while their evidence holds a log the filter selects, since such an answer names no block
-  there. Any other verdict needs none.
+  there. Any other verdict needs none, nor does one where any block's rows contradict its evidence.
   """
   @spec to_confirm(
           verdict(),
@@ -288,6 +326,14 @@ defmodule LassoCore.LogEvidence do
           term()
         ) :: [{selector(), <<_::256>>}]
   def to_confirm(verdict, selectors, evidence, filter, rows) when is_list(rows) do
+    if refused_height?(selectors, evidence, filter, rows),
+      do: [],
+      else: omitted(verdict, selectors, evidence, filter, rows)
+  end
+
+  def to_confirm(_verdict, _selectors, _evidence, _filter, _rows), do: []
+
+  defp omitted(verdict, selectors, evidence, filter, rows) do
     :lists.flatmap(
       fn
         {:number, number} = selector ->
@@ -302,8 +348,6 @@ defmodule LassoCore.LogEvidence do
       selectors
     )
   end
-
-  def to_confirm(_verdict, _selectors, _evidence, _filter, _rows), do: []
 
   defp dispute({:contradicted, :missing}, {:verified, %{hash: hash} = block}, number, answer) do
     {filter, rows} = answer
@@ -393,15 +437,15 @@ defmodule LassoCore.LogEvidence do
   @doc """
   The verdict once the answering upstream's own header was read for each block `to_confirm/5`
   named, none of which named another block: `:same` when the header names the evidence's hash,
-  `:absent` when the upstream has no such block, and `:none` without a header in time. Only
-  every block agreeing refuses the answer; otherwise it is unverified and held while other
-  upstreams are tried, as `:unreached` when the upstream has not reached a block and every other
-  block agreed, and as `:unconfirmed` when a header did not come.
+  `:absent` when the upstream has no such block, and `:none` without a header in time. Any block
+  agreeing refuses the answer, since that block's receipts hold the log it left out; otherwise it
+  is unverified and held while other upstreams are tried, as `:unconfirmed` when a header did not
+  come, and as `:unreached` when the upstream has not reached the blocks.
   """
   @spec confirmed(verdict(), [:same | :absent | :none]) :: verdict()
   def confirmed(verdict, outcomes) do
     cond do
-      :lists.all(fn outcome -> outcome == :same end, outcomes) -> verdict
+      :lists.member(:same, outcomes) -> verdict
       :lists.member(:none, outcomes) -> {:unverified, :unconfirmed}
       true -> {:unverified, :unreached}
     end

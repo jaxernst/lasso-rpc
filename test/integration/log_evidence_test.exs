@@ -1006,6 +1006,60 @@ defmodule Lasso.Integration.LogEvidenceTest do
     end
   end
 
+  # The rows at the block whose receipts are in hand name another block, or leave its logs out;
+  # the other block's receipts cannot be read.
+  for unread <- [:first, :second],
+      {rows, header} <- [{:other_block, :read}, {:omitted, :read}, {:omitted, :unread}] do
+    test "a two-block answer with #{rows} rows, own header #{header}, beside the #{unread} block's unread receipts",
+         %{chain: chain} do
+      [first, second] = pair()
+      {gone, kept} = if unquote(unread) == :first, do: {first, second}, else: {second, first}
+
+      held = %{
+        gone["header"]["number"] => {:null_receipts, gone},
+        kept["header"]["number"] => kept
+      }
+
+      honest = first["logs"] ++ second["logs"]
+
+      answer =
+        case unquote(rows) do
+          :other_block ->
+            Enum.map(honest, fn log ->
+              if log in kept["logs"], do: Map.put(log, "blockHash", @fork), else: log
+            end)
+
+          :omitted ->
+            honest -- kept["logs"]
+        end
+
+      config = if unquote(header) == :unread, do: [no_headers()], else: []
+
+      add_upstreams(
+        chain,
+        [List.to_tuple(["a", answer, {:blocks, held}] ++ config), {"b", honest, {:blocks, held}}],
+        pair_head()
+      )
+
+      response = get_logs(chain, pair_filter(), meta_path(chain), false)
+
+      case {unquote(rows), unquote(header)} do
+        {:other_block, _read} ->
+          assert_dispute(response)
+
+        {:omitted, :read} ->
+          assert response["result"] == honest
+          assert response["lasso_meta"]["selected_provider"]["id"] == "b"
+          assert_verdict({:contradicted, :missing}, :independent)
+
+        {:omitted, :unread} ->
+          refute Map.has_key?(response, "error")
+          assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+          refute_received {:verdict, _, %{provider_id: "a", verdict: :contradicted}}
+      end
+    end
+  end
+
   for strategy <- ["priority", "load-balanced"] do
     test "one forked provider of three never turns a right answer into an error, #{strategy}",
          %{chain: chain} do

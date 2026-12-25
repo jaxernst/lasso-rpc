@@ -1108,11 +1108,34 @@ defmodule Lasso.RPC.LogEvidence do
 
     held = %{proving | selectors: plan.selectors}
 
-    case verdict do
-      {:contradicted, _reason} -> {verdict, held}
-      _unrefuted -> backing(blocks, others, proving, held, {channel, until_us})
+    case omission(verdict, proving, rows, {channel, until_us}) do
+      {:contradicted, _reason} = refused ->
+        {refused, held}
+
+      {:unverified, :different_block} ->
+        {{:unverified, :sources_disagree}, held_disputed(held, blocks, proving, channel)}
+
+      _unrefuted ->
+        backing(blocks, others, proving, held, {channel, until_us})
     end
   end
+
+  # A log missing where the answer has no row refuses it only once its own upstream's header
+  # names the block, as outside a dispute.
+  defp omission({:contradicted, :missing} = verdict, plan, rows, {channel, until_us}) do
+    case LogEvidence.to_confirm(verdict, plan.selectors, plan.results, plan.filter, rows) do
+      [] ->
+        verdict
+
+      blocks ->
+        case confirm(verdict, blocks, plan, channel, until_us) do
+          {:settled, settled} -> settled
+          {:disputed, _blocks} -> {:unverified, :different_block}
+        end
+    end
+  end
+
+  defp omission(verdict, _plan, _rows, _context), do: verdict
 
   # One header from a known operator that is neither the answering one's nor the other side's
   # backs a block when it names the answer's hash there. A route whose reads failed lately is

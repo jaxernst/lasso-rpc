@@ -12,6 +12,8 @@ defmodule LassoCore.LogEvidenceTest do
   @other_path Path.expand("log_proof/arbitrum_535535424.json.gz", __DIR__)
   @external_resource @path
   @external_resource @other_path
+  @pair_path Path.expand("../fixtures/log_evidence_arbitrum_535545763_pair.json.gz", __DIR__)
+  @external_resource @pair_path
 
   @wanted "0xe844701934d9c6085b292e428f41b911cc0b3872"
   @fork "0x" <> String.duplicate("03", 32)
@@ -175,7 +177,7 @@ defmodule LassoCore.LogEvidenceTest do
     end
 
     for {label, step} <- [{"after", 1}, {"before", -1}] do
-      test "rows its receipts contradict are refused beside a block #{label} it whose evidence is missing",
+      test "rows its receipts contradict are refused, and an omission needs naming, beside a block #{label} it whose evidence is missing",
            ctx do
         proven = {:number, ctx.number}
         missing = {:number, ctx.number + unquote(step)}
@@ -197,8 +199,11 @@ defmodule LassoCore.LogEvidenceTest do
         assert {:unverified, :evidence_unavailable} =
                  LogEvidence.judge(selectors, evidence, filter, ctx.logs)
 
-        assert {:unverified, :evidence_unavailable} =
-                 LogEvidence.judge(selectors, evidence, filter, [])
+        missing = LogEvidence.judge(selectors, evidence, filter, [])
+        assert {:contradicted, :missing} = missing
+
+        assert [{^proven, _hash}] =
+                 LogEvidence.to_confirm(missing, selectors, evidence, filter, [])
       end
     end
 
@@ -291,13 +296,82 @@ defmodule LassoCore.LogEvidenceTest do
     end
   end
 
-  test "confirmed/2 refuses only when every own header names the evidence's hash" do
+  test "confirmed/2 refuses once any own header names the evidence's hash" do
     missing = {:contradicted, :missing}
 
     assert ^missing = LogEvidence.confirmed(missing, [:same, :same])
-    assert {:unverified, :unconfirmed} = LogEvidence.confirmed(missing, [:same, :none])
+    assert ^missing = LogEvidence.confirmed(missing, [:same, :none])
+    assert ^missing = LogEvidence.confirmed(missing, [:same, :absent])
     assert {:unverified, :unconfirmed} = LogEvidence.confirmed(missing, [:absent, :none])
-    assert {:unverified, :unreached} = LogEvidence.confirmed(missing, [:same, :absent])
+    assert {:unverified, :unreached} = LogEvidence.confirmed(missing, [:absent, :absent])
+  end
+
+  # Each block of a two-block range in one of six states, in both orders; what the shell then does
+  # with the verdict: opens a dispute when rows name another block, and reads the answering
+  # upstream's own header for each block `to_confirm/5` names.
+  @states [:matched, :contradicted, :other_block, :omission_named, :omission_unread, :no_evidence]
+  @ranked [:contradicted, :other_block, :omission_named, :omission_unread, :no_evidence, :matched]
+
+  for first <- @states, second <- @states do
+    test "a two-block range with the first block #{first} and the second #{second}" do
+      [low, high] =
+        for fixture <- load(@pair_path)["blocks"] do
+          {:verified, block} = Shell.verify_block(fixture["header"], fixture["receipts"])
+          {block, fixture["logs"]}
+        end
+
+      states = [{low, unquote(first)}, {high, unquote(second)}]
+      selectors = for {{block, _logs}, _state} <- states, do: {:number, block.number}
+      filter = %{"fromBlock" => hex(elem(low, 0).number), "toBlock" => hex(elem(high, 0).number)}
+
+      evidence =
+        Map.new(states, fn {{block, _logs}, state} ->
+          {{:number, block.number},
+           if(state == :no_evidence,
+             do: {:unverified, :evidence_unavailable},
+             else: {:verified, block}
+           )}
+        end)
+
+      rows = Enum.flat_map(states, fn {{_block, logs}, state} -> rows_in(state, logs) end)
+
+      headers =
+        Map.new(states, fn {{block, _}, state} -> {{:number, block.number}, header_of(state)} end)
+
+      verdict = LogEvidence.judge(selectors, evidence, filter, rows)
+
+      outcome =
+        case verdict do
+          {:unverified, :different_block} ->
+            assert LogEvidence.named_blocks(selectors, evidence, rows) != []
+            :dispute
+
+          {:contradicted, :missing} ->
+            case LogEvidence.to_confirm(verdict, selectors, evidence, filter, rows) do
+              [] -> verdict
+              blocks -> LogEvidence.confirmed(verdict, for({s, _hash} <- blocks, do: headers[s]))
+            end
+
+          verdict ->
+            verdict
+        end
+
+      worst =
+        Enum.min_by(
+          [unquote(first), unquote(second)],
+          &Enum.find_index(@ranked, fn s -> s == &1 end)
+        )
+
+      assert outcome ==
+               %{
+                 contradicted: {:contradicted, :altered},
+                 other_block: :dispute,
+                 omission_named: {:contradicted, :missing},
+                 omission_unread: {:unverified, :unconfirmed},
+                 no_evidence: {:unverified, :evidence_unavailable},
+                 matched: :matched
+               }[worst]
+    end
   end
 
   test "named_blocks/3 lists each numbered block where a row names another hash, with it", ctx do
@@ -469,5 +543,16 @@ defmodule LassoCore.LogEvidenceTest do
   end
 
   defp load(path), do: path |> File.read!() |> :zlib.gunzip() |> Jason.decode!()
+
+  defp rows_in(state, _logs) when state in [:omission_named, :omission_unread], do: []
+  defp rows_in(:other_block, logs), do: Enum.map(logs, &Map.put(&1, "blockHash", @fork))
+
+  defp rows_in(:contradicted, logs),
+    do: List.update_at(logs, -1, &Map.put(&1, "data", "0x" <> String.duplicate("ff", 32)))
+
+  defp rows_in(_state, logs), do: logs
+
+  defp header_of(:omission_unread), do: :none
+  defp header_of(_state), do: :same
   defp hex(n), do: "0x" <> String.downcase(Integer.to_string(n, 16))
 end
