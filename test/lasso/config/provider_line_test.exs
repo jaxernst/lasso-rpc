@@ -182,6 +182,14 @@ defmodule Lasso.Config.ProviderLineTest do
     end
   end
 
+  test "a one-line list takes quoted entries with variables", ctx do
+    System.put_env("LINE_TEST_KEY", @key)
+    write!(ctx.tmp_dir, "keyed", ~s(providers: ["drpc://${LINE_TEST_KEY}", public]\n))
+
+    base = profile!(ctx.tmp_dir, "keyed").chains["base"]
+    assert url(base, "drpc") == "https://lb.drpc.live/base/#{@key}"
+  end
+
   describe "errors name the entry and never its text" do
     for {line, field, message} <- [
           {"alchemy://K, alchmy://K", "LASSO_PROVIDERS[2]",
