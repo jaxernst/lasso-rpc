@@ -26,9 +26,9 @@ defmodule Lasso.RPC.RequestPipeline do
   alias Lasso.Core.Request.{ExecutionScope, RequestOwner, TransactionConfirmation}
   alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Core.Support.CircuitBreaker.AdmissionReceipt
-  alias Lasso.Core.Support.{CredentialHealth, LogRangeLimit}
+  alias Lasso.Core.Support.{ConfiguredValues, CredentialHealth, LogRangeLimit}
   alias Lasso.JSONRPC.Error, as: JError
-  alias Lasso.Providers.{CandidateListing, ChainIdentity, ProbeCoordinator}
+  alias Lasso.Providers.{CandidateListing, Catalog, ChainIdentity, ProbeCoordinator}
 
   alias Lasso.RPC.{
     AttemptIdentity,
@@ -2265,6 +2265,7 @@ defmodule Lasso.RPC.RequestPipeline do
     :ok = MissingBlock.finish(status, value, ctx)
     :ok = ShadowAgreement.record(ctx)
     {request_terminal, terminal} = decide_request_terminal(status, value, ctx, replaced_attempt?)
+    reply = configured_reply(value, ctx)
 
     ctx = %{
       ctx
@@ -2308,8 +2309,21 @@ defmodule Lasso.RPC.RequestPipeline do
       diagnostic
     )
 
-    {status, value, %{ctx | outcome: outcome}}
+    {status, reply, %{ctx | outcome: outcome}}
   end
+
+  defp configured_reply(%JError{} = error, ctx) do
+    values =
+      for %{channel: %{instance_id: id}} <- RequestContext.attempted_channels(ctx),
+          is_binary(id),
+          value <- Catalog.configured_values(id),
+          uniq: true,
+          do: value
+
+    ConfiguredValues.replace(error, values)
+  end
+
+  defp configured_reply(value, _ctx), do: value
 
   defp clear_synthesized_provenance(%JError{category: :indeterminate_dispatch}, ctx) do
     replaced? =

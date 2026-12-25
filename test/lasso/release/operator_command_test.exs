@@ -27,6 +27,8 @@ defmodule Lasso.Release.OperatorCommandTest do
           {["start"], "start"},
           {["remote"], "remote"},
           {["check-config"], "eval Lasso.Operator.Commands.check_config!()"},
+          {["check-config", "--expand"],
+           "eval Lasso.Operator.Commands.check_config!(expand: true)"},
           {["reload"], "rpc Lasso.Operator.Commands.reload!()"}
         ] do
       {stdout, warning} = run(ctx, command, cookie)

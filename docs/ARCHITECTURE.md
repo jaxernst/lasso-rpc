@@ -781,11 +781,9 @@ answer is compared only after passing it, and one that fails it is a failed atte
 
 ### Log evidence check
 
-The check is opt-in per chain of a profile: it runs only when the chain of the profile a
-request is routed under sets `verify_logs: full`, read once, by `LogEvidence.level/1`, from the
-routing plan captured when the request sends its first logs attempt, so a reload after that
-changes neither the check nor the level its metadata names.
-`off` is the default, and no bundled profile sets another level. With it off, a logs request
+In v0.16.0, `verify_logs` defaults to `off`. Loading or publishing a profile with
+`verify_logs: full` fails validation. The rest of this section describes the evidence check
+retained in the code. With it off, a logs request
 makes no evidence read, starts no fetch, writes no cache or ETS entry, waits for nothing and
 emits no evidence telemetry; it is served as before, and its Outcome and client metadata omit
 `verify_logs`. The ordinary row filter check still runs, and `log_check` keeps its usual fields.

@@ -9,6 +9,7 @@ defmodule Lasso.RPC.Transports.HTTP do
 
   @behaviour Lasso.RPC.Transport
 
+  alias Lasso.Core.Support.ConfiguredValues
   alias Lasso.Core.Support.{ErrorClassifier, ErrorNormalizer, TransactionOutcome}
 
   alias Lasso.Core.Transport.{
@@ -57,6 +58,7 @@ defmodule Lasso.RPC.Transports.HTTP do
           chain_id: chain_id,
           provider_capabilities: Map.get(provider_config, :capabilities),
           config: provider_config,
+          configured_values: ConfiguredValues.of(provider_config),
           request_config: HttpClient.prepare_provider(provider_config)
         }
 
@@ -173,6 +175,7 @@ defmodule Lasso.RPC.Transports.HTTP do
               profile: Map.get(channel, :profile),
               chain_id: Map.get(channel, :chain_id),
               provider_capabilities: Map.get(channel, :provider_capabilities),
+              configured_values: Map.get(channel, :configured_values, []),
               context: :transport,
               transport: :http
             )
