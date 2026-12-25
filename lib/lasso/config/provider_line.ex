@@ -196,6 +196,12 @@ defmodule Lasso.Config.ProviderLine do
       String.length(key) < @min_key_length ->
         invalid!(path, "#{row.id} key is shorter than #{@min_key_length} characters")
 
+      key =~ ~r/^0x[0-9a-fA-F]*$/ ->
+        invalid!(
+          path,
+          "#{row.id} key reads as 0x hex data, so Lasso couldn't hide it in replies and logs"
+        )
+
       not hidden?(row, key) ->
         invalid!(
           path,
