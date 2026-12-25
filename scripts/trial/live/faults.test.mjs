@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
@@ -430,6 +431,55 @@ test("closing the recorder while a fault holds requests keeps counts plus absorb
     assert.equal(log.filter((d) => d.absorbed && d.cancelled && d.fault?.kind === "stall").length, 3, `run ${i}: ${JSON.stringify(log)}`);
     assert.equal(log.filter(forwarded).length, 2, `run ${i}: ${JSON.stringify(log)}`);
   }
+});
+
+test("a failure recording an answer is logged with the dispatch at once, and the answer still goes back", async (t) => {
+  const mock = await startMockUpstream({ latencyMs: 1 });
+  const dir = scratch();
+  const rec = recorder(dir, { decide: () => null, observe: () => { throw new Error("observe broke"); } });
+  closer(t, rec, mock);
+  const url = await rec.listen("lasso", "publicnode", mock.url);
+  const answer = await (await post(url, { jsonrpc: "2.0", id: 1, method: "eth_chainId", params: [] })).json();
+  assert.equal(answer.id, 1);
+  assert.ok(answer.result, JSON.stringify(answer));
+  const log = lines(path.join(dir, "calls.ndjson"));
+  assert.equal(log.length, 1, JSON.stringify(log));
+  assert.equal(log[0].status, 200);
+  assert.equal(log[0].proxyError, "observe broke");
+});
+
+test("close logs requests still held or upstream when its drain ends, and counts each held one once", async (t) => {
+  // The listener's sockets outlive close, so the stall keeps holding and the upstream keeps
+  // answering past the drain: only close's own sweep can log those requests.
+  const mock = await startMockUpstream({ latencyMs: 3000 });
+  t.after(() => mock.close());
+  const dir = scratch();
+  const read = (n) => ({ jsonrpc: "2.0", id: n, method: "eth_getBalance", params: ["0x" + String(n).repeat(40), "0x10"] });
+  const { injector } = injectorFor({ ...SPEC, phases: [{ name: "stall", rounds: 1, faults: [{ kind: "stall", answerAfterMs: 5000 }] }] });
+  const rec = recorder(dir, injector);
+  const url = await rec.listen("lasso", "publicnode", mock.url);
+  const [server] = rec.servers;
+  const stopListening = server.close.bind(server);
+  server.closeAllConnections = () => {};
+  server.close = (done) => { stopListening(); done(); };
+  const dropSockets = () => http.Server.prototype.closeAllConnections.call(server);
+  t.after(dropSockets);
+  injector.beginRound(1, [1, 2, 3].map((n, seq) => ({ seq, keys: [requestKey(read(n).method, read(n).params)] })), performance.now());
+  const bodies = [...[1, 2, 3].map(read), ...[4, 5].map((id) => ({ jsonrpc: "2.0", id, method: "eth_chainId", params: [] }))];
+  const answers = bodies.map((b) => post(url, b).then((r) => r.text(), () => "closed"));
+  for (let waited = 0; (rec.counts.lasso ?? 0) < 2 && waited < 2000; waited += 5) await new Promise((r) => setTimeout(r, 5));
+  await new Promise((r) => setTimeout(r, 100));
+  await rec.close({ drainMs: 50 });
+  const log = lines(path.join(dir, "calls.ndjson")).filter((d) => d.tag === "lasso");
+  const where = JSON.stringify(log);
+  assert.equal(log.filter((d) => d.absorbed && d.cancelled && d.error === "proxy closed" && d.fault?.kind === "stall").length, 3, where);
+  assert.equal(log.filter((d) => forwarded(d) && d.cancelled && d.error === "proxy closed").length, 2, where);
+  assert.equal(rec.counts.lasso + rec.absorbed.lasso, log.filter(isCall).length, where);
+  // The held requests' own handlers end once their sockets drop, and must not count them again.
+  dropSockets();
+  assert.deepEqual(await Promise.all(answers), answers.map(() => "closed"));
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(rec.absorbed.lasso, 3);
 });
 
 test("every candidate meets identical faults for overlapping actions and late retries, and probes meet none", async (t) => {

@@ -247,11 +247,11 @@ export class Recorder {
     const decision = this.faults?.decide({ tag, slug, parsed, items, t: startMs }) ?? null;
     const tags = { ...(decision?.at ? { at: decision.at } : {}), ...(decision?.unattributed ? { unattributed: decision.unattributed } : {}), ...(decision?.log ? { fault: decision.log } : {}) };
     if (decision?.holdMs > 0 || decision?.respond || decision?.then === "drop") {
+      // Unwritten while held, so close logs it whether or not its hold has ended by then.
+      const held = { t: startMs, tag, up: slug, items, ...tags, absorbed: true };
+      this.unwritten.add(held);
       const kept = decision.holdMs > 0 ? await holdFor(decision.holdMs, res) : true;
-      const absorb = (more) => {
-        this.absorbed[tag] = (this.absorbed[tag] ?? 0) + 1;
-        this.#write({ t: startMs, tag, up: slug, items, ...tags, absorbed: true, ms: this.clock() - startMs, ...more });
-      };
+      const absorb = (more) => this.#absorb(held, { ms: this.clock() - startMs, ...more });
       if (!kept) return absorb({ cancelled: true, error: "client cancelled" });
       if (decision.respond) {
         absorb({ status: decision.respond.status });
@@ -263,6 +263,7 @@ export class Recorder {
         res.socket?.destroy();
         return;
       }
+      this.unwritten.delete(held);
     }
     const enterMs = this.clock();
     const { at: sentAt, waited, dropped } = await this.limiters[slug].take(items.length, () => gone);
@@ -324,11 +325,18 @@ export class Recorder {
     entry.ms = doneMs - startMs;
     entry.bytes = text.length;
     if (json && !Array.isArray(json) && json.error) entry.rpcError = { code: json.error.code, message: String(json.error.message).slice(0, 160) };
-    const head = this.faults?.observe({ slug, parsed, json, t: doneMs });
-    if (head !== undefined) Object.assign(entry, { head, headAt: doneMs });
-    if (isRateLimited(r.status, json)) {
-      entry.rateLimited = true;
-      this.#throttled(tag, slug, r, text);
+    // The answer still goes back if the proxy's own bookkeeping fails; the failure is logged with the
+    // dispatch. A real rate limit is handled first, so its pause holds either way.
+    try {
+      if (isRateLimited(r.status, json)) {
+        entry.rateLimited = true;
+        this.#throttled(tag, slug, r, text);
+      }
+      const head = this.faults?.observe({ slug, parsed, json, t: doneMs });
+      if (head !== undefined) Object.assign(entry, { head, headAt: doneMs });
+    } catch (e) {
+      entry.proxyError = String(e.message).slice(0, 120);
+      console.error(`live trial proxy: recording a ${tag} answer from ${slug} failed: ${entry.proxyError}`);
     }
     // Retry-After passes through, so a router sees a real 429 as it sees an injected one.
     const retryAfter = r.headers.get("retry-after");
@@ -358,6 +366,13 @@ export class Recorder {
     if (!this.closed) fs.writeSync(this.throttleLog, JSON.stringify({ t: this.clock(), real: true, tag, up: slug, status: r.status, headers, body: this.sanitize(text.slice(0, 500)), retryAfterS: asked, pauseS }) + "\n");
   }
 
+  // Counts and logs a request a fault answered, held or dropped, unless close has logged it already.
+  #absorb(entry, more) {
+    if (!this.unwritten.has(entry)) return;
+    this.absorbed[entry.tag] = (this.absorbed[entry.tag] ?? 0) + 1;
+    this.#write(Object.assign(entry, more));
+  }
+
   #write(entry) {
     this.unwritten.delete(entry);
     if (!this.closed) fs.writeSync(this.log, JSON.stringify(entry) + "\n");
@@ -372,7 +387,11 @@ export class Recorder {
     await new Promise((resolve) => setImmediate(resolve));
     await Promise.all(this.servers.map((s) => new Promise((resolve) => { s.closeAllConnections?.(); s.close(resolve); })));
     await settledWithin(Promise.allSettled([...this.handlers]), drainMs);
-    for (const entry of [...this.unwritten]) this.#write({ ...entry, ms: this.clock() - entry.t, cancelled: true, error: "proxy closed" });
+    for (const entry of [...this.unwritten]) {
+      const more = { ms: this.clock() - entry.t, cancelled: true, error: "proxy closed" };
+      if (entry.absorbed) this.#absorb(entry, more);
+      else this.#write({ ...entry, ...more });
+    }
     this.unwritten.clear();
     this.closed = true;
     fs.closeSync(this.log);
