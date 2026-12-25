@@ -562,17 +562,17 @@ Errors name the entry by its position, such as `LASSO_PROVIDERS[2]` or `profile.
 
 With a Chainstack multichain auth token, each chain needs a node attached to the token's endpoint; a chain without one answers `401`.
 
-Each provider covers the chains below with one key. A chain or WebSocket address is listed only when it is shown in the provider's docs, listed there under an address pattern they document, or confirmed by connecting; `lib/lasso/config/provider_table.ex` records the pages and the date they were read. Providers that issue one address per endpoint, such as QuickNode, keep a hand-written entry.
+Each provider covers the chains below with one key. A chain or WebSocket address is listed only when it is shown in the provider's docs or listed there under an address pattern they document; `lib/lasso/config/provider_table.ex` records the pages and the date they were read. Providers that issue one address per endpoint, such as QuickNode, keep a hand-written entry.
 
 | Name | Chains | WebSocket |
 |------|--------|-----------|
-| `alchemy` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, arbitrum-sepolia, optimism, bsc, unichain, world, tempo, robinhood | ethereum, ethereum-sepolia, base, arbitrum, optimism, world |
+| `alchemy` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, arbitrum-sepolia, optimism, bsc, unichain, world, tempo, robinhood | ethereum, ethereum-sepolia, arbitrum, optimism |
 | `infura` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, arbitrum-sepolia, optimism, bsc, unichain, robinhood | all but unichain |
 | `ankr` | ethereum, ethereum-sepolia, base, arbitrum, optimism, bsc, world, robinhood | all |
 | `drpc` | all 12 | all |
 | `tenderly` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, arbitrum-sepolia, optimism, unichain, tempo | all |
 | `blockpi` | ethereum, ethereum-sepolia, base, base-sepolia, optimism, bsc, unichain, robinhood | all |
-| `dwellir` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, optimism, bsc, world, tempo, robinhood | ethereum, ethereum-sepolia, base, base-sepolia, optimism, robinhood, world |
+| `dwellir` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, optimism, bsc, world, tempo, robinhood | ethereum, ethereum-sepolia, base, base-sepolia, optimism, robinhood |
 | `thirdweb` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, arbitrum-sepolia, optimism, bsc, unichain | none |
 | `chainstack` | ethereum, ethereum-sepolia, base, arbitrum, optimism (multichain auth token) | ethereum, base |
 
