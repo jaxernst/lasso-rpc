@@ -248,4 +248,4 @@ chains:
         subscribe_new_heads: false
         capabilities:
           limits:
-            max_block_range: 999
+            max_block_range: 1000

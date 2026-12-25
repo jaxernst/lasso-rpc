@@ -199,15 +199,6 @@ chains:
             history_from: {blocks: {age: 750}, debug: {age: 750}, logs: {age: 2000000}, state: {age: 750}, trace: {age: 750}}
             max_block_range: 50000
 
-      - id: "base_bloxroute"
-        name: "bloXroute Base"
-        priority: 3
-        url: "https://base.rpc.blxrbdn.com"
-        capabilities:
-          limits:
-            history_from: {age: 750}
-            max_block_range: 65536
-
       - id: "base_tenderly"
         name: "Tenderly Base"
         priority: 4
@@ -331,19 +322,6 @@ chains:
           limits:
             max_block_range: 4096
 
-      - id: "robinhood_bloxroute"
-        name: "bloXroute Robinhood"
-        priority: 6
-        url: "https://robinhood.rpc.blxrbdn.com"
-        request_budget:
-          requests_per_second: 5
-          burst: 5
-        capabilities:
-          limits:
-            history_from: {age: 128}
-          # This endpoint does not serve log queries.
-          unsupported_methods: ["eth_getLogs"]
-
       - id: "robinhood_blockmachine"
         name: "BlockMachine Robinhood"
         priority: 7
@@ -398,7 +376,7 @@ chains:
         subscribe_new_heads: false
         capabilities:
           limits:
-            max_block_range: 999
+            max_block_range: 1000
 
       - id: "arbitrum_blast"
         name: "Blast Arbitrum"

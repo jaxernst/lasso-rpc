@@ -492,7 +492,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     end
   end
 
-  # "localhost" is one operator per port; "127.0.0.1" is one operator for every port.
+  # Each "<name>.localhost" host is an operator of its own; "127.0.0.1" is one shared operator.
   # A row at or past a block's last receipt, such as a bridge deposit some chains add to a
   # block's logs, cannot be judged by the block's receipts, so the side with it never loses on it
   # and never wins on it: when it is the only difference, the lane is served as with the check
@@ -1374,7 +1374,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       block = block()
       number = block_number()
       behind = %{fixture(block) | head: number - 1}
-      host = fn name -> if name == "b", do: "localhost", else: "127.0.0.1" end
+      host = same_host(["a", "c"])
 
       add_upstreams(
         chain,
@@ -1595,18 +1595,16 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     for {name, upstreams, host, reason} <- [
           {"on the lane's own operator", [{"b", %{}}], "127.0.0.1", "no_peer"},
           {"with a request budget whose burst would drop below half",
-           [{"b", %{request_budget: %{requests_per_second: 1, burst: 1}}}], "localhost",
-           "no_peer"},
+           [{"b", %{request_budget: %{requests_per_second: 1, burst: 1}}}], nil, "no_peer"},
           {"past its block range limit",
-           [{"b", %{capabilities: %{limits: %{max_block_range: 5}}}}], "localhost",
-           "peer_params"},
+           [{"b", %{capabilities: %{limits: %{max_block_range: 5}}}}], nil, "peer_params"},
           {"without the range's history",
-           [{"b", %{capabilities: %{limits: %{history_from: %{block: @to + 1}}}}}], "localhost",
+           [{"b", %{capabilities: %{limits: %{history_from: %{block: @to + 1}}}}}], nil,
            "no_peer"}
         ] do
       test "#{name}", %{chain: chain} = context do
         peers = for {name, config} <- unquote(Macro.escape(upstreams)), do: {name, rows(), config}
-        add_upstreams(chain, [{"a", rows()} | peers], fn _name -> unquote(host) end)
+        add_upstreams(chain, [{"a", rows()} | peers], &(unquote(host) || "#{&1}.localhost"))
 
         assert %{"result" => result, "lasso_meta" => meta} = meta(chain)
         assert result == rows()
@@ -2114,7 +2112,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
   defp kind_of(%{"code" => -32_005}), do: :s429
   defp kind_of(_reply), do: :other
 
-  defp same_host(names), do: &if(&1 in names, do: "127.0.0.1", else: "localhost")
+  defp same_host(names), do: &if(&1 in names, do: "127.0.0.1", else: "#{&1}.localhost")
 
   # The reply, after checking that the operator event counted the comparison its metadata names.
   defp meta(chain, filter \\ filter()) do

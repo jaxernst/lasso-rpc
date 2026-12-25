@@ -494,7 +494,7 @@ defmodule Lasso.Test.LogUpstreams do
         verify_logs: level
       })
 
-  def add_upstreams(chain, upstreams, host \\ fn _name -> "localhost" end) do
+  def add_upstreams(chain, upstreams, host \\ &"#{&1}.localhost") do
     for {upstream, priority} <- Enum.with_index(upstreams, 1) do
       {name, logs, config} =
         case upstream do

@@ -500,14 +500,9 @@ defmodule Lasso.RPC.RequestRunner do
   # way to an alternate that matches the evidence or holds every log it has, or that was not
   # checked. Once any header in the request has named another block, or the held answer's own
   # header disagreed or did not come, only evidence from another operator than the alternate's
-  # can show it complete. While a dispute about
-  # a block is open, an alternate settles nothing unless it names its own block at every height,
-  # through its rows or its own upstream's header. Naming the original evidence's block everywhere
-  # keeps its first verdict; naming another sends it to the dispute's other side, the evidence of
-  # the instance whose header named the other block, as `LogEvidence.second/2` reads it, where only
-  # a full match that is not its own is served, unverified; a missing header refuses it. A
-  # match on its own evidence that names the original evidence's block everywhere is served
-  # unverified when a third instance's header names each block it supplied. An
+  # can show it complete. An answer whose blocks upstreams disagree about, and whose contents
+  # their receipts prove, is served unverified once another operator backs its blocks, through a
+  # header or, as an alternate, through rows that name each of them; otherwise it is held. An
   # answer with rows past the last receipt is held the same way, and gives way only to an
   # alternate that matches the same blocks, whoever supplied their evidence, since it is bound to
   # their hashes; an alternate with such rows too ends the search, and the original is served.
@@ -521,14 +516,8 @@ defmodule Lasso.RPC.RequestRunner do
     {finding, plan} = LogEvidence.check(plan, walk)
     state = %{state | evidence: plan, walk: %{walk | ctx: %{walk.ctx | log_evidence: finding}}}
 
-    disputed? =
-      match?(
-        %{finding: %{verdict: {:unverified, reason}}} when reason in @disputed,
-        state.held_logs
-      )
-
-    disagreed? = disputed? or match?(%{disagreed: true}, plan)
-    trusted? = finding.basis == :independent or not disagreed?
+    {disagreed?, trusted?} = trust(finding, plan, state.held_logs)
+    backed? = match?(%{backed: true}, plan)
 
     serving = if finding.verdict in @unnamed, do: :matched, else: finding.verdict
 
@@ -539,8 +528,8 @@ defmodule Lasso.RPC.RequestRunner do
       {%{}, _recovery, {:unverified, :disabled}} ->
         {state, %{report | recovery: nil}}
 
-      {%{finding: %{verdict: @contested}}, _, _} ->
-        contested(state, finding, report)
+      {%{}, _, @contested} when backed? ->
+        {state, %{report | recovery: nil}}
 
       {%{}, _, found} when found in @complete and trusted? ->
         replaced(state, report, disagreed?)
@@ -563,8 +552,11 @@ defmodule Lasso.RPC.RequestRunner do
       {nil, nil, :matched} ->
         {state, %{report | recovery: nil}}
 
+      {nil, nil, @contested} when backed? ->
+        {state, %{report | recovery: nil}}
+
       {nil, nil, @contested} ->
-        {:gap, %{state | evidence: LogEvidence.contest(plan)}}
+        {:gap, state}
 
       {nil, nil, {:unverified, reason}} when reason in @held ->
         {:gap, state}
@@ -579,34 +571,14 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp verify_logs(state, report), do: {state, report}
 
-  defp contested(%{evidence: %{named: :other}} = state, finding, report),
-    do: second_side(state, finding, report)
+  # Whether any header disagreed in the request, and whether a complete finding may then replace
+  # the held answer: on another operator's evidence, or whenever nothing disagreed.
+  defp trust(finding, plan, held) do
+    disagreed? =
+      match?(%{finding: %{verdict: {:unverified, reason}}} when reason in @disputed, held) or
+        match?(%{disagreed: true}, plan)
 
-  defp contested(%{evidence: %{named: :same}} = state, %{basis: :independent} = finding, report)
-       when finding.verdict in @complete,
-       do: replaced(state, report, true)
-
-  defp contested(%{evidence: %{named: :same, vouched: true}} = state, finding, report)
-       when finding.verdict == :matched do
-    state = put_in(state.walk.ctx.log_evidence, %{finding | verdict: @contested})
-    {state, %{report | recovery: nil}}
-  end
-
-  defp contested(state, finding, _report), do: refused(state, finding.verdict)
-
-  # An answer that also matched the original evidence, which another instance supplied, is the
-  # same on both blocks, so its own evidence can complete the second side.
-  defp second_side(%{evidence: %{agreed: agreed?}} = state, finding, report) do
-    both? = agreed? and finding.basis == :independent
-
-    case LogEvidence.second(state.evidence, state.walk) do
-      {%{verdict: :matched, basis: basis} = second, plan} when both? or basis == :independent ->
-        state = put_in(state.walk.ctx.log_evidence, %{second | verdict: @contested})
-        {%{state | evidence: plan}, %{report | recovery: nil}}
-
-      {_unmatched, plan} ->
-        refused(%{state | evidence: plan}, finding.verdict)
-    end
+    {disagreed?, finding.basis == :independent or not disagreed?}
   end
 
   # An alternate that replaces an answer whose own header named another block or never came, or

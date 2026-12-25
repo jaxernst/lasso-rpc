@@ -45,7 +45,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
   use GenServer
   require Logger
   alias Lasso.Config.ConfigStore
-  alias Lasso.Core.Support.ErrorNormalizer
+  alias Lasso.Core.Support.{ConfiguredValues, ErrorNormalizer}
 
   alias Lasso.Core.Support.CircuitBreaker.{
     Admission,
@@ -1671,7 +1671,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
             recovery_timer_gen: new_gen,
             transition_generation: state.transition_generation + 1,
             recovery_deadline_ms: current_time + delay_with_jitter,
-            last_open_error: extract_error_info(error)
+            last_open_error: extract_error_info(error, state)
         }
 
         write_ets_state(new_state)
@@ -1709,7 +1709,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
             recovery_timer_gen: new_gen,
             transition_generation: state.transition_generation + 1,
             recovery_deadline_ms: now + delay_with_jitter,
-            last_open_error: extract_error_info(error),
+            last_open_error: extract_error_info(error, state),
             consecutive_open_count: new_consecutive_open_count,
             opened_by_category: error_category
         }
@@ -1868,7 +1868,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
           %{
             error_code: code,
             error_category: category,
-            error_message: truncate_error_message(msg)
+            error_message: truncate_error_message(msg, state)
           }
 
         _ ->
@@ -1945,7 +1945,10 @@ defmodule Lasso.Core.Support.CircuitBreaker do
 
   defp subjects(state), do: [state.instance_id]
 
-  defp truncate_error_message(msg) when is_binary(msg) do
+  # Replaces the configured values before the cut, so a value at the cut cannot survive in part.
+  defp truncate_error_message(msg, state) when is_binary(msg) do
+    msg = ConfiguredValues.mask(msg, configured_values(state))
+
     if String.length(msg) > 100 do
       String.slice(msg, 0, 97) <> "..."
     else
@@ -1953,17 +1956,23 @@ defmodule Lasso.Core.Support.CircuitBreaker do
     end
   end
 
-  defp truncate_error_message(other), do: inspect(other) |> truncate_error_message()
+  defp truncate_error_message(other, state),
+    do:
+      other
+      |> ConfiguredValues.inspect_masked(configured_values(state))
+      |> truncate_error_message(state)
 
-  defp extract_error_info(%JError{code: code, category: category, message: msg}) do
+  defp configured_values(state), do: Enum.flat_map(subjects(state), &Catalog.configured_values/1)
+
+  defp extract_error_info(%JError{code: code, category: category, message: msg}, state) do
     %{
       code: code,
       category: category,
-      message: truncate_error_message(msg)
+      message: truncate_error_message(msg, state)
     }
   end
 
-  defp extract_error_info(_), do: nil
+  defp extract_error_info(_, _state), do: nil
 
   @doc "Names the breaker that judges an instance's transport: its own for HTTP, its socket's for WS."
   @spec owner({String.t(), transport()}) :: {String.t() | nil, transport()}
