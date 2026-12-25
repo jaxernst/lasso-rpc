@@ -108,13 +108,16 @@ defmodule Lasso.RPC.Selection.SiblingLast do
 
   defp url(_channel), do: nil
 
+  # A `%` in the host and port, after any user info, as in an IPv6 zone.
+  @zoned ~r{^[^:/?#]*://(?:[^/?#]*@)?[^/?#]*%}
+
   defp normal_host(url) when is_binary(url) and byte_size(url) <= 2_048 do
     case URI.parse(url) do
-      %URI{host: host, authority: authority} when is_binary(host) and host != "" ->
+      %URI{host: host} when is_binary(host) and host != "" ->
         host = host |> String.downcase() |> String.trim_trailing(".")
 
         cond do
-          authority |> String.split("@") |> List.last() |> String.contains?("%") -> nil
+          Regex.match?(@zoned, url) -> nil
           host == "" or not ascii?(host) -> nil
           true -> host |> String.to_charlist() |> ip_or_name(host)
         end
