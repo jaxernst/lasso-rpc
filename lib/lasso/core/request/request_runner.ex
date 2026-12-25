@@ -23,11 +23,18 @@ defmodule Lasso.RPC.RequestRunner do
 
   # Log evidence verdicts that hold an answer while the request's other candidates are tried. A
   # malformed answer has a row the proof cannot read in blocks it has already proven.
-  @held [:unconfirmed, :sources_disagree, :transaction_hash_mismatch, :malformed_answer]
+  @held [
+    :unconfirmed,
+    :unreached,
+    :sources_disagree,
+    :transaction_hash_mismatch,
+    :malformed_answer
+  ]
 
-  # The held verdicts on which two upstreams disagree, so that only evidence the alternate did
-  # not supply itself can show it complete.
-  @disputed [:sources_disagree, :transaction_hash_mismatch]
+  # The held verdicts on which two upstreams disagree, or whose own header did not come, so that
+  # only evidence from another operator than the alternate's can show it complete. An answer held
+  # because its upstream has not reached the block is not among them.
+  @disputed [:sources_disagree, :transaction_hash_mismatch, :unconfirmed]
 
   # An answer held because upstreams disagree about a block, the one hold with two sides of
   # evidence.
@@ -35,6 +42,10 @@ defmodule Lasso.RPC.RequestRunner do
 
   # Verdicts on an answer that holds every log the evidence has, so a held answer gives way to it.
   @complete [:matched, {:unverified, :beyond_receipts}, {:unverified, :bloom_only}]
+
+  # Matches that are reported unverified because no other operator named a numbered block, or the
+  # answering upstream did not name one its rows leave out, and are served as matches.
+  @unnamed [{:unverified, :own_evidence}, {:unverified, :unnamed}]
 
   # An answer with rows past its block's last receipt, which the receipts can neither prove nor
   # convict.
@@ -70,6 +81,7 @@ defmodule Lasso.RPC.RequestRunner do
       capacity_adapter: ProviderCapacity.configured(),
       fallback: nil,
       recovery: nil,
+      recovery_evidence: nil,
       evidence: nil,
       held_logs: nil,
       bypass?: false
@@ -101,7 +113,8 @@ defmodule Lasso.RPC.RequestRunner do
 
     state = %{
       request(state, %{request | budget: budget})
-      | recovery: {id, :alternate_unavailable}
+      | recovery: {id, :alternate_unavailable},
+        recovery_evidence: ctx.log_evidence
     }
 
     case Shell.recover_missing(routes, state.walk) do
@@ -435,15 +448,11 @@ defmodule Lasso.RPC.RequestRunner do
   # header did not confirm the evidence's block, that names other transaction hashes, or with a
   # row the proof cannot read, is held while the request's other candidates are tried. It gives
   # way to an alternate that matches the evidence or holds every log it has, or that was not
-  # checked. Once any header in the request has named another block, or two upstreams disagree,
-  # only evidence the alternate did not supply itself can show it complete. While a dispute about
-  # a block is open, an alternate settles nothing unless it names its own block at every height,
-  # through its rows or its own upstream's header. Naming the original evidence's block everywhere
-  # keeps its first verdict; naming another sends it to the dispute's other side, the evidence of
-  # the instance whose header named the other block, as `LogEvidence.second/2` reads it, where only
-  # a full match that is not its own is served, unverified; a missing header refuses it. A
-  # match on its own evidence that names the original evidence's block everywhere is served
-  # unverified when a third instance's header names each block it supplied. An
+  # checked. Once any header in the request has named another block, or the held answer's own
+  # header disagreed or did not come, only evidence from another operator than the alternate's
+  # can show it complete. An answer whose blocks upstreams disagree about, and whose contents
+  # their receipts prove, is served unverified once another operator backs its blocks, through a
+  # header or, as an alternate, through rows that name each of them; otherwise it is held. An
   # answer with rows past the last receipt is held the same way, and gives way only to an
   # alternate that matches the same blocks, whoever supplied their evidence, since it is bound to
   # their hashes; an alternate with such rows too ends the search, and the original is served.
@@ -457,79 +466,103 @@ defmodule Lasso.RPC.RequestRunner do
     {finding, plan} = LogEvidence.check(plan, walk)
     state = %{state | evidence: plan, walk: %{walk | ctx: %{walk.ctx | log_evidence: finding}}}
 
-    disputed? =
-      match?(
-        %{finding: %{verdict: {:unverified, reason}}} when reason in @disputed,
-        state.held_logs
-      )
+    {disagreed?, trusted?} = trust(finding, plan, state.held_logs)
+    backed? = match?(%{backed: true}, plan)
 
-    disagreed? = disputed? or match?(%{disagreed: true}, plan)
-    trusted? = finding.basis == :independent or not disagreed?
+    serving = if finding.verdict in @unnamed, do: :matched, else: finding.verdict
 
-    case {state.held_logs, state.recovery, finding.verdict} do
-      {%{finding: %{verdict: @beyond} = held}, _, _} -> past(held, finding, state, report)
-      {%{}, _recovery, {:unverified, :disabled}} -> {state, %{report | recovery: nil}}
-      {%{finding: %{verdict: @contested}}, _, _} -> contested(state, finding, report)
-      {%{}, _, found} when found in @complete and trusted? -> {state, %{report | recovery: nil}}
-      {%{}, _recovery, verdict} -> refused(state, verdict)
-      {nil, {_, _}, {:contradicted, _reason}} -> {:unproven, state}
-      {nil, {_, _}, {:unverified, reason}} when reason in @held -> {:unproven, state}
-      {nil, {_, _}, _verdict} -> {state, report}
-      {nil, nil, {:contradicted, reason}} -> {:contradicted, reason, state}
-      {nil, nil, :matched} -> {state, %{report | recovery: nil}}
-      {nil, nil, @contested} -> {:gap, %{state | evidence: LogEvidence.contest(plan)}}
-      {nil, nil, {:unverified, reason}} when reason in @held -> {:gap, state}
-      {nil, nil, @beyond} -> {:gap, state}
-      {nil, nil, _unverified} -> {state, report}
+    case {state.held_logs, state.recovery, serving} do
+      {%{finding: %{verdict: @beyond} = held}, _, _} ->
+        past(held, serving, finding, state, report)
+
+      {%{}, _recovery, {:unverified, :disabled}} ->
+        {state, %{report | recovery: nil}}
+
+      {%{}, _, @contested} when backed? ->
+        {state, %{report | recovery: nil}}
+
+      {%{}, _, found} when found in @complete and trusted? ->
+        replaced(state, report, disagreed?)
+
+      {%{}, _recovery, verdict} ->
+        refused(state, verdict)
+
+      {nil, {_, _}, {:contradicted, _reason}} ->
+        {:unproven, state}
+
+      {nil, {_, _}, {:unverified, reason}} when reason in @held ->
+        {:unproven, state}
+
+      {nil, {_, _}, _verdict} ->
+        {state, report}
+
+      {nil, nil, {:contradicted, reason}} ->
+        {:contradicted, reason, state}
+
+      {nil, nil, :matched} ->
+        {state, %{report | recovery: nil}}
+
+      {nil, nil, @contested} when backed? ->
+        {state, %{report | recovery: nil}}
+
+      {nil, nil, @contested} ->
+        {:gap, state}
+
+      {nil, nil, {:unverified, reason}} when reason in @held ->
+        {:gap, state}
+
+      {nil, nil, @beyond} ->
+        {:gap, state}
+
+      {nil, nil, _unverified} ->
+        {state, report}
     end
   end
 
   defp verify_logs(state, report), do: {state, report}
 
-  defp contested(%{evidence: %{named: :other}} = state, finding, report),
-    do: second_side(state, finding, report)
+  # Whether any header disagreed in the request, and whether a complete finding may then replace
+  # the held answer: on another operator's evidence, or whenever nothing disagreed.
+  defp trust(finding, plan, held) do
+    disagreed? =
+      match?(%{finding: %{verdict: {:unverified, reason}}} when reason in @disputed, held) or
+        match?(%{disagreed: true}, plan)
 
-  defp contested(%{evidence: %{named: :same}} = state, %{basis: :independent} = finding, report)
-       when finding.verdict in @complete,
-       do: {state, %{report | recovery: nil}}
-
-  defp contested(%{evidence: %{named: :same, vouched: true}} = state, finding, report)
-       when finding.verdict == :matched do
-    state = put_in(state.walk.ctx.log_evidence, %{finding | verdict: @contested})
-    {state, %{report | recovery: nil}}
+    {disagreed?, finding.basis == :independent or not disagreed?}
   end
 
-  defp contested(state, finding, _report), do: refused(state, finding.verdict)
+  # An alternate that replaces an answer whose own header named another block or never came, or
+  # that is served while any header in the request named another block, settles nothing about
+  # which block is on the chain, so it is served unverified.
+  defp replaced(
+         %{walk: %{ctx: %{log_evidence: %{verdict: :matched} = finding}}} = state,
+         report,
+         true
+       ),
+       do:
+         {put_in(state.walk.ctx.log_evidence, %{finding | verdict: @contested}),
+          %{report | recovery: nil}}
 
-  # An answer that also matched the original evidence, which another instance supplied, is the
-  # same on both blocks, so its own evidence can complete the second side.
-  defp second_side(%{evidence: %{agreed: agreed?}} = state, finding, report) do
-    both? = agreed? and finding.basis == :independent
-
-    case LogEvidence.second(state.evidence, state.walk) do
-      {%{verdict: :matched, basis: basis} = second, plan} when both? or basis == :independent ->
-        state = put_in(state.walk.ctx.log_evidence, %{second | verdict: @contested})
-        {%{state | evidence: plan}, %{report | recovery: nil}}
-
-      {_unmatched, plan} ->
-        refused(%{state | evidence: plan}, finding.verdict)
-    end
-  end
+  defp replaced(state, report, _disagreed?), do: {state, %{report | recovery: nil}}
 
   defp refused(state, :matched), do: {:contradicted, :sources_disagree, state}
   defp refused(state, {_tag, reason}), do: {:contradicted, reason, state}
 
-  defp past(%{blocks: blocks}, %{verdict: :matched, blocks: blocks}, state, report),
-    do: {state, %{report | recovery: nil}}
+  # A match on the held answer's blocks lacks its rows past their last receipt, which may be logs
+  # the chain keeps outside its receipts, so it is served unverified.
+  defp past(%{blocks: blocks}, :matched, %{blocks: blocks} = finding, state, report) do
+    state = put_in(state.walk.ctx.log_evidence, %{finding | verdict: @beyond})
+    {state, %{report | recovery: nil}}
+  end
 
   # No candidate is left, so the walk ends and the held original is served.
-  defp past(_held, %{verdict: @beyond}, state, _report),
+  defp past(_held, @beyond, _finding, state, _report),
     do: {:contradicted, :beyond_receipts, put_in(state.walk.rest, [])}
 
-  defp past(_held, %{verdict: :matched}, state, _report),
+  defp past(_held, :matched, _finding, state, _report),
     do: {:contradicted, :sources_disagree, state}
 
-  defp past(_held, %{verdict: {_tag, reason}}, state, _report), do: {:contradicted, reason, state}
+  defp past(_held, {_tag, reason}, _finding, state, _report), do: {:contradicted, reason, state}
 
   # The original answer stays unreleased, with its finding, until an alternate replaces it or
   # the request ends and serves it.
@@ -832,8 +865,9 @@ defmodule Lasso.RPC.RequestRunner do
     Shell.finish(:alternate_replaced, %{walk | attempt: Map.fetch!(attempts, id)})
   end
 
-  defp finish({:attempt, _}, _, %{recovery: {_, decision}, walk: walk}),
-    do: restore(decision, walk)
+  # The original is served with its own log evidence finding, not an alternate's.
+  defp finish({:attempt, _}, _, %{recovery: {_, decision}, walk: walk} = state),
+    do: restore(decision, put_in(walk.ctx.log_evidence, state.recovery_evidence))
 
   defp finish({:stopped, :caller_gone}, _, %{recovery: {_, _}, walk: walk}),
     do: restore(:caller_gone, walk)

@@ -42,18 +42,14 @@ defmodule Lasso.Config.FileSchemaTest do
     end
   end
 
-  test "verify_logs is off unless set, and any other level is refused by name", ctx do
+  test "verify_logs is off unless set, and an unknown level is refused by name", ctx do
     write_profile(ctx, body())
     assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
     assert spec.chains["local"].verify_logs == "off"
 
     write_profile(ctx, body("url: https://rpc.example.com", "verify_logs: full"))
-
-    assert {:error, {:invalid_profile_config, path, reason}} =
-             FileBackend.load(ctx.backend, "public")
-
-    assert path =~ "verify_logs"
-    assert reason =~ "isn't available in this release"
+    assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
+    assert spec.chains["local"].verify_logs == "full"
 
     for value <- ["true", "FULL", "partial"] do
       write_profile(ctx, body("url: https://rpc.example.com", "verify_logs: #{value}"))
@@ -64,10 +60,8 @@ defmodule Lasso.Config.FileSchemaTest do
       assert path =~ "verify_logs"
     end
 
-    for value <- ["yes", "full"] do
-      published = put_in(spec.chains["local"].verify_logs, value)
-      assert {:error, :invalid_verify_logs} = Lasso.Fleet.validate_profile_spec(published, false)
-    end
+    published = put_in(spec.chains["local"].verify_logs, "yes")
+    assert {:error, :invalid_verify_logs} = Lasso.Fleet.validate_profile_spec(published, false)
   end
 
   test "shipped profiles pass strict validation", _ctx do
