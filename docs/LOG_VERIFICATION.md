@@ -16,10 +16,18 @@ With `verify_logs: full`, Lasso checks a client `eth_getLogs` answer for one blo
 - **By block hash.** The caller named the block. The answer is verified when it matches that block's evidence from any one provider, the answering one included. The hash removes the need for a second key; `evidence_basis` still says whose evidence it was, `same_source` or `independent`.
 - **By block number.** Lasso has to learn which block is at that height. The answer is verified when, at every height, it matches evidence credited to an operator key other than the answering provider's, and the answering provider names that same block. Evidence only under the answering provider's key leaves the answer unverified, even when a header under another key agrees.
 - **Never verified:** a pinned request or a chain with one provider, by number; an answer served after providers named different blocks at one height; an answer whose own provider did not name its block in time.
-- **Blocks named differently.** No provider's header proves logs wrong; only receipts do. When an answer names another block than its evidence, that block's receipts are read by hash and judge it. A match is served unverified once a provider of another operator names that block too, by its header or its rows; until then no answer naming another block replaces it, however many providers name that one, and without such a provider the request ends in the retryable dispute error.
+- **Blocks named differently.** Only receipts prove logs wrong; a header never does. When an answer names a different block than its evidence, Lasso reads that block's receipts by hash and checks the answer against them. If it matches, it's served, unverified, once a provider of another operator names the same block, by its header or its rows. If none does, the request ends in the retryable dispute error. An answer naming another block never replaces it, however many providers name that one.
 - The reply carries the finding for the answer actually served. Restoring the original also restores its finding.
 
 `verified` means the logs match the block's receipts and two providers run by different operators, as far as their addresses show, named that block, or the caller named it by hash. It doesn't mean every provider was asked, or that the block is final.
+
+## When providers disagree
+
+- **Only receipts refuse rows.** Rows naming a block are refused when that block's receipts, read by hash, contradict them. A null header or null receipts, a header for another block, an error, a late read or no route to ask leave the rows unproven: reading at most two providers can't show that a block doesn't exist, and a null may only mean the provider is on another branch.
+- **Every requested height counts.** In a range of two blocks, the receipts in hand at one height judge the rows there even when the other height's evidence is missing, so a contradiction at either height refuses the answer; only then does missing evidence leave it unverified. This holds for every check, not only during a dispute. A height where the answer has no rows refuses it only once its own provider's header names that block.
+- **Backing by header.** For each disputed height, Lasso can seek a matching header by number from an eligible operator outside the answering and conflicting sources. Different heights can use different witnesses. A provider whose reads failed in the last ten seconds isn't asked.
+- **Backing by another answer.** If the answer is held, a later logs answer from a known operator different from the held answer's can back it by naming every disputed hash, through its rows or, at a height where it has none, its own header, unless the receipts in hand contradict it. Lasso serves that alternate unverified. While the check remains enabled, an answer naming another block never replaces the held one, however many providers name that block.
+- **Outcome.** When another inferred operator backs every disputed hash, Lasso serves the answer unverified if receipts are unavailable, provided no available receipts contradict its rows at any requested height. A receipt contradiction rules that answer out. If a disputed hash remains unbacked when the dispute ends, the request ends in the retryable dispute error.
 
 ## Operator keys
 
@@ -61,7 +69,7 @@ Changing only the port cannot create a second operator key. Two nodes on one mac
 
 ## Costs of turning it on
 
-- One provider on a wrong block can turn a request into the retryable dispute error. When it answers first, that holds however many others agree; on a chain with two operator keys, it also holds when it answers second.
+- One provider on a wrong block can turn a request into the retryable dispute error, even when every other provider agrees. That happens when it answers first and, on a chain with two operator keys, also when it answers second.
 - A provider whose header read errs or runs late adds up to the 500 ms wait to one empty answer. For the next ten seconds it isn't asked to name its blocks, so its empty answers are served unverified, without that wait. That's the same ten-second record that already puts the provider last for evidence fetches and skips it for cross-checks. A provider late on one read in 50 still has about 96% of its empty answers verified at one empty answer every ten seconds, 82% at one a second and 35% at ten a second. One that is always late costs the wait every ten seconds, to each empty answer that arrives while its marking read is out.
 - An answer naming another block than its evidence costs one more read of that block by hash, within the same 500 ms.
 - Evidence reads count against provider plans, and never go to a provider with a `request_budget`.
