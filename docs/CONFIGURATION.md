@@ -541,6 +541,8 @@ chains:
         priority: 0
 ```
 
+In a one-line YAML list, quote entries that use `${...}`, since YAML reads an unquoted `{` there as the start of a mapping: `providers: ["alchemy://${ALCHEMY_API_KEY}"]`.
+
 The line becomes ordinary provider entries when the profile loads, and again on every reload:
 
 - Each entry adds a provider named after it, such as `alchemy`, on each chain. Priority follows the order of the list, from 1 on each chain, and `public` adds the free providers in their shipped order. The priority strategy uses it (see [Priority routing](ROUTING.md#priority)); other strategies choose as they do for any provider.
