@@ -249,8 +249,8 @@ export class FaultInjector {
     if (at.unattributed) return (at.shared && this.sharedStall(at.shared, slug)) || { unattributed: at.unattributed };
     const faults = this.cells.get(`${at.round}|${at.seq}|${slug}`);
     if (!faults) return { at };
-    // Delay jitter is drawn per read and per candidate, so a retry of one read never shifts the hold
-    // another read meets.
+    // Delay jitter is drawn per read and upstream, from the candidate's count of dispatches for that
+    // read on that upstream, so a retry of one read never shifts the hold another read meets.
     const reads = items.map((i) => i.key).join(",");
     const okey = `${tag}|${slug}|${reads}`;
     const ordinal = this.ordinals.get(okey) ?? 0;

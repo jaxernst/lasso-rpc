@@ -3,8 +3,8 @@
 //
 // A candidate's config string is part of the published record: the page shows injected runs of two
 // Lasso versions side by side, never as a paired comparison, and only when every control's version
-// and config string are identical. Its format
-// is fixed: for lasso, erpc and viem, "<file> sha256:<hex>" for each frozen file in the order of
+// and config string are identical.
+// Its format is fixed: for lasso, erpc and viem, "<file> sha256:<hex>" for each frozen file in the order of
 // CONFIG_FILES, joined by ", "; for a direct client, "client posts straight to <url>", or
 // "local mock upstream". The same settings give the same string on every machine, run directory,
 // port and runner revision; only a change to a setting changes it.

@@ -5,7 +5,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { APPS, materialize, requestKey } from "./apps.mjs";
 import { FaultInjector, HEAD_POLL, answerHead, expandSchedule, headOutcome, isHeadRead, parseSpec, roundPlan, sha256, stallMethod } from "./faults.mjs";
 import { Recorder, forwarded } from "./proxy.mjs";
@@ -844,7 +844,7 @@ test("both daily runs and their guards are off limits, every day", () => {
 
 test("the guard never stops a daily run, and stops a real-provider injected run, in either window", () => {
   const at = (iso) => Date.parse(`2026-12-21T${iso}Z`);
-  // The options live.mjs parses. Both daily runs pass no --mode: the laptop through daily.mjs, the
+  // The options live.mjs parses. Both daily runs pass no --mode: the laptop's own daily job, and the
   // workflow through daily/run.sh with --chain ethereum.
   const daily = { chain: "ethereum", pilot: false, mock: false, mode: "live" };
   const injected = { ...daily, mode: "injected" };
@@ -864,6 +864,26 @@ test("the guard never stops a daily run, and stops a real-provider injected run,
   for (const t of ["02:50:00", "07:00:00"]) assert.equal(dailyGuardStops(daily, at(t)), false);
   // Outside both windows an injected run is free to send.
   for (const t of ["01:49:59.999", "02:56:00", "03:05:00", "05:06:59.999", "07:07:00"]) assert.equal(dailyGuardStops(injected, at(t)), false, t);
+});
+
+test("live.mjs reads the guard at start: inside a daily slot a real-provider injected run sends nothing, and a mock one runs", () => {
+  // The child's clock reads 02:20 UTC, inside the laptop daily run's slot, and runs on from there.
+  const dir = scratch();
+  const clock = path.join(dir, "clock.mjs");
+  fs.writeFileSync(clock, 'const shift = Date.parse("2026-12-21T02:20:00Z") - Date.now(); const now = Date.now; Date.now = () => now() + shift;\n');
+  const env = { NODE_OPTIONS: `--import=${pathToFileURL(clock).href}` };
+  const spec = writeSpec({ ...SPEC, phases: [{ name: "control", rounds: 1 }, { name: "fault", rounds: 1, faults: [{ kind: "delay", ms: 1, actions: [0, 1] }] }] });
+  // --expect-plan cannot match, so a regression that let this run past the guard stops at exit 2
+  // after freezing, still before anything is sent.
+  const out = path.join(dir, "real");
+  const real = run(["--mode", "injected", "--faults", spec, "--faulted", "publicnode", "--expect-plan", "0".repeat(64), "--out", out], env);
+  assert.equal(real.status, 3, real.stderr);
+  assert.match(real.stderr, /inside a daily run's guarded slot \(01:50 to 02:56 UTC .*\), so nothing was sent/);
+  assert.equal(fs.existsSync(out), false);
+  const mockOut = path.join(dir, "mock");
+  const mock = run(["--mode", "injected", "--faults", spec, "--faulted", "mock1", "--mock", "--gap-ms", "20", "--out", mockOut], env);
+  assert.equal(mock.status, 0, mock.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(mockOut, "summary.json"), "utf8")).scope, "injected-mock");
 });
 
 const SUMMARY = () => ({
