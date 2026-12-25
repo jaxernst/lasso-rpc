@@ -2,7 +2,7 @@ defmodule Lasso.Providers.ObservationPolicy do
   @moduledoc "Resolves file-profile observation demand before coalescing physical provider work."
 
   alias Lasso.Config.{ChainConfig, ConfigStore, ObservationConfig}
-  alias Lasso.Providers.Catalog
+  alias Lasso.Providers.{Catalog, ChainSleep}
 
   @type policy :: %{
           background_observations: boolean(),
@@ -41,7 +41,7 @@ defmodule Lasso.Providers.ObservationPolicy do
 
     chain.providers
     |> Enum.filter(&(&1.id in provider_ids))
-    |> Enum.map(&ObservationConfig.resolve(chain, &1))
+    |> Enum.map(&(chain |> ObservationConfig.resolve(&1) |> ChainSleep.gate(profile, chain)))
   end
 
   @spec effective(String.t(), pos_integer(), boolean()) :: map()

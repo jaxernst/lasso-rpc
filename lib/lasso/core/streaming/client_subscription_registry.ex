@@ -122,6 +122,15 @@ defmodule Lasso.Core.Streaming.ClientSubscriptionRegistry do
     )
   end
 
+  @doc "The number of client subscriptions open on the chain; 0 when none was ever opened."
+  @spec count(String.t(), pos_integer()) :: non_neg_integer()
+  def count(profile, chain_id) when is_binary(profile) and is_integer(chain_id) do
+    case GenServer.whereis(via(profile, chain_id)) do
+      nil -> 0
+      pid -> GenServer.call(pid, :count)
+    end
+  end
+
   @spec list_by_key(String.t(), pos_integer(), key) :: [String.t()]
   def list_by_key(profile, chain_id, key)
       when is_binary(profile) and is_integer(chain_id) and chain_id > 0 do
@@ -210,6 +219,9 @@ defmodule Lasso.Core.Streaming.ClientSubscriptionRegistry do
         {:reply, {:error, reason}, state}
     end
   end
+
+  @impl true
+  def handle_call(:count, _from, state), do: {:reply, map_size(state.by_id), state}
 
   @impl true
   def handle_call({:list_by_key, key}, _from, state) do
@@ -386,6 +398,8 @@ defmodule Lasso.Core.Streaming.ClientSubscriptionRegistry do
   end
 
   defp add_client_to_state(state, subscription_id, client_pid, key, bounded_delivery? \\ false) do
+    Lasso.Providers.ChainSleep.touch(state.profile, state.chain_id)
+
     client_monitors =
       Map.put_new_lazy(state.client_monitors, client_pid, fn -> Process.monitor(client_pid) end)
 

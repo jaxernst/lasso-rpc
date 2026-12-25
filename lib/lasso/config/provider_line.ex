@@ -40,6 +40,31 @@ defmodule Lasso.Config.ProviderLine do
   def expand(body, _slug), do: body
 
   @doc """
+  The chains whose providers all come from the line, which sleep until a client needs
+  them: every chain `LASSO_PROVIDERS` sets up, and a profile's chains that list no
+  providers of their own.
+  """
+  @spec sleeping_chains(term(), String.t() | nil) :: [String.t()]
+  def sleeping_chains(body, slug) when is_map(body) do
+    case line(body, slug) do
+      nil ->
+        []
+
+      {path, _items, own} ->
+        chains = expand(body, slug)["chains"]
+
+        for {name, _chain} <- chains,
+            path == @env or own_providers(Map.get(own, name)) == [],
+            do: name
+    end
+  end
+
+  def sleeping_chains(_body, _slug), do: []
+
+  defp own_providers(%{"providers" => providers}) when is_list(providers), do: providers
+  defp own_providers(_chain), do: []
+
+  @doc """
   With `LASSO_PROVIDERS` set, a warning naming the providers the public profile file lists
   that the line leaves out and the shipped public profile doesn't have, such as the
   operator's own node. Ids only; nil when there are none.

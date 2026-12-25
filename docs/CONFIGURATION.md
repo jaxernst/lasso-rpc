@@ -550,6 +550,10 @@ The line becomes ordinary provider entries when the profile loads, and again on 
 
 The address with the key reaches the HTTP client, so a handler attached to Finch's own telemetry sees full addresses, as it does for hand-written providers.
 
+### Sleeping chains
+
+A chain whose providers all come from the line sleeps until a client needs it: every chain `LASSO_PROVIDERS` sets up, and a profile's chains that list no providers of their own. A chain written in a profile with its own providers never sleeps. Asleep, the chain gets no block checks, chain identity checks or `newHeads`, so one key on many chains spends its plan only where it's used. Readiness stays ready and the dashboard shows the chain as asleep. The first request or subscription wakes it: the request is routed at once, and the checks start alongside it. The dashboard, metrics, readiness checks, `check-config` and `eth_chainId`, which Lasso answers itself, don't wake it. A chain goes back to sleep 30 minutes after its last request ended, with no request running and no client subscription open. Heights seen before a sleep are forgotten, so none counts as fresh after it wakes; a provider's rest and a used-up allowance are kept. For the first moments after a chain wakes, Lasso can't tell which provider is behind.
+
 Errors name the entry by its position, such as `LASSO_PROVIDERS[2]` or `profile.keyed.providers[1].only[2]`, and never print its text: an unknown provider (with the known names), an empty key, a key under 16 characters, a chain the provider doesn't serve, a provider listed twice, or an unresolved `${VAR}`. A key is percent-encoded into the address, so `/`, `+` and other reserved characters are safe.
 
 Each provider covers the chains below with one key. A chain or WebSocket address is listed only when the provider's own docs show it, or list the chain under an address pattern they document; `lib/lasso/config/provider_table.ex` records the pages and the date they were read. Providers that issue one address per endpoint, such as QuickNode, keep a hand-written entry.

@@ -1,0 +1,319 @@
+defmodule Lasso.ChainSleepIntegrationTest do
+  @moduledoc """
+  Runs Lasso on a profile directory with `LASSO_PROVIDERS` naming mock providers, and
+  checks through HTTP and telemetry when a chain set up by the line sleeps, what wakes it,
+  and what it keeps and forgets across a sleep.
+  """
+  use ExUnit.Case, async: false
+
+  alias Lasso.Config.Backend.File, as: FileBackend
+  alias Lasso.Config.ConfigStore
+  alias Lasso.Operator.Commands
+  alias Lasso.Providers.ChainSleep
+
+  @moduletag :integration
+  @moduletag :tmp_dir
+  @moduletag timeout: 60_000
+
+  @sleep_after_ms 400
+  @balance ["0x0000000000000000000000000000000000000001", "latest"]
+
+  # Reports every call to the test and answers as `:persistent_term` says for its name.
+  defmodule Upstream do
+    import Plug.Conn
+
+    def init(opts), do: opts
+
+    def call(conn, opts) do
+      {:ok, body, conn} = read_body(conn)
+      request = Jason.decode!(body)
+      method = request["method"]
+      send(opts[:test_pid], {:hit, opts[:name], method})
+      state = :persistent_term.get({__MODULE__, opts[:name]}, %{})
+      Process.sleep(get_in(state, [:delay, method]) || 0)
+
+      case {method, state[:refuse]} do
+        {"eth_chainId", _} ->
+          reply(conn, 200, request, %{result: "0x2105"})
+
+        {"eth_blockNumber", _} ->
+          reply(conn, 200, request, %{result: hex(state[:height] || 100)})
+
+        {_, true} ->
+          error = %{code: -32_000, message: "monthly capacity limit exceeded, upgrade your plan"}
+          reply(conn, 429, request, %{error: error})
+
+        _ ->
+          reply(conn, 200, request, %{result: "0x1"})
+      end
+    end
+
+    defp hex(n), do: "0x" <> Integer.to_string(n, 16)
+
+    defp reply(conn, status, request, body) do
+      conn
+      |> put_resp_content_type("application/json")
+      |> send_resp(status, Jason.encode!(Map.merge(%{jsonrpc: "2.0", id: request["id"]}, body)))
+    end
+  end
+
+  setup %{tmp_dir: dir} do
+    ports =
+      for name <- [:alpha, :beta, :typed], into: %{} do
+        ref = {__MODULE__, name}
+        {:ok, _} = Plug.Cowboy.http(Upstream, [name: name, test_pid: self()], ref: ref, port: 0)
+        {name, :ranch.get_port(ref)}
+      end
+
+    rows =
+      for name <- [:alpha, :beta] do
+        id = Atom.to_string(name)
+
+        %{
+          id: id,
+          name: String.capitalize(id),
+          docs: ["https://example.invalid/#{id}"],
+          read_on: ~D[2026-12-25],
+          http: "http://127.0.0.1:#{ports[name]}/{network}/{key}",
+          ws: nil,
+          ws_chains: [],
+          chains: %{"base" => "base"}
+        }
+      end
+
+    original_store = :sys.get_state(ConfigStore)
+
+    saved =
+      for key <- [:provider_table, :http_client], do: {key, Application.get_env(:lasso, key)}
+
+    ChainSleep.put_sleep_after(@sleep_after_ms)
+    :ets.delete_all_objects(ChainSleep)
+
+    on_exit(fn ->
+      System.delete_env("LASSO_PROVIDERS")
+      :persistent_term.erase({ChainSleep, :sleep_after_ms})
+      :ets.delete_all_objects(ChainSleep)
+
+      for {key, value} <- saved,
+          do:
+            if(value,
+              do: Application.put_env(:lasso, key, value),
+              else: Application.delete_env(:lasso, key)
+            )
+
+      TestHelper.restore_config_store_backend(original_store)
+      ConfigStore.reload()
+      TestHelper.restore_config_store_backend(original_store)
+
+      for name <- [:alpha, :beta, :typed] do
+        Plug.Cowboy.shutdown({__MODULE__, name})
+        :persistent_term.erase({Upstream, name})
+      end
+    end)
+
+    Application.put_env(:lasso, :provider_table, rows)
+    Application.put_env(:lasso, :http_client, Lasso.RPC.Transport.HTTP.Client.Finch)
+    {:ok, backend} = FileBackend.init(profiles_dir: dir, legacy_config_path: dir <> "/absent")
+
+    :sys.replace_state(ConfigStore, fn state ->
+      %{state | backend_module: FileBackend, backend_state: backend}
+    end)
+
+    test_pid = self()
+    handler = {__MODULE__, make_ref()}
+
+    :telemetry.attach_many(
+      handler,
+      [[:lasso, :chain, :woke], [:lasso, :chain, :slept]],
+      fn [:lasso, :chain, event], _, %{chain_id: 8453}, _ -> send(test_pid, {:chain, event}) end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+    %{dir: dir, ports: ports}
+  end
+
+  test "asleep, a chain gets no checks, and the dashboard, metrics, readiness, check-config and eth_chainId don't wake it",
+       %{dir: dir} do
+    start!(dir, "alpha://#{key(:alpha)}")
+    assert_quiet(:alpha, 1_000)
+
+    for path <- ["/dashboard", "/dashboard/public", "/metrics", "/api/metrics/base", "/api/ready"],
+        do: assert(get(path).status in [200, 302])
+
+    ready = get("/api/ready?chain=base")
+    assert ready.status == 200, ready.body
+    assert {:ok, 1} = Commands.check_config(dir)
+    assert %{"result" => "0x2105"} = rpc("/rpc/base", "eth_chainId", [])
+
+    assert_quiet(:alpha, 1_000)
+    refute_received {:chain, :woke}
+  end
+
+  test "100 requests at once wake the chain once, and the checks start with them", %{dir: dir} do
+    start!(dir, "alpha://#{key(:alpha)}")
+    assert_quiet(:alpha, 300)
+
+    replies =
+      1..100
+      |> Task.async_stream(fn _ -> rpc("/rpc/base", "eth_getBalance", @balance) end,
+        max_concurrency: 100,
+        timeout: 10_000
+      )
+      |> Enum.map(fn {:ok, reply} -> reply end)
+
+    assert Enum.all?(replies, &match?(%{"result" => "0x1"}, &1))
+    assert_receive {:chain, :woke}
+    refute_receive {:chain, :woke}, 200
+    assert_receive {:hit, :alpha, "eth_blockNumber"}, 5_000
+  end
+
+  test "a long request keeps the chain awake; then it sleeps and the checks stop", %{dir: dir} do
+    start!(dir, "alpha://#{key(:alpha)}")
+    :persistent_term.put({Upstream, :alpha}, %{delay: %{"eth_getBalance" => 3 * @sleep_after_ms}})
+
+    long = Task.async(fn -> rpc("/rpc/base", "eth_getBalance", @balance) end)
+    assert_receive {:chain, :woke}, 1_000
+    refute_receive {:chain, :slept}, 2 * @sleep_after_ms
+    assert %{"result" => "0x1"} = Task.await(long)
+
+    assert_receive {:chain, :slept}, 4 * @sleep_after_ms
+    flush()
+    assert_quiet(:alpha, 1_000)
+  end
+
+  test "a height from before the sleep is forgotten and never reused", %{dir: dir} do
+    start!(dir, "alpha://#{key(:alpha)}, beta://#{key(:beta)}")
+    :persistent_term.put({Upstream, :alpha}, %{height: 1_000})
+    :persistent_term.put({Upstream, :beta}, %{height: 900})
+
+    assert poll_until(fn -> newest() == {:ok, 1_000} end)
+    assert_receive {:chain, :slept}, 4 * @sleep_after_ms
+    assert newest() == {:error, :no_data}
+    assert heights() == [nil, nil]
+
+    # Awake again, both answer a new height, slowly: until a fresh check lands, nothing
+    # from before the sleep may stand in for it.
+    for name <- [:alpha, :beta],
+        do:
+          :persistent_term.put({Upstream, name}, %{
+            height: 2_000,
+            delay: %{"eth_blockNumber" => 800}
+          })
+
+    assert %{"result" => "0x1"} = rpc("/rpc/base", "eth_getBalance", @balance)
+    assert newest() == {:error, :no_data}
+    assert heights() == [nil, nil]
+    assert poll_until(fn -> newest() == {:ok, 2_000} end)
+  end
+
+  test "a provider's rest and a used-up plan survive the sleep", %{dir: dir} do
+    start!(dir, "alpha://#{key(:alpha)}, beta://#{key(:beta)}")
+    :persistent_term.put({Upstream, :alpha}, %{refuse: true})
+
+    assert %{"result" => "0x1"} = rpc("/rpc/priority/base", "eth_getBalance", @balance)
+    assert_received {:hit, :alpha, "eth_getBalance"}
+    assert_received {:hit, :beta, "eth_getBalance"}
+
+    assert_receive {:chain, :slept}, 4 * @sleep_after_ms
+    flush()
+
+    assert %{"result" => "0x1"} = rpc("/rpc/priority/base", "eth_getBalance", @balance)
+    assert_received {:chain, :woke}
+    refute_received {:hit, :alpha, "eth_getBalance"}
+    assert_received {:hit, :beta, "eth_getBalance"}
+  end
+
+  test "a chain written in a profile is checked without requests and never sleeps", %{
+    dir: dir,
+    ports: ports
+  } do
+    File.write!(Path.join(dir, "public.yml"), """
+    ---
+    name: Public
+    slug: public
+    ---
+    chains:
+      base:
+        chain_id: 8453
+        providers:
+          - id: typed
+            url: http://127.0.0.1:#{ports.typed}/typed
+        monitoring:
+          probe_interval_ms: 1000
+    """)
+
+    assert :ok = ConfigStore.reload()
+    assert_receive {:hit, :typed, "eth_blockNumber"}, 5_000
+    Process.sleep(3 * @sleep_after_ms)
+    flush()
+    assert_receive {:hit, :typed, "eth_blockNumber"}, 5_000
+    refute_received {:chain, _}
+  end
+
+  defp start!(dir, line) do
+    File.write!(
+      Path.join(dir, "public.yml"),
+      "---\nname: Public\nslug: public\n---\nchains: {}\n"
+    )
+
+    System.put_env("LASSO_PROVIDERS", line)
+    assert :ok = ConfigStore.reload()
+    flush()
+  end
+
+  defp key(name), do: "planted#{name}KEY0123456789abcdef"
+
+  # Keeps requests coming, so the chain stays awake, until `done?` holds.
+  defp poll_until(done?) do
+    Enum.find_value(1..150, fn _ ->
+      rpc("/rpc/base", "eth_getBalance", @balance)
+      if done?.(), do: true, else: Process.sleep(100) && nil
+    end)
+  end
+
+  # The chain's newest block, and each provider's last height.
+  defp newest, do: Lasso.BlockSync.Registry.get_consensus_height(8453)
+
+  defp heights do
+    for id <- ["alpha", "beta"] do
+      instance = Lasso.Providers.Catalog.lookup_instance_id("public", 8453, id)
+
+      case Lasso.BlockSync.Registry.get_height(8453, instance) do
+        {:ok, {height, _at, _source, _meta}} -> height
+        {:ok, height} -> height
+        _ -> nil
+      end
+    end
+  end
+
+  defp assert_quiet(name, ms) do
+    refute_receive {:hit, ^name, _method}, ms
+  end
+
+  defp flush do
+    receive do
+      {:hit, _, _} -> flush()
+      {:chain, _} -> flush()
+    after
+      100 -> :ok
+    end
+  end
+
+  defp rpc(path, method, params) do
+    body = Jason.encode!(%{jsonrpc: "2.0", method: method, params: params, id: 1})
+
+    {:ok, response} =
+      Finch.build(:post, url(path), [{"content-type", "application/json"}], body)
+      |> Finch.request(Lasso.Finch, receive_timeout: 10_000)
+
+    Jason.decode!(response.body)
+  end
+
+  defp get(path) do
+    {:ok, response} = Finch.build(:get, url(path)) |> Finch.request(Lasso.Finch)
+    response
+  end
+
+  defp url(path), do: "http://127.0.0.1:#{LassoWeb.Endpoint.config(:http)[:port]}#{path}"
+end
