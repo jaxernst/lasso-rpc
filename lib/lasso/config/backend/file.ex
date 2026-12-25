@@ -329,8 +329,10 @@ defmodule Lasso.Config.Backend.File do
 
   defp mark_sleeping(chains, []), do: chains
 
-  defp mark_sleeping(chains, names),
-    do: Map.new(chains, fn {name, chain} -> {name, %{chain | sleeps: name in names}} end)
+  defp mark_sleeping(chains, names) do
+    Lasso.Providers.ChainSleep.enable()
+    Map.new(chains, fn {name, chain} -> {name, %{chain | sleeps: name in names}} end)
+  end
 
   defp warn_left_out(body, slug) do
     if warning = ProviderLine.left_out_warning(body, slug), do: Logger.warning(warning)

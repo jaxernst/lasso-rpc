@@ -61,6 +61,46 @@ defmodule Lasso.ChainSleepIntegrationTest do
     end
   end
 
+  # Serves newHeads subscriptions and reports each one to the test.
+  defmodule WSUpstream do
+    def init(req, state), do: {:cowboy_websocket, req, state}
+
+    def websocket_handle({:text, raw}, state) do
+      request = Jason.decode!(raw)
+
+      if request["method"] in ["eth_subscribe", "eth_unsubscribe"],
+        do: send(state.test_pid, {:upstream, request["method"], self()})
+
+      result =
+        case request["method"] do
+          "eth_subscribe" -> "0xs1"
+          "eth_chainId" -> "0x2105"
+          "eth_blockNumber" -> "0x64"
+          _ -> true
+        end
+
+      {:reply, {:text, Jason.encode!(%{jsonrpc: "2.0", id: request["id"], result: result})},
+       state}
+    end
+
+    def websocket_handle(_frame, state), do: {:ok, state}
+
+    def websocket_info({:head, number}, state) do
+      head = %{
+        "number" => "0x" <> Integer.to_string(number, 16),
+        "hash" => "0x" <> String.duplicate("c", 63) <> Integer.to_string(rem(number, 10)),
+        "parentHash" => "0x" <> String.duplicate("d", 64),
+        "timestamp" => "0x" <> Integer.to_string(System.system_time(:second), 16)
+      }
+
+      params = %{subscription: "0xs1", result: head}
+      {:reply, {:text, Jason.encode!(%{jsonrpc: "2.0", method: "eth_subscription", params: params})},
+       state}
+    end
+
+    def websocket_info(_message, state), do: {:ok, state}
+  end
+
   setup %{tmp_dir: dir} do
     ports =
       for name <- [:alpha, :beta, :typed], into: %{} do
@@ -88,7 +128,8 @@ defmodule Lasso.ChainSleepIntegrationTest do
     original_store = :sys.get_state(ConfigStore)
 
     saved =
-      for key <- [:provider_table, :http_client], do: {key, Application.get_env(:lasso, key)}
+      for key <- [:provider_table, :http_client, :ws_client_module],
+          do: {key, Application.get_env(:lasso, key)}
 
     ChainSleep.put_sleep_after(@sleep_after_ms)
     :ets.delete_all_objects(ChainSleep)
@@ -134,7 +175,7 @@ defmodule Lasso.ChainSleepIntegrationTest do
     )
 
     on_exit(fn -> :telemetry.detach(handler) end)
-    %{dir: dir, ports: ports}
+    %{dir: dir, ports: ports, rows: rows}
   end
 
   test "asleep, a chain gets no checks, and the dashboard, metrics, readiness, check-config and eth_chainId don't wake it",
@@ -384,6 +425,119 @@ defmodule Lasso.ChainSleepIntegrationTest do
     assert get("/api/ready?chain=base").status == 503
   end
 
+  test "a subscription held across a restart of the sleep process keeps its chain awake and its newHeads",
+       %{dir: dir, rows: rows} do
+    ref = {__MODULE__, :ws}
+    dispatch = :cowboy_router.compile([{:_, [{"/[...]", WSUpstream, %{test_pid: self()}}]}])
+    {:ok, _} = :cowboy.start_clear(ref, [{:port, 0}], %{env: %{dispatch: dispatch}})
+    on_exit(fn -> :cowboy.stop_listener(ref) end)
+    ws = "ws://127.0.0.1:#{:ranch.get_port(ref)}/{network}/{key}"
+    Application.put_env(:lasso, :provider_table, Enum.map(rows, &%{&1 | ws: ws, ws_chains: :all}))
+    Application.put_env(:lasso, :ws_client_module, Lasso.RPC.Transport.WebSocket.Client)
+
+    start!(dir, "alpha://#{key(:alpha)}")
+    wire = Lasso.Test.Harness.Rpc.wire!(url("/ws/rpc/base", "ws"))
+    on_exit(fn -> if Process.alive?(wire.pid), do: Lasso.Test.Harness.Rpc.close!(wire) end)
+    Lasso.Test.Harness.Rpc.send!(wire, "eth_subscribe", ["newHeads"], 1)
+    assert_receive {:rpc_frame, _, {:text, raw}}, 5_000
+    assert %{"result" => _} = Jason.decode!(raw)
+    assert_receive {:chain, :woke}, 2_000
+
+    pid = GenServer.whereis(ChainSleep)
+    [supervisor | _] = Process.info(pid, :dictionary) |> elem(1) |> Keyword.fetch!(:"$ancestors")
+    :ok = Supervisor.terminate_child(supervisor, ChainSleep)
+    {:ok, _} = Supervisor.restart_child(supervisor, ChainSleep)
+    ChainSleep.put_sleep_after(@sleep_after_ms)
+
+    assert_receive {:chain, :woke}, 2_000
+    refute_receive {:chain, :slept}, 3 * @sleep_after_ms
+    assert ChainSleep.awake?("public", 8453)
+
+    upstreams = for {:upstream, "eth_subscribe", socket} <- drain(), uniq: true, do: socket
+    assert upstreams != []
+
+    assert Enum.find_value(1..20, fn n ->
+             for socket <- upstreams, do: send(socket, {:head, 5_000 + n})
+
+             receive do
+               {:rpc_frame, _, {:text, raw}} ->
+                 match?(%{"method" => "eth_subscription"}, Jason.decode!(raw))
+             after
+               300 -> nil
+             end
+           end)
+  end
+
+  test "a line chain's sleep keeps the heights of an upstream a written profile shares", %{
+    dir: dir,
+    ports: ports
+  } do
+    File.write!(Path.join(dir, "typed.yml"), """
+    ---
+    name: Typed
+    slug: typed
+    ---
+    chains:
+      base:
+        chain_id: 8453
+        monitoring:
+          probe_interval_ms: 1000
+        providers:
+          - id: mine
+            url: http://127.0.0.1:#{ports.alpha}/base/#{key(:alpha)}
+    """)
+
+    start!(dir, "alpha://#{key(:alpha)}")
+    instance = Lasso.Providers.Catalog.lookup_instance_id("public", 8453, "alpha")
+    assert instance == Lasso.Providers.Catalog.lookup_instance_id("typed", 8453, "mine")
+
+    assert %{"result" => "0x1"} = rpc("/rpc/base", "eth_getBalance", @balance)
+    assert poll_until(fn -> heights() |> hd() |> is_integer() end)
+    worker = GenServer.whereis(Lasso.BlockSync.Worker.via(8453, instance))
+
+    assert_receive {:chain, :slept}, 4 * @sleep_after_ms
+    assert is_integer(hd(heights()))
+    assert GenServer.whereis(Lasso.BlockSync.Worker.via(8453, instance)) == worker
+  end
+
+  test "a line chain's sleep keeps the heights of an upstream an awake line chain shares", %{
+    dir: dir
+  } do
+    File.write!(Path.join(dir, "keyed.yml"), """
+    ---
+    name: Keyed
+    slug: keyed
+    ---
+    providers:
+      - alpha://#{key(:alpha)}
+    """)
+
+    start!(dir, "alpha://#{key(:alpha)}")
+    assert %{"result" => "0x1"} = rpc("/rpc/base", "eth_getBalance", @balance)
+
+    keep_awake =
+      Task.async(fn ->
+        Enum.each(1..40, fn _ ->
+          rpc("/rpc/profile/keyed/base", "eth_getBalance", @balance)
+          Process.sleep(100)
+        end)
+      end)
+
+    assert poll_until(fn -> heights() |> hd() |> is_integer() end)
+    assert_receive {:chain, :slept}, 4_000
+    assert ChainSleep.awake?("keyed", 8453)
+    assert is_integer(hd(heights()))
+    Task.await(keep_awake, 10_000)
+  end
+
+  defp drain(acc \\ []) do
+    receive do
+      message -> drain([message | acc])
+    after
+      200 -> Enum.reverse(acc)
+    end
+  end
+
   defp timed(fun) do
     started = System.monotonic_time(:millisecond)
     result = fun.()
@@ -446,7 +600,7 @@ defmodule Lasso.ChainSleepIntegrationTest do
     for id <- ["alpha", "beta"] do
       instance = Lasso.Providers.Catalog.lookup_instance_id("public", 8453, id)
 
-      case Lasso.BlockSync.Registry.get_height(8453, instance) do
+      case instance && Lasso.BlockSync.Registry.get_height(8453, instance) do
         {:ok, {height, _at, _source, _meta}} -> height
         {:ok, height} -> height
         _ -> nil

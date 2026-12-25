@@ -8,37 +8,45 @@ defmodule Lasso.Providers.ChainSleep do
   arriving together wake it once. It goes back to sleep after 30 quiet minutes: no client
   request running or arriving and no client subscription open, counted from the last one.
 
-  Heights seen before a sleep are forgotten when the chain sleeps and again when it wakes,
-  so none counts as fresh afterwards; rests and used-up allowances are kept. Until the
-  first round of block checks after a wake has ended, or for 15 s at most, the chain
-  counts as settling, which readiness treats as ready. A chain written in a profile never
-  sleeps.
+  When a chain falls asleep, the heights of its upstreams that no awake chain observes are
+  forgotten, so none counts as fresh after it wakes; rests and used-up allowances are
+  kept. For 15 s after a wake the chain counts as settling, which readiness treats as
+  ready. A chain written in a profile never sleeps.
 
   `awake?/2` is the one place that decides. Waking and falling asleep both run in this
   process, so they never interleave. A request never waits on it: a wake is a cast, and
-  while its tables can't be read, every chain counts as awake.
+  while its tables can't be read, every chain counts as awake. The subscription registry
+  is the only record of open subscriptions; one that doesn't answer keeps its chain awake.
   """
 
   use GenServer
 
   alias Lasso.BlockSync.Registry, as: Heights
   alias Lasso.Config.{ChainConfig, ConfigStore}
+  alias Lasso.Core.Streaming.ClientSubscriptionRegistry
   alias Lasso.Providers.{Catalog, ObservationPolicy}
 
   @table __MODULE__
   @running Module.concat(__MODULE__, Running)
-  @settling Module.concat(__MODULE__, Settling)
   @sleep_after_ms :timer.minutes(30)
-  @settle_cap_ms 15_000
+  @settle_ms 15_000
 
-  # @table rows are {{profile, chain_id}, last_active_ms, settling_until_ms}; a row means
-  # awake. @running rows are {{key, ref}, pid}, one per running client request or open
-  # client subscription; one whose process died without saying so is dropped by the sweep. @settling rows are
-  # {{chain_id, instance_id}, key}, one per upstream whose first block check after a wake
-  # hasn't ended.
+  # @table rows are {{profile, chain_id}, last_active_ms, woke_at_ms}; a row means awake.
+  # @running rows are {{key, ref}, pid}, one per running client request; one whose process
+  # died without saying so is dropped by the sweep.
 
   @spec start_link(term()) :: GenServer.on_start()
   def start_link(_opts), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
+
+  @doc false
+  # Set when a loaded profile has a chain that sleeps, so requests elsewhere skip the lookup.
+  @spec enable() :: :ok
+  def enable do
+    unless enabled?(), do: :persistent_term.put({__MODULE__, :enabled}, true)
+    :ok
+  end
+
+  defp enabled?, do: :persistent_term.get({__MODULE__, :enabled}, false)
 
   @doc "Whether `chain` in `profile` is awake. A chain that doesn't sleep is always awake."
   @spec awake?(String.t() | nil, ChainConfig.t() | pos_integer()) :: boolean()
@@ -57,14 +65,11 @@ defmodule Lasso.Providers.ChainSleep do
     end
   end
 
-  @doc """
-  Whether the chain woke so recently that its first round of block checks hasn't ended,
-  within 15 s of the wake.
-  """
+  @doc "Whether the chain woke less than 15 s ago."
   @spec settling?(String.t() | nil, pos_integer()) :: boolean()
   def settling?(profile, chain_id) do
     case :ets.lookup(@table, {profile, chain_id}) do
-      [{_key, _last, until}] -> until > now()
+      [{_key, _last, woke_at}] -> now() - woke_at < settle_ms()
       [] -> false
     end
   rescue
@@ -85,33 +90,20 @@ defmodule Lasso.Providers.ChainSleep do
   """
   @spec begin(String.t() | nil, pos_integer()) :: {{String.t(), pos_integer()}, reference()} | nil
   def begin(profile, chain_id) do
-    hold(profile, chain_id, make_ref(), self())
-  end
+    with true <- enabled?(),
+         {:ok, %ChainConfig{sleeps: true}} <- ConfigStore.get_chain(profile, chain_id) do
+      key = {profile, chain_id}
+      ref = make_ref()
+      # Recorded before the chain is touched, so a sweep that finds nothing running has
+      # also seen the touch, or the touch finds the chain asleep and wakes it.
+      :ets.insert(@running, {{key, ref}, self()})
 
-  @doc "Records an open client subscription, waking the chain first if it sleeps."
-  @spec subscribed(String.t(), pos_integer(), String.t(), pid()) :: :ok
-  def subscribed(profile, chain_id, subscription_id, client_pid) do
-    hold(profile, chain_id, {:subscription, subscription_id}, client_pid)
-    :ok
-  end
+      unless :ets.update_element(@table, key, {2, now()}),
+        do: GenServer.cast(__MODULE__, {:wake, key})
 
-  @doc "Records that a client subscription closed; the quiet time counts from now."
-  @spec unsubscribed(String.t(), pos_integer(), String.t()) :: :ok
-  def unsubscribed(profile, chain_id, subscription_id),
-    do: done({{profile, chain_id}, {:subscription, subscription_id}})
-
-  defp hold(profile, chain_id, ref, pid) do
-    case ConfigStore.get_chain(profile, chain_id) do
-      {:ok, %ChainConfig{sleeps: true}} ->
-        key = {profile, chain_id}
-        # Recorded before the chain is touched, so a sweep that finds nothing running has
-        # also seen the touch, or the touch finds the chain asleep and wakes it.
-        :ets.insert(@running, {{key, ref}, pid})
-        active(key)
-        {key, ref}
-
-      _ ->
-        nil
+      {key, ref}
+    else
+      _ -> nil
     end
   rescue
     ArgumentError -> nil
@@ -129,8 +121,12 @@ defmodule Lasso.Providers.ChainSleep do
     ArgumentError -> :ok
   end
 
+  @doc "Wakes the chain for a client subscription, or keeps it awake."
+  @spec touch(String.t(), pos_integer()) :: :ok
+  def touch(profile, chain_id), do: done(begin(profile, chain_id))
+
   @doc false
-  # Tests shorten the time to sleep; it is not a setting.
+  # Tests shorten the time to sleep, and with it the time to settle; it is not a setting.
   @spec put_sleep_after(pos_integer()) :: :ok
   def put_sleep_after(ms) when is_integer(ms) and ms > 0 do
     :persistent_term.put({__MODULE__, :sleep_after_ms}, ms)
@@ -138,78 +134,57 @@ defmodule Lasso.Providers.ChainSleep do
   end
 
   defp sleep_after, do: :persistent_term.get({__MODULE__, :sleep_after_ms}, @sleep_after_ms)
-
-  defp active(key) do
-    unless :ets.update_element(@table, key, {2, now()}),
-      do: GenServer.cast(__MODULE__, {:wake, key})
-  end
-
-  @doc false
-  @spec handle_event([atom()], map(), map(), term()) :: :ok
-  def handle_event(_event, _measurements, %{chain_id: chain_id, instance_id: id}, _config) do
-    case :ets.take(@settling, {chain_id, id}) do
-      [{_, key}] -> send(__MODULE__, {:checked, key}) && :ok
-      [] -> :ok
-    end
-  rescue
-    ArgumentError -> :ok
-  end
-
-  def handle_event(_event, _measurements, _metadata, _config), do: :ok
+  defp settle_ms, do: min(@settle_ms, sleep_after())
 
   @impl true
   def init(nil) do
     opts = [:named_table, :public, :set, write_concurrency: true, read_concurrency: true]
     :ets.new(@table, opts)
     :ets.new(@running, opts)
-    :ets.new(@settling, opts)
+    {:ok, schedule(nil), {:continue, :subscribed}}
+  end
 
-    :telemetry.attach(
-      __MODULE__,
-      [:lasso, :block_sync, :poll, :completed],
-      &__MODULE__.handle_event/4,
-      nil
-    )
+  # After a restart, a chain whose clients still hold subscriptions wakes again. At boot
+  # there are none, so nothing wakes.
+  @impl true
+  def handle_continue(:subscribed, timer) do
+    if enabled?() do
+      for profile <- ConfigStore.list_profile_ids_for_scope(:system),
+          {:ok, chains} <- [ConfigStore.get_profile_chains(profile)],
+          %ChainConfig{sleeps: true, chain_id: chain_id} <- Map.values(chains),
+          subscriptions?({profile, chain_id}),
+          do: wake({profile, chain_id})
+    end
 
-    {:ok, schedule(nil)}
+    {:noreply, timer}
   end
 
   @impl true
-  def terminate(_reason, _timer), do: :telemetry.detach(__MODULE__)
-
-  @impl true
-  def handle_cast({:wake, {profile, chain_id} = key}, timer) do
-    if :ets.insert_new(@table, {key, now(), now() + @settle_cap_ms}) do
-      forget(key)
-
-      for id <- instances(profile, chain_id),
-          do: :ets.insert(@settling, {{chain_id, id}, key})
-
-      reconfigure(profile, chain_id)
-      emit(:woke, key)
-    end
-
+  def handle_cast({:wake, key}, timer) do
+    wake(key)
     {:noreply, timer}
   end
 
   def handle_cast(:reschedule, timer), do: {:noreply, schedule(timer)}
 
   @impl true
-  def handle_info({:checked, key}, timer) do
-    if :ets.match(@settling, {:_, key}) == [], do: :ets.update_element(@table, key, {3, now()})
-    {:noreply, timer}
-  end
-
   def handle_info(:sweep, timer) do
     cutoff = now() - sleep_after()
-    for {key, last, _until} <- :ets.tab2list(@table), do: sweep(key, last, cutoff)
+    for {key, last, _woke_at} <- :ets.tab2list(@table), do: sweep(key, last, cutoff)
     {:noreply, schedule(timer)}
+  end
+
+  defp wake({profile, chain_id} = key) do
+    if :ets.insert_new(@table, {key, now(), now()}) do
+      reconfigure(profile, chain_id)
+      emit(:woke, key)
+    end
   end
 
   # A running request or an open subscription keeps the chain awake and restarts its quiet
   # time.
   defp sweep(key, last, cutoff) do
-    if running?(key) do
+    if running?(key) or subscriptions?(key) do
       :ets.update_element(@table, key, {2, now()})
     else
       if last <= cutoff and :ets.select_delete(@table, [{{key, last, :_}, [], [true]}]) == 1,
@@ -227,8 +202,14 @@ defmodule Lasso.Providers.ChainSleep do
     live != [] or dead != []
   end
 
+  # A registry that doesn't answer counts as holding subscriptions.
+  defp subscriptions?({profile, chain_id}) do
+    ClientSubscriptionRegistry.count(profile, chain_id) > 0
+  catch
+    :exit, _ -> true
+  end
+
   defp fall_asleep({profile, chain_id} = key) do
-    :ets.match_delete(@settling, {:_, key})
     reconfigure(profile, chain_id)
     forget(key)
     emit(:slept, key)
@@ -258,18 +239,13 @@ defmodule Lasso.Providers.ChainSleep do
     end
   end
 
-  # Forgets the heights of the chain's upstreams that no other awake chain observes.
-  defp forget({profile, chain_id} = key) do
-    ids =
-      for instance_id <- instances(profile, chain_id),
-          instance_id
-          |> ObservationPolicy.references(chain_id)
-          |> Enum.all?(fn {ref, chain, _policy} ->
-            chain.sleeps and ({ref, chain.chain_id} == key or not awake?(ref, chain))
-          end),
-          do: instance_id
-
-    Heights.forget_instances(chain_id, ids)
+  # Forgets the heights of the chain's upstreams that no awake chain observes.
+  defp forget({profile, chain_id}) do
+    for instance_id <- instances(profile, chain_id),
+        instance_id
+        |> ObservationPolicy.references(chain_id)
+        |> Enum.all?(fn {ref, chain, _policy} -> not awake?(ref, chain) end),
+        do: Heights.remove_instance(chain_id, instance_id)
   end
 
   defp schedule(timer) do

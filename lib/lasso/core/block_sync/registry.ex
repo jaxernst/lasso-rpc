@@ -433,29 +433,6 @@ defmodule Lasso.BlockSync.Registry do
   end
 
   @doc """
-  Forgets the heights and head observations of `instance_ids` on a chain, and the chain's
-  cached consensus and head snapshots built from them.
-  """
-  @spec forget_instances(pos_integer(), [String.t()]) :: :ok
-  def forget_instances(_chain_id, []), do: :ok
-
-  def forget_instances(chain_id, instance_ids) do
-    for id <- instance_ids do
-      :ets.delete(@table, {:height, chain_id, id})
-      :ets.match_delete(@table, {{:head_observation, chain_id, id, :_}, :_})
-    end
-
-    :ets.delete(@table, consensus_key(chain_id))
-
-    :ets.match_delete(
-      @table,
-      {{:head_snapshot_scope, :_, chain_id, :_, :_, :_, :_, :_}, :_, :_, :_}
-    )
-
-    :ok
-  end
-
-  @doc """
   Clear all data for a chain. Useful for testing.
   """
   @spec clear_chain(pos_integer()) :: :ok
