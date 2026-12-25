@@ -94,6 +94,13 @@ defmodule Lasso.Core.Support.ConfiguredValuesTest do
              "a <redacted> b <redacted> c <redacted> d <redacted>"
   end
 
+  test "mask/2 replaces a value percent-encoded with lowercase escapes" do
+    value = "plant/lower+key0123456789=="
+
+    assert ConfiguredValues.mask("at plant%2flower%2bkey0123456789%3d%3d!", [value]) ==
+             "at <redacted>!"
+  end
+
   test "mask/2 replaces values in the strings of a tuple and a struct" do
     assert ConfiguredValues.mask({:k, ["k1k2k3k4k5"]}, ["k1k2k3k4k5"]) == {:k, ["<redacted>"]}
 

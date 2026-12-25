@@ -76,7 +76,8 @@ defmodule Lasso.Core.Support.ConfiguredValues do
     do: %{error | message: mask(error.message, values), data: mask(error.data, values)}
 
   @doc """
-  Replaces `values`, as given, percent-encoded and with `/` escaped as `\\/`, in a string or
+  Replaces `values`, as given, percent-encoded (with upper or lower case escapes) and with
+  `/` escaped as `\\/`, in a string or
   printable charlist, or in those of a map, struct, list or tuple. Map keys stay as they are. A
   term it cannot walk becomes `"<unprintable>"`.
   """
@@ -86,6 +87,11 @@ defmodule Lasso.Core.Support.ConfiguredValues do
 
   def mask(value, values) do
     forms = for v <- values, form <- [v, URI.encode(v), URI.encode_www_form(v)], do: form
+
+    forms =
+      forms ++
+        Enum.map(forms, &Regex.replace(~r/%[0-9A-F]{2}/, &1, fn e -> String.downcase(e) end))
+
     forms = Enum.uniq(forms ++ Enum.map(forms, &String.replace(&1, "/", "\\/")))
     text(value, Enum.sort_by(forms, &byte_size/1, :desc))
   catch

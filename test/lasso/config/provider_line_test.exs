@@ -259,6 +259,8 @@ defmodule Lasso.Config.ProviderLineTest do
            "ankr key is made only of letters"},
           {"alchemy://AbcDefGhiJklMno_PqrStuVwxYzAbc", "LASSO_PROVIDERS[1]",
            "alchemy key is made only of letters"},
+          {"drpc://0x5eed5eed5eed5eed5eed5eed5eed5eed5eed5eed", "LASSO_PROVIDERS[1]",
+           "drpc key reads as 0x hex data"},
           {"drpc://K, ankr://K, drpc://K", "LASSO_PROVIDERS[3]", "drpc is listed twice"},
           {"public,public", "LASSO_PROVIDERS[2]", "public is listed twice"},
           {"ankr://${LINE_TEST_ABSENT}", "LASSO_PROVIDERS[1]",
@@ -276,6 +278,7 @@ defmodule Lasso.Config.ProviderLineTest do
         refute inspect(error) =~ "KEYplanted"
         refute inspect(error) =~ "pqrstuvwxyz"
         refute inspect(error) =~ "PqrStuVwx"
+        refute inspect(error) =~ "5eed5eed"
       end
     end
 

@@ -28,7 +28,9 @@ defmodule Lasso.ProviderLineIntegrationTest do
     beta: "plant/beta+key0123456789==",
     closed: "plant gamma%41#?&key0123456789",
     delta: "plantDELTA/close+key0123456789xyz",
-    letters: "abcdefghijklmno-pqrstuvwxyzabcd"
+    letters: "abcdefghijklmno-pqrstuvwxyzabcd",
+    hex: "0x5eed5eed5eed5eed5eed5eed5eed5eed5eed5eed",
+    lower: "plant/lower+key0123456789=="
   }
   @balance ["0x0000000000000000000000000000000000000001", "latest"]
 
@@ -63,9 +65,18 @@ defmodule Lasso.ProviderLineIntegrationTest do
       end
     end
 
+    # The path as sent, its last segment alone, and with lowercase percent escapes.
     defp echo(conn, code) do
-      text = "invalid key at #{conn.request_path}"
-      %{code: code, message: text, data: %{"path" => conn.request_path, "detail" => text}}
+      path = conn.request_path
+      lower = Regex.replace(~r/%[0-9A-F]{2}/, path, &String.downcase/1)
+      text = "invalid key at #{path} (#{lower})"
+      segment = path |> String.split("/") |> List.last()
+
+      %{
+        code: code,
+        message: text,
+        data: %{"path" => path, "segment" => segment, "detail" => text}
+      }
     end
 
     defp reply(conn, status, request, body) do
@@ -159,11 +170,16 @@ defmodule Lasso.ProviderLineIntegrationTest do
       |> Map.put(:closed, closed)
       |> Map.put(:delta, ports.alpha)
       |> Map.put(:letters, ports.alpha)
+      |> Map.put(:hex, ports.alpha)
+      |> Map.put(:lower, ports.alpha)
 
-    ws_ports = ws_ports |> Map.put(:closed, closed) |> Map.put(:letters, ws_ports.alpha)
+    ws_ports =
+      ws_ports
+      |> Map.put(:closed, closed)
+      |> Map.put(:letters, ws_ports.alpha)
 
     rows =
-      for name <- [:alpha, :beta, :closed, :delta, :letters] do
+      for name <- [:alpha, :beta, :closed, :delta, :letters, :hex, :lower] do
         id = Atom.to_string(name)
 
         %{
@@ -172,7 +188,7 @@ defmodule Lasso.ProviderLineIntegrationTest do
           docs: ["https://example.invalid/#{id}"],
           read_on: ~D[2026-12-24],
           http: "http://127.0.0.1:#{http_ports[name]}/{network}/{key}",
-          ws: "ws://127.0.0.1:#{ws_ports[name]}/{network}/{key}",
+          ws: if(ws_ports[name], do: "ws://127.0.0.1:#{ws_ports[name]}/{network}/{key}"),
           ws_chains: :all,
           chains: %{"base" => "base"}
         }
@@ -294,7 +310,7 @@ defmodule Lasso.ProviderLineIntegrationTest do
         System.put_env(
           "LASSO_PROVIDERS",
           "alpha://#{@keys.alpha}, beta://#{@keys.beta}, closed://#{@keys.closed}, " <>
-            "delta://#{@keys.delta}"
+            "delta://#{@keys.delta}, lower://#{@keys.lower}"
         )
 
         assert :ok = ConfigStore.reload()
@@ -323,7 +339,7 @@ defmodule Lasso.ProviderLineIntegrationTest do
         :persistent_term.put({Upstream, :beta}, :slow)
 
         replies =
-          for id <- ["alpha", "beta", "closed"],
+          for id <- ["alpha", "beta", "closed", "lower"],
               meta <- ["", "?include_meta=body", "?include_meta=headers"] do
             post("/rpc/provider/#{id}/base#{meta}", "eth_getBalance")
           end
@@ -374,6 +390,8 @@ defmodule Lasso.ProviderLineIntegrationTest do
         # A key Lasso couldn't hide is refused at load.
         System.put_env("LASSO_PROVIDERS", "alpha://#{@keys.alpha}, letters://#{@keys.letters}")
         assert {:error, letters_error} = ConfigStore.reload()
+        System.put_env("LASSO_PROVIDERS", "alpha://#{@keys.alpha}, hex://#{@keys.hex}")
+        assert {:error, hex_error} = ConfigStore.reload()
 
         outputs = [
           replies: Enum.map(replies ++ [failover], &[&1.body, inspect(&1.headers)]),
@@ -382,7 +400,7 @@ defmodule Lasso.ProviderLineIntegrationTest do
           pages: Enum.map(pages, &[&1.body, inspect(&1.headers)]),
           state: state,
           expand: expand,
-          errors: inspect([reload_error, check_error, bare_error, letters_error]),
+          errors: inspect([reload_error, check_error, bare_error, letters_error, hex_error]),
           telemetry: inspect(Agent.get(events, & &1), limit: :infinity)
         ]
 
@@ -401,6 +419,11 @@ defmodule Lasso.ProviderLineIntegrationTest do
           URI.encode(key),
           URI.encode_www_form(key),
           URI.encode(key, &URI.char_unreserved?/1),
+          Regex.replace(
+            ~r/%[0-9A-F]{2}/,
+            URI.encode(key, &URI.char_unreserved?/1),
+            &String.downcase/1
+          ),
           String.replace(key, "/", "\\/")
         ] do
       if String.contains?(text, form) do
