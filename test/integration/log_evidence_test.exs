@@ -1157,6 +1157,104 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert_dispute(get_logs(chain, pair_filter(), meta_path(chain), false))
   end
 
+  # An answer is held with its rows naming a side block at one height. A later alternate names
+  # that side block too, and at the other height it names a new block or has no rows there,
+  # where what its own header says decides.
+  for disputed <- [:first, :second],
+      {other, outcome} <- [
+        {:new_block, :error},
+        {:same, :refused},
+        {:third, :error},
+        {:slow, :served}
+      ] do
+    test "an alternate backing the #{disputed} block of a held answer, #{other} at the other, is #{outcome}",
+         %{chain: chain} do
+      {d, o, nd, no, side} = held_pair(unquote(disputed))
+      side_rows = named(d["logs"], side["header"]["hash"])
+      held = by_height([{nd, side_rows}, {no, o["logs"]}])
+
+      {rows, own} =
+        case unquote(other) do
+          :new_block -> {named(o["logs"], moved(o, "0x04")["header"]["hash"]), o}
+          :same -> {[], o}
+          :third -> {[], moved(o, "0x03")}
+          :slow -> {[], o}
+        end
+
+      headers = {:blocks, %{nd => d, no => own}}
+      headers = if unquote(other) == :slow, do: {:slow_at, no, 2_000, headers}, else: headers
+      alternate = by_height([{nd, side_rows}, {no, rows}])
+
+      add_upstreams(
+        chain,
+        [
+          {"a", held, {:blocks, %{nd => side, no => o}}},
+          {"b", honest_pair(), {:blocks, pair_blocks()}},
+          {"c", alternate, headers}
+        ],
+        pair_head()
+      )
+
+      response = get_logs(chain, pair_filter(), meta_path(chain), false)
+
+      case unquote(outcome) do
+        :error ->
+          assert_dispute(response)
+          refute_received {:verdict, _, %{provider_id: "c", verdict: :contradicted}}
+
+        :refused ->
+          assert_dispute(response)
+          assert_receive {:verdict, _, %{provider_id: "c", verdict: :contradicted}}, 2_000
+
+        :served ->
+          assert response["result"] == alternate
+          assert response["lasso_meta"]["selected_provider"]["id"] == "c"
+          assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+      end
+    end
+  end
+
+  # The held answer names a side block at one height and has no rows at the other, where its own
+  # header names a third block; an alternate must name both to settle it.
+  for disputed <- [:first, :second],
+      {alternate, outcome} <- [{:evidence, :error}, {:own, :served}] do
+    test "an answer held at the #{disputed} block and its own header's block, alternate naming the #{alternate} block, is #{outcome}",
+         %{chain: chain} do
+      {d, o, nd, no, side} = held_pair(unquote(disputed))
+      third = moved(o, "0x05")
+      side_rows = named(d["logs"], side["header"]["hash"])
+
+      other_rows =
+        if unquote(alternate) == :evidence,
+          do: o["logs"],
+          else: named(o["logs"], third["header"]["hash"])
+
+      rows = by_height([{nd, side_rows}, {no, other_rows}])
+
+      add_upstreams(
+        chain,
+        [
+          {"a", side_rows, {:blocks, %{nd => side, no => third}}},
+          {"b", honest_pair(), {:blocks, pair_blocks()}},
+          {"c", rows, {:blocks, %{nd => d, no => o}}}
+        ],
+        pair_head()
+      )
+
+      response = get_logs(chain, pair_filter(), meta_path(chain), false)
+
+      case unquote(outcome) do
+        :error ->
+          assert_dispute(response)
+
+        :served ->
+          assert response["result"] == rows
+          assert response["lasso_meta"]["selected_provider"]["id"] == "c"
+          assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+      end
+    end
+  end
+
   for strategy <- ["priority", "load-balanced"] do
     test "one forked provider of three never turns a right answer into an error, #{strategy}",
          %{chain: chain} do
@@ -3556,6 +3654,22 @@ defmodule Lasso.Integration.LogEvidenceTest do
   end
 
   defp hash_hex(bytes), do: "0x" <> Base.encode16(bytes, case: :lower)
+
+  defp held_pair(disputed) do
+    [first, second] = pair()
+    {d, o} = if disputed == :first, do: {first, second}, else: {second, first}
+    {d, o, d["header"]["number"], o["header"]["number"], moved(d)}
+  end
+
+  defp named(logs, hash), do: Enum.map(logs, &Map.put(&1, "blockHash", hash))
+
+  defp by_height(heights) do
+    heights
+    |> Enum.sort_by(fn {n, _rows} -> pair_number(%{"header" => %{"number" => n}}) end)
+    |> Enum.flat_map(fn {_n, rows} -> rows end)
+  end
+
+  defp honest_pair, do: Enum.flat_map(pair(), & &1["logs"])
 
   defp pair, do: fixture(@pair_path)["blocks"]
   defp pair_blocks, do: Map.new(pair(), &{&1["header"]["number"], &1})

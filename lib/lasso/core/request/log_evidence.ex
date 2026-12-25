@@ -989,7 +989,7 @@ defmodule Lasso.RPC.LogEvidence do
   # match on others' evidence needs the answering upstream to name each numbered block its rows
   # leave out. While a held answer's blocks are disputed and not disproven, an alternate settles
   # nothing unless it names each of them, by its rows or, where it has none, by its own header,
-  # and is then judged against them.
+  # and is then judged against them; naming another block at any height, it settles nothing.
   defp settle(verdict, %{disputed: nil} = plan, rows, channel, until_us) do
     case disputes(verdict, plan, rows, channel, until_us) do
       {:disputed, blocks} -> dispute(blocks, plan, rows, {channel, until_us})
@@ -1002,8 +1002,12 @@ defmodule Lasso.RPC.LogEvidence do
          names_held?(disputed, plan, rows, channel, until_us) do
       backed = %{plan | selectors: disputed.selectors}
 
-      case LogEvidence.judge(backed.selectors, backed.results, backed.filter, rows) do
+      verdict = LogEvidence.judge(backed.selectors, backed.results, backed.filter, rows)
+
+      case omission(verdict, backed, rows, {channel, until_us}) do
         {:contradicted, _reason} = refused -> {refused, plan}
+        {:unverified, :different_block} -> {{:unverified, :sources_disagree}, plan}
+        {:disputed, _more} -> {{:unverified, :sources_disagree}, plan}
         _unrefuted -> {{:unverified, :sources_disagree}, %{backed | backed: true}}
       end
     else
@@ -1115,13 +1119,18 @@ defmodule Lasso.RPC.LogEvidence do
       {:unverified, :different_block} ->
         {{:unverified, :sources_disagree}, held_disputed(held, blocks, proving, channel)}
 
+      {:disputed, more} ->
+        named = Map.new(more, fn {s, hash, _instance} -> {s, {:hash, hash}} end)
+        proving = %{proving | selectors: Enum.map(proving.selectors, &Map.get(named, &1, &1))}
+        {{:unverified, :sources_disagree}, held_disputed(held, blocks ++ more, proving, channel)}
+
       _unrefuted ->
         backing(blocks, others, proving, held, {channel, until_us})
     end
   end
 
   # A log missing where the answer has no row refuses it only once its own upstream's header
-  # names the block, as outside a dispute.
+  # names the block, as outside a dispute; naming another, that block is disputed too.
   defp omission({:contradicted, :missing} = verdict, plan, rows, {channel, until_us}) do
     case LogEvidence.to_confirm(verdict, plan.selectors, plan.results, plan.filter, rows) do
       [] ->
@@ -1130,7 +1139,7 @@ defmodule Lasso.RPC.LogEvidence do
       blocks ->
         case confirm(verdict, blocks, plan, channel, until_us) do
           {:settled, settled} -> settled
-          {:disputed, _blocks} -> {:unverified, :different_block}
+          disputed -> disputed
         end
     end
   end
