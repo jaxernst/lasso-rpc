@@ -5,7 +5,7 @@
 ### Smart RPC routing for all your nodes and providers.
 
 [![CI](https://github.com/jaxernst/lasso-rpc/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jaxernst/lasso-rpc/actions/workflows/ci.yml?query=branch%3Amain)
-[![Release](https://img.shields.io/badge/release-v0.15.1-19202E?style=flat-square&labelColor=19202E)](https://github.com/jaxernst/lasso-rpc/releases/tag/v0.15.1)
+[![Release](https://img.shields.io/badge/release-v0.16.1-19202E?style=flat-square&labelColor=19202E)](https://github.com/jaxernst/lasso-rpc/releases/tag/v0.16.1)
 [![License](https://img.shields.io/badge/license-Apache--2.0-19202E?style=flat-square&labelColor=19202E)](LICENSE.md)  
 [![Docs](https://img.shields.io/badge/docs-reference-38BDF8?style=flat-square&labelColor=19202E)](#documentation)
 [![X](https://img.shields.io/badge/follow-%40lassoRPC-19202E?style=flat-square&labelColor=19202E&logo=x&logoColor=white)](https://x.com/lassoRPC)
@@ -146,7 +146,7 @@ You need Docker with the Compose plugin, curl, and OpenSSL. Start in an empty di
 
 ```bash
 mkdir lasso && cd lasso
-curl --fail --location https://github.com/jaxernst/lasso-rpc/releases/download/v0.15.1/compose.yml --output compose.yml
+curl --fail --location https://github.com/jaxernst/lasso-rpc/releases/download/v0.16.1/compose.yml --output compose.yml
 (umask 077; printf 'SECRET_KEY_BASE=%s\nRELEASE_COOKIE=%s\n' "$(openssl rand -hex 64)" "$(openssl rand -hex 32)" > .env)
 docker compose up -d --wait
 curl --fail http://localhost:4000/api/health
@@ -157,13 +157,13 @@ and ARM64; no source checkout or build tools required.
 
 Without Docker on Linux, download the standalone archive for x86_64 or aarch64
 from the
-[v0.15.1 release](https://github.com/jaxernst/lasso-rpc/releases/tag/v0.15.1). It
+[v0.16.1 release](https://github.com/jaxernst/lasso-rpc/releases/tag/v0.16.1). It
 runs without Erlang, Docker or environment variables and serves the bundled
 profiles on port 4000. To route through your own providers, see
 [Configuration](#configuration):
 
 ```bash
-version=0.15.1
+version=0.16.1
 base="https://github.com/jaxernst/lasso-rpc/releases/download/v${version}"
 curl --fail --location --remote-name "${base}/lasso-${version}-linux-x86_64.tar.gz"
 curl --fail --location --remote-name "${base}/lasso-${version}-linux-x86_64.sha256"
