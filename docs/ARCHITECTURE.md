@@ -1124,13 +1124,13 @@ inside the chain's unsettled depth, so the newest blocks are one piece. A plan i
 when each round of pieces gets the 250 ms floor before the deadline and the providers' budgets
 cover every piece. A whole send that fails with a range refusal, a rate limit or a timeout is
 planned again, without its provider for a rate limit or a timeout, and that send counts in the
-read's allowance: the pieces and four more when a ready provider declares its span, and otherwise
-`log_range_pieces` and four more.
+read's allowance: the pieces and six more when a ready provider declares its span, and otherwise
+`log_range_pieces` and six more.
 
 **Who decides.** [`LassoCore.Engine.Split`](../lib/lasso_core/engine/split.ex) is the read's root,
 a pure stepper that owns every piece's state, the allowance, the caller's deadline and the only
 finish. Its commands are `{:header, ref, until_us, pin}`, `{:piece, ref, index, range, excluded,
-until_us}`, `{:discard, ref}`, `{:cancel, refs}`, `{:release, ref}`, `{:join, refs, anchor}` and
+until_us, pin}`, `{:discard, ref}`, `{:cancel, refs}`, `{:release, ref}`, `{:join, refs, anchor}` and
 one `{:finish, {kind, value, totals}}`; its events are `:start`, each header's and piece's
 result, the join's result, `:too_large`, `:caller_gone` and `:timeout`. The shell carries out the
 commands. Each piece and header read is a child process running one ordinary request with one
@@ -1140,18 +1140,36 @@ again without the provider that failed it, so no send leaves without the root re
 piece every provider refuses for its size is halved while the halves still fit the allowance,
 the piece cap and the deadline, and a provider that refused a width gets only narrower pieces
 for the rest of the read. A rate-limited provider rests until its retry time. A final error, an
-exhausted allowance, the deadline or a failed join ends the read with an error, never a shorter
-list. The shell holds the pieces' bytes, at most one answer's byte limit in all, then joins them
+exhausted allowance, the deadline or a failed join ends the read with an error. The shell holds the pieces' bytes, at most one answer's byte limit in all, then joins them
 in block order with `LassoCore.LogSplit.joined/1` and builds the one answer. When a monitored
 caller (WebSocket, batch, owned scope) goes, the root cancels its children and sends nothing more.
 
-**The newest blocks.** _Stub, to be filled in with the change to how the newest piece is
-bracketed by headers from the same provider._
+**The newest blocks.** The newest piece is read between two headers for the range's last block
+from one provider. The opening header goes to the plan's first provider before any piece, the
+newest piece goes to the provider whose header opened the read, and the closing header goes to
+that provider the moment the newest piece is held, while the other pieces go on, so it costs no
+extra round. A provider that names the same hash before and after its newest piece had that block
+during the read, so one that was behind or on an abandoned branch when it read the newest blocks
+is caught, whether its rows at the last block are wrong or missing or its wrong rows lie below
+it. Every row at the last block must also carry that hash. An opening header with no block or a
+failed read is sent once more to another provider, which then reads the newest piece. When the
+newest piece fails, or the closing header names another hash, has no block or fails, or a row at
+the last block carries another hash, the opening header, the newest piece and the closing header
+move together, once, to a provider that has failed none of them, when the allowance holds those
+three sends beside the queued pieces and the deadline holds three more rounds at the floor. The
+allowance counts one such move and one opening retry. Otherwise the read ends: with "the range's
+newest blocks changed" when a hash or a missing block says so, and with the provider's own error
+when a read failed. A node whose log index lags its own headers is not caught: it answers the
+newest blocks short under matching headers, as it would a whole read. Under `verify_logs: full`
+the newest piece is not pinned, because a pinned request is not compared; another operator's
+answer checks its rows instead, so the newest block rests on the comparison. A newest piece that
+comes back with no comparison is read once more from the opening header's provider, pinned, and
+the answer's `comparison` stays `none` or `not_compared`.
 
 **What callers see.** A served read's client metadata carries `log_split`: `pieces`, the provider
 of each piece in block order, `comparison`, the weakest comparison among them, `sends`, the sends
 the read started (its pieces', its header reads' and any whole send it went on from), and
-`comparison_sends`. A send counts once it is admitted to go out. The client's request gets one
+`comparison_sends`. A send counts as it goes out. The client's request gets one
 Outcome: a served read is `:upstream_success` with upstream kind `:success`, billable when its
 answer is handed to the transport, with no `served_provider`, since no one provider served it
 (`log_split.pieces` names them), and `attempts` equal to `sends` plus `comparison_sends`, as an
