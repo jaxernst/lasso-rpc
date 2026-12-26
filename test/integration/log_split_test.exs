@@ -39,20 +39,21 @@ defmodule Lasso.Integration.LogSplitTest do
       {from, to} = {number(from), number(to)}
 
       cond do
-        opts[:fail] == :always ->
+        opts[:fail].(from, to) ->
           send_resp(conn, 503, "unavailable")
 
         to - from + 1 > opts[:span] ->
           error(conn, request, -32_000, "block range too large, max is #{opts[:span]}")
 
         true ->
-          reply(conn, request, for(n <- from..to, do: log(n, opts[:hashes].(n))))
+          reply(conn, request, for(n <- opts[:rows].(from, to), do: log(n, opts[:hashes].(n))))
       end
     end
 
     defp header(conn, request, opts) do
       [n, _full] = request["params"]
       n = number(n)
+      opts[:on_header].()
       reply(conn, request, %{"number" => hex(n), "hash" => opts[:hashes].(n)})
     end
 
@@ -160,6 +161,60 @@ defmodule Lasso.Integration.LogSplitTest do
     refute response["result"]
   end
 
+  test "a piece one provider fails is served by another, and the read stays whole", %{
+    chain: chain
+  } do
+    start(chain, "on", [{"a", 1_000, fail: fn from, _to -> from == 11_001 end}, {"b", 1_000}])
+
+    response = get_logs(chain, 10_001, 13_000)
+
+    assert Enum.map(response["result"], & &1["blockNumber"]) ==
+             Enum.map(10_001..13_000, &Upstream.hex/1)
+
+    second = Upstream.hex(11_001)
+    served = for {name, "eth_getLogs", [%{"fromBlock" => ^second}]} <- calls(), do: name
+    assert served == ["a", "b"]
+  end
+
+  test "rows outside their piece never reach the client", %{chain: chain} do
+    outside = fn from, to -> Enum.concat(from..to, [to + 1]) end
+    start(chain, "on", [{"a", 1_000, rows: outside}, {"b", 1_000, rows: outside}])
+
+    response = get_logs(chain, 10_001, 13_000)
+
+    assert response["error"]
+    refute response["result"]
+  end
+
+  test "a tail rewritten between the two header reads is read again and served once", %{
+    chain: chain
+  } do
+    {hashes, on_header} = reorging(:once)
+    upstream = [hashes: hashes, on_header: on_header]
+    start(chain, "on", [{"a", 1_000, upstream}, {"b", 1_000, upstream}])
+
+    response = get_logs(chain, @head - 2_999, @head)
+
+    assert Enum.map(response["result"], &{&1["blockNumber"], &1["blockHash"]}) ==
+             Enum.map((@head - 2_999)..@head, &{Upstream.hex(&1), hashes.(&1)})
+
+    calls = calls()
+    assert length(for {_name, "eth_getBlockByNumber", _params} <- calls, do: :header) == 3
+    tail = Upstream.hex(@head - 999)
+    assert length(for {_name, "eth_getLogs", [%{"fromBlock" => ^tail}]} <- calls, do: :tail) == 2
+  end
+
+  test "a tail that keeps changing fails the read instead of serving a mix", %{chain: chain} do
+    {hashes, on_header} = reorging(:every)
+    upstream = [hashes: hashes, on_header: on_header]
+    start(chain, "on", [{"a", 1_000, upstream}, {"b", 1_000, upstream}])
+
+    response = get_logs(chain, @head - 2_999, @head)
+
+    assert response["error"]
+    refute response["result"]
+  end
+
   defp start(chain, split, upstreams) do
     :ok =
       ChainHelper.put_chain("public", chain, %{
@@ -186,8 +241,10 @@ defmodule Lasso.Integration.LogSplitTest do
             name: name,
             span: span,
             head: @head,
-            fail: opts[:fail],
+            fail: fail(opts[:fail]),
+            rows: opts[:rows] || fn from, to -> from..to end,
             hashes: opts[:hashes] || (&canonical/1),
+            on_header: opts[:on_header] || fn -> :ok end,
             observer: self()
           ],
           ref: ref,
@@ -213,6 +270,29 @@ defmodule Lasso.Integration.LogSplitTest do
 
     await_head(chain)
     flush()
+  end
+
+  defp fail(nil), do: fn _from, _to -> false end
+  defp fail(:always), do: fn _from, _to -> true end
+  defp fail(fun) when is_function(fun, 2), do: fun
+
+  # Hashes that move for the newest blocks from the given header read on: the tail is rewritten
+  # once (`:once`) or on every header read after it (`:every`).
+  defp reorging(mode) do
+    reads = :counters.new(1, [])
+
+    hashes = fn n ->
+      epoch =
+        case {mode, :counters.get(reads, 1)} do
+          {_mode, read} when read < 2 or n <= @head - 5 -> 0
+          {:once, _read} -> 1
+          {:every, read} -> read - 1
+        end
+
+      canonical(n + epoch * 1_000_000)
+    end
+
+    {hashes, fn -> :counters.add(reads, 1, 1) end}
   end
 
   def canonical(n),

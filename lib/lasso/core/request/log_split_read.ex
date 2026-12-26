@@ -175,16 +175,25 @@ defmodule Lasso.RPC.LogSplitRead do
         release([tail])
         index = length(plan.pieces)
 
-        with {:ok, answer} <- read_piece(read, ctx, plan, index, tail.piece, requester, failed),
-             {:ok, ^moved} <- header_hash(read.to, ctx, requester) do
-          {:ok, kept ++ [answer]}
-        else
-          {:ok, _again} ->
-            release(kept)
+        case read_piece(read, ctx, plan, index, tail.piece, requester, failed) do
+          {:ok, answer} ->
+            case header_hash(read.to, ctx, requester) do
+              {:ok, ^moved} ->
+                {:ok, kept ++ [answer]}
 
-            {:error,
-             JError.new(-32_000, "The range's newest blocks changed while it was read, retry"),
-             ctx}
+              {:ok, _again} ->
+                release(kept ++ [answer])
+
+                {:error,
+                 JError.new(
+                   -32_000,
+                   "The range's newest blocks changed while it was read, retry"
+                 ), answer.ctx}
+
+              {:error, _error, _ctx} = error ->
+                release(kept ++ [answer])
+                error
+            end
 
           {:error, _error, _ctx} = error ->
             release(kept)
@@ -245,7 +254,7 @@ defmodule Lasso.RPC.LogSplitRead do
 
         {:error, reason} ->
           {:error, JError.new(-32_000, "Upstream logs pieces did not join (#{reason}), retry"),
-           ctx}
+           List.last(held).ctx}
       end
 
     release(held)
