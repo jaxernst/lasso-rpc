@@ -7,7 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.1] - 2026-12-26
+
+### Security
+
+**Set `RELEASE_COOKIE` if you run the container image without one.** Until now, a container started without it opened Erlang's clustering ports, protected only by a secret that is the same in every copy of that image. So did a download started with `CLUSTER_DNS_QUERY` set and no cookie. Anyone who could reach those ports could run code in Lasso and read its provider keys.
+
+- **Not affected:** Compose installs, which set their own cookie.
+- **Who can reach the ports:** publishing only port 4000 keeps them closed outside the host, unless the container uses host networking. Other containers on the same network can reach them; in Kubernetes that's usually every pod in the cluster.
+- **What changed:** Lasso opens those ports only when `RELEASE_COOKIE` is set, in the container and in the downloads. Without it, a node runs alone, and `lasso reload`, `rpc`, `remote`, `stop` and `pid` say that they need it. Check any health check or shutdown hook that calls them.
+- **If your nodes form a cluster,** set the same private cookie on all of them before you upgrade (`openssl rand -hex 32`), or each one runs alone and the dashboard stops showing the others.
+- **If you can't upgrade,** set the cookie and restart.
+- **If someone you don't trust could reach those ports,** replace your provider keys.
+
+### Fixed
+
+- `newHeads` subscriptions work on Base with the default public profile, through `base_publicnode`. Before, they were refused with `Failed to create subscription`. `config/examples/chainstack.yml` sets the same.
+
 ## [0.16.0] - 2026-12-26
+
+Not published on its own; its changes ship in 0.16.1.
 
 ### Added
 
@@ -19,7 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Base and Robinhood Chain defaults.** `base_bloxroute` and `robinhood_bloxroute` are no longer in the shipped public profile. By default, Base `eth_getLogs` ranges with more than 50,000 blocks between `fromBlock` and `toBlock` are now refused with that limit; before, it was 65,536. Nothing else stops working on either chain.
+- **Base and Robinhood Chain defaults.** `base_bloxroute` and `robinhood_bloxroute` are no longer in the shipped public profile. By default, Base `eth_getLogs` ranges with more than 50,000 blocks between `fromBlock` and `toBlock` are now refused with that limit; before, the widest was 42,496. Nothing else stops working on either chain.
 - **World Chain defaults.** `world_quicknode` is no longer in the shipped public profile. By default, World Chain `eth_getLogs` ranges with more than 98 blocks between `fromBlock` and `toBlock`, and `eth_getBlockReceipts`, no longer work. Add a provider that serves them to your own profile if you need either. Other World Chain reads go to `world_alchemy`, and recent blocks and state also to `world_blockvectra`.
 - Standalone archives attach to a release per platform. The Linux archives are attached once every Linux check passes, and the macOS archive once its own checks pass, which can be later. Each archive keeps its own `.sha256` file and SBOM, and an attached file is never replaced. See [Standalone Archives](docs/DEPLOYMENT.md#standalone-archives).
 - Lasso's own failures reach clients with fixed messages, such as `Network error: connection refused`, `WebSocket disconnected` and `Internal error` in place of `Unknown error`, and the `data.reason` of an unencodable request, `-32600` encode error or `-32600` request configuration error is the fixed `unencodable`, `encode_error` or `request_build_error`. A known payload reason such as `invalid_client_id` now reads without the leading colon.
@@ -31,7 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Subscriptions on Optimism, Unichain, World Chain and Robinhood Chain.** One provider on each of these chains in the shipped public profile now has a WebSocket address: `optimism_publicnode`, `unichain_publicnode`, `world_alchemy` and `robinhood_publicnode`, so `eth_subscribe` works on every chain in it. Before, no provider on these chains had one, and every subscription failed. Lasso keeps a `newHeads` subscription open to each, as it does on other chains.
+- **Subscriptions on Optimism, Unichain, World Chain and Robinhood Chain.** One provider on each of these chains in the shipped public profile now has a WebSocket address: `optimism_publicnode`, `unichain_publicnode`, `world_alchemy` and `robinhood_publicnode`, so `eth_subscribe` now works on these four chains too. Before, no provider on these chains had one, and every subscription failed. Lasso keeps a `newHeads` subscription open to each, as it does on other chains.
 - **Where Optimism history starts.** The shipped public profile now declares it for two providers, both at block 105,235,063, the Bedrock upgrade: `optimism_sentio` for logs and `optimism_tenderly` for blocks, receipts and state, such as balances, calls and storage. Reads of older blocks go to the profile's other providers. If your own profile uses either endpoint, add the same `history_from`.
 - A node that refuses a wide `eth_getLogs` in geth's words, `exceed maximum block range: 10000`, now counts as a block range refusal, so Lasso learns the node's log span limit. Before, the refusal wasn't recognised: Lasso still moved on to another upstream, but it never learned the limit, so every wide read kept trying that node first. It learns the same from `eth_getLogs is limited to 5,000 block range`, BlockPI's wording, from `eth_getLogs is limited to a 5,000 range`, and from `block range greater than 1000 max`. Each rule needs the number after the wording.
 - **Base and Base Sepolia block time.** The shipped public profile and the Chainstack example set `block_time_ms` to 200, down from 2000, because both chains now make a block every 200 ms. Head comparison takes this value as the chain's real pace, so at 2000 it credited a tenth of the blocks an earlier answer had missed and could place a healthy upstream behind its peers. A subscription that moves to another upstream now recovers up to 150 missed blocks on Base, 30 seconds, instead of 100. With `head_policy` on, a Base floor now lasts 2.2 s instead of 4 s: one block plus the two-second agreement window. An upstream that is up to two seconds behind now counts as current, as on Arbitrum. Both files also set `lag_alert_threshold_blocks` to 20, up from 5, so the dashboard shows an upstream as lagging once it is more than 20 blocks, about four seconds, behind. If your own Base profile sets `block_time_ms: 2000`, change it to 200.
@@ -1031,8 +1050,9 @@ With no host hook configured, routing, replies and wire bytes are unchanged.
 - Credo and Dialyzer static analysis
 - Comprehensive test suite (unit + integration)
 
-[Unreleased]: https://github.com/jaxernst/lasso-rpc/compare/v0.16.0...HEAD
-[0.16.0]: https://github.com/jaxernst/lasso-rpc/compare/v0.15.1...v0.16.0
+[Unreleased]: https://github.com/jaxernst/lasso-rpc/compare/v0.16.1...HEAD
+[0.16.1]: https://github.com/jaxernst/lasso-rpc/compare/v0.15.1...v0.16.1
+[0.16.0]: https://github.com/jaxernst/lasso-rpc/releases/tag/v0.16.1
 [0.15.1]: https://github.com/jaxernst/lasso-rpc/compare/v0.15.0...v0.15.1
 [0.15.0]: https://github.com/jaxernst/lasso-rpc/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/jaxernst/lasso-rpc/compare/v0.13.0...v0.14.0

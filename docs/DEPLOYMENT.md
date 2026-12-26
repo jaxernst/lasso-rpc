@@ -41,7 +41,7 @@ requires Docker Compose and OpenSSL for generating local secrets:
 
 ```bash
 mkdir lasso && cd lasso
-curl --fail --location https://github.com/jaxernst/lasso-rpc/releases/download/v0.16.0/compose.yml --output compose.yml
+curl --fail --location https://github.com/jaxernst/lasso-rpc/releases/download/v0.16.1/compose.yml --output compose.yml
 (umask 077; printf 'SECRET_KEY_BASE=%s\nRELEASE_COOKIE=%s\n' "$(openssl rand -hex 64)" "$(openssl rand -hex 32)" > .env)
 docker compose up -d --wait
 curl --fail http://localhost:4000/api/health
@@ -241,7 +241,10 @@ each boot, and writes benchmark snapshots under the release's `tmp` directory
 distribution (`rpc`, `remote`, `stop`, `restart`, `pid` and `reload`) report
 that distribution is off; stop the node with SIGTERM.
 
-Setting `RELEASE_COOKIE` or `CLUSTER_DNS_QUERY` turns distribution on. A
+Setting `RELEASE_COOKIE` turns distribution on, in a release and in the
+container image. Without it a node runs alone, whatever `CLUSTER_DNS_QUERY` or
+`RELEASE_DISTRIBUTION` say, and logs at start that it ignores them, because the
+cookie written into a release at build time is the same in every copy. A
 distributed node refuses to start without `SECRET_KEY_BASE` and `LASSO_NODE_ID`,
 because cluster members need distinct IDs and a shared signing secret. Set all
 three for a server you operate:
@@ -289,7 +292,7 @@ the defaults for a node that serves a whole application fleet.
 | Variable | Description |
 |----------|-------------|
 | `SECRET_KEY_BASE` | Phoenix signing/encryption secret. Generate with `mix phx.gen.secret` (64+ bytes). Required with distribution; without it a node generates one per boot, which signs out dashboard sessions on restart |
-| `RELEASE_COOKIE` | Erlang distribution secret. Setting it turns distribution on |
+| `RELEASE_COOKIE` | Erlang distribution secret. Setting it turns distribution on; without it the node runs alone |
 | `LASSO_NODE_ID` | Unique, stable identifier for this node. Required with distribution. Convention: use region names (e.g., `us-east-1`) for geo-distributed deployments |
 | `PHX_HOST` | Public hostname for URL generation (e.g., `rpc.example.com`) |
 | `PHX_SERVER` | Optional. Production releases already serve HTTP (`server: true` in `config/prod.exs`) |
@@ -527,7 +530,7 @@ For each release/container instance, set:
 |----------|---------|---------|
 | `RELEASE_DISTRIBUTION` | `name` | Enable long node names |
 | `RELEASE_NODE` | `lasso@10.0.0.11` | This node's name, using its reachable private IP |
-| `RELEASE_COOKIE` | Shared secret | Same private value on every node |
+| `RELEASE_COOKIE` | Shared secret | Same private value on every node. Without it the node ignores the other settings here and runs alone |
 | `CLUSTER_DNS_QUERY` | `lasso.internal` | DNS A record containing all node IPs |
 | `CLUSTER_NODE_BASENAME` | `lasso` | Must match the name before `@` |
 | `LASSO_NODE_ID` | `us-east-1` | Unique observability identity |
@@ -596,9 +599,9 @@ The dashboard aggregates data across all nodes for unified observability with re
 |----------|----------|-------------|
 | `CLUSTER_DNS_QUERY` | For clustering | DNS name for node discovery |
 | `CLUSTER_NODE_BASENAME` | For clustering | Erlang distribution node basename |
-| `RELEASE_DISTRIBUTION` | No | `name` when `RELEASE_COOKIE` or `CLUSTER_DNS_QUERY` is set, otherwise `none` |
+| `RELEASE_DISTRIBUTION` | No | `name` in a release and `sname` in the container image when `RELEASE_COOKIE` is set. Without `RELEASE_COOKIE` it is always `none` |
 | `RELEASE_NODE` | For clustering | `<basename>@<reachable-private-IP>` |
-| `RELEASE_COOKIE` | For clustering and operator commands | Private distribution secret; turns distribution on; identical across cluster members. Generate it with `openssl rand -hex 32`. A value that starts with `+` or `-` is used with a `lasso` prefix, because `erl` parses such arguments as flags |
+| `RELEASE_COOKIE` | For clustering and operator commands | Private distribution secret; turns distribution on, which stays off without it; identical across cluster members. Generate it with `openssl rand -hex 32`. A value that starts with `+` or `-` is used with a `lasso` prefix, because `erl` parses such arguments as flags |
 
 ### Provider Keys
 
