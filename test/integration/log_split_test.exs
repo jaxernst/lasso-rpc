@@ -594,6 +594,23 @@ defmodule Lasso.Integration.LogSplitTest do
     assert {from, to} == {Upstream.hex(20_001), Upstream.hex(23_000)}
   end
 
+  test "a piece started late in a read gets its share of the time left, not less",
+       %{chain: chain} do
+    slow_whole = fn from, to -> if to - from + 1 == 30_000, do: 2_500, else: 0 end
+    whole_refused = fn from, to -> if to - from + 1 == 30_000, do: :size, else: false end
+
+    start(chain, "split", [
+      {"a", 100_000, rows: sparse(), declare: false, delay: slow_whole, fail: whole_refused},
+      {"b", 10_000, rows: sparse(), declare: false}
+    ])
+
+    {elapsed_us, response} = :timer.tc(fn -> get_logs(chain, 15_001, 45_000) end)
+
+    assert %{"result" => rows} = response
+    assert length(rows) == 30
+    assert elapsed_us > 2_500_000
+  end
+
   test "a chain's piece cap decides which reads split", %{chain: chain} do
     start(chain, "split", [{"a", 1_000}, {"b", 1_000}], "off", %{log_range_pieces: 4})
 

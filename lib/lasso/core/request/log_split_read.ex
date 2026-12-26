@@ -509,11 +509,13 @@ defmodule Lasso.RPC.LogSplitRead do
       end)
 
   # A child is one send: the root reserved it, and a failover is the root starting the piece
-  # again without the provider that failed it.
+  # again without the provider that failed it. Its clock starts when it does, so its time runs
+  # to `until_us` and not from the caller's start.
   defp child_opts(%{ctx: ctx, count: count}, until_us, excluded) do
     %{
       ctx.opts
       | split_sends: 1,
+        plug_start_time: nil,
         split_count: count,
         timeout_ms: max(div(until_us - now_us(), 1_000), 1),
         exclude_providers: Enum.uniq(ctx.opts.exclude_providers ++ excluded),
