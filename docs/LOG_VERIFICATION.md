@@ -64,6 +64,7 @@ Costs of the wide check:
 - Two operators on the same wrong block agree, and the answer is served `compared`.
 - With only two operators, a peer on an abandoned block whose header service is slow or refuses reads can't back the lane with its own header, so an honest lane becomes the retryable error during a reorg.
 - Wide proofs on a node share eight slots for block evidence and sixteen for headers. A few slow disagreements on a node, four in our tests, send every other wide disagreement into the retryable error until they end. One-block checks aren't affected.
+- The check's reads use up each provider's rate allowance like any other read. When a provider refuses one with 429, ordinary reads try that provider last until its rest ends; with `priority`, they go to the next provider in the list, which may be a paid one.
 - A proof is a chain of about five reads, one after another, within the request's deadline. At about 100 ms a read, some honest disagreements end in the retryable error, and a wrong answer can be served, marked `proof_late`, when the third operator's header comes late.
 
 ## Operator keys
