@@ -853,7 +853,11 @@ The proof reads, within its fetch slots and deadline and all at once per height:
   answered neither side, within the request's routing scope, so that with one side disproven a
   third header can still refute the other; an instance that does not
   return them all in time gives way to the next, which is asked for all of them again, and a
-  block one answer has no evidence of yet is fetched by hash.
+  block one answer has no evidence of yet is fetched by hash. When the answers' rows already
+  name different blocks at some height, the first such instance's headers are read beside the
+  evidence, and the proof takes them only where it would read them; those reads are wasted when
+  both answers end disproven or that instance is no longer first, at most one header per
+  differing height, and a dropped read still holds its fetch slot until it ends.
 
 Each answer keeps the tracked head snapshot of the instance that answered, recorded with its
 observation time when the attempt was sent, across failover and missing-block recovery. The proof
