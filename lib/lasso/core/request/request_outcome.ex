@@ -265,7 +265,7 @@ defmodule Lasso.RPC.RequestOutcome do
       effective_profile: ctx.effective_profile,
       fallback_depth: ctx.fallback_depth,
       fallback_reason: ctx.fallback_reason,
-      dispatch_certainty: get_in(ctx.request, [:request_dispatch_certainty]),
+      dispatch_certainty: dispatch_certainty(ctx),
       elapsed_us: elapsed_us,
       head_policy: HeadPolicy.metadata(ctx),
       learning_decision:
@@ -285,6 +285,14 @@ defmodule Lasso.RPC.RequestOutcome do
       circuit_breaker_state: ctx.circuit_breaker_state
     }
   end
+
+  # A split read's root dispatches nothing itself: a served read's pieces were sent, and a
+  # failed read's sends may or may not have reached their providers.
+  defp dispatch_certainty(%{read_sends: sends, log_split: split})
+       when is_integer(sends) and sends > 0,
+       do: if(split, do: :dispatched, else: :indeterminate)
+
+  defp dispatch_certainty(ctx), do: get_in(ctx.request, [:request_dispatch_certainty])
 
   @doc false
   def actor_scope(nil), do: nil

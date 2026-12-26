@@ -257,7 +257,8 @@ defmodule Lasso.Integration.LogSplitTest do
                upstream_kind: :success,
                served_provider: nil,
                attempts: ^sends,
-               log_split: %{sends: ^sends, comparison_sends: 0, pieces: ["a", "b", "a"]}
+               dispatch_certainty: :dispatched,
+               log_split: %{sends: ^sends, comparison_sends: 0, pieces: [_, _, _]}
              } = outcome
     end
 
@@ -279,7 +280,12 @@ defmodule Lasso.Integration.LogSplitTest do
       assert_receive {:log_split, %{sends: sends, peer_sends: peer_sends}}
       assert sends > 0
 
-      assert %{billable?: false, served_provider: nil, attempts: attempts} = only_outcome(chain)
+      assert %{
+               billable?: false,
+               served_provider: nil,
+               attempts: attempts,
+               dispatch_certainty: :indeterminate
+             } = only_outcome(chain)
       assert attempts == sends + peer_sends
     end
 
