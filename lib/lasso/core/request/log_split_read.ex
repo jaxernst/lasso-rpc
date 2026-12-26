@@ -109,6 +109,8 @@ defmodule Lasso.RPC.LogSplitRead do
     end
   end
 
+  defp after_whole(_read, _ctx, result, _requester), do: result
+
   # Every provider holding the range rests, so a smaller range cannot help: the answer is the
   # rate error with the time the first of them is back.
   defp busy(retry_at) do
@@ -120,8 +122,6 @@ defmodule Lasso.RPC.LogSplitRead do
       source: :lasso
     )
   end
-
-  defp after_whole(_read, _ctx, result, _requester), do: result
 
   defp pieces(read, ctx, plan, requester, failed \\ []) do
     tail? = read.to >= read.head - LogSplit.depth(read.block_time_ms) + 1

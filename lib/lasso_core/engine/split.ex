@@ -1,0 +1,398 @@
+defmodule LassoCore.Engine.Split do
+  @moduledoc """
+  The root of a split numeric `eth_getLogs` read: one lifecycle and one finish for all its
+  pieces.
+
+  The root owns every piece's state, one allowance of sends, the caller's deadline and the
+  read's only answer. Each child is one send: an ordinary request for one piece's range, which
+  runs the request pipeline unchanged and reports one result. A failover is the root starting
+  that piece again without the provider that failed it, so no send leaves without the root
+  reserving it first, and only the root allows another send, a reread of the tail or the answer.
+
+  `new/1` takes the plan: `pieces` in block order, `sends` (the allowance, `pieces + 4` from
+  `LassoCore.LogSplit`), optional `spent` (sends already made for this read, such as a failed
+  whole send), `providers` (the candidate ids), `parallel` (children at once), `deadline_us`,
+  `floor_us` (the least time an attempt gets), `max_pieces` and `tail` (the newest piece reaches
+  the unsettled depth, so it is never halved).
+
+  Events:
+    * `:start`;
+    * `{:header, ref, {:ok, hash} | :failed, sends}`: the hash of the range's last block;
+    * `{:piece, ref, {:ok, facts}}`, where `facts` holds `provider`, `comparison`, `peer_sends`
+      and `sends`;
+    * `{:piece, ref, {:failed, failure}}`, where `failure` holds `provider`, `class`, `sends` and,
+      for a rest, `retry_at_us`;
+    * `{:join, :ok | {:error, reason}}`: whether the held pieces join;
+    * `:timeout`, delivered at the deadline.
+
+  A child's `sends` is 0 or 1. A failure's `class` is `:retry` (another provider may serve the
+  piece), `:size` (the provider refused the piece's size or range), `:rate` (the provider rests
+  until `retry_at_us`) or `:final` (the error is the answer whoever is asked).
+
+  Commands, in execution order:
+    * `{:header, ref, until_us}` reads the last block's hash;
+    * `{:piece, ref, index, {from, to}, excluded, until_us}` starts a child;
+    * `{:discard, index}` drops a held piece's bytes before it is read again;
+    * `{:cancel, refs}` stops running children; their late results are answered with
+      `{:release, ref}`, never with a send or a second answer;
+    * `{:join, indexes}` joins the held pieces in block order;
+    * `{:finish, {kind, value, totals}}`, once, where `kind` is `:served` (with each piece's
+      provider in block order and the weakest comparison), `:busy` (the earliest retry time) or
+      `:error`, and `totals` counts pieces, sends, comparison sends and the most children in
+      flight.
+
+  The header pair runs on every split read: one read before the newest piece and one after
+  every piece is held. A changed hash reads the newest piece once more; a second change ends the
+  read. A failure the root cannot answer with another send ends the read: never a shorter list.
+  """
+
+  @strength [:none, :not_compared, :compared, :other_disproven, :settled, :proven]
+
+  @spec new(map()) :: map()
+  def new(%{pieces: [_ | _] = pieces, sends: sends} = plan) when is_integer(sends) do
+    count = length(pieces)
+
+    %{
+      phase: :new,
+      plan: plan,
+      count: count,
+      pieces: number(pieces, 1, %{}),
+      queue: :lists.reverse(seq(1, count), []),
+      running: %{},
+      next_ref: 1,
+      sends: sends,
+      spent: Map.get(plan, :spent, 0),
+      peer_sends: 0,
+      in_flight: 0,
+      most_in_flight: 0,
+      anchor: :none,
+      reread: false,
+      rate: :none,
+      halved: []
+    }
+  end
+
+  @doc "Processes one event at `now_us` and returns the commands in execution order."
+  @spec step(map(), term(), integer()) :: {map(), list()}
+  def step(%{phase: :done} = state, {:header, ref, _result, _sends}, _now_us),
+    do: {state, [{:release, ref}]}
+
+  def step(%{phase: :done} = state, {:piece, ref, _result}, _now_us),
+    do: {state, [{:release, ref}]}
+
+  def step(%{phase: :done} = state, _event, _now_us), do: {state, []}
+
+  def step(%{phase: :new} = state, :start, now_us) do
+    case reserve(%{state | phase: :anchor}) do
+      {:ok, state} -> header(state, now_us)
+      :none -> finish(state, {:error, :no_sends})
+    end
+  end
+
+  def step(%{running: running} = state, {:header, ref, result, sends}, now_us) do
+    case Map.get(running, ref) do
+      :header -> header_result(settle_sends(drop(state, ref), sends), result, now_us)
+      _unknown -> {state, [{:release, ref}]}
+    end
+  end
+
+  def step(%{running: running} = state, {:piece, ref, result}, now_us) do
+    case Map.get(running, ref) do
+      {:piece, index} -> piece_result(drop(state, ref), index, result, now_us)
+      _unknown -> {state, [{:release, ref}]}
+    end
+  end
+
+  def step(%{phase: :join} = state, {:join, :ok}, _now_us), do: finish(state, served(state))
+
+  def step(%{phase: :join} = state, {:join, {:error, reason}}, _now_us),
+    do: finish(state, {:error, {:join, reason}})
+
+  def step(state, :timeout, _now_us), do: stop(state, [], {:error, :deadline})
+
+  defp header_result(%{phase: :anchor} = state, {:ok, hash}, now_us),
+    do: launch(%{state | phase: :pieces, anchor: hash}, now_us, [])
+
+  defp header_result(%{phase: :settle, anchor: hash, count: count} = state, {:ok, hash}, _now_us),
+    do: {%{state | phase: :join}, [{:join, seq(1, count)}]}
+
+  defp header_result(
+         %{phase: :settle, reread: false, count: newest, pieces: pieces} = state,
+         {:ok, moved},
+         now_us
+       ) do
+    piece = %{Map.get(pieces, newest) | status: :queued, excluded: []}
+
+    state = %{
+      state
+      | phase: :pieces,
+        anchor: moved,
+        reread: true,
+        pieces: Map.put(pieces, newest, piece),
+        queue: [newest]
+    }
+
+    launch(state, now_us, [{:discard, newest}])
+  end
+
+  defp header_result(%{phase: :settle} = state, {:ok, _again}, _now_us),
+    do: finish(state, {:error, :tail_moving})
+
+  defp header_result(state, _failed, _now_us), do: stop(state, [], {:error, :header})
+
+  defp piece_result(state, index, {:ok, facts}, now_us) do
+    %{pieces: pieces, peer_sends: peer_sends} =
+      state = settle_sends(state, Map.get(facts, :sends, 1))
+
+    state = %{
+      state
+      | peer_sends: peer_sends + Map.get(facts, :peer_sends, 0),
+        pieces: Map.put(pieces, index, %{Map.get(pieces, index) | status: {:held, facts}})
+    }
+
+    launch(state, now_us, [])
+  end
+
+  defp piece_result(state, index, {:failed, failure}, now_us) do
+    %{pieces: pieces} = state = settle_sends(state, Map.get(failure, :sends, 1))
+    %{excluded: excluded} = piece = Map.get(pieces, index)
+    piece = %{piece | status: :queued, excluded: exclude(excluded, Map.get(failure, :provider))}
+    state = %{state | pieces: Map.put(pieces, index, piece)}
+
+    case Map.get(failure, :class) do
+      :final ->
+        stop(state, [], {:error, {:piece, index}})
+
+      :rate ->
+        retry(note_rate(state, Map.get(failure, :retry_at_us)), index, piece, now_us)
+
+      :size ->
+        if left?(state, piece),
+          do: retry(state, index, piece, now_us),
+          else: halve(state, index, piece, now_us)
+
+      _retry ->
+        retry(state, index, piece, now_us)
+    end
+  end
+
+  defp retry(%{queue: queue} = state, index, piece, now_us) do
+    if left?(state, piece),
+      do: launch(%{state | queue: [index | queue]}, now_us, []),
+      else: stop(state, [], exhausted(state, index))
+  end
+
+  defp exhausted(%{rate: :none}, index), do: {:error, {:piece, index}}
+  defp exhausted(%{rate: retry_at}, _index), do: {:busy, retry_at}
+
+  # Every provider refused the piece's size, so it is halved once and its halves are paid from
+  # the allowance. The newest piece is never halved while it reaches the unsettled depth.
+  defp halve(state, index, %{range: {from, to} = range}, now_us) do
+    %{plan: plan, count: count, halved: halved, sends: sends, spent: spent, queue: queue} = state
+
+    refused =
+      :lists.member(range, halved) or to == from or
+        (index == count and Map.get(plan, :tail, false)) or
+        count + 1 > Map.get(plan, :max_pieces, count + 1) or
+        sends - spent - length(queue) < 2
+
+    if refused,
+      do: stop(state, [], {:error, {:size, index}}),
+      else: launch(split_piece(state, index, from, to), now_us, [])
+  end
+
+  defp split_piece(state, index, from, to) do
+    %{pieces: pieces, count: count, queue: queue, halved: halved} = state
+    middle = from + div(to - from, 2)
+    lower = %{range: {from, middle}, status: :queued, excluded: []}
+    upper = %{range: {middle + 1, to}, status: :queued, excluded: []}
+
+    moved =
+      :lists.foldl(
+        fn
+          i, acc when i < index -> Map.put(acc, i, Map.get(pieces, i))
+          i, acc when i == index -> acc |> Map.put(i, lower) |> Map.put(i + 1, upper)
+          i, acc -> Map.put(acc, i + 1, Map.get(pieces, i))
+        end,
+        %{},
+        seq(1, count)
+      )
+
+    shifted = :lists.map(fn i -> if(i > index, do: i + 1, else: i) end, queue)
+
+    %{
+      state
+      | pieces: moved,
+        count: count + 1,
+        queue: [index, index + 1 | shifted],
+        halved: [{from, middle}, {middle + 1, to} | halved]
+    }
+  end
+
+  # Starts queued pieces up to the window while the allowance and the deadline admit them, and
+  # moves on to the closing header read once every piece is held.
+  defp launch(%{queue: [], in_flight: 0} = state, now_us, commands) do
+    if all_held?(state) do
+      case reserve(%{state | phase: :settle}) do
+        {:ok, state} ->
+          {state, header_commands} = header(state, now_us)
+          {state, commands ++ header_commands}
+
+        :none ->
+          stop(state, commands, {:error, :no_sends})
+      end
+    else
+      {state, commands}
+    end
+  end
+
+  defp launch(%{queue: []} = state, _now_us, commands), do: {state, commands}
+
+  defp launch(
+         %{queue: [index | rest], in_flight: in_flight, plan: plan} = state,
+         now_us,
+         commands
+       ) do
+    cond do
+      in_flight >= Map.get(plan, :parallel, 1) ->
+        {state, commands}
+
+      not admitted?(state, now_us) ->
+        stop(state, commands, {:error, :deadline})
+
+      true ->
+        case reserve(state) do
+          {:ok, state} -> start_piece(state, index, rest, now_us, commands)
+          :none -> stop(state, commands, exhausted(state, index))
+        end
+    end
+  end
+
+  defp start_piece(state, index, rest, now_us, commands) do
+    {ref, state} = new_ref(state)
+    %{pieces: pieces, running: running, in_flight: in_flight, most_in_flight: most} = state
+    %{range: range, excluded: excluded} = piece = Map.get(pieces, index)
+
+    state = %{
+      state
+      | queue: rest,
+        running: Map.put(running, ref, {:piece, index}),
+        pieces: Map.put(pieces, index, %{piece | status: :running}),
+        in_flight: in_flight + 1,
+        most_in_flight: max(most, in_flight + 1)
+    }
+
+    command = {:piece, ref, index, range, excluded, until(state, now_us, 0)}
+    launch(state, now_us, commands ++ [command])
+  end
+
+  defp header(state, now_us) do
+    {ref, %{running: running} = state} = new_ref(state)
+    state = %{state | running: Map.put(running, ref, :header)}
+    {state, [{:header, ref, until(state, now_us, 1)}]}
+  end
+
+  # The time an attempt gets: what is left, shared by the rounds still to run, never under the
+  # floor.
+  defp until(%{plan: plan} = state, now_us, extra_rounds) do
+    rounds = max(rounds_left(state) + extra_rounds, 1)
+    left = Map.fetch!(plan, :deadline_us) - now_us
+    now_us + max(div(left, rounds), Map.get(plan, :floor_us, 0))
+  end
+
+  defp admitted?(%{plan: plan} = state, now_us) do
+    left = Map.fetch!(plan, :deadline_us) - now_us
+    (rounds_left(state) + 1) * Map.get(plan, :floor_us, 0) <= left
+  end
+
+  defp rounds_left(%{plan: plan, queue: queue, in_flight: in_flight}) do
+    parallel = Map.get(plan, :parallel, 1)
+    div(length(queue) + in_flight + parallel - 1, parallel)
+  end
+
+  defp reserve(%{sends: sends, spent: spent} = state) when spent < sends,
+    do: {:ok, %{state | spent: spent + 1}}
+
+  defp reserve(_state), do: :none
+
+  # A child refused before sending returns its reservation.
+  defp settle_sends(%{spent: spent} = state, 0), do: %{state | spent: spent - 1}
+  defp settle_sends(state, _sent), do: state
+
+  defp drop(%{running: running, in_flight: in_flight} = state, ref) do
+    in_flight =
+      case Map.get(running, ref) do
+        {:piece, _index} -> in_flight - 1
+        _header -> in_flight
+      end
+
+    %{state | running: Map.put(running, ref, :ended), in_flight: in_flight}
+  end
+
+  defp left?(%{plan: plan}, %{excluded: excluded}),
+    do: :lists.any(fn id -> not :lists.member(id, excluded) end, Map.fetch!(plan, :providers))
+
+  defp exclude(excluded, nil), do: excluded
+
+  defp exclude(excluded, provider),
+    do: if(:lists.member(provider, excluded), do: excluded, else: [provider | excluded])
+
+  defp note_rate(%{rate: :none} = state, at) when is_integer(at), do: %{state | rate: at}
+
+  defp note_rate(%{rate: earlier} = state, at) when is_integer(at),
+    do: %{state | rate: min(earlier, at)}
+
+  defp note_rate(state, _at), do: state
+
+  defp all_held?(%{pieces: pieces, count: count}),
+    do: :lists.all(fn i -> match?(%{status: {:held, _}}, Map.get(pieces, i)) end, seq(1, count))
+
+  defp new_ref(%{next_ref: ref} = state), do: {ref, %{state | next_ref: ref + 1}}
+
+  defp served(%{pieces: pieces, count: count}) do
+    facts = :lists.map(fn i -> held_facts(Map.get(pieces, i)) end, seq(1, count))
+    sources = :lists.map(fn f -> Map.get(f, :provider) end, facts)
+    {:served, %{sources: sources, comparison: weakest(facts)}}
+  end
+
+  defp held_facts(%{status: {:held, facts}}), do: facts
+
+  defp weakest(facts) do
+    ranks = :lists.map(fn f -> strength(Map.get(f, :comparison, :none), @strength, 0) end, facts)
+    :lists.nth(:lists.min(ranks) + 1, @strength)
+  end
+
+  defp strength(_comparison, [], _rank), do: 0
+  defp strength(comparison, [comparison | _rest], rank), do: rank
+  defp strength(comparison, [_other | rest], rank), do: strength(comparison, rest, rank + 1)
+
+  defp running_refs(%{running: running}) do
+    refs = :lists.filter(fn ref -> Map.get(running, ref) != :ended end, Map.keys(running))
+    :lists.sort(fn a, b -> a <= b end, refs)
+  end
+
+  # Ends the read and cancels the children still running.
+  defp stop(state, commands, outcome) do
+    {state, finish_commands} = finish(state, outcome)
+
+    case running_refs(state) do
+      [] -> {state, commands ++ finish_commands}
+      refs -> {state, commands ++ [{:cancel, refs} | finish_commands]}
+    end
+  end
+
+  defp finish(state, {kind, value}) do
+    %{count: count, spent: spent, peer_sends: peer_sends, most_in_flight: most} = state
+    totals = %{pieces: count, sends: spent, peer_sends: peer_sends, most_in_flight: most}
+    {%{state | phase: :done}, [{:finish, {kind, value, totals}}]}
+  end
+
+  defp number([], _index, acc), do: acc
+
+  defp number([range | rest], index, acc),
+    do:
+      number(rest, index + 1, Map.put(acc, index, %{range: range, status: :queued, excluded: []}))
+
+  defp seq(from, to) when from > to, do: []
+  defp seq(from, to), do: [from | seq(from + 1, to)]
+end
