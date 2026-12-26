@@ -137,7 +137,8 @@ defmodule Lasso.RPC.LogSplitRead do
         root(read, ctx, plan, requester, sent)
 
       {:busy, retry_at} ->
-        {:error, busy(retry_at), ctx}
+        {:error, busy(retry_at),
+         %{ctx | read_sends: lane_sends(whole_ctx) + peer_sends(whole_ctx)}}
 
       _today ->
         result
