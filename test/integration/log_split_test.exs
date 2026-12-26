@@ -115,11 +115,24 @@ defmodule Lasso.Integration.LogSplitTest do
     chain: chain
   } do
     start(chain, "on", [{"a", 1_000}, {"b", 1_000}])
+    test = self()
+    handler = "log-split-#{chain}"
+
+    :telemetry.attach(
+      handler,
+      [:lasso, :rpc, :log_split],
+      fn _event, totals, meta, _config -> send(test, {:log_split, totals, meta}) end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
 
     response = get_logs(chain, 10_001, 13_000)
 
     assert Enum.map(response["result"], & &1["blockNumber"]) ==
              Enum.map(10_001..13_000, &Upstream.hex/1)
+
+    assert_receive {:log_split, %{pieces: 3, sends: 5, most_in_flight: 1}, %{outcome: :served}}
 
     calls = calls()
     assert length(for {_name, "eth_getLogs", _params} <- calls, do: :piece) == 3
