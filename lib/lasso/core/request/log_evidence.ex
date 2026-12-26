@@ -275,7 +275,7 @@ defmodule Lasso.RPC.LogEvidence do
   evidence's, and `facts.beyond` the blocks where that side has rows the evidence's receipts
   cannot judge. A failed read is in none, and evidence from an upstream whose operator is unknown
   is in neither source list. `facts.cut` is true when the proof ran to `deadline_us`, so a read
-  it made, a third instance's headers among them, did not come back in time.
+  it made did not come back in time.
   Without `verify_logs: full` every block is `:unproven` and nothing is read.
   """
   @spec prove(
@@ -812,18 +812,21 @@ defmodule Lasso.RPC.LogEvidence do
     end)
   end
 
-  # When the sides' rows name different blocks at some height, or only one side has rows there, a
-  # third instance's header is likely to be asked for, so the first one's headers by number for
-  # every differing height are read beside the evidence rather than after it. Their results are
-  # taken only where the proof would read that instance's header, after the evidence, and settle
-  # nothing before it does.
+  # When the sides' rows already name different blocks at some height, every differing height will
+  # be asked of a third instance, so the first one's headers by number are read beside the
+  # evidence rather than after it. Their results are taken only where the proof would read that
+  # instance's header, after the evidence, and settle nothing before it does.
   defp read_third(plan, {sides, rows}, numbers, until_us) do
     {lane, _raw} = sides.lane
     {peer, _raw} = sides.peer
 
-    apart? = Enum.any?(numbers, &(named_in(rows.lane, &1) != named_in(rows.peer, &1)))
+    forked? =
+      Enum.any?(numbers, fn n ->
+        named_in(rows.lane, n) not in [nil, named_in(rows.peer, n)] and
+          named_in(rows.peer, n) != nil
+      end)
 
-    with true <- apart?,
+    with true <- forked?,
          [route | _] <-
            third_routes(plan, {:number, Enum.max(numbers)}, [lane, peer], lane, until_us) do
       pending =

@@ -836,8 +836,7 @@ would, and where the walk alone skips its last candidate on a declared limit and
 terminal error from the primary walk ends the request immediately. A terminal error from the
 peer enters error selection, so a held range error wins over invalid params from the peer.
 
-The proof reads the following within its fetch slots and deadline. Each step reads all its
-heights at once, and the steps run one after another unless noted:
+The proof reads, within its fetch slots and deadline and all at once per height:
 
 - evidence for each differing block, from every instance of either answering operator last.
   For a fork the first evidence read uses the height. For other differences it uses a hash
@@ -854,20 +853,15 @@ heights at once, and the steps run one after another unless noted:
   answered neither side, within the request's routing scope, so that with one side disproven a
   third header can still refute the other; an instance that does not
   return them all in time gives way to the next, which is asked for all of them again, and a
-  block one answer has no evidence of yet is fetched by hash. When the answers' rows
-  name different blocks at some height, or only one has rows there, the first such instance's
-  headers are read beside the evidence, and the proof takes them only where it would read them;
-  those reads are wasted when the proof needs no third header, both answers end disproven or that
-  instance is no longer first, at most one header per differing height, and a dropped read still
-  holds its fetch slot until it ends.
+  block one answer has no evidence of yet is fetched by hash.
 
 Each answer keeps the tracked head snapshot of the instance that answered, recorded with its
 observation time when the attempt was sent, across failover and missing-block recovery. The proof
 makes up to two own-header reads per checked height, one per answering side; third-operator
-reads and retries can add calls. A proof that runs to its deadline because a read, a third instance's headers among them, did
-not come back in time reports a disagreement it leaves unsettled as `proof_late`, as it does
-when its result comes after the deadline, and an answer it serves over a disproven one carries
-the same reason. Lasso infers an operator key from the known vendor
+reads and retries can add calls. A proof that runs to its deadline because a read did not come
+back in time reports a disagreement it leaves unsettled as `proof_late`, as it does when its
+result comes after the deadline, and an answer it serves over a disproven one carries the same
+reason. Lasso infers an operator key from the known vendor
 or endpoint host ([Operator keys](LOG_VERIFICATION.md#operator-keys)); a third witness needs a
 key distinct from both answering keys, and evidence from an instance of either answering
 operator, or of an unknown one, never counts as a third operator's.
