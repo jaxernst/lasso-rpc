@@ -271,7 +271,8 @@ defmodule Lasso.ProviderLineIntegrationTest do
     assert {:ok, _} = Commands.check_config(dir)
   end
 
-  test "a chain given another chain id and no providers is refused at once", %{dir: dir} do
+  test "a chain given a chain id the line doesn't serve, and no providers, is refused at once",
+       %{dir: dir} do
     File.write!(Path.join(dir, "public.yml"), """
     ---
     name: Public
@@ -283,8 +284,7 @@ defmodule Lasso.ProviderLineIntegrationTest do
     """)
 
     System.put_env("LASSO_PROVIDERS", "alpha://#{@keys.alpha}")
-    log = capture_log(fn -> assert :ok = ConfigStore.reload() end)
-    assert log =~ "Chain base in profile public sets chain_id 31337"
+    assert :ok = ConfigStore.reload()
     flush()
 
     {time, response} = :timer.tc(fn -> post("/rpc/base", "eth_getBalance") end)

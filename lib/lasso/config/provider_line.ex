@@ -7,8 +7,9 @@ defmodule Lasso.Config.ProviderLine do
   It comes from `LASSO_PROVIDERS` for the public profile, or from a profile's top-level
   `providers` list, where an entry may also be a mapping with `url` and `only`. Each
   entry adds its provider on every chain it serves, or on the chains `only` names, with
-  priority following the order of the list. Chain settings come from the shipped public
-  profile; a chain or provider the profile writes itself wins over them.
+  priority following the order of the list. Providers are matched to a chain by its chain
+  id. Chain settings come from the shipped public profile; a chain or provider the profile
+  writes itself wins over them.
 
   `LASSO_PROVIDERS` replaces the providers the public profile file lists, so the default
   routes serve only the named providers.
@@ -60,70 +61,6 @@ defmodule Lasso.Config.ProviderLine do
   end
 
   def left_out_warning(_body, _slug), do: nil
-
-  @doc """
-  A warning for each chain the profile writes with a `chain_id` other than the one the line
-  knows for that name, naming both, or with the chain id of another chain the line would set
-  up. The line adds no providers to the first, and leaves out the second.
-  """
-  @spec chain_id_warnings(term(), String.t() | nil) :: [String.t()]
-  def chain_id_warnings(body, slug) when is_map(body) do
-    case line(body, slug) do
-      nil ->
-        []
-
-      {path, items, chains} ->
-        served = Enum.uniq(for entry <- parse(items, path), chain <- entry.chains, do: chain)
-
-        for {name, own} <- Enum.sort(chains),
-            known = if(name in served, do: other_chain_id(name, own)),
-            id = own_id(name, own),
-            left_out = Enum.filter(served -- Map.keys(chains), &(shipped_id(&1) == id)),
-            known || left_out != [],
-            do: chain_id_warning(slug, name, own, known, left_out)
-    end
-  catch
-    # A profile with errors gives no warnings: loading it reports the error.
-    {:invalid_profile_config, _path, _reason} -> []
-  end
-
-  def chain_id_warnings(_body, _slug), do: []
-
-  defp chain_id_warning(slug, name, own, known, left_out) do
-    id = own_id(name, own)
-    also = Enum.join(left_out, ", ")
-
-    case known do
-      nil ->
-        "Chain #{name} in profile #{slug} is chain #{id}, so the provider line leaves out " <>
-          "#{also}, which has that chain id"
-
-      known when left_out == [] ->
-        "Chain #{name} in profile #{slug} sets chain_id #{id}, but the provider line's " <>
-          "#{name} is chain #{known}, so the line adds no providers to it"
-
-      known ->
-        "Chain #{name} in profile #{slug} sets chain_id #{id}, but the provider line's " <>
-          "#{name} is chain #{known}, so the line adds no providers to it and leaves out " <>
-          "#{also}, which has that chain id"
-    end
-  end
-
-  defp shipped_id(name), do: ProviderTable.chain_settings(name)["chain_id"]
-
-  # The chain id of a chain the profile writes: its own, else the one the line knows.
-  defp own_id(_name, %{"chain_id" => id}) when is_integer(id), do: id
-  defp own_id(name, _own), do: shipped_id(name)
-
-  # The chain id the line knows for `name` when the profile writes another one, else nil.
-  defp other_chain_id(name, %{"chain_id" => id}) when is_integer(id) do
-    case ProviderTable.chain_settings(name)["chain_id"] do
-      known when is_integer(known) and known != id -> known
-      _ -> nil
-    end
-  end
-
-  defp other_chain_id(_name, _own), do: nil
 
   # The file's own provider line, named by position since an entry holds a key.
   defp own_line(items) when is_list(items),
@@ -305,31 +242,30 @@ defmodule Lasso.Config.ProviderLine do
     end
   end
 
-  # A line chain the profile doesn't write is left out when a chain the profile writes has its
-  # chain id: a profile can't hold one chain id twice.
+  # Providers are matched to a chain by its chain id. A chain the profile writes gets, after
+  # its own, the line's providers for its chain id; a line chain is added when no chain the
+  # profile writes has its id or its name. A chain left without providers is dropped.
   defp build(entries, own) do
-    own_ids = for {name, chain} <- own, id = own_id(name, chain), into: MapSet.new(), do: id
+    served = for entry <- entries, name <- entry.chains, uniq: true, do: name
+    written_ids = MapSet.new(own, fn {name, chain} -> chain_id(name, chain) end)
 
-    line_names =
-      for entry <- entries,
-          name <- entry.chains,
+    added =
+      for name <- served,
           not Map.has_key?(own, name),
-          not MapSet.member?(own_ids, shipped_id(name)),
-          uniq: true,
-          do: name
+          not MapSet.member?(written_ids, shipped_id(name)),
+          do: {name, nil}
 
-    names = Map.keys(own) ++ line_names
-
-    for name <- names, chain = chain(name, entries, Map.get(own, name)), into: %{} do
-      {name, chain}
-    end
+    for {name, chain} <- Map.to_list(own) ++ added,
+        chain = chain(name, served, entries, chain),
+        into: %{},
+        do: {name, chain}
   end
 
-  # A chain the profile writes keeps its own settings and providers; the line fills in the
-  # rest, unless the profile gives the name another chain id. A chain left without providers
-  # is dropped.
-  defp chain(name, entries, own) when is_map(own) or is_nil(own) do
+  # A chain keeps its own settings and providers. Settings it doesn't write, and the line's
+  # providers, come from the shipped chain with its chain id.
+  defp chain(name, served, entries, own) when is_map(own) or is_nil(own) do
     own = own || %{}
+    id = chain_id(name, own)
 
     own_providers =
       case Map.get(own, "providers", []) do
@@ -340,26 +276,39 @@ defmodule Lasso.Config.ProviderLine do
     own_ids = for %{"id" => id} <- own_providers, do: id
 
     line =
-      entries
-      |> Enum.filter(&(name in &1.chains and is_nil(other_chain_id(name, own))))
-      |> Enum.flat_map(&providers(&1, name))
-      |> Enum.with_index(1)
-      |> Enum.map(fn {provider, priority} -> Map.put(provider, "priority", priority) end)
-      |> Enum.reject(&(&1["id"] in own_ids))
+      case Enum.find(served, &(shipped_id(&1) == id)) do
+        nil ->
+          []
+
+        matched ->
+          entries
+          |> Enum.filter(&(matched in &1.chains))
+          |> Enum.flat_map(&providers(&1, matched))
+          |> Enum.with_index(1)
+          |> Enum.map(fn {provider, priority} -> Map.put(provider, "priority", priority) end)
+          |> Enum.reject(&(&1["id"] in own_ids))
+      end
 
     case own_providers ++ line do
       [] ->
         nil
 
       providers ->
-        name
+        ProviderTable.public_chains()
+        |> Enum.find(&(shipped_id(&1) == id))
         |> ProviderTable.chain_settings()
         |> merge(Map.delete(own, "providers"))
         |> Map.put("providers", providers)
     end
   end
 
-  defp chain(_name, _entries, own), do: own
+  defp chain(_name, _served, _entries, own), do: own
+
+  # A chain's id: the one it writes, else the shipped one for its name.
+  defp chain_id(_name, %{"chain_id" => id}) when is_integer(id), do: id
+  defp chain_id(name, _chain), do: shipped_id(name)
+
+  defp shipped_id(name), do: ProviderTable.chain_settings(name)["chain_id"]
 
   defp providers(%{row: nil}, chain), do: ProviderTable.public_providers(chain)
   defp providers(%{row: row, key: key}, chain), do: [ProviderTable.provider(row, chain, key)]

@@ -548,7 +548,8 @@ The line becomes ordinary provider entries when the profile loads, and again on 
 The line expands by these rules:
 
 - Each entry adds a provider named after it, such as `alchemy`, on each chain. Priority follows the order of the list, from 1 on each chain, and `public` adds the free providers in their shipped order. A hand-written provider without a `priority` ranks after the line's. The priority strategy uses it (see [Priority routing](ROUTING.md#priority)); other strategies choose as they do for any provider.
-- Chain settings, such as `chain_id`, block time, monitoring and WebSocket settings, come from the shipped public profile. A chain the profile writes keeps its own settings over them, and a provider with the same `id` replaces the line's.
+- Providers are matched to a chain by its chain id. A chain the profile writes with a `chain_id` gets the line's providers for that id, under its own name; without one, it takes the id of the shipped chain with its name. The line adds a chain of its own only when the profile writes no chain with that id or name.
+- Chain settings, such as `chain_id`, block time, monitoring and WebSocket settings, come from the shipped chain with that id. A chain the profile writes keeps its own settings over them, and a provider with the same `id` replaces the line's.
 - The line fills in no `capabilities` or `request_budget`. Declared limits refuse requests no provider can serve, and a provider's published limits depend on the account's plan.
 - `lasso check-config --expand` prints each profile's chains with the line expanded, endpoints cut to their scheme and host, and keys, headers and `api_key` values replaced by `<redacted>`.
 
