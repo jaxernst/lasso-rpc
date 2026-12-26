@@ -198,27 +198,23 @@ defmodule Lasso.RPC.RequestPipeline do
 
     ctx = HeadPolicy.initialize(ctx)
     ctx = if method == "eth_getLogs", do: capture_routing(ctx), else: ctx
-    whole = fn -> walk_request(execution_scope, caller_guard, ctx) end
 
     case LogSplitRead.engaged(ctx, ctx.routing_capture) do
       nil ->
-        whole.()
+        ctx |> walk_request(execution_scope, caller_guard) |> finalize_request_terminal()
 
+      # The client's request is finished once, with the read's result: a whole send the read
+      # went on from is never recorded as a request of its own.
       read ->
+        whole = fn -> walk_request(ctx, execution_scope, caller_guard) end
+
         read
         |> LogSplitRead.run(ctx, whole, LogSplitRead.requester(ctx, &execute_owned/5))
-        |> finish_split()
+        |> finalize_request_terminal()
     end
   end
 
-  # A split read's own result, a refusal or an error between pieces, is finished as this
-  # request's; a piece's or the whole request's result was finished by that request.
-  defp finish_split({_status, _value, %RequestContext{outcome: nil}} = result),
-    do: finalize_request_terminal(result)
-
-  defp finish_split(result), do: result
-
-  defp walk_request(execution_scope, caller_guard, ctx) do
+  defp walk_request(ctx, execution_scope, caller_guard) do
     ctx
     |> new_walk(caller_guard)
     |> Lasso.RPC.RequestRunner.run()
@@ -229,7 +225,6 @@ defmodule Lasso.RPC.RequestPipeline do
       &request_projection_route/1,
       &transaction_route_channel/2
     )
-    |> finalize_request_terminal()
   end
 
   defp transaction_route_channel(ctx, route) do
@@ -2429,6 +2424,13 @@ defmodule Lasso.RPC.RequestPipeline do
       %{channel: %{} = route} -> route
       _other -> nil
     end
+  end
+
+  # A read served in pieces is answered by Lasso from the pieces' bytes: its sends were the
+  # pieces' and header reads' own, and the read's metadata counts them.
+  defp decide_request_terminal(:ok, _value, %RequestContext{log_split: %{}} = ctx, _replaced?) do
+    {RequestTerminal.LocalSuccess.new(request_terminal_attrs(ctx), :split_read),
+     RequestOutcome.terminal(:local_success, nil, ctx)}
   end
 
   defp decide_request_terminal(status, value, ctx, replaced_attempt?) do

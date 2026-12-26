@@ -77,6 +77,7 @@ defmodule Lasso.RPC.ExecutionFact.CodecTest do
       AttemptTerminal.Cancelled.new(id, :caller_abandoned, :not_dispatched, 0),
       RequestTerminal.UpstreamResponse.new(request_attrs(), response),
       RequestTerminal.LocalSuccess.new(local_success_attrs(), :published_block),
+      RequestTerminal.LocalSuccess.new(local_success_attrs(), :split_read),
       RequestTerminal.LocalFailure.new(request_attrs(), :configuration),
       RequestTerminal.Deadline.new(request_attrs(), :indeterminate),
       RequestTerminal.CallerAbandonment.new(

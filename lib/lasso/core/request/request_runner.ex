@@ -305,7 +305,6 @@ defmodule Lasso.RPC.RequestRunner do
          {:ok, budget, timeout} <-
            Budget.reserve_dispatch(ctx.request.budget, instance, transport, now, fallback),
          {:ok, lease} <- Shell.dispatch_capacity(state.capacity_adapter, walk) do
-      count_send(ctx.opts, 1)
       state = request(state, %{ctx.request | budget: budget})
       activate(state, id, binding, Budget.attempt_deadline_us(budget, now, timeout), lease)
     else
@@ -359,6 +358,7 @@ defmodule Lasso.RPC.RequestRunner do
 
   # Hold only the retired walk across the send so earlier response bytes can be collected.
   defp dispatch(walk, lease) do
+    count_send(walk.ctx.opts, 1)
     Shell.send_candidate(walk)
   after
     ProviderCapacity.release(lease)

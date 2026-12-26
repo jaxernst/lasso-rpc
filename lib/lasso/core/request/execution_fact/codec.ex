@@ -377,6 +377,9 @@ defmodule Lasso.RPC.ExecutionFact.Codec do
   defp decode_request("local_success", attrs, %{"source" => "published_block"}),
     do: {:ok, RequestTerminal.LocalSuccess.new(attrs, :published_block)}
 
+  defp decode_request("local_success", attrs, %{"source" => "split_read"}),
+    do: {:ok, RequestTerminal.LocalSuccess.new(attrs, :split_read)}
+
   defp decode_request("local_success", attrs, %{"reason" => "published_block"}),
     do: {:ok, RequestTerminal.LocalSuccess.new(attrs, :published_block)}
 

@@ -194,6 +194,12 @@ defmodule Lasso.RPC.RequestOutcome do
 
   defp provider(ctx), do: ctx.executed_channel && ctx.executed_channel.provider_id
 
+  # A piece or header read of a split read is one of the client request's sends, not a
+  # request of its own.
+  defp origin(nil), do: :client
+  defp origin(%{split_sends: sends}) when sends != nil, do: :system
+  defp origin(opts), do: opts.request_origin
+
   defp ending(:local_error, _, :local_capacity_rejection), do: :capacity_rejection
   defp ending(:local_error, -32_601, _), do: :unsupported
   defp ending(:local_error, _, :timeout), do: :deadline
@@ -239,7 +245,7 @@ defmodule Lasso.RPC.RequestOutcome do
       op_id: ctx.request_id,
       method: ctx.method,
       chain_id: ctx.chain_id,
-      origin: if(ctx.opts, do: ctx.opts.request_origin, else: :client),
+      origin: origin(ctx.opts),
       ingress_transport: if(ctx.opts, do: ctx.opts.ingress_transport, else: ctx.transport),
       batch_position: ctx.opts && ctx.opts.batch_position,
       actor_scope: ctx.actor_scope,

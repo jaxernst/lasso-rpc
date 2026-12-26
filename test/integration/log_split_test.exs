@@ -189,6 +189,38 @@ defmodule Lasso.Integration.LogSplitTest do
     assert length(for {_name, "eth_getBlockByNumber", _params} <- calls, do: :header) == 2
   end
 
+  test "a read served in pieces after a refused whole send is one client request, a success",
+       %{chain: chain} do
+    test = self()
+    handler = "log-split-requests-#{chain}"
+
+    :telemetry.attach(
+      handler,
+      [:lasso, :rpc, :request, :stop],
+      fn _event, _measurements, meta, _config ->
+        if meta.chain_id == chain,
+          do: send(test, {:request, meta.method, meta.request_origin, meta.result})
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+    whole_refused = fn from, to -> if to - from + 1 == 30_000, do: :size, else: false end
+    start(chain, "split", [{"a", 100_000, rows: sparse(), declare: false, fail: whole_refused}])
+
+    assert %{"result" => rows} = get_logs(chain, 15_001, 45_000)
+    assert length(rows) == 30
+    Process.sleep(200)
+    requests = requests()
+
+    assert [{"eth_getLogs", :success}] = for({m, :client, result} <- requests, do: {m, result})
+
+    # Every call after the refused whole send is a piece or header read, recorded as the
+    # system's; the whole send is recorded as no request at all.
+    reads = for {m, :system, _result} <- requests, m in ~w(eth_getLogs eth_getBlockByNumber), do: m
+    assert length(reads) == length(calls()) - 1
+  end
+
   test "with log_ranges off the same read is refused with zero calls", %{chain: chain} do
     start(chain, "single", [{"a", 1_000}, {"b", 1_000}])
 
@@ -548,7 +580,10 @@ defmodule Lasso.Integration.LogSplitTest do
     refute Map.has_key?(data, "max_block_range")
     assert served == []
     assert_received {:log_split, %{sends: counted}, %{outcome: :error}}
-    assert sends == counted
+
+    # A send counts as it goes out. The refusal ends the read while up to three siblings are in
+    # flight; one ended in the instant between being counted and its bytes leaving counts too.
+    assert sends <= counted and counted <= sends + 3
     assert counted <= 36
   end
 
@@ -848,6 +883,14 @@ defmodule Lasso.Integration.LogSplitTest do
   end
 
   # The sends of the read just made, and the widths of the log reads answered with rows.
+  defp requests(acc \\ []) do
+    receive do
+      {:request, method, origin, result} -> requests([{method, origin, result} | acc])
+    after
+      100 -> Enum.reverse(acc)
+    end
+  end
+
   defp read_calls(sends \\ 0, served \\ []) do
     receive do
       {:upstream, _name, _method, _params} -> read_calls(sends + 1, served)

@@ -149,10 +149,10 @@ defmodule Lasso.RPC.LogSplitRead do
   # window of children send at once. `children` maps a child's tag to its piece ID and process,
   # `held` keeps each held piece's answer by its ID, and `order` the IDs the join named, in
   # block order.
-  # `sent` holds the sends and comparison sends the whole request made before the pieces. Every
-  # later send is counted on `count` once it is admitted to go out, so a piece that failed or
-  # was cancelled still counts the sends it started, and a reservation never admitted counts
-  # nothing.
+  # `sent` holds the sends and comparison sends the whole request made before the pieces. Each
+  # child counts its sends on its own counter as each goes out, and `count` takes them when the
+  # child is done with, so a piece that failed or was cancelled still counts the sends it
+  # started, and a child that ended before sending counts none and gives its reservation back.
   defp root(read, ctx, plan, requester, {spent, _peer} = sent) do
     state =
       Split.new(%{
@@ -250,27 +250,31 @@ defmodule Lasso.RPC.LogSplitRead do
   end
 
   defp lost(tag, run) do
-    %{ref: ref, kind: kind} = Map.fetch!(run.children, tag)
+    %{ref: ref, kind: kind, count: count} = Map.fetch!(run.children, tag)
+    sends = :counters.get(count, 1)
 
     event =
       case kind do
-        :header -> {:header, ref, :failed, 1}
-        :piece -> {:piece, ref, {:failed, %{provider: nil, class: :retry, sends: 1}}}
+        :header -> {:header, ref, :failed, sends}
+        :piece -> {:piece, ref, {:failed, %{provider: nil, class: :retry, sends: sends}}}
       end
 
     {event, forget(run, tag)}
   end
 
   defp forget(run, tag) do
-    {%{monitor: monitor}, children} = Map.pop!(run.children, tag)
+    {%{monitor: monitor, count: count}, children} = Map.pop!(run.children, tag)
+    :counters.add(run.count, 1, :counters.get(count, 1))
+    :counters.add(run.count, 2, :counters.get(count, 2))
     %{run | children: children, monitors: Map.delete(run.monitors, monitor)}
   end
 
   defp carry({:header, ref, until_us, pin}, %{read: read, requester: requester} = run) do
     params = [Quantity.encode(read.to), false]
-    opts = %{child_opts(run, until_us, []) | provider_override: pin}
+    count = :counters.new(2, [:atomics])
+    opts = %{child_opts(run.ctx, until_us, [], count) | provider_override: pin}
     work = fn -> header(ref, requester.("eth_getBlockByNumber", params, opts)) end
-    {[], start(run, ref, :header, work)}
+    {[], start(run, ref, :header, count, work)}
   end
 
   defp carry({:piece, ref, _index, {from, to}, excluded, until_us}, run) do
@@ -282,9 +286,10 @@ defmodule Lasso.RPC.LogSplitRead do
         "toBlock" => Quantity.encode(to)
       })
 
-    opts = child_opts(run, until_us, excluded)
+    count = :counters.new(2, [:atomics])
+    opts = child_opts(run.ctx, until_us, excluded, count)
     work = fn -> piece(ref, {from, to}, requester.("eth_getLogs", [filter], opts)) end
-    {[], start(run, ref, :piece, work)}
+    {[], start(run, ref, :piece, count, work)}
   end
 
   defp carry({:join, refs, anchor}, run) do
@@ -300,7 +305,7 @@ defmodule Lasso.RPC.LogSplitRead do
     {[], %{run | held: rest}}
   end
 
-  defp start(run, ref, kind, work) do
+  defp start(run, ref, kind, count, work) do
     root = self()
     tag = make_ref()
 
@@ -310,7 +315,7 @@ defmodule Lasso.RPC.LogSplitRead do
         Capacity.deliver(result, root, tag, {:split_child, tag, event, result})
       end)
 
-    child = %{ref: ref, kind: kind, pid: pid, monitor: monitor}
+    child = %{ref: ref, kind: kind, pid: pid, monitor: monitor, count: count}
 
     %{
       run
@@ -511,7 +516,7 @@ defmodule Lasso.RPC.LogSplitRead do
   # A child is one send: the root reserved it, and a failover is the root starting the piece
   # again without the provider that failed it. Its clock starts when it does, so its time runs
   # to `until_us` and not from the caller's start.
-  defp child_opts(%{ctx: ctx, count: count}, until_us, excluded) do
+  defp child_opts(ctx, until_us, excluded, count) do
     %{
       ctx.opts
       | split_sends: 1,

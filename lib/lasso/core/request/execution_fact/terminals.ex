@@ -417,14 +417,14 @@ defmodule Lasso.RPC.RequestTerminal.LocalSuccess do
   defstruct @enforce_keys ++ [:subject_token, :observed_at, classified_by: :default]
   @type t :: %__MODULE__{}
 
-  @spec new(keyword(), :published_block) :: t()
-  def new(attrs, :published_block) do
+  @spec new(keyword(), :published_block | :split_read) :: t()
+  def new(attrs, reason) when reason in [:published_block, :split_read] do
     normalized = Common.normalize(attrs)
 
     if normalized.dispatch_count != 0,
       do: raise(ArgumentError, "a local response cannot claim an upstream dispatch")
 
-    struct!(__MODULE__, Map.put(normalized, :reason, :published_block))
+    struct!(__MODULE__, Map.put(normalized, :reason, reason))
   end
 end
 
