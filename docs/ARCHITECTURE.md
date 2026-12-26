@@ -1104,6 +1104,68 @@ operators, and `:none` without evidence. `:independent` does not mean the block 
 block vouch for each other.
 The request keeps the verdict, basis and verified block hashes for client log metadata.
 
+### Split log reads
+
+A chain set to `log_ranges: split` ([Configuration](CONFIGURATION.md)) can serve a numeric
+`eth_getLogs` range that no provider takes whole as consecutive pieces, joined into one answer.
+[`Lasso.RPC.LogSplitRead`](../lib/lasso/core/request/log_split_read.ex) engages for a request whose
+`fromBlock` and `toBlock` are both block numbers, that names no `blockHash`, is not pinned to a
+provider and is not itself a piece. Every other request runs the pipeline as before.
+
+**Plan.** The read's input is gathered once: each provider of the route capture in route order,
+with its inferred operator key, its declared `max_block_range`, the widest span it has served, its
+rest and the sends its request budget still admits. The pure
+[`LassoCore.LogSplit.plan/3`](../lib/lasso_core/log_split.ex) answers `:whole` (the request is
+sent whole, as without splitting), a list of pieces, a range refusal (returned at once, with no
+send), or that every provider holding the range rests (the rate error with the first retry time,
+with no send). Pieces take the widest span two known operators both take when the read then
+fits in `log_range_pieces`, and otherwise the widest one ready provider takes. No seam falls
+inside the chain's unsettled depth, so the newest blocks are one piece. A plan is admitted only
+when each round of pieces gets the 250 ms floor before the deadline and the providers' budgets
+cover every piece. A whole send that fails with a range refusal, a rate limit or a timeout is
+planned again, without its provider for a rate limit or a timeout, and that send counts in the
+read's allowance: the pieces and four more when a ready provider declares its span, and otherwise
+`log_range_pieces` and four more.
+
+**Who decides.** [`LassoCore.Engine.Split`](../lib/lasso_core/engine/split.ex) is the read's root,
+a pure stepper that owns every piece's state, the allowance, the caller's deadline and the only
+finish. Its commands are `{:header, ref, until_us, pin}`, `{:piece, ref, index, range, excluded,
+until_us}`, `{:discard, ref}`, `{:cancel, refs}`, `{:release, ref}`, `{:join, refs, anchor}` and
+one `{:finish, {kind, value, totals}}`; its events are `:start`, each header's and piece's
+result, the join's result, `:too_large`, `:caller_gone` and `:timeout`. The shell carries out the
+commands. Each piece and header read is a child process running one ordinary request with one
+send, so it passes the filter check and, under `verify_logs: full`, the comparison a whole read
+passes; up to four run at once, newest piece first. A failover is the root starting the piece
+again without the provider that failed it, so no send leaves without the root reserving it. A
+piece every provider refuses for its size is halved while the halves still fit the allowance,
+the piece cap and the deadline, and a provider that refused a width gets only narrower pieces
+for the rest of the read. A rate-limited provider rests until its retry time. A final error, an
+exhausted allowance, the deadline or a failed join ends the read with an error, never a shorter
+list. The shell holds the pieces' bytes, at most one answer's byte limit in all, then joins them
+in block order with `LassoCore.LogSplit.joined/1` and builds the one answer. When a monitored
+caller (WebSocket, batch, owned scope) goes, the root cancels its children and sends nothing more.
+
+**The newest blocks.** _Stub, to be filled in with the change to how the newest piece is
+bracketed by headers from the same provider._
+
+**What callers see.** A served read's client metadata carries `log_split`: `pieces`, the provider
+of each piece in block order, `comparison`, the weakest comparison among them, `sends`, the sends
+the read started (its pieces', its header reads' and any whole send it went on from), and
+`comparison_sends`. A send counts once it is admitted to go out. The client's request gets one
+Outcome: a served read is `:upstream_success` with upstream kind `:success`, billable when its
+answer is handed to the transport, with no `served_provider`, since no one provider served it
+(`log_split.pieces` names them), and `attempts` equal to `sends` plus `comparison_sends`, as an
+ordinary request's attempts count its comparison sends. A failed read is not billable and its
+`attempts` count the sends it started too. Tracing's `lasso.attempts` and the
+`[:lasso, :rpc, :missing_block, :final]` `dispatch_count` read the same count. The reply
+callback sees the joined answer with `relayed?: false`. The pieces and header reads are recorded
+as system requests: they reach no Outcome hook and no dashboard counter, and `/metrics` counts
+them with `origin="system"`, while the client's request counts once with `origin="client"` and
+no provider. The client request's own execution fact claims no dispatch, so summing request
+facts across origins counts each send once. Each read emits `[:lasso, :rpc, :log_split]` with
+`pieces`, `sends`, `peer_sends` and `most_in_flight`, and its chain and `outcome` (`:served`,
+`:error` or `:busy`).
+
 ### Transport Implementations
 
 **HTTP Transport** (`Lasso.RPC.Transports.HTTP`)
@@ -1692,6 +1754,8 @@ ending, selected upstream result kind and provider, error code and category,
 capability exhaustion, billable status, attempts, retries, an optional host-supplied
 compute-unit estimate, normalized routing and timing facts, and for a successful
 `eth_getLogs` answer the [filter check](#log-filter-check) on the served reply.
+A [split log read](#split-log-reads) is one Outcome whose attempts count every send its pieces
+started; served, it is an upstream success with no single served provider.
 Execution returns the versioned plain map in the response context. Built-in HTTP and WebSocket
 adapters call the configured `:lasso, :outcome_callback` synchronously before
 replying. The hook may only do local, non-blocking work (an ETS or atomics write,
