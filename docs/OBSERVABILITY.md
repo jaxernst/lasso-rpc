@@ -127,6 +127,14 @@ upstream answers still counts each earlier refusal. The measurement is
 still guards a chain whose policy is off. The event is not exported on
 `/metrics`; attach a handler to count it.
 
+A split `eth_getLogs` read emits `[:lasso, :rpc, :log_split]` once, with
+measurements `pieces`, `sends`, `peer_sends`, `moved` and `most_in_flight` and
+metadata `chain_id` and `outcome` (`:served`, `:error` or `:busy`). `moved`
+counts the read's sends that went to another provider because all four of the
+first provider's places for split reads were taken: a rising count under load
+means a lower-priority provider is taking pieces before the first has failed
+anything. The event is not exported on `/metrics`.
+
 HTTP head polling emits `[:lasso, :block_sync, :poll, :completed]` once for
 each poll confirmed dispatched to its planned route, with `duration_ms` and the
 route's `chain_id`, `instance_id`, `profile`, `provider_id`, `outcome`, the

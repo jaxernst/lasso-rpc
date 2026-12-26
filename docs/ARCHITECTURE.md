@@ -553,7 +553,29 @@ Before each send the runner checks the live gates in order: the caller and deadl
 (`RequestPipeline.caller_and_deadline/2`), a learned method refusal (which demotes the
 candidate while another remains), the candidate budget (`LassoCore.Budget.admit_candidate/2`),
 admission and the circuit breaker (`RequestPipeline.admit/2`), and the send reservation
-(`LassoCore.Budget.reserve_dispatch/5`). A closed gate comes back as
+(`LassoCore.Budget.reserve_dispatch/5`). A piece of a split `eth_getLogs` read takes one of its
+provider's four shared places on that chain (`Lasso.RPC.SplitWindow`) after the candidate budget
+and before admission, so a piece waiting for a place holds no half-open trial and no capacity
+lease; it is first come, first served across every split read, any refusal before the send
+gives the place back, and the piece holds it until its send returns. A piece that finds them
+taken passes over to the next candidate of its own walk, so it reaches only a provider its
+failover could reach, through the same gates, and nothing is recorded against the first. When
+the walk has no candidate left, the piece goes back to the first provider and waits there until
+just before its own deadline; a piece pinned to the provider of its headers always waits. A
+moving piece of a compared read passes over every provider of its comparison's operator: its
+first provider is always of another operator, so it waits there instead. A failover is not a
+move: a failover candidate of the comparison's operator is served as not compared
+(`same_operator`) by the comparison core.
+Running out ends it as a local deadline that sent nothing, which names no upstream failure, and
+the read's root starts the piece again without that provider. The window monitors each holder and waiter, so a piece whose process
+ends frees its place. No other request enters the window. Before its first piece, a split read
+takes its pieces from the request budgets of the providers that take its span, at most half of
+what each holds now, with one atomic step per budget
+(`Lasso.Core.Transport.UpstreamAdmission.take_budget/2`); its pieces spend those sends through
+`PreparedRequest.budget_share`, and what they never spend goes back when the read ends. The
+window holds each read's charge and monitors the read's process, so the sends go back however
+the read ends, a killed process included.
+A closed gate comes back as
 `{:result, id, {:predispatch, binding, reason, retry_after_ms}}`, and the Engine returns the
 send it reserved. A route or quota refusal moves to the next candidate without spending an
 attempt or recording an upstream failure; a request refusal (caller gone, deadline or budget)
@@ -1145,8 +1167,11 @@ newest piece starts the moment that header is in, before any other waiting piece
 head takes header, newest piece and closing header beside the older pieces' rounds. A failover is the root starting the piece
 again without the provider that failed it, so no send leaves without the root reserving it. A
 piece every provider refuses for its size is halved while the halves still fit the allowance,
-the piece cap and the deadline, and a provider that refused a width gets only narrower pieces
-for the rest of the read. A rate-limited provider rests until its retry time. A final error, an
+the piece cap and the deadline. A piece refused otherwise, such as for rate, that no provider
+left takes at its width is cut into even pieces at the widest width a provider left takes, under
+the same conditions, and without such a cut it is read once more from the provider that refused
+it. Neither puts a seam inside the unsettled depth, and a provider that refused a width gets only
+narrower pieces for the rest of the read. A rate-limited provider rests until its retry time. A final error, an
 exhausted allowance, the deadline or a failed join ends the read with an error. The shell holds the pieces' bytes, at most one answer's byte limit in all, then joins them
 in block order with `LassoCore.LogSplit.joined/1` and builds the one answer. When a monitored
 caller (WebSocket, batch, owned scope) goes, the root cancels its children and sends nothing more.
@@ -1195,7 +1220,8 @@ as system requests: they reach no Outcome hook and no dashboard counter, and `/m
 them with `origin="system"`, while the client's request counts once with `origin="client"` and
 no provider. The client request's own execution fact claims no dispatch, so summing request
 facts across origins counts each send once. Each read emits `[:lasso, :rpc, :log_split]` with
-`pieces`, `sends`, `peer_sends` and `most_in_flight`, and its chain and `outcome` (`:served`,
+`pieces`, `sends`, `peer_sends`, `moved` (sends that went to another provider because every place
+at the first was taken) and `most_in_flight`, and its chain and `outcome` (`:served`,
 `:error` or `:busy`).
 
 ### Transport Implementations

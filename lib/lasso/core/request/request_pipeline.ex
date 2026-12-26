@@ -258,7 +258,7 @@ defmodule Lasso.RPC.RequestPipeline do
          nonce = "lasso-" <> RequestContext.execution_nonce(ctx),
          {:payload, {:ok, prepared}, _} <-
            {:payload, PreparedRequest.new(ctx.rpc_request, nonce), ctx},
-         ctx = RequestContext.set_prepared_request(ctx, prepared),
+         ctx = RequestContext.set_prepared_request(ctx, credited(prepared, ctx.opts)),
          {:prepared, :ok, _} <- {:prepared, caller_and_deadline(ctx, guard), ctx},
          :ok <- validate_capture(ctx),
          {:continue, ctx} <- Admission.choose(ctx, guard),
@@ -1037,6 +1037,12 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp breaker_id(%Channel{instance_id: instance_id, transport: transport}),
     do: CircuitBreaker.owner({instance_id, transport})
+
+  # A split read's piece spends the sends its read took at planning before its providers' budgets.
+  defp credited(prepared, %{split_credit: nil}), do: prepared
+
+  defp credited(prepared, %{split_credit: credit}),
+    do: %{prepared | budget_share: {:credit, credit}}
 
   @doc "The admitted channel's dispatch inputs, once its chain identity holds."
   def reservation(%{channel: channel, ctx: ctx, rest: rest}) do

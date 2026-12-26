@@ -28,8 +28,12 @@ defmodule Lasso.RPC.RequestOptions do
             # never split again.
             split_sends: nil,
             # On a piece of a split read, the counters its sends are counted on as they go out:
-            # the first for its own sends, the second for comparison sends.
+            # the first for its own sends, the second for comparison sends, the third for a send
+            # that moved off its first provider because every place there was taken.
             split_count: nil,
+            # On a piece of a split read, the sends its read took from each budgeted provider at
+            # planning, by bucket identity, which its own send spends before the budget.
+            split_credit: nil,
             # Internal owned backfill: borrow this captured route without reselection.
             captured_channel: nil,
             transport: nil,
@@ -61,6 +65,7 @@ defmodule Lasso.RPC.RequestOptions do
           exclude_providers: [String.t()],
           split_sends: pos_integer() | nil,
           split_count: :counters.counters_ref() | nil,
+          split_credit: %{String.t() => :atomics.atomics_ref()} | nil,
           captured_channel: Lasso.RPC.Channel.t() | {:unavailable, map()} | nil,
           transport: transport,
           ingress_transport: ingress_transport(),

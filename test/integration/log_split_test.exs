@@ -38,8 +38,19 @@ defmodule Lasso.Integration.LogSplitTest do
       end
     end
 
+    # Every log read reports how many of this upstream's log reads are in flight as it arrives.
     # With `alone`, a call that arrives while another is answered gets 429.
     defp logs(conn, request, opts) do
+      send(opts[:observer], {:in_flight, opts[:name], :atomics.add_get(opts[:in_flight], 1, 1)})
+
+      try do
+        alone(conn, request, opts)
+      after
+        :atomics.sub(opts[:in_flight], 1, 1)
+      end
+    end
+
+    defp alone(conn, request, opts) do
       case opts[:alone] do
         nil ->
           answer(conn, request, opts)
@@ -163,6 +174,24 @@ defmodule Lasso.Integration.LogSplitTest do
             error: %{code: code, message: message}
           })
         )
+  end
+
+  defmodule HeldLeases do
+    @behaviour Lasso.RPC.ProviderCapacity
+
+    def acquire(:dispatch, _facts) do
+      {held, observer} = :persistent_term.get(__MODULE__)
+      send(observer, {:leases, :atomics.add_get(held, 1, 1)})
+      {:ok, :lease}
+    end
+
+    def acquire(_kind, _facts), do: {:ok, nil}
+
+    def release(:lease) do
+      {held, _observer} = :persistent_term.get(__MODULE__)
+      :atomics.sub(held, 1, 1)
+      :ok
+    end
   end
 
   setup do
@@ -590,7 +619,7 @@ defmodule Lasso.Integration.LogSplitTest do
     assert calls() == []
   end
 
-  test "a read its providers' request budgets cannot cover in time is refused with zero calls",
+  test "a read more than half its providers' full request budgets cover gets the range error naming the width they do, with zero calls",
        %{chain: chain} do
     budget = %{requests_per_second: 1 / 86_400, burst: 4}
 
@@ -602,8 +631,248 @@ defmodule Lasso.Integration.LogSplitTest do
 
     response = get_logs(chain, 10_001, 20_000)
 
-    assert response["error"]["code"] == -32_005
+    assert %{"code" => -32_005, "data" => %{"max_block_range" => 4_000}} = response["error"]
     assert calls() == []
+  end
+
+  test "a split read never takes more than half of what a budget holds, so a narrow read beside it is served",
+       %{chain: chain} do
+    start(chain, "split", [
+      {"a", 1_000, budget: %{requests_per_second: 10, burst: 20}, delay: fn _from, _to -> 300 end}
+    ])
+
+    wide = Task.async(fn -> get_logs(chain, 10_001, 40_000) end)
+    Process.sleep(150)
+
+    assert length(get_logs(chain, 45_001, 45_010)["result"]) == 10
+
+    assert %{"code" => -32_005, "data" => %{"max_block_range" => 10_000}} =
+             Task.await(wide)["error"]
+
+    assert length(get_logs(chain, 10_001, 20_000)["result"]) == 10_000
+  end
+
+  test "split reads share four places per provider: two wide reads at once keep at most four of its pieces in flight",
+       %{chain: chain} do
+    start(chain, "split", [{"a", 1_000, delay: fn _from, _to -> 200 end}])
+
+    responses =
+      [10_001, 20_001]
+      |> Enum.map(fn from -> Task.async(fn -> get_logs(chain, from, from + 5_999) end) end)
+      |> Task.await_many(15_000)
+
+    for response <- responses, do: assert(length(response["result"]) == 6_000)
+    assert most_in_flight("a") == 4
+  end
+
+  test "a place freed as its piece's process ends goes to the next read", %{chain: chain} do
+    start(chain, "split", [{"a", 1_000, delay: fn _from, _to -> 1_000 end}])
+    caller = spawn(fn -> Process.sleep(:infinity) end)
+    filter = %{"fromBlock" => Upstream.hex(10_001), "toBlock" => Upstream.hex(16_000)}
+    opts = %RequestOptions{timeout_ms: 5_000, strategy: :priority, ingress_transport: :ws}
+
+    spawn(fn ->
+      Process.sleep(200)
+      Process.exit(caller, :kill)
+    end)
+
+    scope = ExecutionScope.monitored(self(), caller)
+
+    assert {:error, %JError{category: :cancelled}, _ctx} =
+             RequestPipeline.execute_owned(scope, chain, "eth_getLogs", [filter], opts)
+
+    assert length(get_logs(chain, 20_001, 23_000)["result"]) == 3_000
+  end
+
+  test "a large read's pieces queue behind a small read's, never ahead of them", %{chain: chain} do
+    start(chain, "split", [{"a", 1_000, delay: fn _from, _to -> 300 end}])
+    test = self()
+
+    for {from, to} <- [{10_001, 20_000}, {30_001, 32_000}] do
+      spawn(fn ->
+        response = get_logs(chain, from, to)
+        send(test, {:done, from, length(response["result"])})
+      end)
+
+      Process.sleep(50)
+    end
+
+    assert_receive {:done, 30_001, 2_000}, 5_000
+    refute_received {:done, 10_001, _rows}
+    assert_receive {:done, 10_001, 10_000}, 5_000
+  end
+
+  test "with every place free a read's pieces stay on its first provider", %{chain: chain} do
+    watch_totals(chain)
+    start(chain, "split", [{"a", 1_000, delay: fn _from, _to -> 100 end}, {"b", 1_000}])
+
+    assert length(get_logs(chain, 10_001, 14_000)["result"]) == 4_000
+    assert pieces_sent() |> Map.values() |> List.flatten() |> Enum.uniq() == ["a"]
+    assert_received {:log_split, %{moved: 0}, %{outcome: :served}}
+  end
+
+  test "five reads at once are served by two providers at 300 ms, never more than four in flight on either",
+       %{chain: chain} do
+    watch_breaker_failures(chain)
+    watch_totals(chain)
+    slow = fn _from, _to -> 300 end
+    start(chain, "split", [{"a", 1_000, delay: slow}, {"b", 1_000, delay: slow}])
+
+    responses =
+      for(n <- 1..5, do: n * 8_000 - 7_999)
+      |> Enum.map(fn from -> Task.async(fn -> get_logs(chain, from, from + 7_999) end) end)
+      |> Task.await_many(15_000)
+
+    for response <- responses, do: assert(length(response["result"]) == 8_000)
+    assert most_in_flight("a") == 4
+    assert most_in_flight("b") == 4
+    moved = for _read <- 1..5, do: receive_moved()
+    assert Enum.sum(moved) > 0
+    refute_received {:breaker_failure, _meta}
+    _earlier = calls()
+
+    assert length(get_logs(chain, 45_001, 48_000)["result"]) == 3_000
+    assert Enum.uniq(List.flatten(Map.values(pieces_sent()))) == ["a"]
+  end
+
+  test "under verify_logs full a moved piece passes over its comparison's operator for another, and every read stays compared",
+       %{chain: chain} do
+    slow = fn _from, _to -> 300 end
+
+    start(
+      chain,
+      "split",
+      [
+        {"a", 1_000, delay: slow},
+        {"b", 1_000, delay: slow, host: "b.op"},
+        {"c", 1_000, delay: slow, host: "c.op"},
+        {"d", 1_000}
+      ],
+      "full"
+    )
+
+    responses = five_reads(chain)
+
+    for response <- responses do
+      assert length(response["result"]) == 8_000
+      assert response["lasso_meta"]["log_split"]["comparison"] == "compared"
+    end
+
+    refute ["b", "c"] in Map.values(pieces_sent())
+  end
+
+  test "under verify_logs full a moved piece never goes to its comparison's operator, even when only that operator has room: it waits, and every read stays compared",
+       %{chain: chain} do
+    slow = fn _from, _to -> 300 end
+
+    start(
+      chain,
+      "split",
+      [
+        {"a", 1_000, delay: slow},
+        {"b", 1_000, delay: slow, host: "b.op"},
+        {"c", 1_000, delay: slow, host: "c.op"}
+      ],
+      "full"
+    )
+
+    for response <- five_reads(chain) do
+      assert length(response["result"]) == 8_000
+      assert response["lasso_meta"]["log_split"]["comparison"] == "compared"
+    end
+
+    refute ["b", "c"] in Map.values(pieces_sent())
+  end
+
+  test "a piece waiting for a place holds no capacity lease, so a provider's leases stay with the pieces sending",
+       %{chain: chain} do
+    previous = Application.get_env(:lasso, :provider_capacity)
+    :persistent_term.put(__MODULE__.HeldLeases, {:atomics.new(1, signed: true), self()})
+    Application.put_env(:lasso, :provider_capacity, __MODULE__.HeldLeases)
+    on_exit(fn -> Application.put_env(:lasso, :provider_capacity, previous) end)
+    start(chain, "split", [{"a", 1_000, delay: fn _from, _to -> 300 end}])
+
+    responses =
+      [10_001, 20_001]
+      |> Enum.map(fn from -> Task.async(fn -> get_logs(chain, from, from + 7_999) end) end)
+      |> Task.await_many(15_000)
+
+    for response <- responses, do: assert(length(response["result"]) == 8_000)
+    assert most_leases() in 4..6
+  end
+
+  for {label, b} <- [
+        {"can't take the piece's width", {"b", 100}},
+        {"holds no history for the range", {"b", 1_000, history: %{block: 30_000}}}
+      ] do
+    test "a free provider that #{label} never takes a piece: the pieces wait for the first",
+         %{chain: chain} do
+      watch_totals(chain)
+
+      start(chain, "split", [
+        {"a", 1_000, delay: fn _from, _to -> 100 end},
+        unquote(Macro.escape(b))
+      ])
+
+      responses =
+        [1, 8_001]
+        |> Enum.map(fn from -> Task.async(fn -> get_logs(chain, from, from + 7_999) end) end)
+        |> Task.await_many(15_000)
+
+      for response <- responses, do: assert(length(response["result"]) == 8_000)
+      assert most_in_flight("a") == 4
+      assert pieces_sent() |> Map.values() |> List.flatten() |> Enum.uniq() == ["a"]
+      assert [0, 0] == [receive_moved(), receive_moved()]
+    end
+  end
+
+  test "two reads planning at once share half of a provider's budget: the second gets the rate error naming the refill",
+       %{chain: chain} do
+    start(chain, "split", [
+      {"a", 1_000, budget: %{requests_per_second: 0.01, burst: 20}},
+      {"c", 1_000, history: %{block: 30_000}}
+    ])
+
+    responses =
+      [10_001, 20_001]
+      |> Enum.map(fn from -> Task.async(fn -> get_logs(chain, from, from + 7_999) end) end)
+      |> Task.await_many(15_000)
+
+    assert [served] = for(%{"result" => rows} <- responses, do: rows)
+    assert length(served) == 8_000
+
+    assert [%{"code" => -32_005, "data" => %{"retry_after_ms" => retry}}] =
+             for(%{"error" => error} <- responses, do: error)
+
+    assert retry > 100_000
+    assert length(for {_name, "eth_getLogs", _params} <- calls(), do: :piece) == 8
+  end
+
+  test "a read whose own process is killed after its charge gives back the sends it never made",
+       %{chain: chain} do
+    slow_first = fn from, _to -> if from < 30_000, do: 1_000, else: 0 end
+
+    start(chain, "split", [
+      {"a", 1_000, budget: %{requests_per_second: 0.01, burst: 30}, delay: slow_first},
+      {"c", 1_000, history: %{block: 45_000}}
+    ])
+
+    filter = %{"fromBlock" => Upstream.hex(10_001), "toBlock" => Upstream.hex(22_000)}
+    opts = %RequestOptions{timeout_ms: 5_000, strategy: :priority, ingress_transport: :ws}
+
+    test = self()
+
+    root =
+      spawn(fn ->
+        scope = ExecutionScope.monitored(self(), test)
+        RequestPipeline.execute_owned(scope, chain, "eth_getLogs", [filter], opts)
+      end)
+
+    Process.sleep(200)
+    Process.exit(root, :kill)
+    Process.sleep(100)
+
+    assert length(get_logs(chain, 30_001, 40_000)["result"]) == 10_000
   end
 
   test "a piece that fails for good answers at once with its provider's error and cancels the pieces still running",
@@ -1293,6 +1562,7 @@ defmodule Lasso.Integration.LogSplitTest do
             on_header: opts[:on_header] || fn -> :ok end,
             delay: opts[:delay] || fn _from, _to -> 0 end,
             alone: if(opts[:alone], do: :atomics.new(1, [])),
+            in_flight: :atomics.new(1, []),
             observer: self()
           ],
           ref: ref,
@@ -1382,6 +1652,46 @@ defmodule Lasso.Integration.LogSplitTest do
     on_exit(fn -> :telemetry.detach(handler) end)
   end
 
+  defp most_leases(most \\ 0) do
+    receive do
+      {:leases, held} -> most_leases(max(most, held))
+    after
+      0 -> most
+    end
+  end
+
+  defp five_reads(chain) do
+    for(n <- 1..5, do: n * 8_000 - 7_999)
+    |> Enum.map(fn from -> Task.async(fn -> get_logs(chain, from, from + 7_999) end) end)
+    |> Task.await_many(20_000)
+  end
+
+  defp receive_moved do
+    assert_receive {:log_split, %{moved: moved}, %{outcome: :served}}, 1_000
+    moved
+  end
+
+  defp watch_breaker_failures(chain) do
+    handler = {__MODULE__, :breaker, chain}
+
+    :telemetry.attach(
+      handler,
+      [:lasso, :circuit_breaker, :failure],
+      fn _event, _measurements, meta, pid -> send(pid, {:breaker_failure, meta}) end,
+      self()
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+  end
+
+  defp most_in_flight(name, most \\ 0) do
+    receive do
+      {:in_flight, ^name, count} -> most_in_flight(name, max(most, count))
+    after
+      0 -> most
+    end
+  end
+
   defp calls(acc \\ []) do
     receive do
       {:upstream, name, method, params} -> calls([{name, method, params} | acc])
@@ -1467,19 +1777,6 @@ defmodule Lasso.Integration.LogSplitTest do
       handler,
       [:lasso, :rpc, :attempt, :terminal],
       fn _event, _measurements, meta, pid -> send(pid, {:attempt, meta}) end,
-      self()
-    )
-
-    on_exit(fn -> :telemetry.detach(handler) end)
-  end
-
-  defp watch_breaker_failures(chain) do
-    handler = {__MODULE__, :breaker, chain}
-
-    :telemetry.attach(
-      handler,
-      [:lasso, :circuit_breaker, :failure],
-      fn _event, _measurements, meta, pid -> send(pid, {:breaker_failure, meta}) end,
       self()
     )
 

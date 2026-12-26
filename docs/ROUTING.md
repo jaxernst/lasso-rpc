@@ -425,6 +425,7 @@ Selects providers in the order defined by the `priority` field in the profile. L
 **Behavior**:
 - Sorts providers by priority field (ascending)
 - No dynamic reordering based on performance
+- Under load, pieces of a split `eth_getLogs` read may go to the next provider while all four places at the first are taken, before the first has failed anything
 - Still subject to health tiering (closed-circuit providers preferred)
 
 **Configuration**:

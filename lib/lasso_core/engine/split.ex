@@ -508,7 +508,7 @@ defmodule LassoCore.Engine.Split do
   # Every provider left refused the piece's size, so it is halved, again if need be. A halving
   # needs room for both halves, the pieces still queued and the closing header read: in the
   # allowance, within the piece cap and before the deadline at the floor. Otherwise the read ends
-  # with the size refusal. The newest piece is never halved while it reaches the unsettled depth.
+  # with the size refusal. A halving never puts a seam inside the unsettled depth.
   defp halve(state, index, %{range: {from, to}}, now_us, commands) do
     %{plan: plan, count: count} = state
 
