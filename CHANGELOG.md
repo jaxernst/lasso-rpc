@@ -7,9 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.2] - 2026-12-27
+
 ### Fixed
 
-- WebSocket subscriptions no longer close with `1011` because several of them got events in the same instant. Inside Lasso, their processes update one shared counter before each hand-over, and one that lost that race 16 times was treated as overloaded, although nothing was full. It could happen with ten `logs` filters on one busy block, and was likelier right after a start. The counters now can't lose a race. The limit of 128 queued messages for each receiving process is gone too, so one block with hundreds of matching logs no longer reaches it. The byte limits stay: 32 MiB for each receiving process and 128 MiB on the node, with at least 4 KiB counted for each message. A client that reads too slowly is still closed with `1013` at its own limit. In Prometheus, `lasso_stream_ingress_bytes` and `lasso_stream_ingress_messages` now show what was held at the last audit, every 100 ms, and the rejection reasons `contention` and `owner_messages` no longer occur.
+- WebSocket subscriptions no longer close with `1011` because several of them got events in the same instant. Inside Lasso, their processes update one shared counter before each hand-over, and one that lost that race 16 times was treated as overloaded, although nothing was full. It could happen with ten `logs` filters on one busy block, and was likelier right after a start. The counters now can't lose a race. The limit of 128 queued messages for each receiving process is gone too, so one block with hundreds of matching logs no longer reaches it. The byte limits stay: 32 MiB for each receiving process inside Lasso and 128 MiB on the node, with at least 4 KiB counted for each message. A client that reads too slowly is still closed with `1013` at its own, unchanged limit of 16 MiB or 32 queued notifications. In Prometheus, `lasso_stream_ingress_bytes` and `lasso_stream_ingress_messages` now show what was held at the last audit, every 100 ms, and the rejection reasons `contention` and `owner_messages` no longer occur.
 
 ## [0.16.1] - 2026-12-26
 
@@ -26,7 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `newHeads` subscriptions work on Base with the default public profile, through `base_publicnode`. Before, they were refused with `Failed to create subscription`. `config/examples/chainstack.yml` sets the same.
+- `newHeads` subscriptions work on Base with the default public profile, through `base_publicnode`. Before, they were refused with `Failed to create subscription`. Each running Lasso now receives every Base block header, about 0.8 GB a day, whether or not a client subscribes. On a metered connection, set `subscribe_new_heads: false` on `base_publicnode` in your own profile; `newHeads` on Base is then refused. `config/examples/chainstack.yml` sets the same.
 
 ## [0.16.0] - 2026-12-26
 
@@ -1054,7 +1056,8 @@ With no host hook configured, routing, replies and wire bytes are unchanged.
 - Credo and Dialyzer static analysis
 - Comprehensive test suite (unit + integration)
 
-[Unreleased]: https://github.com/jaxernst/lasso-rpc/compare/v0.16.1...HEAD
+[Unreleased]: https://github.com/jaxernst/lasso-rpc/compare/v0.16.2...HEAD
+[0.16.2]: https://github.com/jaxernst/lasso-rpc/compare/v0.16.1...v0.16.2
 [0.16.1]: https://github.com/jaxernst/lasso-rpc/compare/v0.15.1...v0.16.1
 [0.16.0]: https://github.com/jaxernst/lasso-rpc/releases/tag/v0.16.1
 [0.15.1]: https://github.com/jaxernst/lasso-rpc/compare/v0.15.0...v0.15.1
