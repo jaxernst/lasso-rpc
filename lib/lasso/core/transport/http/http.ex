@@ -24,6 +24,7 @@ defmodule Lasso.RPC.Transports.HTTP do
   alias Lasso.RPC.Response.Capacity
   alias Lasso.RPC.Transport.HTTP.Client, as: HttpClient
   alias LassoCore.Attempt.{Http, Reply}
+  alias LassoCore.Classify.RetryAfter
 
   @response_heap_tuning_key {__MODULE__, :response_heap_tuning_enabled}
   @response_validation_min_heap_size 4_185
@@ -155,7 +156,7 @@ defmodule Lasso.RPC.Transports.HTTP do
             io_start_us
           )
 
-        {:ok, {:raw, raw_bytes, lease, status}} ->
+        {:ok, {:raw, raw_bytes, lease, status, stated_ms}} ->
           validate_received_response(
             raw_bytes,
             lease,
@@ -164,7 +165,7 @@ defmodule Lasso.RPC.Transports.HTTP do
             dispatch_context,
             deadline_us,
             io_start_us,
-            status
+            {status, stated_ms}
           )
 
         {:error, reason} ->
@@ -204,7 +205,7 @@ defmodule Lasso.RPC.Transports.HTTP do
          dispatch_context,
          deadline_us,
          io_start_us,
-         http_status \\ nil
+         {http_status, header_wait_ms} \\ {nil, nil}
        ) do
     received_at_us = System.monotonic_time(:microsecond)
     tune_response_heap()
@@ -233,6 +234,7 @@ defmodule Lasso.RPC.Transports.HTTP do
     settle_raw_response(%{
       validation: validation,
       http_status: http_status,
+      header_wait_ms: header_wait_ms,
       raw_bytes: raw_bytes,
       response_lease: lease,
       method: Map.get(channel, :method),
@@ -416,7 +418,14 @@ defmodule Lasso.RPC.Transports.HTTP do
         report_at(
           input.dispatch_context,
           Reply.retained_report(
-            {:error, jerr.code, resolution.control_category},
+            {:error, jerr.code, resolution.control_category,
+             RetryAfter.asked_rest(
+               resolution.control_category,
+               Map.get(input, :header_wait_ms),
+               jerr.http_status,
+               jerr.data,
+               jerr.message
+             )},
             input.io_duration_us
           ),
           input.validated_at_us

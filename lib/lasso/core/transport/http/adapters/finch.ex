@@ -12,6 +12,7 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
   alias Lasso.Providers.ProviderHeaders
   alias Lasso.RPC.{ExecutionEnvelope, PreparedRequest}
   alias LassoCore.Attempt.{Http, Reply}
+  alias LassoCore.Classify.RetryAfter
 
   @minimum_timeout_us 1_000
 
@@ -195,7 +196,7 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
           )
 
         case result do
-          {:ok, {:raw, _body, ^lease, _status}} = retained ->
+          {:ok, {:raw, _body, ^lease, _status, _stated_ms}} = retained ->
             retained
 
           {:ok, {:raw, _body, ^lease}} = retained ->
@@ -591,9 +592,14 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
 
       {:ok, {:raw, raw_body}} ->
         case Http.retention(tracking(context), status) do
-          :plain -> {:ok, {:raw, raw_body}}
-          :leased_with_status -> {:ok, {:raw, raw_body, lease, status}}
-          :leased -> {:ok, {:raw, raw_body, lease}}
+          :plain ->
+            {:ok, {:raw, raw_body}}
+
+          :leased_with_status ->
+            {:ok, {:raw, raw_body, lease, status, ErrorNormalizer.retry_after_ms(headers, nil)}}
+
+          :leased ->
+            {:ok, {:raw, raw_body, lease}}
         end
     end
   end
@@ -679,8 +685,10 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
   defp report(context, {:terminal, kind, fields}),
     do: AttemptProtocol.terminal(context, kind, fields)
 
-  defp failed_answer({:rate_limit, _payload} = reason) do
-    case RateLimitState.extract_retry_after(ErrorNormalizer.normalize(reason).data) do
+  defp failed_answer({:rate_limit, payload} = reason) do
+    stated = RateLimitState.extract_retry_after(ErrorNormalizer.normalize(reason).data)
+
+    case RetryAfter.refusal_rest(stated, Map.get(payload, :status), Map.get(payload, :message)) do
       nil -> {:rate_limit, :none}
       retry_after_ms -> {:rate_limit, {:some, retry_after_ms}}
     end

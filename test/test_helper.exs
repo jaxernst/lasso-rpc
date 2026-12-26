@@ -76,6 +76,12 @@ defmodule TestHelper do
   Helper functions for test setup and cleanup.
   """
 
+  @doc """
+  Clears the mark a loaded provider line leaves, that some chain may sleep. Left set, a later
+  test's socket started outside the catalog is held until a publication that never comes.
+  """
+  def forget_chain_sleep, do: :persistent_term.erase({Lasso.Providers.ChainSleep, :enabled})
+
   def restore_config_store_backend(original_state) do
     :sys.replace_state(Lasso.Config.ConfigStore, fn state ->
       if state.retry_timer && state.retry_timer != original_state.retry_timer do

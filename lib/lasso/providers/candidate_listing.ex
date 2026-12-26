@@ -283,14 +283,7 @@ defmodule Lasso.Providers.CandidateListing do
     ws_routing = route_record(learned_scope, routing_instance_id, :ws, transports)
 
     {circuit_state, rate_limited} =
-      candidate_gates(
-        mode,
-        instance_id,
-        transports,
-        include_learned?,
-        http_routing,
-        ws_routing
-      )
+      candidate_gates(mode, instance_id, transports)
 
     candidate = %{
       id: provider.id,
@@ -354,39 +347,21 @@ defmodule Lasso.Providers.CandidateListing do
       else: nil
   end
 
-  defp candidate_gate(instance_id, transport, transports, include_learned?, routing) do
+  defp candidate_gate(instance_id, transport, transports) do
     if transport in transports do
-      InstanceState.read_candidate_gate(instance_id, transport, routing, include_learned?)
+      InstanceState.read_candidate_gate(instance_id, transport)
     else
       {:unavailable, false}
     end
   end
 
-  defp candidate_gates(
-         mode,
-         _instance_id,
-         _transports,
-         _include_learned?,
-         _http_routing,
-         _ws_routing
-       )
-       when mode == :ranked do
+  defp candidate_gates(mode, _instance_id, _transports) when mode == :ranked do
     {%{http: :deferred, ws: :deferred}, %{http: false, ws: false}}
   end
 
-  defp candidate_gates(
-         _mode,
-         instance_id,
-         transports,
-         include_learned?,
-         http_routing,
-         ws_routing
-       ) do
-    {http_cb, http_rl} =
-      candidate_gate(instance_id, :http, transports, include_learned?, http_routing)
-
-    {ws_cb, ws_rl} =
-      candidate_gate(instance_id, :ws, transports, include_learned?, ws_routing)
+  defp candidate_gates(_mode, instance_id, transports) do
+    {http_cb, http_rl} = candidate_gate(instance_id, :http, transports)
+    {ws_cb, ws_rl} = candidate_gate(instance_id, :ws, transports)
 
     {%{http: http_cb, ws: ws_cb}, %{http: http_rl, ws: ws_rl}}
   end

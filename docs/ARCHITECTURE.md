@@ -1269,6 +1269,7 @@ ProbeCoordinator implements exponential backoff for degraded instances to reduce
 
 - Scale-free relative latency weights with exponential-race permutation
 - Reliable upstreams are weighted on their mean latency, timeouts included; unmeasured ones follow, then unreliable ones
+- For 10 seconds after a routed attempt records a capacity refusal for this profile and chain, measured routes within four times the quickest mean get equal latency weights. A route at five times the quickest mean gets about a ninth of that weight, and one at eight times gets about a thousandth. This spreads reads among quick routes so the fastest one is less likely to hit its limit next.
 
 **:priority**
 
@@ -1329,9 +1330,46 @@ it did when that timeout reopened the circuit. The route then ranks like any
 other half-open route, behind closed peers, until a success closes the circuit or
 refused connections reopen it. An open the probe coordinator requests keeps the
 mark, so gap filling still retries that provider for a backfill it refused. Rate
-limits never open a circuit. Until its `Retry-After` expires, a rate-limited
-provider ranks after every provider that is not rate-limited, and it still serves
-when no other route remains.
+limits never open a circuit, and they leave the success score alone. The rules a
+rest keeps, and the faults they rule out, are in [Rests](RESTS.md). A refused
+transport rests for the wait the reply states, up to 10 minutes, else for 250 ms. Each refusal after
+that rest ends, with no answer in between, rests for the longer of its stated wait and
+a doubling rest of 500 ms, then 1 s, 2 s and so on up to 10 minutes. A refusal to a
+request that was already out when the newest refusal arrived rests at the current step and
+does not double, so one burst counts once. The stated wait
+comes from a body field or the message whatever the HTTP status, and from a
+`Retry-After` header at 402 or 429, or at 401, 403, 502, 503 or 504 when the body is
+already a refusal. Any other server error keeps counting against the circuit, `Retry-After` or
+not. A stated wait of zero counts as none, and stated waits are capped at 10 minutes.
+HTTP 402, or wording that plainly says a day's, a month's or a plan's allowance or the
+credits are spent, rests it for an hour when it states no wait, even if it also names a
+plan tier. A per-second or per-minute capacity refusal other than HTTP 402, or a quota
+refusal with no clear sign that the plan is spent, uses the ordinary rest schedule. A
+limit on one request's size, range or result count alone leaves the route available.
+A refusal during a rest can extend it, including when a spent plan calls for an
+hour. It does not advance the doubling schedule. An answer on the same instance and
+transport, to a client read or a head check, ends the rest and resets the schedule if its
+request started after the newest refusal arrived. The start is taken before the request
+checks whether its provider rests: when a client read arrives, and for a head check just
+before its schedule looks for a rest. So an answer already in flight when a refusal lands
+never ends that rest, and neither does a later attempt of a request that began before it. A chain identity probe's refusal, HTTP 402
+included, rests the provider by the same rule, also while the instance's circuit breaker is
+restarting or not yet started, and a probe's answer ends nothing. A rest carries no breaker
+epoch: a breaker restart or a socket reconnect leaves it as it was, and removing the
+instance deletes it. `LassoCore.Rest.next/4` decides each change, and
+`InstanceState.rest/4` keeps the result in one row per instance and transport on each
+node, which every profile, route, head check, probe schedule and dashboard reads. While it
+rests, the provider ranks after every provider that is not resting, and it still serves
+when no other route remains. The rest covers that transport of that instance only, so the
+provider's other transport and its other chains keep serving. Scheduled HTTP head checks and probes requested after a timeout skip a resting
+HTTP route. Periodic chain-identity probes can still run during the rest. A refusal the
+probe reads as capacity (HTTP 402, 403 or 429, a rate-limit JSON-RPC error code, or a
+5xx whose body says rate limit or too many requests) makes those probes back off for at least 30 seconds. A
+successful identity probe alone does not clear the routing rest.
+
+A brief rest gives a busy provider time to recover. Repeated refusals space out later
+attempts, and an exhausted plan can need much longer to refill. Keeping the route
+available as a last resort lets a read discover a top-up before the rest expires.
 
 A closed-state request timeout is neutral to the circuit, because it shows only
 that a provider was slower than that attempt's share of one request's budget. It

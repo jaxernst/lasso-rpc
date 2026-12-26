@@ -28,7 +28,7 @@ defmodule Lasso.RPC.RequestPipeline do
   alias Lasso.Core.Support.CircuitBreaker.AdmissionReceipt
   alias Lasso.Core.Support.{ConfiguredValues, CredentialHealth, LogRangeLimit}
   alias Lasso.JSONRPC.Error, as: JError
-  alias Lasso.Providers.{CandidateListing, Catalog, ChainIdentity, ProbeCoordinator}
+  alias Lasso.Providers.{CandidateListing, Catalog, ChainIdentity, ChainSleep, ProbeCoordinator}
 
   alias Lasso.RPC.{
     AttemptIdentity,
@@ -160,6 +160,7 @@ defmodule Lasso.RPC.RequestPipeline do
       )
       when is_integer(chain_id) and chain_id > 0 do
     caller_guard = ExecutionScope.open(execution_scope)
+    running = if opts.request_origin == :client, do: ChainSleep.begin(opts.profile, chain_id)
 
     try do
       Lasso.Observability.Tracing.request(chain_id, method, opts, fn ->
@@ -168,6 +169,7 @@ defmodule Lasso.RPC.RequestPipeline do
         end
       end)
     after
+      ChainSleep.done(running)
       ExecutionScope.close(caller_guard)
     end
   end
@@ -824,7 +826,13 @@ defmodule Lasso.RPC.RequestPipeline do
 
     _projection_result =
       AttemptProjection.process(
-        AttemptProjection.new(outcome.fact, channel.provider_id, ctx.method, qualification),
+        AttemptProjection.new(
+          outcome.fact,
+          channel.provider_id,
+          ctx.method,
+          qualification,
+          Integer.floor_div(ctx.start_time, 1_000)
+        ),
         Lasso.ExecutionProjectionDispatcher,
         channel.instance_id
       )

@@ -31,7 +31,8 @@ case "${1:-}" in
 Usage: lasso COMMAND
 
   start          run Lasso in the foreground
-  check-config   validate the configuration without starting
+  check-config   validate the configuration without starting; --expand prints it
+                 with provider lines expanded and keys hidden
   reload         apply edited profiles to the running node (same RELEASE_COOKIE)
   version        print the release version
 
@@ -43,11 +44,14 @@ EOF
     ;;
   check-config)
     shift
-    if [ "$#" -ne 0 ]; then
-      echo "Usage: lasso check-config" >&2
-      exit 2
-    fi
-    exec "$bin_dir/lasso-runtime" eval 'Lasso.Operator.Commands.check_config!()'
+    case "$*" in
+      "") exec "$bin_dir/lasso-runtime" eval 'Lasso.Operator.Commands.check_config!()' ;;
+      --expand) exec "$bin_dir/lasso-runtime" eval 'Lasso.Operator.Commands.check_config!(expand: true)' ;;
+      *)
+        echo "Usage: lasso check-config [--expand]" >&2
+        exit 2
+        ;;
+    esac
     ;;
   reload)
     shift
