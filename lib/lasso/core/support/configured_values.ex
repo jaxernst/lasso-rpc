@@ -76,8 +76,8 @@ defmodule Lasso.Core.Support.ConfiguredValues do
     do: %{error | message: mask(error.message, values), data: mask(error.data, values)}
 
   @doc """
-  Replaces `values`, as given, percent-encoded (with upper or lower case escapes) and with
-  `/` escaped as `\\/`, in a string or
+  Replaces `values`, as given, percent-encoded (with escapes in any case) and with `/`
+  escaped as `\\/`, in a string or
   printable charlist, or in those of a map, struct, list or tuple. Map keys stay as they are. A
   term it cannot walk becomes `"<unprintable>"`.
   """
@@ -87,13 +87,9 @@ defmodule Lasso.Core.Support.ConfiguredValues do
 
   def mask(value, values) do
     forms = for v <- values, form <- [v, URI.encode(v), URI.encode_www_form(v)], do: form
-
-    forms =
-      forms ++
-        Enum.map(forms, &Regex.replace(~r/%[0-9A-F]{2}/, &1, fn e -> String.downcase(e) end))
-
     forms = Enum.uniq(forms ++ Enum.map(forms, &String.replace(&1, "/", "\\/")))
-    text(value, Enum.sort_by(forms, &byte_size/1, :desc))
+    long = Enum.filter(forms, &(byte_size(&1) >= 16))
+    text(value, {pattern(forms), pattern(long)})
   catch
     _kind, _reason -> @unprintable
   end
@@ -110,8 +106,31 @@ defmodule Lasso.Core.Support.ConfiguredValues do
     _kind, _reason -> @unprintable
   end
 
-  defp text(value, values) when is_binary(value) do
-    if value =~ @hex, do: value, else: String.replace(value, values, @placeholder)
+  # One pattern of every form, longest first, whose percent escapes match in any case. A
+  # hex form matches in any case too, since an upstream may echo a hex key in upper case.
+  defp pattern([]), do: nil
+
+  defp pattern(forms) do
+    forms
+    |> Enum.sort_by(&byte_size/1, :desc)
+    |> Enum.map_join("|", fn form ->
+      escaped =
+        Regex.replace(~r/%([0-9A-Fa-f])([0-9A-Fa-f])/, Regex.escape(form), fn _, a, b ->
+          "%[#{String.upcase(a)}#{String.downcase(a)}][#{String.upcase(b)}#{String.downcase(b)}]"
+        end)
+
+      if form =~ ~r/^[0-9a-fA-F]+$/, do: "(?i:#{escaped})", else: escaped
+    end)
+    |> Regex.compile!()
+  end
+
+  # A hex value, such as a hash, balance or revert data, has only values of 16 or more
+  # characters replaced, such as a hex key it echoes; a shorter one could match by chance.
+  defp text(value, {all, long}) when is_binary(value) do
+    case if(value =~ @hex, do: long, else: all) do
+      nil -> value
+      pattern -> Regex.replace(pattern, value, @placeholder)
+    end
   end
 
   defp text(map, values) when is_map(map) and not is_struct(map),
