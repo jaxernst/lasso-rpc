@@ -6,7 +6,9 @@ defmodule Lasso.RPC.SplitWindow do
   A piece enters before its send and leaves once the send returns. A piece that finds every
   place taken waits until the time it gives, then goes without a place: running out while
   waiting is the piece's own time-out. The window monitors each holder and waiter, so a
-  piece whose process ends frees its place or its turn.
+  piece whose process ends frees its place or its turn. A waiting piece monitors the window in
+  turn: when the window is gone, every caller goes on without a place (`{:ok, nil}`), so the
+  limit lapses until it restarts but no read is lost.
   """
 
   use GenServer
@@ -27,30 +29,34 @@ defmodule Lasso.RPC.SplitWindow do
   Takes a place on `key` for the calling process, waiting at most until `until_us`, a monotonic
   microsecond time. Returns the place to give back with `leave/1`, or `:timeout`.
   """
-  @spec enter(key(), integer(), GenServer.server()) :: {:ok, reference()} | :timeout
+  @spec enter(key(), integer(), GenServer.server()) :: {:ok, reference() | nil} | :timeout
   def enter(key, until_us, window \\ __MODULE__) do
     place = make_ref()
 
-    case GenServer.call(window, {:enter, key, place, self()}) do
+    case call(window, {:enter, key, place, self()}) do
       :entered -> {:ok, place}
       :queued -> await(place, until_us, window)
+      :gone -> {:ok, nil}
     end
   end
 
   @doc "Takes a free place on `key` for the calling process without waiting, or answers `:full`."
-  @spec try_enter(key(), GenServer.server()) :: {:ok, reference()} | :full
+  @spec try_enter(key(), GenServer.server()) :: {:ok, reference() | nil} | :full
   def try_enter(key, window \\ __MODULE__) do
     place = make_ref()
 
-    case GenServer.call(window, {:try, key, place, self()}) do
+    case call(window, {:try, key, place, self()}) do
       :entered -> {:ok, place}
       :full -> :full
+      :gone -> {:ok, nil}
     end
   end
 
   @doc "Gives a place back; the oldest waiter on its key takes it."
-  @spec leave(reference(), GenServer.server()) :: :ok
-  def leave(place, window \\ __MODULE__), do: GenServer.cast(window, {:leave, place})
+  @spec leave(reference() | nil, GenServer.server()) :: :ok
+  def leave(place, window \\ __MODULE__)
+  def leave(nil, _window), do: :ok
+  def leave(place, window), do: GenServer.cast(window, {:leave, place})
 
   @doc "How many places are taken and how many pieces wait, per key."
   @spec stats(GenServer.server()) :: %{key() => {non_neg_integer(), non_neg_integer()}}
@@ -58,24 +64,42 @@ defmodule Lasso.RPC.SplitWindow do
 
   defp await(place, until_us, window) do
     wait_ms = max(div(until_us - System.monotonic_time(:microsecond), 1_000), 0)
+    monitor = Process.monitor(GenServer.whereis(window) || window)
 
-    receive do
-      {__MODULE__, ^place} -> {:ok, place}
-    after
-      wait_ms ->
-        case GenServer.call(window, {:withdraw, place}) do
-          :withdrawn ->
-            :timeout
+    result =
+      receive do
+        {__MODULE__, ^place} -> {:ok, place}
+        {:DOWN, ^monitor, :process, _pid, _reason} -> {:ok, nil}
+      after
+        wait_ms -> withdraw(place, window)
+      end
 
-          :entered ->
-            receive do
-              {__MODULE__, ^place} -> :ok
-            end
+    Process.demonitor(monitor, [:flush])
+    result
+  end
 
-            leave(place, window)
-            :timeout
+  defp withdraw(place, window) do
+    case call(window, {:withdraw, place}) do
+      :withdrawn ->
+        :timeout
+
+      :gone ->
+        {:ok, nil}
+
+      :entered ->
+        receive do
+          {__MODULE__, ^place} -> :ok
         end
+
+        leave(place, window)
+        :timeout
     end
+  end
+
+  defp call(window, request) do
+    GenServer.call(window, request)
+  catch
+    :exit, _reason -> :gone
   end
 
   @impl true
@@ -105,6 +129,7 @@ defmodule Lasso.RPC.SplitWindow do
     case Map.fetch(state.places, place) do
       {:ok, %{held?: true}} -> {:reply, :entered, state}
       {:ok, _waiting} -> {:reply, :withdrawn, forget(state, place)}
+      :error -> {:reply, :withdrawn, state}
     end
   end
 

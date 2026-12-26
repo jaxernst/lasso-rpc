@@ -141,8 +141,16 @@ defmodule Lasso.Supervisor do
       # Bound concurrent upstream work and retained HTTP response bytes.
       Lasso.Core.Transport.UpstreamAdmission,
 
-      # The places split eth_getLogs reads share on each provider of a chain.
-      Lasso.RPC.SplitWindow,
+      # The places split eth_getLogs reads share on each provider of a chain. Its own supervisor
+      # absorbs a burst of window crashes, so they count once against this one at most; pieces
+      # go on without a place while the window is down.
+      %{
+        id: Lasso.RPC.SplitWindow.Supervisor,
+        type: :supervisor,
+        start:
+          {Supervisor, :start_link,
+           [[Lasso.RPC.SplitWindow], [strategy: :one_for_one, max_restarts: 100, max_seconds: 5]]}
+      },
 
       # Own queued WebSocket delivery reservations and reclaim them on socket death.
       Lasso.Core.Streaming.ContinuityBudget,
