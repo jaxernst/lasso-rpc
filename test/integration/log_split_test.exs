@@ -1,6 +1,6 @@
 defmodule Lasso.Integration.LogSplitTest do
   @moduledoc """
-  Wide `eth_getLogs` reads on a `log_ranges: on` chain, served by local fake upstreams that hold
+  Wide `eth_getLogs` reads on a `log_ranges: split` chain, served by local fake upstreams that hold
   one log per block, refuse ranges wider than their own limit and count every call.
   """
   use ExUnit.Case, async: false
@@ -869,6 +869,50 @@ defmodule Lasso.Integration.LogSplitTest do
     assert response["lasso_meta"]["log_split"]["pieces"] == ["b", "b", "b"]
   end
 
+  test "a newest piece that two providers fail is read with both headers from a third",
+       %{chain: chain} do
+    newest = @head - 999
+    fails_newest = fn from, _to -> from == newest end
+
+    start(chain, "split", [
+      {"a", 1_000, fail: fails_newest},
+      {"b", 1_000, fail: fails_newest},
+      {"c", 1_000}
+    ])
+
+    response = get_logs(chain, @head - 2_999, @head)
+
+    assert length(response["result"]) == 3_000
+    assert List.last(response["lasso_meta"]["log_split"]["pieces"]) == "c"
+    calls = calls()
+    tail = Upstream.hex(newest)
+    readers = for {name, "eth_getLogs", [%{"fromBlock" => ^tail}]} <- calls, do: name
+    assert readers == ["a", "b", "c"]
+    headers = for {name, "eth_getBlockByNumber", _params} <- calls, do: name
+    assert Enum.count(headers, &(&1 == "c")) == 2
+  end
+
+  # Under full, a newest piece that a fails moves to b without a. The only other operator, a,
+  # cannot check b's rows, so the answer says the newest piece was not compared.
+  test "under full, a newest piece that fails moves without its provider and is marked unchecked",
+       %{chain: chain} do
+    newest = @head - 999
+    fails_newest = fn from, _to -> from == newest end
+
+    start(
+      chain,
+      "split",
+      [{"a", 1_000, fail: fails_newest, host: "a.one"}, {"b", 1_000, host: "b.two"}],
+      "full"
+    )
+
+    response = get_logs(chain, @head - 2_999, @head)
+
+    assert length(response["result"]) == 3_000
+    assert List.last(response["lasso_meta"]["log_split"]["pieces"]) == "b"
+    assert response["lasso_meta"]["log_split"]["comparison"] in ~w(none not_compared)
+  end
+
   test "a chain's piece cap decides which reads split", %{chain: chain} do
     start(chain, "split", [{"a", 1_000}, {"b", 1_000}], "off", %{log_range_pieces: 4})
 
@@ -900,7 +944,8 @@ defmodule Lasso.Integration.LogSplitTest do
   # Both providers answer the newest five blocks' logs from an abandoned branch: those rows
   # carry other block hashes than the header both give for the range's last block. The read
   # checks every row at its last block against the closing header, reads the newest piece once
-  # more from the other provider, finds the same rows, and answers with an error.
+  # more from the other provider, finds the same rows, and answers with an error. Both headers
+  # agree, so the error never says the newest blocks changed.
   test "logs at the newest block from an abandoned branch are never served", %{chain: chain} do
     abandoned = fn n -> if n > @head - 5, do: canonical(n + 7_000_000), else: canonical(n) end
     upstream = [row_hashes: abandoned]
@@ -909,7 +954,7 @@ defmodule Lasso.Integration.LogSplitTest do
     response = get_logs(chain, @head - 2_999, @head)
 
     refute response["result"]
-    assert response["error"]["message"] =~ "newest blocks changed"
+    assert response["error"]["message"] =~ "read the range's newest blocks consistently"
     newest = Upstream.hex(@head - 999)
     readers = for {name, "eth_getLogs", [%{"fromBlock" => ^newest}]} <- calls(), do: name
     assert Enum.sort(readers) == ["a", "b"]

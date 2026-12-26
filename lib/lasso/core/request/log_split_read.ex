@@ -579,6 +579,9 @@ defmodule Lasso.RPC.LogSplitRead do
   defp error_message(:tail_moving),
     do: "The range's newest blocks changed while it was read, retry"
 
+  defp error_message(:newest_unread),
+    do: "No provider read the range's newest blocks consistently, retry"
+
   defp error_message({:join, reason}), do: "Upstream logs pieces did not join (#{reason}), retry"
 
   defp error_message(_reason), do: "Upstream logs read could not be completed, retry"

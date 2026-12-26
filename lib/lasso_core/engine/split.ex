@@ -13,8 +13,8 @@ defmodule LassoCore.Engine.Split do
   `LassoCore.LogSplit`), optional `spent` (sends already made for this read, such as a failed
   whole send), `providers` (the candidate ids), `parallel` (children at once), `deadline_us`,
   `floor_us` (the least time an attempt gets), `max_pieces`, `tail` (the newest piece reaches
-  the unsettled depth, so it is never halved) and `compared` (every piece is compared with
-  another operator, so the newest piece is not pinned).
+  the unsettled depth, so it is never halved) and `compared` (every piece is compared with another
+  operator, so the newest piece is not pinned).
 
   Events:
     * `:start`;
@@ -53,21 +53,22 @@ defmodule LassoCore.Engine.Split do
       The reservation only admits sends; what was really sent is counted where it is sent.
 
   The newest piece is read between two headers from one provider: the opening header, read
-  before any piece from the plan's first provider, and the closing header, read from the same
-  provider the moment the newest piece is held, while the other pieces go on. A provider that
-  names the same hash for the range's last block before and after its newest piece had that
-  block during the read, so a provider that was behind or on another branch then is caught. An
-  opening header with no block or a failed read goes once more to another provider, which then
-  reads the newest piece. When the newest piece fails, the closing header names another hash, has
-  no block or fails, or a row at the range's last block carries another hash, the opening header,
-  the newest piece and the closing header move together, once, to a provider that has failed none
-  of them, if the allowance and the deadline hold all three. Otherwise the read ends: with
-  `:tail_moving` when a hash or a missing block says the newest blocks changed, and with the
-  provider's own error when a read failed. A compared read does not pin the newest piece, since
-  a pinned piece is not compared: the other operator's answer checks its rows instead. A newest
-  piece no other operator checked is read once more, pinned, and the answer keeps the weaker
-  comparison. A node
-  whose log index lags its own headers is not caught; a whole read has that exposure too.
+  before any piece from the plan's first provider, and the closing header, read from the provider that read the newest piece the moment it
+  is held, while the other pieces go on. A provider that names the same hash for the range's last
+  block before and after its newest piece had that block during the read, so a provider that was
+  behind or on another branch then is caught. An opening header with no block or a failed read
+  goes to the next provider, which then reads the newest piece. When the newest piece fails,
+  the closing header names another hash, has no block or fails, or a row at the range's last block
+  carries another hash, that provider is out for the newest piece, and the opening header, the
+  newest piece and the closing header move together to the next provider that has failed none of
+  them, again for each provider left, while the allowance and the deadline hold all three.
+  Otherwise the read ends: with `:tail_moving` only when two providers named different hashes for
+  the range's last block, with the newest piece's error or `:header` when its last read or header
+  read failed, and otherwise with `:newest_unread`. A compared read does not pin the newest
+  piece, since a pinned piece is not compared: the other operator's answer checks its rows
+  instead. A newest piece no other operator checked is read once more, pinned, when the
+  allowance holds that send, and the answer keeps the weaker comparison. A node whose log index
+  lags its own headers is not caught; a whole read has that exposure too.
 
   A piece every provider refused for its size is halved, again if need be, while both halves,
   the queued pieces and the closing header read fit the allowance, the piece cap and the
@@ -100,10 +101,11 @@ defmodule LassoCore.Engine.Split do
       anchor: :none,
       anchor_by: nil,
       tail: :open,
-      moved: false,
+      moves: 0,
       tail_pinned: false,
-      anchor_retried: false,
       shunned: [],
+      seen: %{},
+      tail_failure: :none,
       rate: :none,
       too_large: %{}
     }
@@ -145,8 +147,8 @@ defmodule LassoCore.Engine.Split do
 
   def step(%{phase: :join} = state, {:join, :ok}, _now_us), do: finish(state, served(state))
 
-  def step(%{phase: :join} = state, {:join, {:error, :off_anchor}}, now_us),
-    do: move(%{state | phase: :pieces}, {:error, :tail_moving}, now_us)
+  def step(%{phase: :join, anchor_by: id} = state, {:join, {:error, :off_anchor}}, now_us),
+    do: move(%{state | phase: :pieces, tail_failure: :unsettled} |> shun(id), now_us)
 
   def step(%{phase: :join} = state, {:join, {:error, reason}}, _now_us),
     do: finish(state, {:error, {:join, reason}})
@@ -157,67 +159,64 @@ defmodule LassoCore.Engine.Split do
 
   # The opening header names the hash the newest piece is read against, and its provider reads
   # the newest piece and its closing header.
-  defp header_result(%{phase: :anchor} = state, :open, pin, {:ok, hash}, now_us),
-    do: launch(%{state | phase: :pieces, anchor: hash, anchor_by: pin}, now_us, [])
+  defp header_result(%{phase: :anchor} = state, :open, pin, {:ok, hash}, now_us) do
+    state = see(state, pin, hash)
+    launch(%{state | phase: :pieces, anchor: hash, anchor_by: pin}, now_us, [])
+  end
 
   defp header_result(%{queue: queue, count: count} = state, :open, pin, {:ok, hash}, now_us) do
+    state = see(state, pin, hash)
     state = %{state | anchor: hash, anchor_by: pin, tail: :open, queue: [count | queue]}
     launch(state, now_us, [])
   end
 
-  # A first opening header that found no block or failed is sent once more, to a provider that
-  # has not failed this read, when the allowance holds a send for it.
-  defp header_result(
-         %{phase: :anchor, anchor_retried: false} = state,
-         :open,
-         pin,
-         _failed,
-         now_us
-       ) do
-    state = shun(state, pin)
+  # A first opening header that found no block or failed goes to the next provider that has
+  # not failed the newest piece, while the allowance holds a send for it.
+  defp header_result(%{phase: :anchor} = state, :open, pin, failed, now_us) do
+    state = shun(%{state | tail_failure: header_failure(failed)}, pin)
 
     with id when id != nil <- other_provider(state),
+         true <- spare?(state, 1),
          {:ok, state} <- reserve(state) do
-      header(%{state | anchor_retried: true}, now_us, :open, id)
+      header(state, now_us, :open, id)
     else
-      _none -> stop(state, [], {:error, :header})
+      _none -> stop(state, [], ending(state))
     end
   end
 
-  defp header_result(state, :open, _pin, _failed, _now_us), do: stop(state, [], {:error, :header})
+  defp header_result(state, :open, pin, failed, now_us),
+    do: move(shun(%{state | tail_failure: header_failure(failed)}, pin), now_us)
 
-  defp header_result(%{anchor: hash} = state, :close, _pin, {:ok, hash}, now_us),
-    do: launch(%{state | tail: :settled}, now_us, [])
+  defp header_result(%{anchor: hash} = state, :close, pin, {:ok, hash}, now_us),
+    do: launch(%{see(state, pin, hash) | tail: :settled}, now_us, [])
 
-  # A closing header that names another hash or has no block says the newest blocks changed; one
-  # that failed says nothing about them, so the read would end with the provider's error.
-  defp header_result(state, :close, _pin, result, now_us) do
-    ending = if changed?(result), do: {:error, :tail_moving}, else: {:error, :header}
-    move(state, ending, now_us)
-  end
+  defp header_result(state, :close, pin, {:ok, hash}, now_us),
+    do: move(shun(%{see(state, pin, hash) | tail_failure: :unsettled}, pin), now_us)
 
-  defp changed?({:ok, _hash}), do: true
-  defp changed?(:no_block), do: true
-  defp changed?(_failed), do: false
+  defp header_result(state, :close, pin, failed, now_us),
+    do: move(shun(%{state | tail_failure: header_failure(failed)}, pin), now_us)
 
-  # The newest piece and both its headers are read once more, from a provider that has failed
-  # none of this read's headers or newest pieces, when the allowance holds those three sends
-  # beside the queued pieces and the deadline holds three more rounds. Otherwise the read ends
-  # with `ending`.
-  defp move(%{moved: true} = state, ending, _now_us), do: stop(state, [], ending)
+  # A header with no block says nothing changed for certain; a failed one names its read.
+  defp header_failure(:no_block), do: :unsettled
+  defp header_failure(_failed), do: :header
 
-  defp move(%{count: count, anchor_by: from} = state, ending, now_us) do
-    state = shun(state, from)
+  # The hash each provider last named for the range's last block.
+  defp see(%{seen: seen} = state, nil, _hash), do: %{state | seen: seen}
+  defp see(%{seen: seen} = state, id, hash), do: %{state | seen: Map.put(seen, id, hash)}
 
+  # The newest piece and both its headers are read again, from the next provider that has failed
+  # none of them, while the allowance holds those three sends beside the queued pieces and the
+  # deadline holds three more rounds. Otherwise the read ends as `ending/1` says.
+  defp move(%{count: count} = state, now_us) do
     with id when id != nil <- other_provider(state),
          true <- room?(state, 3) and admitted?(state, now_us, 3),
-         {:ok, %{pieces: pieces} = state} <- reserve(state) do
+         {:ok, %{pieces: pieces, shunned: shunned, moves: moves} = state} <- reserve(state) do
       tail = Map.get(pieces, count)
 
       state = %{
         state
-        | pieces: Map.put(pieces, count, %{tail | status: :queued, excluded: []}),
-          moved: true,
+        | pieces: Map.put(pieces, count, %{tail | status: :queued, excluded: shunned}),
+          moves: moves + 1,
           tail: :opening,
           anchor: :none,
           anchor_by: nil
@@ -226,9 +225,24 @@ defmodule LassoCore.Engine.Split do
       {state, commands} = header(state, now_us, :open, id)
       {state, discard(tail) ++ commands}
     else
-      _no_move -> stop(state, [], ending)
+      _no_move -> stop(state, [], ending(state))
     end
   end
+
+  # The newest blocks changed only when two providers named different hashes for the range's
+  # last block. Otherwise the read ends with the newest piece's own error, the failed header's,
+  # or, when only one provider disagreed with itself or had no block, a plain failure.
+  defp ending(%{seen: seen, tail_failure: failure, pieces: pieces, count: count} = state) do
+    cond do
+      disagree?(Map.values(seen)) -> {:error, :tail_moving}
+      failure == :piece -> exhausted(state, Map.get(pieces, count))
+      failure == :header -> {:error, :header}
+      true -> {:error, :newest_unread}
+    end
+  end
+
+  defp disagree?([first | rest]), do: :lists.any(fn hash -> hash != first end, rest)
+  defp disagree?([]), do: false
 
   defp discard(%{status: {:held, ref, _facts}}), do: [{:discard, ref}]
   defp discard(_piece), do: []
@@ -265,7 +279,7 @@ defmodule LassoCore.Engine.Split do
       case reserve(state) do
         {:ok, state} ->
           {state, commands} =
-            header(state, now_us, :close, anchor_by || Map.get(facts, :provider))
+            header(state, now_us, :close, Map.get(facts, :provider) || anchor_by)
 
           launch(state, now_us, commands)
 
@@ -298,36 +312,51 @@ defmodule LassoCore.Engine.Split do
         cond do
           nobody?(state) -> stop(state, [], {:error, {:size, served_width(state)}})
           not left?(state, piece) -> halve(state, index, piece, now_us, [])
-          index == count -> move(state, exhausted(state, piece), now_us)
+          index == count -> move(failed_tail(state, provider), now_us)
           true -> retry(state, index, piece, now_us)
         end
 
       class ->
         state =
-          if class == :rate,
-            do: shun(note_rate(state, Map.get(failure, :retry_at_us)), provider),
-            else: state
+          if class == :rate, do: note_rate(state, Map.get(failure, :retry_at_us)), else: state
 
         if index == count,
-          do: move(state, exhausted(state, piece), now_us),
+          do: move(failed_tail(state, provider), now_us),
           else: retry(state, index, piece, now_us)
     end
   end
 
+  # The provider that failed the newest piece is out for it; a pinned piece's failure names its
+  # pin even when the failure names no provider.
+  defp failed_tail(%{anchor_by: anchor_by, pieces: pieces, count: count} = state, provider) do
+    %{excluded: excluded} = tail = Map.get(pieces, count)
+    id = provider || if(pinned?(state), do: anchor_by)
+
+    state = %{
+      state
+      | tail_failure: :piece,
+        pieces: Map.put(pieces, count, %{tail | excluded: exclude(excluded, id)})
+    }
+
+    shun(state, id)
+  end
+
+  defp pinned?(%{plan: plan, tail_pinned: again}),
+    do: again or not Map.get(plan, :compared, false)
+
   # An unpinned newest piece of a compared read that no other operator checked is read once
-  # more from the provider of its opening header, when the allowance holds that send and the
-  # closing header besides the queued pieces.
+  # more from the provider of its opening header, when the allowance holds that send.
   defp unchecked?(%{plan: plan, tail_pinned: false, anchor_by: id} = state, facts)
        when id != nil do
     Map.get(plan, :compared, false) and
       :lists.member(Map.get(facts, :comparison, :none), [:none, :not_compared]) and
-      room?(state, 2)
+      spare?(state, 1)
   end
 
   defp unchecked?(_state, _facts), do: false
 
   defp retry(%{queue: queue} = state, index, piece, now_us) do
-    if left?(state, piece),
+    if left?(state, piece) and spare?(state, 1),
       do: launch(%{state | queue: [index | queue]}, now_us, []),
       else: stop(state, [], exhausted(state, piece))
   end
@@ -340,13 +369,13 @@ defmodule LassoCore.Engine.Split do
   # allowance, within the piece cap and before the deadline at the floor. Otherwise the read ends
   # with the size refusal. The newest piece is never halved while it reaches the unsettled depth.
   defp halve(state, index, %{range: {from, to}}, now_us, commands) do
-    %{plan: plan, count: count, sends: sends, spent: spent, queue: queue} = state
+    %{plan: plan, count: count} = state
 
     refused =
       to == from or
         (index == count and Map.get(plan, :tail, false)) or
         count + 1 > Map.get(plan, :max_pieces, count + 1) or
-        sends - spent - length(queue) - 1 < 2
+        not spare?(state, 2)
 
     halved = if refused, do: state, else: split_piece(state, index, from, to)
 
@@ -552,6 +581,19 @@ defmodule LassoCore.Engine.Split do
 
   defp room?(%{sends: sends, spent: spent, queue: queue}, needed),
     do: sends - spent - length(queue) >= needed
+
+  # Whether a failover of another kind than a move fits beside the queued pieces and the newest
+  # piece's header sends still owed.
+  defp spare?(%{tail: tail} = state, needed) do
+    owed =
+      case tail do
+        :open -> 1
+        :opening -> 2
+        _closing_or_settled -> 0
+      end
+
+    room?(state, needed + owed)
+  end
 
   defp rounds_left(%{plan: plan, queue: queue, in_flight: in_flight}) do
     parallel = Map.get(plan, :parallel, 1)
