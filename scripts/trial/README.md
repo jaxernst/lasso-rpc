@@ -447,9 +447,11 @@ Bear in mind:
 - `LIVE_HOLD_FILE` names a hold file, or a colon-separated list of them; unset means no hold check. The proxy checks it before every forward to an upstream: candidate requests, retries and hedges, eligibility and reference reads. If a hold file exists at start, the run exits 3 without sending. If one appears mid-run, sending stops, the summary is written as an early stop (`earlyStop: true`, every verdict inconclusive), and the run exits 3.
 - Lasso comes from the pinned release archive. The runner edits one line of the unpacked copy's `runtime.exs` so it binds loopback, records that diff in `provenance.json`, and refuses to run if anything listens beyond loopback.
 
-Each run directory keeps `summary.json`, `provenance.json`, `frozen/` (configs and scoring, hashed before the first request), `calls.ndjson` (every proxy dispatch), `requests.ndjson`, `references.ndjson`, `outcomes.ndjson`, `throttles.ndjson` and `logs/`, with absolute paths and non-loopback addresses stripped. `node scripts/trial/live/rescore.mjs <run directory>` scores a finished run again with the current scoring code and writes `summary.rescored-v<version>.json` beside the original. Results from different scoring versions are never pooled.
+Each run directory keeps `summary.json`, `provenance.json`, `frozen/` (configs and scoring, hashed before the first request), `run-config/` (the configs the candidates start from), `calls.ndjson` (every proxy dispatch), `requests.ndjson`, `references.ndjson`, `outcomes.ndjson`, `throttles.ndjson` and `logs/`, with absolute paths and non-loopback addresses stripped. `node scripts/trial/live/rescore.mjs <run directory>` scores a finished run again with the current scoring code and writes `summary.rescored-v<version>.json` beside the original. Results from different scoring versions are never pooled.
 
 `node --test scripts/trial/live/live.test.mjs` runs the scoring and mock tests. `LIVE_FULL_MOCK=1 LASSO_ARCHIVE=<archive>` adds one that starts every router against the mocks.
+
+Configs in `frozen/` hold placeholders instead of addresses and ports: `{{proxy:<upstream>}}` for an upstream's proxy URL, `{{port}}` for the candidate's own port, and `{{closed}}` for a loopback port kept closed. Their hashes are therefore the same on every machine and in every run directory, and `run-config/` holds the same files with the placeholders filled in.
 
 To check before a real run that every candidate starts on your machine, run them all against the mocks:
 
@@ -461,7 +463,7 @@ It downloads what a real run needs, so the first time takes longer; after that i
 
 A healthy default `--mock` run takes about 15 seconds and exits 0. It prints the run directory, both mocks as `eligible`, the warm-up round, 8 round lines with every action sent (`24/24 actions sent` for the two default candidates), one verdict line per workload and the summary path. Every verdict is `inconclusive`, and that is expected. Lasso runs only when `--candidates` names it, and the second mock answers every 7th state read wrongly, so the reference reads often disagree and more than 10% of each candidate's actions are unverifiable. A run with fewer `--rounds` can also fall below the verdict floor.
 
-`<candidate> call counts disagree (counter N, log N, categorized N)` means the run counted that candidate's upstream dispatches three ways and got different numbers: the proxy's counter, the forwarded lines in `calls.ndjson`, and the lines scoring sorted into setup, teardown, requests, retries, hedges and probes. The proxy logs every dispatch it counts, including those still in flight when it closes, so the three should match. When they do not, the call evidence is incomplete and every workload in the run is inconclusive. Check that `calls.ndjson` is complete and is the file the run wrote; a rescore takes the counter from `provenance.json` and the log from `calls.ndjson`. If `log` and `categorized` differ, the scoring code dropped or double-counted a dispatch, and rescoring the run directory reproduces it.
+`<candidate> call counts disagree (counter N, log N, categorized N)` means the run counted that candidate's upstream dispatches three ways and got different numbers: the proxy's counter, the forwarded lines in `calls.ndjson` (in an injected run both also include the calls a fault absorbed), and the lines scoring sorted into setup, teardown, requests, retries, hedges and probes. The proxy logs every dispatch it counts, including those still in flight when it closes, so the three should match. When they do not, the call evidence is incomplete and every workload in the run is inconclusive. Check that `calls.ndjson` is complete and is the file the run wrote; a rescore takes the counter from `provenance.json` and the log from `calls.ndjson`. If `log` and `categorized` differ, the scoring code dropped or double-counted a dispatch, and rescoring the run directory reproduces it.
 
 ### Daily run on GitHub Actions
 
@@ -496,6 +498,39 @@ Every other attempt, failed or refused, stores only `run.json`, with a one-line 
 - `scripts/trial/daily/store.test.sh` runs against a local repository.
 - `run.test.sh` signals the daily workflow's own run step, started the way Actions starts it, with a stand-in runner.
 - `rescore.test.sh` rescores exactly the allow-listed files of a mock run, including a run with a rate-limiting and a dead upstream.
+
+### Injected faults
+
+```sh
+scripts/trial/live.sh --mode injected --faults <spec.json> --faulted <upstream>
+```
+
+`--mode injected` puts a fault injector in the recording proxy. A run plays one spec with one upstream in the faulted position. The spec (fields in `live/faults.mjs`) lists phases, typically a healthy control, the fault and a recovery, each with its rounds and the faults it schedules:
+
+- `stall`: hold a read, then forward it after `answerAfterMs`, or drop it at `stallCapMs` when `answerAfterMs` is not set.
+- `delay`: hold a read for `ms` plus a seeded jitter up to `jitterMs`. The schedule fixes which reads are delayed; each hold's length is drawn when the read arrives, from the spec's seed, the read and the candidate's count of dispatches for that read on that upstream, so hold lengths are not in the frozen schedule.
+- `429`: answer locally with 429 and `Retry-After: retryAfterS`.
+- `lag`: answer a head read with a real earlier reply from the same upstream at least `blocks` behind. It needs `headPoll: true`, which adds a head-polling workload judged by a staleness rule (`headStaleBlocks`, default 2).
+
+Each fault can be limited to a range of action positions (`actions`), a probability (`p`) and an upstream. The schedule is expanded per round, action position and upstream from the spec's seed, frozen with sha256 in `frozen/schedule.json` before the first request, and is the same for every candidate. Bear in mind:
+
+- Faults touch only requests that one app action owns, plus a read several actions of a round share when every one of those actions is stalled by the same fault. Probes and health checks always reach the upstream, so a stalled upstream still answers health checks. A batch that mixes reads is left untouched.
+- A workload dispatch to the faulted upstream during the fault phase that no scheduled fault could be tied to (a request a router rewrote, keys of several actions, or a mixed batch) makes that phase's verdicts inconclusive. `faults.untiedToFault` in the summary counts them per candidate.
+- Verdicts cover the first faulted phase. The summary's `phases` reports every phase with its onset and recurring bursts apart, and `exposure` judges each read one action owns, per fault and candidate: exposed (with recovered, failed or silently wrong), avoided, or unexercised.
+- Injected runs never write daily history: they refuse `ROUTING_PROOF_OUTPUT` and `ROUTING_PROOF_DIR`, and take their rounds from the spec instead of `--rounds`.
+- Against real upstreams an injected run refuses to start inside either daily run's guarded slot, and stops sending if one begins (exit 3): the laptop daily run at 02:20 UTC, guarded from 01:50 to 02:56 UTC, and the Daily comparison workflow's cron at 05:37 UTC, guarded from 05:07 to 07:07 UTC, which covers a scheduled start up to about 60 minutes late (40 minutes if both of its jobs use their full 50-minute limit). A `workflow_dispatch` run or a re-run can start at any time and is not covered. The guard never stops a run in live mode, a plain live pilot included, so either daily run, even one that starts late, runs to the end of its own window. It tells runs apart only by mode, so it cannot tell a hand-started live run from the daily one: the rule is one real-provider run at a time.
+- `--plan-only` freezes the configs, workloads, scoring and schedule, prints the plan's sha256 and sends nothing. `--expect-plan <sha256>` refuses to send (exit 2) unless the frozen plan has that hash.
+
+`live/faults/stall-10s.json` is a ready spec: 3 control rounds, then 8 rounds in which the faulted upstream holds every app read for 10 s, the client's give-up time, before forwarding it, then 3 recovery rounds. These run it on local mocks, which all answer alike, with each mock faulted in each upstream order:
+
+```sh
+scripts/trial/live.sh --mock --mode injected --faults scripts/trial/live/faults/stall-10s.json --candidates lasso,erpc,viem,direct-mock1,direct-mock2 --upstreams mock1,mock2 --faulted mock1
+scripts/trial/live.sh --mock --mode injected --faults scripts/trial/live/faults/stall-10s.json --candidates lasso,erpc,viem,direct-mock1,direct-mock2 --upstreams mock1,mock2 --faulted mock2
+scripts/trial/live.sh --mock --mode injected --faults scripts/trial/live/faults/stall-10s.json --candidates lasso,erpc,viem,direct-mock1,direct-mock2 --upstreams mock2,mock1 --faulted mock1
+scripts/trial/live.sh --mock --mode injected --faults scripts/trial/live/faults/stall-10s.json --candidates lasso,erpc,viem,direct-mock1,direct-mock2 --upstreams mock2,mock1 --faulted mock2
+```
+
+`node --test scripts/trial/live/faults.test.mjs` runs the spec, schedule, injector, proxy and injected-scoring tests against local mocks; `scripts/verify-harness` runs it with `live.test.mjs`.
 
 ## Output
 

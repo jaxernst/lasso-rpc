@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "id": "stall-10s",
+  "label": "One upstream stalls every read for 10 s",
+  "description": "After healthy control rounds, the faulted upstream holds every read of every app action for 10 s before forwarding it; probes and health checks reach it untouched. Then it recovers.",
+  "seed": "stall-10s",
+  "phases": [
+    {
+      "name": "control",
+      "rounds": 3
+    },
+    {
+      "name": "stall",
+      "rounds": 8,
+      "faults": [
+        {
+          "kind": "stall",
+          "answerAfterMs": 10000
+        }
+      ]
+    },
+    {
+      "name": "recovery",
+      "rounds": 3
+    }
+  ]
+}
