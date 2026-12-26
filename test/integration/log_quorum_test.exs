@@ -440,7 +440,7 @@ defmodule Lasso.Integration.LogQuorumTest do
     end
   end
 
-  test "a WebSocket lane is refused a peer before one is sent", %{chain: chain} = context do
+  test "a WebSocket lane's answer is compared with an HTTP peer", %{chain: chain} = context do
     client = Application.get_env(:lasso, :ws_client_module)
     on_exit(fn -> restore(:ws_client_module, client) end)
     Application.put_env(:lasso, :ws_client_module, Lasso.RPC.Transport.WebSocket.Client)
@@ -450,8 +450,8 @@ defmodule Lasso.Integration.LogQuorumTest do
     await(fn -> Lasso.RPC.Transport.WebSocket.Connection.status(socket).connected end)
 
     assert Jason.decode!(get_logs(chain))["result"] == rows()
-    assert calls() == %{"a" => 1}
-    assert {%{sends: 0}, %{reason: {:peer_refused, :lane_websocket}, peer: nil}} = report()
+    assert {%{sends: 1}, %{verdict: :agreed, peer: %{provider: "b"}}} = report()
+    assert calls() == %{"a" => 1, "b" => 1}
     assert_released(context)
   end
 

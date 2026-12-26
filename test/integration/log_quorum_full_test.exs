@@ -563,7 +563,8 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     #
     # The stated limits, each a rule of the check: a split provider without rows at the top whose
     # header node names the abandoned top block another provider holds is disproven by that
-    # block's receipts, so the abandoned rows may be served `other_disproven` or end in the error;
+    # block's receipts, so the abandoned rows may be served `other_disproven` or end in the error,
+    # and only the error where a canonical third's header names another block;
     # a lane without rows at the top whose header node lacks the top block is behind under unknown
     # heads, so the longer answer is served `not_compared`, and under known heads ends in the
     # `header_gap` error, which backing does not lift.
@@ -656,14 +657,15 @@ defmodule Lasso.Integration.LogQuorumFullTest do
             (unquote(other) == :top_stale or unquote(third) == :orphan)
 
         lag? = unquote(side) == :lane and unquote(headers) == :low and short?
+        replaced? = abandoned? and unquote(third) != :canon
 
         if Map.has_key?(reply, "result") do
           shared? = Enum.member?(others, reply["result"]) and reply["result"] == lane_rows
 
-          if reply["result"] != rows.honest and not shared? and not abandoned?,
+          if reply["result"] != rows.honest and not shared? and not replaced?,
             do: assert(comparison["status"] == "not_compared")
 
-          if honest_lane? and not abandoned? and not (lag? and unquote(heads) == :unknown),
+          if honest_lane? and not replaced? and not (lag? and unquote(heads) == :unknown),
             do: assert(reply["result"] == rows.honest)
         else
           assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} = reply
@@ -801,6 +803,45 @@ defmodule Lasso.Integration.LogQuorumFullTest do
 
         assert_released(context, :any)
       end
+    end
+
+    test "rows only the lane has, where the peer's own header finds no block, leave its backing below",
+         %{chain: chain} = context do
+      top = block()
+      below = at(top, block_number() - 1)
+      below_side = moved(below, %{"extraData" => "0x01"})
+      peer = Map.put(fixture(blocks([below_side])), :by_number, blocks([below]))
+
+      add_upstreams(chain, [
+        {"a", context.honest, context.canon},
+        {"b", rows_of(below_side), peer}
+      ])
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain, block_filter())
+      assert result == context.honest
+      assert meta["selected_provider"]["id"] == "a"
+
+      assert %{"status" => "not_compared", "reason" => "unsettled"} =
+               meta["log_check"]["comparison"]
+
+      assert_released(context, :any)
+    end
+
+    test "a lane whose own header disowns its rows is not convicted by a fetch that never started",
+         %{chain: chain} = context do
+      late = Map.put(context.canon, :evidence_ms, 2_000)
+
+      add_upstreams(chain, [
+        {"a", context.stale, context.canon},
+        {"b", context.honest, context.canon},
+        {"c", context.honest, late}
+      ])
+
+      assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} =
+               meta(chain, block_filter())
+
+      Process.sleep(2_200)
+      assert_released(context, :any)
     end
 
     test "a peer whose own header lacks the lane's top block is behind when its head is unknown",
@@ -1334,6 +1375,90 @@ defmodule Lasso.Integration.LogQuorumFullTest do
 
         assert_released(context, :any)
       end
+    end
+  end
+
+  describe "a lane that answered over a WebSocket" do
+    setup do
+      client = Application.get_env(:lasso, :ws_client_module)
+      on_exit(fn -> restore(:ws_client_module, client) end)
+      Application.put_env(:lasso, :ws_client_module, Lasso.RPC.Transport.WebSocket.Client)
+      :ok
+    end
+
+    test "that left out a log gives way to the peer, disproven by receipts",
+         %{chain: chain} = context do
+      block = block()
+      fewer = Enum.drop(block["logs"], -1)
+      socket = Map.put(fixture(block), :transport, :ws)
+      add_upstreams(chain, [{"a", fewer, socket}, {"b", block["logs"], fixture(block)}])
+      connected(chain, "a")
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain, block_filter())
+      assert result == block["logs"]
+      assert meta["selected_provider"]["id"] == "b"
+      assert calls() == %{"a" => 1, "b" => 1}
+
+      assert %{"status" => "other_disproven", "peer" => "b", "proven_blocks" => 1} =
+               meta["log_check"]["comparison"]
+
+      assert_released(context)
+    end
+
+    test "whose own header, read over that socket, lacks the top block is behind",
+         %{chain: chain} = context do
+      top = block()
+      below = at(top, block_number() - 1)
+      honest = rows_of(below) ++ rows_of(top)
+      quiet = %{background_observations: false}
+      canon = Map.merge(fixture(blocks([below, top])), quiet)
+      low = Map.merge(fixture(blocks([below])), Map.put(quiet, :transport, :ws))
+
+      add_upstreams(chain, [
+        {"a", rows_of(below), low},
+        {"b", honest, canon},
+        {"c", honest, canon}
+      ])
+
+      connected(chain, "a")
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain, block_filter())
+      assert result == honest
+      assert meta["selected_provider"]["id"] == "b"
+      assert_received {:socket_header, "a"}
+
+      assert %{"status" => "not_compared", "reason" => "behind", "peer" => "b"} =
+               meta["log_check"]["comparison"]
+
+      assert_released(context, :any)
+    end
+
+    test "too large to read is served at once, not compared", %{chain: chain} = context do
+      limit = Application.get_env(:lasso, :log_quorum_max_bytes)
+      on_exit(fn -> restore(:log_quorum_max_bytes, limit) end)
+      Application.put_env(:lasso, :log_quorum_max_bytes, 64)
+      add_upstreams(chain, [{"a", rows(), :ws}, {"b", {:slow, 1_000, rows()}}])
+      connected(chain, "a")
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain)
+      assert result == rows()
+      assert meta["selected_provider"]["id"] == "a"
+
+      assert %{"status" => "not_compared", "reason" => "too_large"} =
+               meta["log_check"]["comparison"]
+
+      assert_released(context, :any)
+    end
+
+    test "is served after its socket closes while the peer is out", %{chain: chain} = context do
+      add_upstreams(chain, [{"a", {:closing, rows()}, :ws}, {"b", {:slow, 300, rows()}}])
+      connected(chain, "a")
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain)
+      assert result == rows()
+      assert meta["selected_provider"]["id"] == "a"
+      assert %{"status" => "compared", "peer" => "b"} = meta["log_check"]["comparison"]
+      assert_released(context)
     end
   end
 
@@ -2169,6 +2294,12 @@ defmodule Lasso.Integration.LogQuorumFullTest do
   defp kind_of(_reply), do: :other
 
   defp same_host(names), do: &if(&1 in names, do: "127.0.0.1", else: "#{&1}.localhost")
+
+  defp connected(chain, name) do
+    assert_receive {:socket, ^name}, 5_000
+    socket = Lasso.Providers.Catalog.lookup_instance_id("public", chain, name)
+    await(fn -> Lasso.RPC.Transport.WebSocket.Connection.status(socket).connected end)
+  end
 
   # The reply, after checking that the operator event counted the comparison its metadata names.
   defp meta(chain, filter \\ filter()) do

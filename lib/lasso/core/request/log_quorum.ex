@@ -428,7 +428,6 @@ defmodule Lasso.RPC.LogQuorum do
     {_from, to} = range(ctx)
 
     with :ok <- check(UpstreamAdmission.half_free?(), :node_busy),
-         :ok <- check(lane.transport == :http, :lane_websocket),
          {:ok, channel, peer_rest} <- pick(rest, ctx, candidate(lane), to, :observe),
          :ok <- note.(channel),
          peer = %{
@@ -477,7 +476,6 @@ defmodule Lasso.RPC.LogQuorum do
     ready = &ready(walk, adapter, &1, &2)
 
     with :ok <- check(UpstreamAdmission.half_free?(), :node_busy),
-         :ok <- check(lane.transport == :http, :lane_websocket),
          {:ok, peer, lease} <- pick(rest, ctx, candidate(lane, :full), to, {:full, ready}) do
       {:ok, spawn_peer(peer, lease), %{ctx | request: peer.ctx.request}}
     else
@@ -617,16 +615,20 @@ defmodule Lasso.RPC.LogQuorum do
   @doc """
   What the Engine settles an accepted answer on: the block digests of an answer that matched
   its filter, from the transport's read or read again from its bytes, its operator and the head
-  its instance was tracked at when the attempt was sent. An answer without transport digests
-  and over `:lasso, :log_quorum_max_bytes` carries none, so it reads as unreadable.
+  its instance was tracked at when the attempt was sent. Only the HTTP transport supplies
+  digests, so a WebSocket answer is read again here, in the request's process. An answer
+  without transport digests and over `:lasso, :log_quorum_max_bytes` is not read and is
+  `:too_large`.
   """
   @spec facts(map(), {integer(), integer()} | nil) :: map()
   def facts(%{decision: {:ok, %Success{} = success}, channel: %Channel{} = channel}, sent_head) do
     check =
-      if is_list(success.log_blocks) or
-           (is_binary(success.raw_bytes) and not large?(success.raw_bytes)),
-         do: {:matched, blocks(success)},
-         else: :unchecked
+      cond do
+        is_list(success.log_blocks) -> {:matched, blocks(success)}
+        not is_binary(success.raw_bytes) -> :unchecked
+        large?(success.raw_bytes) -> :too_large
+        true -> {:matched, blocks(success)}
+      end
 
     head = with {height, _at} <- sent_head, do: height
     facts = %{operator: SiblingLast.operator(channel), head: head}

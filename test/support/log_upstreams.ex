@@ -165,6 +165,9 @@ defmodule Lasso.Test.LogUpstreams do
         send_resp(conn, 200, Jason.encode!(%{jsonrpc: "2.0", id: request["id"], result: result}))
   end
 
+  # Answers on a WebSocket: logs, and the fixture block's header and receipts as `Upstream` serves
+  # them. Each header read is reported to the test as `{:socket_header, name}`. Logs given as
+  # `{:closing, logs}` are answered, then the socket is closed.
   defmodule SocketUpstream do
     def init(req, opts), do: {:cowboy_websocket, req, opts}
 
@@ -175,22 +178,57 @@ defmodule Lasso.Test.LogUpstreams do
 
     def websocket_handle({:text, raw}, opts) do
       request = Jason.decode!(raw)
+      method = request["method"]
 
-      if request["method"] == "eth_getLogs",
+      if method == "eth_getLogs",
         do: send(opts[:observer], {:upstream, opts[:name], self()})
 
-      result =
-        case request["method"] do
-          "eth_chainId" -> "0x" <> Integer.to_string(opts[:chain], 16)
-          "eth_getLogs" -> opts[:logs]
-          "eth_subscribe" -> "0x1"
-          _other -> opts[:head]
-        end
+      if String.starts_with?(method, "eth_getBlockBy"),
+        do: send(opts[:observer], {:socket_header, opts[:name]})
 
-      {:reply, {:text, Jason.encode!(%{jsonrpc: "2.0", id: request["id"], result: result})}, opts}
+      case {method, opts[:logs]} do
+        {"eth_getLogs", {:closing, logs}} -> {[reply(request, logs), :close], opts}
+        _other -> {[reply(request, result(request, opts))], opts}
+      end
     end
 
     def websocket_handle(_frame, opts), do: {:ok, opts}
+
+    defp reply(request, result),
+      do: {:text, Jason.encode!(%{jsonrpc: "2.0", id: request["id"], result: result})}
+
+    defp result(%{"method" => method} = request, opts) do
+      block =
+        case {method, opts[:by_number]} do
+          {"eth_getBlockByNumber", by_number} when by_number != nil -> by_number
+          _other -> opts[:block]
+        end
+
+      case {method, block} do
+        {"eth_chainId", _} -> "0x" <> Integer.to_string(opts[:chain], 16)
+        {"eth_getLogs", _} -> opts[:logs]
+        {"eth_subscribe", _} -> "0x1"
+        {"eth_getBlock" <> _, :absent} -> nil
+        {_method, {:blocks, blocks}} -> by_block(request, method, blocks, opts)
+        {"eth_getBlockReceipts", %{} = block} -> block["receipts"]
+        {"eth_getBlockBy" <> _, %{} = block} -> block["header"]
+        _other -> opts[:head]
+      end
+    end
+
+    defp by_block(%{"params" => [selector | _]}, method, blocks, opts) do
+      block =
+        Enum.find(Map.values(blocks), fn %{"header" => header} ->
+          selector in [header["number"], header["hash"]]
+        end)
+
+      case {method, block} do
+        {"eth_getBlockReceipts", %{} = block} -> block["receipts"]
+        {"eth_getBlockBy" <> _, %{} = block} -> block["header"]
+        {"eth_getBlock" <> _, nil} -> nil
+        _other -> opts[:head]
+      end
+    end
   end
 
   defmodule Lease do
@@ -506,13 +544,16 @@ defmodule Lasso.Test.LogUpstreams do
 
       {served, config} =
         if is_map(config),
-          do: Map.split(config, [:block, :by_number, :by_hash, :evidence_ms, :head]),
+          do: Map.split(config, [:block, :by_number, :by_hash, :evidence_ms, :head, :transport]),
           else: {%{}, config}
+
+      {transport, served} = Map.pop(served, :transport, if(config == :ws, do: :ws, else: :http))
+      config = if is_map(config), do: config, else: %{}
 
       head = hex(Map.get(served, :head, @to + 0x100))
       opts = [chain: chain, name: name, logs: logs, head: head, observer: self()]
       opts = opts ++ Map.to_list(Map.delete(served, :head))
-      config = listen(config, ref, opts, host.(name))
+      config = Map.merge(config, listen(transport, ref, opts, host.(name)))
 
       assert {:ok, ^name} =
                Providers.add_provider(
@@ -528,7 +569,8 @@ defmodule Lasso.Test.LogUpstreams do
     end
   end
 
-  # A `:ws` upstream answers on a WebSocket only.
+  # A `:ws` upstream answers on a WebSocket only, given as `:ws` or as `transport: :ws` in a fixture
+  # map; `transport: :both` adds a WebSocket beside the HTTP listener, on the same host.
   defp listen(:ws, ref, opts, host) do
     dispatch = :cowboy_router.compile([{:_, [{"/", SocketUpstream, opts}]}])
     {:ok, _} = :cowboy.start_clear(ref, [{:port, 0}], %{env: %{dispatch: dispatch}})
@@ -536,10 +578,13 @@ defmodule Lasso.Test.LogUpstreams do
     %{ws_url: "ws://#{host}:#{:ranch.get_port(ref)}/"}
   end
 
-  defp listen(config, ref, opts, host) do
+  defp listen(:both, ref, opts, host),
+    do: Map.merge(listen(:http, ref, opts, host), listen(:ws, {ref, :ws}, opts, host))
+
+  defp listen(:http, ref, opts, host) do
     {:ok, _} = Plug.Cowboy.http(Upstream, opts, ref: ref, port: 0)
     on_exit(fn -> Plug.Cowboy.shutdown(ref) end)
-    Map.put(config, :url, "http://#{host}:#{:ranch.get_port(ref)}")
+    %{url: "http://#{host}:#{:ranch.get_port(ref)}"}
   end
 
   def restore(key, nil), do: Application.delete_env(:lasso, key)

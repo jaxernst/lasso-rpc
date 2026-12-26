@@ -18,7 +18,9 @@ defmodule LassoCore.Engine.Quorum do
   refused before sending, failed or without an answer; either answer may be unreadable; or an
   operator may be unknown or the one that answered the lane. Then the lane's answer is served.
   An operator of `nil` or `:unknown` is unknown: such a lane gets no peer, and its accepted
-  answer is served at once as `{:unavailable, :operator_unknown}` without waiting for one.
+  answer is served at once as `{:unavailable, :operator_unknown}` without waiting for one. A
+  lane answer too large to read (`:too_large` in place of its digests) is likewise served at
+  once as `{:unavailable, :too_large}`.
   An `:unread` block is no disagreement, since the digest cannot tell whether its rows differ:
   when the proof is late or inconclusive and every difference is `:unread`, the answer is
   served with the comparison unavailable. When the proof is late or inconclusive and every
@@ -98,7 +100,8 @@ defmodule LassoCore.Engine.Quorum do
           on_dispute: :error | :serve_marked,
           observe: boolean()
         }
-  @type answer :: {:answer, pos_integer(), LogCompare.blocks(), term(), integer() | :unknown}
+  @type answer ::
+          {:answer, pos_integer(), LogCompare.blocks() | :too_large, term(), integer() | :unknown}
   @type failed ::
           {:failed,
            %{reply: term(), cancel: atom(), ending: term(), sent: boolean(), terminal: boolean()}}
@@ -309,6 +312,9 @@ defmodule LassoCore.Engine.Quorum do
   def decide(%{lane: {:answer, _, _, operator, _}} = quorum, _now_us, _deadline_us)
       when operator in [nil, :unknown],
       do: {quorum, own(quorum, :winner, {:unavailable, :operator_unknown})}
+
+  def decide(%{lane: {:answer, _, :too_large, _, _}} = quorum, _now_us, _deadline_us),
+    do: {quorum, own(quorum, :winner, {:unavailable, :too_large})}
 
   def decide(%{peer: :pending, wait_until_us: until} = quorum, now_us, _deadline_us) do
     if now_us >= until,

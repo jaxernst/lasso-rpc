@@ -805,9 +805,12 @@ candidate's circuit counts as closed only when its breaker has published it clos
 breaker that is half-open or busy passes the candidate over and never delays the lane. Digests
 come from the HTTP transport's own read; `:lasso, :log_quorum_max_bytes` does not apply to an
 answer whose digests the HTTP decoder supplied, and limits only the fallback parse of one
-without them. The ordinary response limit and the half-of-in-flight-bytes gate bound the peer's
-held answer. No peer is sent from a WebSocket lane or while the node's attempts or response
-bytes in flight are over half its limits.
+without them. A lane that answered over a WebSocket has no transport digests, so its answer is
+read again in the request's process, never in the process that owns the socket; one over the
+limit is not read and is served at once as not compared with reason `too_large`. The peer is
+always HTTP. The ordinary response limit and the half-of-in-flight-bytes gate bound the peer's
+held answer. No peer is sent while the node's attempts or response bytes in flight are over half
+its limits.
 
 The lane keeps its failover, except to the provider the peer holds, and a lane that fails over is compared on the provider that
 answered. A peer gets up to 500 ms after the lane's answer, and waits and proofs end 50 ms
@@ -895,7 +898,7 @@ endpoint's host, and separate hostnames alone don't establish separate operators
 unknown operator gets no peer, in observation and in a request's own comparison, and its
 accepted answer is served at once as not compared with reason `operator_unknown`. The peer
 sends on a budget and deadline of its own and holds provider capacity only for its send. No
-peer is sent from a WebSocket lane, or while response bytes or attempts in flight are over half
+peer is sent while response bytes or attempts in flight are over half
 the node's limits.
 
 Before the handoff, the watcher waits no longer than the request's own deadline plus 50 ms.
