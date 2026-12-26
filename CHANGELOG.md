@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **If you can't upgrade,** set the cookie and restart.
 - **If someone you don't trust could reach those ports,** replace your provider keys.
 
+### Fixed
+
+- `newHeads` subscriptions work on Base with the default public profile, through `base_publicnode`. Before, they were refused with `Failed to create subscription`. `config/examples/chainstack.yml` sets the same.
+
 ## [0.16.0] - 2026-12-26
 
 ### Added
