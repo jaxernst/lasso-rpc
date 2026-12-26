@@ -44,6 +44,43 @@ defmodule Lasso.Release.OperatorCommandTest do
     assert {"start unset", ""} = run(ctx, ["start"], nil)
   end
 
+  @cluster_env [
+    {"CLUSTER_DNS_QUERY", "lasso.internal"},
+    {"CLUSTER_NODE_BASENAME", "lasso"},
+    {"RELEASE_DISTRIBUTION", "name"}
+  ]
+
+  test "without a cookie, a node configured to cluster starts alone and says why", ctx do
+    write_env_runtime(ctx)
+
+    assert {"start none unset unset", warning, 0} =
+             run_status(ctx, ["start"], nil, @cluster_env)
+
+    assert warning =~ "RELEASE_COOKIE is not set, so this node runs alone"
+    assert {"start none unset unset", "", 0} = run_status(ctx, ["start"], nil)
+
+    assert {"eval Lasso.Operator.Commands.check_config!() none unset unset", "", 0} =
+             run_status(ctx, ["check-config"], nil, @cluster_env)
+  end
+
+  test "with a cookie, distribution and clustering settings reach the release", ctx do
+    write_env_runtime(ctx)
+    cookie = String.duplicate("0f", 32)
+
+    assert {"start name lasso.internal lasso", "", 0} =
+             run_status(ctx, ["start"], cookie, @cluster_env)
+
+    assert {"start unset unset unset", "", 0} = run_status(ctx, ["start"], cookie)
+  end
+
+  test "without a cookie, commands that reach the running node explain and fail", ctx do
+    for command <- [["reload"], ["rpc", "IO.puts(node())"], ["remote"], ["stop"], ["pid"]] do
+      assert {"", stderr, 1} = run_status(ctx, command, nil, @cluster_env)
+      assert stderr =~ "'#{hd(command)}' reaches the running node over Erlang distribution"
+      assert stderr =~ "RELEASE_COOKIE is not set"
+    end
+  end
+
   @help_aliases ["--help", "-h", "help"]
 
   test "help lists Lasso's commands before the release's and succeeds", ctx do
@@ -90,7 +127,14 @@ defmodule Lasso.Release.OperatorCommandTest do
     {stdout, stderr}
   end
 
-  defp run_status(ctx, command, cookie) do
+  defp write_env_runtime(ctx) do
+    File.write!(ctx.runtime, ~S"""
+    #!/bin/sh
+    printf '%s %s %s %s' "$*" "${RELEASE_DISTRIBUTION-unset}" "${CLUSTER_DNS_QUERY-unset}" "${CLUSTER_NODE_BASENAME-unset}"
+    """)
+  end
+
+  defp run_status(ctx, command, cookie, env \\ []) do
     {stdout, status} =
       System.cmd(
         "sh",
@@ -101,7 +145,18 @@ defmodule Lasso.Release.OperatorCommandTest do
           ctx.lasso,
           ctx.stderr | command
         ],
-        env: [{"RELEASE_COOKIE", cookie}]
+        env:
+          Map.to_list(
+            Map.merge(
+              %{
+                "RELEASE_COOKIE" => cookie,
+                "RELEASE_DISTRIBUTION" => nil,
+                "CLUSTER_DNS_QUERY" => nil,
+                "CLUSTER_NODE_BASENAME" => nil
+              },
+              Map.new(env)
+            )
+          )
       )
 
     {stdout, File.read!(ctx.stderr), status}
