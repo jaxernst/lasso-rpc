@@ -88,14 +88,9 @@ defmodule Lasso.Config.ProviderLineTest do
       assert base.topology.color == shipped["ui-topology"]["color"]
     end
 
-    test "unset or blank, every shipped and test profile's body is returned exactly as given" do
-      files =
-        Path.wildcard("config/profiles/*.yml") ++
-          Path.wildcard("config/examples/*.yml") ++ Path.wildcard("test/support/profiles/*.yml")
-
-      assert length(files) >= 6
-
-      for value <- [nil, "", "  "], file <- files do
+    test "unset or blank, every shipped and test profile's body is returned exactly as given",
+         ctx do
+      for value <- [nil, "", "  "], file <- profile_files(ctx) do
         if value,
           do: System.put_env("LASSO_PROVIDERS", value),
           else: System.delete_env("LASSO_PROVIDERS")
@@ -110,6 +105,36 @@ defmodule Lasso.Config.ProviderLineTest do
           |> YamlElixir.read_from_string!()
 
         assert ProviderLine.expand(body, Path.basename(file, ".yml")) == body, file
+      end
+    end
+
+    test "unset or blank, every profile loads exactly as it does with the expand step taken out",
+         ctx do
+      previous = System.get_env("CHAINSTACK_MULTICHAIN_TOKEN")
+      System.put_env("CHAINSTACK_MULTICHAIN_TOKEN", @key)
+
+      on_exit(fn ->
+        if previous,
+          do: System.put_env("CHAINSTACK_MULTICHAIN_TOKEN", previous),
+          else: System.delete_env("CHAINSTACK_MULTICHAIN_TOKEN")
+      end)
+
+      files = profile_files(ctx)
+
+      for value <- [nil, "", "  "] do
+        if value,
+          do: System.put_env("LASSO_PROVIDERS", value),
+          else: System.delete_env("LASSO_PROVIDERS")
+
+        loaded = Map.new(files, &{&1, load_one!(&1)})
+        :meck.new(ProviderLine, [:passthrough])
+
+        try do
+          :meck.expect(ProviderLine, :expand, fn body, _slug -> body end)
+          for file <- files, do: assert(load_one!(file) == loaded[file], file)
+        after
+          :meck.unload(ProviderLine)
+        end
       end
     end
 
@@ -368,6 +393,27 @@ defmodule Lasso.Config.ProviderLineTest do
         assert provider["ws_url"] == ws
       end
     end
+  end
+
+  # Every profile in config/profiles, config/examples and test/support/profiles, and the
+  # shipped public profile in the older chains-only format, whose slug falls back to public.
+  defp profile_files(ctx) do
+    legacy = Path.join(ctx.tmp_dir, "public.yml")
+    [_meta, body] = @shipped |> File.read!() |> String.split(~r/\r?\n---\r?\n/, parts: 2)
+    File.write!(legacy, body)
+
+    files =
+      Path.wildcard("config/profiles/*.yml") ++
+        Path.wildcard("config/examples/*.yml") ++ Path.wildcard("test/support/profiles/*.yml")
+
+    assert length(files) >= 6
+    files ++ [legacy]
+  end
+
+  defp load_one!(file) do
+    state = %{profiles_dir: Path.dirname(file)}
+    assert {:ok, spec} = FileBackend.load(state, Path.basename(file, ".yml")), file
+    spec
   end
 
   defp shipped_dir(ctx) do
