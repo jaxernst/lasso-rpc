@@ -68,11 +68,14 @@ defmodule Lasso.RPC.LogSplitRead do
 
   @doc """
   Runs the read: `whole` runs today's request, and `requester` one more request of the same
-  caller, a piece or a header read. A result the read makes itself carries `ctx` as given, for
+  caller, a piece or a header read. `caller` is the monitor of the caller, if it has one: when
+  it goes, the read stops. A result the read makes itself carries `ctx` as given, for
   the caller to finish; a piece's or the whole request's result carries that request's own.
   """
-  @spec run(map(), RequestContext.t(), (-> term()), requester()) :: term()
-  def run(read, ctx, whole, requester) do
+  @spec run(map(), RequestContext.t(), reference() | nil, (-> term()), requester()) :: term()
+  def run(read, ctx, caller, whole, requester) do
+    read = Map.put(read, :caller, caller)
+
     case LogSplit.plan(plan_read(read, ctx, [], :none), providers(read, ctx), settings(read)) do
       {:pieces, plan} -> root(read, ctx, plan, requester, {0, 0})
       {:range, size} when is_integer(size) -> {:error, LogRangeLimit.declared_refusal(size), ctx}
@@ -217,11 +220,14 @@ defmodule Lasso.RPC.LogSplitRead do
     carry_out(rest ++ more, state, run)
   end
 
-  # The next child's result, a child that ended without one, or the deadline.
-  defp await(%{children: children, monitors: monitors} = run) do
+  # The next child's result, a child that ended without one, the caller going, or the deadline.
+  defp await(%{children: children, monitors: monitors, read: %{caller: caller}} = run) do
     wait_ms = max(div(RequestContext.deadline_us(run.ctx) - now_us() + 999, 1_000), 0)
 
     receive do
+      {:DOWN, ^caller, :process, _pid, _reason} ->
+        {:caller_gone, run}
+
       {:split_child, tag, event, result} when is_map_key(children, tag) ->
         adopt(tag, event, result, run)
 
@@ -443,6 +449,20 @@ defmodule Lasso.RPC.LogSplitRead do
       :refused ->
         {:error, too_large(), ctx}
     end
+  end
+
+  defp finish({:error, :caller_gone, totals}, run) do
+    report(run.ctx, :error, totals)
+    release(run.held)
+
+    error =
+      JError.new(-32_000, "Request caller abandoned execution",
+        category: :cancelled,
+        retriable?: false,
+        breaker_penalty?: false
+      )
+
+    {:error, error, RequestContext.put_terminal_reason(run.ctx, :caller_abandoned)}
   end
 
   defp finish({:error, :too_large, totals}, run) do

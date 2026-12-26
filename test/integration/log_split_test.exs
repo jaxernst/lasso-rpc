@@ -5,7 +5,10 @@ defmodule Lasso.Integration.LogSplitTest do
   """
   use ExUnit.Case, async: false
 
+  alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Transport.UpstreamAdmission
+  alias Lasso.JSONRPC.Error, as: JError
+  alias Lasso.RPC.{RequestOptions, RequestPipeline}
   alias Lasso.Providers
   alias Lasso.RPC.ChainState
   alias Lasso.Testing.ChainHelper
@@ -280,6 +283,32 @@ defmodule Lasso.Integration.LogSplitTest do
     assert %{"code" => -32_005} = response["error"]
     refute response["result"]
     assert settled?(fn -> UpstreamAdmission.stats().response_bytes == baseline end)
+  end
+
+  test "a split read stops, sending nothing more, once its caller has gone", %{chain: chain} do
+    start(chain, "split", [{"a", 1_000, delay: fn _from, _to -> 400 end}])
+    caller = spawn(fn -> Process.sleep(:infinity) end)
+
+    spawn(fn ->
+      Process.sleep(200)
+      Process.exit(caller, :kill)
+    end)
+
+    filter = %{"fromBlock" => Upstream.hex(10_001), "toBlock" => Upstream.hex(16_000)}
+    opts = %RequestOptions{timeout_ms: 5_000, strategy: :priority, ingress_transport: :ws}
+
+    {elapsed_us, result} =
+      :timer.tc(fn ->
+        scope = ExecutionScope.monitored(self(), caller)
+        RequestPipeline.execute_owned(scope, chain, "eth_getLogs", [filter], opts)
+      end)
+
+    assert {:error, %JError{category: :cancelled}, _ctx} = result
+    assert elapsed_us < 400_000
+
+    # Six pieces at four at once: only the first four were ever sent.
+    Process.sleep(1_000)
+    assert length(for {_name, "eth_getLogs", _params} <- calls(), do: :piece) == 4
   end
 
   test "a piece no provider can serve fails the whole read, never a shorter list", %{

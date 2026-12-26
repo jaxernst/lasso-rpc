@@ -24,6 +24,7 @@ defmodule LassoCore.Engine.Split do
       for a rest, `retry_at_us`;
     * `{:join, :ok | {:error, reason}}`: whether the held pieces join;
     * `:too_large`: the held pieces' bytes passed the limit of one answer;
+    * `:caller_gone`: no one waits for the answer any more;
     * `:timeout`, delivered at the deadline.
 
   A child's `sends` is 0 or 1. A failure's `class` is `:retry` (another provider may serve the
@@ -131,6 +132,7 @@ defmodule LassoCore.Engine.Split do
 
   def step(state, :timeout, _now_us), do: stop(state, [], {:error, :deadline})
   def step(state, :too_large, _now_us), do: stop(state, [], {:error, :too_large})
+  def step(state, :caller_gone, _now_us), do: stop(state, [], {:error, :caller_gone})
 
   defp header_result(%{phase: :anchor} = state, {:ok, hash}, now_us),
     do: launch(%{state | phase: :pieces, anchor: hash}, now_us, [])

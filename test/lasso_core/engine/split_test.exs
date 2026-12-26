@@ -125,6 +125,16 @@ defmodule LassoCore.Engine.SplitTest do
     assert List.last(commands) == [{:finish, {:error, :header, totals(1, 0)}}]
   end
 
+  test "a gone caller cancels the running children and ends the read" do
+    {_state, commands} =
+      run(%{@plan | parallel: 4}, [:start, {:header, 1, {:ok, "h"}, 1}, :caller_gone])
+
+    assert List.last(commands) == [
+             {:cancel, [2, 3, 4]},
+             {:finish, {:error, :caller_gone, totals(4, 3)}}
+           ]
+  end
+
   test "the header pair counts in the allowance" do
     {_state, commands} =
       run(%{@plan | sends: 4}, [

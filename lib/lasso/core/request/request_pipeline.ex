@@ -209,7 +209,12 @@ defmodule Lasso.RPC.RequestPipeline do
         whole = fn -> walk_request(ctx, execution_scope, caller_guard) end
 
         read
-        |> LogSplitRead.run(ctx, whole, LogSplitRead.requester(ctx, &execute_owned/5))
+        |> LogSplitRead.run(
+          ctx,
+          ExecutionScope.caller_monitor(caller_guard),
+          whole,
+          LogSplitRead.requester(ctx, &execute_owned/5)
+        )
         |> finalize_request_terminal()
     end
   end
