@@ -892,12 +892,15 @@ defmodule Lasso.Integration.LogSplitTest do
   test "a whole send that hangs where pieces can follow is cut, and the cut is no failure",
        %{chain: chain} do
     watch_breaker_failures(chain)
+    watch_attempts(chain)
     start(chain, "split", [{"a", 3_000, delay: fn _from, _to -> 8_000 end}, {"b", 1_000}])
 
     response = get_logs(chain, @head - 2_999, @head)
 
     assert length(response["result"]) == 3_000
     assert response["lasso_meta"]["log_split"]["pieces"] == ["b", "b", "b"]
+    assert_receive {:attempt, %{provider_id: "a", outcome: :cancelled}}, 2_000
+    refute_receive {:attempt, %{provider_id: "a", outcome: :deadline}}, 500
     refute_received {:breaker_failure, _meta}
   end
 
@@ -1392,6 +1395,19 @@ defmodule Lasso.Integration.LogSplitTest do
 
       if width > 10_000 or (width >= 3_000 and draw == 0), do: :size, else: false
     end
+  end
+
+  defp watch_attempts(chain) do
+    handler = {__MODULE__, :attempts, chain}
+
+    :telemetry.attach(
+      handler,
+      [:lasso, :rpc, :attempt, :terminal],
+      fn _event, _measurements, meta, pid -> send(pid, {:attempt, meta}) end,
+      self()
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
   end
 
   defp watch_breaker_failures(chain) do
