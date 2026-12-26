@@ -96,12 +96,11 @@ defmodule LassoCore.Engine.Quorum do
   @margin_us 50_000
 
   @type settings :: %{
-          required(:wait_us) => pos_integer(),
-          required(:proof_us) => pos_integer(),
-          required(:prove_max) => pos_integer(),
-          required(:on_dispute) => :error | :serve_marked,
-          required(:observe) => boolean(),
-          optional(:extend_us) => pos_integer()
+          wait_us: pos_integer(),
+          proof_us: pos_integer(),
+          prove_max: pos_integer(),
+          on_dispute: :error | :serve_marked,
+          observe: boolean()
         }
   @type answer ::
           {:answer, pos_integer(), LogCompare.blocks() | :too_large, term(), integer() | :unknown}
@@ -123,8 +122,6 @@ defmodule LassoCore.Engine.Quorum do
       when is_integer(wait) and wait > 0 and is_integer(proof) and proof > 0 and
              is_integer(most) and most > 0 and dispute in [:error, :serve_marked] and
              observe in [true, false] do
-    true = extension?(settings, proof)
-
     %{
       settings: settings,
       range: :none,
@@ -133,8 +130,6 @@ defmodule LassoCore.Engine.Quorum do
       wait_until_us: :none,
       compared: :none,
       proof: :none,
-      proof_from_us: :none,
-      extended: false,
       ending: :winner
     }
   end
@@ -391,8 +386,7 @@ defmodule LassoCore.Engine.Quorum do
       {quorum, late(quorum, blocks)}
     else
       chosen = choose(blocks, cut, most)
-      quorum = %{quorum | proof: {:pending, chosen, until}, proof_from_us: now_us}
-      {quorum, {:prove, chosen, until}}
+      {%{quorum | proof: {:pending, chosen, until}}, {:prove, chosen, until}}
     end
   end
 
@@ -404,46 +398,10 @@ defmodule LassoCore.Engine.Quorum do
 
   def decide(
         %{compared: {:differ, blocks, _}, proof: {:done, chosen, lane, peer, _}} = quorum,
-        now_us,
-        deadline_us
-      ) do
-    action = settle(quorum, blocks, chosen, lane, peer)
-
-    case extension(quorum, action, now_us, deadline_us) do
-      {:extend, until} ->
-        {%{quorum | proof: {:pending, chosen, until}, extended: true}, {:prove, chosen, until}}
-
-      :none ->
-        {quorum, action}
-    end
-  end
-
-  defp extension?(%{extend_us: extend_us}, proof_us) when is_integer(extend_us),
-    do: extend_us > proof_us
-
-  defp extension?(%{extend_us: _invalid}, _proof_us), do: false
-  defp extension?(_settings, _proof_us), do: true
-
-  # With `extend_us` set, a proof that ended at its deadline with reads still out, whose answers
-  # would end in the dispute error, is read once more, until `extend_us` after the first proof
-  # began and never within the margin of the request's deadline. Anything the proof's facts let
-  # be served is served on the first proof's schedule.
-  defp extension(
-         %{settings: %{extend_us: extend}, extended: false, proof_from_us: from, proof: proof},
-         {:finish, {:local, :log_disputed}, _cancel, _ending, _verdict},
-         now_us,
-         deadline_us
-       )
-       when is_integer(extend) and is_integer(from) do
-    until = min(from + extend, deadline_us - @margin_us)
-
-    case proof do
-      {:done, _, _, _, %{cut: true}} when until > now_us -> {:extend, until}
-      _settled -> :none
-    end
-  end
-
-  defp extension(_quorum, _action, _now_us, _deadline_us), do: :none
+        _,
+        _
+      ),
+      do: {quorum, settle(quorum, blocks, chosen, lane, peer)}
 
   defp late(quorum, blocks) do
     case behind(quorum) do

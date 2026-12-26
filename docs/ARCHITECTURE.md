@@ -867,10 +867,7 @@ makes up to two own-header reads per checked height, one per answering side; thi
 reads and retries can add calls. A proof that runs to its deadline because a read, a third instance's headers among them, did
 not come back in time reports a disagreement it leaves unsettled as `proof_late`, as it does
 when its result comes after the deadline, and an answer it serves over a disproven one carries
-the same reason. With `:log_quorum_proof_extend_ms` set above the 500 ms proof budget, a proof cut at
-its deadline whose outcome would be the dispute error is read again once, until proof start plus
-that time or 50 ms before the caller's deadline, whichever comes first; the setting is unset by
-default. Lasso infers an operator key from the known vendor
+the same reason. Lasso infers an operator key from the known vendor
 or endpoint host ([Operator keys](LOG_VERIFICATION.md#operator-keys)); a third witness needs a
 key distinct from both answering keys, and evidence from an instance of either answering
 operator, or of an unknown one, never counts as a third operator's.
