@@ -85,6 +85,9 @@ defmodule Lasso.RPC.RequestContext do
           log_evidence: LassoCore.LogEvidence.finding() | nil,
           log_quorum: map() | nil,
           log_split: map() | nil,
+          # The sends a split read started for this request, its pieces', its header reads' and
+          # any whole send it went on from, with their comparison sends.
+          read_sends: non_neg_integer() | nil,
           verify_logs: String.t() | nil,
           attempt_observation: map() | nil,
 
@@ -200,6 +203,7 @@ defmodule Lasso.RPC.RequestContext do
             log_evidence: nil,
             log_quorum: nil,
             log_split: nil,
+            read_sends: nil,
             verify_logs: nil,
             attempt_observation: nil,
             plug_start_time: nil,
@@ -308,6 +312,15 @@ defmodule Lasso.RPC.RequestContext do
   @compile {:inline, attempted_channels: 1, attempted_instance_transports: 1}
   def dispatch_count(%{request: %{budget: %{dispatch_count: value}}}), do: value
   def dispatch_count(_ctx), do: nil
+
+  @doc """
+  The upstream sends the client's request started: a split read's sends, which its pieces and
+  header reads made as requests of their own, or otherwise the request's own dispatches.
+  """
+  @spec sends(t()) :: non_neg_integer() | nil
+  def sends(%{read_sends: sends}) when is_integer(sends), do: sends
+  def sends(ctx), do: dispatch_count(ctx)
+
   def execution_safety(%{request: %{budget: %{execution_safety: value}}}), do: value
   def execution_safety(_ctx), do: nil
   def execution_nonce(%{request: %{budget: %{execution_nonce: value}}}), do: value

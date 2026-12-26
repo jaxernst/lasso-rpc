@@ -205,7 +205,8 @@ defmodule Lasso.RPC.LogSplitRead do
       most_in_flight: totals.most_in_flight
     }
 
-    finish({kind, value, totals}, run)
+    {status, value, ctx} = finish({kind, value, totals}, run)
+    {status, value, %{ctx | read_sends: totals.sends + totals.peer_sends}}
   end
 
   defp carry_out([command | rest], state, run) do

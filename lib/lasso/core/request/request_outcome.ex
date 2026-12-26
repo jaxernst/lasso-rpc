@@ -158,6 +158,12 @@ defmodule Lasso.RPC.RequestOutcome do
 
   def local_terminal(ending, _value), do: {ending, nil, nil, nil, nil, false}
 
+  @doc """
+  The terminal of a read served in pieces: an upstream success that no single provider served,
+  so the provider is nil and the Outcome's `log_split` names each piece's provider.
+  """
+  def split_terminal, do: {:upstream_success, :success, nil, nil, nil, false}
+
   def terminal(ending, _, %{public_response_attempt: %{kind: :success}} = ctx),
     do: {ending, :success, provider(ctx), nil, nil, false}
 
@@ -239,7 +245,7 @@ defmodule Lasso.RPC.RequestOutcome do
            RequestContext.budget_refusals(ctx), RequestContext.retries(ctx)}
       end
 
-    count = RequestContext.dispatch_count(ctx) || 0
+    count = RequestContext.sends(ctx) || 0
 
     %{
       op_id: ctx.request_id,

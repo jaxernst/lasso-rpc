@@ -2,7 +2,9 @@ defmodule LassoCore.Outcome do
   @moduledoc """
   Versioned, body-free terminal facts for a JSON-RPC request or a transport envelope.
 
-  The provider on an upstream answer identifies the server that supplied it.
+  The provider on an upstream answer identifies the server that supplied it. An `eth_getLogs`
+  answer joined from pieces has no one such server: its provider is nil, its `log_split` names
+  each piece's provider, and its attempts count every send the read started.
   The route used for diagnostics can also identify an unsuccessful attempt.
   """
 

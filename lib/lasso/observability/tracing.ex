@@ -175,12 +175,12 @@ defmodule Lasso.Observability.Tracing do
 
   defp request_result({:ok, _result, ctx}) do
     Tracer.set_attribute("lasso.outcome", "success")
-    Tracer.set_attribute("lasso.attempts", RequestContext.dispatch_count(ctx))
+    Tracer.set_attribute("lasso.attempts", RequestContext.sends(ctx))
   end
 
   defp request_result({:error, _error, ctx}) do
     Tracer.set_attribute("lasso.outcome", "error")
-    Tracer.set_attribute("lasso.attempts", RequestContext.dispatch_count(ctx))
+    Tracer.set_attribute("lasso.attempts", RequestContext.sends(ctx))
     Tracer.set_status(:error, "rpc_error")
   end
 

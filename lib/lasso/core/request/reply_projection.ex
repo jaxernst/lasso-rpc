@@ -111,5 +111,6 @@ defmodule Lasso.RPC.ReplyProjection do
   defp provider(_result, outcome), do: outcome[:served_provider]
 
   defp relayed?(%JError{source: source}, _outcome), do: source == :jsonrpc
-  defp relayed?(_result, outcome), do: outcome[:upstream_kind] == :success
+  defp relayed?(_result, outcome),
+    do: outcome[:upstream_kind] == :success and outcome[:log_split] == nil
 end
