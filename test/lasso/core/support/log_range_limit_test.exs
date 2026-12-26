@@ -74,4 +74,95 @@ defmodule Lasso.Core.Support.LogRangeLimitTest do
       end
     end
   end
+
+  describe "refusal wordings providers send" do
+    for {message, data, cap} <- [
+          {"query exceeds block range limit",
+           "reduce the block range; this endpoint caps the getLogs span", nil},
+          {"query block range exceeds server limit, narrow your filter: 10000", nil, 10_000},
+          {"invalid argument 0: block range exceeds maximum 2000", nil, 2_000},
+          {"request exceeds the allowed range or size; narrow the request", nil, nil},
+          {"invalid params",
+           "Block range too large: maximum 9000 blocks without an access key. Try [0x99bf219, 0x99c1541], or use an access key for larger ranges.",
+           9_000}
+        ] do
+      test "#{inspect(message)} names #{inspect(cap)}" do
+        upstream =
+          JError.new(-32_602, unquote(message), data: unquote(data), category: :invalid_params)
+
+        assert {:ok, :upstream, %JError{code: -32_005} = error} =
+                 LogRangeLimit.translate("eth_getLogs", upstream, params: @params)
+
+        cap = unquote(cap)
+        assert error.data.max_block_range == cap
+        assert error.message == if(cap, do: stated(cap), else: @unknown)
+      end
+    end
+  end
+
+  describe "a -32602 that refuses no block range" do
+    for message <- [
+          "invalid argument 0: hex string without 0x prefix",
+          "invalid argument 0: json: cannot unmarshal hex number with leading zero digits",
+          "invalid params: topics exceeds limit of 4",
+          "rate limit exceeded, narrow your request rate",
+          "request limit reached",
+          "block range extends beyond current head block: requested 74292291, head 74292282",
+          "block range exceeds the current head",
+          "fromBlock exceeds the allowed range"
+        ] do
+      test "#{inspect(message)}" do
+        upstream = JError.new(-32_602, unquote(message), category: :invalid_params)
+
+        assert LogRangeLimit.translate("eth_getLogs", upstream, params: @params) ==
+                 :not_range_limit
+      end
+    end
+
+    for data <- [
+          ~s({"fromBlock":"0x1000000","toBlock":"0x1010000","address":"0x0000000000000000000000000000000000000001"}),
+          "invalid params: expected a hex quantity for fromBlock, maximum length 66"
+        ] do
+      test "a string data #{inspect(data)} beneath invalid params" do
+        upstream =
+          JError.new(-32_602, "invalid params", data: unquote(data), category: :invalid_params)
+
+        assert LogRangeLimit.translate("eth_getLogs", upstream, params: @params) ==
+                 :not_range_limit
+      end
+    end
+
+    test "an argument error in the message keeps a range in data from being read" do
+      upstream =
+        JError.new(-32_602, "invalid argument 0: hex string without 0x prefix",
+          data: "max block range 10000",
+          category: :invalid_params
+        )
+
+      assert LogRangeLimit.translate("eth_getLogs", upstream, params: @params) == :not_range_limit
+    end
+
+    test "a result cap stays a result refusal and names no block range" do
+      error = refusal("too many results, narrow your filter")
+
+      assert error.message == @results
+      assert error.data.max_block_range == nil
+    end
+  end
+
+  describe "a one-block read refused for range or size" do
+    test "asks the client to narrow the filter, not to suspect missing history" do
+      params = [%{"fromBlock" => "0x1000000", "toBlock" => "0x1000000"}]
+
+      upstream =
+        JError.new(-32_602, "request exceeds the allowed range or size; narrow the request",
+          category: :invalid_params
+        )
+
+      assert {:ok, :upstream, %JError{code: -32_005} = error} =
+               LogRangeLimit.translate("eth_getLogs", upstream, params: params)
+
+      assert error.data.action == :narrow_filter
+    end
+  end
 end

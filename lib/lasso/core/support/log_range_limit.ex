@@ -31,7 +31,10 @@ defmodule Lasso.Core.Support.LogRangeLimit do
     "block range exceeded",
     "range too large",
     "range is too large",
-    "ranges over"
+    "ranges over",
+    "query exceeds block range limit",
+    "query block range exceeds server limit",
+    "request exceeds the allowed range or size"
   ]
   @result_patterns [
     "query returned more than",
@@ -45,6 +48,9 @@ defmodule Lasso.Core.Support.LogRangeLimit do
     "response size exceeded"
   ]
   @patterns @span_patterns ++ @result_patterns
+  # Wordings that name the answer's size as well as the range. On one block only the size can
+  # be the cause, so they never read as missing history.
+  @size_patterns ["request exceeds the allowed range or size"]
   @history_words ["history", "historical", "retain", "prune"]
   @block_tags ["earliest", "latest", "pending", "safe", "finalized"]
   @argument_validation_patterns [
@@ -73,7 +79,7 @@ defmodule Lasso.Core.Support.LogRangeLimit do
     wording = if not local?, do: provider_range_wording(error)
 
     cond do
-      wording && within_known_span?(opts) ->
+      wording && within_known_span?(opts) && not size_wording?(wording) ->
         {:capability_refusal,
          JError.new(
            -32_006,
@@ -211,6 +217,8 @@ defmodule Lasso.Core.Support.LogRangeLimit do
     do: [
       ~r/\brange [\d,]+ exceeds limit of\s+([\d,]+)\b/i,
       ~r/\bblock range greater than\s+([\d,]+)\s+max\b/i,
+      ~r/\bblock range exceeds maximum\s+([\d,]+)\b/i,
+      ~r/\bblock range exceeds server limit\b[^\r\n]*?:\s*([\d,]+)\b/i,
       ~r/\beth_getlogs is limited to\s+([\d,]+)\s+block range\b/i,
       ~r/\bquery spans\s+[\d,]+\s+blocks(?:\s+\([^()\r\n]*\))?,\s*but only\s+([\d,]+)\s+are allowed for this request\b/i,
       ~r/\bmaximum allowed number of requested blocks is\s+([\d,]+)\b/i,
@@ -334,23 +342,40 @@ defmodule Lasso.Core.Support.LogRangeLimit do
 
   defp local_response_too_large?(_error), do: false
 
+  # Some providers put the refusal in `data` beneath a generic message such as "invalid params",
+  # so a string `data` is read when the message names no range and reports no argument error.
   defp provider_range_wording(%JError{category: category, message: message} = error)
        when category in @provider_categories and is_binary(message) do
-    text = String.slice(message, 0, 4_096)
-
-    if not ErrorClassification.invalid_request_plan_restriction?(error.code, message, error.data) and
-         not invalid_argument?(text) and range_wording?(text),
-       do: text
+    if not ErrorClassification.invalid_request_plan_restriction?(error.code, message, error.data),
+      do: range_text(message) || data_range_text(message, error.data)
   end
 
   defp provider_range_wording(_error), do: nil
 
+  # A stated cap outranks argument-validation wording: "invalid argument 0: block range exceeds
+  # maximum 2000" refuses the span, while "invalid argument 0: hex string without 0x prefix" does not.
+  defp range_text(text) when is_binary(text) do
+    text = String.slice(text, 0, 4_096)
+
+    if stated_cap?(text) or (not invalid_argument?(text) and range_wording?(text)),
+      do: text
+  end
+
+  defp range_text(_text), do: nil
+
+  defp data_range_text(message, data) do
+    if not invalid_argument?(String.slice(message, 0, 4_096)), do: range_text(data)
+  end
+
+  defp size_wording?(text), do: String.contains?(String.downcase(text), @size_patterns)
+
   defp range_wording?(text) do
     lower = String.downcase(text)
 
-    String.contains?(lower, @patterns) or
-      Enum.any?(stated_cap_patterns(), &Regex.match?(&1, text))
+    String.contains?(lower, @patterns) or stated_cap?(text)
   end
+
+  defp stated_cap?(text), do: Enum.any?(stated_cap_patterns(), &Regex.match?(&1, text))
 
   defp result_wording?(text), do: String.contains?(String.downcase(text), @result_patterns)
 
