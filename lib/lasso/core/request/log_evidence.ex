@@ -170,10 +170,20 @@ defmodule Lasso.RPC.LogEvidence do
         {:ok, rows} ->
           until_us = wait_until(plan, ctx, started_us)
           read_named(plan, rows)
-          plan = await(plan, until_us)
+
+          own = read_own(plan, rows, walk.channel, until_us)
+
+          plan = await(Map.put(plan, :own, own), until_us)
           verdict = LogEvidence.judge(plan.selectors, plan.results, plan.filter, rows)
           {verdict, plan} = prove_rows(verdict, plan, rows, until_us)
-          settle(verdict, %{plan | backed: false}, rows, walk.channel, until_us)
+          {verdict, plan} = settle(verdict, %{plan | backed: false}, rows, walk.channel, until_us)
+
+          for {_selector, {_id, {_pid, ref}}} <- own do
+            Process.demonitor(ref, [:flush])
+            Process.delete({:own_header, ref})
+          end
+
+          {verdict, Map.delete(plan, :own)}
 
         _unreadable ->
           {{:unverified, :unreadable_answer}, %{plan | backed: false}}
@@ -569,6 +579,36 @@ defmodule Lasso.RPC.LogEvidence do
           put_result(plan, selector, {:unverified, :evidence_busy})
         end
     end
+  end
+
+  # The answering upstream's own header for each numbered block the answer has no row in starts
+  # with the answer, since only comparing it needs the evidence: a match on that evidence then
+  # waits on one round, not two.
+  defp read_own(plan, rows, channel, until_us) do
+    if usable_own?(plan, channel, until_us) do
+      head = head(elem(plan.scope, 0))
+
+      for {selector, _hash} <- LogEvidence.unnamed(plan.selectors, %{}, rows),
+          spares(selector, head) == 1,
+          read = read(plan, channel, selector, until_us),
+          into: %{},
+          do: {selector, {channel.instance_id, read}}
+    else
+      %{}
+    end
+  end
+
+  # Without another instance to read evidence from, the answer is never matched, so its own
+  # header would be read for nothing.
+  defp usable_own?(%{candidates: {first, rest}} = plan, channel, until_us) do
+    [selector | _] = plan.selectors
+
+    names_blocks?(plan, channel) and
+      not LogEvidence.failed_since?(failed_at({plan.scope, channel.instance_id}), now_us()) and
+      Enum.any?(
+        routes(first, rest, plan.scope, selector, until_us),
+        &(&1.instance_id != channel.instance_id)
+      )
   end
 
   # The block the rows name at each height still unsettled has its receipts read from now on.
@@ -1186,7 +1226,7 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp own_header(plan, selector, %Channel{} = route, until_us) do
     if until_us > now_us() do
-      case header_at(route, plan, selector, until_us) do
+      case own_header_at(route, plan, selector, until_us) do
         {:error, :evidence_unavailable} -> :absent
         read -> read_hash(read, selector) || :none
       end
@@ -1320,7 +1360,7 @@ defmodule Lasso.RPC.LogEvidence do
   # A header read answered with no block is `:absent`: the upstream has not reached it.
   defp compare(plan, {selector, hash}, route, until_us) do
     if until_us > now_us() and match?(%Channel{}, route) do
-      case header_at(route, plan, selector, until_us) do
+      case own_header_at(route, plan, selector, until_us) do
         {:error, :evidence_unavailable} -> :absent
         read -> header_outcome(read, selector, hash)
       end
@@ -1464,9 +1504,31 @@ defmodule Lasso.RPC.LogEvidence do
   # One header read within the answer's remaining wait; one still out then finishes on its own.
   # An error or a late end marks the route as failed, and an answer clears the mark, as for
   # evidence fetches; Lasso's own refusal, a crash or a block the upstream lacks changes nothing.
+  # A header read that started with the answer is waited on, once, rather than read again.
+  defp own_header_at(route, plan, selector, until_us) do
+    id = route.instance_id
+
+    case Map.get(Map.get(plan, :own, %{}), selector) do
+      {^id, {_pid, ref} = read} ->
+        with nil <- Process.get({:own_header, ref}) do
+          result = await_header(route, plan, read, until_us)
+          Process.put({:own_header, ref}, result)
+          result
+        end
+
+      _none ->
+        header_at(route, plan, selector, until_us)
+    end
+  end
+
   defp header_at(route, plan, selector, until_us) do
     timeout_ms = max(div(until_us - now_us(), 1_000), 1)
-    {pid, ref} = spawn_read(route, elem(plan.scope, 0), :header, selector, timeout_ms)
+    read = spawn_read(route, elem(plan.scope, 0), :header, selector, timeout_ms)
+    await_header(route, plan, read, until_us)
+  end
+
+  defp await_header(route, plan, {pid, ref}, until_us) do
+    timeout_ms = max(div(until_us - now_us(), 1_000), 0)
 
     result =
       receive do

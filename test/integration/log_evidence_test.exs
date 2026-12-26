@@ -305,13 +305,17 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert_verdict({:contradicted, :extra}, :independent)
     assert_verdict({:unverified, :own_evidence}, :same_source)
 
-    assert calls() == %{
-             {"a", "eth_getLogs"} => 1,
-             {"b", "eth_getLogs"} => 1,
-             {"b", "eth_getBlockByNumber"} => 2,
-             {"b", "eth_getBlockReceipts"} => 1,
-             {"a", "eth_getBlockByNumber"} => 1
-           }
+    # b's empty answer starts b's own header, unused once b's own evidence settles it.
+    assert_calls(
+      %{
+        {"a", "eth_getLogs"} => 1,
+        {"b", "eth_getLogs"} => 1,
+        {"b", "eth_getBlockByNumber"} => 3,
+        {"b", "eth_getBlockReceipts"} => 1,
+        {"a", "eth_getBlockByNumber"} => 1
+      },
+      "b"
+    )
   end
 
   test "a row invented in an uncached block whose bloom excludes the filter is refused", %{
@@ -324,11 +328,12 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert_verdict({:contradicted, :extra}, :independent)
     assert_verdict({:unverified, :own_evidence}, :same_source)
 
+    # b's empty answer starts b's own header, unused once b's own evidence settles it.
     assert_calls(
       %{
         {"a", "eth_getLogs"} => 1,
         {"b", "eth_getLogs"} => 1,
-        {"b", "eth_getBlockByNumber"} => 2,
+        {"b", "eth_getBlockByNumber"} => 3,
         {"b", "eth_getBlockReceipts"} => 1,
         {"a", "eth_getBlockByNumber"} => 1
       },
@@ -1941,6 +1946,21 @@ defmodule Lasso.Integration.LogEvidenceTest do
            }
   end
 
+  test "an empty answer starts its provider's own header beside a slow header, so both fit the wait",
+       %{chain: chain} do
+    slow = {:slow, 300, block()}
+    add_upstreams(chain, [{"a", [], slow}, {"b", [], slow}])
+
+    assert %{"result" => []} = get_logs(chain, %{"address" => @absent})
+    assert_verdict(:matched, :independent)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"a", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1
+           }
+  end
+
   test "slow evidence leaves the answer intact, and a later read never waits on that fetch", %{
     chain: chain
   } do
@@ -2311,11 +2331,12 @@ defmodule Lasso.Integration.LogEvidenceTest do
       assert %{"result" => []} = get_logs(chain, %{"address" => @absent})
     end
 
-    # Both routes failing keeps their order, so every fetch reads both.
+    # Both routes failing keeps their order, so every fetch reads both. The first empty answer
+    # also starts a's own header, before a's failures keep it from being asked.
     assert calls() == %{
              {"a", "eth_getLogs"} => 8,
              {"b", "eth_getBlockByNumber"} => 8,
-             {"a", "eth_getBlockByNumber"} => 8
+             {"a", "eth_getBlockByNumber"} => 9
            }
   end
 
