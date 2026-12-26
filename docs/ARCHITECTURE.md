@@ -390,7 +390,10 @@ so publication depends on local worker startup.
 - Dispatches events to consumers via `InstanceSubscriptionRegistry` (duplicate-key Registry),
   addressing each event to every attached instance
 - Detects stale `newHeads` at the shortest `new_heads_timeout_ms` among the profiles attached
-  through its instances, read from the socket's fleet row
+  through its instances, read from the socket's fleet row. When a stale `newHeads` is behind a
+  head another source holds (HTTP polls, other upstreams' feeds), it and the socket's `logs`
+  subscriptions fail over to another provider, the same one only when there is no other.
+  Without that evidence `newHeads` is remade on the same provider and `logs` stay
 
 **UpstreamSubscriptionPool** (`Lasso.Core.Streaming.UpstreamSubscriptionPool`)
 

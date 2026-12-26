@@ -15,6 +15,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
 
   use ExUnit.Case, async: false
 
+  alias Lasso.BlockSync.Registry, as: BlockSyncRegistry
   alias Lasso.Testing.ChainHelper
   alias Lasso.Core.Streaming.{InstanceSubscriptionManager, InstanceSubscriptionRegistry}
   alias Lasso.Testing.MockWSProvider
@@ -632,6 +633,99 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
       status = InstanceSubscriptionManager.get_status(instance_id)
       assert status.active_subscriptions[key] != nil
     end
+  end
+
+  # Expected outcomes follow the rule, not the code: when newHeads on a socket is judged dead
+  # while another source shows the chain past its last head, the socket's logs subscriptions take
+  # the same invalidate path; on a quiet chain they stay. Evidence is planted where block sync
+  # keeps it.
+  describe "logs follow a dead newHeads only while the chain moves" do
+    @logs {:logs, %{"address" => "0x00000000000000000000000000000000000000c0"}}
+
+    setup %{instance_id: instance_id} do
+      for key <- [{:newHeads}, @logs] do
+        InstanceSubscriptionRegistry.register_consumer(instance_id, key)
+        assert {:ok, _} = InstanceSubscriptionManager.acquire(instance_id, key)
+      end
+
+      manager = GenServer.whereis(InstanceSubscriptionManager.via(instance_id))
+      {:ok, manager: manager}
+    end
+
+    test "the chain has moved past newHeads' last head: logs fail over with it", %{
+      chain: chain,
+      instance_id: instance_id,
+      manager: manager
+    } do
+      heads_silent_at(manager, 100)
+      report_head(chain, instance_id, 140)
+      fire_staleness(manager)
+
+      assert_receive {:instance_subscription_invalidated, ^instance_id, {:newHeads},
+                      :chain_moved_past},
+                     1_000
+
+      assert_receive {:instance_subscription_invalidated, ^instance_id, @logs, :chain_moved_past},
+                     1_000
+
+      assert active(manager)[@logs] == nil
+    end
+
+    test "a quiet chain remakes newHeads as before and leaves logs alone", %{
+      chain: chain,
+      instance_id: instance_id,
+      manager: manager
+    } do
+      logs_upstream = active(manager)[@logs].upstream_id
+      heads_silent_at(manager, 100)
+      report_head(chain, instance_id, 100)
+      fire_staleness(manager)
+
+      assert_receive {:instance_subscription_invalidated, ^instance_id, {:newHeads},
+                      :subscription_stale},
+                     1_000
+
+      refute_receive {:instance_subscription_invalidated, ^instance_id, @logs, _}, 200
+      assert %{upstream_id: ^logs_upstream} = active(manager)[@logs]
+    end
+
+    test "with no other source, logs stay", %{instance_id: instance_id, manager: manager} do
+      logs_upstream = active(manager)[@logs].upstream_id
+      heads_silent_at(manager, 100)
+      fire_staleness(manager)
+
+      assert_receive {:instance_subscription_invalidated, ^instance_id, {:newHeads},
+                      :subscription_stale},
+                     1_000
+
+      refute_receive {:instance_subscription_invalidated, ^instance_id, @logs, _}, 200
+      assert %{upstream_id: ^logs_upstream} = active(manager)[@logs]
+    end
+  end
+
+  defp active(manager), do: :sys.get_state(manager).active_subscriptions
+
+  # newHeads' last head was `height`, one whole threshold ago.
+  defp heads_silent_at(manager, height) do
+    :sys.replace_state(manager, fn state ->
+      due = System.monotonic_time(:millisecond) - state.new_heads_staleness_threshold_ms - 1
+
+      update_in(state.active_subscriptions[{:newHeads}], fn info ->
+        Map.merge(info, %{event_received?: true, last_event_at: due, last_height: height})
+      end)
+    end)
+  end
+
+  defp fire_staleness(manager) do
+    ref = active(manager)[{:newHeads}].staleness_timer_ref
+    send(manager, {:staleness_check, {:newHeads}, ref})
+    :sys.get_state(manager)
+  end
+
+  # An HTTP poll of the instance saw `height` just now.
+  defp report_head(chain, instance_id, height) do
+    now = System.system_time(:millisecond)
+    BlockSyncRegistry.put_height_at(chain, instance_id, height, now, :http, %{})
   end
 
   defp socket(instance_id), do: Lasso.Providers.Catalog.ws_socket_id(instance_id)
