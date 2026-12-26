@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - An upstream's reply that echoes a configured value percent-encoded with lowercase escapes, such as `%2f`, now carries `<redacted>` for it too.
-- A configured key of 16 or more characters is now replaced with `<redacted>` also when an upstream echoes it inside a hex value, such as a hash, balance or revert data, in any case. Hex strings are otherwise still returned as the upstream sent them, and shorter configured values inside them are left alone.
+- A configured value of 16 or more characters is now replaced with `<redacted>` also when an upstream echoes it inside a hex value, such as a hash or balance, in any case; revert data on code `3` is still returned as sent. Hex strings are otherwise still returned as the upstream sent them, and shorter configured values inside them are left alone.
 
 ## [0.16.0] - 2026-12-26
 
