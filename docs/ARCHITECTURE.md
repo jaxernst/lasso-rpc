@@ -1148,26 +1148,33 @@ in block order with `LassoCore.LogSplit.joined/1` and builds the one answer. Whe
 caller (WebSocket, batch, owned scope) goes, the root cancels its children and sends nothing more.
 
 **The newest blocks.** The newest piece is read between two headers for the range's last block
-from one provider. The opening header goes to the plan's first provider before any piece, the
-newest piece goes to the provider whose header opened the read, and the closing header goes to
-that provider the moment the newest piece is held, while the other pieces go on, so it costs no
-extra round. A provider that names the same hash before and after its newest piece had that block
+from one provider. The opening header goes, before any piece, to the plan's first provider whose
+stated width takes the newest piece, the newest piece goes to the provider whose header opened
+the read, and the closing header goes to the provider that read the newest piece the moment it
+is held, while the other pieces go on, so it costs no extra round. A provider that names the same hash before and after its newest piece had that block
 during the read, so one that was behind or on an abandoned branch when it read the newest blocks
 is caught, whether its rows at the last block are wrong or missing or its wrong rows lie below
 it. Every row at the last block must also carry that hash. An opening header with no block or a
-failed read is sent once more to another provider, which then reads the newest piece. When the
-newest piece fails, or the closing header names another hash, has no block or fails, or a row at
-the last block carries another hash, the opening header, the newest piece and the closing header
-move together, once, to a provider that has failed none of them, when the allowance holds those
-three sends beside the queued pieces and the deadline holds three more rounds at the floor. The
-allowance counts one such move and one opening retry. Otherwise the read ends: with "the range's
-newest blocks changed" when a hash or a missing block says so, and with the provider's own error
-when a read failed. A node whose log index lags its own headers is not caught: it answers the
-newest blocks short under matching headers, as it would a whole read. Under `verify_logs: full`
-the newest piece is not pinned, because a pinned request is not compared; another operator's
-answer checks its rows instead, so the newest block rests on the comparison. A newest piece that
-comes back with no comparison is read once more from the opening header's provider, pinned, and
-the answer's `comparison` stays `none` or `not_compared`.
+failed read goes to the next such provider, which then reads the newest piece. When the newest
+piece fails, or the closing header names another hash, has no block or fails, or a row at the last
+block carries another hash, the provider that did so is out for the newest piece, also under
+`verify_logs: full`, and the opening header, the newest piece and the closing header move
+together to the next provider that has failed none of them. They move again, to each provider
+left, while the allowance holds those three sends beside the queued pieces and the deadline holds
+three more rounds at the floor. Otherwise the read ends: with "the range's newest blocks changed"
+only when two providers named different hashes for the last block; with the newest piece's own
+error when its last read failed; with the header's error when its last header read failed; and
+otherwise, when a provider disagreed with itself or had no block, with "no provider read the
+range's newest blocks consistently". The check holds per machine: an address served by several
+machines can answer the headers from one and the newest piece from another that lags, and so
+answer the newest blocks short under matching headers, as a node whose log index lags its own
+headers does. A whole read has that exposure too. Under `verify_logs: full` the newest piece is
+not pinned, because a pinned request is not compared; another operator's answer checks its rows
+instead, so the newest block rests on the comparison. A newest piece that comes back with no
+comparison is read once more from the opening header's provider, pinned, when the allowance holds
+that send; with no room, it is served as it came. Either way the answer's `comparison` stays
+`none` or `not_compared`. One split read under `verify_logs: full` can fill the node's two
+comparison places while its pieces run, so other reads on that node go uncompared meanwhile.
 
 **What callers see.** A served read's client metadata carries `log_split`: `pieces`, the provider
 of each piece in block order, `comparison`, the weakest comparison among them, `sends`, the sends

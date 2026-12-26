@@ -1,6 +1,6 @@
 defmodule Lasso.RPC.LogSplitRead do
   @moduledoc """
-  A numeric `eth_getLogs` read on a `log_ranges: on` chain, sent whole or as pieces as
+  A numeric `eth_getLogs` read on a `log_ranges: split` chain, sent whole or as pieces as
   `LassoCore.LogSplit` plans it, with the pieces run by `LassoCore.Engine.Split`.
 
   The plan's input is read once: each provider of the route capture with its operator key, its
@@ -39,7 +39,7 @@ defmodule Lasso.RPC.LogSplitRead do
   @doc """
   The read to plan, or `nil` when splitting does not apply: another method, a range not given
   by two block numbers, a pinned request, a piece of a split read, or a chain without
-  `log_ranges: on`.
+  `log_ranges: split`.
   """
   @spec engaged(RequestContext.t(), term()) :: map() | nil
   def engaged(%RequestContext{method: "eth_getLogs", opts: opts} = ctx, capture) do
