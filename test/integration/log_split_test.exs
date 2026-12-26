@@ -413,7 +413,7 @@ defmodule Lasso.Integration.LogSplitTest do
     assert calls() == []
   end
 
-  test "a piece that fails for good answers at once and cancels the pieces still running",
+  test "a piece that fails for good answers at once with its provider's error and cancels the pieces still running",
        %{chain: chain} do
     slow = fn from, _to -> if from == 12_001, do: 200, else: 1_000 end
     final = fn from, _to -> if from == 12_001, do: :final, else: false end
@@ -426,7 +426,7 @@ defmodule Lasso.Integration.LogSplitTest do
     for _read <- 1..3 do
       {elapsed_us, response} = :timer.tc(fn -> get_logs(chain, 10_001, 13_000) end)
 
-      assert response["error"]
+      assert %{"code" => -32_602} = response["error"]
       refute response["result"]
       assert elapsed_us < 1_000_000
       Process.sleep(1_200)

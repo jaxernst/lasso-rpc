@@ -41,6 +41,8 @@ defmodule LassoCore.Engine.Split do
     * `{:finish, {kind, value, totals}}`, once, where `kind` is `:served` (with each piece's
       provider in block order and the weakest comparison), `:busy` (the earliest retry time) or
       `:error`, and `totals` counts pieces, the sends reserved and the most children in flight.
+      An error that a piece's reads end, by a final failure or with no send left to retry it, is
+      `{:piece, {from, to}}`, the piece's range.
       The reservation only admits sends; what was really sent is counted where it is sent.
 
   The header pair runs on every split read: one read by ordinary routing before the newest
@@ -177,7 +179,7 @@ defmodule LassoCore.Engine.Split do
 
     case Map.get(failure, :class) do
       :final ->
-        stop(state, [], {:error, {:piece, index}})
+        stop(state, [], {:error, {:piece, Map.get(piece, :range)}})
 
       :rate ->
         retry(note_rate(state, Map.get(failure, :retry_at_us)), index, piece, now_us)
@@ -197,11 +199,11 @@ defmodule LassoCore.Engine.Split do
   defp retry(%{queue: queue} = state, index, piece, now_us) do
     if left?(state, piece),
       do: launch(%{state | queue: [index | queue]}, now_us, []),
-      else: stop(state, [], exhausted(state, index))
+      else: stop(state, [], exhausted(state, piece))
   end
 
-  defp exhausted(%{rate: :none}, index), do: {:error, {:piece, index}}
-  defp exhausted(%{rate: retry_at}, _index), do: {:busy, retry_at}
+  defp exhausted(%{rate: :none}, %{range: range}), do: {:error, {:piece, range}}
+  defp exhausted(%{rate: retry_at}, _piece), do: {:busy, retry_at}
 
   # Every provider left refused the piece's size, so it is halved, again if need be. A halving
   # needs room for both halves, the pieces still queued and the closing header read: in the
@@ -359,7 +361,7 @@ defmodule LassoCore.Engine.Split do
       true ->
         case reserve(state) do
           {:ok, state} -> start_piece(state, index, rest, now_us, commands)
-          :none -> stop(state, commands, exhausted(state, index))
+          :none -> stop(state, commands, exhausted(state, piece))
         end
     end
   end

@@ -139,6 +139,20 @@ defmodule LassoCore.LogSplit do
   end
 
   @doc """
+  Whether a piece's new failure replaces the one it holds as the error its read would end
+  with: a final error over a size refusal, over a rest, over any other, and among equals the
+  newer.
+  """
+  @spec stronger?(atom(), atom() | nil) :: boolean()
+  def stronger?(_new, nil), do: true
+  def stronger?(new, held), do: strength(new) >= strength(held)
+
+  defp strength(:final), do: 3
+  defp strength(:size), do: 2
+  defp strength(:rate), do: 1
+  defp strength(_retry), do: 0
+
+  @doc """
   How many blocks below the head a chain can still change: about a minute of blocks, at least
   the deepest reorg recorded on a slow chain. A seam is a risk only there.
   """

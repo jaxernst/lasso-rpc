@@ -176,6 +176,7 @@ defmodule Lasso.RPC.LogSplitRead do
       children: %{},
       monitors: %{},
       held: %{},
+      errors: %{},
       order: [],
       sent: sent,
       count: :counters.new(2, [:atomics])
@@ -234,7 +235,7 @@ defmodule Lasso.RPC.LogSplitRead do
   defp adopt(tag, event, result, run) do
     %{ref: ref, pid: pid, monitor: monitor} = Map.fetch!(run.children, tag)
     Process.demonitor(monitor, [:flush])
-    run = forget(run, tag)
+    {event, run} = forget(run, tag) |> keep_error(event)
 
     case Capacity.accept(result, pid, tag) do
       {:ok, response, %{range: range, rows: rows}} ->
@@ -261,6 +262,21 @@ defmodule Lasso.RPC.LogSplitRead do
 
     {event, forget(run, tag)}
   end
+
+  # The error each piece's range would end the read with, kept as `LogSplit.stronger?/2` says.
+  defp keep_error(run, {:piece, ref, {:failed, %{error: error, range: range} = failure}}) do
+    failure = Map.drop(failure, [:error, :range])
+    held = Map.get(run.errors, range)
+
+    run =
+      if LogSplit.stronger?(failure.class, held && elem(held, 0)),
+        do: %{run | errors: Map.put(run.errors, range, {failure.class, error})},
+        else: run
+
+    {{:piece, ref, {:failed, failure}}, run}
+  end
+
+  defp keep_error(run, event), do: {event, run}
 
   defp forget(run, tag) do
     {%{monitor: monitor, count: count}, children} = Map.pop!(run.children, tag)
@@ -384,8 +400,9 @@ defmodule Lasso.RPC.LogSplitRead do
     end
   end
 
-  defp piece(ref, _range, {:error, error, piece_ctx}) do
-    failure = failure(JError.from(error), piece_ctx)
+  defp piece(ref, range, {:error, error, piece_ctx}) do
+    error = JError.from(error)
+    failure = Map.merge(failure(error, piece_ctx), %{error: error, range: range})
     Capacity.release(error, :split_discarded)
     {{:piece, ref, {:failed, failure}}, nil}
   end
@@ -427,6 +444,13 @@ defmodule Lasso.RPC.LogSplitRead do
         do: LogRangeLimit.declared_refusal(width),
         else: LogRangeLimit.size_refusal()
 
+    {:error, error, run.ctx}
+  end
+
+  defp finish({:error, {:piece, range}, totals}, run) when is_map_key(run.errors, range) do
+    report(run.ctx, :error, totals)
+    release(run.held)
+    {_class, error} = Map.fetch!(run.errors, range)
     {:error, error, run.ctx}
   end
 

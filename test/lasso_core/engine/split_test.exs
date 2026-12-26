@@ -79,7 +79,7 @@ defmodule LassoCore.Engine.SplitTest do
         {:piece, 3, failed("b", :retry)}
       ])
 
-    assert List.last(commands) == [{:finish, {:error, {:piece, 3}, totals(3)}}]
+    assert List.last(commands) == [{:finish, {:error, {:piece, {21, 30}}, totals(3)}}]
   end
 
   test "providers that all rest answer busy with the earliest retry time" do
@@ -98,7 +98,7 @@ defmodule LassoCore.Engine.SplitTest do
     {_state, commands} =
       run(@plan, [:start, {:header, 1, {:ok, "h"}, 1}, {:piece, 2, failed("a", :final)}])
 
-    assert List.last(commands) == [{:finish, {:error, {:piece, 3}, totals(2)}}]
+    assert List.last(commands) == [{:finish, {:error, {:piece, {21, 30}}, totals(2)}}]
   end
 
   test "the header pair counts in the allowance" do
@@ -131,7 +131,7 @@ defmodule LassoCore.Engine.SplitTest do
         {:piece, 2, failed("a", :retry)}
       ])
 
-    assert List.last(commands) == [{:finish, {:error, {:piece, 3}, totals(7)}}]
+    assert List.last(commands) == [{:finish, {:error, {:piece, {21, 30}}, totals(7)}}]
   end
 
   test "a child refused before sending returns its reservation" do
@@ -160,7 +160,7 @@ defmodule LassoCore.Engine.SplitTest do
                {:piece, 3, 2, {11, 20}, []},
                {:piece, 4, 1, {1, 10}, []}
              ],
-             [{:cancel, [3, 4]}, {:finish, {:error, {:piece, 3}, totals(4, 3)}}],
+             [{:cancel, [3, 4]}, {:finish, {:error, {:piece, {21, 30}}, totals(4, 3)}}],
              [{:release, 3}],
              [{:release, 4}]
            ]

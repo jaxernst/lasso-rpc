@@ -334,4 +334,15 @@ defmodule LassoCore.LogSplitTest do
       end
     end
   end
+
+  test "a piece keeps the error its read would end with: final, then size, then rest, then any" do
+    assert LogSplit.stronger?(:retry, nil)
+    assert LogSplit.stronger?(:final, :size)
+    assert LogSplit.stronger?(:size, :rate)
+    assert LogSplit.stronger?(:rate, :retry)
+    assert LogSplit.stronger?(:retry, :retry)
+    refute LogSplit.stronger?(:retry, :final)
+    refute LogSplit.stronger?(:size, :final)
+    refute LogSplit.stronger?(:rate, :size)
+  end
 end
