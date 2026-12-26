@@ -1140,7 +1140,9 @@ one `{:finish, {kind, value, totals}}`; its events are `:start`, each header's a
 result, the join's result, `:too_large`, `:caller_gone` and `:timeout`. The shell carries out the
 commands. Each piece and header read is a child process running one ordinary request with one
 send, so it passes the filter check and, under `verify_logs: full`, the comparison a whole read
-passes; up to four run at once, newest piece first. A failover is the root starting the piece
+passes; up to four run at once. The opening header goes out with the first older pieces, and the
+newest piece starts the moment that header is in, before any other waiting piece, so a read at the
+head takes header, newest piece and closing header beside the older pieces' rounds. A failover is the root starting the piece
 again without the provider that failed it, so no send leaves without the root reserving it. A
 piece every provider refuses for its size is halved while the halves still fit the allowance,
 the piece cap and the deadline, and a provider that refused a width gets only narrower pieces
@@ -1150,8 +1152,8 @@ in block order with `LassoCore.LogSplit.joined/1` and builds the one answer. Whe
 caller (WebSocket, batch, owned scope) goes, the root cancels its children and sends nothing more.
 
 **The newest blocks.** The newest piece is read between two headers for the range's last block
-from one provider. The opening header goes, before any piece, to the plan's first provider whose
-stated width takes the newest piece, the newest piece goes to the provider whose header opened
+from one provider. The opening header goes, as the first older pieces start, to the plan's first
+provider whose stated width takes the newest piece, the newest piece goes to the provider whose header opened
 the read, and the closing header goes to the provider that read the newest piece the moment it
 is held, while the other pieces go on, so it costs no extra round. A provider that names the same hash before and after its newest piece had that block
 during the read, so one that was behind or on an abandoned branch when it read the newest blocks

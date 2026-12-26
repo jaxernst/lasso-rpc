@@ -53,13 +53,15 @@ defmodule LassoCore.Engine.Split do
       `{:piece, {from, to}}`, the piece's range.
       The reservation only admits sends; what was really sent is counted where it is sent.
 
-  The newest piece is read between two headers from one provider: the opening header, read
-  before any piece from the plan's first provider whose stated width (`declared`) takes the newest
-  piece, and the closing header, read from the provider that read the newest piece the moment it
+  The newest piece is read between two headers from one provider: the opening header, read as
+  the first older pieces start, from the plan's first provider whose stated width (`declared`)
+  takes the newest piece, and the closing header, read from the provider that read the newest piece the moment it
   is held, while the other pieces go on. A provider that names the same hash for the range's last
   block before and after its newest piece had that block during the read, so a provider that was
   behind or on another branch then is caught. An opening header with no block or a failed read
-  goes to the next such provider, which then reads the newest piece. When the newest piece fails,
+  goes to the next such provider, which then reads the newest piece. The newest piece starts the
+  moment its opening header is in, before any other waiting piece, and the older pieces go on
+  while it moves. When the newest piece fails,
   the closing header names another hash, has no block or fails, or a row at the range's last block
   carries another hash, that provider is out for the newest piece, and the opening header, the
   newest piece and the closing header move together to the next provider that has failed none of
@@ -95,7 +97,7 @@ defmodule LassoCore.Engine.Split do
       plan: plan,
       count: count,
       pieces: number(pieces, 1, %{}),
-      queue: :lists.reverse(seq(1, count), []),
+      queue: :lists.reverse(seq(1, count - 1), []),
       running: %{},
       next_ref: 1,
       sends: sends,
@@ -104,7 +106,7 @@ defmodule LassoCore.Engine.Split do
       most_in_flight: 0,
       anchor: :none,
       anchor_by: nil,
-      tail: :open,
+      tail: :opening,
       moves: 0,
       tail_pinned: false,
       shunned: [],
@@ -133,8 +135,12 @@ defmodule LassoCore.Engine.Split do
 
   def step(%{phase: :new} = state, :start, now_us) do
     case reserve(%{state | phase: :anchor}) do
-      {:ok, state} -> header(state, now_us, :open, other_provider(state))
-      :none -> finish(state, {:error, :no_sends})
+      {:ok, state} ->
+        {state, commands} = header(state, now_us, :open, other_provider(state))
+        launch(state, now_us, commands)
+
+      :none ->
+        finish(state, {:error, :no_sends})
     end
   end
 
@@ -168,15 +174,19 @@ defmodule LassoCore.Engine.Split do
   def step(state, :caller_gone, _now_us), do: stop(state, [], {:error, :caller_gone})
 
   # The opening header names the hash the newest piece is read against, and its provider reads
-  # the newest piece and its closing header.
-  defp header_result(%{phase: :anchor} = state, :open, pin, {:ok, hash}, now_us) do
-    state = see(state, pin, hash)
-    launch(%{state | phase: :pieces, anchor: hash, anchor_by: pin}, now_us, [])
-  end
-
+  # the newest piece, which starts before any other waiting piece.
   defp header_result(%{queue: queue, count: count} = state, :open, pin, {:ok, hash}, now_us) do
     state = see(state, pin, hash)
-    state = %{state | anchor: hash, anchor_by: pin, tail: :open, queue: [count | queue]}
+
+    state = %{
+      state
+      | phase: :pieces,
+        anchor: hash,
+        anchor_by: pin,
+        tail: :open,
+        queue: [count | queue]
+    }
+
     launch(state, now_us, [])
   end
 
@@ -233,7 +243,7 @@ defmodule LassoCore.Engine.Split do
       }
 
       {state, commands} = header(state, now_us, :open, id)
-      {state, discard(tail) ++ commands}
+      launch(state, now_us, discard(tail) ++ commands)
     else
       _no_move -> stop(state, [], ending(state))
     end
@@ -506,11 +516,9 @@ defmodule LassoCore.Engine.Split do
 
   defp launch(%{queue: []} = state, _now_us, commands), do: {state, commands}
 
-  defp launch(
-         %{queue: [index | rest], in_flight: in_flight, plan: plan, pieces: pieces} = state,
-         now_us,
-         commands
-       ) do
+  defp launch(%{queue: queue, in_flight: in_flight, plan: plan, pieces: pieces} = state, now_us, commands) do
+    [index | rest] = newest_first(state, queue)
+    state = %{state | queue: [index | rest]}
     piece = Map.get(pieces, index)
 
     cond do
@@ -529,6 +537,13 @@ defmodule LassoCore.Engine.Split do
           :none -> stop(state, commands, exhausted(state, piece))
         end
     end
+  end
+
+  # The newest piece, once its opening header is in, starts before any other waiting piece.
+  defp newest_first(%{count: count}, queue) do
+    if :lists.member(count, queue),
+      do: [count | :lists.filter(fn index -> index != count end, queue)],
+      else: queue
   end
 
   defp start_piece(state, index, rest, now_us, commands) do

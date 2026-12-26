@@ -40,27 +40,34 @@ defmodule LassoCore.Engine.SplitTest do
   defp totals(reserved, most \\ 1, pieces \\ 3),
     do: %{pieces: pieces, reserved: reserved, most_in_flight: most}
 
-  test "one child at a time: the newest piece between two headers from its provider, then the rest" do
+  test "the opening header and the older pieces start together; the newest piece goes first once its header is in" do
     {_state, commands} =
       run(@plan, [
         :start,
         {:header, 1, {:ok, "h"}, 1},
-        {:piece, 2, ok("a")},
-        {:header, 3, {:ok, "h"}, 1},
-        {:piece, 4, ok("b", :settled)},
+        {:piece, 2, ok("b", :settled)},
+        {:piece, 3, ok("a")},
+        {:header, 4, {:ok, "h"}, 1},
         {:piece, 5, ok("a")},
         {:join, :ok}
       ])
 
     assert commands == [
-             [{:header, 1, "a"}],
-             [{:piece, 2, 3, {21, 30}, [], "a"}],
-             [{:header, 3, "a"}, {:piece, 4, 2, {11, 20}, [], nil}],
+             [{:header, 1, "a"}, {:piece, 2, 2, {11, 20}, [], nil}],
              [],
-             [{:piece, 5, 1, {1, 10}, [], nil}],
-             [{:join, [5, 4, 2], {30, "h"}}],
+             [{:piece, 3, 3, {21, 30}, [], "a"}],
+             [{:header, 4, "a"}, {:piece, 5, 1, {1, 10}, [], nil}],
+             [],
+             [{:join, [5, 2, 3], {30, "h"}}],
              [{:finish, {:served, %{sources: ["a", "b", "a"], comparison: :compared}, totals(5)}}]
            ]
+  end
+
+  test "the newest piece starts before a piece that failed over" do
+    {_state, commands} =
+      run(@plan, [:start, {:header, 1, {:ok, "h"}, 1}, {:piece, 2, failed("a", :retry)}])
+
+    assert List.last(commands) == [{:piece, 3, 3, {21, 30}, [], "a"}]
   end
 
   test "a compared read leaves the newest piece unpinned and closes on the provider that read it" do
@@ -68,57 +75,58 @@ defmodule LassoCore.Engine.SplitTest do
       run(Map.put(@plan, :compared, true), [
         :start,
         {:header, 1, {:ok, "h"}, 1},
-        {:piece, 2, ok("b")}
+        {:piece, 2, ok("a")},
+        {:piece, 3, ok("b")}
       ])
 
-    assert Enum.drop(commands, 1) == [
-             [{:piece, 2, 3, {21, 30}, [], nil}],
-             [{:header, 3, "b"}, {:piece, 4, 2, {11, 20}, [], nil}]
+    assert Enum.drop(commands, 2) == [
+             [{:piece, 3, 3, {21, 30}, [], nil}],
+             [{:header, 4, "b"}, {:piece, 5, 1, {1, 10}, [], nil}]
            ]
   end
 
   test "an unchecked newest piece of a compared read is read once more, pinned" do
-    plan = Map.put(@plan, :compared, true)
-
     {_state, commands} =
-      run(plan, [
+      run(Map.put(@plan, :compared, true), [
         :start,
         {:header, 1, {:ok, "h"}, 1},
-        {:piece, 2, ok("b", :not_compared)},
-        {:piece, 3, ok("a", :none)}
+        {:piece, 2, ok("a")},
+        {:piece, 3, ok("b", :not_compared)},
+        {:piece, 4, ok("a", :none)}
       ])
 
-    assert Enum.drop(commands, 2) == [
-             [{:discard, 2}, {:piece, 3, 3, {21, 30}, [], "a"}],
-             [{:header, 4, "a"}, {:piece, 5, 2, {11, 20}, [], nil}]
+    assert Enum.drop(commands, 3) == [
+             [{:discard, 3}, {:piece, 4, 3, {21, 30}, [], "a"}],
+             [{:header, 5, "a"}, {:piece, 6, 1, {1, 10}, [], nil}]
            ]
   end
 
   @newest_held [
     :start,
     {:header, 1, {:ok, "h"}, 1},
-    {:piece, 2, {:ok, %{provider: "a", comparison: :compared, peer_sends: 0, sends: 1}}}
+    {:piece, 2, {:ok, %{provider: "a", comparison: :compared, peer_sends: 0, sends: 1}}},
+    {:piece, 3, {:ok, %{provider: "a", comparison: :compared, peer_sends: 0, sends: 1}}}
   ]
 
   test "a failover is the piece started again without the provider that failed it" do
-    {_state, commands} = run(@plan, @newest_held ++ [{:piece, 4, failed("a", :retry)}])
+    {_state, commands} = run(@plan, @newest_held ++ [{:piece, 5, failed("a", :retry)}])
 
-    assert List.last(commands) == [{:piece, 5, 2, {11, 20}, ["a"], nil}]
+    assert List.last(commands) == [{:piece, 6, 1, {1, 10}, ["a"], nil}]
   end
 
-  test "a piece no provider is left for ends the read, never a shorter list" do
+  test "a piece no provider is left for ends the read with that piece's error" do
     {_state, commands} =
       run(
         @plan,
         @newest_held ++
           [
-            {:header, 3, {:ok, "h"}, 1},
-            {:piece, 4, failed("a", :retry)},
-            {:piece, 5, failed("b", :retry)}
+            {:header, 4, {:ok, "h"}, 1},
+            {:piece, 5, failed("a", :retry)},
+            {:piece, 6, failed("b", :retry)}
           ]
       )
 
-    assert List.last(commands) == [{:finish, {:error, {:piece, {11, 20}}, totals(5)}}]
+    assert List.last(commands) == [{:finish, {:error, {:piece, {1, 10}}, totals(6)}}]
   end
 
   test "providers that all rest answer busy with the earliest retry time" do
@@ -127,53 +135,55 @@ defmodule LassoCore.Engine.SplitTest do
         @plan,
         @newest_held ++
           [
-            {:header, 3, {:ok, "h"}, 1},
-            {:piece, 4, failed("a", :rate, %{retry_at_us: 9_000_000})},
-            {:piece, 5, failed("b", :rate, %{retry_at_us: 8_000_000})}
+            {:header, 4, {:ok, "h"}, 1},
+            {:piece, 5, failed("a", :rate, %{retry_at_us: 9_000_000})},
+            {:piece, 6, failed("b", :rate, %{retry_at_us: 8_000_000})}
           ]
       )
 
-    assert List.last(commands) == [{:finish, {:busy, 8_000_000, totals(5)}}]
+    assert List.last(commands) == [{:finish, {:busy, 8_000_000, totals(6)}}]
   end
 
   test "a final failure is the answer at once" do
     {_state, commands} =
       run(@plan, [:start, {:header, 1, {:ok, "h"}, 1}, {:piece, 2, failed("a", :final)}])
 
-    assert List.last(commands) == [{:finish, {:error, {:piece, {21, 30}}, totals(2)}}]
+    assert List.last(commands) == [{:finish, {:error, {:piece, {11, 20}}, totals(2)}}]
   end
 
   test "a first header read with no block goes once more to another provider, and a second ends the read" do
     {_state, commands} =
-      run(@plan, [:start, {:header, 1, :no_block, 1}, {:header, 2, {:ok, "h"}, 1}])
+      run(@plan, [
+        :start,
+        {:header, 1, :no_block, 1},
+        {:header, 3, {:ok, "h"}, 1},
+        {:piece, 2, ok("a")}
+      ])
 
     assert commands == [
-             [{:header, 1, "a"}],
-             [{:header, 2, "b"}],
-             [{:piece, 3, 3, {21, 30}, [], "b"}]
+             [{:header, 1, "a"}, {:piece, 2, 2, {11, 20}, [], nil}],
+             [{:header, 3, "b"}],
+             [],
+             [{:piece, 4, 3, {21, 30}, [], "b"}]
            ]
 
     {_state, commands} =
-      run(@plan, [:start, {:header, 1, {:failed, "a"}, 1}, {:header, 2, {:failed, "b"}, 1}])
+      run(@plan, [:start, {:header, 1, {:failed, "a"}, 1}, {:header, 3, {:failed, "b"}, 1}])
 
-    assert commands == [
-             [{:header, 1, "a"}],
-             [{:header, 2, "b"}],
-             [{:finish, {:error, :header, totals(2, 0)}}]
-           ]
+    assert List.last(commands) == [{:cancel, [2]}, {:finish, {:error, :header, totals(3)}}]
 
     {_state, commands} =
       run(%{@plan | providers: ["a"]}, [:start, {:header, 1, {:failed, "a"}, 1}])
 
-    assert List.last(commands) == [{:finish, {:error, :header, totals(1, 0)}}]
+    assert List.last(commands) == [{:cancel, [2]}, {:finish, {:error, :header, totals(2)}}]
 
-    {_state, commands} = run(%{@plan | sends: 1}, [:start, {:header, 1, {:failed, "a"}, 1}])
-    assert List.last(commands) == [{:finish, {:error, :header, totals(1, 0)}}]
+    {_state, commands} = run(%{@plan | sends: 2}, [:start, {:header, 1, {:failed, "a"}, 1}])
+    assert List.last(commands) == [{:cancel, [2]}, {:finish, {:error, :header, totals(2)}}]
   end
 
   test "a failed header that names no provider goes once more to another than the one asked" do
     {_state, commands} = run(@plan, [:start, {:header, 1, :failed, 0}])
-    assert List.last(commands) == [{:header, 2, "b"}]
+    assert List.last(commands) == [{:header, 3, "b"}]
   end
 
   test "a gone caller cancels the running children and ends the read" do
@@ -197,18 +207,18 @@ defmodule LassoCore.Engine.SplitTest do
   end
 
   test "the closing header counts in the allowance" do
-    {_state, commands} = run(%{@plan | sends: 2}, @newest_held)
-    assert List.last(commands) == [{:finish, {:error, :no_sends, totals(2)}}]
+    {_state, commands} = run(%{@plan | sends: 3}, @newest_held)
+    assert List.last(commands) == [{:finish, {:error, :no_sends, totals(3)}}]
   end
 
   test "other failovers never spend the three sends kept for the newest piece's first move" do
-    events = @newest_held ++ [{:header, 3, {:ok, "h"}, 1}, {:piece, 4, failed("a", :retry)}]
+    events = @newest_held ++ [{:header, 4, {:ok, "h"}, 1}, {:piece, 5, failed("a", :retry)}]
 
     {_state, commands} = run(@plan, events)
-    assert List.last(commands) == [{:piece, 5, 2, {11, 20}, ["a"], nil}]
+    assert List.last(commands) == [{:piece, 6, 1, {1, 10}, ["a"], nil}]
 
     {_state, commands} = run(Map.put(@plan, :spent, 1), events)
-    assert List.last(commands) == [{:finish, {:error, {:piece, {11, 20}}, totals(5)}}]
+    assert List.last(commands) == [{:finish, {:error, {:piece, {1, 10}}, totals(6)}}]
   end
 
   test "a whole send already spent still leaves the move its three sends" do
@@ -216,16 +226,16 @@ defmodule LassoCore.Engine.SplitTest do
       run(Map.put(@plan, :spent, 1), [
         :start,
         {:header, 1, {:ok, "h"}, 1},
-        {:piece, 2, failed("a", :retry)},
-        {:header, 3, {:ok, "h"}, 1},
-        {:piece, 4, ok("b")},
-        {:header, 5, {:ok, "h"}, 1},
+        {:piece, 2, ok("b")},
+        {:piece, 3, failed("a", :retry)},
+        {:header, 4, {:ok, "h"}, 1},
+        {:piece, 5, ok("b")},
         {:piece, 6, ok("b")},
-        {:piece, 7, ok("b")},
+        {:header, 7, {:ok, "h"}, 1},
         {:join, :ok}
       ])
 
-    assert Enum.at(commands, 2) == [{:header, 3, "b"}]
+    assert Enum.at(commands, 3) == [{:header, 4, "b"}, {:piece, 5, 1, {1, 10}, [], nil}]
 
     assert List.last(commands) == [
              {:finish, {:served, %{sources: ["b", "b", "b"], comparison: :compared}, totals(8)}}
@@ -252,13 +262,13 @@ defmodule LassoCore.Engine.SplitTest do
       ])
 
     assert commands == [
-             [{:header, 1, "a"}],
              [
-               {:piece, 2, 3, {21, 30}, [], "a"},
-               {:piece, 3, 2, {11, 20}, [], nil},
-               {:piece, 4, 1, {1, 10}, [], nil}
+               {:header, 1, "a"},
+               {:piece, 2, 2, {11, 20}, [], nil},
+               {:piece, 3, 1, {1, 10}, [], nil}
              ],
-             [{:cancel, [3, 4]}, {:finish, {:error, {:piece, {21, 30}}, totals(4, 3)}}],
+             [{:piece, 4, 3, {21, 30}, [], "a"}],
+             [{:cancel, [3, 4]}, {:finish, {:error, {:piece, {11, 20}}, totals(4, 3)}}],
              [{:release, 3}],
              [{:release, 4}]
            ]
@@ -274,55 +284,48 @@ defmodule LassoCore.Engine.SplitTest do
         pieces: for(i <- 0..5, do: {i * 10 + 1, i * 10 + 10})
     }
 
-    {_state, [_header, started | _]} = run(plan, [:start, {:header, 1, {:ok, "h"}, 1}])
-    assert length(started) == 4
+    {_state, [started]} = run(plan, [:start])
+    assert length(for {:piece, _, _, _, _, _} <- started, do: :piece) == 4
   end
 
   test "a piece every provider refuses for size is halved, again while the allowance has room" do
     plan = %{@plan | pieces: [{1, 9}, {10, 19}], providers: ["a"], sends: 9}
+    newest_refused = [:start, {:header, 1, {:ok, "h"}, 1}, {:piece, 2, ok("a")}]
+
+    {_state, commands} = run(plan, newest_refused ++ [{:piece, 3, failed("a", :size)}])
+    assert List.last(commands) == [{:piece, 4, 3, {15, 19}, [], "a"}]
 
     {_state, commands} =
-      run(plan, [:start, {:header, 1, {:ok, "h"}, 1}, {:piece, 2, failed("a", :size)}])
+      run(
+        plan,
+        newest_refused ++
+          [
+            {:piece, 3, failed("a", :size)},
+            {:piece, 4, ok("a")},
+            {:header, 5, {:ok, "h"}, 1},
+            {:piece, 6, ok("a")},
+            {:join, :ok}
+          ]
+      )
 
-    assert List.last(commands) == [{:piece, 3, 2, {10, 14}, [], nil}]
-
-    {_state, commands} =
-      run(plan, [
-        :start,
-        {:header, 1, {:ok, "h"}, 1},
-        {:piece, 2, failed("a", :size)},
-        {:piece, 3, ok("a")},
-        {:piece, 4, ok("a")},
-        {:header, 5, {:ok, "h"}, 1},
-        {:piece, 6, ok("a")},
-        {:join, :ok}
-      ])
-
-    assert Enum.at(commands, 3) == [{:piece, 4, 3, {15, 19}, [], "a"}]
+    assert Enum.at(commands, 4) == [{:header, 5, "a"}, {:piece, 6, 2, {10, 14}, [], nil}]
 
     assert List.last(commands) == [
              {:finish, {:served, %{sources: ["a", "a", "a"], comparison: :compared}, totals(6)}}
            ]
 
     {_state, commands} =
-      run(plan, [
-        :start,
-        {:header, 1, {:ok, "h"}, 1},
-        {:piece, 2, failed("a", :size)},
-        {:piece, 3, failed("a", :size)}
-      ])
+      run(plan, newest_refused ++ [{:piece, 3, failed("a", :size)}, {:piece, 4, failed("a", :size)}])
 
-    assert [{:finish, {:error, {:size, nil}, _totals}}] = List.last(commands)
+    assert [{:finish, {:error, {:size, 9}, _totals}}] = List.last(commands)
 
     {_state, commands} =
-      run(%{plan | sends: 36}, [
-        :start,
-        {:header, 1, {:ok, "h"}, 1},
-        {:piece, 2, failed("a", :size)},
-        {:piece, 3, failed("a", :size)}
-      ])
+      run(
+        %{plan | sends: 36},
+        newest_refused ++ [{:piece, 3, failed("a", :size)}, {:piece, 4, failed("a", :size)}]
+      )
 
-    assert List.last(commands) == [{:piece, 4, 2, {10, 12}, [], nil}]
+    assert List.last(commands) == [{:piece, 5, 4, {18, 19}, [], "a"}]
   end
 
   test "a provider that refused a width gets only narrower pieces, and none is sent to no one" do
@@ -332,15 +335,14 @@ defmodule LassoCore.Engine.SplitTest do
       run(plan, [
         :start,
         {:header, 1, {:ok, "h"}, 1},
-        {:piece, 2, ok("a")},
-        {:header, 3, {:ok, "h"}, 1},
-        {:piece, 4, failed("a", :size)},
+        {:piece, 2, failed("a", :size)},
+        {:piece, 3, ok("a")},
         {:piece, 5, failed("b", :size)},
         {:piece, 6, ok("a")}
       ])
 
-    assert Enum.slice(commands, 4..-1//1) == [
-             [{:piece, 5, 1, {1, 10}, ["a"], nil}],
+    assert Enum.slice(commands, 3..-1//1) == [
+             [{:header, 4, "a"}, {:piece, 5, 1, {1, 10}, ["a"], nil}],
              [{:piece, 6, 1, {1, 5}, [], nil}],
              [{:piece, 7, 2, {6, 10}, [], nil}]
            ]
@@ -357,7 +359,7 @@ defmodule LassoCore.Engine.SplitTest do
         {:piece, 3, failed("a", :size)}
       ])
 
-    assert List.last(commands) == [{:finish, {:error, {:size, nil}, totals(3, 1, 3)}}]
+    assert List.last(commands) == [{:finish, {:error, {:size, nil}, totals(3, 1, 4)}}]
   end
 
   test "a halving past the piece cap ends the read, naming a width only when one was served" do
@@ -367,9 +369,9 @@ defmodule LassoCore.Engine.SplitTest do
       run(plan, [
         :start,
         {:header, 1, {:ok, "h"}, 1},
-        {:piece, 2, ok("a")},
-        {:header, 3, {:ok, "h"}, 1},
-        {:piece, 4, failed("b", :retry)},
+        {:piece, 2, failed("b", :retry)},
+        {:piece, 3, ok("a")},
+        {:header, 4, {:ok, "h"}, 1},
         {:piece, 5, failed("a", :size)}
       ])
 
@@ -383,8 +385,8 @@ defmodule LassoCore.Engine.SplitTest do
       run(plan, [
         :start,
         {:header, 1, {:ok, "h"}, 1},
-        {:piece, 4, failed("a", :size)},
-        {:piece, 3, ok("a")},
+        {:piece, 3, failed("a", :size)},
+        {:piece, 4, ok("a")},
         {:piece, 2, ok("a")},
         {:piece, 5, ok("a")},
         {:piece, 6, ok("a")},
@@ -392,13 +394,14 @@ defmodule LassoCore.Engine.SplitTest do
         {:join, :ok}
       ])
 
-    assert Enum.slice(commands, 2..-1//1) == [
+    assert Enum.slice(commands, 1..-1//1) == [
+             [{:piece, 4, 3, {21, 30}, [], "a"}],
              [{:piece, 5, 1, {1, 5}, [], nil}, {:piece, 6, 2, {6, 10}, [], nil}],
-             [],
              [{:header, 7, "a"}],
              [],
              [],
-             [{:join, [5, 6, 3, 2], {30, "h"}}],
+             [],
+             [{:join, [5, 6, 2, 4], {30, "h"}}],
              [
                {:finish,
                 {:served, %{sources: ["a", "a", "a", "a"], comparison: :compared},
@@ -408,34 +411,37 @@ defmodule LassoCore.Engine.SplitTest do
   end
 
   test "the newest piece is never halved while it reaches the unsettled depth" do
-    plan = %{@plan | pieces: [{1, 10}, {11, 20}], providers: ["a"], sends: 6, tail: true}
+    plan = %{@plan | pieces: [{1, 10}, {11, 20}], providers: ["a"], sends: 9, tail: true}
 
     {_state, commands} =
-      run(plan, [:start, {:header, 1, {:ok, "h"}, 1}, {:piece, 2, failed("a", :size)}])
+      run(plan, [
+        :start,
+        {:header, 1, {:ok, "h"}, 1},
+        {:piece, 2, ok("a")},
+        {:piece, 3, failed("a", :size)}
+      ])
 
-    assert [{:finish, {:error, {:size, nil}, _totals}}] = List.last(commands)
+    assert [{:finish, {:error, {:size, 10}, _totals}}] = List.last(commands)
   end
 
   test "a closing header that names another hash moves both headers and the newest piece; a second ends the read" do
     events =
       @newest_held ++
         [
-          {:header, 3, {:ok, "moved"}, 1},
-          {:piece, 4, ok("a")},
-          {:header, 5, {:ok, "moved"}, 1},
-          {:piece, 6, ok("a")},
+          {:header, 4, {:ok, "moved"}, 1},
+          {:piece, 5, ok("a")},
+          {:header, 6, {:ok, "moved"}, 1},
           {:piece, 7, ok("b")}
         ]
 
     {_state, commands} = run(@plan, events ++ [{:header, 8, {:ok, "moved"}, 1}, {:join, :ok}])
 
-    assert Enum.slice(commands, 3..-1//1) == [
-             [{:discard, 2}, {:header, 5, "b"}],
-             [{:piece, 6, 1, {1, 10}, [], nil}],
+    assert Enum.slice(commands, 4..-1//1) == [
+             [{:discard, 3}, {:header, 6, "b"}],
              [],
              [{:piece, 7, 3, {21, 30}, ["a"], "b"}],
              [{:header, 8, "b"}],
-             [{:join, [6, 4, 7], {30, "moved"}}],
+             [{:join, [5, 2, 7], {30, "moved"}}],
              [{:finish, {:served, %{sources: ["a", "a", "b"], comparison: :compared}, totals(8)}}]
            ]
 
@@ -449,17 +455,16 @@ defmodule LassoCore.Engine.SplitTest do
 
   test "a closing header with no block or a failed read, or a last-block row off the anchor, moves the newest piece" do
     for closing <- [:no_block, {:failed, "a"}, :failed] do
-      {_state, commands} = run(@plan, @newest_held ++ [{:header, 3, closing, 1}])
-      assert List.last(commands) == [{:discard, 2}, {:header, 5, "b"}]
+      {_state, commands} = run(@plan, @newest_held ++ [{:header, 4, closing, 1}])
+      assert List.last(commands) == [{:discard, 3}, {:header, 6, "b"}]
     end
 
-    joined =
+    off =
       @newest_held ++
-        [{:header, 3, {:ok, "h"}, 1}, {:piece, 4, ok("a")}, {:piece, 5, ok("a")}]
+        [{:header, 4, {:ok, "h"}, 1}, {:piece, 5, ok("a")}, {:join, {:error, :off_anchor}}]
 
-    off = joined ++ [{:join, {:error, :off_anchor}}]
     {_state, commands} = run(@plan, off)
-    assert List.last(commands) == [{:discard, 2}, {:header, 6, "b"}]
+    assert List.last(commands) == [{:discard, 3}, {:header, 6, "b"}]
 
     {_state, commands} =
       run(
@@ -476,7 +481,7 @@ defmodule LassoCore.Engine.SplitTest do
     assert Enum.slice(commands, -4..-1//1) == [
              [{:piece, 7, 3, {21, 30}, ["a"], "b"}],
              [{:header, 8, "b"}],
-             [{:join, [5, 4, 7], {30, "h"}}],
+             [{:join, [5, 2, 7], {30, "h"}}],
              [{:finish, {:error, :newest_unread, totals(8)}}]
            ]
   end
@@ -484,42 +489,39 @@ defmodule LassoCore.Engine.SplitTest do
   test "one provider that disagrees with itself ends the read unread, a failed header with its error" do
     plan = %{@plan | providers: ["a"]}
 
-    {_state, commands} = run(plan, @newest_held ++ [{:header, 3, {:ok, "moved"}, 1}])
-    assert List.last(commands) == [{:cancel, [4]}, {:finish, {:error, :newest_unread, totals(4)}}]
+    {_state, commands} = run(plan, @newest_held ++ [{:header, 4, {:ok, "moved"}, 1}])
+    assert List.last(commands) == [{:cancel, [5]}, {:finish, {:error, :newest_unread, totals(5)}}]
 
-    {_state, commands} = run(plan, @newest_held ++ [{:header, 3, {:failed, "a"}, 1}])
-    assert List.last(commands) == [{:cancel, [4]}, {:finish, {:error, :header, totals(4)}}]
+    {_state, commands} = run(plan, @newest_held ++ [{:header, 4, {:failed, "a"}, 1}])
+    assert List.last(commands) == [{:cancel, [5]}, {:finish, {:error, :header, totals(5)}}]
   end
 
   test "a newest piece that fails moves with its headers to every provider left, then ends with its error" do
-    {_state, commands} =
-      run(@plan, [
-        :start,
-        {:header, 1, {:ok, "h"}, 1},
-        {:piece, 2, failed("a", :retry)},
-        {:header, 3, {:ok, "h"}, 1},
-        {:piece, 4, failed("b", :retry)}
-      ])
+    failing = [
+      :start,
+      {:header, 1, {:ok, "h"}, 1},
+      {:piece, 2, ok("a")},
+      {:piece, 3, failed("a", :retry)},
+      {:header, 4, {:ok, "h"}, 1},
+      {:piece, 5, ok("a")},
+      {:piece, 6, failed("b", :retry)}
+    ]
 
-    assert Enum.drop(commands, 2) == [
-             [{:header, 3, "b"}],
-             [{:piece, 4, 3, {21, 30}, ["a"], "b"}],
-             [{:finish, {:error, {:piece, {21, 30}}, totals(4)}}]
+    {_state, commands} = run(@plan, failing)
+
+    assert Enum.drop(commands, 3) == [
+             [{:header, 4, "b"}, {:piece, 5, 1, {1, 10}, [], nil}],
+             [],
+             [{:piece, 6, 3, {21, 30}, ["a"], "b"}],
+             [{:finish, {:error, {:piece, {21, 30}}, totals(6)}}]
            ]
 
     {_state, commands} =
-      run(%{@plan | providers: ["a", "b", "c"]}, [
-        :start,
-        {:header, 1, {:ok, "h"}, 1},
-        {:piece, 2, failed("a", :retry)},
-        {:header, 3, {:ok, "h"}, 1},
-        {:piece, 4, failed("b", :retry)},
-        {:header, 5, {:ok, "h"}, 1}
-      ])
+      run(%{@plan | providers: ["a", "b", "c"]}, failing ++ [{:header, 7, {:ok, "h"}, 1}])
 
-    assert Enum.drop(commands, 4) == [
-             [{:header, 5, "c"}],
-             [{:piece, 6, 3, {21, 30}, ["b", "a"], "c"}]
+    assert Enum.drop(commands, 6) == [
+             [{:header, 7, "c"}],
+             [{:piece, 8, 3, {21, 30}, ["b", "a"], "c"}]
            ]
   end
 
@@ -528,11 +530,14 @@ defmodule LassoCore.Engine.SplitTest do
       run(Map.put(@plan, :compared, true), [
         :start,
         {:header, 1, {:ok, "h"}, 1},
-        {:piece, 2, failed("b", :retry)},
-        {:header, 3, {:ok, "h"}, 1}
+        {:piece, 2, ok("a")},
+        {:piece, 3, failed("b", :retry)},
+        {:header, 4, {:ok, "h"}, 1},
+        {:piece, 5, ok("a")}
       ])
 
-    assert Enum.drop(commands, 2) == [[{:header, 3, "a"}], [{:piece, 4, 3, {21, 30}, ["b"], nil}]]
+    assert Enum.at(commands, 3) == [{:header, 4, "a"}, {:piece, 5, 1, {1, 10}, [], nil}]
+    assert List.last(commands) == [{:piece, 6, 3, {21, 30}, ["b"], nil}]
   end
 
   test "a move whose opening header finds no block ends the read unread, not with the earlier error" do
@@ -540,48 +545,53 @@ defmodule LassoCore.Engine.SplitTest do
       run(@plan, [
         :start,
         {:header, 1, {:ok, "h"}, 1},
-        {:piece, 2, failed("a", :retry)},
-        {:header, 3, :no_block, 1}
+        {:piece, 2, ok("a")},
+        {:piece, 3, failed("a", :retry)},
+        {:header, 4, :no_block, 1}
       ])
 
-    assert List.last(commands) == [{:finish, {:error, :newest_unread, totals(3)}}]
+    assert List.last(commands) == [
+             {:cancel, [5]},
+             {:finish, {:error, :newest_unread, totals(5)}}
+           ]
   end
 
   test "the opening header goes to the first provider whose stated width takes the newest piece" do
     {_state, commands} = run(Map.put(@plan, :declared, %{"a" => 5}), [:start])
-    assert commands == [[{:header, 1, "b"}]]
+    assert commands == [[{:header, 1, "b"}, {:piece, 2, 2, {11, 20}, ["a"], nil}]]
   end
 
   test "a move starts only when the allowance holds all three of its sends" do
     {_state, commands} =
-      run(%{@plan | sends: 4}, [
+      run(%{@plan | sends: 6}, [
         :start,
         {:header, 1, {:ok, "h"}, 1},
-        {:piece, 2, failed("a", :retry)}
+        {:piece, 2, ok("a")},
+        {:piece, 3, failed("a", :retry)}
       ])
 
-    assert List.last(commands) == [{:finish, {:error, {:piece, {21, 30}}, totals(2)}}]
+    assert List.last(commands) == [{:finish, {:error, {:piece, {21, 30}}, totals(3)}}]
   end
 
-  test "an opening header retry and a move both fit the allowance of pieces and six" do
+  test "an opening header retry and a move both fit the allowance" do
     plan = %{@plan | providers: ["a", "b", "c"]}
 
     {_state, commands} =
       run(plan, [
         :start,
         {:header, 1, :no_block, 1},
-        {:header, 2, {:ok, "h"}, 1},
-        {:piece, 3, ok("b")},
-        {:header, 4, {:ok, "moved"}, 1},
-        {:piece, 5, ok("a")},
-        {:header, 6, {:ok, "moved"}, 1},
-        {:piece, 7, ok("a")},
+        {:header, 3, {:ok, "h"}, 1},
+        {:piece, 2, ok("a")},
+        {:piece, 4, ok("b")},
+        {:header, 5, {:ok, "moved"}, 1},
+        {:piece, 6, ok("a")},
+        {:header, 7, {:ok, "moved"}, 1},
         {:piece, 8, ok("c")},
         {:header, 9, {:ok, "moved"}, 1},
         {:join, :ok}
       ])
 
-    assert Enum.at(commands, 4) == [{:discard, 3}, {:header, 6, "c"}]
+    assert Enum.at(commands, 5) == [{:discard, 4}, {:header, 7, "c"}]
     assert Enum.at(commands, 8) == [{:header, 9, "c"}]
 
     assert List.last(commands) == [
