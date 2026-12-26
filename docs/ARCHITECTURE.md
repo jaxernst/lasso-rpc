@@ -836,25 +836,29 @@ would, and where the walk alone skips its last candidate on a declared limit and
 terminal error from the primary walk ends the request immediately. A terminal error from the
 peer enters error selection, so a held range error wins over invalid params from the peer.
 
-The proof reads within its fetch slots and deadline, in this order. Each step reads all its
-heights at once; the first two steps run together, and each later step waits for the one before:
+The proof reads within its fetch slots and deadline in two steps. Every read whose hash or
+height is known when the proof starts goes out at once in the first step:
 
 - evidence for each differing block, from every instance of either answering operator last.
-  For a fork the first evidence read uses the height. For other differences it uses a hash
-  named by a side's rows when available, and the height otherwise. Each evidence fetch reads
-  the header, then the receipts;
+  For a fork the evidence read uses the height. For other differences it uses a hash named by a
+  side's rows when available, and the height otherwise. Each fetch reads the receipts beside
+  the header, by the same hash or height, and proves them against the header once it is
+  verified; receipts read by height that belong to another block are read again by the
+  header's hash;
+- evidence by hash for every other block a side's rows name, so rows their own header disowns
+  are judged by the receipts of the block they name without a later fetch;
 - each side's own header by number at every height where the answers name different blocks or
   only one has rows, from the provider that answered it, since a provider can answer logs from
   one node and headers from another;
-- one third operator's header by number at each height where the sides name different blocks;
-- for rows their own header disowns, the receipts of the block they name, by hash, with the
-  other side's provider asked last;
-- when the sides name different blocks somewhere and at least one side is not disproven,
-  headers by number for every differing height from one instance of a known operator that
-  answered neither side, within the request's routing scope, so that with one side disproven a
-  third header can still refute the other; an instance that does not
-  return them all in time gives way to the next, which is asked for all of them again, and a
-  block one answer has no evidence of yet is fetched by hash.
+- where the sides name different blocks, headers by number for every differing height from one
+  instance of a known operator that answered neither side, within the request's routing scope.
+
+The second step reads only what depends on the first: an own header to confirm a side the
+evidence's block leaves out where the sides named the same block; another third instance's
+header where the first is the evidence's source or names the hash; when the sides name different
+blocks and at least one side is not disproven, the next instance's headers if the first did not
+return them all, so that with one side disproven a third header can still refute the other; and
+evidence by hash for a block only a third header names.
 
 Each answer keeps the tracked head snapshot of the instance that answered, recorded with its
 observation time when the attempt was sent, across failover and missing-block recovery. The proof
