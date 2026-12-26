@@ -9,13 +9,13 @@ defmodule Lasso.Test.LearningReviewScenarios do
   @now 1_700_000_000_000
   @policy %{settle: :first_accepted, max_sends: 3, hedge_after_us: :none}
 
-  def span(rows) do
+  def span(rows, constraint \\ :block_range) do
     initial = SpanBracket.init({"primary", :client_logs, :logs})
 
     Enum.reduce(rows, initial, fn {offset, kind, value}, state ->
       at = @now + offset
       evidence = build(at, kind, "eth_getLogs", :client_logs, {:logs_span, :number, 0})
-      evidence = %{evidence | shape_value: value, constraint_kind: :block_range}
+      evidence = %{evidence | shape_value: value, constraint_kind: constraint}
       SpanBracket.observe(state, evidence, at)
     end)
   end

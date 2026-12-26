@@ -27,6 +27,16 @@ defmodule Lasso.RPC.ProviderKnowledge.LearningReviewScenariosTest do
     assert_served(["primary"], Scenario.probe(:success, [:terminal], false))
   end
 
+  test "only refusals that claim the block range teach a span" do
+    rows = [{1, :success, 100}, {2, :failure, 500}, {3, :failure, 500}]
+
+    assert Scenario.span_hint(Scenario.span(rows, :block_range)) != []
+
+    for unclear <- [:result_volume, nil] do
+      assert Scenario.span_hint(Scenario.span(rows, unclear)) == []
+    end
+  end
+
   test "a single old span failure leaves the window during sustained shallow traffic" do
     state = Scenario.span([{1, :failure, 100} | shallow(2)])
     assert Enum.all?(state.bracket.observations, &match?({_, :success, 1, _, nil}, &1))
