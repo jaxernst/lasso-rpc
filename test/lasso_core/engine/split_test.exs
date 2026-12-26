@@ -145,21 +145,27 @@ defmodule LassoCore.Engine.SplitTest do
 
   test "a failing child cancels the others, and a late answer frees its bytes with no send" do
     {state, commands} =
-      run(%{@plan | parallel: 2}, [
+      run(%{@plan | parallel: 4}, [
         :start,
         {:header, 1, {:ok, "h"}, 1},
         {:piece, 2, failed("a", :final)},
-        {:piece, 3, ok("b")}
+        {:piece, 3, ok("b")},
+        {:piece, 4, failed("b", :retry)}
       ])
 
     assert commands == [
              [{:header, 1}],
-             [{:piece, 2, 3, {21, 30}, []}, {:piece, 3, 2, {11, 20}, []}],
-             [{:cancel, [3]}, {:finish, {:error, {:piece, 3}, totals(3, 2)}}],
-             [{:release, 3}]
+             [
+               {:piece, 2, 3, {21, 30}, []},
+               {:piece, 3, 2, {11, 20}, []},
+               {:piece, 4, 1, {1, 10}, []}
+             ],
+             [{:cancel, [3, 4]}, {:finish, {:error, {:piece, 3}, totals(4, 3)}}],
+             [{:release, 3}],
+             [{:release, 4}]
            ]
 
-    assert state.spent == 3
+    assert state.spent == 4
   end
 
   test "four at once keep at most four children in flight" do

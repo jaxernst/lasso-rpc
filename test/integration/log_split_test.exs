@@ -34,13 +34,42 @@ defmodule Lasso.Integration.LogSplitTest do
       end
     end
 
+    # With `alone`, a call that arrives while another is answered gets 429.
     defp logs(conn, request, opts) do
+      case opts[:alone] do
+        nil ->
+          answer(conn, request, opts)
+
+        calls ->
+          if :atomics.add_get(calls, 1, 1) > 1 do
+            :atomics.sub(calls, 1, 1)
+            rate_limited(conn)
+          else
+            try do
+              answer(conn, request, opts)
+            after
+              :atomics.sub(calls, 1, 1)
+            end
+          end
+      end
+    end
+
+    defp rate_limited(conn),
+      do: conn |> put_resp_header("retry-after", "30") |> send_resp(429, "Too Many Requests")
+
+    defp answer(conn, request, opts) do
       [%{"fromBlock" => from, "toBlock" => to}] = request["params"]
       {from, to} = {number(from), number(to)}
+      delay = opts[:delay].(from, to)
+      Process.sleep(delay)
+      if delay > 0, do: send(opts[:observer], {:answered, opts[:name], from})
 
       cond do
         opts[:fail].(from, to) == :rate ->
-          conn |> put_resp_header("retry-after", "30") |> send_resp(429, "Too Many Requests")
+          rate_limited(conn)
+
+        opts[:fail].(from, to) == :final ->
+          error(conn, request, -32_602, "invalid params")
 
         opts[:fail].(from, to) ->
           send_resp(conn, 503, "unavailable")
@@ -330,6 +359,43 @@ defmodule Lasso.Integration.LogSplitTest do
     assert calls() == []
   end
 
+  test "a piece that fails for good answers at once and cancels the pieces still running",
+       %{chain: chain} do
+    slow = fn from, _to -> if from == 12_001, do: 0, else: 1_000 end
+    final = fn from, _to -> if from == 12_001, do: :final, else: false end
+    start(chain, "on", [{"a", 1_000, fail: final, delay: slow}, {"b", 1_000, delay: slow}])
+
+    {elapsed_us, response} = :timer.tc(fn -> get_logs(chain, 10_001, 13_000) end)
+
+    assert response["error"]
+    refute response["result"]
+    assert elapsed_us < 1_000_000
+    Process.sleep(1_200)
+    assert length(for {_name, "eth_getLogs", _params} <- calls(), do: :send) == 3
+    refute_received {:answered, _name, _from}
+  end
+
+  test "one provider that refuses a second call at once serves the read whole or answers its rate error, then rests",
+       %{chain: chain} do
+    start(chain, "on", [{"a", 1_000, alone: true, delay: fn _from, _to -> 200 end}])
+
+    response = get_logs(chain, 10_001, 13_000)
+
+    case response do
+      %{"result" => rows} ->
+        assert length(rows) == 3_000
+
+      %{"error" => error} ->
+        assert error["code"] == -32_005
+        assert error["data"]["retry_after_ms"] > 0
+    end
+
+    assert length(for {_name, "eth_getLogs", _params} <- calls(), do: :send) <= 3 + 4
+
+    assert get_logs(chain, 10_001, 13_000)["error"]["code"] == -32_005
+    assert calls() == []
+  end
+
   test "a chain's piece cap decides which reads split", %{chain: chain} do
     start(chain, "on", [{"a", 1_000}, {"b", 1_000}], "off", %{split_logs_max_pieces: 4})
 
@@ -408,6 +474,8 @@ defmodule Lasso.Integration.LogSplitTest do
             too_many: opts[:too_many] || fn _from, _to -> false end,
             hashes: opts[:hashes] || (&canonical/1),
             on_header: opts[:on_header] || fn -> :ok end,
+            delay: opts[:delay] || fn _from, _to -> 0 end,
+            alone: if(opts[:alone], do: :atomics.new(1, [])),
             observer: self()
           ],
           ref: ref,
