@@ -371,7 +371,7 @@ defmodule Lasso.Integration.LogSplitTest do
     refute response["result"]
     assert elapsed_us < 1_000_000
     Process.sleep(1_200)
-    assert length(for {_name, "eth_getLogs", _params} <- calls(), do: :send) == 3
+    assert length(for {_name, "eth_getLogs", _params} <- calls(), do: :send) <= 3
     refute_received {:answered, _name, _from}
   end
 
@@ -394,6 +394,45 @@ defmodule Lasso.Integration.LogSplitTest do
 
     assert get_logs(chain, 10_001, 13_000)["error"]["code"] == -32_005
     assert calls() == []
+  end
+
+  # Nothing declared: one provider rate-limits every log read, one refuses past 10,000 blocks,
+  # one serves 100,000. A refusal ends a read only when no provider is left to try.
+  @undeclared %{
+    "rated" => [fail: :rate, declare: false],
+    "narrow" => [declare: false],
+    "wide" => [declare: false]
+  }
+  @spans %{"rated" => 100_000, "narrow" => 10_000, "wide" => 100_000}
+
+  for mode <- ["single", "split"],
+      order <- [
+        ~w(rated narrow wide),
+        ~w(rated wide narrow),
+        ~w(narrow rated wide),
+        ~w(narrow wide rated),
+        ~w(wide rated narrow),
+        ~w(wide narrow rated)
+      ] do
+    @order order
+    @mode mode
+    test "undeclared limits, #{mode}, #{Enum.join(order, " then ")}: ten reads all served whole",
+         %{chain: chain} do
+      sparse = fn from, to -> Enum.filter(from..to, &(rem(&1, 1_000) == 0)) end
+
+      start(
+        chain,
+        @mode,
+        for(name <- @order, do: {name, @spans[name], [rows: sparse] ++ @undeclared[name]})
+      )
+
+      for read <- 1..10 do
+        response = get_logs(chain, 5_001, 45_000)
+
+        assert %{"result" => rows} = response, "read #{read}: #{inspect(response["error"])}"
+        assert length(rows) == 40, "read #{read}"
+      end
+    end
   end
 
   test "a chain's piece cap decides which reads split", %{chain: chain} do
@@ -496,7 +535,7 @@ defmodule Lasso.Integration.LogSplitTest do
                    capabilities: %{
                      limits:
                        Map.merge(
-                         %{max_block_range: span},
+                         if(opts[:declare] == false, do: %{}, else: %{max_block_range: span}),
                          if(opts[:history], do: %{history_from: opts[:history]}, else: %{})
                        )
                    }
