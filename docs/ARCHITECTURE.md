@@ -570,7 +570,9 @@ ends frees its place. No other request enters the window. Before its first piece
 takes its pieces from the request budgets of the providers that take its span, at most half of
 what each holds now, with one atomic step per budget
 (`Lasso.Core.Transport.UpstreamAdmission.take_budget/2`); its pieces spend those sends through
-`PreparedRequest.budget_share`, and what they never spend goes back when the read ends.
+`PreparedRequest.budget_share`, and what they never spend goes back when the read ends. The
+window holds each read's charge and monitors the read's process, so the sends go back however
+the read ends, a killed process included.
 A closed gate comes back as
 `{:result, id, {:predispatch, binding, reason, retry_after_ms}}`, and the Engine returns the
 send it reserved. A route or quota refusal moves to the next candidate without spending an

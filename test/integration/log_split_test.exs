@@ -804,7 +804,8 @@ defmodule Lasso.Integration.LogSplitTest do
     assert length(for {_name, "eth_getLogs", _params} <- calls(), do: :piece) == 8
   end
 
-  test "a read cancelled after its charge gives back the sends it never made", %{chain: chain} do
+  test "a read whose own process is killed after its charge gives back the sends it never made",
+       %{chain: chain} do
     slow_first = fn from, _to -> if from < 30_000, do: 1_000, else: 0 end
 
     start(chain, "split", [
@@ -812,19 +813,20 @@ defmodule Lasso.Integration.LogSplitTest do
       {"c", 1_000, history: %{block: 45_000}}
     ])
 
-    caller = spawn(fn -> Process.sleep(:infinity) end)
     filter = %{"fromBlock" => Upstream.hex(10_001), "toBlock" => Upstream.hex(22_000)}
     opts = %RequestOptions{timeout_ms: 5_000, strategy: :priority, ingress_transport: :ws}
 
-    spawn(fn ->
-      Process.sleep(200)
-      Process.exit(caller, :kill)
-    end)
+    test = self()
 
-    scope = ExecutionScope.monitored(self(), caller)
+    root =
+      spawn(fn ->
+        scope = ExecutionScope.monitored(self(), test)
+        RequestPipeline.execute_owned(scope, chain, "eth_getLogs", [filter], opts)
+      end)
 
-    assert {:error, %JError{category: :cancelled}, _ctx} =
-             RequestPipeline.execute_owned(scope, chain, "eth_getLogs", [filter], opts)
+    Process.sleep(200)
+    Process.exit(root, :kill)
+    Process.sleep(100)
 
     assert length(get_logs(chain, 30_001, 40_000)["result"]) == 10_000
   end

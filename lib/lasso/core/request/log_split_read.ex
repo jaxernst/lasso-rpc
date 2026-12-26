@@ -27,7 +27,16 @@ defmodule Lasso.RPC.LogSplitRead do
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.JSONRPC.Quantity
   alias Lasso.Providers.InstanceState
-  alias Lasso.RPC.{ChainState, ProviderKnowledge, RequestContext, Response, TransportRegistry}
+
+  alias Lasso.RPC.{
+    ChainState,
+    ProviderKnowledge,
+    RequestContext,
+    Response,
+    SplitWindow,
+    TransportRegistry
+  }
+
   alias Lasso.RPC.Response.Capacity
   alias Lasso.RPC.Selection.SiblingLast
   alias LassoCore.{Budget, LogSplit}
@@ -247,14 +256,6 @@ defmodule Lasso.RPC.LogSplitRead do
     end)
   end
 
-  # The sends taken that the pieces did not spend go back to their budgets.
-  defp settle_credit(taken, credit) do
-    Enum.each(taken, fn {bucket, _sends} ->
-      left = :atomics.exchange(Map.fetch!(credit, bucket.identity), 1, 0)
-      UpstreamAdmission.return_budget(bucket, max(left, 0))
-    end)
-  end
-
   # Every provider holding the range rests, or their budgets' halves cannot cover it, so a
   # smaller range cannot help: the answer is the rate error with the time the read could go.
   defp busy(retry_at_ms, reason \\ :resting) do
@@ -315,10 +316,12 @@ defmodule Lasso.RPC.LogSplitRead do
       credit: credit(taken)
     }
 
+    charge = SplitWindow.charge(taken, run.credit)
+
     try do
       carry_out(commands, state, run)
     after
-      settle_credit(taken, run.credit)
+      SplitWindow.settle(charge, taken, run.credit)
     end
   end
 

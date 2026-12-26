@@ -9,13 +9,21 @@ defmodule Lasso.RPC.SplitWindow do
   piece whose process ends frees its place or its turn. A waiting piece monitors the window in
   turn: when the window is gone, every caller goes on without a place (`{:ok, nil}`), so the
   limit lapses until it restarts but no read is lost.
+
+  The window also holds the sends each read took from request budgets when it planned. It
+  monitors the read's process, so the sends its pieces never spent go back to their budgets
+  when the read settles or its process ends, however it ends.
   """
 
   use GenServer
 
+  alias Lasso.Core.Transport.UpstreamAdmission
+
   @places 4
 
   @type key :: {term(), String.t()}
+  @type taken :: [{UpstreamAdmission.budget(), pos_integer()}]
+  @type credit :: %{String.t() => :atomics.atomics_ref()}
 
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ []),
@@ -57,6 +65,36 @@ defmodule Lasso.RPC.SplitWindow do
   def leave(place, window \\ __MODULE__)
   def leave(nil, _window), do: :ok
   def leave(place, window), do: GenServer.cast(window, {:leave, place})
+
+  @doc """
+  Holds the sends the calling read took and the credit its pieces spend them from, until
+  `settle/4` or the read's process ends. Returns the charge to settle, or nil.
+  """
+  @spec charge(taken(), credit() | nil, GenServer.server()) :: reference() | nil
+  def charge(taken, credit, window \\ __MODULE__)
+  def charge([], _credit, _window), do: nil
+
+  def charge(taken, credit, window) do
+    case call(window, {:charge, self(), taken, credit}) do
+      :gone -> nil
+      charge -> charge
+    end
+  end
+
+  @doc """
+  Gives back the sends of a read's charge its pieces never spent. A charge the window no longer
+  holds, after a restart, is settled here instead.
+  """
+  @spec settle(reference() | nil, taken(), credit() | nil, GenServer.server()) :: :ok
+  def settle(charge, taken, credit, window \\ __MODULE__)
+  def settle(_charge, [], _credit, _window), do: :ok
+
+  def settle(charge, taken, credit, window) do
+    case charge && call(window, {:settle, charge}) do
+      :ok -> :ok
+      _unheld -> give_back(taken, credit)
+    end
+  end
 
   @doc "How many places are taken and how many pieces wait, per key."
   @spec stats(GenServer.server()) :: %{key() => {non_neg_integer(), non_neg_integer()}}
@@ -103,7 +141,7 @@ defmodule Lasso.RPC.SplitWindow do
   end
 
   @impl true
-  def init(:ok), do: {:ok, %{keys: %{}, places: %{}}}
+  def init(:ok), do: {:ok, %{keys: %{}, places: %{}, charges: %{}}}
 
   @impl true
   def handle_call({:enter, key, place, pid}, _from, state) do
@@ -133,6 +171,23 @@ defmodule Lasso.RPC.SplitWindow do
     end
   end
 
+  def handle_call({:charge, pid, taken, credit}, _from, state) do
+    charge = Process.monitor(pid)
+    {:reply, charge, put_in(state.charges[charge], {taken, credit})}
+  end
+
+  def handle_call({:settle, charge}, _from, state) do
+    case Map.pop(state.charges, charge) do
+      {nil, _charges} ->
+        {:reply, :unheld, state}
+
+      {{taken, credit}, charges} ->
+        Process.demonitor(charge, [:flush])
+        give_back(taken, credit)
+        {:reply, :ok, %{state | charges: charges}}
+    end
+  end
+
   def handle_call(:stats, _from, state) do
     {:reply, Map.new(state.keys, fn {key, k} -> {key, {k.held, :queue.len(k.queue)}} end), state}
   end
@@ -141,11 +196,26 @@ defmodule Lasso.RPC.SplitWindow do
   def handle_cast({:leave, place}, state), do: {:noreply, forget(state, place)}
 
   @impl true
+  def handle_info({:DOWN, monitor, :process, _pid, _reason}, state)
+      when is_map_key(state.charges, monitor) do
+    {{taken, credit}, charges} = Map.pop!(state.charges, monitor)
+    give_back(taken, credit)
+    {:noreply, %{state | charges: charges}}
+  end
+
   def handle_info({:DOWN, monitor, :process, _pid, _reason}, state) do
     case Enum.find(state.places, fn {_place, entry} -> entry.monitor == monitor end) do
       {place, _entry} -> {:noreply, forget(state, place)}
       nil -> {:noreply, state}
     end
+  end
+
+  # Each counter is emptied in one step, so sends are given back once whoever settles.
+  defp give_back(taken, credit) do
+    Enum.each(taken, fn {bucket, _sends} ->
+      left = :atomics.exchange(Map.fetch!(credit, bucket.identity), 1, 0)
+      UpstreamAdmission.return_budget(bucket, max(left, 0))
+    end)
   end
 
   # A held place passes to the oldest waiter on its key; a waiter leaves the queue.

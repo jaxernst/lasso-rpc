@@ -417,8 +417,8 @@ widest range half of the full budgets cover. With the default burst (the rate
 rounded up) and one budgeted provider, that is 5 pieces at 10 requests a second,
 12 at 25 and 25 at 50; at 100 the read's piece cap of 32 decides first. A piece sent beyond what its read took is
 admitted only while half the burst stays. Sends taken and never made go back
-when the read ends; if the request's process is killed outright they are not
-given back, and the budget refills them at its own rate.
+when the read ends, also when its process is killed, as an HTTP client's
+disconnect does.
 
 Provider details show this node's rate/burst and admitted/refused totals per
 upstream. Counts reset with a fresh bucket.
