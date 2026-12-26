@@ -20,8 +20,8 @@ defmodule Lasso.RPC.RequestRunner do
   }
 
   alias Lasso.RPC.RequestPipeline, as: Shell
-  alias Lasso.RPC.Selection.SiblingLast
   alias Lasso.RPC.Response.Capacity
+  alias Lasso.RPC.Selection.SiblingLast
   alias LassoCore.{Budget, Classify, Ending, Engine, Request}
 
   # Log evidence verdicts that hold an answer while the request's other candidates are tried. A
