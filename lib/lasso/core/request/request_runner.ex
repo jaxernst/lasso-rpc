@@ -90,7 +90,9 @@ defmodule Lasso.RPC.RequestRunner do
       recovery_evidence: nil,
       evidence: nil,
       held_logs: nil,
-      bypass?: false
+      bypass?: false,
+      wait_at: nil,
+      waiting?: false
     }
 
     result = step(state, {:start, if(range, do: %{log_range: range}, else: %{}), [], %{}})
@@ -259,10 +261,26 @@ defmodule Lasso.RPC.RequestRunner do
       {nil, {:capture_closed, reason}, ctx, _held} ->
         refuse(%{state | walk: %{walk | ctx: ctx}}, id, binding, {:request, reason})
 
+      {nil, rest, ctx, held} when state.wait_at != nil and not state.waiting? ->
+        channel = state.wait_at
+        walk = %{walk | ctx: ctx, channel: channel, source: rest, rest: rest}
+        walk = %{walk | passed_over: List.delete(held, channel)}
+        wait(%{state | walk: walk, waiting?: true}, id, binding)
+
       {nil, rest, ctx, held} ->
         state = %{state | walk: %{walk | ctx: ctx, source: rest, passed_over: held}}
         retry = if held == [], do: nil, else: :passed_over
         refuse(state, id, binding, :no_candidate, retry)
+    end
+  end
+
+  # A split read's piece that found no free place anywhere its walk could go waits for one at
+  # the first provider it was routed to.
+  defp wait(%{walk: walk} = state, id, binding) do
+    case Shell.caller_and_deadline(walk.ctx, walk.guard) do
+      :caller_abandoned -> refuse(state, id, binding, {:request, :caller_abandoned})
+      :deadline_exhausted -> refuse(state, id, binding, {:request, :deadline_exhausted})
+      :ok -> gate(state, id, binding)
     end
   end
 
@@ -306,10 +324,16 @@ defmodule Lasso.RPC.RequestRunner do
          {:ok, budget, timeout} <-
            Budget.reserve_dispatch(ctx.request.budget, instance, transport, now, fallback),
          {:ok, lease} <- Shell.dispatch_capacity(state.capacity_adapter, walk),
-         {:ok, hold} <- place(walk, lease) do
+         {:ok, hold} <- place(state, lease) do
+      if state.wait_at != nil and not state.waiting?, do: count_send(ctx.opts, 3)
       state = request(state, %{ctx.request | budget: budget})
       activate(state, id, binding, Budget.attempt_deadline_us(budget, now, timeout), hold)
     else
+      :full ->
+        walk = Shell.effect(:abandon_receipt, walk)
+        state = %{state | walk: walk, wait_at: state.wait_at || walk.channel}
+        refuse(state, id, binding, {:route, :pass_over})
+
       {:error, :chain_identity_rejected = reason} ->
         walk = Shell.effect(:log_identity_rejection, Shell.effect(:abandon_receipt, walk))
         refuse(skipped(%{state | walk: walk}, reason), id, binding, {:route, :walk_on})
@@ -331,24 +355,41 @@ defmodule Lasso.RPC.RequestRunner do
     end
   end
 
-  # A piece of a split read sends only from one of its provider's shared places, waiting for
-  # one until just before its deadline. Running out while waiting ends the piece as a local
-  # time-out that sent nothing.
-  defp place(%{ctx: %{method: "eth_getLogs", opts: %{split_count: count}} = ctx} = walk, lease)
+  # A piece of a split read sends only from one of its provider's shared places. A piece that
+  # finds them all taken passes over to the next candidate its walk offers, so it moves only to
+  # a provider its failover could reach and leaves nothing against the first. When the walk has
+  # no candidate left the piece goes back to the first provider and waits there for a place
+  # until just before its deadline. The newest piece, pinned to the provider of its headers,
+  # always waits. Running out while waiting ends the piece as a local time-out that sent
+  # nothing.
+  defp place(
+         %{walk: %{ctx: %{method: "eth_getLogs", opts: %{split_count: count}}}} = state,
+         lease
+       )
        when count != nil do
-    until_us = RequestContext.deadline_us(ctx) - Budget.minimum_attempt_ms() * 1_000
+    %{walk: %{ctx: ctx, channel: channel}} = state
+    key = {ctx.chain_id, channel.instance_id}
 
-    case SplitWindow.enter({ctx.chain_id, walk.channel.instance_id}, until_us) do
+    entered =
+      if state.waiting? or state.bypass? or ctx.opts.provider_override != nil,
+        do:
+          SplitWindow.enter(
+            key,
+            RequestContext.deadline_us(ctx) - Budget.minimum_attempt_ms() * 1_000
+          ),
+        else: SplitWindow.try_enter(key)
+
+    case entered do
       {:ok, place} ->
         {:ok, {lease, place}}
 
-      :timeout ->
+      failed ->
         ProviderCapacity.release(lease)
-        {:error, :deadline_exhausted}
+        if failed == :full, do: :full, else: {:error, :deadline_exhausted}
     end
   end
 
-  defp place(_walk, lease), do: {:ok, {lease, nil}}
+  defp place(_state, lease), do: {:ok, {lease, nil}}
 
   defp let_go({lease, place}) do
     ProviderCapacity.release(lease)

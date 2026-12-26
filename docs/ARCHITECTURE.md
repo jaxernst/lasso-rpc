@@ -556,9 +556,12 @@ admission and the circuit breaker (`RequestPipeline.admit/2`), and the send rese
 (`LassoCore.Budget.reserve_dispatch/5`). A piece of a split `eth_getLogs` read then takes one
 of its provider's four shared places on that chain (`Lasso.RPC.SplitWindow`), first come, first
 served across every split read, and holds it until its send returns. A piece that finds them
-taken waits until just before its own deadline; running out ends it as a local deadline that
-sent nothing, which names no upstream failure, and the read's root starts the piece again
-without that provider. The window monitors each holder and waiter, so a piece whose process
+taken passes over to the next candidate of its own walk, so it reaches only a provider its
+failover could reach, through the same gates, and nothing is recorded against the first. When
+the walk has no candidate left, the piece goes back to the first provider and waits there until
+just before its own deadline; a piece pinned to the provider of its headers always waits.
+Running out ends it as a local deadline that sent nothing, which names no upstream failure, and
+the read's root starts the piece again without that provider. The window monitors each holder and waiter, so a piece whose process
 ends frees its place. No other request enters the window. Before its first piece, a split read
 takes its pieces from the request budgets of the providers that take its span, at most half of
 what each has left, with one atomic step per budget
@@ -1192,7 +1195,8 @@ as system requests: they reach no Outcome hook and no dashboard counter, and `/m
 them with `origin="system"`, while the client's request counts once with `origin="client"` and
 no provider. The client request's own execution fact claims no dispatch, so summing request
 facts across origins counts each send once. Each read emits `[:lasso, :rpc, :log_split]` with
-`pieces`, `sends`, `peer_sends` and `most_in_flight`, and its chain and `outcome` (`:served`,
+`pieces`, `sends`, `peer_sends`, `moved` (sends that went to another provider because every place
+at the first was taken) and `most_in_flight`, and its chain and `outcome` (`:served`,
 `:error` or `:busy`).
 
 ### Transport Implementations

@@ -315,7 +315,7 @@ defmodule Lasso.RPC.LogSplitRead do
       header_error: nil,
       order: [],
       sent: sent,
-      count: :counters.new(2, [:atomics]),
+      count: :counters.new(3, [:atomics]),
       credit: credit(taken)
     }
 
@@ -339,6 +339,7 @@ defmodule Lasso.RPC.LogSplitRead do
       pieces: totals.pieces,
       sends: sends + :counters.get(count, 1),
       peer_sends: peer_sends + :counters.get(count, 2),
+      moved: :counters.get(count, 3),
       most_in_flight: totals.most_in_flight
     }
 
@@ -438,12 +439,13 @@ defmodule Lasso.RPC.LogSplitRead do
     {%{monitor: monitor, count: count}, children} = Map.pop!(run.children, tag)
     :counters.add(run.count, 1, :counters.get(count, 1))
     :counters.add(run.count, 2, :counters.get(count, 2))
+    :counters.add(run.count, 3, :counters.get(count, 3))
     %{run | children: children, monitors: Map.delete(run.monitors, monitor)}
   end
 
   defp carry({:header, ref, until_us, pin}, %{read: read, requester: requester} = run) do
     params = [Quantity.encode(read.to), false]
-    count = :counters.new(2, [:atomics])
+    count = :counters.new(3, [:atomics])
     opts = %{child_opts(run.ctx, until_us, [], count) | provider_override: pin}
     work = fn -> header(ref, requester.("eth_getBlockByNumber", params, opts)) end
     {[], start(run, ref, :header, count, work)}
@@ -458,12 +460,14 @@ defmodule Lasso.RPC.LogSplitRead do
         "toBlock" => Quantity.encode(to)
       })
 
-    count = :counters.new(2, [:atomics])
+    count = :counters.new(3, [:atomics])
+
     opts = %{
       child_opts(run.ctx, until_us, excluded, count)
       | provider_override: pin,
         split_credit: run.credit
     }
+
     work = fn -> piece(ref, {from, to}, requester.("eth_getLogs", [filter], opts)) end
     {[], start(run, ref, :piece, count, work)}
   end

@@ -37,6 +37,17 @@ defmodule Lasso.RPC.SplitWindow do
     end
   end
 
+  @doc "Takes a free place on `key` for the calling process without waiting, or answers `:full`."
+  @spec try_enter(key(), GenServer.server()) :: {:ok, reference()} | :full
+  def try_enter(key, window \\ __MODULE__) do
+    place = make_ref()
+
+    case GenServer.call(window, {:try, key, place, self()}) do
+      :entered -> {:ok, place}
+      :full -> :full
+    end
+  end
+
   @doc "Gives a place back; the oldest waiter on its key takes it."
   @spec leave(reference(), GenServer.server()) :: :ok
   def leave(place, window \\ __MODULE__), do: GenServer.cast(window, {:leave, place})
@@ -80,6 +91,13 @@ defmodule Lasso.RPC.SplitWindow do
       {:reply, :entered, put_key(state, key, held + 1, queue)}
     else
       {:reply, :queued, put_key(state, key, held, :queue.in(place, queue))}
+    end
+  end
+
+  def handle_call({:try, key, place, pid}, from, state) do
+    case Map.get(state.keys, key, %{held: 0}) do
+      %{held: held} when held < @places -> handle_call({:enter, key, place, pid}, from, state)
+      _full -> {:reply, :full, state}
     end
   end
 

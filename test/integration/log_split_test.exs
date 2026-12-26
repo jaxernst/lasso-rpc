@@ -652,31 +652,62 @@ defmodule Lasso.Integration.LogSplitTest do
     assert_receive {:done, 10_001, 10_000}, 5_000
   end
 
-  test "pieces that wait out their time for a provider's places go to another provider, and no failure counts against it",
+  test "with every place free a read's pieces stay on its first provider", %{chain: chain} do
+    watch_totals(chain)
+    start(chain, "split", [{"a", 1_000, delay: fn _from, _to -> 100 end}, {"b", 1_000}])
+
+    assert length(get_logs(chain, 10_001, 14_000)["result"]) == 4_000
+    assert pieces_sent() |> Map.values() |> List.flatten() |> Enum.uniq() == ["a"]
+    assert_received {:log_split, %{moved: 0}, %{outcome: :served}}
+  end
+
+  test "five reads at once are served by two providers at 300 ms, never more than four in flight on either",
        %{chain: chain} do
-    handler = {__MODULE__, :breaker, chain}
+    watch_breaker_failures(chain)
+    watch_totals(chain)
+    slow = fn _from, _to -> 300 end
+    start(chain, "split", [{"a", 1_000, delay: slow}, {"b", 1_000, delay: slow}])
 
-    :telemetry.attach(
-      handler,
-      [:lasso, :circuit_breaker, :failure],
-      fn _event, _measurements, meta, pid -> send(pid, {:breaker_failure, meta}) end,
-      self()
-    )
+    responses =
+      for(n <- 1..5, do: n * 8_000 - 7_999)
+      |> Enum.map(fn from -> Task.async(fn -> get_logs(chain, from, from + 7_999) end) end)
+      |> Task.await_many(15_000)
 
-    on_exit(fn -> :telemetry.detach(handler) end)
-    slow_first = fn from, _to -> if from < 20_000, do: 2_000, else: 0 end
-    start(chain, "split", [{"a", 1_000, delay: slow_first}, {"b", 1_000}])
-
-    first = Task.async(fn -> get_logs(chain, 10_001, 14_000) end)
-    Process.sleep(100)
-    second = get_logs(chain, 20_001, 36_000)
-
-    assert length(second["result"]) == 16_000
-    first = Task.await(first, 10_000)
-    assert length(first["result"]) == 4_000
+    for response <- responses, do: assert(length(response["result"]) == 8_000)
     assert most_in_flight("a") == 4
-    assert Enum.any?(Map.values(pieces_sent()), &("b" in &1))
+    assert most_in_flight("b") == 4
+    moved = for _read <- 1..5, do: receive_moved()
+    assert Enum.sum(moved) > 0
     refute_received {:breaker_failure, _meta}
+    _earlier = calls()
+
+    assert length(get_logs(chain, 45_001, 48_000)["result"]) == 3_000
+    assert Enum.uniq(List.flatten(Map.values(pieces_sent()))) == ["a"]
+  end
+
+  for {label, b} <- [
+        {"can't take the piece's width", {"b", 100}},
+        {"holds no history for the range", {"b", 1_000, history: %{block: 30_000}}}
+      ] do
+    test "a free provider that #{label} never takes a piece: the pieces wait for the first",
+         %{chain: chain} do
+      watch_totals(chain)
+
+      start(chain, "split", [
+        {"a", 1_000, delay: fn _from, _to -> 100 end},
+        unquote(Macro.escape(b))
+      ])
+
+      responses =
+        [1, 8_001]
+        |> Enum.map(fn from -> Task.async(fn -> get_logs(chain, from, from + 7_999) end) end)
+        |> Task.await_many(15_000)
+
+      for response <- responses, do: assert(length(response["result"]) == 8_000)
+      assert most_in_flight("a") == 4
+      assert pieces_sent() |> Map.values() |> List.flatten() |> Enum.uniq() == ["a"]
+      assert [0, 0] == [receive_moved(), receive_moved()]
+    end
   end
 
   test "two reads planning at once share half of a provider's budget: the second gets the rate error naming the refill",
@@ -1270,6 +1301,24 @@ defmodule Lasso.Integration.LogSplitTest do
       [:lasso, :rpc, :log_split],
       fn _event, totals, meta, _config -> send(test, {:log_split, totals, meta}) end,
       nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+  end
+
+  defp receive_moved do
+    assert_receive {:log_split, %{moved: moved}, %{outcome: :served}}, 1_000
+    moved
+  end
+
+  defp watch_breaker_failures(chain) do
+    handler = {__MODULE__, :breaker, chain}
+
+    :telemetry.attach(
+      handler,
+      [:lasso, :circuit_breaker, :failure],
+      fn _event, _measurements, meta, pid -> send(pid, {:breaker_failure, meta}) end,
+      self()
     )
 
     on_exit(fn -> :telemetry.detach(handler) end)
