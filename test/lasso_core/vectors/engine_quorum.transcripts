@@ -50,8 +50,8 @@
   {20,{result,2,{ok,b,#{log_check => {matched,[{100,<<"0xaa">>,1700000100,1,<<"d1">>},{150,<<"0xbb">>,1700000150,2,<<"d9">>}]}, operator => <<"op-b">>}}},[{dispatch,3,evidence,none,{log_proof,[{150,content}]},300020},{timer,300020}]},
   {300000,{result,3,{log_proof,#{lane => [unproven], peer => [unproven], facts => #{cut => true}}}},[{finish,#{v => 1, ending => log_disputed, reply => {local,log_disputed}, sends => 2, log_quorum => {disputed,proof_late}}}]}]}.
 %% With extend_us, a cut proof whose disagreement would end in the error is read once more, until
-%% extend_us after the first proof began; an answer it lets be served is served at once, and a
-%% second cut proof ends late.
+%% extend_us after the first proof began; an answer it lets be served is served at once, marked
+%% late, and a second cut proof ends late.
 {quorum_cut_proof_is_read_again_when_it_would_end_in_the_error, #{max_sends => 2, hedge_after_us => none, settle => {log_quorum, #{wait_us => 200000, proof_us => 300000, prove_max => 8, on_dispute => error, observe => false, extend_us => 900000}}}, 1000000,
  [{0,{start,#{log_range => {100,199}},#{},#{}},[{dispatch,1,primary,next,request,1000000},{dispatch,2,quorum,peer,request,1000000}]},
   {10,{result,1,{ok,a,#{log_check => {matched,[{100,<<"0xaa">>,1700000100,1,<<"d1">>},{150,<<"0xbb">>,1700000150,2,<<"d2">>}]}, operator => <<"op-a">>}}},[{timer,200010}]},
@@ -63,7 +63,7 @@
  [{0,{start,#{log_range => {100,199}},#{},#{}},[{dispatch,1,primary,next,request,1000000},{dispatch,2,quorum,peer,request,1000000}]},
   {10,{result,1,{ok,a,#{log_check => {matched,[{100,<<"0xaa">>,1700000100,1,<<"d1">>},{150,<<"0xbb">>,1700000150,2,<<"d2">>}]}, operator => <<"op-a">>}}},[{timer,200010}]},
   {20,{result,2,{ok,b,#{log_check => {matched,[{100,<<"0xaa">>,1700000100,1,<<"d1">>},{150,<<"0xbb">>,1700000150,2,<<"d9">>}]}, operator => <<"op-b">>}}},[{dispatch,3,evidence,none,{log_proof,[{150,content}]},300020},{timer,300020}]},
-  {300000,{result,3,{log_proof,#{lane => [matched], peer => [contradicted], facts => #{cut => true}}}},[{finish,#{v => 1, ending => winner, reply => {attempt,1}, sends => 2, log_quorum => other_disproven}}]}]}.
+  {300000,{result,3,{log_proof,#{lane => [matched], peer => [contradicted], facts => #{cut => true}}}},[{finish,#{v => 1, ending => winner, reply => {attempt,1}, sends => 2, log_quorum => {other_disproven,nil,proof_late}}}]}]}.
 {quorum_cut_proof_is_read_again_once, #{max_sends => 2, hedge_after_us => none, settle => {log_quorum, #{wait_us => 200000, proof_us => 300000, prove_max => 8, on_dispute => error, observe => false, extend_us => 900000}}}, 1000000,
  [{0,{start,#{log_range => {100,199}},#{},#{}},[{dispatch,1,primary,next,request,1000000},{dispatch,2,quorum,peer,request,1000000}]},
   {10,{result,1,{ok,a,#{log_check => {matched,[{100,<<"0xaa">>,1700000100,1,<<"d1">>},{150,<<"0xbb">>,1700000150,2,<<"d2">>}]}, operator => <<"op-a">>}}},[{timer,200010}]},

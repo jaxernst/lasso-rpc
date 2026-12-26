@@ -559,20 +559,7 @@ defmodule Lasso.RPC.LogEvidence do
         for ref <- Map.keys(reads), do: Process.demonitor(ref, [:flush])
       end
 
-    reused = for {_side, n, _hash} = key <- confirm, early?(early, thirds[key], n), do: key
-
-    early = await_early(early, for({_side, n, _hash} <- reused, do: n), until_us)
-
-    read =
-      Enum.reduce(reused, read, fn {side, n, hash}, read ->
-        case early_read(early, n) do
-          {:ok, result} ->
-            Map.put(read, {side, n, :third}, own_outcome(result, {:number, n}, hash))
-
-          :none ->
-            read
-        end
-      end)
+    {read, early} = reuse_early(early, confirm, thirds, read, until_us)
 
     outcomes =
       Enum.reduce(confirm, read, fn {side, n, hash}, outcomes ->
@@ -649,6 +636,25 @@ defmodule Lasso.RPC.LogEvidence do
 
     {confirmed, %{missing: missing, reached: reached, forked: forked, contested: contested},
      early}
+  end
+
+  # Third headers already read beside the evidence stand in for the confirmation reads they match.
+  defp reuse_early(early, confirm, thirds, read, until_us) do
+    reused = for {_side, n, _hash} = key <- confirm, early?(early, thirds[key], n), do: key
+    early = await_early(early, for({_side, n, _hash} <- reused, do: n), until_us)
+
+    read =
+      Enum.reduce(reused, read, fn {side, n, hash}, read ->
+        case early_read(early, n) do
+          {:ok, result} ->
+            Map.put(read, {side, n, :third}, own_outcome(result, {:number, n}, hash))
+
+          :none ->
+            read
+        end
+      end)
+
+    {read, early}
   end
 
   # A provider can answer logs from one node and headers by number from another, so its own

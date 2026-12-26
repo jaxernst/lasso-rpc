@@ -836,7 +836,8 @@ would, and where the walk alone skips its last candidate on a declared limit and
 terminal error from the primary walk ends the request immediately. A terminal error from the
 peer enters error selection, so a held range error wins over invalid params from the peer.
 
-The proof reads, within its fetch slots and deadline and all at once per height:
+The proof reads the following within its fetch slots and deadline. Each step reads all its
+heights at once, and the steps run one after another unless noted:
 
 - evidence for each differing block, from every instance of either answering operator last.
   For a fork the first evidence read uses the height. For other differences it uses a hash
@@ -864,7 +865,10 @@ observation time when the attempt was sent, across failover and missing-block re
 makes up to two own-header reads per checked height, one per answering side; third-operator
 reads and retries can add calls. A proof that ends at its deadline with reads still out reports a
 disagreement it leaves unsettled as `proof_late`, as it does when its result comes after the
-deadline. Lasso infers an operator key from the known vendor
+deadline. With `:log_quorum_proof_extend_ms` set above the 500 ms proof budget, a proof cut at
+its deadline whose outcome would be the dispute error is read again once, until proof start plus
+that time or 50 ms before the caller's deadline, whichever comes first; the setting is unset by
+default. Lasso infers an operator key from the known vendor
 or endpoint host ([Operator keys](LOG_VERIFICATION.md#operator-keys)); a third witness needs a
 key distinct from both answering keys, and evidence from an instance of either answering
 operator, or of an unknown one, never counts as a third operator's.

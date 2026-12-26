@@ -705,6 +705,7 @@ defmodule Lasso.RPC.LogQuorum do
   defp status({:settled, reason}), do: {:settled, reason, nil}
   defp status(:other_disproven), do: {:other_disproven, nil, nil}
   defp status({:other_disproven, from}), do: {:other_disproven, nil, from}
+  defp status({:other_disproven, from, reason}), do: {:other_disproven, reason, from}
   defp status({:unavailable, {:behind, from}}), do: {:not_compared, :behind, from}
   defp status({:unavailable, {:peer_refused, reason}}), do: {:not_compared, flat(reason), nil}
   defp status({:unavailable, reason}), do: {:not_compared, flat(reason), nil}

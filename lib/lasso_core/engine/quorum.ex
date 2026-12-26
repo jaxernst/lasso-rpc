@@ -39,7 +39,8 @@ defmodule LassoCore.Engine.Quorum do
 
   Verdicts: `:agreed`; `:settled` when every difference is `:unread` and the proof matched both
   sides on all of them; `:other_disproven`, or `{:other_disproven, from}` when the shorter
-  side's tail from `from` went uncompared, when the proof contradicted only the other side;
+  side's tail from `from` went uncompared, when the proof contradicted only the other side, and
+  `{:other_disproven, from | nil, :proof_late}` when that proof was cut at its deadline;
   `{:disputed, :both_disproven | :unsettled | :proof_late | :third_named_other | :header_gap}`;
   `{:unavailable, reason}`; and `:none` when there is no answer to settle.
 
@@ -466,7 +467,7 @@ defmodule LassoCore.Engine.Quorum do
       {false, true, lag} ->
         if refuted?(quorum, :a),
           do: unsettled(quorum, :third_named_other),
-          else: own(quorum, :winner, disproven(lag))
+          else: own(quorum, :winner, disproven(quorum, lag))
 
       {true, false, {:b, _from}} ->
         refuse(quorum, undecided_reason(quorum))
@@ -474,7 +475,7 @@ defmodule LassoCore.Engine.Quorum do
       {true, false, lag} ->
         if refuted?(quorum, :b),
           do: refuse(quorum, :third_named_other),
-          else: reply(quorum, {:attempt, peer_id}, :winner, :winner, disproven(lag))
+          else: reply(quorum, {:attempt, peer_id}, :winner, :winner, disproven(quorum, lag))
 
       {false, false, {short, from}} ->
         lag(quorum, short, from, if(short == :a, do: peer, else: lane), chosen)
@@ -484,8 +485,16 @@ defmodule LassoCore.Engine.Quorum do
     end
   end
 
-  defp disproven({_short, from}), do: {:other_disproven, from}
-  defp disproven(:none), do: :other_disproven
+  # A proof cut at its deadline may have left out the third header that refutes the side left,
+  # so the answer says the proof was late.
+  defp disproven(%{proof: {:done, _, _, _, %{cut: true}}}, lag),
+    do: {:other_disproven, from(lag), :proof_late}
+
+  defp disproven(_quorum, {_short, from}), do: {:other_disproven, from}
+  defp disproven(_quorum, :none), do: :other_disproven
+
+  defp from({_short, from}), do: from
+  defp from(:none), do: nil
 
   defp refuted?(%{proof: {:done, _, _, _, sides}}, side) do
     %{refuted: refuted} = Map.fetch!(sides, side)

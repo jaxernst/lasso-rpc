@@ -477,6 +477,27 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert_released(context)
     end
 
+    test "mark the lane left late when the third instance's headers come after the proof",
+         %{chain: chain, canonical: canonical, side: side} = context do
+      below = at(canonical, block_number() - 1)
+      other = moved(canonical, %{"extraData" => "0x02"})
+      late = Map.put(fixture(blocks([below, canonical])), :by_number, {:slow, 1_000})
+
+      add_upstreams(chain, [
+        {"a", rows_of(below), fixture(blocks([below, emptied(side)]))},
+        {"b", rows_of(other), fixture(blocks([below, other]))},
+        {"c", rows_of(below) ++ rows_of(canonical), late}
+      ])
+
+      assert %{"result" => [_ | _], "lasso_meta" => meta} = meta(chain, block_filter())
+      assert meta["selected_provider"]["id"] == "a"
+
+      assert %{"status" => "other_disproven", "reason" => "proof_late"} =
+               meta["log_check"]["comparison"]
+
+      assert_released(context, :any)
+    end
+
     for {name, third} <- [
           {"names its block", :names},
           {"has no header there", :silent},
