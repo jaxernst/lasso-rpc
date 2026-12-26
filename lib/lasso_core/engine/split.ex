@@ -44,6 +44,13 @@ defmodule LassoCore.Engine.Split do
   The header pair runs on every split read: one read before the newest piece and one after
   every piece is held. A changed hash reads the newest piece once more; a second change ends the
   read. A failure the root cannot answer with another send ends the read: never a shorter list.
+
+  A piece every provider refused for its size is halved, again if need be, while both halves,
+  the queued pieces and the closing header read fit the allowance, the piece cap and the
+  deadline. A provider that refused a width gets only narrower pieces for the rest of the read.
+  Once every provider refused a piece no wider than the narrowest the piece cap allows, the read
+  ends with the size refusal at once. That refusal names a width only when a piece of that width
+  was served in this read.
   """
 
   @strength [:none, :not_compared, :compared, :other_disproven, :settled, :proven]
@@ -67,7 +74,7 @@ defmodule LassoCore.Engine.Split do
       anchor: :none,
       reread: false,
       rate: :none,
-      halved: []
+      too_large: %{}
     }
   end
 
@@ -152,7 +159,7 @@ defmodule LassoCore.Engine.Split do
     %{pieces: pieces} = state = settle_sends(state, Map.get(failure, :sends, 1))
     %{excluded: excluded} = piece = Map.get(pieces, index)
     piece = %{piece | status: :queued, excluded: exclude(excluded, Map.get(failure, :provider))}
-    state = %{state | pieces: Map.put(pieces, index, piece)}
+    state = refused_size(%{state | pieces: Map.put(pieces, index, piece)}, piece, failure)
 
     case Map.get(failure, :class) do
       :final ->
@@ -162,9 +169,11 @@ defmodule LassoCore.Engine.Split do
         retry(note_rate(state, Map.get(failure, :retry_at_us)), index, piece, now_us)
 
       :size ->
-        if left?(state, piece),
-          do: retry(state, index, piece, now_us),
-          else: halve(state, index, piece, now_us)
+        cond do
+          nobody?(state) -> stop(state, [], {:error, {:size, served_width(state)}})
+          left?(state, piece) -> retry(state, index, piece, now_us)
+          true -> halve(state, index, piece, now_us, [])
+        end
 
       _retry ->
         retry(state, index, piece, now_us)
@@ -180,25 +189,85 @@ defmodule LassoCore.Engine.Split do
   defp exhausted(%{rate: :none}, index), do: {:error, {:piece, index}}
   defp exhausted(%{rate: retry_at}, _index), do: {:busy, retry_at}
 
-  # Every provider refused the piece's size, so it is halved once and its halves are paid from
-  # the allowance, which still keeps a send for each queued piece and the closing header read.
-  # The newest piece is never halved while it reaches the unsettled depth.
-  defp halve(state, index, %{range: {from, to} = range}, now_us) do
-    %{plan: plan, count: count, halved: halved, sends: sends, spent: spent, queue: queue} = state
+  # Every provider left refused the piece's size, so it is halved, again if need be. A halving
+  # needs room for both halves, the pieces still queued and the closing header read: in the
+  # allowance, within the piece cap and before the deadline at the floor. Otherwise the read ends
+  # with the size refusal. The newest piece is never halved while it reaches the unsettled depth.
+  defp halve(state, index, %{range: {from, to}}, now_us, commands) do
+    %{plan: plan, count: count, sends: sends, spent: spent, queue: queue} = state
 
     refused =
-      :lists.member(range, halved) or to == from or
+      to == from or
         (index == count and Map.get(plan, :tail, false)) or
         count + 1 > Map.get(plan, :max_pieces, count + 1) or
         sends - spent - length(queue) - 1 < 2
 
-    if refused,
-      do: stop(state, [], {:error, {:size, index}}),
-      else: launch(split_piece(state, index, from, to), now_us, [])
+    halved = if refused, do: state, else: split_piece(state, index, from, to)
+
+    if refused or not admitted?(halved, now_us),
+      do: stop(state, commands, {:error, {:size, served_width(state)}}),
+      else: launch(halved, now_us, commands)
+  end
+
+  # Every provider refused a piece no wider than the narrowest width `max_pieces` pieces allow,
+  # so no plan within the piece cap is served.
+  defp nobody?(%{plan: plan, pieces: pieces, count: count, too_large: too_large}) do
+    %{range: {from, _}} = Map.get(pieces, 1)
+    %{range: {_, to}} = Map.get(pieces, count)
+    max_pieces = Map.get(plan, :max_pieces, count)
+    narrowest = div(to - from + max_pieces, max_pieces)
+
+    :lists.all(
+      fn id -> Map.get(too_large, id, narrowest + 1) <= narrowest end,
+      Map.fetch!(plan, :providers)
+    )
+  end
+
+  # A provider that refused a piece for its size gets only strictly narrower pieces for the rest
+  # of this read.
+  defp refused_size(state, %{range: {from, to}}, %{class: :size, provider: provider})
+       when provider != nil do
+    %{too_large: too_large} = state
+    width = to - from + 1
+
+    %{
+      state
+      | too_large: Map.put(too_large, provider, min(width, Map.get(too_large, provider, width)))
+    }
+  end
+
+  defp refused_size(state, _piece, _failure), do: state
+
+  # The providers a piece may not go to: those that failed it, and those that refused a piece at
+  # least as wide for its size.
+  defp barred(%{too_large: too_large}, %{range: {from, to}, excluded: excluded}) do
+    width = to - from + 1
+
+    :lists.foldl(
+      fn provider, acc ->
+        if Map.get(too_large, provider) <= width, do: exclude(acc, provider), else: acc
+      end,
+      excluded,
+      Map.keys(too_large)
+    )
+  end
+
+  # The widest piece served in this read, the only width a size refusal may name.
+  defp served_width(%{pieces: pieces, count: count}) do
+    :lists.foldl(
+      fn i, widest ->
+        case Map.get(pieces, i) do
+          %{status: {:held, _ref, _facts}, range: {from, to}} -> max(widest || 0, to - from + 1)
+          _other -> widest
+        end
+      end,
+      nil,
+      seq(1, count)
+    )
   end
 
   defp split_piece(state, index, from, to) do
-    %{pieces: pieces, count: count, queue: queue, halved: halved, running: running} = state
+    %{pieces: pieces, count: count, queue: queue, running: running} = state
     middle = from + div(to - from, 2)
     lower = %{range: {from, middle}, status: :queued, excluded: []}
     upper = %{range: {middle + 1, to}, status: :queued, excluded: []}
@@ -233,8 +302,7 @@ defmodule LassoCore.Engine.Split do
       | pieces: moved,
         running: renumbered,
         count: count + 1,
-        queue: [index, index + 1 | shifted],
-        halved: [{from, middle}, {middle + 1, to} | halved]
+        queue: [index, index + 1 | shifted]
     }
   end
 
@@ -258,13 +326,18 @@ defmodule LassoCore.Engine.Split do
   defp launch(%{queue: []} = state, _now_us, commands), do: {state, commands}
 
   defp launch(
-         %{queue: [index | rest], in_flight: in_flight, plan: plan} = state,
+         %{queue: [index | rest], in_flight: in_flight, plan: plan, pieces: pieces} = state,
          now_us,
          commands
        ) do
+    piece = Map.get(pieces, index)
+
     cond do
       in_flight >= Map.get(plan, :parallel, 1) ->
         {state, commands}
+
+      not left?(state, piece) ->
+        halve(%{state | queue: rest}, index, piece, now_us, commands)
 
       not admitted?(state, now_us) ->
         stop(state, commands, {:error, :deadline})
@@ -280,7 +353,8 @@ defmodule LassoCore.Engine.Split do
   defp start_piece(state, index, rest, now_us, commands) do
     {ref, state} = new_ref(state)
     %{pieces: pieces, running: running, in_flight: in_flight, most_in_flight: most} = state
-    %{range: range, excluded: excluded} = piece = Map.get(pieces, index)
+    %{range: range} = piece = Map.get(pieces, index)
+    excluded = barred(state, piece)
 
     state = %{
       state
@@ -338,8 +412,10 @@ defmodule LassoCore.Engine.Split do
     %{state | running: Map.put(running, ref, :ended), in_flight: in_flight}
   end
 
-  defp left?(%{plan: plan}, %{excluded: excluded}),
-    do: :lists.any(fn id -> not :lists.member(id, excluded) end, Map.fetch!(plan, :providers))
+  defp left?(%{plan: plan} = state, piece) do
+    barred = barred(state, piece)
+    :lists.any(fn id -> not :lists.member(id, barred) end, Map.fetch!(plan, :providers))
+  end
 
   defp exclude(excluded, nil), do: excluded
 

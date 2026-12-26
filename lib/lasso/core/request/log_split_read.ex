@@ -6,8 +6,9 @@ defmodule Lasso.RPC.LogSplitRead do
   The plan's input is read once: each provider of the route capture with its operator key, its
   declared `max_block_range`, the widest span it has served (the span learner's largest success,
   never a refused width) and its rest (`Lasso.Providers.InstanceState.read_rate_limit/3`, the one
-  place rests are tracked). A read sent whole that fails with a range refusal, a rate limit or a
-  timeout is planned again without its provider, and that send counts in the pieces' allowance.
+  place rests are tracked). A read sent whole that fails with a rate limit or a timeout is
+  planned again without its provider; one that fails with a range refusal keeps it, at its
+  declared span or a trial width. Either way that send counts in the pieces' allowance.
   A read whose providers all rest gets the rate error with its retry time, and no send.
 
   This module carries out the root's commands: each child is an ordinary request for one
@@ -110,7 +111,11 @@ defmodule Lasso.RPC.LogSplitRead do
        )
        when category in @split_failures do
     whole = if category == :timeout, do: :timeout, else: :failed
-    failed = if is_binary(error.provider_id), do: [error.provider_id], else: []
+
+    failed =
+      if is_binary(error.provider_id) and category != :log_range_limit,
+        do: [error.provider_id],
+        else: []
 
     case LogSplit.plan(plan_read(read, ctx, failed, whole), providers(read, ctx), settings(read)) do
       {:pieces, plan} ->
@@ -409,10 +414,16 @@ defmodule Lasso.RPC.LogSplitRead do
     {:error, busy(div(retry_at_us, 1_000)), run.ctx}
   end
 
-  defp finish({:error, {:size, _index}, totals}, run) do
+  defp finish({:error, {:size, width}, totals}, run) do
     report(run.ctx, :error, totals)
     release(run.held)
-    {:error, LogRangeLimit.size_refusal(), run.ctx}
+
+    error =
+      if is_integer(width),
+        do: LogRangeLimit.declared_refusal(width),
+        else: LogRangeLimit.size_refusal()
+
+    {:error, error, run.ctx}
   end
 
   defp finish({:error, reason, totals}, run) do

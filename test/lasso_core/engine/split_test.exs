@@ -180,13 +180,13 @@ defmodule LassoCore.Engine.SplitTest do
     assert length(started) == 4
   end
 
-  test "a piece every provider refuses for size is halved once" do
-    plan = %{@plan | pieces: [{1, 10}, {11, 20}], providers: ["a"], sends: 6}
+  test "a piece every provider refuses for size is halved, again while the allowance has room" do
+    plan = %{@plan | pieces: [{1, 9}, {10, 19}], providers: ["a"], sends: 6}
 
     {_state, commands} =
       run(plan, [:start, {:header, 1, {:ok, "h"}, 1}, {:piece, 2, failed("a", :size)}])
 
-    assert List.last(commands) == [{:piece, 3, 2, {11, 15}, []}]
+    assert List.last(commands) == [{:piece, 3, 2, {10, 14}, []}]
 
     {_state, commands} =
       run(plan, [
@@ -212,7 +212,67 @@ defmodule LassoCore.Engine.SplitTest do
         {:piece, 3, failed("a", :size)}
       ])
 
-    assert [{:finish, {:error, {:size, 2}, _totals}}] = List.last(commands)
+    assert [{:finish, {:error, {:size, nil}, _totals}}] = List.last(commands)
+
+    {_state, commands} =
+      run(%{plan | sends: 36}, [
+        :start,
+        {:header, 1, {:ok, "h"}, 1},
+        {:piece, 2, failed("a", :size)},
+        {:piece, 3, failed("a", :size)}
+      ])
+
+    assert List.last(commands) == [{:piece, 4, 2, {10, 12}, []}]
+  end
+
+  test "a provider that refused a width gets only narrower pieces, and none is sent to no one" do
+    plan = %{@plan | pieces: [{1, 10}, {11, 20}], sends: 36}
+
+    {_state, commands} =
+      run(plan, [
+        :start,
+        {:header, 1, {:ok, "h"}, 1},
+        {:piece, 2, failed("a", :size)},
+        {:piece, 3, failed("b", :size)},
+        {:piece, 4, ok("a")},
+        {:piece, 5, ok("b")}
+      ])
+
+    assert Enum.slice(commands, 2..-1//1) == [
+             [{:piece, 3, 2, {11, 20}, ["a"]}],
+             [{:piece, 4, 2, {11, 15}, []}],
+             [{:piece, 5, 3, {16, 20}, []}],
+             [{:piece, 6, 1, {1, 5}, []}]
+           ]
+  end
+
+  test "once every provider refused the narrowest width the piece cap allows, the read ends" do
+    plan = %{@plan | pieces: [{1, 10}, {11, 20}], providers: ["a"], sends: 36, max_pieces: 4}
+
+    {_state, commands} =
+      run(plan, [
+        :start,
+        {:header, 1, {:ok, "h"}, 1},
+        {:piece, 2, failed("a", :size)},
+        {:piece, 3, failed("a", :size)}
+      ])
+
+    assert List.last(commands) == [{:finish, {:error, {:size, nil}, totals(3, 1, 3)}}]
+  end
+
+  test "a halving past the piece cap ends the read, naming a width only when one was served" do
+    plan = %{@plan | pieces: [{1, 10}, {11, 20}], sends: 36, max_pieces: 2}
+
+    {_state, commands} =
+      run(plan, [
+        :start,
+        {:header, 1, {:ok, "h"}, 1},
+        {:piece, 2, ok("a")},
+        {:piece, 3, failed("b", :retry)},
+        {:piece, 4, failed("a", :size)}
+      ])
+
+    assert List.last(commands) == [{:finish, {:error, {:size, 10}, totals(4, 1, 2)}}]
   end
 
   test "pieces still running when another is halved keep their place in block order" do
@@ -252,7 +312,7 @@ defmodule LassoCore.Engine.SplitTest do
     {_state, commands} =
       run(plan, [:start, {:header, 1, {:ok, "h"}, 1}, {:piece, 2, failed("a", :size)}])
 
-    assert [{:finish, {:error, {:size, 2}, _totals}}] = List.last(commands)
+    assert [{:finish, {:error, {:size, nil}, _totals}}] = List.last(commands)
   end
 
   test "a moved tail is read once more; a second move ends the read" do

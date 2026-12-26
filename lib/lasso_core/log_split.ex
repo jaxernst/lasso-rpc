@@ -8,7 +8,10 @@ defmodule LassoCore.LogSplit do
   widest span it has served, or `nil`), `oldest` (the oldest block it serves logs for, or `nil`
   for all), `rest_until` (the millisecond until which it rests, or `nil`) and `budget` (the sends
   its typed-in request budget still admits before the deadline, or `nil` for no budget). A
-  declared span wins over a served one. A provider with neither may take any range.
+  declared span wins over a served one. Before the whole send only a declared span limits a
+  provider, so a width served by an earlier read narrows no later one. Once the whole send has
+  failed, a provider takes its declared span, else the widest it served, else, for this read
+  only, half the read's width.
 
   A read is the inclusive range `from` to `to`, the `head`, the chain's `block_time_ms`, `now_ms`
   and `deadline_ms`, `compare?` (whether `verify_logs: full` compares it), `failed` (the providers
@@ -28,8 +31,10 @@ defmodule LassoCore.LogSplit do
     * `{:pieces, plan}`: read `plan.pieces` in order, each at most `plan.span` blocks. A piece
       covers no seam inside the unsettled depth, so the unsettled tail is one piece. `plan.paired?`
       says whether two operators take each piece, so a piece has a second try elsewhere and,
-      when compared, a peer. `plan.sends` caps the read's sends, retries and the header read
-      before serving included.
+      when compared, a peer. `plan.sends` caps the read's sends, retries, halvings and the header
+      reads included: the pieces and four more when a ready provider declares its span, and
+      otherwise `max_pieces` and four more, since pieces laid at a served or trial width may be
+      refused and halved.
     * `{:range, size}`: no plan fits; `size` is the widest range that would be read now, or
       `nil` when none would.
     * `{:busy, retry_at_ms}`: every provider that holds the range's blocks rests, so a smaller
@@ -95,10 +100,20 @@ defmodule LassoCore.LogSplit do
   @spec plan(read(), [provider()], settings()) :: decision()
   def plan(_read, _providers, %{split?: false}), do: :whole
 
-  def plan(%{from: from, to: to, now_ms: now_ms, compare?: compare?} = read, providers, settings) do
+  def plan(
+        %{from: from, to: to, now_ms: now_ms, compare?: compare?, whole: whole} = read,
+        providers,
+        settings
+      ) do
     holders = holders(read, providers)
-    ready = :lists.filter(fn provider -> not resting?(provider, now_ms) end, holders)
-    takers = :lists.filter(fn provider -> takes?(provider, to - from + 1) end, ready)
+
+    ready =
+      :lists.map(
+        fn provider -> trial(provider, read) end,
+        :lists.filter(fn provider -> not resting?(provider, now_ms) end, holders)
+      )
+
+    takers = :lists.filter(fn provider -> takes?(provider, to - from + 1, whole) end, ready)
 
     cond do
       ready == [] -> rested(holders, now_ms)
@@ -122,28 +137,6 @@ defmodule LassoCore.LogSplit do
   end
 
   @doc """
-  The plan once its piece at `index` (from 1) is halved after a result-count or size refusal,
-  with `sends` already spent, or `:fail` when the piece is one block or the halves would pass
-  `max_pieces` or the plan's send cap.
-  """
-  @spec halve(plan(), pos_integer(), non_neg_integer(), settings()) :: {:ok, plan()} | :fail
-  def halve(%{pieces: pieces, sends: cap} = plan, index, sends, %{max_pieces: max_pieces}) do
-    case :lists.nth(index, pieces) do
-      {from, to} when to > from ->
-        middle = from + div(to - from, 2)
-        halved = replace(pieces, index, [{from, middle}, {middle + 1, to}])
-        left = length(halved) - index + 1
-
-        if length(halved) <= max_pieces and sends + left + 1 <= cap,
-          do: {:ok, %{plan | pieces: halved}},
-          else: :fail
-
-      _one_block ->
-        :fail
-    end
-  end
-
-  @doc """
   How many blocks below the head a chain can still change: about a minute of blocks, at least
   the deepest reorg recorded on a slow chain. A seam is a risk only there.
   """
@@ -159,14 +152,6 @@ defmodule LassoCore.LogSplit do
     left = deadline_ms - now_ms
     min(left, max(floor_ms, div(left * percent, 100)))
   end
-
-  @doc """
-  The time the attempt at piece `index` (from 1) gets: what is left over the pieces still to
-  come, at least the floor.
-  """
-  @spec attempt_ms(plan(), pos_integer(), integer(), integer(), settings()) :: non_neg_integer()
-  def attempt_ms(%{pieces: pieces}, index, now_ms, deadline_ms, %{floor_ms: floor_ms}),
-    do: max(floor_ms, div(deadline_ms - now_ms, length(pieces) - index + 1))
 
   defp holders(%{failed: failed} = read, providers) do
     :lists.filter(
@@ -211,7 +196,8 @@ defmodule LassoCore.LogSplit do
     cond do
       admitted?(read, ready, settings, span, count) ->
         pieces = lay(from, to, span, [])
-        {:pieces, %{span: span, pieces: pieces, paired?: paired?, sends: count + @spare_sends}}
+        sends = sends(ready, count, settings)
+        {:pieces, %{span: span, pieces: pieces, paired?: paired?, sends: sends}}
 
       otherwise == :whole ->
         :whole
@@ -265,6 +251,12 @@ defmodule LassoCore.LogSplit do
     end
   end
 
+  defp sends(ready, count, %{max_pieces: max_pieces}) do
+    if :lists.any(fn %{declared: declared} -> declared != nil end, ready),
+      do: count + @spare_sends,
+      else: max_pieces + @spare_sends
+  end
+
   defp admitted?(read, ready, settings, span, count),
     do: timely?(read, settings, count) and covered?(ready, span, count)
 
@@ -279,7 +271,7 @@ defmodule LassoCore.LogSplit do
     budgets =
       :lists.flatmap(
         fn %{budget: budget} = provider ->
-          if takes?(provider, span), do: [budget], else: []
+          if takes?(provider, span, :pieces), do: [budget], else: []
         end,
         ready
       )
@@ -322,9 +314,24 @@ defmodule LassoCore.LogSplit do
   defp known(ready), do: :lists.filter(fn span -> span != nil end, :lists.map(&span/1, ready))
 
   defp span(%{declared: declared}) when is_integer(declared), do: declared
+  defp span(%{served: nil} = provider), do: Map.get(provider, :trial)
   defp span(%{served: served}), do: served
 
-  defp takes?(provider, blocks) do
+  # Once the whole send has failed, a provider with no known span is tried at half the read's
+  # width, for this read only.
+  defp trial(provider, %{whole: :none}), do: provider
+
+  defp trial(provider, %{from: from, to: to}) do
+    if span(provider) == nil,
+      do: Map.put(provider, :trial, div(to - from + 2, 2)),
+      else: provider
+  end
+
+  # Before the whole send, only a declared span keeps a provider from the whole range: a span
+  # it served earlier is no limit, so no read is narrowed by what an earlier one learned.
+  defp takes?(%{declared: nil}, _blocks, :none), do: true
+
+  defp takes?(provider, blocks, _whole) do
     case span(provider) do
       nil -> true
       span -> span >= blocks
@@ -350,9 +357,6 @@ defmodule LassoCore.LogSplit do
   # Pieces from the top down, so the newest piece is whole and the oldest may be short.
   defp lay(from, to, span, acc) when to - from + 1 <= span, do: [{from, to} | acc]
   defp lay(from, to, span, acc), do: lay(from, to - span, span, [{to - span + 1, to} | acc])
-
-  defp replace([_piece | rest], 1, with), do: with ++ rest
-  defp replace([piece | rest], index, with), do: [piece | replace(rest, index - 1, with)]
 
   @doc """
   Whether the pieces' decoded rows, given in piece order as `{{from, to}, rows}`, join into one

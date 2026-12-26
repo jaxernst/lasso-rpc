@@ -63,6 +63,30 @@ defmodule LassoCore.LogSplitTest do
       assert :whole == plan(read(1, 50_000), [provider("a", nil), provider("b", 10_000)])
     end
 
+    test "after the whole send fails, a provider with no known span is tried at half the width" do
+      read = read(1, 30_000, whole: :failed)
+
+      assert {:pieces, %{span: 15_000, pieces: [{1, 15_000}, {15_001, 30_000}], sends: 12}} =
+               plan(read, [provider("f", nil)])
+
+      assert {:pieces, %{span: 7_500, sends: 12}} =
+               plan(read, [provider("f", nil, served: 7_500)])
+    end
+
+    test "before the whole send a span served by an earlier read limits nothing" do
+      assert :whole == plan(read(1, 30_000), [provider("f", nil, served: 7_500)])
+    end
+
+    test "the allowance is the pieces and four more only when a ready provider declares its span" do
+      read = read(1, 30_000, whole: :failed)
+
+      assert {:pieces, %{span: 15_000, sends: 6}} =
+               plan(read, [provider("f", nil), provider("c", 15_000)])
+
+      assert {:pieces, %{span: 15_000, sends: 12}} =
+               plan(%{read | failed: ["c"]}, [provider("f", nil), provider("c", 15_000)])
+    end
+
     test "after the one whole taker's send fails, into pieces two operators take" do
       providers = [provider("a", 50_000), provider("b", 10_000), provider("c", 10_000)]
 
@@ -253,47 +277,6 @@ defmodule LassoCore.LogSplitTest do
 
       assert :today == plan(read, providers, settings)
     end
-  end
-
-  describe "halving a piece" do
-    setup do
-      providers = [provider("a", 10_000), provider("b", 10_000)]
-      %{plan: elem(plan(read(1, 40_000), providers), 1)}
-    end
-
-    test "splits it in two and keeps the order", %{plan: plan} do
-      assert {:ok, halved} = LogSplit.halve(plan, 2, 1, @settings)
-
-      assert halved.pieces == [
-               {1, 10_000},
-               {10_001, 15_000},
-               {15_001, 20_000},
-               {20_001, 30_000},
-               {30_001, 40_000}
-             ]
-
-      assert halved.sends == plan.sends
-    end
-
-    test "fails past the piece cap", %{plan: plan} do
-      assert :fail == LogSplit.halve(plan, 1, 0, %{@settings | max_pieces: 4})
-    end
-
-    test "fails past the send cap", %{plan: plan} do
-      assert :fail == LogSplit.halve(plan, 1, 3, @settings)
-    end
-
-    test "fails on one block" do
-      plan = %{span: 1, pieces: [{7, 7}], paired?: true, sends: 5}
-      assert :fail == LogSplit.halve(plan, 1, 0, @settings)
-    end
-  end
-
-  test "an attempt gets the time left over the pieces still to come, at least the floor" do
-    plan = %{span: 1, pieces: [{1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 5}], paired?: true, sends: 9}
-
-    assert 1_000 == LogSplit.attempt_ms(plan, 1, 0, 5_000, @settings)
-    assert 250 == LogSplit.attempt_ms(plan, 5, 4_900, 5_000, @settings)
   end
 
   describe "joined/1" do

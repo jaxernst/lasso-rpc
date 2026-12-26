@@ -64,14 +64,19 @@ defmodule Lasso.Integration.LogSplitTest do
       Process.sleep(delay)
       if delay > 0, do: send(opts[:observer], {:answered, opts[:name], from})
 
+      fail = opts[:fail].(from, to)
+
       cond do
-        opts[:fail].(from, to) == :rate ->
+        fail == :rate ->
           rate_limited(conn)
 
-        opts[:fail].(from, to) == :final ->
+        fail == :final ->
           error(conn, request, -32_602, "invalid params")
 
-        opts[:fail].(from, to) ->
+        fail == :size ->
+          size_refused(conn, request)
+
+        fail ->
           send_resp(conn, 503, "unavailable")
 
         to - from + 1 > opts[:span] ->
@@ -81,8 +86,20 @@ defmodule Lasso.Integration.LogSplitTest do
           error(conn, request, -32_005, "query returned more than 10000 results")
 
         true ->
+          send(opts[:observer], {:served, opts[:name], from, to})
           reply(conn, request, for(n <- opts[:rows].(from, to), do: log(n, opts[:hashes].(n))))
       end
+    end
+
+    # A size refusal that names no limit, as some providers send it.
+    defp size_refused(conn, request) do
+      body = %{
+        jsonrpc: "2.0",
+        id: request["id"],
+        error: %{code: -32_602, message: "block range too large"}
+      }
+
+      conn |> put_resp_content_type("application/json") |> send_resp(400, Jason.encode!(body))
     end
 
     defp header(conn, request, opts) do
@@ -291,7 +308,7 @@ defmodule Lasso.Integration.LogSplitTest do
     assert calls() == []
   end
 
-  test "a piece too large to answer is halved once and the read stays whole", %{chain: chain} do
+  test "a piece too large to answer is halved and the read stays whole", %{chain: chain} do
     dense = fn from, to -> from <= 10_500 and to >= 10_500 and to - from + 1 > 600 end
     start(chain, "split", [{"a", 1_000, too_many: dense}])
 
@@ -319,7 +336,8 @@ defmodule Lasso.Integration.LogSplitTest do
     assert calls() == []
   end
 
-  test "a piece still too large once halved fails the read", %{chain: chain} do
+  test "a piece still too large when the allowance leaves no room to halve it fails the read",
+       %{chain: chain} do
     dense = fn from, to -> from <= 10_500 and to >= 10_500 and to - from + 1 > 100 end
     start(chain, "split", [{"a", 1_000, too_many: dense}])
 
@@ -368,7 +386,8 @@ defmodule Lasso.Integration.LogSplitTest do
     watch_totals(chain)
 
     # The failure can come back before a sibling's request has gone out; such a reservation
-    # counts nothing.
+    # counts nothing. A sibling cancelled after it was admitted to send but before its bytes
+    # reached the upstream is counted and never seen there.
     for _read <- 1..3 do
       {elapsed_us, response} = :timer.tc(fn -> get_logs(chain, 10_001, 13_000) end)
 
@@ -380,7 +399,7 @@ defmodule Lasso.Integration.LogSplitTest do
       assert length(for {_name, "eth_getLogs", _params} <- calls, do: :send) <= 3
       refute_received {:answered, _name, _from}
       assert_received {:log_split, %{sends: sends, peer_sends: 0}, %{outcome: :error}}
-      assert sends == length(calls)
+      assert length(calls) <= sends and sends <= 4
     end
   end
 
@@ -470,6 +489,106 @@ defmodule Lasso.Integration.LogSplitTest do
         assert length(rows) == 40, "read #{read}"
       end
     end
+  end
+
+  for {label, providers} <- [
+        {"alone", [{"f", :flaky}]},
+        {"before a rate-limited one", [{"f", :flaky}, {"r", :rated}]},
+        {"after a rate-limited one", [{"r", :rated}, {"f", :flaky}]}
+      ] do
+    @providers providers
+    test "a provider refusing wide reads at random, #{label}: each read served whole within 36 sends, or refused naming only a width it served",
+         %{chain: chain} do
+      watch_totals(chain)
+
+      start(
+        chain,
+        "split",
+        for {name, kind} <- @providers do
+          fail = if kind == :flaky, do: flaky(name), else: :rate
+          {name, 100_000, rows: sparse(), fail: fail, declare: false}
+        end
+      )
+
+      for read <- 1..10 do
+        response = get_logs(chain, 15_001, 45_000)
+        {sends, served} = read_calls()
+
+        case response do
+          %{"result" => rows} ->
+            assert length(rows) == 30, "read #{read}"
+
+          %{"error" => %{"code" => -32_005} = error} ->
+            width = error["data"]["max_block_range"]
+            assert width == nil or width in served, "read #{read}: #{inspect(error)}"
+        end
+
+        assert sends <= 36, "read #{read}"
+      end
+    end
+  end
+
+  test "a provider refusing every width: the range error after at most 36 sends, naming no width",
+       %{chain: chain} do
+    watch_totals(chain)
+    start(chain, "split", [{"z", 100_000, fail: fn _from, _to -> :size end, declare: false}])
+
+    response = get_logs(chain, 15_001, 45_000)
+    Process.sleep(1_000)
+    {sends, served} = read_calls()
+
+    assert %{"code" => -32_005, "data" => data} = response["error"]
+    refute Map.has_key?(data, "max_block_range")
+    assert served == []
+    assert_received {:log_split, %{sends: counted}, %{outcome: :error}}
+    assert sends == counted
+    assert counted <= 36
+  end
+
+  test "a read refused for size names the widest width it served", %{chain: chain} do
+    around = fn from, to -> if from <= 40_000 and to >= 40_000, do: :size, else: false end
+    start(chain, "split", [{"a", 100_000, rows: sparse(), fail: around, declare: false}])
+
+    response = get_logs(chain, 15_001, 45_000)
+    {_sends, served} = read_calls()
+
+    assert %{"code" => -32_005, "data" => %{"max_block_range" => 15_000}} = response["error"]
+    assert 15_000 in served
+  end
+
+  test "a provider refusing every width spends none of the sends another provider's pieces need",
+       %{chain: chain} do
+    start(chain, "split", [
+      {"z", 100_000, fail: fn _from, _to -> :size end, declare: false},
+      {"c", 10_000, rows: sparse(), declare: false}
+    ])
+
+    response = get_logs(chain, 15_001, 45_000)
+    {sends, _served} = read_calls()
+
+    assert %{"result" => rows} = response
+    assert length(rows) == 30
+    assert sends <= 20
+  end
+
+  test "a size refusal teaches no later read: the same width is sent whole again",
+       %{chain: chain} do
+    refused = :atomics.new(1, [])
+
+    fail = fn from, to ->
+      if to - from + 1 == 3_000 and :atomics.add_get(refused, 1, 1) == 1, do: :size, else: false
+    end
+
+    start(chain, "split", [{"a", 100_000, fail: fail, declare: false}])
+
+    assert length(get_logs(chain, 10_001, 13_000)["result"]) == 3_000
+    flush()
+
+    assert length(get_logs(chain, 20_001, 23_000)["result"]) == 3_000
+    sent = for {"a", "eth_getLogs", [filter]} <- calls(), do: filter
+
+    assert [%{"fromBlock" => from, "toBlock" => to}] = sent
+    assert {from, to} == {Upstream.hex(20_001), Upstream.hex(23_000)}
   end
 
   test "a chain's piece cap decides which reads split", %{chain: chain} do
@@ -658,8 +777,36 @@ defmodule Lasso.Integration.LogSplitTest do
   defp flush do
     receive do
       {:upstream, _name, _method, _params} -> flush()
+      {:served, _name, _from, _to} -> flush()
     after
       0 -> :ok
+    end
+  end
+
+  # The sends of the read just made, and the widths of the log reads answered with rows.
+  defp read_calls(sends \\ 0, served \\ []) do
+    receive do
+      {:upstream, _name, _method, _params} -> read_calls(sends + 1, served)
+      {:served, _name, from, to} -> read_calls(sends, [to - from + 1 | served])
+    after
+      100 -> {sends, served}
+    end
+  end
+
+  defp sparse, do: fn from, to -> Enum.filter(from..to, &(rem(&1, 1_000) == 0)) end
+
+  # Refuses reads wider than 10,000 blocks, and about a third of reads of 3,000 blocks or more,
+  # for size and with no limit named. Each draw depends on the seed, the range and how many times
+  # that range was asked for, never on the order reads arrive in.
+  defp flaky(seed) do
+    tries = :ets.new(:tries, [:public])
+
+    fn from, to ->
+      attempt = :ets.update_counter(tries, {from, to}, 1, {{from, to}, 0})
+      width = to - from + 1
+      draw = :erlang.phash2({seed, from, to, attempt}, 3)
+
+      if width > 10_000 or (width >= 3_000 and draw == 0), do: :size, else: false
     end
   end
 
