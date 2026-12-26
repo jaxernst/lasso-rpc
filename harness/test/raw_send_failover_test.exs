@@ -62,6 +62,31 @@ defmodule Lasso.Test.Harness.RawSendFailoverTest do
     end)
   end
 
+  test "a send refused with bare quota wording rests its upstream and looks up no hash there" do
+    journey(2, fn tenant, [first, second] = fleets ->
+      refusal = {:error, -32_000, "quota exceeded", %{retry_after_ms: 5_000}}
+      Fleet.script(first, @send, [], refusal)
+      Fleet.script(second, @send, [], {:answer, hash()})
+
+      {body, sends, lookups} = submit(tenant, fleets)
+      assert body["result"] == hash(), inspect(body)
+      assert_sends(sends, [first.name, second.name])
+      assert lookups == []
+
+      params = [@address, "latest"]
+
+      {response, reads} =
+        Settle.closed(
+          fn -> Rpc.call(tenant, "eth_getBalance", params) end,
+          fleets,
+          %{method: "eth_getBalance", params: params}
+        )
+
+      assert %{status: 200} = response
+      assert Enum.map(reads, & &1.fleet) == [second.name]
+    end)
+  end
+
   test "a refused send leaves three sends for the remaining upstreams" do
     for transport <- [:http, :ws],
         refusal <- [

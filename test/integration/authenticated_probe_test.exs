@@ -79,11 +79,11 @@ defmodule Lasso.Providers.AuthenticatedProbeTest do
     instance_id = Catalog.lookup_instance_id("public", chain_id, provider_id)
     assert is_binary(instance_id)
 
-    short_expiry = System.monotonic_time(:millisecond) + 10_000
+    now_ms = System.monotonic_time(:millisecond)
 
     :ets.insert(
       :lasso_instance_state,
-      {{:rate_limit, instance_id, :http}, %{expiry_ms: short_expiry, retry_after_ms: 10_000}}
+      {{:rest, instance_id, :http}, {now_ms, now_ms + 10_000, 1}}
     )
 
     send(server, :finish_rate_limit_probe)

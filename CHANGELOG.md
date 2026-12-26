@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **A refused provider rests for what its reply says.** A refusal for capacity with no stated wait rests the provider for 250 ms, doubling with each new rest up to 10 minutes, instead of 30 s. A stated wait, from a `Retry-After` header or the error body, sets the shortest rest, up to 10 minutes. HTTP 402, or wording that says a day's, a month's or a plan's allowance or the credits are used up, rests it for an hour when no wait is stated, for client reads, head checks and identity probes alike. One answer to a client read or head check whose request started after the newest refusal arrived ends the rest and the doubling; a request that started before the refusal never ends it, even when its bytes leave afterwards. Every profile reads the same rest, and a breaker restart leaves it as it was. A resting provider still serves when no other route remains. For 10 s after an upstream refuses, `balanced_fast` spreads reads evenly over upstreams within four times the quickest mean. See [Circuit Breaker System](docs/ARCHITECTURE.md#circuit-breaker-system).
+- **`upstream_capacity` telemetry for used-up wording.** A reply whose wording says a day's, a month's or a plan's allowance or the credits are used up, such as `Insufficient credits`, `daily request limit exceeded` or `You have reached the free tier monthly limit, please upgrade your plan`, is now a rate limit, so it emits `[:lasso, :rpc, :upstream_capacity]` with outcome `:quota_exhausted`. Before, under codes such as `-32000` and `-32603` it was a server or capability error and emitted no capacity event. Codes `-32601`, `3`, `-32700` and `-32600` keep their class.
+
 ## [0.16.0] - 2026-12-26
 
 ### Added

@@ -14,7 +14,8 @@ defmodule Lasso.Providers.InstanceStateTest do
         :ets.delete(@table, {:health_probe, @instance_id})
         :ets.delete(@table, {:health_block_sync, @instance_id})
         :ets.delete(@table, {:health_routing, @instance_id})
-        :ets.delete(@table, {:rate_limit, @instance_id, :http})
+        :ets.delete(@table, {:rest, @instance_id, :http})
+        :ets.delete(@table, {:rest, @instance_id, :ws})
         :ets.delete(Storage.snapshot_table(), {@instance_id, :http})
       rescue
         ArgumentError -> :ok
@@ -186,109 +187,23 @@ defmodule Lasso.Providers.InstanceStateTest do
              )
   end
 
-  describe "read_rate_limit/3 direct routing state" do
-    test "a cleared observed cooldown does not block a healthy HTTP candidate" do
+  describe "read_candidate_gate/2" do
+    test "matches unavailable circuit and no rest by default" do
+      assert {:unavailable, false} = InstanceState.read_candidate_gate(@instance_id, :http)
+    end
+
+    test "matches live circuit state and the stored rest" do
       put_circuit_snapshot(:closed)
+      assert :ok = InstanceState.rest(@instance_id, :http, {:refused, 10_000}, now_ms())
 
-      routing_state = %{
-        rate_limit_expiry_ms: 0,
-        rate_limit_observed_at_us: System.monotonic_time(:microsecond)
-      }
-
-      assert %{rate_limited: false, expiry_ms: nil} =
-               InstanceState.read_rate_limit(@instance_id, :http, routing_state: routing_state)
-
-      assert {:closed, false} =
-               InstanceState.read_candidate_gate(@instance_id, :http, routing_state, true)
-    end
-
-    test "ignores an expiry without a rate-limit observation" do
-      routing_state = %{
-        rate_limit_expiry_ms: System.monotonic_time(:millisecond) + 10_000,
-        rate_limit_observed_at_us: nil
-      }
-
-      assert %{rate_limited: false, expiry_ms: nil} =
-               InstanceState.read_rate_limit(@instance_id, :http, routing_state: routing_state)
-    end
-
-    test "does not treat the unobserved zero sentinel as a future monotonic expiry" do
-      routing_state = %{rate_limit_expiry_ms: 0, rate_limit_observed_at_us: nil}
-
-      assert %{rate_limited: false, expiry_ms: nil} =
-               InstanceState.read_rate_limit(@instance_id, :http, routing_state: routing_state)
-    end
-
-    test "retains an observed future monotonic expiry regardless of epoch origin" do
-      expiry_ms = System.monotonic_time(:millisecond) + 10_000
-
-      routing_state = %{
-        rate_limit_expiry_ms: expiry_ms,
-        rate_limit_observed_at_us: System.monotonic_time(:microsecond)
-      }
-
-      assert %{rate_limited: true, expiry_ms: ^expiry_ms} =
-               InstanceState.read_rate_limit(@instance_id, :http, routing_state: routing_state)
-    end
-  end
-
-  describe "read_candidate_gate/4" do
-    test "matches unavailable circuit and inactive rate-limit defaults" do
-      routing_state = %{rate_limit_expiry_ms: 0, rate_limit_observed_at_us: nil}
-
-      assert {:unavailable, false} =
-               InstanceState.read_candidate_gate(@instance_id, :http, routing_state, true)
-    end
-
-    test "matches live circuit state and local rate-limit state" do
-      put_circuit_snapshot(:closed)
-      expiry_ms = System.monotonic_time(:millisecond) + 10_000
-
-      :ets.insert(
-        @table,
-        {{:rate_limit, @instance_id, :http}, %{expiry_ms: expiry_ms}}
-      )
-
-      routing_state = %{rate_limit_expiry_ms: 0, rate_limit_observed_at_us: nil}
-
-      assert {:closed, true} =
-               InstanceState.read_candidate_gate(@instance_id, :http, routing_state, true)
-
-      assert %{state: :closed} = InstanceState.read_circuit(@instance_id, :http)
-
-      assert %{rate_limited: true} =
-               InstanceState.read_rate_limit(@instance_id, :http,
-                 include_learned: true,
-                 routing_state: routing_state
-               )
+      assert {:closed, true} = InstanceState.read_candidate_gate(@instance_id, :http)
+      assert {:unavailable, false} = InstanceState.read_candidate_gate(@instance_id, :ws)
+      assert %{rate_limited: true} = InstanceState.read_rate_limit(@instance_id, :http)
     end
 
     test "maps degraded circuit control to half-open" do
       put_circuit_snapshot(:closed, :degraded)
-
-      assert {:half_open, false} =
-               InstanceState.read_candidate_gate(@instance_id, :http, nil, true)
-    end
-
-    test "uses only observed active learned rate limits when enabled" do
-      put_circuit_snapshot(:closed)
-      expiry_ms = System.monotonic_time(:millisecond) + 10_000
-
-      observed = %{
-        rate_limit_expiry_ms: expiry_ms,
-        rate_limit_observed_at_us: System.monotonic_time(:microsecond)
-      }
-
-      unobserved = %{rate_limit_expiry_ms: expiry_ms, rate_limit_observed_at_us: nil}
-
-      assert {:closed, true} =
-               InstanceState.read_candidate_gate(@instance_id, :http, observed, true)
-
-      assert {:closed, false} =
-               InstanceState.read_candidate_gate(@instance_id, :http, observed, false)
-
-      assert {:closed, false} =
-               InstanceState.read_candidate_gate(@instance_id, :http, unobserved, true)
+      assert {:half_open, false} = InstanceState.read_candidate_gate(@instance_id, :http)
     end
 
     test "treats a dead circuit owner as unavailable" do
@@ -297,9 +212,31 @@ defmodule Lasso.Providers.InstanceStateTest do
       Process.exit(owner, :kill)
 
       refute Process.alive?(owner)
+      assert {:unavailable, false} = InstanceState.read_candidate_gate(@instance_id, :http)
+    end
+  end
 
-      assert {:unavailable, false} =
-               InstanceState.read_candidate_gate(@instance_id, :http, nil, true)
+  describe "rest/4" do
+    test "an answer sent at or before the refusal keeps the rest, and one sent after ends it" do
+      sent = now_ms()
+      assert :ok = InstanceState.rest(@instance_id, :http, {:refused, 10_000}, sent)
+      [{_, {from, _until, 1}}] = :ets.lookup(@table, {:rest, @instance_id, :http})
+
+      assert :ok = InstanceState.rest(@instance_id, :http, :answered, from)
+      assert %{rate_limited: true} = InstanceState.read_rate_limit(@instance_id, :http)
+
+      assert :ok = InstanceState.rest(@instance_id, :http, :answered, from + 1)
+      assert %{rate_limited: false} = InstanceState.read_rate_limit(@instance_id, :http)
+      assert [] = :ets.lookup(@table, {:rest, @instance_id, :http})
+    end
+
+    test "clear deletes the instance's rests" do
+      assert :ok = InstanceState.rest(@instance_id, :http, {:refused, 10_000}, now_ms())
+      assert :ok = InstanceState.rest(@instance_id, :ws, {:refused, 10_000}, now_ms())
+
+      assert :ok = InstanceState.clear(@instance_id)
+      assert [] = :ets.lookup(@table, {:rest, @instance_id, :http})
+      assert [] = :ets.lookup(@table, {:rest, @instance_id, :ws})
     end
   end
 
@@ -317,6 +254,8 @@ defmodule Lasso.Providers.InstanceStateTest do
   end
 
   # Helpers
+
+  defp now_ms, do: System.monotonic_time(:millisecond)
 
   defp write_probe(fields) do
     data =

@@ -10,6 +10,7 @@ defmodule Lasso.Providers.InstanceState do
   alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Providers.Catalog
   alias Lasso.Core.Support.CircuitBreaker.{ControlRing, Snapshot, Storage}
+  alias LassoCore.Rest
 
   @default_probe %{
     status: nil,
@@ -33,9 +34,6 @@ defmodule Lasso.Providers.InstanceState do
     recovery_deadline_ms: nil,
     control_health: :degraded
   }
-
-  defguardp active_rate_limit?(expiry, now_ms)
-            when is_integer(expiry) and expiry != 0 and expiry > now_ms
 
   @status_severity %{
     nil => 0,
@@ -200,22 +198,17 @@ defmodule Lasso.Providers.InstanceState do
     ArgumentError -> @default_circuit
   end
 
-  @doc "Reads compact circuit and rate-limit state for one candidate transport."
-  @spec read_candidate_gate(String.t(), :http | :ws, map() | nil, boolean()) ::
-          {atom(), boolean()}
-  def read_candidate_gate(instance_id, transport, routing_state, include_learned?)
-      when is_binary(instance_id) and transport in [:http, :ws] and
-             is_boolean(include_learned?) do
-    circuit = live_circuit_snapshot(instance_id, transport)
-
+  @doc "Reads compact circuit and rest state for one candidate transport."
+  @spec read_candidate_gate(String.t(), :http | :ws) :: {atom(), boolean()}
+  def read_candidate_gate(instance_id, transport)
+      when is_binary(instance_id) and transport in [:http, :ws] do
     circuit_state =
-      case circuit do
+      case live_circuit_snapshot(instance_id, transport) do
         {:ok, snapshot} -> effective_circuit_state(snapshot)
         :unavailable -> :unavailable
       end
 
-    {circuit_state,
-     candidate_rate_limited?(instance_id, transport, routing_state, include_learned?, circuit)}
+    {circuit_state, Rest.resting?(read_rest(instance_id, transport), now_ms())}
   rescue
     ArgumentError -> {:unavailable, false}
   end
@@ -233,191 +226,79 @@ defmodule Lasso.Providers.InstanceState do
   defp effective_circuit_state(%{control_health: :degraded}), do: :half_open
   defp effective_circuit_state(snapshot), do: snapshot.state
 
-  defp candidate_rate_limited?(instance_id, transport, routing_state, include_learned?, circuit) do
-    now_ms = System.monotonic_time(:millisecond)
-
-    learned_limited? =
-      case routing_state do
-        %{rate_limit_expiry_ms: expiry, rate_limit_observed_at_us: observed_at_us}
-        when include_learned? and is_integer(observed_at_us) and
-               active_rate_limit?(expiry, now_ms) ->
-          true
-
-        _other ->
-          false
-      end
-
-    local_limited? =
-      case safe_lookup({:rate_limit, instance_id, transport}) do
-        [{_, %{expiry_ms: expiry} = cooldown}] when active_rate_limit?(expiry, now_ms) ->
-          current_cooldown?(cooldown, circuit)
-
-        _other ->
-          false
-      end
-
-    learned_limited? or local_limited?
-  end
-
   defp recovery_deadline_ms(nil), do: nil
   defp recovery_deadline_ms(deadline_us), do: div(deadline_us, 1_000)
 
-  @spec read_rate_limit(String.t(), :http | :ws, keyword()) :: map()
-  def read_rate_limit(instance_id, transport, opts \\ [])
+  @doc "Reads the rest of one instance transport in the shape the dashboard shows."
+  @spec read_rate_limit(String.t(), :http | :ws) :: map()
+  def read_rate_limit(instance_id, transport)
       when is_binary(instance_id) and transport in [:http, :ws] do
-    now_ms = System.monotonic_time(:millisecond)
-    include_learned? = Keyword.get(opts, :include_learned, true)
+    now_ms = now_ms()
 
-    direct_expiries =
-      case Keyword.get(opts, :routing_state) do
-        %{
-          rate_limit_expiry_ms: expiry,
-          rate_limit_observed_at_us: observed_at_us
-        }
-        when include_learned? and is_integer(observed_at_us) and
-               active_rate_limit?(expiry, now_ms) ->
-          [expiry]
+    case read_rest(instance_id, transport) do
+      {_from, until, _k} when until > now_ms ->
+        %{rate_limited: true, remaining_ms: until - now_ms, expiry_ms: until}
 
-        _other ->
-          []
-      end
-
-    expiries =
-      [{{:rate_limit, instance_id, transport}, false}]
-      |> maybe_add_learned_rate_limit(
-        instance_id,
-        transport,
-        include_learned? and not Keyword.has_key?(opts, :routing_state),
-        opts
-      )
-      |> Enum.flat_map(fn {key, learned?} ->
-        case safe_lookup(key) do
-          [{_, %{expiry_ms: expiry} = data}] when active_rate_limit?(expiry, now_ms) ->
-            if (not learned? and
-                  current_local_cooldown?(data, instance_id, transport)) or
-                 (learned? and fresh_learned?(data, Keyword.get(opts, :learned_floor_us))),
-               do: [expiry],
-               else: []
-
-          _other ->
-            []
-        end
-      end)
-      |> Kernel.++(direct_expiries)
-
-    case expiries do
-      [] ->
+      _not_resting ->
         %{rate_limited: false, remaining_ms: nil, expiry_ms: nil}
-
-      _active ->
-        expiry = Enum.max(expiries)
-        %{rate_limited: true, remaining_ms: expiry - now_ms, expiry_ms: expiry}
     end
   end
 
-  @doc "Records a bounded local transport cooldown without shortening an active cooldown."
-  @spec record_rate_limit(String.t(), :http | :ws, pos_integer()) :: :ok
-  def record_rate_limit(instance_id, transport, ttl_ms)
-      when is_binary(instance_id) and transport in [:http, :ws] and is_integer(ttl_ms) and
-             ttl_ms > 0 do
-    expiry_ms = System.monotonic_time(:millisecond) + ttl_ms
-    key = {:rate_limit, instance_id, transport}
-    cooldown = %{expiry_ms: expiry_ms, retry_after_ms: ttl_ms}
+  @doc """
+  Applies a refusal or an answer to the instance transport's one stored rest by
+  `LassoCore.Rest.next/4`. `sent_ms` is the monotonic millisecond its request was sent.
+  """
+  @spec rest(String.t(), :http | :ws, Rest.event(), integer()) :: :ok
+  def rest(instance_id, transport, event, sent_ms) when transport in [:http, :ws] do
+    key = {:rest, instance_id, transport}
 
-    cooldown =
-      case local_circuit_epoch(instance_id, transport) do
-        nil -> cooldown
-        epoch -> Map.put(cooldown, :circuit_epoch, epoch)
+    {row, current} =
+      case safe_lookup(key) do
+        [{^key, current} = row] -> {row, current}
+        [] -> {nil, nil}
       end
 
-    put_longer_rate_limit(key, cooldown)
-  end
-
-  @doc "Records quota feedback only for the originating physical breaker lifetime."
-  @spec record_rate_limit(String.t(), :http | :ws, pos_integer(), non_neg_integer()) :: :ok
-  def record_rate_limit(instance_id, transport, ttl_ms, epoch)
-      when is_binary(instance_id) and transport in [:http, :ws] and is_integer(ttl_ms) and
-             ttl_ms > 0 and is_integer(epoch) and epoch >= 0 do
-    case Snapshot.lookup(CircuitBreaker.owner({instance_id, transport})) do
-      {:ok, %{epoch: ^epoch, owner_pid: owner}} when is_pid(owner) ->
-        if Process.alive?(owner) do
-          put_longer_rate_limit({:rate_limit, instance_id, transport}, %{
-            expiry_ms: System.monotonic_time(:millisecond) + ttl_ms,
-            retry_after_ms: ttl_ms,
-            circuit_epoch: epoch
-          })
-        else
-          :ok
-        end
-
-      _retired ->
-        :ok
-    end
-  end
-
-  defp local_circuit_epoch(instance_id, transport) do
-    case Snapshot.lookup(CircuitBreaker.owner({instance_id, transport})) do
-      {:ok, %{epoch: epoch}} -> epoch
-      _missing -> nil
-    end
+    if store(key, row, Rest.next(current, event, sent_ms, now_ms())),
+      do: :ok,
+      else: rest(instance_id, transport, event, sent_ms)
   rescue
-    ArgumentError -> nil
+    ArgumentError -> :ok
   end
 
-  defp current_local_cooldown?(%{circuit_epoch: _} = cooldown, instance_id, transport),
-    do:
-      current_cooldown?(cooldown, Snapshot.lookup(CircuitBreaker.owner({instance_id, transport})))
+  # Each write replaces exactly the row it read, so a concurrent write makes it read again.
+  defp store(_key, nil, nil), do: true
+  defp store(key, nil, next), do: :ets.insert_new(:lasso_instance_state, {key, next})
 
-  defp current_local_cooldown?(_unscoped, _instance_id, _transport), do: true
+  defp store(_key, row, nil),
+    do: :ets.select_delete(:lasso_instance_state, [{row, [], [true]}]) == 1
 
-  defp current_cooldown?(%{circuit_epoch: epoch}, {:ok, %{epoch: epoch}}), do: true
-  defp current_cooldown?(%{circuit_epoch: _epoch}, _circuit), do: false
-  defp current_cooldown?(_unscoped, _circuit), do: true
+  defp store(key, row, next),
+    do: :ets.select_replace(:lasso_instance_state, [{row, [], [{:const, {key, next}}]}]) == 1
 
-  defp put_longer_rate_limit(key, %{expiry_ms: expiry_ms} = cooldown) do
-    case safe_lookup(key) do
-      [{^key, %{expiry_ms: existing_expiry} = existing}] ->
-        existing_epoch = Map.get(existing, :circuit_epoch)
-        epoch = Map.get(cooldown, :circuit_epoch)
-
-        same_lifetime? = is_nil(existing_epoch) or is_nil(epoch) or existing_epoch == epoch
-
-        newer_lifetime? =
-          is_integer(existing_epoch) and is_integer(epoch) and existing_epoch > epoch
-
-        if newer_lifetime? or (same_lifetime? and existing_expiry >= expiry_ms) do
-          :ok
-        else
-          case :ets.select_replace(
-                 :lasso_instance_state,
-                 [{{key, existing}, [], [{:const, {key, cooldown}}]}]
-               ) do
-            1 -> :ok
-            0 -> put_longer_rate_limit(key, cooldown)
-          end
-        end
-
-      [] ->
-        if :ets.insert_new(:lasso_instance_state, {key, cooldown}),
-          do: :ok,
-          else: put_longer_rate_limit(key, cooldown)
+  defp read_rest(instance_id, transport) do
+    case safe_lookup({:rest, instance_id, transport}) do
+      [{_key, rest}] -> rest
+      [] -> nil
     end
   end
 
-  defp maybe_add_learned_rate_limit(keys, instance_id, transport, true, opts) do
-    learned_key =
-      case Keyword.get(opts, :learned_scope) do
-        {profile, chain_id} ->
-          {:rate_limit_routing, profile, chain_id, instance_id, transport}
+  defp now_ms, do: System.monotonic_time(:millisecond)
 
-        nil ->
-          {:rate_limit_routing, instance_id, transport}
-      end
-
-    [{learned_key, true} | keys]
+  @doc "Notes that an upstream of a profile's chain refused for capacity."
+  @spec note_refusal(String.t(), pos_integer()) :: true
+  def note_refusal(profile, chain_id) do
+    now_ms = System.monotonic_time(:millisecond)
+    :ets.insert(:lasso_instance_state, {{:refused_at, profile, chain_id}, now_ms})
   end
 
-  defp maybe_add_learned_rate_limit(keys, _instance_id, _transport, false, _opts), do: keys
+  @doc "Whether an upstream of a profile's chain refused for capacity in the last `window_ms`."
+  @spec refused_within?(String.t(), pos_integer(), pos_integer()) :: boolean()
+  def refused_within?(profile, chain_id, window_ms) do
+    case safe_lookup({:refused_at, profile, chain_id}) do
+      [{_, at_ms}] -> System.monotonic_time(:millisecond) - at_ms < window_ms
+      [] -> false
+    end
+  end
 
   defp fresh_learned?(_data, nil), do: true
 
@@ -503,10 +384,8 @@ defmodule Lasso.Providers.InstanceState do
       {:chain_identity, instance_id, :http},
       {:health_block_sync, instance_id},
       {:health_routing, instance_id},
-      {:rate_limit, instance_id, :http},
-      {:rate_limit, instance_id, :ws},
-      {:rate_limit_routing, instance_id, :http},
-      {:rate_limit_routing, instance_id, :ws}
+      {:rest, instance_id, :http},
+      {:rest, instance_id, :ws}
     ]
 
     Enum.each(keys, fn key ->
@@ -547,11 +426,6 @@ defmodule Lasso.Providers.InstanceState do
 
   defp clear_scoped_routing_state(instance_id) do
     :ets.match_delete(:lasso_instance_state, {{:health_routing, :_, :_, instance_id}, :_})
-
-    :ets.match_delete(
-      :lasso_instance_state,
-      {{:rate_limit_routing, :_, :_, instance_id, :_}, :_}
-    )
 
     :ets.match_delete(
       :lasso_instance_state,

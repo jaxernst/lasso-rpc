@@ -80,6 +80,21 @@ defmodule Lasso.Test.Harness.SignedSendTest do
   test "a signed send answered 503 with a JSON-RPC error body is sent once and ends indeterminate over a client WebSocket",
     do: gateway_unavailable(:ws)
 
+  test "a signed send answered 503 with used-up allowance wording is sent once and ends indeterminate over HTTP" do
+    journey(2, fn tenant, [first, second] = fleets ->
+      spent = %{
+        error: %{code: -32_000, message: "Monthly request quota exceeded. Upgrade your plan."}
+      }
+
+      Fleet.script(first, @signed_only, [], {:status, 503, [], spent})
+      Fleet.script(second, @signed_only, [], {:answer, hash()})
+
+      {body, sends} = send_through(tenant, fleets, @signed_only, :http)
+      assert body["error"]["message"] == @indeterminate, inspect(body)
+      assert sends == [{first.name, @signed_only}]
+    end)
+  end
+
   test "a signed send answered 503 by a shared provider whose rule matches the body is sent once and ends indeterminate" do
     journey(2, fn tenant, [first, _second] = fleets ->
       rule = %{

@@ -5,6 +5,8 @@ defmodule LassoCore.Classify.RetryAfter do
   so callers keep their default cooldown.
   """
 
+  alias LassoCore.Classify
+
   @spec from_body(term()) :: non_neg_integer() | nil
   def from_body(%{error_data: data, error_message: message}) do
     milliseconds = if is_map(data), do: Map.get(data, "retry_after_ms")
@@ -25,6 +27,34 @@ defmodule LassoCore.Classify.RetryAfter do
   end
 
   defp body_retry_after_seconds(_value), do: nil
+
+  @spent_rest_ms 3_600_000
+
+  @doc """
+  A refusal's stated wait, else an hour when it says the allowance is spent, else nil. A
+  stated wait of zero is no stated wait.
+  """
+  @spec refusal_rest(non_neg_integer() | nil, term(), term()) :: non_neg_integer() | nil
+  def refusal_rest(0, status, message), do: refusal_rest(nil, status, message)
+
+  def refusal_rest(stated, status, message) do
+    if stated || not (Classify.plan_spent?(status) or Classify.plan_spent?(message)),
+      do: stated,
+      else: @spent_rest_ms
+  end
+
+  @doc """
+  The rest a capacity refusal asks for on any transport: a header's wait, else the body's,
+  else an hour when the allowance is spent. Other categories ask for none.
+  """
+  @spec asked_rest(atom(), non_neg_integer() | nil, term(), term(), term()) ::
+          non_neg_integer() | nil
+  def asked_rest(:rate_limit, header_wait_ms, status, data, message) do
+    (header_wait_ms || from_body(%{error_data: data, error_message: message}))
+    |> refusal_rest(status, message)
+  end
+
+  def asked_rest(_category, _header_wait_ms, _status, _data, _message), do: nil
 
   @spec bounded(term()) :: non_neg_integer() | nil
   def bounded(delay) when is_integer(delay) and delay >= 0,

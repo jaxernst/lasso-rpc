@@ -1,0 +1,48 @@
+%% LassoCore.Classify: a reply that plainly says a day's, a month's or a plan's allowance, or the
+%% credits, are spent is a rate limit, even when it also names a plan tier. Result-size and
+%% execution wording keep their class, and anything unclear is not a spent plan.
+{module,'Elixir.LassoCore.Classify'}.
+{baseline,[-32000,<<"daily request limit exceeded">>,<<"daily request limit exceeded">>,nil,503],
+          {ok,{rate_limit,message_pattern,unknown}}}.
+{baseline,[35,<<"You have reached the free tier monthly limit, please upgrade your plan">>,
+           <<"You have reached the free tier monthly limit, please upgrade your plan">>,nil,200],
+          {ok,{rate_limit,message_pattern,unknown}}}.
+{baseline,[-32000,<<"eth_getLogs is not available on the free tier">>,
+           <<"eth_getLogs is not available on the free tier">>,nil,200],
+          {ok,{capability_violation,message_pattern,unknown}}}.
+{baseline,[-32000,<<"query returned too many results; exceeds quota for your current plan">>,
+           <<"query returned too many results; exceeds quota for your current plan">>,nil,200],
+          {ok,{capability_violation,message_pattern,result_volume}}}.
+{baseline,[-32000,<<"execution reverted: daily quota exceeded">>,
+           <<"execution reverted: daily quota exceeded">>,nil,200],
+          {ok,{execution_revert,message_pattern,unknown}}}.
+{'plan_spent?',[402],{ok,true}}.
+{'plan_spent?',[<<"Monthly capacity limit exceeded. Visit the provider dashboard to upgrade your scaling policy.">>],{ok,true}}.
+{'plan_spent?',[<<"You have reached the free tier monthly limit, please upgrade your plan">>],{ok,true}}.
+{'plan_spent?',[<<"API credits exhausted, please top up your balance">>],{ok,true}}.
+{'plan_spent?',[<<"Monthly request quota exceeded. Upgrade your plan to continue.">>],{ok,true}}.
+{'plan_spent?',[<<"daily request count exceeded, request rate limited">>],{ok,true}}.
+{'plan_spent?',[<<"You've reached the usage limit for your current plan.">>],{ok,true}}.
+{'plan_spent?',[<<"You have reached your daily credit limit.">>],{ok,true}}.
+{'plan_spent?',[<<"Insufficient credits">>],{ok,true}}.
+%% A quota with no day, month, plan or credits named, or a plan named only as an upgrade, is unclear.
+{'plan_spent?',[<<"request quota exceeded">>],{ok,false}}.
+{'plan_spent?',[<<"Rate limit reached, please upgrade your plan">>],{ok,false}}.
+{'plan_spent?',[<<"project ID request rate exceeded">>],{ok,false}}.
+{'plan_spent?',[<<"You reached Public endpoint rate limit, please upgrade to paid plan">>],{ok,false}}.
+%% Any limit per second or per minute refills by itself.
+{'plan_spent?',[<<"Your account has exceeded its API credits per second limit">>],{ok,false}}.
+{'plan_spent?',[<<"Credits quota per minute exceeded">>],{ok,false}}.
+{'plan_spent?',[<<"exceeded 50 credits/second quota">>],{ok,false}}.
+{'plan_spent?',[<<"daily credits exhausted, limit of 100 per second">>],{ok,false}}.
+{'plan_spent?',[<<"Exceeded your plan's credits per second">>],{ok,false}}.
+{'plan_spent?',[<<"Rate limit exceeded: per-second request quota">>],{ok,false}}.
+{'plan_spent?',[<<"You have exceeded your credits per second limit">>],{ok,false}}.
+%% A refusal about one request's size, range or results is never a spent allowance.
+{'plan_spent?',[<<"query returned too many results; exceeds quota for your current plan">>],{ok,false}}.
+{'plan_spent?',[<<"Request exceeds the compute credits allowed for a single request">>],{ok,false}}.
+{'plan_spent?',[<<"exceeded maximum block range for your monthly plan">>],{ok,false}}.
+%% Whether a reply reports a spent quota stays broad; only the hour's rest reads a spent plan.
+{'quota_exhausted?',[<<"request quota exceeded">>],{ok,true}}.
+{'quota_exhausted?',[<<"Credits quota per minute exceeded">>],{ok,true}}.
+{'plan_spent?',[nil],{ok,false}}.

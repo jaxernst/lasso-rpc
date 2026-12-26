@@ -10,8 +10,16 @@ defmodule Lasso.Harness.HeadPollQuotaBackoffTest do
   @interval_ms 3_000
   @throttled {:status, 429, [{"retry-after", "1"}],
               %{error: %{code: 429, message: "Too many requests"}}}
+  @spent {:status, 429, [{"retry-after", "1"}],
+          %{
+            error: %{
+              code: 429,
+              message:
+                "Monthly capacity limit exceeded. Upgrade your scaling policy for continued service."
+            }
+          }}
 
-  test "an HTTP 429 naming exhausted monthly capacity holds head polling for an hour" do
+  test "an HTTP 429 naming exhausted monthly capacity spaces head polls further apart each time" do
     unique = Lasso.Test.Harness.Unique.integer()
 
     [quota, throttle, backup] =
@@ -31,26 +39,14 @@ defmodule Lasso.Harness.HeadPollQuotaBackoffTest do
         )
 
       try do
-        # Both routes answer their next poll with the same HTTP 429 and a one-second
-        # Retry-After; only the JSON-RPC message differs. The throttle's answer is held
-        # so its cooldown can be timed from the moment it is sent.
+        # Both routes answer their next poll with an HTTP 429 and a one-second
+        # Retry-After. The quota route keeps refusing polls and reads; the throttle
+        # refuses once, and its answer is held so its cooldown can be timed from the
+        # moment it is sent.
         token = make_ref()
 
-        Fleet.script(
-          quota,
-          "eth_blockNumber",
-          [
-            {:status, 429, [{"retry-after", "1"}],
-             %{
-               error: %{
-                 code: 429,
-                 message:
-                   "Monthly capacity limit exceeded. Upgrade your scaling policy for continued service."
-               }
-             }}
-          ],
-          {:answer, "0x3e8"}
-        )
+        Fleet.script(quota, "eth_blockNumber", [@spent], @spent)
+        Fleet.script(quota, "eth_getBalance", [], @spent)
 
         Fleet.script(throttle, "eth_blockNumber", [{:hold, token}], {:answer, "0x3e8"})
 
@@ -73,13 +69,13 @@ defmodule Lasso.Harness.HeadPollQuotaBackoffTest do
         # and return to the throttle once its cooldown ends; a late observer only
         # lengthens the measurement.
         Settle.at("throttled route held", sent_at + 200, fn ->
-          if read(tenant, fleets) == [backup.name], do: {:ok, :held}
+          if answered_by(tenant, fleets) == backup.name, do: {:ok, :held}
         end)
 
         Settle.at(
           "throttled route released",
           sent_at + 1_300,
-          fn -> if read(tenant, fleets) == [throttle.name], do: {:ok, :released} end,
+          fn -> if answered_by(tenant, fleets) == throttle.name, do: {:ok, :released} end,
           10_000
         )
 
@@ -94,10 +90,15 @@ defmodule Lasso.Harness.HeadPollQuotaBackoffTest do
             do: {:ok, :paced}
         end)
 
-        # Past a 30 s floor, the quota route still serves no read and takes no poll.
+        # Each refusal doubles the quota route's rest, so in its last ten seconds it takes
+        # at most one poll where the three-second cadence would take three or four, and it
+        # still serves no read.
+        wait_until(quota_at + 21_000)
+        early_polls = polls(quota)
+        assert early_polls - quota_polls <= 5
         wait_until(quota_at + 31_000)
-        assert read(tenant, fleets) == [throttle.name]
-        assert polls(quota) == quota_polls
+        assert polls(quota) - early_polls <= 1
+        assert answered_by(tenant, fleets) == throttle.name
       after
         Tenant.close!(tenant)
       end
@@ -115,6 +116,8 @@ defmodule Lasso.Harness.HeadPollQuotaBackoffTest do
 
   defp polls(fleet),
     do: Enum.count(Fleet.drain(fleet), &(&1.request["method"] == "eth_blockNumber"))
+
+  defp answered_by(tenant, fleets), do: tenant |> read(fleets) |> List.last()
 
   defp read(tenant, fleets) do
     params = [
