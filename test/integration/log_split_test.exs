@@ -112,9 +112,12 @@ defmodule Lasso.Integration.LogSplitTest do
       n = number(n)
       opts[:on_header].()
 
+      # A provider whose head is behind may answer with its own newest block instead.
+      shown = n - opts[:header_behind]
+
       if opts[:null_header].(n),
         do: reply(conn, request, nil),
-        else: reply(conn, request, %{"number" => hex(n), "hash" => opts[:hashes].(n)})
+        else: reply(conn, request, %{"number" => hex(shown), "hash" => opts[:hashes].(shown)})
     end
 
     def log(n, hash, data \\ "0x"),
@@ -953,6 +956,19 @@ defmodule Lasso.Integration.LogSplitTest do
     assert List.last(response["result"])["blockNumber"] == Upstream.hex(@head)
   end
 
+  # Provider a is two blocks behind and answers a header read for the range's last block with
+  # its own newest block, and the newest piece only up to that block. A header for another height
+  # counts as no block, so the newest piece comes from b.
+  test "a header for another height than the range's last block opens nothing", %{chain: chain} do
+    behind = fn from, to -> from..min(to, @head - 2) end
+    start(chain, "split", [{"a", 1_000, rows: behind, header_behind: 2}, {"b", 1_000}])
+
+    response = get_logs(chain, @head - 2_999, @head)
+
+    assert length(response["result"]) == 3_000
+    assert List.last(response["result"])["blockNumber"] == Upstream.hex(@head)
+  end
+
   # Provider a is on a losing branch when the read starts: it has no header for the last block
   # yet, and it answers the newest piece with rows from abandoned blocks below the last block and
   # no row at the last block. It then switches to the canonical branch. Rows below the last block
@@ -1118,6 +1134,7 @@ defmodule Lasso.Integration.LogSplitTest do
             data: opts[:data] || "0x",
             row_hashes: opts[:row_hashes] || opts[:hashes] || (&canonical/1),
             null_header: opts[:null_header] || fn _n -> false end,
+            header_behind: opts[:header_behind] || 0,
             on_header: opts[:on_header] || fn -> :ok end,
             delay: opts[:delay] || fn _from, _to -> 0 end,
             alone: if(opts[:alone], do: :atomics.new(1, [])),

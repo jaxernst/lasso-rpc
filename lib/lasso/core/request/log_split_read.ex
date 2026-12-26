@@ -321,7 +321,7 @@ defmodule Lasso.RPC.LogSplitRead do
     params = [Quantity.encode(read.to), false]
     count = :counters.new(2, [:atomics])
     opts = %{child_opts(run.ctx, until_us, [], count) | provider_override: pin}
-    work = fn -> header(ref, requester.("eth_getBlockByNumber", params, opts)) end
+    work = fn -> header(ref, read.to, requester.("eth_getBlockByNumber", params, opts)) end
     {[], start(run, ref, :header, count, work)}
   end
 
@@ -403,20 +403,23 @@ defmodule Lasso.RPC.LogSplitRead do
   end
 
   # A child's work: the event for the root and the bytes it hands over, if any.
-  defp header(ref, {:ok, %Response.Success{} = response, header_ctx}) do
+  # A header for another height than the one asked counts as no block.
+  defp header(ref, height, {:ok, %Response.Success{} = response, header_ctx}) do
     decoded = Response.Success.decode_result(response)
     Response.Success.release_capacity(response, :split_consumed)
 
     result =
-      case decoded do
-        {:ok, %{"hash" => hash}} when is_binary(hash) -> {:ok, hash}
+      with {:ok, %{"hash" => hash, "number" => number}} when is_binary(hash) <- decoded,
+           {:ok, ^height} <- Quantity.decode(number) do
+        {:ok, hash}
+      else
         _no_block -> :no_block
       end
 
     {{:header, ref, result, lane_sends(header_ctx)}, nil}
   end
 
-  defp header(ref, {:error, error, header_ctx}) do
+  defp header(ref, _height, {:error, error, header_ctx}) do
     error = JError.from(error)
     Capacity.release(error, :split_discarded)
     provider = error.provider_id || provider_id(header_ctx)
