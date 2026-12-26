@@ -106,16 +106,20 @@ defmodule Lasso.Core.Support.ConfiguredValues do
     _kind, _reason -> @unprintable
   end
 
-  # One pattern of every form, longest first, whose percent escapes match in any case.
+  # One pattern of every form, longest first, whose percent escapes match in any case. A
+  # hex form matches in any case too, since an upstream may echo a hex key in upper case.
   defp pattern([]), do: nil
 
   defp pattern(forms) do
     forms
     |> Enum.sort_by(&byte_size/1, :desc)
     |> Enum.map_join("|", fn form ->
-      Regex.replace(~r/%([0-9A-Fa-f])([0-9A-Fa-f])/, Regex.escape(form), fn _, a, b ->
-        "%[#{String.upcase(a)}#{String.downcase(a)}][#{String.upcase(b)}#{String.downcase(b)}]"
-      end)
+      escaped =
+        Regex.replace(~r/%([0-9A-Fa-f])([0-9A-Fa-f])/, Regex.escape(form), fn _, a, b ->
+          "%[#{String.upcase(a)}#{String.downcase(a)}][#{String.upcase(b)}#{String.downcase(b)}]"
+        end)
+
+      if form =~ ~r/^[0-9a-fA-F]+$/, do: "(?i:#{escaped})", else: escaped
     end)
     |> Regex.compile!()
   end

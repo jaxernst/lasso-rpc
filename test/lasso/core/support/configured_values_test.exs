@@ -112,6 +112,20 @@ defmodule Lasso.Core.Support.ConfiguredValuesTest do
     assert ConfiguredValues.mask("0x12abcdef34", ["abcdef34"]) == "0x12abcdef34"
   end
 
+  test "mask/2 replaces a hex key echoed in upper or mixed case, and only a hex key" do
+    key = "5eed5eed5eed5eed5eed5eed5eed5eed"
+    upper = String.upcase(key)
+    mixed = "5EeD5eEd5EED5eed5EeD5eEd5EED5eed"
+    hash = "0x" <> String.duplicate("AB", 32)
+    word = "plantLowerCaseKey0123456789"
+
+    assert ConfiguredValues.mask("0x" <> upper, [key]) == "0x<redacted>"
+    assert ConfiguredValues.mask("key " <> upper, [key]) == "key <redacted>"
+    assert ConfiguredValues.mask("key " <> mixed <> "!", [key]) == "key <redacted>!"
+    assert ConfiguredValues.mask(hash, [key]) == hash
+    assert ConfiguredValues.mask(String.upcase(word), [word]) == String.upcase(word)
+  end
+
   test "mask/2 replaces a value percent-encoded with escapes in mixed case" do
     value = "plant/lower+key0123456789=="
 
