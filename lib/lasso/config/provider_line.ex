@@ -63,7 +63,8 @@ defmodule Lasso.Config.ProviderLine do
 
   @doc """
   A warning for each chain the profile writes with a `chain_id` other than the one the line
-  knows for that name, naming both. The line adds no providers to such a chain.
+  knows for that name, naming both, or with the chain id of another chain the line would set
+  up. The line adds no providers to the first, and leaves out the second.
   """
   @spec chain_id_warnings(term(), String.t() | nil) :: [String.t()]
   def chain_id_warnings(body, slug) when is_map(body) do
@@ -72,14 +73,14 @@ defmodule Lasso.Config.ProviderLine do
         []
 
       {path, items, chains} ->
-        served = for entry <- parse(items, path), chain <- entry.chains, do: chain
+        served = Enum.uniq(for entry <- parse(items, path), chain <- entry.chains, do: chain)
 
         for {name, own} <- Enum.sort(chains),
-            name in served,
-            known = other_chain_id(name, own) do
-          "Chain #{name} in profile #{slug} sets chain_id #{own["chain_id"]}, but the " <>
-            "provider line's #{name} is chain #{known}, so the line adds no providers to it"
-        end
+            known = if(name in served, do: other_chain_id(name, own)),
+            id = own_id(name, own),
+            left_out = Enum.filter(served -- Map.keys(chains), &(shipped_id(&1) == id)),
+            known || left_out != [],
+            do: chain_id_warning(slug, name, own, known, left_out)
     end
   catch
     # A profile with errors gives no warnings: loading it reports the error.
@@ -87,6 +88,32 @@ defmodule Lasso.Config.ProviderLine do
   end
 
   def chain_id_warnings(_body, _slug), do: []
+
+  defp chain_id_warning(slug, name, own, known, left_out) do
+    id = own_id(name, own)
+    also = Enum.join(left_out, ", ")
+
+    case known do
+      nil ->
+        "Chain #{name} in profile #{slug} is chain #{id}, so the provider line leaves out " <>
+          "#{also}, which has that chain id"
+
+      known when left_out == [] ->
+        "Chain #{name} in profile #{slug} sets chain_id #{id}, but the provider line's " <>
+          "#{name} is chain #{known}, so the line adds no providers to it"
+
+      known ->
+        "Chain #{name} in profile #{slug} sets chain_id #{id}, but the provider line's " <>
+          "#{name} is chain #{known}, so the line adds no providers to it and leaves out " <>
+          "#{also}, which has that chain id"
+    end
+  end
+
+  defp shipped_id(name), do: ProviderTable.chain_settings(name)["chain_id"]
+
+  # The chain id of a chain the profile writes: its own, else the one the line knows.
+  defp own_id(_name, %{"chain_id" => id}) when is_integer(id), do: id
+  defp own_id(name, _own), do: shipped_id(name)
 
   # The chain id the line knows for `name` when the profile writes another one, else nil.
   defp other_chain_id(name, %{"chain_id" => id}) when is_integer(id) do
@@ -278,8 +305,20 @@ defmodule Lasso.Config.ProviderLine do
     end
   end
 
+  # A line chain the profile doesn't write is left out when a chain the profile writes has its
+  # chain id: a profile can't hold one chain id twice.
   defp build(entries, own) do
-    names = Enum.uniq(Map.keys(own) ++ Enum.flat_map(entries, & &1.chains))
+    own_ids = for {name, chain} <- own, id = own_id(name, chain), into: MapSet.new(), do: id
+
+    line_names =
+      for entry <- entries,
+          name <- entry.chains,
+          not Map.has_key?(own, name),
+          not MapSet.member?(own_ids, shipped_id(name)),
+          uniq: true,
+          do: name
+
+    names = Map.keys(own) ++ line_names
 
     for name <- names, chain = chain(name, entries, Map.get(own, name)), into: %{} do
       {name, chain}
