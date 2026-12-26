@@ -286,6 +286,7 @@ defmodule Lasso.Integration.LogSplitTest do
                attempts: attempts,
                dispatch_certainty: :indeterminate
              } = only_outcome(chain)
+
       assert attempts == sends + peer_sends
     end
 
