@@ -2364,12 +2364,11 @@ defmodule Lasso.Integration.LogEvidenceTest do
       assert %{"result" => []} = get_logs(chain, %{"address" => @absent})
     end
 
-    # Both routes failing keeps their order, so every fetch reads both.
-    assert calls() == %{
-             {"a", "eth_getLogs"} => 8,
-             {"b", "eth_getBlockByNumber"} => 8,
-             {"a", "eth_getBlockByNumber"} => 8
-           }
+    # Both routes failing keeps their order, so every fetch reads both. The first empty answer
+    # also starts a's own header when it arrives before b's read has failed.
+    {own, seen} = Map.pop(calls(), {"a", "eth_getBlockByNumber"})
+    assert own in [8, 9]
+    assert seen == %{{"a", "eth_getLogs"} => 8, {"b", "eth_getBlockByNumber"} => 8}
   end
 
   test "evidence reads leave a half-open circuit's next attempt alone", %{chain: chain} do
