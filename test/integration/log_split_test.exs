@@ -301,6 +301,35 @@ defmodule Lasso.Integration.LogSplitTest do
     assert length(for {_name, "eth_getLogs", _params} <- calls(), do: :send) <= 3 + 4
   end
 
+  test "a range older than every provider's history is refused as a whole read is, with zero calls",
+       %{chain: chain} do
+    start(chain, "on", [
+      {"a", 1_000, history: %{block: 20_000}},
+      {"b", 1_000, history: %{block: 20_000}}
+    ])
+
+    response = get_logs(chain, 10_001, 13_000)
+
+    assert response["error"]["message"] =~ "older than the history"
+    assert calls() == []
+  end
+
+  test "a read its providers' request budgets cannot cover in time is refused with zero calls",
+       %{chain: chain} do
+    budget = %{requests_per_second: 1 / 86_400, burst: 4}
+
+    start(chain, "on", [
+      {"a", 1_000, budget: budget},
+      {"b", 1_000, budget: budget},
+      {"c", 1_000, history: %{block: 30_000}}
+    ])
+
+    response = get_logs(chain, 10_001, 20_000)
+
+    assert response["error"]["code"] == -32_005
+    assert calls() == []
+  end
+
   test "a chain's piece cap decides which reads split", %{chain: chain} do
     start(chain, "on", [{"a", 1_000}, {"b", 1_000}], "off", %{split_logs_max_pieces: 4})
 
@@ -396,8 +425,15 @@ defmodule Lasso.Integration.LogSplitTest do
                    name: name,
                    priority: priority,
                    url: "http://#{name}.localhost:#{:ranch.get_port(ref)}",
-                   capabilities: %{limits: %{max_block_range: span}}
-                 },
+                   capabilities: %{
+                     limits:
+                       Map.merge(
+                         %{max_block_range: span},
+                         if(opts[:history], do: %{history_from: opts[:history]}, else: %{})
+                       )
+                   }
+                 }
+                 |> Map.merge(if(opts[:budget], do: %{request_budget: opts[:budget]}, else: %{})),
                  validate: false
                )
     end

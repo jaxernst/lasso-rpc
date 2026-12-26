@@ -160,6 +160,22 @@ defmodule Lasso.Core.Transport.UpstreamAdmission do
     (burst - committed) * 2 >= burst
   end
 
+  @doc """
+  How many sends the bucket admits from now until `until_us`, a monotonic microsecond time: the
+  tokens it holds now and those it refills by then. It reads the schedule without spending
+  from it.
+  """
+  @spec budget_sends(budget(), integer()) :: non_neg_integer()
+  def budget_sends(
+        %{config: %{requests_per_second: rate, burst: burst}, counters: counters},
+        until_us
+      ) do
+    now = System.monotonic_time(:microsecond)
+    interval = ceil(1_000_000 / rate)
+    committed = div(max(:atomics.get(counters, 1), now) - now + interval - 1, interval)
+    max(burst - committed, 0) + div(max(until_us - now, 0), interval)
+  end
+
   @spec budget_stats(budget() | nil) :: map() | nil
   def budget_stats(nil), do: nil
 

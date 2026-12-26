@@ -19,6 +19,7 @@ defmodule Lasso.RPC.LogSplitRead do
 
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Support.LogRangeLimit
+  alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.JSONRPC.Quantity
   alias Lasso.Providers.InstanceState
@@ -69,7 +70,7 @@ defmodule Lasso.RPC.LogSplitRead do
   """
   @spec run(map(), RequestContext.t(), (-> term()), requester()) :: term()
   def run(read, ctx, whole, requester) do
-    case LogSplit.plan(plan_read(read, ctx, [], :none), providers(read), settings(read)) do
+    case LogSplit.plan(plan_read(read, ctx, [], :none), providers(read, ctx), settings(read)) do
       {:pieces, plan} -> root(read, ctx, plan, requester, [], 0)
       {:range, size} when is_integer(size) -> {:error, LogRangeLimit.declared_refusal(size), ctx}
       {:busy, retry_at} -> {:error, busy(retry_at), ctx}
@@ -96,7 +97,7 @@ defmodule Lasso.RPC.LogSplitRead do
     whole = if category == :timeout, do: :timeout, else: :failed
     failed = if is_binary(error.provider_id), do: [error.provider_id], else: []
 
-    case LogSplit.plan(plan_read(read, ctx, failed, whole), providers(read), settings(read)) do
+    case LogSplit.plan(plan_read(read, ctx, failed, whole), providers(read, ctx), settings(read)) do
       {:pieces, plan} -> root(read, ctx, plan, requester, failed, 1)
       {:busy, retry_at} -> {:error, busy(retry_at), ctx}
       _today -> result
@@ -371,8 +372,9 @@ defmodule Lasso.RPC.LogSplitRead do
       first_try_percent: Budget.first_try_percent()
     }
 
-  defp providers(%{plan: plan}) do
+  defp providers(%{plan: plan, head: head}, ctx) do
     now_ms = now_ms()
+    deadline_us = RequestContext.deadline_us(ctx)
 
     for provider <- plan.providers do
       %{
@@ -380,12 +382,21 @@ defmodule Lasso.RPC.LogSplitRead do
         operator: SiblingLast.operator(%{template_provider_config: provider.config}),
         declared: declared(provider),
         served: served(provider, plan),
-        oldest: nil,
+        oldest: oldest(provider.history_from, head),
         rest_until: rest_until(provider, now_ms),
-        budget: nil
+        budget: budget(provider.config, deadline_us)
       }
     end
   end
+
+  defp oldest(%{logs: {:block, first}}, _head), do: first
+  defp oldest(%{logs: {:age, age}}, head), do: max(head - age, 0)
+  defp oldest(_history_from, _head), do: nil
+
+  defp budget(%{request_budget_handle: bucket}, deadline_us) when is_map(bucket),
+    do: UpstreamAdmission.budget_sends(bucket, deadline_us)
+
+  defp budget(_config, _deadline_us), do: nil
 
   defp declared(%{capabilities: %{limits: %{max_block_range: cap}}}) when is_integer(cap), do: cap
   defp declared(_provider), do: nil
