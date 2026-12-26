@@ -15,7 +15,8 @@ defmodule Lasso.RPC.RoutingPlan do
                 routing: nil,
                 route: nil,
                 verify_logs: "off",
-                split_logs: "off"
+                split_logs: "off",
+                split_logs_max_pieces: 32
               ]
 
   alias Lasso.Config.ChainConfig.Routing
@@ -47,7 +48,8 @@ defmodule Lasso.RPC.RoutingPlan do
           routing: Routing.t() | nil,
           route: Routing.route() | nil,
           verify_logs: String.t(),
-          split_logs: String.t()
+          split_logs: String.t(),
+          split_logs_max_pieces: pos_integer()
         }
 
   @doc """

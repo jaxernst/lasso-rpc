@@ -84,6 +84,7 @@ defmodule Lasso.Config.FileSchema do
     "head_policy" => {:enum, ["off", "local", "global"]},
     "verify_logs" => :log_check_level,
     "split_logs" => {:enum, ["off", "on"]},
+    "split_logs_max_pieces" => :positive,
     "routes" => @routes,
     "providers" => {:list, @provider},
     "monitoring" => @monitoring,

@@ -243,7 +243,7 @@ defmodule Lasso.Integration.LogSplitTest do
   test "a read needing more pieces than allowed is refused with zero calls", %{chain: chain} do
     start(chain, "on", [{"a", 1_000}, {"b", 1_000}])
 
-    response = get_logs(chain, 10_001, 30_000)
+    response = get_logs(chain, 10_001, 50_000)
 
     assert response["error"]["code"] == -32_005
     assert calls() == []
@@ -288,6 +288,16 @@ defmodule Lasso.Integration.LogSplitTest do
     assert length(for {_name, "eth_getLogs", _params} <- calls(), do: :send) <= 3 + 4
   end
 
+  test "a chain's piece cap decides which reads split", %{chain: chain} do
+    start(chain, "on", [{"a", 1_000}, {"b", 1_000}], "off", %{split_logs_max_pieces: 4})
+
+    assert length(get_logs(chain, 10_001, 13_000)["result"]) == 3_000
+    flush()
+
+    assert get_logs(chain, 10_001, 15_000)["error"]["code"] == -32_005
+    assert calls() == []
+  end
+
   test "a tail rewritten between the two header reads is read again and served once", %{
     chain: chain
   } do
@@ -317,15 +327,22 @@ defmodule Lasso.Integration.LogSplitTest do
     refute response["result"]
   end
 
-  defp start(chain, split, upstreams, verify \\ "off") do
+  defp start(chain, split, upstreams, verify \\ "off", settings \\ %{}) do
     :ok =
-      ChainHelper.put_chain("public", chain, %{
-        display_name: "Log split",
-        providers: [],
-        block_time_ms: 2_000,
-        split_logs: split,
-        verify_logs: verify
-      })
+      ChainHelper.put_chain(
+        "public",
+        chain,
+        Map.merge(
+          %{
+            display_name: "Log split",
+            providers: [],
+            block_time_ms: 2_000,
+            split_logs: split,
+            verify_logs: verify
+          },
+          settings
+        )
+      )
 
     for {spec, priority} <- Enum.with_index(upstreams, 1) do
       {name, span, opts} =

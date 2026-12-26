@@ -323,6 +323,7 @@ defmodule Lasso.Config.Backend.File do
       head_policy: Map.get(chain_data, "head_policy", "off"),
       verify_logs: Map.get(chain_data, "verify_logs", "off"),
       split_logs: Map.get(chain_data, "split_logs", "off"),
+      split_logs_max_pieces: Map.get(chain_data, "split_logs_max_pieces", 32),
       providers: providers,
       routing: parse_routing!(chain_name, chain_data, providers),
       monitoring:

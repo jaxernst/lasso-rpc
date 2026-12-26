@@ -27,7 +27,6 @@ defmodule Lasso.RPC.LogSplitRead do
   alias LassoCore.{Budget, LogSplit}
   alias LassoCore.Engine.Split
 
-  @max_pieces 8
   @floor_ms 250
   @split_failures [:log_range_limit, :rate_limit, :timeout]
 
@@ -70,7 +69,7 @@ defmodule Lasso.RPC.LogSplitRead do
   """
   @spec run(map(), RequestContext.t(), (-> term()), requester()) :: term()
   def run(read, ctx, whole, requester) do
-    case LogSplit.plan(plan_read(read, ctx, [], :none), providers(read), settings()) do
+    case LogSplit.plan(plan_read(read, ctx, [], :none), providers(read), settings(read)) do
       {:pieces, plan} -> root(read, ctx, plan, requester, [], 0)
       {:range, size} when is_integer(size) -> {:error, LogRangeLimit.declared_refusal(size), ctx}
       {:busy, retry_at} -> {:error, busy(retry_at), ctx}
@@ -97,7 +96,7 @@ defmodule Lasso.RPC.LogSplitRead do
     whole = if category == :timeout, do: :timeout, else: :failed
     failed = if is_binary(error.provider_id), do: [error.provider_id], else: []
 
-    case LogSplit.plan(plan_read(read, ctx, failed, whole), providers(read), settings()) do
+    case LogSplit.plan(plan_read(read, ctx, failed, whole), providers(read), settings(read)) do
       {:pieces, plan} -> root(read, ctx, plan, requester, failed, 1)
       {:busy, retry_at} -> {:error, busy(retry_at), ctx}
       _today -> result
@@ -133,7 +132,7 @@ defmodule Lasso.RPC.LogSplitRead do
         parallel: 1,
         deadline_us: RequestContext.deadline_us(ctx),
         floor_us: @floor_ms * 1_000,
-        max_pieces: @max_pieces,
+        max_pieces: read.plan.split_logs_max_pieces,
         tail: read.to >= read.head - LogSplit.depth(read.block_time_ms) + 1
       })
 
@@ -364,10 +363,10 @@ defmodule Lasso.RPC.LogSplitRead do
     }
   end
 
-  defp settings,
+  defp settings(%{plan: plan}),
     do: %{
       split?: true,
-      max_pieces: @max_pieces,
+      max_pieces: plan.split_logs_max_pieces,
       floor_ms: @floor_ms,
       first_try_percent: Budget.first_try_percent()
     }

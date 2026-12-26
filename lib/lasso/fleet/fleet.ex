@@ -346,6 +346,7 @@ defmodule Lasso.Fleet do
       routing: chain_config.routing,
       verify_logs: Map.get(chain_config, :verify_logs, "off"),
       split_logs: Map.get(chain_config, :split_logs, "off"),
+      split_logs_max_pieces: Map.get(chain_config, :split_logs_max_pieces, 32),
       provider_priorities: Map.new(providers, &{&1.id, &1.priority}),
       head_scope: head_scope
     }
@@ -452,6 +453,11 @@ defmodule Lasso.Fleet do
         Map.get(chain, :split_logs, "off") not in ["off", "on"]
       end) ->
         {:error, :invalid_split_logs}
+
+      Enum.any?(chains, fn {_, chain} ->
+        Map.get(chain, :split_logs_max_pieces, 32) not in 1..256
+      end) ->
+        {:error, :invalid_split_logs_max_pieces}
 
       Enum.any?(chains, fn {_, chain} -> Map.get(chain, :head_policy) == "global" end) and
           not global_publication? ->

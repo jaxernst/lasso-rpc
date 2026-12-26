@@ -64,6 +64,23 @@ defmodule Lasso.Config.FileSchemaTest do
     assert {:error, :invalid_verify_logs} = Lasso.Fleet.validate_profile_spec(published, false)
   end
 
+  test "a chain's split piece cap is 32 unless set, and one past 256 is refused", ctx do
+    write_profile(ctx, body())
+    assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
+    assert spec.chains["local"].split_logs_max_pieces == 32
+
+    write_profile(ctx, body("url: https://rpc.example.com", "split_logs_max_pieces: 128"))
+    assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
+    assert spec.chains["local"].split_logs_max_pieces == 128
+
+    for cap <- [0, 257] do
+      published = put_in(spec.chains["local"].split_logs_max_pieces, cap)
+
+      assert {:error, :invalid_split_logs_max_pieces} =
+               Lasso.Fleet.validate_profile_spec(published, false)
+    end
+  end
+
   test "shipped profiles pass strict validation", _ctx do
     assert {:ok, profiles} = FileBackend.load_all(%{profiles_dir: "config/profiles"})
     assert Enum.any?(profiles, &(&1.slug == "public"))
