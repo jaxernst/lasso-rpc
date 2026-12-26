@@ -854,18 +854,20 @@ heights at once, and the steps run one after another unless noted:
   answered neither side, within the request's routing scope, so that with one side disproven a
   third header can still refute the other; an instance that does not
   return them all in time gives way to the next, which is asked for all of them again, and a
-  block one answer has no evidence of yet is fetched by hash. When the answers' rows already
-  name different blocks at some height, the first such instance's headers are read beside the
-  evidence, and the proof takes them only where it would read them; those reads are wasted when
-  both answers end disproven or that instance is no longer first, at most one header per
-  differing height, and a dropped read still holds its fetch slot until it ends.
+  block one answer has no evidence of yet is fetched by hash. When the answers' rows
+  name different blocks at some height, or only one has rows there, the first such instance's
+  headers are read beside the evidence, and the proof takes them only where it would read them;
+  those reads are wasted when the proof needs no third header, both answers end disproven or that
+  instance is no longer first, at most one header per differing height, and a dropped read still
+  holds its fetch slot until it ends.
 
 Each answer keeps the tracked head snapshot of the instance that answered, recorded with its
 observation time when the attempt was sent, across failover and missing-block recovery. The proof
 makes up to two own-header reads per checked height, one per answering side; third-operator
-reads and retries can add calls. A proof that ends at its deadline with reads still out reports a
-disagreement it leaves unsettled as `proof_late`, as it does when its result comes after the
-deadline. With `:log_quorum_proof_extend_ms` set above the 500 ms proof budget, a proof cut at
+reads and retries can add calls. A proof that runs to its deadline because a read, a third instance's headers among them, did
+not come back in time reports a disagreement it leaves unsettled as `proof_late`, as it does
+when its result comes after the deadline, and an answer it serves over a disproven one carries
+the same reason. With `:log_quorum_proof_extend_ms` set above the 500 ms proof budget, a proof cut at
 its deadline whose outcome would be the dispute error is read again once, until proof start plus
 that time or 50 ms before the caller's deadline, whichever comes first; the setting is unset by
 default. Lasso infers an operator key from the known vendor

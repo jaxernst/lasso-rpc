@@ -188,8 +188,9 @@ defmodule LassoCore.Engine.Quorum do
   @doc """
   Per proven block and side, `:matched`, `:contradicted` or `:unproven`, and per side the blocks
   whose own header read found no block (`facts.missing`) or a header (`facts.reached`); a
-  failed read proves neither. `facts.cut` is true when the proof ended at its deadline with
-  reads still out; a disagreement it leaves unsettled is then `:proof_late`.
+  failed read proves neither. `facts.cut` is true when the proof ran to its deadline with a read
+  not back in time; a disagreement it leaves unsettled is then `:proof_late`, and an answer served
+  over a disproven one says so.
   """
   @spec proven(map(), term()) :: map()
   def proven(

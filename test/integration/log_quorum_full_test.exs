@@ -477,6 +477,25 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert_released(context)
     end
 
+    test "stay disputed when the lane left has no rows and the third instance is slow",
+         %{chain: chain, canonical: canonical, side: side} = context do
+      below = at(canonical, block_number() - 1)
+      other = moved(canonical, %{"extraData" => "0x02"})
+      slow = &Map.put(&1, :evidence_ms, 40)
+      third = Map.put(fixture(blocks([below, canonical])), :by_number, {:slow, 350})
+
+      add_upstreams(chain, [
+        {"a", rows_of(below), slow.(fixture(blocks([below, emptied(side)])))},
+        {"b", rows_of(other), slow.(fixture(blocks([below, other])))},
+        {"c", rows_of(below) ++ rows_of(canonical), third}
+      ])
+
+      assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} =
+               meta(chain, block_filter())
+
+      assert_released(context, :any)
+    end
+
     test "mark the lane left late when the third instance's headers come after the proof",
          %{chain: chain, canonical: canonical, side: side} = context do
       below = at(canonical, block_number() - 1)

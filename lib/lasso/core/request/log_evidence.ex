@@ -56,6 +56,9 @@ defmodule Lasso.RPC.LogEvidence do
   @max_fetches 32
   @max_proof_fetches 8
   @proof_poll_ms 5
+  # Reads time themselves out at the proof's deadline, rounded down to the millisecond, so a proof
+  # that waited on a read that never answered ends a few milliseconds before it.
+  @deadline_slack_us 20_000
   @lookahead 3
   @decoders %{null: nil, object_finish: &__MODULE__.__object_finish__/2}
   @receipts_heap_words 262_144
@@ -271,8 +274,8 @@ defmodule Lasso.RPC.LogEvidence do
   the blocks where the third upstream's header read beside it named a block other than the
   evidence's, and `facts.beyond` the blocks where that side has rows the evidence's receipts
   cannot judge. A failed read is in none, and evidence from an upstream whose operator is unknown
-  is in neither source list. `facts.cut` is true when the proof ended at `deadline_us` with
-  reads still out.
+  is in neither source list. `facts.cut` is true when the proof ran to `deadline_us`, so a read
+  it made, a third instance's headers among them, did not come back in time.
   Without `verify_logs: full` every block is `:unproven` and nothing is read.
   """
   @spec prove(
@@ -367,7 +370,7 @@ defmodule Lasso.RPC.LogEvidence do
           corroborated: third,
           backed: backed(own_heads, named_by_third, rows, numbers),
           refuted: refuted,
-          cut: deadline_us - now_us() < 1_000
+          cut: deadline_us - now_us() < @deadline_slack_us
         })
 
       {:log_proof, Map.put(confirmed, :facts, facts)}
@@ -809,21 +812,18 @@ defmodule Lasso.RPC.LogEvidence do
     end)
   end
 
-  # When the sides' rows already name different blocks at some height, every differing height will
-  # be asked of a third instance, so the first one's headers by number are read beside the
-  # evidence rather than after it. Their results are taken only where the proof would read that
-  # instance's header, after the evidence, and settle nothing before it does.
+  # When the sides' rows name different blocks at some height, or only one side has rows there, a
+  # third instance's header is likely to be asked for, so the first one's headers by number for
+  # every differing height are read beside the evidence rather than after it. Their results are
+  # taken only where the proof would read that instance's header, after the evidence, and settle
+  # nothing before it does.
   defp read_third(plan, {sides, rows}, numbers, until_us) do
     {lane, _raw} = sides.lane
     {peer, _raw} = sides.peer
 
-    forked? =
-      Enum.any?(numbers, fn n ->
-        named_in(rows.lane, n) not in [nil, named_in(rows.peer, n)] and
-          named_in(rows.peer, n) != nil
-      end)
+    apart? = Enum.any?(numbers, &(named_in(rows.lane, &1) != named_in(rows.peer, &1)))
 
-    with true <- forked?,
+    with true <- apart?,
          [route | _] <-
            third_routes(plan, {:number, Enum.max(numbers)}, [lane, peer], lane, until_us) do
       pending =
