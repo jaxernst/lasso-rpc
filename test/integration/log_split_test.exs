@@ -5,6 +5,7 @@ defmodule Lasso.Integration.LogSplitTest do
   """
   use ExUnit.Case, async: false
 
+  alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.Providers
   alias Lasso.RPC.ChainState
   alias Lasso.Testing.ChainHelper
@@ -87,7 +88,7 @@ defmodule Lasso.Integration.LogSplitTest do
 
         true ->
           send(opts[:observer], {:served, opts[:name], from, to})
-          rows = for n <- opts[:rows].(from, to), do: log(n, opts[:row_hashes].(n))
+          rows = for n <- opts[:rows].(from, to), do: log(n, opts[:row_hashes].(n), opts[:data])
           reply(conn, request, rows)
       end
     end
@@ -113,11 +114,11 @@ defmodule Lasso.Integration.LogSplitTest do
         else: reply(conn, request, %{"number" => hex(n), "hash" => opts[:hashes].(n)})
     end
 
-    def log(n, hash),
+    def log(n, hash, data \\ "0x"),
       do: %{
         "address" => "0x" <> String.duplicate("aa", 20),
         "topics" => [],
-        "data" => "0x",
+        "data" => data,
         "blockNumber" => hex(n),
         "blockHash" => hash,
         "transactionHash" => "0x" <> String.duplicate("bb", 32),
@@ -264,6 +265,21 @@ defmodule Lasso.Integration.LogSplitTest do
     headers = for {name, "eth_getBlockByNumber", _params} <- calls(), do: name
     assert [first, second, _closing] = headers
     assert first != second
+  end
+
+  test "pieces that together pass one answer's byte limit get the error a whole read that large gets",
+       %{chain: chain} do
+    # About 6 MB a piece of 1,000 rows, so two pieces fit one answer and three do not.
+    start(chain, "split", [{"a", 1_000, data: "0x" <> String.duplicate("ab", 3_000)}])
+    baseline = UpstreamAdmission.stats().response_bytes
+
+    assert length(get_logs(chain, 10_001, 12_000)["result"]) == 2_000
+    assert settled?(fn -> UpstreamAdmission.stats().response_bytes == baseline end)
+
+    response = get_logs(chain, 10_001, 13_000)
+    assert %{"code" => -32_005} = response["error"]
+    refute response["result"]
+    assert settled?(fn -> UpstreamAdmission.stats().response_bytes == baseline end)
   end
 
   test "a piece no provider can serve fails the whole read, never a shorter list", %{
@@ -780,6 +796,7 @@ defmodule Lasso.Integration.LogSplitTest do
             rows: opts[:rows] || fn from, to -> from..to end,
             too_many: opts[:too_many] || fn _from, _to -> false end,
             hashes: opts[:hashes] || (&canonical/1),
+            data: opts[:data] || "0x",
             row_hashes: opts[:row_hashes] || opts[:hashes] || (&canonical/1),
             null_header: opts[:null_header] || fn _n -> false end,
             on_header: opts[:on_header] || fn -> :ok end,
@@ -898,6 +915,19 @@ defmodule Lasso.Integration.LogSplitTest do
   end
 
   # The sends of the read just made, and the widths of the log reads answered with rows.
+  defp settled?(check, tries \\ 50) do
+    cond do
+      check.() -> true
+      tries == 0 -> false
+      true -> settle_again(check, tries)
+    end
+  end
+
+  defp settle_again(check, tries) do
+    Process.sleep(20)
+    settled?(check, tries - 1)
+  end
+
   defp requests(acc \\ []) do
     receive do
       {:request, method, origin, result} -> requests([{method, origin, result} | acc])

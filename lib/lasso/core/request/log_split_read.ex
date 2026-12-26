@@ -19,7 +19,7 @@ defmodule Lasso.RPC.LogSplitRead do
   """
 
   alias Lasso.Core.Request.ExecutionScope
-  alias Lasso.Core.Support.LogRangeLimit
+  alias Lasso.Core.Support.{ErrorNormalizer, LogRangeLimit}
   alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.JSONRPC.Quantity
@@ -176,6 +176,7 @@ defmodule Lasso.RPC.LogSplitRead do
       children: %{},
       monitors: %{},
       held: %{},
+      bytes: 0,
       errors: %{},
       order: [],
       sent: sent,
@@ -231,7 +232,8 @@ defmodule Lasso.RPC.LogSplitRead do
     end
   end
 
-  # Takes a child's held bytes from it; bytes that cannot be taken fail the piece.
+  # Takes a child's held bytes from it; bytes that cannot be taken fail the piece. The pieces
+  # held together may hold no more bytes than one answer may, so a piece past that ends the read.
   defp adopt(tag, event, result, run) do
     %{ref: ref, pid: pid, monitor: monitor} = Map.fetch!(run.children, tag)
     Process.demonitor(monitor, [:flush])
@@ -239,8 +241,15 @@ defmodule Lasso.RPC.LogSplitRead do
 
     case Capacity.accept(result, pid, tag) do
       {:ok, response, %{range: range, rows: rows}} ->
-        held = %{range: range, rows: rows, response: response}
-        {event, %{run | held: Map.put(run.held, ref, held)}}
+        bytes = run.bytes + byte_size(response.raw_bytes)
+
+        if bytes > UpstreamAdmission.response_limit() do
+          Response.Success.release_capacity(response, :split_discarded)
+          {:too_large, run}
+        else
+          held = %{range: range, rows: rows, response: response}
+          {event, %{run | held: Map.put(run.held, ref, held), bytes: bytes}}
+        end
 
       {:error, :response_handoff_failed, %{failure: failure}} ->
         {{:piece, ref, {:failed, failure}}, run}
@@ -425,9 +434,21 @@ defmodule Lasso.RPC.LogSplitRead do
     id = Jason.encode!(ctx.rpc_request["id"])
     bytes = IO.iodata_to_binary([~s({"jsonrpc":"2.0","id":), id, ~s(,"result":[), body, "]}"])
     {:ok, response} = Response.from_bytes(bytes)
-    release(held)
-    split = %{sources: sources, comparison: comparison, totals: totals}
-    {:ok, response, %{ctx | log_split: split}}
+
+    case charge(response, held, order) do
+      {:ok, response} ->
+        split = %{sources: sources, comparison: comparison, totals: totals}
+        {:ok, response, %{ctx | log_split: split}}
+
+      :refused ->
+        {:error, too_large(), ctx}
+    end
+  end
+
+  defp finish({:error, :too_large, totals}, run) do
+    report(run.ctx, :error, totals)
+    release(run.held)
+    {:error, too_large(), run.ctx}
   end
 
   defp finish({:busy, retry_at_us, totals}, run) do
@@ -459,6 +480,40 @@ defmodule Lasso.RPC.LogSplitRead do
     report(run.ctx, :error, totals)
     release(run.held)
     {:error, JError.new(-32_000, error_message(reason)), run.ctx}
+  end
+
+  # The answer keeps the oldest piece's lease, charged for the answer's bytes too, until it is
+  # written; the other pieces' bytes are freed.
+  defp charge(response, held, [oldest | _rest]) do
+    {%{^oldest => %{response: kept}}, others} = Map.split(held, [oldest])
+    release(others)
+    lease = Capacity.lease(kept)
+
+    case lease && UpstreamAdmission.reserve_retention(lease, byte_size(response.raw_bytes)) do
+      :ok ->
+        {:ok, %{response | capacity_lease: lease}}
+
+      nil ->
+        {:ok, response}
+
+      {:error, _rejection} ->
+        Response.Success.release_capacity(kept, :split_discarded)
+        :refused
+    end
+  end
+
+  # The error one `eth_getLogs` answer over the response limit gets.
+  defp too_large do
+    {:ok, :local, error} =
+      LogRangeLimit.translate(
+        "eth_getLogs",
+        ErrorNormalizer.normalize({:response_limit, :response_too_large},
+          context: :transport,
+          transport: :http
+        )
+      )
+
+    error
   end
 
   defp error_message(:tail_moving),
