@@ -150,8 +150,9 @@ defmodule Lasso.RPC.LogSplitRead do
   # `held` keeps each held piece's answer by its ID, and `order` the IDs the join named, in
   # block order.
   # `sent` holds the sends and comparison sends the whole request made before the pieces. Every
-  # later send is counted on `count` as it goes out, so a piece that failed or was cancelled
-  # still counts what it sent, and a reservation never sent counts nothing.
+  # later send is counted on `count` once it is admitted to go out, so a piece that failed or
+  # was cancelled still counts the sends it started, and a reservation never admitted counts
+  # nothing.
   defp root(read, ctx, plan, requester, {spent, _peer} = sent) do
     state =
       Split.new(%{

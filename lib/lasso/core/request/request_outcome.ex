@@ -87,7 +87,7 @@ defmodule Lasso.RPC.RequestOutcome do
 
   @doc """
   Records a split read's pieces: each piece's provider in block order, the weakest comparison
-  among them, and the read's sends.
+  among them, and the read's sends started.
   """
   @spec put_log_split(Outcome.t(), map() | nil) :: Outcome.t()
   def put_log_split(outcome, nil), do: outcome

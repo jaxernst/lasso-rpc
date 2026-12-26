@@ -56,8 +56,8 @@ defmodule Lasso.RPC.RequestPipeline do
     Selection.SiblingLast
   }
 
-  alias Lasso.RPC.ProviderKnowledge.Decision, as: LearningDecision
   alias Lasso.RPC.LogSplitRead
+  alias Lasso.RPC.ProviderKnowledge.Decision, as: LearningDecision
 
   alias Lasso.RPC.ProviderKnowledge.ShadowAgreement
 
@@ -819,6 +819,7 @@ defmodule Lasso.RPC.RequestPipeline do
   def send_candidate(walk), do: settle_attempt(run_attempt(walk), walk)
 
   @doc "Runs the activated attempt's transport under its owner and returns the outcome."
+  @spec run_attempt(map()) :: term()
   def run_attempt(%{channel: channel, ctx: ctx, attempt: {timeout_ms, _}} = walk),
     do: run_owned_attempt(channel, ctx, walk, timeout_ms)
 
@@ -827,6 +828,7 @@ defmodule Lasso.RPC.RequestPipeline do
   projected breaker effect is a failure and that timed out or ran into its deadline asks for
   a probe.
   """
+  @spec settle_attempt(term(), map()) :: term()
   def settle_attempt(
         outcome,
         %{channel: channel, ctx: ctx, attempt: {_timeout_ms, knowledge_dispatch}} = walk
@@ -982,6 +984,7 @@ defmodule Lasso.RPC.RequestPipeline do
   Admits a quorum peer's channel: its parameters, then a circuit its published state shows
   closed, never waiting on its breaker.
   """
+  @spec admit_peer(map()) :: {:ok, map()} | {:rejected, term()} | {:error, term()}
   def admit_peer(%{ctx: ctx, channel: %Channel{instance_id: instance_id} = channel} = walk)
       when is_binary(instance_id) do
     %{"method" => method, "params" => params} = ctx.rpc_request

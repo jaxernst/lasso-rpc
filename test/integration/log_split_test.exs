@@ -379,15 +379,14 @@ defmodule Lasso.Integration.LogSplitTest do
 
   test "a piece that fails for good answers at once and cancels the pieces still running",
        %{chain: chain} do
-    slow = fn from, _to -> if from == 12_001, do: 0, else: 1_000 end
+    slow = fn from, _to -> if from == 12_001, do: 200, else: 1_000 end
     final = fn from, _to -> if from == 12_001, do: :final, else: false end
     start(chain, "split", [{"a", 1_000, fail: final, delay: slow}, {"b", 1_000, delay: slow}])
 
     watch_totals(chain)
 
-    # The failure can come back before a sibling's request has gone out; such a reservation
-    # counts nothing. A sibling cancelled after it was admitted to send but before its bytes
-    # reached the upstream is counted and never seen there.
+    # The failure comes back after every sibling's request has gone out, so no sibling is
+    # cancelled between being counted and reaching the upstream, and the count is exact.
     for _read <- 1..3 do
       {elapsed_us, response} = :timer.tc(fn -> get_logs(chain, 10_001, 13_000) end)
 
@@ -396,10 +395,11 @@ defmodule Lasso.Integration.LogSplitTest do
       assert elapsed_us < 1_000_000
       Process.sleep(1_200)
       calls = calls()
-      assert length(for {_name, "eth_getLogs", _params} <- calls, do: :send) <= 3
+      assert length(for {_name, "eth_getLogs", _params} <- calls, do: :send) == 3
+      assert_received {:answered, "a", 12_001}
       refute_received {:answered, _name, _from}
       assert_received {:log_split, %{sends: sends, peer_sends: 0}, %{outcome: :error}}
-      assert length(calls) <= sends and sends <= 4
+      assert sends == length(calls)
     end
   end
 
