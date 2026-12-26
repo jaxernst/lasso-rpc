@@ -418,7 +418,8 @@ rounded up) and one budgeted provider, that is 5 pieces at 10 requests a second,
 12 at 25 and 25 at 50; at 100 the read's piece cap of 32 decides first. A piece sent beyond what its read took is
 admitted only while half the burst stays. Sends taken and never made go back
 when the read ends, also when its process is killed, as an HTTP client's
-disconnect does.
+disconnect does; only a process killed in the instant between taking its sends
+and handing them to the window leaves them to the budget's refill.
 
 Provider details show this node's rate/burst and admitted/refused totals per
 upstream. Counts reset with a fresh bucket.
