@@ -93,9 +93,8 @@ defmodule Lasso.RPC.RequestRunner do
       held_logs: nil,
       bypass?: false,
       wait_at: nil,
-      spare: nil,
-      crowded?: false,
-      waiting?: false
+      waiting?: false,
+      seat: nil
     }
 
     result = step(state, {:start, if(range, do: %{log_range: range}, else: %{}), [], %{}})
@@ -264,12 +263,6 @@ defmodule Lasso.RPC.RequestRunner do
       {nil, {:capture_closed, reason}, ctx, _held} ->
         refuse(%{state | walk: %{walk | ctx: ctx}}, id, binding, {:request, reason})
 
-      {nil, rest, ctx, held} when is_struct(state.spare, Channel) and not state.crowded? ->
-        channel = state.spare
-        walk = %{walk | ctx: ctx, channel: channel, source: rest, rest: rest}
-        walk = %{walk | passed_over: List.delete(held, channel)}
-        wait(%{state | walk: walk, spare: :taken}, id, binding)
-
       {nil, rest, ctx, held} when state.wait_at != nil and not state.waiting? ->
         channel = state.wait_at
         walk = %{walk | ctx: ctx, channel: channel, source: rest, rest: rest}
@@ -300,9 +293,29 @@ defmodule Lasso.RPC.RequestRunner do
       refuse(state, id, binding, {:route, :demote})
     else
       case Budget.admit_candidate(ctx.request.budget, RequestContext.since_start_us(ctx)) do
-        {:ok, budget} -> validate(request(state, %{ctx.request | budget: budget}), id, binding)
+        {:ok, budget} -> seat(request(state, %{ctx.request | budget: budget}), id, binding)
         {:error, reason} -> refuse(state, id, binding, {:request, reason})
       end
+    end
+  end
+
+  # A piece of a split read takes its place before the breaker admits it, so a piece waiting for
+  # a place holds no half-open trial and no capacity lease. Any refusal before its send gives
+  # the place back.
+  defp seat(state, id, binding) do
+    case place(state) do
+      {:ok, place} ->
+        validate(%{state | seat: place}, id, binding)
+
+      :full ->
+        state = %{state | wait_at: state.wait_at || state.walk.channel}
+        refuse(state, id, binding, {:route, :pass_over})
+
+      :peer_operator ->
+        refuse(state, id, binding, {:route, :pass_over})
+
+      :timeout ->
+        refuse(state, id, binding, {:request, :deadline_exhausted})
     end
   end
 
@@ -332,22 +345,12 @@ defmodule Lasso.RPC.RequestRunner do
     with {:ok, {instance, transport}, now, fallback} <- Shell.reservation(walk),
          {:ok, budget, timeout} <-
            Budget.reserve_dispatch(ctx.request.budget, instance, transport, now, fallback),
-         {:ok, lease} <- Shell.dispatch_capacity(state.capacity_adapter, walk),
-         {:ok, hold} <- place(state, lease) do
+         {:ok, lease} <- Shell.dispatch_capacity(state.capacity_adapter, walk) do
       if state.wait_at != nil and not state.waiting?, do: count_send(ctx.opts, 3)
-      state = request(state, %{ctx.request | budget: budget})
+      hold = {lease, state.seat}
+      state = request(%{state | seat: nil}, %{ctx.request | budget: budget})
       activate(state, id, binding, Budget.attempt_deadline_us(budget, now, timeout), hold)
     else
-      :full ->
-        walk = Shell.effect(:abandon_receipt, walk)
-        crowded? = state.crowded? or state.wait_at != nil
-        state = %{state | walk: walk, wait_at: state.wait_at || walk.channel, crowded?: crowded?}
-        refuse(state, id, binding, {:route, :pass_over})
-
-      :peer_operator ->
-        walk = Shell.effect(:abandon_receipt, walk)
-        refuse(%{state | walk: walk, spare: walk.channel}, id, binding, {:route, :pass_over})
-
       {:error, :chain_identity_rejected = reason} ->
         walk = Shell.effect(:log_identity_rejection, Shell.effect(:abandon_receipt, walk))
         refuse(skipped(%{state | walk: walk}, reason), id, binding, {:route, :walk_on})
@@ -375,48 +378,29 @@ defmodule Lasso.RPC.RequestRunner do
   # no candidate left the piece goes back to the first provider and waits there for a place
   # until just before its deadline. The newest piece, pinned to the provider of its headers,
   # always waits. Running out while waiting ends the piece as a local time-out that sent
-  # nothing. A moving piece of a compared read passes over a provider of its comparison's
-  # operator. It goes there only when the walk offers no provider of another operator, even a
-  # full one, and the answer is then served as not compared.
-  defp place(
-         %{walk: %{ctx: %{method: "eth_getLogs", opts: %{split_count: count}}}} = state,
-         lease
-       )
+  # nothing. A moving piece of a compared read never goes to a provider of its comparison's
+  # operator: the first provider is always of another operator, so it waits there instead.
+  defp place(%{walk: %{ctx: %{method: "eth_getLogs", opts: %{split_count: count}}}} = state)
        when count != nil do
     %{walk: %{ctx: ctx, channel: channel}} = state
     key = {ctx.chain_id, channel.instance_id}
 
-    entered =
-      cond do
-        state.wait_at != nil and not state.waiting? and state.spare == nil and
-            peer_operator?(state, channel) ->
-          :peer_operator
+    cond do
+      state.wait_at != nil and not state.waiting? and peer_operator?(state, channel) ->
+        :peer_operator
 
-        state.waiting? or state.bypass? or ctx.opts.provider_override != nil ->
-          SplitWindow.enter(
-            key,
-            RequestContext.deadline_us(ctx) - Budget.minimum_attempt_ms() * 1_000
-          )
+      state.waiting? or state.bypass? or ctx.opts.provider_override != nil ->
+        SplitWindow.enter(
+          key,
+          RequestContext.deadline_us(ctx) - Budget.minimum_attempt_ms() * 1_000
+        )
 
-        true ->
-          SplitWindow.try_enter(key)
-      end
-
-    case entered do
-      {:ok, place} ->
-        {:ok, {lease, place}}
-
-      :timeout ->
-        ProviderCapacity.release(lease)
-        {:error, :deadline_exhausted}
-
-      passed ->
-        ProviderCapacity.release(lease)
-        passed
+      true ->
+        SplitWindow.try_enter(key)
     end
   end
 
-  defp place(_state, lease), do: {:ok, {lease, nil}}
+  defp place(_state), do: {:ok, nil}
 
   defp peer_operator?(%{quorum: %{peer: peer}}, channel) do
     case peer_channel(peer) do
@@ -438,9 +422,16 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp peer_channel(_peer), do: nil
 
+  defp vacate(%{seat: nil} = state), do: state
+
+  defp vacate(%{seat: place} = state) do
+    SplitWindow.leave(place)
+    %{state | seat: nil}
+  end
+
   defp let_go({lease, place}) do
     ProviderCapacity.release(lease)
-    if place, do: SplitWindow.leave(place)
+    SplitWindow.leave(place)
     :ok
   end
 
@@ -980,7 +971,7 @@ defmodule Lasso.RPC.RequestRunner do
     do: %{state | walk: %{walk | ctx: %{ctx | request: request}}}
 
   defp refuse(state, id, binding, reason, retry \\ nil) do
-    state = peer_unsent(state, :lane_unsent)
+    state = state |> vacate() |> peer_unsent(:lane_unsent)
 
     state =
       case reason do

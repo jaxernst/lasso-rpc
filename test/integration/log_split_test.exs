@@ -161,6 +161,24 @@ defmodule Lasso.Integration.LogSplitTest do
         )
   end
 
+  defmodule HeldLeases do
+    @behaviour Lasso.RPC.ProviderCapacity
+
+    def acquire(:dispatch, _facts) do
+      {held, observer} = :persistent_term.get(__MODULE__)
+      send(observer, {:leases, :atomics.add_get(held, 1, 1)})
+      {:ok, :lease}
+    end
+
+    def acquire(_kind, _facts), do: {:ok, nil}
+
+    def release(:lease) do
+      {held, _observer} = :persistent_term.get(__MODULE__)
+      :atomics.sub(held, 1, 1)
+      :ok
+    end
+  end
+
   setup do
     chain = 840_000_000 + rem(System.unique_integer([:positive]), 100_000_000)
     previous = Application.get_env(:lasso, :http_client)
@@ -728,7 +746,7 @@ defmodule Lasso.Integration.LogSplitTest do
     refute ["b", "c"] in Map.values(pieces_sent())
   end
 
-  test "under verify_logs full a piece moved to its comparison's operator for want of another is served as not compared",
+  test "under verify_logs full a moved piece never goes to its comparison's operator, even when only that operator has room: it waits, and every read stays compared",
        %{chain: chain} do
     slow = fn _from, _to -> 300 end
 
@@ -743,18 +761,29 @@ defmodule Lasso.Integration.LogSplitTest do
       "full"
     )
 
-    responses = five_reads(chain)
-    sent = pieces_sent()
-    same = for {from, ["b", "c"]} <- sent, do: Upstream.number(from)
-    assert same != []
-
-    for {response, n} <- Enum.with_index(responses) do
+    for response <- five_reads(chain) do
       assert length(response["result"]) == 8_000
-      read = (n * 8_000 + 1)..((n + 1) * 8_000)
-
-      if Enum.any?(same, &(&1 in read)),
-        do: assert(response["lasso_meta"]["log_split"]["comparison"] in ~w(none not_compared))
+      assert response["lasso_meta"]["log_split"]["comparison"] == "compared"
     end
+
+    refute ["b", "c"] in Map.values(pieces_sent())
+  end
+
+  test "a piece waiting for a place holds no capacity lease, so a provider's leases stay with the pieces sending",
+       %{chain: chain} do
+    previous = Application.get_env(:lasso, :provider_capacity)
+    :persistent_term.put(__MODULE__.HeldLeases, {:atomics.new(1, signed: true), self()})
+    Application.put_env(:lasso, :provider_capacity, __MODULE__.HeldLeases)
+    on_exit(fn -> Application.put_env(:lasso, :provider_capacity, previous) end)
+    start(chain, "split", [{"a", 1_000, delay: fn _from, _to -> 300 end}])
+
+    responses =
+      [10_001, 20_001]
+      |> Enum.map(fn from -> Task.async(fn -> get_logs(chain, from, from + 7_999) end) end)
+      |> Task.await_many(15_000)
+
+    for response <- responses, do: assert(length(response["result"]) == 8_000)
+    assert most_leases() in 4..6
   end
 
   for {label, b} <- [
@@ -1378,6 +1407,14 @@ defmodule Lasso.Integration.LogSplitTest do
     )
 
     on_exit(fn -> :telemetry.detach(handler) end)
+  end
+
+  defp most_leases(most \\ 0) do
+    receive do
+      {:leases, held} -> most_leases(max(most, held))
+    after
+      0 -> most
+    end
   end
 
   defp five_reads(chain) do

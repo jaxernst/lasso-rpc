@@ -553,17 +553,19 @@ Before each send the runner checks the live gates in order: the caller and deadl
 (`RequestPipeline.caller_and_deadline/2`), a learned method refusal (which demotes the
 candidate while another remains), the candidate budget (`LassoCore.Budget.admit_candidate/2`),
 admission and the circuit breaker (`RequestPipeline.admit/2`), and the send reservation
-(`LassoCore.Budget.reserve_dispatch/5`). A piece of a split `eth_getLogs` read then takes one
-of its provider's four shared places on that chain (`Lasso.RPC.SplitWindow`), first come, first
-served across every split read, and holds it until its send returns. A piece that finds them
+(`LassoCore.Budget.reserve_dispatch/5`). A piece of a split `eth_getLogs` read takes one of its
+provider's four shared places on that chain (`Lasso.RPC.SplitWindow`) after the candidate budget
+and before admission, so a piece waiting for a place holds no half-open trial and no capacity
+lease; it is first come, first served across every split read, any refusal before the send
+gives the place back, and the piece holds it until its send returns. A piece that finds them
 taken passes over to the next candidate of its own walk, so it reaches only a provider its
 failover could reach, through the same gates, and nothing is recorded against the first. When
 the walk has no candidate left, the piece goes back to the first provider and waits there until
 just before its own deadline; a piece pinned to the provider of its headers always waits. A
-moving piece of a compared read passes over a provider of its comparison's operator and returns
-to it only when the walk offered no provider of another operator, even a full one, where the comparison core serves the answer as
-not compared (`same_operator`). A failover is not a move: its candidate of the same operator is
-marked the same way by the comparison core.
+moving piece of a compared read passes over every provider of its comparison's operator: its
+first provider is always of another operator, so it waits there instead. A failover is not a
+move: a failover candidate of the comparison's operator is served as not compared
+(`same_operator`) by the comparison core.
 Running out ends it as a local deadline that sent nothing, which names no upstream failure, and
 the read's root starts the piece again without that provider. The window monitors each holder and waiter, so a piece whose process
 ends frees its place. No other request enters the window. Before its first piece, a split read
