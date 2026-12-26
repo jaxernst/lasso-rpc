@@ -227,6 +227,80 @@ defmodule Lasso.Integration.LogSplitTest do
     assert length(reads) == length(calls()) - 1
   end
 
+  describe "the Outcome hook" do
+    setup do
+      test = self()
+      previous = Application.fetch_env(:lasso, :outcome_callback)
+      Application.put_env(:lasso, :outcome_callback, &send(test, {:outcome, &1}))
+
+      on_exit(fn ->
+        case previous do
+          {:ok, callback} -> Application.put_env(:lasso, :outcome_callback, callback)
+          :error -> Application.delete_env(:lasso, :outcome_callback)
+        end
+      end)
+    end
+
+    test "gets one billable Outcome for a split read, with every send it started", %{
+      chain: chain
+    } do
+      start(chain, "split", [{"a", 1_000}, {"b", 1_000}])
+
+      assert length(get_logs(chain, 10_001, 13_000)["result"]) == 3_000
+      outcome = only_outcome(chain)
+      sends = length(calls())
+
+      assert %{
+               origin: :client,
+               billable?: true,
+               ending: :upstream_success,
+               upstream_kind: :success,
+               served_provider: nil,
+               attempts: ^sends,
+               log_split: %{sends: ^sends, comparison_sends: 0, pieces: ["a", "b", "a"]}
+             } = outcome
+    end
+
+    test "gets a failed split read as not billable, with its sends", %{chain: chain} do
+      test = self()
+      handler = "log-split-outcome-#{chain}"
+
+      :telemetry.attach(
+        handler,
+        [:lasso, :rpc, :log_split],
+        fn _event, totals, _meta, _config -> send(test, {:log_split, totals}) end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(handler) end)
+      start(chain, "split", [{"a", 1_000, fail: :always}, {"b", 1_000, fail: :always}])
+
+      assert get_logs(chain, 10_001, 13_000)["error"]
+      assert_receive {:log_split, %{sends: sends, peer_sends: peer_sends}}
+      assert sends > 0
+
+      assert %{billable?: false, served_provider: nil, attempts: attempts} = only_outcome(chain)
+      assert attempts == sends + peer_sends
+    end
+
+    test "gets a read sent whole as it would without splitting", %{chain: chain} do
+      start(chain, "split", [{"a", 5_000}, {"b", 1_000}])
+
+      assert length(get_logs(chain, 10_001, 13_000)["result"]) == 3_000
+      outcome = only_outcome(chain)
+
+      assert %{
+               billable?: true,
+               ending: :upstream_success,
+               upstream_kind: :success,
+               served_provider: "a",
+               attempts: 1
+             } = outcome
+
+      refute Map.has_key?(outcome, :log_split)
+    end
+  end
+
   test "with log_ranges off the same read is refused with zero calls", %{chain: chain} do
     start(chain, "single", [{"a", 1_000}, {"b", 1_000}])
 
@@ -1110,6 +1184,13 @@ defmodule Lasso.Integration.LogSplitTest do
     after
       100 -> {sends, served}
     end
+  end
+
+  # The one Outcome the hook got for a request on this chain.
+  defp only_outcome(chain) do
+    assert_receive {:outcome, %{chain_id: ^chain} = outcome}, 1_000
+    refute_receive {:outcome, %{chain_id: ^chain}}, 200
+    outcome
   end
 
   defp sparse, do: fn from, to -> Enum.filter(from..to, &(rem(&1, 1_000) == 0)) end
