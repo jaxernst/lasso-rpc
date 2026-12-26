@@ -1,0 +1,285 @@
+defmodule LassoCore.LogSplitTest do
+  use ExUnit.Case, async: true
+
+  alias LassoCore.LogSplit
+
+  @settings %{
+    split?: true,
+    max_pieces: 8,
+    floor_ms: 250,
+    first_try_percent: LassoCore.Budget.first_try_percent()
+  }
+
+  defp provider(id, span, fields \\ []) do
+    Map.merge(
+      %{
+        id: id,
+        operator: id,
+        declared: span,
+        served: nil,
+        oldest: nil,
+        rest_until: nil,
+        budget: nil
+      },
+      Map.new(fields)
+    )
+  end
+
+  defp read(from, to, fields \\ []) do
+    Map.merge(
+      %{
+        from: from,
+        to: to,
+        head: to + 100_000,
+        block_time_ms: 2_000,
+        now_ms: 0,
+        deadline_ms: 5_000,
+        compare?: false,
+        failed: [],
+        whole: :none
+      },
+      Map.new(fields)
+    )
+  end
+
+  defp plan(read, providers, settings \\ @settings), do: LogSplit.plan(read, providers, settings)
+
+  describe "whether a read is split" do
+    test "never with splitting off" do
+      assert :whole == plan(read(1, 50_000), [provider("a", 100)], %{@settings | split?: false})
+    end
+
+    test "never when two ready providers take the range whole" do
+      assert :whole == plan(read(1, 5_000), [provider("a", 5_000), provider("b", 10_000)])
+    end
+
+    test "not before the whole send when one provider takes the range" do
+      providers = [provider("a", 50_000), provider("b", 10_000), provider("c", 10_000)]
+      assert :whole == plan(read(1, 50_000), providers)
+    end
+
+    test "a provider with no known span may take the range whole" do
+      assert :whole == plan(read(1, 50_000), [provider("a", nil), provider("b", 10_000)])
+    end
+
+    test "after the one whole taker's send fails, into pieces two operators take" do
+      providers = [provider("a", 50_000), provider("b", 10_000), provider("c", 10_000)]
+
+      assert {:pieces, plan} = plan(read(1, 50_000, failed: ["a"], whole: :failed), providers)
+      assert plan.span == 10_000
+      assert plan.paired?
+      assert plan.sends == 9
+
+      assert plan.pieces == [
+               {1, 10_000},
+               {10_001, 20_000},
+               {20_001, 30_000},
+               {30_001, 40_000},
+               {40_001, 50_000}
+             ]
+    end
+
+    test "up front when the only whole taker rests" do
+      providers = [
+        provider("a", 50_000, rest_until: 1_000),
+        provider("b", 10_000),
+        provider("c", 10_000)
+      ]
+
+      assert {:pieces, %{span: 10_000}} = plan(read(1, 50_000), providers)
+    end
+
+    test "up front under comparison when two operators take each piece" do
+      providers = [provider("a", 50_000), provider("b", 10_000), provider("c", 10_000)]
+
+      assert {:pieces, %{span: 10_000, paired?: true}} =
+               plan(read(1, 50_000, compare?: true), providers)
+    end
+
+    test "whole under comparison when no two operators take pieces that fit" do
+      providers = [provider("a", 50_000), provider("b", 101), provider("c", 101)]
+      assert :whole == plan(read(1, 50_000, compare?: true), providers)
+    end
+  end
+
+  describe "piece size" do
+    test "the widest one operator takes when two operators' span needs more than the cap" do
+      providers = [provider("a", 2_001), provider("b", 101)]
+
+      assert {:pieces, plan} = plan(read(1_000, 5_999), providers)
+      assert plan.span == 2_001
+      refute plan.paired?
+      assert plan.pieces == [{1_000, 1_997}, {1_998, 3_998}, {3_999, 5_999}]
+    end
+
+    test "a read the one wide provider failed is refused when the rest needs more than the cap" do
+      providers = [provider("a", 2_001), provider("b", 101)]
+
+      assert :whole == plan(read(1, 1_000), providers)
+      assert {:range, 808} == plan(read(1, 1_000, failed: ["a"], whole: :failed), providers)
+    end
+
+    test "two providers of one operator are not a pair" do
+      providers = [provider("a", 10_000, operator: :x), provider("b", 10_000, operator: :x)]
+      assert {:pieces, %{span: 10_000, paired?: false}} = plan(read(1, 50_000), providers)
+    end
+
+    test "a provider whose operator is unknown pairs with no one" do
+      providers = [provider("a", 10_000), provider("b", 10_000, operator: nil)]
+      assert {:pieces, %{paired?: false}} = plan(read(1, 50_000), providers)
+    end
+
+    test "a declared span wins over a served one, and a served one counts without it" do
+      assert {:pieces, %{span: 10_000}} =
+               plan(read(1, 50_000), [
+                 provider("a", 10_000, served: 50_000),
+                 provider("b", 10_000)
+               ])
+
+      assert :whole ==
+               plan(read(1, 50_000), [provider("a", nil, served: 50_000), provider("b", 10_000)])
+    end
+  end
+
+  describe "refusals with zero calls" do
+    test "more pieces than the cap names the most pieces that fit times the span" do
+      providers = [provider("a", 5_000), provider("b", 5_000)]
+      assert {:range, 40_000} == plan(read(1, 50_000), providers)
+    end
+
+    test "budgets that cover fewer pieces name fewer" do
+      providers = [provider("a", 10_000, budget: 2), provider("b", 10_000, budget: 1)]
+      assert {:range, 30_000} == plan(read(1, 50_000), providers)
+    end
+
+    test "a deadline that covers fewer pieces names fewer" do
+      providers = [provider("a", 10_000), provider("b", 10_000)]
+      assert {:range, 30_000} == plan(read(1, 50_000, deadline_ms: 1_000), providers)
+    end
+
+    test "a refusal names today's size with splitting off and the widest admitted range with it on" do
+      providers = [provider("a", 10_000), provider("b", 10_000)]
+      read = read(1, 200_000)
+
+      assert 10_000 == LogSplit.size(read, providers, %{@settings | split?: false})
+      assert 80_000 == LogSplit.size(read, providers, @settings)
+    end
+
+    test "every provider that holds the blocks resting is busy until the first rest ends" do
+      providers = [
+        provider("a", 50_000, rest_until: 3_000),
+        provider("b", 10_000, rest_until: 2_000)
+      ]
+
+      assert {:busy, 2_000} == plan(read(1, 50_000), providers)
+    end
+
+    test "an old range that only a resting provider holds is busy, not too wide" do
+      providers = [
+        provider("a", 50_000, rest_until: 2_000),
+        provider("b", 10_000, oldest: 40_000),
+        provider("c", 10_000, oldest: 40_000)
+      ]
+
+      assert {:busy, 2_000} == plan(read(1, 50_000), providers)
+    end
+
+    test "no provider that holds the blocks is read as today" do
+      assert :whole == plan(read(1, 50_000), [provider("a", 10_000, oldest: 60_000)])
+    end
+  end
+
+  describe "the newest blocks" do
+    test "a chain can change about a minute of blocks below its head, never fewer than seven" do
+      assert 1_000 == LogSplit.depth(60)
+      assert 30 == LogSplit.depth(2_000)
+      assert 7 == LogSplit.depth(12_000)
+    end
+
+    test "the unsettled tail is one piece, with no seam inside the depth" do
+      providers = [provider("a", 2_001), provider("b", 2_001)]
+      read = read(1, 5_000, head: 5_000, block_time_ms: 60)
+
+      assert {:pieces, plan} = plan(read, providers)
+      assert {from, 5_000} = :lists.last(plan.pieces)
+      assert from <= 5_000 - 1_000 + 1
+    end
+
+    test "a tail wider than every ready span is refused, naming that span" do
+      providers = [provider("a", 2_001), provider("b", 101)]
+      assert {:range, 2_001} == plan(read(1, 5_000, head: 5_000, block_time_ms: 20), providers)
+    end
+  end
+
+  describe "after a whole send ran out of its share of the time" do
+    setup do
+      %{providers: [provider("a", 50_000), provider("b", 10_000), provider("c", 10_000)]}
+    end
+
+    test "the whole send gets the first try's share of the time left" do
+      read = read(1, 50_000)
+
+      assert LogSplit.whole_ms(read, @settings) ==
+               div(5_000 * LassoCore.Budget.first_try_percent(), 100)
+
+      assert 4_000 == LogSplit.whole_ms(read, %{@settings | first_try_percent: 80})
+    end
+
+    test "pieces when the time left covers them at the floor", %{providers: providers} do
+      settings = %{@settings | first_try_percent: 60}
+      timed_out = LogSplit.whole_ms(read(1, 50_000), settings)
+      read = read(1, 50_000, failed: ["a"], whole: :timeout, now_ms: timed_out)
+
+      assert {:pieces, %{span: 10_000}} = plan(read, providers, settings)
+    end
+
+    test "the read's own error, with no further calls, when it doesn't", %{providers: providers} do
+      settings = %{@settings | first_try_percent: 80}
+      timed_out = LogSplit.whole_ms(read(1, 50_000), settings)
+      read = read(1, 50_000, failed: ["a"], whole: :timeout, now_ms: timed_out)
+
+      assert :today == plan(read, providers, settings)
+    end
+  end
+
+  describe "halving a piece" do
+    setup do
+      providers = [provider("a", 10_000), provider("b", 10_000)]
+      %{plan: elem(plan(read(1, 40_000), providers), 1)}
+    end
+
+    test "splits it in two and keeps the order", %{plan: plan} do
+      assert {:ok, halved} = LogSplit.halve(plan, 2, 1, @settings)
+
+      assert halved.pieces == [
+               {1, 10_000},
+               {10_001, 15_000},
+               {15_001, 20_000},
+               {20_001, 30_000},
+               {30_001, 40_000}
+             ]
+
+      assert halved.sends == plan.sends
+    end
+
+    test "fails past the piece cap", %{plan: plan} do
+      assert :fail == LogSplit.halve(plan, 1, 0, %{@settings | max_pieces: 4})
+    end
+
+    test "fails past the send cap", %{plan: plan} do
+      assert :fail == LogSplit.halve(plan, 1, 3, @settings)
+    end
+
+    test "fails on one block" do
+      plan = %{span: 1, pieces: [{7, 7}], paired?: true, sends: 5}
+      assert :fail == LogSplit.halve(plan, 1, 0, @settings)
+    end
+  end
+
+  test "an attempt gets the time left over the pieces still to come, at least the floor" do
+    plan = %{span: 1, pieces: [{1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 5}], paired?: true, sends: 9}
+
+    assert 1_000 == LogSplit.attempt_ms(plan, 1, 0, 5_000, @settings)
+    assert 250 == LogSplit.attempt_ms(plan, 5, 4_900, 5_000, @settings)
+  end
+end

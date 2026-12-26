@@ -12,6 +12,7 @@ defmodule LassoCore.Budget do
   """
 
   @minimum_attempt_ms 25
+  @first_try_percent 60
   @max_candidate_admissions 16
   @max_replay_safe_dispatches 3
 
@@ -197,6 +198,10 @@ defmodule LassoCore.Budget do
       else: reserved_at_us + attempt_timeout_ms * 1_000
   end
 
+  @doc "The share of the time left, in percent, that a first try with a fallback gets."
+  @spec first_try_percent() :: pos_integer()
+  def first_try_percent, do: @first_try_percent
+
   @spec release_dispatch(t(), String.t(), transport()) :: t()
   def release_dispatch(budget, instance_id, transport) do
     %{dispatch_count: count, dispatched_channels: channels} = budget
@@ -235,7 +240,7 @@ defmodule LassoCore.Budget do
 
   # Leave time for sequential alternatives and the final evidence lookup.
   defp attempt_timeout_ms(%{execution_safety: :raw_transaction_broadcast}, remaining_ms, _),
-    do: max(@minimum_attempt_ms, share(remaining_ms, 60))
+    do: max(@minimum_attempt_ms, share(remaining_ms, @first_try_percent))
 
   defp attempt_timeout_ms(
          %{execution_safety: :replay_safe, dispatch_count: count} = budget,
@@ -243,7 +248,7 @@ defmodule LassoCore.Budget do
          :fallback_available
        ) do
     if count - Map.get(budget, :peer_dispatches, 0) == 1,
-      do: min(remaining_ms, max(@minimum_attempt_ms, share(remaining_ms, 60))),
+      do: min(remaining_ms, max(@minimum_attempt_ms, share(remaining_ms, @first_try_percent))),
       else: remaining_ms
   end
 
