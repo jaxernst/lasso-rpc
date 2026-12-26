@@ -1,7 +1,7 @@
 defmodule LassoCore.PurityTest do
   use ExUnit.Case, async: false
 
-  @file_in_core "lib/lasso_core/planted.ex"
+  @file_in_core "lasso_core/lib/lasso_core/planted.ex"
 
   @planted %{
     "calls Process" => "def f, do: Process.sleep(1)",
@@ -109,7 +109,15 @@ defmodule LassoCore.PurityTest do
     end)
   end
 
-  test "the project build runs the purity tracer" do
+  test "the core project's build runs the purity tracer and the compiled-module check" do
+    config = Mix.Project.in_project(:lasso_core, "lasso_core", fn _ -> Mix.Project.config() end)
+
+    assert LassoCore.Purity in config[:elixirc_options][:tracers]
+    assert :core_purity in config[:compilers]
+    assert config[:version] == Mix.Project.config()[:version]
+  end
+
+  test "the shell's build runs the purity tracer" do
     assert LassoCore.Purity in Mix.Project.config()[:elixirc_options][:tracers]
   end
 
@@ -188,13 +196,15 @@ defmodule LassoCore.PurityTest do
 
     assert [[], [effect], [outside], [inside]] = compiled
     assert effect =~ "Process.sleep/1"
-    assert outside =~ "outside lib/lasso_core"
+    assert outside =~ "outside lasso_core/lib/lasso_core/"
     assert inside =~ "outside the core namespace"
   end
 
-  test "a core module outside the core folder fails to compile" do
-    assert_raise CompileError, ~r/is defined outside lib\/lasso_core/, fn ->
-      Code.compile_string("defmodule LassoCore.Misplaced do\ndef f, do: 1\nend", "lib/x.ex")
+  test "a core module outside the core project's folder fails to compile" do
+    for {file, index} <- Enum.with_index(["lib/x.ex", "lib/lasso_core/misplaced.ex"]) do
+      assert_raise CompileError, ~r/is defined outside lasso_core\/lib\/lasso_core\//, fn ->
+        Code.compile_string("defmodule LassoCore.Misplaced#{index} do\ndef f, do: 1\nend", file)
+      end
     end
   end
 
@@ -222,7 +232,8 @@ defmodule LassoCore.PurityTest do
 
   test "every core module in the build comes from Elixir source in the core folder" do
     sources =
-      for module <- Application.spec(:lasso, :modules),
+      for app <- [:lasso_core, :lasso],
+          module <- Application.spec(app, :modules),
           source = to_string(module.module_info(:compile)[:source]),
           LassoCore.Purity.core?(module) or LassoCore.Purity.core_file?(source),
           do: {module, Path.relative_to_cwd(source)}

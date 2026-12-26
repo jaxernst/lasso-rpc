@@ -1,6 +1,7 @@
 # Elixir build artifacts
 _build/
 deps/
+lasso_core/_build/
 priv/plts/
 *.ez
 

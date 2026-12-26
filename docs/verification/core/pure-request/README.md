@@ -10,12 +10,12 @@ LassoCore.Engine.step(state, event, now_us, now_ms) :: {state, commands}
 The runner carries out each command against the request's candidates and feeds the outcome
 back as the next event, until the Engine finishes. The state is plain data, and the runner
 never edits it between steps. The Engine and the rules the shell calls live in
-`lib/lasso_core/`: request preparation, analysis and method kinds, eligibility and ranking,
+`lasso_core/lib/lasso_core/`: request preparation, analysis and method kinds, eligibility and ranking,
 budgets and the breaker's transitions, an attempt's reply and report, error classification,
 missing-block recovery, the stale hedge and its claim, transaction confirmation and the ending.
 
 A core module reads no clock, process, table, configuration or randomness; every live value
-reaches it as an argument or an observation. `tools/core_purity.ex` enforces that at compile
+reaches it as an argument or an observation. `lasso_core/tools/core_purity.ex` enforces that at compile
 time, as a tracer and again over the compiled modules, and a violation fails the build.
 `test/lasso_core/purity_test.exs` plants each kind of violation and checks the build refuses
 it.
@@ -53,7 +53,7 @@ negations, integer and arithmetic offsets, literals, and deleted and swapped cla
 reports the mutants nothing kills. Run it after changing a core module:
 
 ```bash
-MIX_ENV=test mix run --no-start scripts/mutation/mutate.exs lib/lasso_core/rank.ex \
+MIX_ENV=test mix run --no-start scripts/mutation/mutate.exs lasso_core/lib/lasso_core/rank.ex \
   --expect scripts/mutation/rank.tsv --timeout 5000
 ```
 
