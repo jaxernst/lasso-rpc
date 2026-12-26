@@ -811,10 +811,23 @@ defmodule Lasso.RPC.LogSplitRead do
 
   defp peer_sends(_ctx), do: 0
 
-  # The elements of a piece's result array, as its upstream encoded them.
+  # The elements of a piece's result array, as its upstream encoded them. JSON whitespace is four
+  # ASCII bytes, so the trim works on bytes and never walks the rows as text.
   defp elements(response) do
     {:ok, array} = Response.Success.result_bytes(response)
-    array |> String.trim() |> String.slice(1..-2//1) |> String.trim()
+    "[" <> inner = array |> trimmed_start() |> trimmed_end()
+    inner |> binary_part(0, byte_size(inner) - 1) |> trimmed_start() |> trimmed_end()
+  end
+
+  defp trimmed_start(<<byte, rest::binary>>) when byte in ~c" \t\r\n", do: trimmed_start(rest)
+  defp trimmed_start(bytes), do: bytes
+
+  defp trimmed_end(bytes) do
+    last = byte_size(bytes) - 1
+
+    if last >= 0 and :binary.at(bytes, last) in ~c" \t\r\n",
+      do: trimmed_end(binary_part(bytes, 0, last)),
+      else: bytes
   end
 
   defp release(held),

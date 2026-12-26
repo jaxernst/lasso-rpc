@@ -115,7 +115,10 @@ defmodule Lasso.Integration.LogSplitTest do
         true ->
           send(opts[:observer], {:served, opts[:name], from, to})
           rows = for n <- opts[:rows].(from, to), do: log(n, opts[:row_hashes].(n), opts[:data])
-          reply(conn, request, rows)
+
+          if opts[:body],
+            do: send_resp(conn, 200, opts[:body].(Jason.encode!(request["id"]), rows)),
+            else: reply(conn, request, rows)
       end
     end
 
@@ -1197,6 +1200,40 @@ defmodule Lasso.Integration.LogSplitTest do
     assert response["lasso_meta"]["log_split"]["pieces"] == ["b", "b", "b"]
   end
 
+  # Each piece's rows go into the answer exactly as its provider wrote them: here with fields
+  # before and after the result, spaces around every comma, non-ASCII and escaped text in the
+  # rows, and an empty middle piece.
+  test "a joined answer carries each piece's rows byte for byte", %{chain: chain} do
+    note = ~S|"note":"caf\u00e9 café \"q\" ], [ \\"|
+    row = fn log -> String.replace_suffix(Jason.encode!(log), "}", "," <> note <> "}") end
+    written = fn rows -> Enum.map_join(rows, " , ", row) end
+
+    body = fn id, rows ->
+      ~s|{"before":{"k":["]",1]}, "result" : [ | <>
+        written.(rows) <> ~s| ] , "jsonrpc":"2.0","id":| <> id <> ~s|,"after":"]"}|
+    end
+
+    empty_middle = fn from, to -> if from == 2_001, do: [], else: from..to end
+    start(chain, "split", [{"a", 1_000, rows: empty_middle, body: body}])
+
+    port = LassoWeb.Endpoint.config(:http)[:port]
+    filter = %{"fromBlock" => Upstream.hex(1_001), "toBlock" => Upstream.hex(4_000)}
+    request = %{jsonrpc: "2.0", id: 1, method: "eth_getLogs", params: [filter]}
+
+    {:ok, %{body: answer}} =
+      Finch.build(
+        :post,
+        "http://127.0.0.1:#{port}/rpc/priority/#{chain}",
+        [{"content-type", "application/json"}],
+        Jason.encode!(request)
+      )
+      |> Finch.request(Lasso.Finch)
+
+    piece = fn from, to -> written.(for n <- from..to, do: Upstream.log(n, canonical(n))) end
+    expected = piece.(1_001, 2_000) <> "," <> piece.(3_001, 4_000)
+    assert answer == ~s|{"jsonrpc":"2.0","id":1,"result":[| <> expected <> "]}"
+  end
+
   # a takes 100 blocks and refuses every third log read whatever its width, and b takes 49. On
   # one host name or one address they share an operator, so the pieces are laid at a's width and
   # a piece a refuses, with a plain error or with a rate limit, is cut to b's width. On distinct
@@ -1568,6 +1605,7 @@ defmodule Lasso.Integration.LogSplitTest do
             too_many: opts[:too_many] || fn _from, _to -> false end,
             hashes: opts[:hashes] || (&canonical/1),
             data: opts[:data] || "0x",
+            body: opts[:body],
             row_hashes: opts[:row_hashes] || opts[:hashes] || (&canonical/1),
             null_header: opts[:null_header] || fn _n -> false end,
             header_behind: opts[:header_behind] || 0,
