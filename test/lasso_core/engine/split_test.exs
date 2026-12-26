@@ -77,6 +77,23 @@ defmodule LassoCore.Engine.SplitTest do
            ]
   end
 
+  test "an unchecked newest piece of a compared read is read once more, pinned" do
+    plan = Map.put(@plan, :compared, true)
+
+    {_state, commands} =
+      run(plan, [
+        :start,
+        {:header, 1, {:ok, "h"}, 1},
+        {:piece, 2, ok("b", :not_compared)},
+        {:piece, 3, ok("a", :none)}
+      ])
+
+    assert Enum.drop(commands, 2) == [
+             [{:discard, 2}, {:piece, 3, 3, {21, 30}, [], "a"}],
+             [{:header, 4, "a"}, {:piece, 5, 2, {11, 20}, [], nil}]
+           ]
+  end
+
   @newest_held [
     :start,
     {:header, 1, {:ok, "h"}, 1},

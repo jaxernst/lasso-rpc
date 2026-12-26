@@ -287,6 +287,41 @@ defmodule Lasso.Integration.LogSplitTest do
     assert settled?(fn -> UpstreamAdmission.stats().response_bytes == baseline end)
   end
 
+  test "a newest piece read once more counts its bytes once", %{chain: chain} do
+    # About 5 MB a piece of 1,000 rows: three pieces fit one answer, and four would not. The
+    # newest piece is read twice because a's newest block changes after a served it.
+    data = "0x" <> String.duplicate("ab", 2_250)
+    headers = :atomics.new(1, [])
+
+    moving = fn n ->
+      if n == @head and :atomics.add_get(headers, 1, 1) > 1,
+        do: canonical(n + 7_000_000),
+        else: canonical(n)
+    end
+
+    start(chain, "split", [
+      {"a", 1_000, data: data, hashes: moving, row_hashes: &canonical/1},
+      {"b", 1_000, data: data}
+    ])
+
+    response = get_logs(chain, @head - 2_999, @head)
+
+    assert length(response["result"]) == 3_000
+  end
+
+  test "a served read with nothing cancelled counts exactly the sends that went out",
+       %{chain: chain} do
+    watch_totals(chain)
+    start(chain, "split", [{"a", 1_000}, {"b", 1_000}])
+
+    assert length(get_logs(chain, 10_001, 13_000)["result"]) == 3_000
+    {sends, _served} = read_calls()
+
+    assert_received {:log_split, %{sends: counted}, %{outcome: :served}}
+    assert counted == sends
+    assert sends == 5
+  end
+
   test "a split read stops, sending nothing more, once its caller has gone", %{chain: chain} do
     start(chain, "split", [{"a", 1_000, delay: fn _from, _to -> 400 end}])
     caller = spawn(fn -> Process.sleep(:infinity) end)
@@ -853,6 +888,32 @@ defmodule Lasso.Integration.LogSplitTest do
     assert for({name, "eth_getLogs", [%{"fromBlock" => ^newest}]} <- calls, do: name) == ~w(a b)
   end
 
+  # Both providers are run by one operator, so no piece can be compared, and a is three blocks
+  # behind when the read starts. The newest piece, unpinned because the read is compared, comes
+  # back from a short and unchecked: it is read once more from the provider whose header opened
+  # the read, and the answer says no piece was compared.
+  test "an unchecked newest piece of a compared read is read again pinned and marked unchecked",
+       %{chain: chain} do
+    headers = :atomics.new(1, [])
+    behind_at_first = fn n -> n == @head and :atomics.add_get(headers, 1, 1) == 1 end
+    behind = fn from, to -> from..min(to, @head - 3) end
+
+    start(
+      chain,
+      "split",
+      [
+        {"a", 1_000, rows: behind, null_header: behind_at_first, host: "a.one"},
+        {"b", 1_000, host: "b.one"}
+      ],
+      "full"
+    )
+
+    response = get_logs(chain, @head - 2_999, @head)
+
+    assert length(response["result"]) == 3_000
+    assert response["lasso_meta"]["log_split"]["comparison"] in ~w(none not_compared)
+  end
+
   test "a tail that keeps changing fails the read instead of serving a mix", %{chain: chain} do
     {hashes, on_header} = reorging(:every)
     upstream = [hashes: hashes, on_header: on_header]
@@ -924,7 +985,7 @@ defmodule Lasso.Integration.LogSplitTest do
                    id: name,
                    name: name,
                    priority: priority,
-                   url: "http://#{name}.localhost:#{:ranch.get_port(ref)}",
+                   url: "http://#{opts[:host] || name}.localhost:#{:ranch.get_port(ref)}",
                    capabilities: %{
                      limits:
                        Map.merge(

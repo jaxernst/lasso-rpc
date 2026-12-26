@@ -64,7 +64,9 @@ defmodule LassoCore.Engine.Split do
   of them, if the allowance and the deadline hold all three. Otherwise the read ends: with
   `:tail_moving` when a hash or a missing block says the newest blocks changed, and with the
   provider's own error when a read failed. A compared read does not pin the newest piece, since
-  a pinned piece is not compared: the other operator's answer checks its rows instead. A node
+  a pinned piece is not compared: the other operator's answer checks its rows instead. A newest
+  piece no other operator checked is read once more, pinned, and the answer keeps the weaker
+  comparison. A node
   whose log index lags its own headers is not caught; a whole read has that exposure too.
 
   A piece every provider refused for its size is halved, again if need be, while both halves,
@@ -97,6 +99,7 @@ defmodule LassoCore.Engine.Split do
       anchor_by: nil,
       tail: :open,
       moved: false,
+      tail_pinned: false,
       anchor_retried: false,
       shunned: [],
       rate: :none,
@@ -245,19 +248,28 @@ defmodule LassoCore.Engine.Split do
   defp shun(%{shunned: shunned} = state, id), do: %{state | shunned: exclude(shunned, id)}
 
   defp piece_result(%{count: index} = state, index, ref, {:ok, facts}, now_us) do
-    %{pieces: pieces, anchor_by: anchor_by} =
+    %{pieces: pieces, anchor_by: anchor_by, queue: queue} =
       state = settle_sends(state, Map.get(facts, :sends, 1))
 
     held = %{Map.get(pieces, index) | status: {:held, ref, facts}}
-    state = %{state | pieces: Map.put(pieces, index, held)}
 
-    case reserve(state) do
-      {:ok, state} ->
-        {state, commands} = header(state, now_us, :close, anchor_by || Map.get(facts, :provider))
-        launch(state, now_us, commands)
+    if unchecked?(state, facts) do
+      queued = %{held | status: :queued, excluded: []}
+      state = %{state | tail_pinned: true, pieces: Map.put(pieces, index, queued)}
+      launch(%{state | queue: [index | queue]}, now_us, [{:discard, ref}])
+    else
+      state = %{state | pieces: Map.put(pieces, index, held)}
 
-      :none ->
-        stop(state, [], {:error, :no_sends})
+      case reserve(state) do
+        {:ok, state} ->
+          {state, commands} =
+            header(state, now_us, :close, anchor_by || Map.get(facts, :provider))
+
+          launch(state, now_us, commands)
+
+        :none ->
+          stop(state, [], {:error, :no_sends})
+      end
     end
   end
 
@@ -299,6 +311,18 @@ defmodule LassoCore.Engine.Split do
           else: retry(state, index, piece, now_us)
     end
   end
+
+  # An unpinned newest piece of a compared read that no other operator checked is read once
+  # more from the provider of its opening header, when the allowance holds that send and the
+  # closing header besides the queued pieces.
+  defp unchecked?(%{plan: plan, tail_pinned: false, anchor_by: id} = state, facts)
+       when id != nil do
+    Map.get(plan, :compared, false) and
+      :lists.member(Map.get(facts, :comparison, :none), [:none, :not_compared]) and
+      room?(state, 2)
+  end
+
+  defp unchecked?(_state, _facts), do: false
 
   defp retry(%{queue: queue} = state, index, piece, now_us) do
     if left?(state, piece),
@@ -485,9 +509,15 @@ defmodule LassoCore.Engine.Split do
   end
 
   # The newest piece goes to the provider of its opening header, unless that provider refused a
-  # piece as wide for its size or the piece is compared with another operator.
-  defp pinned(%{count: index, anchor_by: id, plan: plan}, index, barred) when id != nil do
-    if :lists.member(id, barred) or Map.get(plan, :compared, false),
+  # piece as wide for its size, or the piece is compared with another operator and has not
+  # come back unchecked.
+  defp pinned(
+         %{count: index, anchor_by: id, plan: plan, tail_pinned: pinned_again},
+         index,
+         barred
+       )
+       when id != nil do
+    if :lists.member(id, barred) or (Map.get(plan, :compared, false) and not pinned_again),
       do: {barred, nil},
       else: {barred, id}
   end
