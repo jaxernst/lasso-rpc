@@ -78,6 +78,7 @@ defmodule Lasso.RPC.LogSplitRead do
     case LogSplit.plan(plan_read(read, ctx, [], :none), providers(read), settings()) do
       {:pieces, plan} -> pieces(read, ctx, plan, requester)
       {:range, size} when is_integer(size) -> {:error, LogRangeLimit.declared_refusal(size), ctx}
+      {:busy, retry_at} -> {:error, busy(retry_at), ctx}
       _whole -> after_whole(read, ctx, whole.(), requester)
     end
   end
@@ -103,8 +104,21 @@ defmodule Lasso.RPC.LogSplitRead do
 
     case LogSplit.plan(plan_read(read, ctx, failed, whole), providers(read), settings()) do
       {:pieces, plan} -> pieces(read, ctx, plan, requester, failed)
+      {:busy, retry_at} -> {:error, busy(retry_at), ctx}
       _today -> result
     end
+  end
+
+  # Every provider holding the range rests, so a smaller range cannot help: the answer is the
+  # rate error with the time the first of them is back.
+  defp busy(retry_at) do
+    JError.new(-32_005, "Rate limited: the providers holding this range are resting, retry",
+      data: %{retry_after_ms: max(retry_at - now_ms(), 1)},
+      category: :rate_limit,
+      retriable?: true,
+      breaker_penalty?: false,
+      source: :lasso
+    )
   end
 
   defp after_whole(_read, _ctx, result, _requester), do: result

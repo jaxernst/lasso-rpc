@@ -39,6 +39,9 @@ defmodule Lasso.Integration.LogSplitTest do
       {from, to} = {number(from), number(to)}
 
       cond do
+        opts[:fail].(from, to) == :rate ->
+          conn |> put_resp_header("retry-after", "30") |> send_resp(429, "Too Many Requests")
+
         opts[:fail].(from, to) ->
           send_resp(conn, 503, "unavailable")
 
@@ -259,6 +262,20 @@ defmodule Lasso.Integration.LogSplitTest do
     assert sent[Upstream.hex(10_501)] == ["a"]
   end
 
+  test "a read whose providers all rest gets the rate error with its retry time, and no send",
+       %{chain: chain} do
+    start(chain, "on", [{"a", 1_000, fail: :rate}, {"b", 1_000, fail: :rate}])
+
+    assert get_logs(chain, 10_001, 13_000)["error"]
+    flush()
+
+    response = get_logs(chain, 10_001, 13_000)
+
+    assert %{"code" => -32_005, "data" => %{"retry_after_ms" => retry}} = response["error"]
+    assert retry > 1_000
+    assert calls() == []
+  end
+
   test "a piece still too large once halved fails the read", %{chain: chain} do
     dense = fn from, to -> from <= 10_500 and to >= 10_500 and to - from + 1 > 100 end
     start(chain, "on", [{"a", 1_000, too_many: dense}, {"b", 1_000, too_many: dense}])
@@ -360,6 +377,7 @@ defmodule Lasso.Integration.LogSplitTest do
 
   defp fail(nil), do: fn _from, _to -> false end
   defp fail(:always), do: fn _from, _to -> true end
+  defp fail(:rate), do: fn _from, _to -> :rate end
   defp fail(fun) when is_function(fun, 2), do: fun
 
   # Hashes that move for the newest blocks from the given header read on: the tail is rewritten
