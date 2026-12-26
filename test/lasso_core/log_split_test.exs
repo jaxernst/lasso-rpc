@@ -87,6 +87,19 @@ defmodule LassoCore.LogSplitTest do
                plan(%{read | failed: ["c"]}, [provider("f", nil), provider("c", 15_000)])
     end
 
+    test "pieces one provider alone takes count at the next-narrower width, within the cap" do
+      alone = [provider("a", 100, operator: :x), provider("b", 49, operator: :x)]
+      assert {:pieces, %{span: 100, sends: 16}} = plan(read(1, 300), alone)
+      assert {:pieces, %{span: 100, sends: 17}} = plan(read(1, 700), alone)
+
+      shared = [provider("a", 100, operator: :x), provider("c", 100, operator: :x)]
+
+      assert {:pieces, %{span: 100, sends: 12}} =
+               plan(read(1, 300), shared ++ [provider("b", 49, operator: :x)])
+
+      assert {:pieces, %{span: 100, sends: 12}} = plan(read(1, 300), [provider("a", 100)])
+    end
+
     test "after the one whole taker's send fails, into pieces two operators take" do
       providers = [provider("a", 50_000), provider("b", 10_000), provider("c", 10_000)]
 
@@ -152,6 +165,11 @@ defmodule LassoCore.LogSplitTest do
     test "a provider whose operator is unknown pairs with no one" do
       providers = [provider("a", 10_000), provider("b", 10_000, operator: nil)]
       assert {:pieces, %{paired?: false}} = plan(read(1, 50_000), providers)
+    end
+
+    test "providers whose operators are both unknown are neither one operator nor a pair" do
+      providers = [provider("a", 10_000, operator: nil), provider("b", 5_000, operator: nil)]
+      assert {:pieces, %{span: 10_000, paired?: false}} = plan(read(1, 50_000), providers)
     end
 
     test "a declared span wins over a served one, and a served one counts without it" do

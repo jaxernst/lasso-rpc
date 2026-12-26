@@ -35,7 +35,9 @@ defmodule LassoCore.LogSplit do
       reads included: the pieces and nine more when a ready provider declares its span, and
       otherwise `max_pieces` and nine more (two header reads, three kept for the newest piece's
       first move and four for other failovers), since pieces laid at a served or trial width may be
-      refused and halved. `plan.providers` names the ready providers the pieces may go to, in
+      refused and halved. When one provider alone takes the span, the pieces count at the
+      next-narrower span a provider takes, at most `max_pieces`, so pieces it refuses can be cut
+      for the others. `plan.providers` names the ready providers the pieces may go to, in
       route order: a resting provider gets none. `plan.declared` maps each of them that
       declares a span to that span.
     * `{:range, size}`: no plan fits; `size` is the widest range that would be read now, or
@@ -256,7 +258,7 @@ defmodule LassoCore.LogSplit do
       admitted?(read, ready, settings, span, count) ->
         pieces = lay(from, to, span, [])
         ids = :lists.map(fn %{id: id} -> id end, ready)
-        sends = sends(ready, count, settings)
+        sends = sends(ready, to - from + 1, span, count, settings)
 
         {:pieces,
          %{
@@ -331,11 +333,38 @@ defmodule LassoCore.LogSplit do
     )
   end
 
-  defp sends(ready, count, %{max_pieces: max_pieces}) do
+  defp sends(ready, blocks, span, count, %{max_pieces: max_pieces}) do
     if :lists.any(fn %{declared: declared} -> declared != nil end, ready),
-      do: count + @spare_sends,
+      do: min(max(count, narrower(ready, blocks, span)), max_pieces) + @spare_sends,
       else: max_pieces + @spare_sends
   end
+
+  # When one provider alone takes the span, its pieces count at the next-narrower span a
+  # provider takes, so pieces it refuses can still be cut for the others.
+  defp narrower(ready, blocks, span) do
+    case :lists.filter(fn provider -> wider?(span(provider), span) end, ready) do
+      [_alone] ->
+        case :lists.foldl(
+               fn provider, widest -> narrower_span(span(provider), span, widest) end,
+               0,
+               ready
+             ) do
+          0 -> 0
+          next -> count(blocks, next)
+        end
+
+      _shared ->
+        0
+    end
+  end
+
+  defp wider?(nil, _span), do: false
+  defp wider?(known, span), do: known >= span
+
+  defp narrower_span(known, span, widest) when is_integer(known) and known < span,
+    do: max(known, widest)
+
+  defp narrower_span(_known, _span, widest), do: widest
 
   defp admitted?(read, ready, settings, span, count),
     do: timely?(read, settings, count) and covered?(ready, span, count)

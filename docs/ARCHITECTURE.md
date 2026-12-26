@@ -1152,7 +1152,9 @@ planned again, without its provider for a rate limit or a timeout, and that send
 read's allowance: the pieces and nine more when a ready provider declares its span, and otherwise
 `log_range_pieces` and nine more. The nine are the two header reads, three kept for the newest
 piece's first move, which other failovers never spend, and four for other failovers; a second
-move takes what is left.
+move takes what is left. When one provider alone takes the plan's span, its pieces count at the
+next-narrower span a provider takes, at most `log_range_pieces`, so the pieces it refuses can be
+cut for the others: 300 blocks at a 100-wide provider beside a 49-wide one allow 16 sends, not 12.
 
 **Who decides.** [`LassoCore.Engine.Split`](../lib/lasso_core/engine/split.ex) is the read's root,
 a pure stepper that owns every piece's state, the allowance, the caller's deadline and the only
