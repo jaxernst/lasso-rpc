@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Without `RELEASE_COOKIE`, Lasso runs without Erlang distribution in the container image as in the release archives, even when `CLUSTER_DNS_QUERY` or `RELEASE_DISTRIBUTION` is set. Before, the image, and an archive with `CLUSTER_DNS_QUERY` set, turned distribution on with the cookie written into the release at build time, which is the same in every copy. Such a node now starts alone, logs that it ignores those settings, and opens no EPMD or distribution port; `lasso reload`, `rpc`, `remote`, `stop` and `pid` say that they need `RELEASE_COOKIE`. Restart a container started without `RELEASE_COOKIE` to apply edited profiles. With `RELEASE_COOKIE` set nothing changes, including the image's short node names, and the Compose file already sets it.
+
 ## [0.16.0] - 2026-12-26
 
 ### Added
