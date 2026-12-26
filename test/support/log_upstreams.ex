@@ -32,9 +32,6 @@ defmodule Lasso.Test.LogUpstreams do
       if request["method"] == "eth_getLogs",
         do: send(opts[:observer], {:upstream, opts[:name], self()})
 
-      if opts[:report_reads] && request["method"] != "eth_getLogs",
-        do: send(opts[:observer], {:read, opts[:name], request["method"], request["params"]})
-
       case {request["method"], opts[:by_hash], opts[:by_number]} do
         {"eth_getBlockByNumber", _, by_number} when by_number != nil ->
           by_number(conn, request, opts, by_number)
@@ -547,16 +544,7 @@ defmodule Lasso.Test.LogUpstreams do
 
       {served, config} =
         if is_map(config),
-          do:
-            Map.split(config, [
-              :block,
-              :by_number,
-              :by_hash,
-              :evidence_ms,
-              :head,
-              :report_reads,
-              :transport
-            ]),
+          do: Map.split(config, [:block, :by_number, :by_hash, :evidence_ms, :head, :transport]),
           else: {%{}, config}
 
       {transport, served} = Map.pop(served, :transport, if(config == :ws, do: :ws, else: :http))

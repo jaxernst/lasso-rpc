@@ -308,75 +308,62 @@ defmodule Lasso.RPC.LogEvidence do
     slots = {:proof, deadline_us}
     plan = begin(scope, selected, criteria, candidates, share(ctx), [lane, peer], slots)
     own_reads = read_own(plan, sides, blocks, deadline_us)
-    early = read_third(plan, {sides, rows}, numbers, deadline_us)
 
-    try do
-      {plan, own_heads} =
-        try do
-          plan = await(plan, deadline_us)
-          {plan, collect_own(own_reads, %{}, deadline_us)}
-        after
-          close(plan)
-          for ref <- Map.keys(own_reads), do: Process.demonitor(ref, [:flush])
-        end
+    {plan, own_heads} =
+      try do
+        plan = await(plan, deadline_us)
+        {plan, collect_own(own_reads, %{}, deadline_us)}
+      after
+        close(plan)
+        for ref <- Map.keys(own_reads), do: Process.demonitor(ref, [:flush])
+      end
 
-      verdicts =
-        Map.new(owners, fn {side, _channel} ->
-          {side, for(n <- numbers, do: {n, block_verdict(plan, selectors[n], rows[side], n)})}
-        end)
+    verdicts =
+      Map.new(owners, fn {side, _channel} ->
+        {side, for(n <- numbers, do: {n, block_verdict(plan, selectors[n], rows[side], n)})}
+      end)
 
-      operators = source_operators(plan, [lane, peer], numbers, deadline_us)
-      source_of = fn n -> Map.get(operators, plan.sources[selectors[n]], :unattributed) end
+    operators = source_operators(plan, [lane, peer], numbers, deadline_us)
+    source_of = fn n -> Map.get(operators, plan.sources[selectors[n]], :unattributed) end
 
-      own =
-        Map.new(owners, fn {side, channel} ->
-          {side, for(n <- numbers, source_of.(n) == SiblingLast.operator(channel), do: n)}
-        end)
+    own =
+      Map.new(owners, fn {side, channel} ->
+        {side, for(n <- numbers, source_of.(n) == SiblingLast.operator(channel), do: n)}
+      end)
 
-      third_source = for n <- numbers, independent?(source_of.(n), [lane, peer]), do: n
+    third_source = for n <- numbers, independent?(source_of.(n), [lane, peer]), do: n
 
-      beyond =
-        Map.new(owners, fn {side, _channel} ->
-          {side,
-           for(
-             n <- numbers,
-             LogEvidence.outside_receipts?(plan.results[selectors[n]], in_block(rows[side], n)),
-             do: n
-           )}
-        end)
+    beyond =
+      Map.new(owners, fn {side, _channel} ->
+        {side,
+         for(
+           n <- numbers,
+           LogEvidence.outside_receipts?(plan.results[selectors[n]], in_block(rows[side], n)),
+           do: n
+         )}
+      end)
 
-      {confirmed, reads, early} =
-        confirm_sides(plan, {sides, rows}, verdicts, selectors, {own_heads, early}, deadline_us)
+    {confirmed, reads} =
+      confirm_sides(plan, {sides, rows}, verdicts, selectors, own_heads, deadline_us)
 
-      bound =
-        Map.new(verdicts, fn {side, by} -> {side, bound(plan, selectors, rows[side], by)} end)
+    bound = Map.new(verdicts, fn {side, by} -> {side, bound(plan, selectors, rows[side], by)} end)
 
-      {bound, third, refuted, named_by_third} =
-        corroborate(
-          plan,
-          {sides, rows},
-          bound,
-          {confirmed, reads, own_heads, early},
-          numbers,
-          deadline_us
-        )
+    {bound, third, refuted, named_by_third} =
+      corroborate(plan, {sides, rows}, bound, {confirmed, reads, own_heads}, numbers, deadline_us)
 
-      facts =
-        Map.merge(reads, %{
-          own_source: own,
-          third_source: third_source,
-          beyond: beyond,
-          bound: Map.new(bound, fn {side, hashes} -> {side, Enum.sort(Map.keys(hashes))} end),
-          corroborated: third,
-          backed: backed(own_heads, named_by_third, rows, numbers),
-          refuted: refuted,
-          cut: deadline_us - now_us() < @deadline_slack_us
-        })
+    facts =
+      Map.merge(reads, %{
+        own_source: own,
+        third_source: third_source,
+        beyond: beyond,
+        bound: Map.new(bound, fn {side, hashes} -> {side, Enum.sort(Map.keys(hashes))} end),
+        corroborated: third,
+        backed: backed(own_heads, named_by_third, rows, numbers),
+        refuted: refuted,
+        cut: deadline_us - now_us() < @deadline_slack_us
+      })
 
-      {:log_proof, Map.put(confirmed, :facts, facts)}
-    after
-      drop_third(early)
-    end
+    {:log_proof, Map.put(confirmed, :facts, facts)}
   rescue
     error ->
       Logger.warning("Log block proof failed: #{Exception.message(error)}")
@@ -526,7 +513,7 @@ defmodule Lasso.RPC.LogEvidence do
   # beside the evidence are not read again; the rest start at once under the proof's deadline,
   # each holding one of the node's fetch slots, and none starts with under a millisecond left,
   # which is where a wait for the deadline can end.
-  defp confirm_sides(plan, {sides, rows}, verdicts, selectors, {own_heads, early}, until_us) do
+  defp confirm_sides(plan, {sides, rows}, verdicts, selectors, own_heads, until_us) do
     confirm =
       for {side, by} <- verdicts,
           List.keymember?(by, :confirm, 1),
@@ -537,19 +524,14 @@ defmodule Lasso.RPC.LogEvidence do
           ],
           do: {side, n, hash}
 
-    thirds =
-      Map.new(confirm, fn {side, n, hash} = key ->
-        {key, third_route(plan, {sides, rows}, {side, n, selectors[n]}, hash, until_us)}
-      end)
-
     reads =
-      for {side, n, hash} = key <- confirm,
+      for {side, n, hash} <- confirm,
           {channel, _raw} <- [sides[side]],
           until_us - now_us() >= 1_000,
-          {role, route} <- [own: channel, third: thirds[key]],
+          third <- [third_route(plan, {sides, rows}, {side, n, selectors[n]}, hash, until_us)],
+          {role, route} <- [own: channel, third: third],
           role == :third or not Map.has_key?(own_heads, {side, n}),
           %Channel{} <- [route],
-          not (role == :third and early?(early, route, n)),
           {_pid, ref} <- [counted_header(route, plan, n, until_us)],
           into: %{} do
         {ref, {{side, n, role}, hash}}
@@ -561,8 +543,6 @@ defmodule Lasso.RPC.LogEvidence do
       after
         for ref <- Map.keys(reads), do: Process.demonitor(ref, [:flush])
       end
-
-    {read, early} = reuse_early(early, confirm, thirds, read, until_us)
 
     outcomes =
       Enum.reduce(confirm, read, fn {side, n, hash}, outcomes ->
@@ -637,27 +617,7 @@ defmodule Lasso.RPC.LogEvidence do
         {side, Enum.sort(for {{^side, n, :third}, :other} <- outcomes, do: n)}
       end)
 
-    {confirmed, %{missing: missing, reached: reached, forked: forked, contested: contested},
-     early}
-  end
-
-  # Third headers already read beside the evidence stand in for the confirmation reads they match.
-  defp reuse_early(early, confirm, thirds, read, until_us) do
-    reused = for {_side, n, _hash} = key <- confirm, early?(early, thirds[key], n), do: key
-    early = await_early(early, for({_side, n, _hash} <- reused, do: n), until_us)
-
-    read =
-      Enum.reduce(reused, read, fn {side, n, hash}, read ->
-        case early_read(early, n) do
-          {:ok, result} ->
-            Map.put(read, {side, n, :third}, own_outcome(result, {:number, n}, hash))
-
-          :none ->
-            read
-        end
-      end)
-
-    {read, early}
+    {confirmed, %{missing: missing, reached: reached, forked: forked, contested: contested}}
   end
 
   # A provider can answer logs from one node and headers by number from another, so its own
@@ -743,9 +703,7 @@ defmodule Lasso.RPC.LogEvidence do
   # where they named a block the side's rows are not of: rows bound to or naming another hash, or
   # rows that failed against the named block's evidence. Where the peer's own header names the
   # lane's block, another operator backs the lane, and that instance's header refutes nothing there.
-  defp corroborate(plan, {sides, rows}, bound, facts, numbers, until_us) do
-    {confirmed, reads, own_heads, early} = facts
-
+  defp corroborate(plan, {sides, rows}, bound, {confirmed, reads, own_heads}, numbers, until_us) do
     fork? =
       reads.forked.lane != [] or reads.forked.peer != [] or
         Enum.any?(numbers, fn n ->
@@ -766,8 +724,8 @@ defmodule Lasso.RPC.LogEvidence do
         do:
           plan
           |> third_routes({:number, Enum.max(numbers)}, [lane, peer], lane, until_us)
-          |> named_by_third(early, plan, numbers, until_us),
-        else: drop_third(early)
+          |> named_by_one(plan, numbers, until_us),
+        else: %{}
 
     {bound, failed} =
       if named == %{},
@@ -811,105 +769,6 @@ defmodule Lasso.RPC.LogEvidence do
        )}
     end)
   end
-
-  # When the sides' rows already name different blocks at some height, every differing height will
-  # be asked of a third instance, so the first one's headers by number are read beside the
-  # evidence rather than after it. Their results are taken only where the proof would read that
-  # instance's header, after the evidence, and settle nothing before it does.
-  defp read_third(plan, {sides, rows}, numbers, until_us) do
-    {lane, _raw} = sides.lane
-    {peer, _raw} = sides.peer
-
-    forked? =
-      Enum.any?(numbers, fn n ->
-        named_in(rows.lane, n) not in [nil, named_in(rows.peer, n)] and
-          named_in(rows.peer, n) != nil
-      end)
-
-    with true <- forked?,
-         [route | _] <-
-           third_routes(plan, {:number, Enum.max(numbers)}, [lane, peer], lane, until_us) do
-      pending =
-        for n <- numbers,
-            until_us - now_us() >= 1_000,
-            {_pid, ref} <- [spawn_own_header(route, plan, n, until_us)],
-            into: %{},
-            do: {ref, n}
-
-      {route, pending, %{}}
-    else
-      _none -> :none
-    end
-  end
-
-  defp early?({%Channel{instance_id: id}, pending, arrived}, %Channel{instance_id: id}, n),
-    do: Map.has_key?(arrived, n) or n in Map.values(pending)
-
-  defp early?(_early, _route, _n), do: false
-
-  defp early_read({_route, _pending, arrived}, n) do
-    case Map.fetch(arrived, n) do
-      {:ok, result} -> {:ok, result}
-      :error -> :none
-    end
-  end
-
-  defp early_read(:none, _n), do: :none
-
-  # Waits, within the deadline, for the early reads of `numbers` still out.
-  defp await_early({route, pending, arrived} = early, numbers, until_us) do
-    if Enum.any?(Map.values(pending), &(&1 in numbers)) do
-      receive do
-        {:DOWN, ref, :process, _pid, reason} when is_map_key(pending, ref) ->
-          {n, pending} = Map.pop(pending, ref)
-
-          await_early(
-            {route, pending, Map.put(arrived, n, read_result(reason))},
-            numbers,
-            until_us
-          )
-      after
-        max(div(until_us - now_us(), 1_000), 0) -> early
-      end
-    else
-      early
-    end
-  end
-
-  defp await_early(:none, _numbers, _until_us), do: :none
-
-  # The early reads count as the first third instance's reads when it is still the first.
-  defp named_by_third([route | routes], early, plan, numbers, until_us) do
-    if early?(early, route, hd(numbers)) do
-      early = await_early(early, numbers, until_us)
-      drop_third(early)
-
-      named =
-        for n <- numbers,
-            {:ok, result} <- [early_read(early, n)],
-            hash = read_hash(result, {:number, n}),
-            hash != nil,
-            into: %{},
-            do: {n, hash}
-
-      if map_size(named) == length(numbers),
-        do: named,
-        else: named_by_one(routes, plan, numbers, until_us)
-    else
-      drop_third(early)
-      named_by_one([route | routes], plan, numbers, until_us)
-    end
-  end
-
-  defp named_by_third([], early, _plan, _numbers, _until_us), do: drop_third(early)
-
-  # A dropped read is not cut: it holds its fetch slot until it ends, by the proof's deadline.
-  defp drop_third({_route, pending, _arrived}) do
-    for ref <- Map.keys(pending), do: Process.demonitor(ref, [:flush])
-    %{}
-  end
-
-  defp drop_third(:none), do: %{}
 
   defp named_by_one([route | routes], plan, numbers, until_us) do
     if until_us - now_us() >= 1_000 do

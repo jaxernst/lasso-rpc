@@ -580,8 +580,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     # - a wrong answer is marked `not_compared` unless the lane and the peer share it;
     # - an honest lane is never replaced by another answer;
     # - an honest lane that a canonical third backs, or that holds every row of every other
-    #   provider's, never ends in the error, where off would have served it, unless its proof
-    #   ran out of time (`proof_late`).
+    #   provider's, never ends in the error, where off would have served it.
     #
     # The stated limits, each a rule of the check: a split provider without rows at the top whose
     # header node names the abandoned top block another provider holds is disproven by that
@@ -693,10 +692,9 @@ defmodule Lasso.Integration.LogQuorumFullTest do
           assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} = reply
           holds_all? = Enum.all?(others, &(&1 -- lane_rows == []))
           excused? = abandoned? or (lag? and unquote(heads) == :known)
-          late? = reply.dispute == :proof_late
 
-          refute honest_lane? and not excused? and not late? and
-                   (unquote(third) == :canon or holds_all?)
+          refute honest_lane? and not excused? and (unquote(third) == :canon or holds_all?),
+                 "an honest lane ended in the dispute error, reason #{reply.dispute}"
         end
 
         assert_released(context, :any)
@@ -866,32 +864,6 @@ defmodule Lasso.Integration.LogQuorumFullTest do
                meta(chain, block_filter())
 
       Process.sleep(2_200)
-      assert_released(context, :any)
-    end
-
-    # The sides' rows name different blocks, so the third instance will be asked for its header at
-    # every differing height; those reads go out beside the evidence, before any receipts are read.
-    test "a third instance's headers by number are read beside the evidence",
-         %{chain: chain} = context do
-      watched = Map.merge(context.canon, %{evidence_ms: 50, report_reads: true})
-
-      add_upstreams(chain, [
-        {"a", context.honest, context.canon},
-        {"b", context.stale, context.orphan},
-        {"c", context.honest, watched}
-      ])
-
-      assert %{"result" => result} = meta(chain, block_filter())
-      assert result == context.honest
-
-      reads = c_reads_until_receipts()
-      heights = for {"eth_getBlockByNumber", [height, _full]} <- reads, do: height
-
-      assert Enum.frequencies(heights) == %{
-               hex(block_number() - 1) => 2,
-               hex(block_number()) => 2
-             }
-
       assert_released(context, :any)
     end
 
@@ -2366,16 +2338,6 @@ defmodule Lasso.Integration.LogQuorumFullTest do
   defp kind_of(_reply), do: :other
 
   defp same_host(names), do: &if(&1 in names, do: "127.0.0.1", else: "#{&1}.localhost")
-
-  # The reads the "c" fixture received, in order, up to its first receipts read.
-  defp c_reads_until_receipts(reads \\ []) do
-    receive do
-      {:read, "c", "eth_getBlockReceipts", _params} -> Enum.reverse(reads)
-      {:read, "c", method, params} -> c_reads_until_receipts([{method, params} | reads])
-    after
-      1_000 -> Enum.reverse(reads)
-    end
-  end
 
   defp connected(chain, name) do
     assert_receive {:socket, ^name}, 5_000
