@@ -1033,6 +1033,38 @@ defmodule Lasso.Integration.LogSplitTest do
     assert response["lasso_meta"]["log_split"]["comparison"] in ~w(none not_compared)
   end
 
+  # A 250 ms chain whose profile sets no block time: its unsettled depth is about a minute of
+  # blocks, as for head comparison, never the seven blocks of a 12 s chain. Provider b is on
+  # another branch for the newest 150 blocks and serves the middle piece. With pieces of 100
+  # blocks a seam would fall inside the unsettled depth, so the read must not serve b's rows
+  # beside a's.
+  test "a fast chain with no block time in its profile never joins two branches" do
+    chain = 42_161
+    ChainHelper.remove_chain("public", chain)
+
+    on_exit(fn ->
+      Lasso.ProfileChainSupervisor.stop_profile_chain("public", chain)
+      ChainHelper.remove_chain("public", chain)
+    end)
+
+    other = fn n -> if n > @head - 150, do: canonical(n + 7_000_000), else: canonical(n) end
+    middle_fails = fn from, _to -> from == @head - 199 end
+
+    start(
+      chain,
+      "split",
+      [{"a", 100, fail: middle_fails}, {"b", 100, hashes: other}],
+      "off",
+      %{block_time_ms: :omit}
+    )
+
+    response = get_logs(chain, @head - 299, @head)
+    rows = response["result"] || []
+
+    assert Enum.all?(rows, &(&1["blockHash"] == canonical(Upstream.number(&1["blockNumber"]))))
+    assert rows == [] or length(rows) == 300
+  end
+
   test "a tail that keeps changing fails the read instead of serving a mix", %{chain: chain} do
     {hashes, on_header} = reorging(:every)
     upstream = [hashes: hashes, on_header: on_header]
@@ -1059,6 +1091,7 @@ defmodule Lasso.Integration.LogSplitTest do
           },
           settings
         )
+        |> Map.reject(fn {_key, value} -> value == :omit end)
       )
 
     for {spec, priority} <- Enum.with_index(upstreams, 1) do

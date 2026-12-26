@@ -22,8 +22,9 @@ defmodule Lasso.RPC.LogSplitRead do
   alias Lasso.Core.Support.{ErrorNormalizer, LogRangeLimit}
   alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.JSONRPC.Error, as: JError
+  alias Lasso.Discovery.ChainRegistry
   alias Lasso.JSONRPC.Quantity
-  alias Lasso.Providers.InstanceState
+  alias Lasso.Providers.{HeadEvidence, InstanceState}
   alias Lasso.RPC.{ChainState, ProviderKnowledge, RequestContext, Response, TransportRegistry}
   alias Lasso.RPC.Response.Capacity
   alias Lasso.RPC.Selection.SiblingLast
@@ -754,10 +755,18 @@ defmodule Lasso.RPC.LogSplitRead do
     end
   end
 
+  # The block time head comparison uses, which sets the unsettled depth. A chain with none known
+  # takes the shortest Lasso ships, so its depth errs deep.
   defp block_time(plan) do
-    case Lasso.Config.ConfigStore.get_chain(plan.profile, plan.chain_id) do
-      {:ok, %{block_time_ms: ms}} when is_integer(ms) and ms > 0 -> ms
-      _unknown -> 12_000
+    configured =
+      case Lasso.Config.ConfigStore.get_chain(plan.profile, plan.chain_id) do
+        {:ok, %{block_time_ms: ms}} -> ms
+        _unknown -> nil
+      end
+
+    case HeadEvidence.block_time_ms(plan.chain_id, configured) do
+      {:default, _ms} -> ChainRegistry.fastest_block_time_ms()
+      {_source, ms} -> ms
     end
   end
 

@@ -31,6 +31,7 @@ defmodule Lasso.Discovery.ChainRegistry do
         do: {id, ms}
 
   @shipped_block_times shipped_block_times
+  @fastest_block_time_ms shipped_block_times |> Map.values() |> Enum.min()
 
   # Block times for registry chains Lasso does not ship. They are for hosts reading this
   # registry only and never affect routing; head comparison reads only the shipped profile.
@@ -185,6 +186,10 @@ defmodule Lasso.Discovery.ChainRegistry do
   @doc "The block time Lasso ships for a chain, or `nil` when it ships none."
   @spec shipped_block_time_ms(integer()) :: pos_integer() | nil
   def shipped_block_time_ms(chain_id), do: Map.get(@shipped_block_times, chain_id)
+
+  @doc "The shortest block time Lasso ships for any chain."
+  @spec fastest_block_time_ms() :: pos_integer()
+  def fastest_block_time_ms, do: @fastest_block_time_ms
 
   @spec name_for(integer()) :: String.t()
   def name_for(chain_id) when is_integer(chain_id) do

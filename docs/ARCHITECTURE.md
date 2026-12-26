@@ -1120,7 +1120,10 @@ sent whole, as without splitting), a list of pieces, a range refusal (returned a
 send), or that every provider holding the range rests (the rate error with the first retry time,
 with no send). Pieces take the widest span two known operators both take when the read then
 fits in `log_range_pieces`, and otherwise the widest one ready provider takes. No seam falls
-inside the chain's unsettled depth, so the newest blocks are one piece. A plan is admitted only
+inside the chain's unsettled depth, so the newest blocks are one piece. That depth is about a
+minute of blocks at the block time head comparison uses: the profile's `block_time_ms`, else the
+value Lasso ships for the chain, else the shortest block time Lasso ships, so an unknown chain's
+depth errs deep. A plan is admitted only
 when each round of pieces gets the 250 ms floor before the deadline and the providers' budgets
 cover every piece. A whole send that fails with a range refusal, a rate limit or a timeout is
 planned again, without its provider for a rate limit or a timeout, and that send counts in the
