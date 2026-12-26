@@ -2074,15 +2074,30 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp claim_fetch({kind, until_us} = slots) do
     cond do
-      claim_slot(kind) -> true
-      now_us() + @proof_poll_ms * 1_000 >= until_us -> false
-      true -> Process.sleep(@proof_poll_ms) && claim_fetch(slots)
+      claim_slot(kind) ->
+        true
+
+      now_us() + @proof_poll_ms * 1_000 >= until_us ->
+        false
+
+      true ->
+        Process.sleep(@proof_poll_ms)
+        claim_fetch(slots)
     end
   end
 
   defp claim_slot(:proof) do
-    claim(:proof_fetches, @max_proof_fetches) and
-      (claim(:fetches, @max_fetches) or (release(:proof_fetches) && false))
+    cond do
+      not claim(:proof_fetches, @max_proof_fetches) ->
+        false
+
+      claim(:fetches, @max_fetches) ->
+        true
+
+      true ->
+        release(:proof_fetches)
+        false
+    end
   end
 
   defp claim_slot(:proof_header), do: claim(:proof_headers, @max_proof_headers)
@@ -2091,15 +2106,23 @@ defmodule Lasso.RPC.LogEvidence do
   defp header_slots(slots), do: slots
 
   defp claim(key, limit) do
-    if :ets.update_counter(@table, key, {2, 1}, {key, 0}) > limit,
-      do: release(key) && false,
-      else: true
+    if :ets.update_counter(@table, key, {2, 1}, {key, 0}) > limit do
+      release(key)
+      false
+    else
+      true
+    end
   rescue
     ArgumentError -> false
   end
 
   defp release_fetch(:client), do: release(:fetches)
-  defp release_fetch({:proof, _until_us}), do: release(:proof_fetches) && release(:fetches)
+
+  defp release_fetch({:proof, _until_us}) do
+    release(:proof_fetches)
+    release(:fetches)
+  end
+
   defp release_fetch({:proof_header, _until_us}), do: release(:proof_headers)
 
   defp release(key) do
