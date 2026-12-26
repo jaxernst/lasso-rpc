@@ -7,7 +7,7 @@ defmodule Lasso.Config.ProviderLineTest do
   use ExUnit.Case, async: false
 
   alias Lasso.Config.Backend.File, as: FileBackend
-  alias Lasso.Config.ProviderTable
+  alias Lasso.Config.{ProviderLine, ProviderTable}
   alias Lasso.Operator.Commands
 
   @moduletag :tmp_dir
@@ -86,6 +86,31 @@ defmodule Lasso.Config.ProviderLineTest do
       assert base.block_time_ms == shipped["block_time_ms"]
       assert base.websocket.new_heads_timeout_ms == shipped["websocket"]["new_heads_timeout_ms"]
       assert base.topology.color == shipped["ui-topology"]["color"]
+    end
+
+    test "unset or blank, every shipped and test profile's body is returned exactly as given" do
+      files =
+        Path.wildcard("config/profiles/*.yml") ++
+          Path.wildcard("config/examples/*.yml") ++ Path.wildcard("test/support/profiles/*.yml")
+
+      assert length(files) >= 6
+
+      for value <- [nil, "", "  "], file <- files do
+        if value,
+          do: System.put_env("LASSO_PROVIDERS", value),
+          else: System.delete_env("LASSO_PROVIDERS")
+
+        content = File.read!(file)
+
+        body =
+          case String.split(content, ~r/\r?\n---\r?\n/, parts: 2) do
+            [_meta, body] -> body
+            [body] -> body
+          end
+          |> YamlElixir.read_from_string!()
+
+        assert ProviderLine.expand(body, Path.basename(file, ".yml")) == body, file
+      end
     end
 
     test "unset or blank, the public profile loads as written", ctx do
