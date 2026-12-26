@@ -123,7 +123,7 @@ defmodule Lasso.Core.Transport.UpstreamAdmission do
   Spends one send from the bucket. With `share: :half` the send is refused unless at least half
   the burst stays for other sends, decided in the same atomic step as the debit, so concurrent
   sends cannot all pass a reading of the same schedule. With `{:credit, credit}` the send uses
-  one of the sends `take_budget/3` already took for this bucket's identity, and with none left
+  one of the sends `take_budget/2` already took for this bucket's identity, and with none left
   it is admitted as `:half`.
   """
   # No-budget admission performs no clock read, lookup, or atomic operation.
@@ -184,35 +184,26 @@ defmodule Lasso.Core.Transport.UpstreamAdmission do
     (burst - committed) * 2 >= burst
   end
 
-  @doc """
-  How many sends the bucket admits from now until `until_us`, a monotonic microsecond time: the
-  tokens it holds now and those it refills by then. It reads the schedule without spending
-  from it.
-  """
-  @spec budget_sends(budget(), integer()) :: non_neg_integer()
-  def budget_sends(
-        %{config: %{requests_per_second: rate, burst: burst}, counters: counters},
-        until_us
-      ) do
+  @doc "How many sends the bucket holds now. It reads the schedule without spending from it."
+  @spec budget_sends(budget()) :: non_neg_integer()
+  def budget_sends(%{config: %{requests_per_second: rate, burst: burst}, counters: counters}) do
     now = System.monotonic_time(:microsecond)
     interval = ceil(1_000_000 / rate)
-    committed = div(max(:atomics.get(counters, 1), now) - now + interval - 1, interval)
-    max(burst - committed, 0) + div(max(until_us - now, 0), interval)
+    max(burst - div(max(:atomics.get(counters, 1), now) - now + interval - 1, interval), 0)
   end
 
   @doc """
-  Takes `count` sends from the bucket at once, refused unless they are at most half of the sends
-  it admits from now until `until_us`, as `budget_sends/2` counts them. The check and the debit
-  are one atomic step, so two takers cannot both have the same half.
+  Takes `count` sends from the bucket at once, refused unless they are at most half of what it
+  holds now, so a take never reaches past the burst. The check and the debit are one atomic
+  step, so two takers cannot both have the same half.
   """
-  @spec take_budget(budget(), pos_integer(), integer()) :: :ok | :refused
-  def take_budget(%{config: %{requests_per_second: rate, burst: burst}} = bucket, count, until_us)
+  @spec take_budget(budget(), pos_integer()) :: :ok | :refused
+  def take_budget(%{config: %{requests_per_second: rate, burst: burst}} = bucket, count)
       when is_integer(count) and count > 0 do
     now = System.monotonic_time(:microsecond)
     previous = :atomics.get(bucket.counters, 1)
     interval = ceil(1_000_000 / rate)
-    committed = div(max(previous, now) - now + interval - 1, interval)
-    left = max(burst - committed, 0) + div(max(until_us - now, 0), interval)
+    left = max(burst - div(max(previous, now) - now + interval - 1, interval), 0)
 
     cond do
       count * 2 > left ->
@@ -228,11 +219,11 @@ defmodule Lasso.Core.Transport.UpstreamAdmission do
         :ok
 
       true ->
-        take_budget(bucket, count, until_us)
+        take_budget(bucket, count)
     end
   end
 
-  @doc "Gives back sends `take_budget/3` took that were never sent."
+  @doc "Gives back sends `take_budget/2` took that were never sent."
   @spec return_budget(budget(), non_neg_integer()) :: :ok
   def return_budget(_bucket, 0), do: :ok
 

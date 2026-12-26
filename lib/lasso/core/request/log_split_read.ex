@@ -78,7 +78,7 @@ defmodule Lasso.RPC.LogSplitRead do
   @spec run(map(), RequestContext.t(), reference() | nil, (-> term()), requester()) :: term()
   def run(read, ctx, caller, whole, requester) do
     read = Map.put(read, :caller, caller)
-    providers = providers(read, ctx)
+    providers = providers(read)
 
     case LogSplit.plan(plan_read(read, ctx, [], :none), providers, settings(read)) do
       {:pieces, plan} -> charged(read, ctx, plan, providers, requester, {0, 0})
@@ -124,7 +124,7 @@ defmodule Lasso.RPC.LogSplitRead do
         do: [error.provider_id],
         else: []
 
-    providers = providers(read, ctx)
+    providers = providers(read)
 
     case LogSplit.plan(plan_read(read, ctx, failed, whole), providers, settings(read)) do
       {:pieces, plan} ->
@@ -141,27 +141,26 @@ defmodule Lasso.RPC.LogSplitRead do
 
   defp after_whole(_read, _ctx, result, _requester), do: result
 
-  # A read plans on at most half of what is left of each declared request budget and takes its
+  # A read plans on at most half of what each declared request budget holds now and takes its
   # pieces from those budgets before its first piece, so two reads planning at once cannot both
-  # have the same half. The pieces are spread in route order over the providers that take the
-  # plan's span, at most half of what is left of each; when one of them has no budget, nothing
-  # is taken. When the halves no longer cover the pieces, nothing is taken and the answer is the
-  # rate error, timed to when the budgets refill enough. A piece spends its read's sends for its
-  # provider before that provider's budget, and the sends never spent go back when the read ends.
+  # have the same half and ordinary sends keep the other. The pieces are spread in route order
+  # over the providers that take the plan's span, at most half of each; when one of them has no
+  # budget, nothing is taken. When the halves do not cover the pieces, nothing is taken, and the
+  # answer is as `spent/4` says. A piece spends its read's sends for its provider before that
+  # provider's budget, and the sends never spent go back when the read ends.
   defp charged(read, ctx, plan, providers, requester, sent) do
     takers = takers(providers, plan)
 
     if Enum.any?(takers, &(&1.budget == nil)) do
       root(read, ctx, plan, requester, sent, [])
     else
-      deadline_us = RequestContext.deadline_us(ctx)
       buckets = buckets(read, takers)
 
       {taken, short} =
         Enum.reduce(buckets, {[], length(plan.pieces)}, fn bucket, {taken, left} ->
-          sends = min(left, div(UpstreamAdmission.budget_sends(bucket, deadline_us), 2))
+          sends = min(left, div(UpstreamAdmission.budget_sends(bucket), 2))
 
-          if sends > 0 and UpstreamAdmission.take_budget(bucket, sends, deadline_us) == :ok,
+          if sends > 0 and UpstreamAdmission.take_budget(bucket, sends) == :ok,
             do: {[{bucket, sends} | taken], left - sends},
             else: {taken, left}
         end)
@@ -170,13 +169,13 @@ defmodule Lasso.RPC.LogSplitRead do
         root(read, ctx, plan, requester, sent, taken)
       else
         give_back(taken)
-        {:error, busy(now_ms() + refill_ms(buckets, short), :budget), ctx}
+        {:error, spent(buckets, length(plan.pieces), plan.span, short), ctx}
       end
     end
   end
 
-  # The plan's answer when no plan fits: the rate error when only the budgets' halves keep the
-  # pieces out and their refill before the deadline could cover them, else the range error.
+  # The plan's answer when no plan fits: when only the budgets' halves keep the pieces out, the
+  # answer is as `spent/4` says, else the range error.
   defp narrowed(read, ctx, providers, size) do
     unbudgeted = Enum.map(providers, &%{&1 | budget: nil})
 
@@ -184,12 +183,21 @@ defmodule Lasso.RPC.LogSplitRead do
            LogSplit.plan(plan_read(read, ctx, [], :none), unbudgeted, settings(read)),
          takers = takers(providers, plan),
          false <- Enum.any?(takers, &(&1.budget == nil)),
-         short when short > 0 <- length(plan.pieces) - Enum.sum(Enum.map(takers, & &1.budget)),
-         buckets = buckets(read, takers),
-         true <- reachable(buckets, RequestContext.deadline_us(ctx)) >= length(plan.pieces) do
-      {:error, busy(now_ms() + refill_ms(buckets, short), :budget), ctx}
+         short when short > 0 <- length(plan.pieces) - Enum.sum(Enum.map(takers, & &1.budget)) do
+      {:error, spent(buckets(read, takers), length(plan.pieces), plan.span, short), ctx}
     else
       _no -> {:error, LogRangeLimit.declared_refusal(size), ctx}
+    end
+  end
+
+  # A read the halves of full budgets would cover gets the rate error, timed to when the budgets
+  # refill enough. A read they never cover gets the range error naming the widest range they
+  # would: retrying the same read later would not help.
+  defp spent(buckets, pieces, span, short) do
+    case Enum.sum(Enum.map(buckets, &div(&1.config.burst, 2))) do
+      full when pieces <= full -> busy(now_ms() + refill_ms(buckets, short), :budget)
+      0 -> LogRangeLimit.size_refusal()
+      full -> LogRangeLimit.declared_refusal(full * span)
     end
   end
 
@@ -213,7 +221,7 @@ defmodule Lasso.RPC.LogSplitRead do
   # by one every two of its intervals, and a full budget's half grows no more.
   defp refill_ms(buckets, short) do
     refilling =
-      Enum.filter(buckets, &(UpstreamAdmission.budget_sends(&1, now_us()) < &1.config.burst))
+      Enum.filter(buckets, &(UpstreamAdmission.budget_sends(&1) < &1.config.burst))
 
     per_second =
       Enum.sum(
@@ -224,18 +232,6 @@ defmodule Lasso.RPC.LogSplitRead do
       )
 
     ceil(short * 2_000 / per_second)
-  end
-
-  # The most sends the halves could ever cover by the deadline: half of a full burst and the
-  # refill until then.
-  defp reachable(buckets, deadline_us) do
-    window_us = max(deadline_us - now_us(), 0)
-
-    Enum.sum(
-      Enum.map(buckets, fn %{config: %{requests_per_second: rate, burst: burst}} ->
-        div(burst + div(window_us, ceil(1_000_000 / rate)), 2)
-      end)
-    )
   end
 
   defp give_back(taken),
@@ -820,9 +816,8 @@ defmodule Lasso.RPC.LogSplitRead do
       first_try_percent: Budget.first_try_percent()
     }
 
-  defp providers(%{plan: plan, head: head}, ctx) do
+  defp providers(%{plan: plan, head: head}) do
     now_ms = now_ms()
-    deadline_us = RequestContext.deadline_us(ctx)
 
     for provider <- plan.providers do
       %{
@@ -832,7 +827,7 @@ defmodule Lasso.RPC.LogSplitRead do
         served: served(provider, plan),
         oldest: oldest(provider.history_from, head),
         rest_until: rest_until(provider, now_ms),
-        budget: budget(provider.config, deadline_us)
+        budget: budget(provider.config)
       }
     end
   end
@@ -841,10 +836,10 @@ defmodule Lasso.RPC.LogSplitRead do
   defp oldest(%{logs: {:age, age}}, head), do: max(head - age, 0)
   defp oldest(_history_from, _head), do: nil
 
-  defp budget(%{request_budget_handle: bucket}, deadline_us) when is_map(bucket),
-    do: div(UpstreamAdmission.budget_sends(bucket, deadline_us), 2)
+  defp budget(%{request_budget_handle: bucket}) when is_map(bucket),
+    do: div(UpstreamAdmission.budget_sends(bucket), 2)
 
-  defp budget(_config, _deadline_us), do: nil
+  defp budget(_config), do: nil
 
   defp declared(%{capabilities: %{limits: %{max_block_range: cap}}}) when is_integer(cap), do: cap
   defp declared(_provider), do: nil

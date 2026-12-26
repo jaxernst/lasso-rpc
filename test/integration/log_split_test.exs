@@ -586,7 +586,7 @@ defmodule Lasso.Integration.LogSplitTest do
     assert calls() == []
   end
 
-  test "a read its providers' request budgets cannot cover in time is refused with zero calls",
+  test "a read more than half its providers' full request budgets cover gets the range error naming the width they do, with zero calls",
        %{chain: chain} do
     budget = %{requests_per_second: 1 / 86_400, burst: 4}
 
@@ -598,8 +598,25 @@ defmodule Lasso.Integration.LogSplitTest do
 
     response = get_logs(chain, 10_001, 20_000)
 
-    assert response["error"]["code"] == -32_005
+    assert %{"code" => -32_005, "data" => %{"max_block_range" => 4_000}} = response["error"]
     assert calls() == []
+  end
+
+  test "a split read never takes more than half of what a budget holds, so a narrow read beside it is served",
+       %{chain: chain} do
+    start(chain, "split", [
+      {"a", 1_000, budget: %{requests_per_second: 10, burst: 20}, delay: fn _from, _to -> 300 end}
+    ])
+
+    wide = Task.async(fn -> get_logs(chain, 10_001, 40_000) end)
+    Process.sleep(150)
+
+    assert length(get_logs(chain, 45_001, 45_010)["result"]) == 10
+
+    assert %{"code" => -32_005, "data" => %{"max_block_range" => 10_000}} =
+             Task.await(wide)["error"]
+
+    assert length(get_logs(chain, 10_001, 20_000)["result"]) == 10_000
   end
 
   test "split reads share four places per provider: two wide reads at once keep at most four of its pieces in flight",

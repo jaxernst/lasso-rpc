@@ -568,8 +568,8 @@ Running out ends it as a local deadline that sent nothing, which names no upstre
 the read's root starts the piece again without that provider. The window monitors each holder and waiter, so a piece whose process
 ends frees its place. No other request enters the window. Before its first piece, a split read
 takes its pieces from the request budgets of the providers that take its span, at most half of
-what each has left, with one atomic step per budget
-(`Lasso.Core.Transport.UpstreamAdmission.take_budget/3`); its pieces spend those sends through
+what each holds now, with one atomic step per budget
+(`Lasso.Core.Transport.UpstreamAdmission.take_budget/2`); its pieces spend those sends through
 `PreparedRequest.budget_share`, and what they never spend goes back when the read ends.
 A closed gate comes back as
 `{:result, id, {:predispatch, binding, reason, retry_after_ms}}`, and the Engine returns the

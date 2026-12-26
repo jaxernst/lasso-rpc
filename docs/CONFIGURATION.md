@@ -406,12 +406,16 @@ provider failures. If every eligible route is budget-refused, JSON-RPC returns
 error rules, including log-range advice. Opt-in `lasso_meta.budget_refusals`
 identifies refused provider/transport routes separately from dispatched attempts.
 
-A split `eth_getLogs` read (`log_ranges: split`) plans on at most half of what is
-left of each budget, counting the refill before its deadline, and takes its
-pieces from those budgets at once when it plans, so two reads planning together
-cannot both have the same half. When the halves cannot cover the pieces but
-their refill could, the read gets `-32005` with `data.retry_after_ms` for when
-it could go, and sends nothing. A piece sent beyond what its read took is
+A split `eth_getLogs` read (`log_ranges: split`) plans on at most half of what
+each budget holds now and takes its pieces from those budgets at once when it
+plans, so two reads planning together cannot both have the same half and
+ordinary sends keep the other. When the halves cannot cover the pieces, the read
+sends nothing. If half of each full budget would cover them, it gets `-32005`
+with `data.retry_after_ms` for when the budgets refill enough; if not, retrying
+would not help, and it gets the range error whose `data.max_block_range` is the
+widest range half of the full budgets cover. With the default burst (the rate
+rounded up) and one budgeted provider, that is 5 pieces at 10 requests a second,
+12 at 25 and 25 at 50; at 100 the read's piece cap of 32 decides first. A piece sent beyond what its read took is
 admitted only while half the burst stays. Sends taken and never made go back
 when the read ends; if the request's process is killed outright they are not
 given back, and the budget refills them at its own rate.
