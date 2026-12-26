@@ -186,7 +186,10 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       connection_stable: false,
       last_close: nil,
       connection_id: nil,
-      asleep: false
+      # Why a socket with no connection and no retry timer isn't connecting: nil, :asleep (held
+      # back until its chain wakes), :unpublished (until its first publication says who uses
+      # it), or {:spread, timer} (waiting out the startup spread). A connect clears it.
+      held: nil
     }
 
     Phoenix.PubSub.subscribe(Lasso.PubSub, Lasso.Topics.chain_sleep())
@@ -311,7 +314,8 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       state.connected ->
         {:noreply, announce_connected_profiles(state)}
 
-      state.connection == nil and state.reconnect_ref == nil ->
+      state.connection == nil and state.reconnect_ref == nil and
+          not match?({:spread, _}, state.held) ->
         start_connecting(state)
 
       true ->
@@ -319,41 +323,67 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     end
   end
 
-  # Runs `fun`, a connect, unless every chain using this socket sleeps. Then a live
-  # connection closes and restarts idle, and a connect held back is marked for the next wake.
-  # A pending retry stays as it is, so its wait is never shortened.
+  # Runs `fun`, a connect, unless every chain using this socket sleeps or its first publication
+  # hasn't said who uses it. Then a live connection closes, after failing its requests in flight
+  # as retriable, and restarts idle; a connect not yet started is held. A pending retry stays as
+  # it is, so its wait is never shortened.
   defp unless_asleep(state, fun) do
-    cond do
-      not asleep?(state) ->
+    case sleep_state(state) do
+      :awake ->
         fun.()
 
-      is_pid(state.connection) ->
-        {:stop, {:shutdown, :asleep}, state}
+      :asleep when is_pid(state.connection) ->
+        close_asleep(state)
 
-      state.reconnect_ref != nil ->
+      _ when state.reconnect_ref != nil ->
         {:noreply, state}
 
-      true ->
+      :asleep ->
         write_ws_status(state, :disconnected)
-        {:noreply, %{state | asleep: true}}
+        {:noreply, hold(state, :asleep)}
+
+      :unpublished ->
+        {:noreply, hold(state, :unpublished)}
     end
   end
 
-  defp asleep?(state) do
-    ChainSleep.enabled?() and
-      not Enum.any?(profiles(state), &ChainSleep.awake?(&1, state.endpoint.chain_id))
+  defp close_asleep(state) do
+    error =
+      JError.new(-32_000, "WebSocket closed: chain asleep",
+        provider_id: state.endpoint.id,
+        transport: :ws,
+        retriable?: true,
+        breaker_penalty?: false
+      )
+
+    {:stop, {:shutdown, :asleep}, cleanup_pending_requests(state, error)}
+  end
+
+  defp hold(state, why) do
+    with {:spread, timer} <- state.held, do: Process.cancel_timer(timer)
+    %{state | held: why}
+  end
+
+  defp sleep_state(state) do
+    case ChainSleep.enabled?() && profiles(state) do
+      false ->
+        :awake
+
+      [] ->
+        :unpublished
+
+      profiles ->
+        if Enum.any?(profiles, &ChainSleep.awake?(&1, state.endpoint.chain_id)),
+          do: :awake,
+          else: :asleep
+    end
   end
 
   defp serves?(state, {profile, chain_id}),
     do: chain_id == state.endpoint.chain_id and profile in profiles(state)
 
-  # Before the socket's first publication commits, its own profile stands in for the refs.
-  defp profiles(state) do
-    case for(id <- state.attached, profile <- Catalog.get_instance_refs(id), do: profile) do
-      [] -> [state.profile]
-      profiles -> profiles
-    end
-  end
+  defp profiles(state),
+    do: for(id <- state.attached, profile <- Catalog.get_instance_refs(id), do: profile)
 
   defp start_jittered(state) do
     case startup_jitter_ms() do
@@ -362,7 +392,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
       max ->
         timer = Process.send_after(self(), :initial_connect, :rand.uniform(max))
-        {:noreply, %{state | reconnect_ref: timer}}
+        {:noreply, hold(state, {:spread, timer})}
     end
   end
 
@@ -436,6 +466,9 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   @impl true
   def handle_continue(:start, state), do: start_connecting(state)
+
+  def handle_continue(:connect, %{held: held} = state) when held != nil,
+    do: handle_continue(:connect, hold(state, nil))
 
   def handle_continue(:connect, state) do
     # Check circuit state manually instead of using CircuitBreaker.call
@@ -1149,21 +1182,27 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     {:noreply, increment_transport_diagnostic(state, :stale_send_confirmation)}
   end
 
-  def handle_info(:initial_connect, state) do
-    state = %{state | reconnect_ref: nil}
+  def handle_info(:initial_connect, %{held: {:spread, _}} = state) do
+    state = %{state | held: nil}
     unless_asleep(state, fn -> handle_continue(:connect, state) end)
   end
 
+  # A spread timer cancelled after it fired.
+  def handle_info(:initial_connect, state), do: {:noreply, state}
+
   # Only a chain this socket serves counts. A sleep closes the socket once none of its chains
-  # is awake. A wake redials only a socket that held back a connect because it was asleep,
-  # never one parked or waiting to retry; a subscription's wake skips the startup spread.
+  # is awake. A wake redials only a socket held back because it was asleep, never one parked
+  # or waiting to retry; a subscription's wake also skips the startup spread.
   def handle_info({:chain_sleep, key, origin}, state) do
+    sleep = sleep_state(state)
+
     cond do
       key != :all and not serves?(state, key) -> {:noreply, state}
-      asleep?(state) and is_pid(state.connection) -> {:stop, {:shutdown, :asleep}, state}
-      asleep?(state) or not state.asleep -> {:noreply, state}
-      origin == :subscription -> {:noreply, %{state | asleep: false}, {:continue, :connect}}
-      true -> start_jittered(%{state | asleep: false})
+      sleep == :asleep and is_pid(state.connection) -> close_asleep(state)
+      sleep != :awake -> {:noreply, state}
+      state.held == :asleep and origin != :subscription -> start_jittered(hold(state, nil))
+      origin == :subscription and state.held != nil -> {:noreply, state, {:continue, :connect}}
+      true -> {:noreply, state}
     end
   end
 
@@ -1935,6 +1974,8 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     if state.reconnect_ref do
       Process.cancel_timer(state.reconnect_ref)
     end
+
+    with {:spread, timer} <- state.held, do: Process.cancel_timer(timer)
 
     if state.stability_timer_ref do
       Process.cancel_timer(state.stability_timer_ref)

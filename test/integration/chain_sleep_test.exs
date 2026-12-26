@@ -678,6 +678,72 @@ defmodule Lasso.ChainSleepIntegrationTest do
              :websocket_disconnected
   end
 
+  test "a wait the provider asked for, after a connect a written profile started while the line chain slept, isn't cut short by the line chain's wake",
+       %{dir: dir, rows: rows, ports: ports} do
+    ws_upstream!(rows, WSCloser, %{code: 1013})
+    start!(dir, "alpha://#{key(:alpha)}")
+    mine = "/base/" <> key(:alpha)
+    refute_receive {:ws_open, ^mine, _}, 1_000
+    wsport = :ranch.get_port({__MODULE__, WSCloser})
+
+    File.write!(Path.join(dir, "typed.yml"), """
+    ---
+    name: Typed
+    slug: typed
+    ---
+    chains:
+      base:
+        chain_id: 8453
+        providers:
+          - id: mine
+            url: http://127.0.0.1:#{ports.alpha}/base/#{key(:alpha)}
+            ws_url: ws://127.0.0.1:#{wsport}/base/#{key(:alpha)}
+    """)
+
+    assert :ok = ConfigStore.reload()
+    assert_receive {:ws_open, ^mine, _}, 5_000
+    Process.sleep(1_500)
+    drain()
+
+    assert %{"result" => "0x1"} = rpc("/rpc/base", "eth_getBalance", @balance)
+    assert_receive {:chain, :woke}, 1_000
+    refute_receive {:ws_open, ^mine, _}, 2_000
+  end
+
+  test "a restart of the sleep process keeps the socket of a subscribed chain open", %{
+    dir: dir,
+    rows: rows
+  } do
+    ws_upstream!(rows, WSUpstream)
+    start!(dir, "alpha://#{key(:alpha)}")
+    wire = Lasso.Test.Harness.Rpc.wire!(url("/ws/rpc/base", "ws"))
+    on_exit(fn -> if Process.alive?(wire.pid), do: Lasso.Test.Harness.Rpc.close!(wire) end)
+    Lasso.Test.Harness.Rpc.send!(wire, "eth_subscribe", ["newHeads"], 1)
+    assert_receive {:upstream, "eth_subscribe", _socket}, 15_000
+    drain()
+
+    pid = GenServer.whereis(ChainSleep)
+    [supervisor | _] = Process.info(pid, :dictionary) |> elem(1) |> Keyword.fetch!(:"$ancestors")
+    :ok = Supervisor.terminate_child(supervisor, ChainSleep)
+    {:ok, _} = Supervisor.restart_child(supervisor, ChainSleep)
+    ChainSleep.put_sleep_after(@sleep_after_ms)
+
+    refute :ws_closed in drain()
+  end
+
+  test "a subscription right after a reload connects at once, though the socket started before its first publication",
+       %{dir: dir, rows: rows} do
+    ws_upstream!(rows, WSUpstream)
+    Application.put_env(:lasso, :ws_startup_jitter_ms, 10_000)
+    start!(dir, "alpha://#{key(:alpha)}")
+
+    wire = Lasso.Test.Harness.Rpc.wire!(url("/ws/rpc/base", "ws"))
+    on_exit(fn -> if Process.alive?(wire.pid), do: Lasso.Test.Harness.Rpc.close!(wire) end)
+    Lasso.Test.Harness.Rpc.send!(wire, "eth_subscribe", ["newHeads"], 1)
+    assert_receive {:ws_open, _, _}, 2_000
+    assert_receive {:upstream, "eth_subscribe", _socket}, 3_000
+  end
+
   test "chains waking together spread their socket connects", %{dir: dir, rows: rows} do
     ws_upstream!(rows, WSUpstream)
     Application.put_env(:lasso, :ws_startup_jitter_ms, 1_000)

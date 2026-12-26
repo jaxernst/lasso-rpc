@@ -154,18 +154,19 @@ defmodule Lasso.Providers.ChainSleep do
   @impl true
   def handle_continue(:subscribed, timer) do
     if enabled?() do
-      # The new table has every chain asleep: sockets of chains no longer awake close.
-      Phoenix.PubSub.broadcast(
-        Lasso.PubSub,
-        Lasso.Topics.chain_sleep(),
-        {:chain_sleep, :all, :slept}
-      )
-
       for profile <- ConfigStore.list_profile_ids_for_scope(:system),
           {:ok, chains} <- [ConfigStore.get_profile_chains(profile)],
           %ChainConfig{sleeps: true, chain_id: chain_id} <- Map.values(chains),
           subscriptions?({profile, chain_id}),
           do: wake({profile, chain_id}, :subscription)
+
+      # The new table has every other chain asleep: their sockets close. Sent after the wakes
+      # above, so a subscribed chain's socket stays open.
+      Phoenix.PubSub.broadcast(
+        Lasso.PubSub,
+        Lasso.Topics.chain_sleep(),
+        {:chain_sleep, :all, :slept}
+      )
     end
 
     {:noreply, timer}
