@@ -72,7 +72,7 @@ defmodule Lasso.ProviderLineIntegrationTest do
       lower = Regex.replace(~r/%[0-9A-F]{2}/, path, &String.downcase/1)
 
       text =
-        "invalid key at #{path} (#{lower})"
+        "invalid key at #{path} (#{lower}) (#{Lasso.ProviderLineIntegrationTest.mixed_case(path)})"
 
       segment = path |> String.split("/") |> List.last()
 
@@ -417,6 +417,15 @@ defmodule Lasso.ProviderLineIntegrationTest do
     refute_keys(log, :log)
   end
 
+  @doc false
+  # Every other percent escape lowercased: escapes in mixed case.
+  def mixed_case(text) do
+    ~r/%[0-9A-F]{2}/
+    |> Regex.split(text, include_captures: true)
+    |> Enum.with_index()
+    |> Enum.map_join(fn {part, i} -> if rem(i, 4) == 1, do: String.downcase(part), else: part end)
+  end
+
   defp refute_keys(text, output) do
     for {name, key} <- @keys,
         form <- [
@@ -429,6 +438,7 @@ defmodule Lasso.ProviderLineIntegrationTest do
             URI.encode(key, &URI.char_unreserved?/1),
             &String.downcase/1
           ),
+          mixed_case(URI.encode(key, &URI.char_unreserved?/1)),
           String.replace(key, "/", "\\/")
         ] do
       if String.contains?(text, form) do
