@@ -166,7 +166,7 @@ defmodule Lasso.Config.ProviderLineTest do
 
       System.put_env("LASSO_PROVIDERS", "alchemy://#{@key}")
 
-      log = ExUnit.CaptureLog.capture_log(fn -> public!(ctx.tmp_dir) end)
+      log = ExUnit.CaptureLog.capture_log(fn -> loaded!(ctx.tmp_dir, "public") end)
       assert [warning] = FileBackend.line_warnings(ctx.tmp_dir)
 
       assert warning ==
@@ -306,7 +306,7 @@ defmodule Lasso.Config.ProviderLineTest do
               url: http://my-node.example/rpc
       """)
 
-      {spec, log} = ExUnit.CaptureLog.with_log(fn -> profile!(ctx.tmp_dir, "keyed") end)
+      {spec, log} = ExUnit.CaptureLog.with_log(fn -> loaded!(ctx.tmp_dir, "keyed") end)
 
       assert spec.chains["base"].chain_id == 31337
       assert Enum.map(spec.chains["base"].providers, & &1.id) == ["my_node"]
@@ -332,7 +332,7 @@ defmodule Lasso.Config.ProviderLineTest do
               url: http://my-node.example/rpc
       """)
 
-      {spec, log} = ExUnit.CaptureLog.with_log(fn -> profile!(ctx.tmp_dir, "keyed") end)
+      {spec, log} = ExUnit.CaptureLog.with_log(fn -> loaded!(ctx.tmp_dir, "keyed") end)
 
       assert Enum.map(spec.chains["base"].providers, & &1.id) == ["my_node", "alchemy"]
       refute log =~ "sets chain_id"
@@ -353,6 +353,86 @@ defmodule Lasso.Config.ProviderLineTest do
 
       assert spec.chains["base"].chain_id == 8453
       assert Enum.map(spec.chains["base"].providers, & &1.id) == ["my_node", "alchemy"]
+      assert FileBackend.line_warnings(ctx.tmp_dir) == []
+    end
+
+    test "leaves out the line's chain that has its chain id", ctx do
+      write!(ctx.tmp_dir, "keyed", """
+      providers: [alchemy://#{@key}]
+      chains:
+        base:
+          chain_id: 84532
+          providers:
+            - id: my_node
+              url: http://my-node.example/rpc
+      """)
+
+      {spec, log} = ExUnit.CaptureLog.with_log(fn -> loaded!(ctx.tmp_dir, "keyed") end)
+
+      assert Enum.map(spec.chains["base"].providers, & &1.id) == ["my_node"]
+      refute Map.has_key?(spec.chains, "base-sepolia")
+      assert Map.has_key?(spec.chains, "ethereum")
+      assert profile!(ctx.tmp_dir, "keyed").chains == spec.chains
+
+      warning =
+        "Chain base in profile keyed sets chain_id 84532, but the provider line's base is " <>
+          "chain 8453, so the line adds no providers to it and leaves out base-sepolia, " <>
+          "which has that chain id"
+
+      assert FileBackend.line_warnings(ctx.tmp_dir) == [warning]
+      assert [_] = Regex.scan(~r/sets chain_id/, log)
+      assert log =~ warning
+    end
+
+    test "under a name the line doesn't know, leaves out the line's chain with its id", ctx do
+      write!(ctx.tmp_dir, "keyed", """
+      providers: [alchemy://#{@key}]
+      chains:
+        my-base:
+          chain_id: 8453
+          block_time_ms: 2000
+          providers:
+            - id: my_node
+              url: http://my-node.example/rpc
+      """)
+
+      chains = profile!(ctx.tmp_dir, "keyed").chains
+
+      assert Enum.map(chains["my-base"].providers, & &1.id) == ["my_node"]
+      refute Map.has_key?(chains, "base")
+
+      assert FileBackend.line_warnings(ctx.tmp_dir) == [
+               "Chain my-base in profile keyed is chain 8453, so the provider line leaves " <>
+                 "out base, which has that chain id"
+             ]
+    end
+
+    test "is warned about once per load, and not by validating", ctx do
+      write!(ctx.tmp_dir, "keyed", """
+      providers: [alchemy://#{@key}]
+      chains:
+        base:
+          chain_id: 31337
+          providers:
+            - id: my_node
+              url: http://my-node.example/rpc
+      """)
+
+      refute ExUnit.CaptureLog.capture_log(fn -> profile!(ctx.tmp_dir, "keyed") end) =~
+               "sets chain_id"
+
+      log = ExUnit.CaptureLog.capture_log(fn -> loaded!(ctx.tmp_dir, "keyed") end)
+      assert [_] = Regex.scan(~r/sets chain_id/, log)
+    end
+
+    test "check-config doesn't warn about a file Lasso doesn't load", ctx do
+      write!(ctx.tmp_dir, "_template", """
+      providers: [alchemy://#{@key}]
+      chains:
+        base:
+          chain_id: 31337
+      """)
+
       assert FileBackend.line_warnings(ctx.tmp_dir) == []
     end
 
@@ -563,6 +643,12 @@ defmodule Lasso.Config.ProviderLineTest do
   end
 
   defp public!(dir), do: profile!(dir, "public")
+
+  # Loads one profile as the running node does, logging its provider line warnings.
+  defp loaded!(dir, slug) do
+    {:ok, spec} = FileBackend.load(%{profiles_dir: dir}, slug)
+    spec
+  end
 
   defp profile!(dir, slug) do
     {:ok, specs} = FileBackend.validate_all(dir)

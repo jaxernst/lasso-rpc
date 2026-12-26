@@ -89,13 +89,17 @@ defmodule Lasso.Config.Backend.File do
     end
   end
 
-  @doc "Validate existing profile files without creating directories or migrating legacy files."
+  @doc """
+  Validate existing profile files without creating directories or migrating legacy files.
+  Logs no provider line warnings: `lasso check-config` prints them, and a reload that
+  follows logs them as it loads.
+  """
   @spec validate_all(String.t()) :: {:ok, [map()]} | {:error, term()}
   def validate_all(profiles_dir) when is_binary(profiles_dir) do
     if File.dir?(profiles_dir) do
       profiles_dir
       |> list_profile_files()
-      |> load_all_profiles_from_files()
+      |> load_all_profiles_from_files(false)
     else
       {:error, {:profiles_dir_missing, profiles_dir}}
     end
@@ -129,7 +133,7 @@ defmodule Lasso.Config.Backend.File do
       end
 
     chain_ids =
-      for file <- Path.wildcard(Path.join(profiles_dir, "*.yml")),
+      for file <- list_profile_files(profiles_dir),
           {slug, body} <- [slug_and_body(File.read!(file))],
           warning <- ProviderLine.chain_id_warnings(body, slug),
           do: warning
@@ -242,9 +246,9 @@ defmodule Lasso.Config.Backend.File do
     |> load_all_profiles_from_files()
   end
 
-  defp load_all_profiles_from_files(files) do
+  defp load_all_profiles_from_files(files, warn? \\ true) do
     Enum.reduce_while(files, {:ok, []}, fn file, {:ok, acc} ->
-      case load_profile_file(file) do
+      case load_profile_file(file, warn?) do
         {:ok, spec} ->
           {:cont, {:ok, [spec | acc]}}
 
@@ -264,9 +268,9 @@ defmodule Lasso.Config.Backend.File do
     end
   end
 
-  defp load_profile_file(path) do
+  defp load_profile_file(path, warn? \\ true) do
     with {:ok, content} <- File.read(path),
-         {:ok, spec} <- parse_profile_yaml(content),
+         {:ok, spec} <- parse_profile_yaml(content, warn?),
          :ok <- validate_slug_matches_filename(spec, path) do
       {:ok, spec}
     end
@@ -280,17 +284,17 @@ defmodule Lasso.Config.Backend.File do
       {:error, {:invalid_profile_config, field, reason}}
   end
 
-  defp parse_profile_yaml(content) do
+  defp parse_profile_yaml(content, warn?) do
     # Check if content uses frontmatter format (starts with ---)
     if String.starts_with?(String.trim(content), "---") do
-      parse_frontmatter_format(content)
+      parse_frontmatter_format(content, warn?)
     else
       # Legacy format - just chains
-      parse_legacy_format(content)
+      parse_legacy_format(content, warn?)
     end
   end
 
-  defp parse_frontmatter_format(content) do
+  defp parse_frontmatter_format(content, warn?) do
     # Split on --- markers
     # Format: ---\nmeta\n---\nchains
     case String.split(content, ~r/\r?\n---\r?\n/, parts: 2) do
@@ -301,7 +305,7 @@ defmodule Lasso.Config.Backend.File do
         with {:ok, meta} <- YamlElixir.read_from_string(frontmatter),
              {:ok, body} <- YamlElixir.read_from_string(chains_yaml),
              :ok <- FileSchema.validate_metadata!(meta),
-             :ok <- warn_left_out(body, meta["slug"]),
+             :ok <- warn_left_out(body, meta["slug"], warn?),
              chains_data = ProviderLine.expand(body, meta["slug"]),
              :ok <- FileSchema.validate_body!(chains_data),
              {:ok, chains} <- parse_chains_data(chains_data, meta["slug"]) do
@@ -326,11 +330,11 @@ defmodule Lasso.Config.Backend.File do
     end
   end
 
-  defp parse_legacy_format(content) do
+  defp parse_legacy_format(content, warn?) do
     # Legacy format: just chains (from chains.yml migration)
     with {:ok, yaml_data} <- YamlElixir.read_from_string(content),
          slug = legacy_slug(yaml_data),
-         :ok <- warn_left_out(yaml_data, slug),
+         :ok <- warn_left_out(yaml_data, slug, warn?),
          sleeping = ProviderLine.sleeping_chains(yaml_data, slug),
          yaml_data = ProviderLine.expand(yaml_data, slug),
          :ok <- FileSchema.validate_legacy!(yaml_data),
@@ -359,7 +363,9 @@ defmodule Lasso.Config.Backend.File do
     Map.new(chains, fn {name, chain} -> {name, %{chain | sleeps: name in names}} end)
   end
 
-  defp warn_left_out(body, slug) do
+  defp warn_left_out(_body, _slug, false), do: :ok
+
+  defp warn_left_out(body, slug, true) do
     if warning = ProviderLine.left_out_warning(body, slug), do: Logger.warning(warning)
     body |> ProviderLine.chain_id_warnings(slug) |> Enum.each(&Logger.warning/1)
     :ok
