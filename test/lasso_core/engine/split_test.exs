@@ -201,17 +201,17 @@ defmodule LassoCore.Engine.SplitTest do
     assert List.last(commands) == [{:finish, {:error, :no_sends, totals(2)}}]
   end
 
-  test "an allowance spent by an earlier whole send leaves fewer for failover" do
+  test "other failovers never spend the three sends kept for the newest piece's first move" do
     events = @newest_held ++ [{:header, 3, {:ok, "h"}, 1}, {:piece, 4, failed("a", :retry)}]
 
-    {_state, commands} = run(Map.put(@plan, :spent, 3), events)
+    {_state, commands} = run(@plan, events)
     assert List.last(commands) == [{:piece, 5, 2, {11, 20}, ["a"], nil}]
 
-    {_state, commands} = run(Map.put(@plan, :spent, 4), events)
-    assert List.last(commands) == [{:finish, {:error, {:piece, {11, 20}}, totals(8)}}]
+    {_state, commands} = run(Map.put(@plan, :spent, 1), events)
+    assert List.last(commands) == [{:finish, {:error, {:piece, {11, 20}}, totals(5)}}]
   end
 
-  test "a whole send already spent and a move fit the allowance" do
+  test "a whole send already spent still leaves the move its three sends" do
     {_state, commands} =
       run(Map.put(@plan, :spent, 1), [
         :start,
@@ -279,7 +279,7 @@ defmodule LassoCore.Engine.SplitTest do
   end
 
   test "a piece every provider refuses for size is halved, again while the allowance has room" do
-    plan = %{@plan | pieces: [{1, 9}, {10, 19}], providers: ["a"], sends: 6}
+    plan = %{@plan | pieces: [{1, 9}, {10, 19}], providers: ["a"], sends: 9}
 
     {_state, commands} =
       run(plan, [:start, {:header, 1, {:ok, "h"}, 1}, {:piece, 2, failed("a", :size)}])
@@ -377,7 +377,7 @@ defmodule LassoCore.Engine.SplitTest do
   end
 
   test "pieces still running when another is halved keep their place in block order" do
-    plan = %{@plan | providers: ["a"], parallel: 4}
+    plan = %{@plan | providers: ["a"], parallel: 4, sends: 10}
 
     {_state, commands} =
       run(plan, [

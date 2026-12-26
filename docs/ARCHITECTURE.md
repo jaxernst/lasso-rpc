@@ -1127,8 +1127,10 @@ depth errs deep. A plan is admitted only
 when each round of pieces gets the 250 ms floor before the deadline and the providers' budgets
 cover every piece. A whole send that fails with a range refusal, a rate limit or a timeout is
 planned again, without its provider for a rate limit or a timeout, and that send counts in the
-read's allowance: the pieces and six more when a ready provider declares its span, and otherwise
-`log_range_pieces` and six more.
+read's allowance: the pieces and nine more when a ready provider declares its span, and otherwise
+`log_range_pieces` and nine more. The nine are the two header reads, three kept for the newest
+piece's first move, which other failovers never spend, and four for other failovers; a second
+move takes what is left.
 
 **Who decides.** [`LassoCore.Engine.Split`](../lib/lasso_core/engine/split.ex) is the read's root,
 a pure stepper that owns every piece's state, the allowance, the caller's deadline and the only

@@ -32,8 +32,9 @@ defmodule LassoCore.LogSplit do
       covers no seam inside the unsettled depth, so the unsettled tail is one piece. `plan.paired?`
       says whether two operators take each piece, so a piece has a second try elsewhere and,
       when compared, a peer. `plan.sends` caps the read's sends, retries, halvings and the header
-      reads included: the pieces and six more when a ready provider declares its span, and
-      otherwise `max_pieces` and six more, since pieces laid at a served or trial width may be
+      reads included: the pieces and nine more when a ready provider declares its span, and
+      otherwise `max_pieces` and nine more (two header reads, three kept for the newest piece's
+      first move and four for other failovers), since pieces laid at a served or trial width may be
       refused and halved. `plan.providers` names the ready providers the pieces may go to, in
       route order: a resting provider gets none. `plan.declared` maps each of them that
       declares a span to that span.
@@ -95,7 +96,7 @@ defmodule LassoCore.LogSplit do
           | {:range, pos_integer() | nil}
           | {:busy, integer()}
 
-  @spare_sends 6
+  @spare_sends 9
   @unsettled_ms 60_000
   # The deepest reorg recorded on Ethereum, seven blocks on its beacon chain, so a slow chain's
   # depth is never shallower.

@@ -9,7 +9,7 @@ defmodule LassoCore.Engine.Split do
   that piece again without the provider that failed it, so no send leaves without the root
   reserving it first, and only the root allows another send, a move of the tail or the answer.
 
-  `new/1` takes the plan: `pieces` in block order, `sends` (the allowance, `pieces + 6` from
+  `new/1` takes the plan: `pieces` in block order, `sends` (the allowance, `pieces + 9` from
   `LassoCore.LogSplit`), optional `spent` (sends already made for this read, such as a failed
   whole send), `providers` (the candidate ids), `parallel` (children at once), `deadline_us`,
   `floor_us` (the least time an attempt gets), `max_pieces`, `tail` (the newest piece reaches
@@ -63,7 +63,9 @@ defmodule LassoCore.Engine.Split do
   the closing header names another hash, has no block or fails, or a row at the range's last block
   carries another hash, that provider is out for the newest piece, and the opening header, the
   newest piece and the closing header move together to the next provider that has failed none of
-  them, again for each provider left, while the allowance and the deadline hold all three.
+  them, again for each provider left, while the allowance and the deadline hold all three. Until
+  the first move, other failovers leave three sends of the allowance for it; later moves take
+  what is left.
   Otherwise the read ends: with `:tail_moving` only when two providers named different hashes for
   the range's last block, with the newest piece's error or `:header` when its last read or header
   read failed, and otherwise with `:newest_unread`. A compared read does not pin the newest
@@ -179,7 +181,7 @@ defmodule LassoCore.Engine.Split do
   end
 
   # A first opening header that found no block or failed goes to the next provider that has
-  # not failed the newest piece, while the allowance holds a send for it.
+  # not failed the newest piece, while the allowance holds a send for it beside the move it keeps.
   defp header_result(%{phase: :anchor} = state, :open, pin, failed, now_us) do
     state = shun(%{state | tail_failure: header_failure(failed)}, pin)
 
@@ -353,7 +355,8 @@ defmodule LassoCore.Engine.Split do
     do: again or not Map.get(plan, :compared, false)
 
   # An unpinned newest piece of a compared read that no other operator checked is read once
-  # more from the provider of its opening header, when the allowance holds that send.
+  # more from the provider of its opening header, when the allowance holds that send beside the
+  # move it keeps.
   defp unchecked?(%{plan: plan, tail_pinned: false, anchor_by: id} = state, facts)
        when id != nil do
     Map.get(plan, :compared, false) and
@@ -590,9 +593,9 @@ defmodule LassoCore.Engine.Split do
   defp room?(%{sends: sends, spent: spent, queue: queue}, needed),
     do: sends - spent - length(queue) >= needed
 
-  # Whether a failover of another kind than a move fits beside the queued pieces and the newest
-  # piece's header sends still owed.
-  defp spare?(%{tail: tail} = state, needed) do
+  # Whether a failover of another kind than a move fits: beside the queued pieces, the newest
+  # piece's header sends still owed, and the three sends kept for the newest piece's first move.
+  defp spare?(%{tail: tail, moves: moves} = state, needed) do
     owed =
       case tail do
         :open -> 1
@@ -600,7 +603,8 @@ defmodule LassoCore.Engine.Split do
         _closing_or_settled -> 0
       end
 
-    room?(state, needed + owed)
+    kept = if moves == 0, do: 3, else: 0
+    room?(state, needed + owed + kept)
   end
 
   defp rounds_left(%{plan: plan, queue: queue, in_flight: in_flight}) do

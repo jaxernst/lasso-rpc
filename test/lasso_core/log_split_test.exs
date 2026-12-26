@@ -66,10 +66,10 @@ defmodule LassoCore.LogSplitTest do
     test "after the whole send fails, a provider with no known span is tried at half the width" do
       read = read(1, 30_000, whole: :failed)
 
-      assert {:pieces, %{span: 15_000, pieces: [{1, 15_000}, {15_001, 30_000}], sends: 14}} =
+      assert {:pieces, %{span: 15_000, pieces: [{1, 15_000}, {15_001, 30_000}], sends: 17}} =
                plan(read, [provider("f", nil)])
 
-      assert {:pieces, %{span: 7_500, sends: 14}} =
+      assert {:pieces, %{span: 7_500, sends: 17}} =
                plan(read, [provider("f", nil, served: 7_500)])
     end
 
@@ -77,13 +77,13 @@ defmodule LassoCore.LogSplitTest do
       assert :whole == plan(read(1, 30_000), [provider("f", nil, served: 7_500)])
     end
 
-    test "the allowance is the pieces and six more only when a ready provider declares its span" do
+    test "the allowance is the pieces and nine more only when a ready provider declares its span" do
       read = read(1, 30_000, whole: :failed)
 
-      assert {:pieces, %{span: 15_000, sends: 8}} =
+      assert {:pieces, %{span: 15_000, sends: 11}} =
                plan(read, [provider("f", nil), provider("c", 15_000)])
 
-      assert {:pieces, %{span: 15_000, sends: 14}} =
+      assert {:pieces, %{span: 15_000, sends: 17}} =
                plan(%{read | failed: ["c"]}, [provider("f", nil), provider("c", 15_000)])
     end
 
@@ -93,7 +93,7 @@ defmodule LassoCore.LogSplitTest do
       assert {:pieces, plan} = plan(read(1, 50_000, failed: ["a"], whole: :failed), providers)
       assert plan.span == 10_000
       assert plan.paired?
-      assert plan.sends == 11
+      assert plan.sends == 14
 
       assert plan.pieces == [
                {1, 10_000},
