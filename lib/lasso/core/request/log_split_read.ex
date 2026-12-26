@@ -74,7 +74,7 @@ defmodule Lasso.RPC.LogSplitRead do
   @spec run(map(), RequestContext.t(), (-> term()), requester()) :: term()
   def run(read, ctx, whole, requester) do
     case LogSplit.plan(plan_read(read, ctx, [], :none), providers(read, ctx), settings(read)) do
-      {:pieces, plan} -> root(read, ctx, plan, requester, [], {0, 0})
+      {:pieces, plan} -> root(read, ctx, plan, requester, {0, 0})
       {:range, size} when is_integer(size) -> {:error, LogRangeLimit.declared_refusal(size), ctx}
       {:busy, retry_at} -> {:error, busy(retry_at), ctx}
       _whole -> after_whole(read, ctx, whole.(), requester)
@@ -120,7 +120,7 @@ defmodule Lasso.RPC.LogSplitRead do
     case LogSplit.plan(plan_read(read, ctx, failed, whole), providers(read, ctx), settings(read)) do
       {:pieces, plan} ->
         sent = {lane_sends(whole_ctx), peer_sends(whole_ctx)}
-        root(read, ctx, plan, requester, failed, sent)
+        root(read, ctx, plan, requester, sent)
 
       {:busy, retry_at} ->
         {:error, busy(retry_at), ctx}
@@ -152,15 +152,13 @@ defmodule Lasso.RPC.LogSplitRead do
   # `sent` holds the sends and comparison sends the whole request made before the pieces. Every
   # later send is counted on `count` as it goes out, so a piece that failed or was cancelled
   # still counts what it sent, and a reservation never sent counts nothing.
-  defp root(read, ctx, plan, requester, failed, {spent, _peer} = sent) do
-    ids = for provider <- read.plan.providers, provider.id not in failed, do: provider.id
-
+  defp root(read, ctx, plan, requester, {spent, _peer} = sent) do
     state =
       Split.new(%{
         pieces: plan.pieces,
         sends: plan.sends,
         spent: spent,
-        providers: ids,
+        providers: plan.providers,
         parallel: @window,
         deadline_us: RequestContext.deadline_us(ctx),
         floor_us: @floor_ms * 1_000,

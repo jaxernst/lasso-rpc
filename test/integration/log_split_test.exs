@@ -518,7 +518,10 @@ defmodule Lasso.Integration.LogSplitTest do
           %{"result" => rows} ->
             assert length(rows) == 30, "read #{read}"
 
-          %{"error" => %{"code" => -32_005} = error} ->
+          %{
+            "error" =>
+              %{"code" => -32_005, "data" => %{"reason" => "log_range_too_large"}} = error
+          } ->
             width = error["data"]["max_block_range"]
             assert width == nil or width in served, "read #{read}: #{inspect(error)}"
         end

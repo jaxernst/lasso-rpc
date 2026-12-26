@@ -34,7 +34,8 @@ defmodule LassoCore.LogSplit do
       when compared, a peer. `plan.sends` caps the read's sends, retries, halvings and the header
       reads included: the pieces and four more when a ready provider declares its span, and
       otherwise `max_pieces` and four more, since pieces laid at a served or trial width may be
-      refused and halved.
+      refused and halved. `plan.providers` names the ready providers the pieces may go to, in
+      route order: a resting provider gets none.
     * `{:range, size}`: no plan fits; `size` is the widest range that would be read now, or
       `nil` when none would.
     * `{:busy, retry_at_ms}`: every provider that holds the range's blocks rests, so a smaller
@@ -81,7 +82,8 @@ defmodule LassoCore.LogSplit do
           span: pos_integer(),
           pieces: [piece()],
           paired?: boolean(),
-          sends: pos_integer()
+          sends: pos_integer(),
+          providers: [term()]
         }
   @type decision ::
           :whole
@@ -196,8 +198,9 @@ defmodule LassoCore.LogSplit do
     cond do
       admitted?(read, ready, settings, span, count) ->
         pieces = lay(from, to, span, [])
+        ids = :lists.map(fn %{id: id} -> id end, ready)
         sends = sends(ready, count, settings)
-        {:pieces, %{span: span, pieces: pieces, paired?: paired?, sends: sends}}
+        {:pieces, %{span: span, pieces: pieces, paired?: paired?, sends: sends, providers: ids}}
 
       otherwise == :whole ->
         :whole
