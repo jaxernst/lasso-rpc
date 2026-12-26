@@ -887,8 +887,9 @@ reply-selection rules. At finish the runner hands the watcher the selected attem
 without waiting for comparison or proof. The runner starts the watcher beside the lane's first
 send while fewer than `:lasso, :log_quorum_max` comparisons (default 2) run on the node;
 otherwise it starts none, and `[:lasso, :rpc, :log_quorum, :full]` counts one. Each proof checks up to
-eight blocks. Its block fetches and confirmation reads share the node's 32 evidence fetch slots
-with client checks.
+eight blocks. Its block fetches and header reads share the node's 32 evidence fetch slots with
+client checks; wide proofs together hold at most 8 of them for block fetches and 16 for header
+reads.
 
 Peer traffic uses shared capacity: the peer's send takes a provider capacity lease, an attempt
 slot and response bytes from the limits client requests use. The peer's outcome leaves breakers

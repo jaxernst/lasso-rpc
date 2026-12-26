@@ -498,6 +498,29 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert_released(context, :any)
     end
 
+    test "settle four-height disagreements on other chains while two disagreements' reads hang",
+         %{chain: chain} do
+      hangs = [new_chain(), new_chain()]
+      victims = [chain | for(_ <- 1..5, do: new_chain())]
+      hang = &(&1 |> Map.put(:evidence_ms, 3_000) |> Map.put(:by_number, {:slow, 3_000}))
+      for c <- hangs, do: split_cell(c, hang)
+      [{honest, filter} | _] = for c <- victims, do: forked_heights(c, 4)
+
+      ask = fn c, filter ->
+        {:ok, response} = request(c, filter, 10_000, "/rpc/priority/#{c}")
+        Jason.decode!(response.body)
+      end
+
+      hung = for c <- hangs, do: Task.async(fn -> ask.(c, block_filter()) end)
+      Process.sleep(30)
+
+      results =
+        Task.await_many(for(c <- victims, do: Task.async(fn -> ask.(c, filter) end)), 10_000)
+
+      assert Enum.all?(results, &match?(%{"result" => ^honest}, &1))
+      Task.await_many(hung, 10_000)
+    end
+
     for {name, third} <- [
           {"names its block", :names},
           {"has no header there", :silent},
@@ -2343,6 +2366,43 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     assert_receive {:socket, ^name}, 5_000
     socket = Lasso.Providers.Catalog.lookup_instance_id("public", chain, name)
     await(fn -> Lasso.RPC.Transport.WebSocket.Connection.status(socket).connected end)
+  end
+
+  # One provider on a fork at every one of the newest heights whose own headers by number name
+  # the canonical blocks, beside an honest provider and an honest third instance.
+  defp forked_heights(chain, width) do
+    top = block()
+    canon = for i <- (width - 1)..0//-1, do: at(top, block_number() - i)
+    orphan = Enum.map(canon, &moved(&1, %{"extraData" => "0x01"}))
+    honest = Enum.flat_map(canon, &rows_of/1)
+    by_number = Map.put(fixture(blocks(orphan)), :by_number, blocks(canon))
+
+    add_upstreams(chain, [
+      {"a", honest, fixture(blocks(canon))},
+      {"b", Enum.flat_map(orphan, &rows_of/1), by_number},
+      {"c", honest, fixture(blocks(canon))}
+    ])
+
+    range = %{"fromBlock" => hex(block_number() - width + 1), "toBlock" => hex(block_number())}
+    {honest, range}
+  end
+
+  # A disagreement at the newest two heights: the lane has no rows at the top, the peer is on an
+  # abandoned branch whose own headers name the canonical blocks, and a third instance is
+  # canonical. `slow` changes each fixture.
+  defp split_cell(chain, slow) do
+    top = block()
+    below = at(top, block_number() - 1)
+    canon = blocks([below, emptied(top)])
+    side = &moved(&1, %{"extraData" => "0x01"})
+    quiet = &Map.put(&1, :background_observations, false)
+
+    add_upstreams(chain, [
+      {"a", rows_of(below), quiet.(slow.(fixture(blocks([below]))))},
+      {"b", rows_of(side.(below)) ++ rows_of(side.(top)),
+       quiet.(slow.(Map.put(fixture(blocks([side.(below), side.(top)])), :by_number, canon)))},
+      {"c", rows_of(below), quiet.(slow.(fixture(canon)))}
+    ])
   end
 
   # The reply, after checking that the operator event counted the comparison its metadata names. A
