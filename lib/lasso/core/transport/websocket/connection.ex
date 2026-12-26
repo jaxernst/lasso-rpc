@@ -90,7 +90,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   alias Lasso.Core.Transport.UpstreamResponse
   alias Lasso.Core.Transport.UpstreamResponse.Validated
   alias Lasso.JSONRPC.Error, as: JError
-  alias Lasso.Providers.{Catalog, SocketSupervisor}
+  alias Lasso.Providers.{Catalog, ChainSleep, SocketSupervisor}
   alias Lasso.RPC.{ProviderCapacity, Response}
   alias Lasso.RPC.Transport.WebSocket.{Client, Endpoint, Handler}
   alias LassoCore.Reconnect
@@ -188,6 +188,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       connection_id: nil
     }
 
+    Phoenix.PubSub.subscribe(Lasso.PubSub, Lasso.Topics.chain_sleep())
     write_ws_status(state, :connecting)
     {:ok, state, {:continue, :start}}
   end
@@ -301,6 +302,55 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   # sibling sockets to the same CDN. When the jitter window is 0 (e.g. in tests) it
   # connects immediately.
   defp start_connecting(state) do
+    unless_asleep(state, fn -> start_jittered(state) end)
+  end
+
+  defp fleet_published(state) do
+    cond do
+      state.connected ->
+        {:noreply, announce_connected_profiles(state)}
+
+      state.connection == nil and state.reconnect_ref == nil ->
+        start_connecting(state)
+
+      true ->
+        {:noreply, state}
+    end
+  end
+
+  defp connect_now(state) do
+    if state.reconnect_ref, do: Process.cancel_timer(state.reconnect_ref)
+    {:noreply, %{state | reconnect_ref: nil}, {:continue, :connect}}
+  end
+
+  # Runs `fun` unless every chain using this socket sleeps. Asleep, a socket holds no
+  # connection: a live one closes and restarts idle, and no connect or retry is pending.
+  defp unless_asleep(state, fun) do
+    cond do
+      not asleep?(state) ->
+        fun.()
+
+      is_pid(state.connection) ->
+        {:stop, {:shutdown, :asleep}, state}
+
+      true ->
+        if state.reconnect_ref, do: Process.cancel_timer(state.reconnect_ref)
+        write_ws_status(state, :disconnected)
+        {:noreply, %{state | reconnect_ref: nil}}
+    end
+  end
+
+  # Before the socket's first publication commits, its own profile stands in for the refs.
+  defp asleep?(state) do
+    case for(id <- state.attached, profile <- Catalog.get_instance_refs(id), do: profile) do
+      [] -> [state.profile]
+      profiles -> profiles
+    end
+    |> Enum.any?(&ChainSleep.awake?(&1, state.endpoint.chain_id))
+    |> Kernel.not()
+  end
+
+  defp start_jittered(state) do
     case startup_jitter_ms() do
       0 ->
         {:noreply, state, {:continue, :connect}}
@@ -1094,22 +1144,27 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     {:noreply, increment_transport_diagnostic(state, :stale_send_confirmation)}
   end
 
-  def handle_info(:initial_connect, state),
-    do: handle_continue(:connect, %{state | reconnect_ref: nil})
+  def handle_info(:initial_connect, state) do
+    state = %{state | reconnect_ref: nil}
+    unless_asleep(state, fn -> handle_continue(:connect, state) end)
+  end
+
+  # A wake for a subscription connects at once; any other wake keeps the startup spread.
+  def handle_info({:chain_sleep, origin}, state) do
+    unless_asleep(state, fn ->
+      cond do
+        state.connected or state.connection != nil -> {:noreply, state}
+        origin == :subscription -> connect_now(state)
+        state.reconnect_ref == nil -> start_jittered(state)
+        true -> {:noreply, state}
+      end
+    end)
+  end
 
   def handle_info(:fleet_published, state) do
     state = announce_attached(state, SocketSupervisor.attached(state.socket_id, state.attached))
 
-    cond do
-      state.connected ->
-        {:noreply, announce_connected_profiles(state)}
-
-      state.connection == nil and state.reconnect_ref == nil ->
-        start_connecting(state)
-
-      true ->
-        {:noreply, state}
-    end
+    unless_asleep(state, fn -> fleet_published(state) end)
   end
 
   def handle_info(
@@ -1681,7 +1736,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
     # Clear the reconnect timer ref since it's already fired
     state = %{state | reconnect_ref: nil}
-    {:noreply, state, {:continue, :connect}}
+    unless_asleep(state, fn -> {:noreply, state, {:continue, :connect}} end)
   end
 
   def handle_info({:reconnect, :idle_timeout}, %{connected: true} = state) do
@@ -1700,7 +1755,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     )
 
     state = %{state | reconnect_ref: nil}
-    {:noreply, state, {:continue, :connect}}
+    unless_asleep(state, fn -> {:noreply, state, {:continue, :connect}} end)
   end
 
   # Connection has been stable for the grace period - now safe to reset reconnect_attempts

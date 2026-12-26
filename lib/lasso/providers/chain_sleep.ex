@@ -3,7 +3,8 @@ defmodule Lasso.Providers.ChainSleep do
   Keeps the chains a provider line sets up asleep until a client needs them.
 
   A sleeping chain gets no block checks, chain identity checks or `newHeads`: its
-  observation policies resolve as switched off. A client request or subscription wakes it
+  observation policies resolve as switched off. Its upstream sockets stay closed unless an
+  awake chain shares them. A client request or subscription wakes it
   at once, and the checks start alongside that request, not before it. Many requests
   arriving together wake it once. It goes back to sleep after 30 quiet minutes: no client
   request running or arriving and no client subscription open, counted from the last one.
@@ -86,10 +87,12 @@ defmodule Lasso.Providers.ChainSleep do
 
   @doc """
   Marks a client request as running on the chain, waking the chain first if it sleeps.
-  Returns a token for `done/1`, or nil for a chain that doesn't sleep.
+  Returns a token for `done/1`, or nil for a chain that doesn't sleep. A wake for a
+  subscription connects the chain's sockets at once; other wakes spread them out.
   """
-  @spec begin(String.t() | nil, pos_integer()) :: {{String.t(), pos_integer()}, reference()} | nil
-  def begin(profile, chain_id) do
+  @spec begin(String.t() | nil, pos_integer(), :request | :subscription) ::
+          {{String.t(), pos_integer()}, reference()} | nil
+  def begin(profile, chain_id, origin \\ :request) do
     with true <- enabled?(),
          {:ok, %ChainConfig{sleeps: true}} <- ConfigStore.get_chain(profile, chain_id) do
       key = {profile, chain_id}
@@ -99,7 +102,7 @@ defmodule Lasso.Providers.ChainSleep do
       :ets.insert(@running, {{key, ref}, self()})
 
       unless :ets.update_element(@table, key, {2, now()}),
-        do: GenServer.cast(__MODULE__, {:wake, key})
+        do: GenServer.cast(__MODULE__, {:wake, key, origin})
 
       {key, ref}
     else
@@ -123,7 +126,7 @@ defmodule Lasso.Providers.ChainSleep do
 
   @doc "Wakes the chain for a client subscription, or keeps it awake."
   @spec touch(String.t(), pos_integer()) :: :ok
-  def touch(profile, chain_id), do: done(begin(profile, chain_id))
+  def touch(profile, chain_id), do: done(begin(profile, chain_id, :subscription))
 
   @doc false
   # Tests shorten the time to sleep, and with it the time to settle; it is not a setting.
@@ -153,15 +156,15 @@ defmodule Lasso.Providers.ChainSleep do
           {:ok, chains} <- [ConfigStore.get_profile_chains(profile)],
           %ChainConfig{sleeps: true, chain_id: chain_id} <- Map.values(chains),
           subscriptions?({profile, chain_id}),
-          do: wake({profile, chain_id})
+          do: wake({profile, chain_id}, :subscription)
     end
 
     {:noreply, timer}
   end
 
   @impl true
-  def handle_cast({:wake, key}, timer) do
-    wake(key)
+  def handle_cast({:wake, key, origin}, timer) do
+    wake(key, origin)
     {:noreply, timer}
   end
 
@@ -174,9 +177,10 @@ defmodule Lasso.Providers.ChainSleep do
     {:noreply, schedule(timer)}
   end
 
-  defp wake({profile, chain_id} = key) do
+  defp wake({profile, chain_id} = key, origin) do
     if :ets.insert_new(@table, {key, now(), now()}) do
       reconfigure(profile, chain_id)
+      Phoenix.PubSub.broadcast(Lasso.PubSub, Lasso.Topics.chain_sleep(), {:chain_sleep, origin})
       emit(:woke, key)
     end
   end
@@ -211,6 +215,7 @@ defmodule Lasso.Providers.ChainSleep do
 
   defp fall_asleep({profile, chain_id} = key) do
     reconfigure(profile, chain_id)
+    Phoenix.PubSub.broadcast(Lasso.PubSub, Lasso.Topics.chain_sleep(), {:chain_sleep, :slept})
     forget(key)
     emit(:slept, key)
   end

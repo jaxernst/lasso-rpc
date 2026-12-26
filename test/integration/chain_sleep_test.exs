@@ -61,9 +61,15 @@ defmodule Lasso.ChainSleepIntegrationTest do
     end
   end
 
-  # Serves newHeads subscriptions and reports each one to the test.
+  # Serves newHeads subscriptions and reports each connection, its close and each
+  # subscription to the test.
   defmodule WSUpstream do
-    def init(req, state), do: {:cowboy_websocket, req, state}
+    def init(req, state) do
+      send(state.test_pid, {:ws_open, :cowboy_req.path(req), System.monotonic_time(:millisecond)})
+      {:cowboy_websocket, req, state}
+    end
+
+    def terminate(_reason, _req, state), do: send(state.test_pid, :ws_closed)
 
     def websocket_handle({:text, raw}, state) do
       request = Jason.decode!(raw)
@@ -103,6 +109,14 @@ defmodule Lasso.ChainSleepIntegrationTest do
     def websocket_info(_message, state), do: {:ok, state}
   end
 
+  # Refuses every WebSocket upgrade, and reports each attempt to the test.
+  defmodule WSRefuser do
+    def init(req, state) do
+      send(state.test_pid, :ws_refused)
+      {:ok, :cowboy_req.reply(404, req), state}
+    end
+  end
+
   setup %{tmp_dir: dir} do
     ports =
       for name <- [:alpha, :beta, :typed], into: %{} do
@@ -130,7 +144,7 @@ defmodule Lasso.ChainSleepIntegrationTest do
     original_store = :sys.get_state(ConfigStore)
 
     saved =
-      for key <- [:provider_table, :http_client, :ws_client_module],
+      for key <- [:provider_table, :http_client, :ws_client_module, :ws_startup_jitter_ms],
           do: {key, Application.get_env(:lasso, key)}
 
     ChainSleep.put_sleep_after(@sleep_after_ms)
@@ -502,6 +516,108 @@ defmodule Lasso.ChainSleepIntegrationTest do
            end)
   end
 
+  test "asleep, a chain holds no WebSocket; a read wakes it over HTTP, the socket follows, and closes at sleep",
+       %{dir: dir, rows: rows} do
+    ws_upstream!(rows, WSUpstream)
+    start!(dir, "alpha://#{key(:alpha)}")
+    refute_receive {:ws_open, _, _}, 1_000
+
+    {ms, reply} = timed(fn -> rpc("/rpc/base", "eth_getBalance", @balance) end)
+    assert %{"result" => "0x1"} = reply
+    assert ms < 1_000
+    assert_receive {:ws_open, _, _}, 2_000
+
+    assert_receive {:chain, :slept}, 4 * @sleep_after_ms
+    assert_receive :ws_closed, 2_000
+    refute_receive {:ws_open, _, _}, 1_500
+  end
+
+  test "a read on a woken chain is answered when the provider refuses the WebSocket, and retries stop at sleep",
+       %{dir: dir, rows: rows} do
+    ws_upstream!(rows, WSRefuser)
+    start!(dir, "alpha://#{key(:alpha)}")
+    refute_receive :ws_refused, 1_000
+
+    {ms, reply} = timed(fn -> rpc("/rpc/base", "eth_getBalance", @balance) end)
+    assert %{"result" => "0x1"} = reply
+    assert ms < 1_000
+    assert_receive :ws_refused, 2_000
+
+    assert_receive {:chain, :slept}, 4 * @sleep_after_ms
+    Process.sleep(200)
+    drain()
+    refute_receive :ws_refused, 3_000
+  end
+
+  test "a subscription that wakes a chain gets its feed on the first try, without the startup spread",
+       %{dir: dir, rows: rows} do
+    ws_upstream!(rows, WSUpstream)
+    Application.put_env(:lasso, :ws_startup_jitter_ms, 10_000)
+    start!(dir, "alpha://#{key(:alpha)}")
+    refute_receive {:ws_open, _, _}, 500
+
+    wire = Lasso.Test.Harness.Rpc.wire!(url("/ws/rpc/base", "ws"))
+    on_exit(fn -> if Process.alive?(wire.pid), do: Lasso.Test.Harness.Rpc.close!(wire) end)
+    Lasso.Test.Harness.Rpc.send!(wire, "eth_subscribe", ["newHeads"], 1)
+    assert_receive {:rpc_frame, _, {:text, raw}}, 5_000
+    assert %{"result" => id} = Jason.decode!(raw)
+    assert is_binary(id)
+    assert_receive {:upstream, "eth_subscribe", socket}, 1_000
+
+    send(socket, {:head, 7_000})
+    assert_receive {:rpc_frame, _, {:text, raw}}, 2_000
+    assert %{"method" => "eth_subscription"} = Jason.decode!(raw)
+  end
+
+  test "a subscription that wakes a chain whose provider refuses the WebSocket is told why",
+       %{dir: dir, rows: rows} do
+    ws_upstream!(rows, WSRefuser)
+    start!(dir, "alpha://#{key(:alpha)}")
+
+    wire = Lasso.Test.Harness.Rpc.wire!(url("/ws/rpc/base", "ws"))
+    on_exit(fn -> if Process.alive?(wire.pid), do: Lasso.Test.Harness.Rpc.close!(wire) end)
+    Lasso.Test.Harness.Rpc.send!(wire, "eth_subscribe", ["newHeads"], 1)
+    assert_receive {:rpc_frame, _, {:text, raw}}, 20_000
+    assert %{"error" => %{"data" => %{"reason" => "timeout"}}} = Jason.decode!(raw)
+  end
+
+  test "chains waking together spread their socket connects", %{dir: dir, rows: rows} do
+    ws_upstream!(rows, WSUpstream)
+    Application.put_env(:lasso, :ws_startup_jitter_ms, 1_000)
+    slugs = for n <- 1..5, do: "keyed#{n}"
+
+    for slug <- slugs do
+      File.write!(Path.join(dir, "#{slug}.yml"), """
+      ---
+      name: #{slug}
+      slug: #{slug}
+      ---
+      providers:
+        - alpha://#{key(slug)}
+      """)
+    end
+
+    start!(dir, "alpha://#{key(:alpha)}")
+    refute_receive {:ws_open, _, _}, 500
+
+    # Reads keep the chains awake through the spread.
+    for _ <- 1..15 do
+      slugs
+      |> Task.async_stream(&rpc("/rpc/profile/#{&1}/base", "eth_getBalance", @balance))
+      |> Stream.run()
+
+      Process.sleep(100)
+    end
+
+    opened =
+      for _ <- slugs do
+        assert_receive {:ws_open, _, at}, 3_000
+        at
+      end
+
+    assert Enum.max(opened) - Enum.min(opened) > 50
+  end
+
   test "a line chain's sleep keeps the heights of an upstream a written profile shares", %{
     dir: dir,
     ports: ports
@@ -562,6 +678,16 @@ defmodule Lasso.ChainSleepIntegrationTest do
     assert ChainSleep.awake?("keyed", 8453)
     assert is_integer(hd(heights()))
     Task.await(keep_awake, 10_000)
+  end
+
+  defp ws_upstream!(rows, handler) do
+    ref = {__MODULE__, handler}
+    dispatch = :cowboy_router.compile([{:_, [{"/[...]", handler, %{test_pid: self()}}]}])
+    {:ok, _} = :cowboy.start_clear(ref, [{:port, 0}], %{env: %{dispatch: dispatch}})
+    on_exit(fn -> :cowboy.stop_listener(ref) end)
+    ws = "ws://127.0.0.1:#{:ranch.get_port(ref)}/{network}/{key}"
+    Application.put_env(:lasso, :provider_table, Enum.map(rows, &%{&1 | ws: ws, ws_chains: :all}))
+    Application.put_env(:lasso, :ws_client_module, Lasso.RPC.Transport.WebSocket.Client)
   end
 
   defp drain(acc \\ []) do
