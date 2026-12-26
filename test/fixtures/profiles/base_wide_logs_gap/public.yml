@@ -1,0 +1,114 @@
+---
+name: Public RPC
+slug: public
+---
+chains:
+  base:
+    chain_id: 8453
+    name: "Base Mainnet"
+    block_time_ms: 2000
+
+    monitoring:
+      lag_alert_threshold_blocks: 5
+
+    websocket:
+      subscribe_new_heads: true
+      new_heads_timeout_ms: 20000 # Shorter for L2
+      failover:
+        max_backfill_blocks: 100
+        backfill_timeout_ms: 30000
+
+    ui-topology:
+      color: "#0052FF"
+      size: lg
+
+    # both qualification passes; false marks endpoints with pruned history.
+    providers:
+      - id: "base_publicnode"
+        name: "PublicNode Base"
+        priority: 2
+        url: "https://base-rpc.publicnode.com"
+        ws_url: "wss://base-rpc.publicnode.com"
+        subscribe_new_heads: false
+        capabilities:
+          unsupported_categories: [debug, trace, txpool, filters]
+          unsupported_methods: ["eth_protocolVersion"]
+          limits:
+            history_from: {age: 750}
+            max_block_range: 42496
+
+      - id: "base_bloxroute"
+        name: "bloXroute Base"
+        priority: 3
+        url: "https://base.rpc.blxrbdn.com"
+        capabilities:
+          limits:
+            history_from: {age: 750}
+            max_block_range: 65536
+
+      - id: "base_tenderly"
+        name: "Tenderly Base"
+        priority: 4
+        url: "https://base.gateway.tenderly.co"
+        capabilities:
+          limits:
+            max_block_range: 976
+
+      - id: "base_sentio"
+        name: "Sentio Base"
+        priority: 5
+        url: "https://base.rpc.sentio.xyz"
+        capabilities:
+          # Raw transaction submissions did not return a valid response.
+          unsupported_methods: ["eth_sendRawTransaction"]
+          limits:
+            max_block_range: 256
+
+      # Served every log span we measured, so no range limit is declared.
+      - id: "base_pocket"
+        name: "Pocket Base"
+        priority: 6
+        url: "https://base.api.pocket.network"
+        request_budget:
+          requests_per_second: 5
+          burst: 5
+        capabilities:
+          limits:
+            history_from: {logs: {age: 750}}
+
+      - id: "base_drpc"
+        name: "dRPC Base"
+        priority: 7
+        url: "https://base.drpc.org"
+        ws_url: "wss://base.drpc.org"
+        subscribe_new_heads: false
+        request_budget:
+          requests_per_second: 5
+          burst: 5
+        capabilities:
+          unsupported_methods: ["eth_protocolVersion"]
+          limits:
+            max_block_range: 98
+
+      - id: "base_blockreq"
+        name: "BlockReq Base"
+        priority: 8
+        url: "https://base-rpc.blockreq.com/v1/rpc/public"
+        request_budget:
+          requests_per_second: 5
+          burst: 5
+        capabilities:
+          limits:
+            history_from: {age: 750}
+            max_block_range: 256
+
+      - id: "base_thirdweb"
+        name: "thirdweb Base"
+        priority: 9
+        url: "https://base.rpc.thirdweb.com"
+        request_budget:
+          requests_per_second: 2
+          burst: 2
+        capabilities:
+          limits:
+            max_block_range: 256
