@@ -1952,26 +1952,44 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp claim_fetch({:proof, until_us} = slots) do
     cond do
-      claim(:proof_fetches, @max_proof_fetches) and claim_or_release(:fetches) -> true
-      now_us() + @proof_poll_ms * 1_000 >= until_us -> false
-      true -> Process.sleep(@proof_poll_ms) && claim_fetch(slots)
+      claim(:proof_fetches, @max_proof_fetches) and claim_or_release(:fetches) ->
+        true
+
+      now_us() + @proof_poll_ms * 1_000 >= until_us ->
+        false
+
+      true ->
+        Process.sleep(@proof_poll_ms)
+        claim_fetch(slots)
     end
   end
 
   defp claim_or_release(:fetches) do
-    claim(:fetches, @max_fetches) or (release(:proof_fetches) && false)
+    if claim(:fetches, @max_fetches) do
+      true
+    else
+      release(:proof_fetches)
+      false
+    end
   end
 
   defp claim(key, limit) do
-    if :ets.update_counter(@table, key, {2, 1}, {key, 0}) > limit,
-      do: release(key) && false,
-      else: true
+    if :ets.update_counter(@table, key, {2, 1}, {key, 0}) > limit do
+      release(key)
+      false
+    else
+      true
+    end
   rescue
     ArgumentError -> false
   end
 
   defp release_fetch(:client), do: release(:fetches)
-  defp release_fetch({:proof, _until_us}), do: release(:proof_fetches) && release(:fetches)
+
+  defp release_fetch({:proof, _until_us}) do
+    release(:proof_fetches)
+    release(:fetches)
+  end
 
   defp release(key) do
     :ets.update_counter(@table, key, {2, -1, 0, 0}, {key, 0})

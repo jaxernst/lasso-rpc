@@ -270,7 +270,9 @@ defmodule Lasso.RPC.LogQuorum do
   end
 
   defp lane(state, _channel, _success) do
-    failed = {:failed, %{reply: :none, cancel: :winner, ending: :none, sent: true}}
+    failed =
+      {:failed, %{reply: :none, cancel: :winner, ending: :none, sent: true, terminal: false}}
+
     %{state | quorum: Quorum.lane(state.quorum, failed, :none, 0, 0)}
   end
 
