@@ -15,6 +15,7 @@ defmodule Lasso.RPC.RequestRunner do
     ProviderCapacity,
     RequestContext,
     SignedSend,
+    SplitWindow,
     StaleHedge
   }
 
@@ -304,9 +305,10 @@ defmodule Lasso.RPC.RequestRunner do
     with {:ok, {instance, transport}, now, fallback} <- Shell.reservation(walk),
          {:ok, budget, timeout} <-
            Budget.reserve_dispatch(ctx.request.budget, instance, transport, now, fallback),
-         {:ok, lease} <- Shell.dispatch_capacity(state.capacity_adapter, walk) do
+         {:ok, lease} <- Shell.dispatch_capacity(state.capacity_adapter, walk),
+         {:ok, hold} <- place(walk, lease) do
       state = request(state, %{ctx.request | budget: budget})
-      activate(state, id, binding, Budget.attempt_deadline_us(budget, now, timeout), lease)
+      activate(state, id, binding, Budget.attempt_deadline_us(budget, now, timeout), hold)
     else
       {:error, :chain_identity_rejected = reason} ->
         walk = Shell.effect(:log_identity_rejection, Shell.effect(:abandon_receipt, walk))
@@ -329,10 +331,35 @@ defmodule Lasso.RPC.RequestRunner do
     end
   end
 
-  defp activate(state, id, binding, deadline, lease) do
-    case prepare_send(state, deadline, lease) do
+  # A piece of a split read sends only from one of its provider's shared places, waiting for
+  # one until just before its deadline. Running out while waiting ends the piece as a local
+  # time-out that sent nothing.
+  defp place(%{ctx: %{method: "eth_getLogs", opts: %{split_count: count}} = ctx} = walk, lease)
+       when count != nil do
+    until_us = RequestContext.deadline_us(ctx) - Budget.minimum_attempt_ms() * 1_000
+
+    case SplitWindow.enter({ctx.chain_id, walk.channel.instance_id}, until_us) do
+      {:ok, place} ->
+        {:ok, {lease, place}}
+
+      :timeout ->
+        ProviderCapacity.release(lease)
+        {:error, :deadline_exhausted}
+    end
+  end
+
+  defp place(_walk, lease), do: {:ok, {lease, nil}}
+
+  defp let_go({lease, place}) do
+    ProviderCapacity.release(lease)
+    if place, do: SplitWindow.leave(place)
+    :ok
+  end
+
+  defp activate(state, id, binding, deadline, hold) do
+    case prepare_send(state, deadline, hold) do
       {:ok, prepared} ->
-        send_attempt(prepared, id, binding, lease)
+        send_attempt(prepared, id, binding, hold)
 
       {:error, walk} ->
         refused = release(%{state | walk: Shell.effect(:abandon_receipt, walk)})
@@ -340,34 +367,34 @@ defmodule Lasso.RPC.RequestRunner do
     end
   end
 
-  defp prepare_send(state, deadline, lease) do
+  defp prepare_send(state, deadline, hold) do
     case Shell.activate(deadline, state.walk) do
       {:ok, walk} ->
         {walk, attempts} = retire_runner_error(walk, state.attempts)
         {:ok, %{state | walk: walk, attempts: attempts}}
 
       {:error, _walk} = refused ->
-        ProviderCapacity.release(lease)
+        let_go(hold)
         refused
     end
   catch
     kind, reason ->
-      ProviderCapacity.release(lease)
+      let_go(hold)
       :erlang.raise(kind, reason, __STACKTRACE__)
   end
 
   # Hold only the retired walk across the send so earlier response bytes can be collected.
-  defp dispatch(walk, lease) do
+  defp dispatch(walk, hold) do
     count_send(walk.ctx.opts, 1)
     Shell.send_candidate(walk)
   after
-    ProviderCapacity.release(lease)
+    let_go(hold)
   end
 
-  defp send_attempt(state, id, binding, lease) do
+  defp send_attempt(state, id, binding, hold) do
     %{walk: walk} = state = state |> watch() |> start_evidence()
     head = state.quorum && LogQuorum.sent_head(walk.ctx.chain_id, walk.channel)
-    {observed, report, walk} = dispatch(walk, lease)
+    {observed, report, walk} = dispatch(walk, hold)
     report = Map.put(report, :sent_head, head)
     ctx = RequestContext.runner_report(walk.ctx, observed.certainty, report.refused_vendor_groups)
 

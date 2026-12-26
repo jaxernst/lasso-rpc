@@ -38,8 +38,19 @@ defmodule Lasso.Integration.LogSplitTest do
       end
     end
 
+    # Every log read reports how many of this upstream's log reads are in flight as it arrives.
     # With `alone`, a call that arrives while another is answered gets 429.
     defp logs(conn, request, opts) do
+      send(opts[:observer], {:in_flight, opts[:name], :atomics.add_get(opts[:in_flight], 1, 1)})
+
+      try do
+        alone(conn, request, opts)
+      after
+        :atomics.sub(opts[:in_flight], 1, 1)
+      end
+    end
+
+    defp alone(conn, request, opts) do
       case opts[:alone] do
         nil ->
           answer(conn, request, opts)
@@ -591,6 +602,83 @@ defmodule Lasso.Integration.LogSplitTest do
     assert calls() == []
   end
 
+  test "split reads share four places per provider: two wide reads at once keep at most four of its pieces in flight",
+       %{chain: chain} do
+    start(chain, "split", [{"a", 1_000, delay: fn _from, _to -> 200 end}])
+
+    responses =
+      [10_001, 20_001]
+      |> Enum.map(fn from -> Task.async(fn -> get_logs(chain, from, from + 5_999) end) end)
+      |> Task.await_many(15_000)
+
+    for response <- responses, do: assert(length(response["result"]) == 6_000)
+    assert most_in_flight("a") == 4
+  end
+
+  test "a place freed as its piece's process ends goes to the next read", %{chain: chain} do
+    start(chain, "split", [{"a", 1_000, delay: fn _from, _to -> 1_000 end}])
+    caller = spawn(fn -> Process.sleep(:infinity) end)
+    filter = %{"fromBlock" => Upstream.hex(10_001), "toBlock" => Upstream.hex(16_000)}
+    opts = %RequestOptions{timeout_ms: 5_000, strategy: :priority, ingress_transport: :ws}
+
+    spawn(fn ->
+      Process.sleep(200)
+      Process.exit(caller, :kill)
+    end)
+
+    scope = ExecutionScope.monitored(self(), caller)
+
+    assert {:error, %JError{category: :cancelled}, _ctx} =
+             RequestPipeline.execute_owned(scope, chain, "eth_getLogs", [filter], opts)
+
+    assert length(get_logs(chain, 20_001, 23_000)["result"]) == 3_000
+  end
+
+  test "a large read's pieces queue behind a small read's, never ahead of them", %{chain: chain} do
+    start(chain, "split", [{"a", 1_000, delay: fn _from, _to -> 300 end}])
+    test = self()
+
+    for {from, to} <- [{10_001, 20_000}, {30_001, 32_000}] do
+      spawn(fn ->
+        response = get_logs(chain, from, to)
+        send(test, {:done, from, length(response["result"])})
+      end)
+
+      Process.sleep(50)
+    end
+
+    assert_receive {:done, 30_001, 2_000}, 5_000
+    refute_received {:done, 10_001, _rows}
+    assert_receive {:done, 10_001, 10_000}, 5_000
+  end
+
+  test "pieces that wait out their time for a provider's places go to another provider, and no failure counts against it",
+       %{chain: chain} do
+    handler = {__MODULE__, :breaker, chain}
+
+    :telemetry.attach(
+      handler,
+      [:lasso, :circuit_breaker, :failure],
+      fn _event, _measurements, meta, pid -> send(pid, {:breaker_failure, meta}) end,
+      self()
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+    slow_first = fn from, _to -> if from < 20_000, do: 2_000, else: 0 end
+    start(chain, "split", [{"a", 1_000, delay: slow_first}, {"b", 1_000}])
+
+    first = Task.async(fn -> get_logs(chain, 10_001, 14_000) end)
+    Process.sleep(100)
+    second = get_logs(chain, 20_001, 36_000)
+
+    assert length(second["result"]) == 16_000
+    first = Task.await(first, 10_000)
+    assert length(first["result"]) == 4_000
+    assert most_in_flight("a") == 4
+    assert Enum.any?(Map.values(pieces_sent()), &("b" in &1))
+    refute_received {:breaker_failure, _meta}
+  end
+
   test "a piece that fails for good answers at once with its provider's error and cancels the pieces still running",
        %{chain: chain} do
     slow = fn from, _to -> if from == 12_001, do: 200, else: 1_000 end
@@ -1050,6 +1138,7 @@ defmodule Lasso.Integration.LogSplitTest do
             on_header: opts[:on_header] || fn -> :ok end,
             delay: opts[:delay] || fn _from, _to -> 0 end,
             alone: if(opts[:alone], do: :atomics.new(1, [])),
+            in_flight: :atomics.new(1, []),
             observer: self()
           ],
           ref: ref,
@@ -1137,6 +1226,14 @@ defmodule Lasso.Integration.LogSplitTest do
     )
 
     on_exit(fn -> :telemetry.detach(handler) end)
+  end
+
+  defp most_in_flight(name, most \\ 0) do
+    receive do
+      {:in_flight, ^name, count} -> most_in_flight(name, max(most, count))
+    after
+      0 -> most
+    end
   end
 
   defp calls(acc \\ []) do

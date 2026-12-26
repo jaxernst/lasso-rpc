@@ -141,6 +141,9 @@ defmodule Lasso.Supervisor do
       # Bound concurrent upstream work and retained HTTP response bytes.
       Lasso.Core.Transport.UpstreamAdmission,
 
+      # The places split eth_getLogs reads share on each provider of a chain.
+      Lasso.RPC.SplitWindow,
+
       # Own queued WebSocket delivery reservations and reclaim them on socket death.
       Lasso.Core.Streaming.ContinuityBudget,
 
