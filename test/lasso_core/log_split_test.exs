@@ -279,7 +279,7 @@ defmodule LassoCore.LogSplitTest do
     end
   end
 
-  describe "joined/1" do
+  describe "joined/2" do
     defp row(number, index, hash \\ nil),
       do: %{
         "blockNumber" => "0x" <> Integer.to_string(number, 16),
@@ -288,11 +288,20 @@ defmodule LassoCore.LogSplitTest do
       }
 
     test "consecutive pieces whose rows keep their blocks join" do
-      assert LogSplit.joined([
-               {{1, 10}, [row(2, 0), row(2, 1), row(10, 0)]},
-               {{11, 20}, []},
-               {{21, 30}, [row(21, 0)]}
-             ]) == :ok
+      assert LogSplit.joined(
+               [
+                 {{1, 10}, [row(2, 0), row(2, 1), row(10, 0)]},
+                 {{11, 20}, []},
+                 {{21, 30}, [row(21, 0)]}
+               ],
+               {99, "0x0"}
+             ) == :ok
+    end
+
+    test "every row at the last block must carry the anchor's hash, in any letter case" do
+      pieces = [{{1, 10}, [row(9, 0), row(10, 0, "0xAB"), row(10, 1, "0xab")]}]
+      assert LogSplit.joined(pieces, {10, "0xab"}) == :ok
+      assert LogSplit.joined(pieces, {10, "0xcd"}) == {:error, :off_anchor}
     end
 
     row = fn number, index, hash ->
@@ -320,7 +329,8 @@ defmodule LassoCore.LogSplitTest do
           {"a piece that is not a list", [{{1, 10}, nil}], :unreadable}
         ] do
       test "#{name} fails the read" do
-        assert LogSplit.joined(unquote(Macro.escape(pieces))) == {:error, unquote(reason)}
+        assert LogSplit.joined(unquote(Macro.escape(pieces)), {99, "0x0"}) ==
+                 {:error, unquote(reason)}
       end
     end
   end

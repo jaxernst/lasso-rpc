@@ -29,21 +29,27 @@ defmodule LassoCore.Engine.Split do
   until `retry_at_us`) or `:final` (the error is the answer whoever is asked).
 
   Commands, in execution order:
-    * `{:header, ref, until_us}` reads the last block's hash;
+    * `{:header, ref, until_us, pin}` reads the last block's hash, from the provider `pin`
+      names, or by ordinary routing when `pin` is `nil`;
     * `{:piece, ref, index, {from, to}, excluded, until_us}` starts a child;
     * `{:discard, ref}` drops the bytes of the piece held from child `ref` before it is read
       again;
     * `{:cancel, refs}` stops running children; their late results are answered with
       `{:release, ref}`, never with a send or a second answer;
-    * `{:join, refs}` joins the pieces held from these children, in block order;
+    * `{:join, refs, anchor}` joins the pieces held from these children, in block order, where
+      `anchor` is `{to, hash}`: every row at the range's last block must carry that hash;
     * `{:finish, {kind, value, totals}}`, once, where `kind` is `:served` (with each piece's
       provider in block order and the weakest comparison), `:busy` (the earliest retry time) or
       `:error`, and `totals` counts pieces, the sends reserved and the most children in flight.
       The reservation only admits sends; what was really sent is counted where it is sent.
 
-  The header pair runs on every split read: one read before the newest piece and one after
-  every piece is held. A changed hash reads the newest piece once more; a second change ends the
-  read. A failure the root cannot answer with another send ends the read: never a shorter list.
+  The header pair runs on every split read: one read by ordinary routing before the newest
+  piece, and one after every piece is held, sent to the provider that served the newest piece.
+  When that provider names another hash, has no header for the block or fails the read, or when
+  a row at the range's last block carries another hash than the first read, the newest piece is
+  read once more from another provider, against the hash the second read named, if any. A second
+  mismatch ends the read. A failure the root cannot answer with another send ends the read: never
+  a shorter list.
 
   A piece every provider refused for its size is halved, again if need be, while both halves,
   the queued pieces and the closing header read fit the allowance, the piece cap and the
@@ -90,7 +96,7 @@ defmodule LassoCore.Engine.Split do
 
   def step(%{phase: :new} = state, :start, now_us) do
     case reserve(%{state | phase: :anchor}) do
-      {:ok, state} -> header(state, now_us)
+      {:ok, state} -> header(state, now_us, nil)
       :none -> finish(state, {:error, :no_sends})
     end
   end
@@ -111,6 +117,9 @@ defmodule LassoCore.Engine.Split do
 
   def step(%{phase: :join} = state, {:join, :ok}, _now_us), do: finish(state, served(state))
 
+  def step(%{phase: :join} = state, {:join, {:error, :off_anchor}}, now_us),
+    do: off_anchor(state, :off_anchor, now_us)
+
   def step(%{phase: :join} = state, {:join, {:error, reason}}, _now_us),
     do: finish(state, {:error, {:join, reason}})
 
@@ -120,32 +129,37 @@ defmodule LassoCore.Engine.Split do
     do: launch(%{state | phase: :pieces, anchor: hash}, now_us, [])
 
   defp header_result(%{phase: :settle, anchor: hash, count: count} = state, {:ok, hash}, _now_us),
-    do: {%{state | phase: :join}, [{:join, held_refs(state, count)}]}
+    do: {%{state | phase: :join}, [{:join, held_refs(state, count), {last_block(state), hash}}]}
 
-  defp header_result(
-         %{phase: :settle, reread: false, count: newest, pieces: pieces} = state,
-         {:ok, moved},
-         now_us
-       ) do
-    held = Map.get(pieces, newest)
-    piece = %{held | status: :queued, excluded: []}
+  defp header_result(%{phase: :settle} = state, result, now_us),
+    do: off_anchor(state, result, now_us)
+
+  defp header_result(state, _failed, _now_us), do: stop(state, [], {:error, :header})
+
+  # The newest piece does not match the first header read: it is read once more, from a provider
+  # other than the one that served it, against the hash the closing read named, if any. With no
+  # such provider, or on a second mismatch, the read ends.
+  defp off_anchor(%{reread: true} = state, _result, _now_us),
+    do: finish(state, {:error, :tail_moving})
+
+  defp off_anchor(%{count: newest, pieces: pieces, anchor: anchor} = state, result, now_us) do
+    %{status: {:held, ref, facts}} = held = Map.get(pieces, newest)
+    piece = %{held | status: :queued, excluded: exclude([], Map.get(facts, :provider))}
+    anchor = if match?({:ok, _hash}, result), do: elem(result, 1), else: anchor
 
     state = %{
       state
       | phase: :pieces,
-        anchor: moved,
+        anchor: anchor,
         reread: true,
         pieces: Map.put(pieces, newest, piece),
         queue: [newest]
     }
 
-    launch(state, now_us, [{:discard, held_ref(held)}])
+    if left?(state, piece),
+      do: launch(state, now_us, [{:discard, ref}]),
+      else: finish(state, {:error, :tail_moving})
   end
-
-  defp header_result(%{phase: :settle} = state, {:ok, _again}, _now_us),
-    do: finish(state, {:error, :tail_moving})
-
-  defp header_result(state, _failed, _now_us), do: stop(state, [], {:error, :header})
 
   defp piece_result(state, index, ref, {:ok, facts}, now_us) do
     %{pieces: pieces} = state = settle_sends(state, Map.get(facts, :sends, 1))
@@ -312,7 +326,7 @@ defmodule LassoCore.Engine.Split do
     if all_held?(state) do
       case reserve(%{state | phase: :settle}) do
         {:ok, state} ->
-          {state, header_commands} = header(state, now_us)
+          {state, header_commands} = header(state, now_us, newest_provider(state))
           {state, commands ++ header_commands}
 
         :none ->
@@ -369,10 +383,20 @@ defmodule LassoCore.Engine.Split do
     launch(state, now_us, commands ++ [command])
   end
 
-  defp header(state, now_us) do
+  defp header(state, now_us, pin) do
     {ref, %{running: running} = state} = new_ref(state)
     state = %{state | running: Map.put(running, ref, :header)}
-    {state, [{:header, ref, until(state, now_us, 1)}]}
+    {state, [{:header, ref, until(state, now_us, 1), pin}]}
+  end
+
+  defp newest_provider(%{pieces: pieces, count: count}) do
+    %{status: {:held, _ref, facts}} = Map.get(pieces, count)
+    Map.get(facts, :provider)
+  end
+
+  defp last_block(%{pieces: pieces, count: count}) do
+    %{range: {_from, to}} = Map.get(pieces, count)
+    to
   end
 
   # The time an attempt gets: what is left, shared by the rounds still to run, never under the

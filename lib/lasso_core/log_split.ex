@@ -364,18 +364,21 @@ defmodule LassoCore.LogSplit do
   @doc """
   Whether the pieces' decoded rows, given in piece order as `{{from, to}, rows}`, join into one
   answer: every row inside its piece's blocks, rows in strictly rising block and log index
-  order across the whole read, and each block hash at one height. Strict order rules out a log
+  order across the whole read, each block hash at one height, and every row at block `to`
+  carrying the `anchor`'s hash, where `anchor` is `{to, hash}`. Strict order rules out a log
   twice, and disjoint pieces a hash in two pieces. Each piece already passed the filter check a
   whole reply passes.
   """
-  @spec joined([{piece(), [map()]}]) ::
-          :ok | {:error, :unreadable | :outside_piece | :unordered | :hash_at_two_heights}
-  def joined(pieces) do
+  @spec joined([{piece(), [map()]}], {non_neg_integer(), binary()}) ::
+          :ok
+          | {:error,
+             :unreadable | :outside_piece | :unordered | :hash_at_two_heights | :off_anchor}
+  def joined(pieces, anchor) do
     result =
       :lists.foldl(
         fn
           {piece, rows}, {:ok, last, hashes} when is_list(rows) ->
-            rows_in(piece, rows, last, hashes)
+            rows_in(piece, rows, last, hashes, anchor)
 
           _piece, {:ok, _last, _hashes} ->
             {:error, :unreadable}
@@ -393,16 +396,25 @@ defmodule LassoCore.LogSplit do
     end
   end
 
-  defp rows_in(_piece, [], last, hashes), do: {:ok, last, hashes}
+  defp rows_in(_piece, [], last, hashes, _anchor), do: {:ok, last, hashes}
 
-  defp rows_in({from, to} = piece, [row | rest], last, hashes) do
+  defp rows_in({from, to} = piece, [row | rest], last, hashes, anchor) do
     with {:ok, number, index, hash} <- row_key(row),
          :ok <- inside(number, from, to),
          :ok <- after_last(last, {number, index}),
-         :ok <- one_height(hashes, hash, number) do
-      rows_in(piece, rest, {number, index}, Map.put(hashes, hash, number))
+         :ok <- one_height(hashes, hash, number),
+         :ok <- on_anchor(anchor, number, hash) do
+      rows_in(piece, rest, {number, index}, Map.put(hashes, hash, number), anchor)
     end
   end
+
+  defp on_anchor({number, anchor}, number, hash) do
+    if :string.casefold(hash) == :string.casefold(anchor),
+      do: :ok,
+      else: {:error, :off_anchor}
+  end
+
+  defp on_anchor(_anchor, _number, _hash), do: :ok
 
   defp row_key(%{"blockNumber" => number, "logIndex" => index, "blockHash" => hash})
        when is_binary(hash) do

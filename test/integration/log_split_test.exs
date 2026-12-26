@@ -87,7 +87,8 @@ defmodule Lasso.Integration.LogSplitTest do
 
         true ->
           send(opts[:observer], {:served, opts[:name], from, to})
-          reply(conn, request, for(n <- opts[:rows].(from, to), do: log(n, opts[:hashes].(n))))
+          rows = for n <- opts[:rows].(from, to), do: log(n, opts[:row_hashes].(n))
+          reply(conn, request, rows)
       end
     end
 
@@ -106,7 +107,10 @@ defmodule Lasso.Integration.LogSplitTest do
       [n, _full] = request["params"]
       n = number(n)
       opts[:on_header].()
-      reply(conn, request, %{"number" => hex(n), "hash" => opts[:hashes].(n)})
+
+      if opts[:null_header].(n),
+        do: reply(conn, request, nil),
+        else: reply(conn, request, %{"number" => hex(n), "hash" => opts[:hashes].(n)})
     end
 
     def log(n, hash),
@@ -639,6 +643,44 @@ defmodule Lasso.Integration.LogSplitTest do
     assert length(for {_name, "eth_getLogs", [%{"fromBlock" => ^tail}]} <- calls, do: :tail) == 2
   end
 
+  # Both providers answer the newest five blocks' logs from an abandoned branch: those rows
+  # carry other block hashes than the header both give for the range's last block. The read
+  # checks every row at its last block against the closing header, reads the newest piece once
+  # more from the other provider, finds the same rows, and answers with an error.
+  test "logs at the newest block from an abandoned branch are never served", %{chain: chain} do
+    abandoned = fn n -> if n > @head - 5, do: canonical(n + 7_000_000), else: canonical(n) end
+    upstream = [row_hashes: abandoned]
+    start(chain, "split", [{"a", 1_000, upstream}, {"b", 1_000, upstream}])
+
+    response = get_logs(chain, @head - 2_999, @head)
+
+    refute response["result"]
+    assert response["error"]["message"] =~ "newest blocks changed"
+    newest = Upstream.hex(@head - 999)
+    readers = for {name, "eth_getLogs", [%{"fromBlock" => ^newest}]} <- calls(), do: name
+    assert Enum.sort(readers) == ["a", "b"]
+  end
+
+  # Provider a answers the newest piece with no logs and, asked again at the end, has no header
+  # for the range's last block: the backend that answered it is behind. The read reads the newest
+  # piece once more from b and serves every block.
+  test "an empty newest piece from a provider without the newest block is read again elsewhere",
+       %{chain: chain} do
+    behind = fn from, to -> if to == @head, do: [], else: from..to end
+    headers = :atomics.new(1, [])
+    second = fn n -> n == @head and :atomics.add_get(headers, 1, 1) > 1 end
+
+    start(chain, "split", [
+      {"a", 1_000, rows: behind, null_header: second},
+      {"b", 1_000}
+    ])
+
+    response = get_logs(chain, @head - 2_999, @head)
+
+    assert length(response["result"]) == 3_000
+    assert List.last(response["result"])["blockNumber"] == Upstream.hex(@head)
+  end
+
   test "a tail that keeps changing fails the read instead of serving a mix", %{chain: chain} do
     {hashes, on_header} = reorging(:every)
     upstream = [hashes: hashes, on_header: on_header]
@@ -688,6 +730,8 @@ defmodule Lasso.Integration.LogSplitTest do
             rows: opts[:rows] || fn from, to -> from..to end,
             too_many: opts[:too_many] || fn _from, _to -> false end,
             hashes: opts[:hashes] || (&canonical/1),
+            row_hashes: opts[:row_hashes] || opts[:hashes] || (&canonical/1),
+            null_header: opts[:null_header] || fn _n -> false end,
             on_header: opts[:on_header] || fn -> :ok end,
             delay: opts[:delay] || fn _from, _to -> 0 end,
             alone: if(opts[:alone], do: :atomics.new(1, [])),

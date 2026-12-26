@@ -30,7 +30,7 @@ defmodule LassoCore.Engine.SplitTest do
     |> then(fn {commands, state} -> {state, commands} end)
   end
 
-  defp without_until({:header, ref, _until}), do: {:header, ref}
+  defp without_until({:header, ref, _until, pin}), do: {:header, ref, pin}
 
   defp without_until({:piece, ref, index, range, excluded, _until}),
     do: {:piece, ref, index, range, excluded}
@@ -53,12 +53,12 @@ defmodule LassoCore.Engine.SplitTest do
       ])
 
     assert commands == [
-             [{:header, 1}],
+             [{:header, 1, nil}],
              [{:piece, 2, 3, {21, 30}, []}],
              [{:piece, 3, 2, {11, 20}, []}],
              [{:piece, 4, 1, {1, 10}, []}],
-             [{:header, 5}],
-             [{:join, [4, 3, 2]}],
+             [{:header, 5, "a"}],
+             [{:join, [4, 3, 2], {30, "h"}}],
              [{:finish, {:served, %{sources: ["a", "b", "a"], comparison: :compared}, totals(5)}}]
            ]
   end
@@ -154,7 +154,7 @@ defmodule LassoCore.Engine.SplitTest do
       ])
 
     assert commands == [
-             [{:header, 1}],
+             [{:header, 1, nil}],
              [
                {:piece, 2, 3, {21, 30}, []},
                {:piece, 3, 2, {11, 20}, []},
@@ -296,8 +296,8 @@ defmodule LassoCore.Engine.SplitTest do
              [],
              [],
              [],
-             [{:header, 7}],
-             [{:join, [5, 6, 3, 2]}],
+             [{:header, 7, "a"}],
+             [{:join, [5, 6, 3, 2], {30, "h"}}],
              [
                {:finish,
                 {:served, %{sources: ["a", "a", "a", "a"], comparison: :compared},
@@ -315,7 +315,7 @@ defmodule LassoCore.Engine.SplitTest do
     assert [{:finish, {:error, {:size, nil}, _totals}}] = List.last(commands)
   end
 
-  test "a moved tail is read once more; a second move ends the read" do
+  test "a closing header that names another hash rereads the tail elsewhere; a second ends the read" do
     events = [
       :start,
       {:header, 1, {:ok, "h"}, 1},
@@ -329,14 +329,61 @@ defmodule LassoCore.Engine.SplitTest do
     {_state, commands} = run(@plan, events ++ [{:header, 7, {:ok, "moved"}, 1}, {:join, :ok}])
 
     assert Enum.slice(commands, 5..-1//1) == [
-             [{:discard, 2}, {:piece, 6, 3, {21, 30}, []}],
-             [{:header, 7}],
-             [{:join, [4, 3, 6]}],
+             [{:discard, 2}, {:piece, 6, 3, {21, 30}, ["a"]}],
+             [{:header, 7, "b"}],
+             [{:join, [4, 3, 6], {30, "moved"}}],
              [{:finish, {:served, %{sources: ["a", "a", "b"], comparison: :compared}, totals(7)}}]
            ]
 
     {_state, commands} = run(@plan, events ++ [{:header, 7, {:ok, "again"}, 1}])
     assert List.last(commands) == [{:finish, {:error, :tail_moving, totals(7)}}]
+  end
+
+  test "a closing header with no block, or a last-block row off the anchor, rereads the tail elsewhere" do
+    served = [:start, {:header, 1, {:ok, "h"}, 1}, {:piece, 2, ok("a")}, {:piece, 3, ok("a")}]
+    served = served ++ [{:piece, 4, ok("a")}]
+
+    {_state, commands} =
+      run(
+        @plan,
+        served ++ [{:header, 5, :failed, 1}, {:piece, 6, ok("b")}, {:header, 7, {:ok, "h"}, 1}]
+      )
+
+    assert Enum.slice(commands, 5..-1//1) == [
+             [{:discard, 2}, {:piece, 6, 3, {21, 30}, ["a"]}],
+             [{:header, 7, "b"}],
+             [{:join, [4, 3, 6], {30, "h"}}]
+           ]
+
+    off = served ++ [{:header, 5, {:ok, "h"}, 1}, {:join, {:error, :off_anchor}}]
+    {_state, commands} = run(@plan, off ++ [{:piece, 6, ok("b")}])
+
+    assert Enum.slice(commands, 6..-1//1) == [
+             [{:discard, 2}, {:piece, 6, 3, {21, 30}, ["a"]}],
+             [{:header, 7, "b"}]
+           ]
+
+    {_state, commands} =
+      run(
+        @plan,
+        off ++ [{:piece, 6, ok("b")}, {:header, 7, {:ok, "h"}, 1}, {:join, {:error, :off_anchor}}]
+      )
+
+    assert List.last(commands) == [{:finish, {:error, :tail_moving, totals(7)}}]
+  end
+
+  test "with no other provider for the tail, a mismatch ends the read" do
+    {_state, commands} =
+      run(%{@plan | providers: ["a"]}, [
+        :start,
+        {:header, 1, {:ok, "h"}, 1},
+        {:piece, 2, ok("a")},
+        {:piece, 3, ok("a")},
+        {:piece, 4, ok("a")},
+        {:header, 5, {:ok, "moved"}, 1}
+      ])
+
+    assert List.last(commands) == [{:finish, {:error, :tail_moving, totals(5)}}]
   end
 
   test "a read past its deadline cancels its children and ends" do

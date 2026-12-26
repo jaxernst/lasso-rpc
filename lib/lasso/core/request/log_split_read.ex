@@ -266,9 +266,9 @@ defmodule Lasso.RPC.LogSplitRead do
     %{run | children: children, monitors: Map.delete(run.monitors, monitor)}
   end
 
-  defp carry({:header, ref, until_us}, %{read: read, requester: requester} = run) do
+  defp carry({:header, ref, until_us, pin}, %{read: read, requester: requester} = run) do
     params = [Quantity.encode(read.to), false]
-    opts = child_opts(run, until_us, [])
+    opts = %{child_opts(run, until_us, []) | provider_override: pin}
     work = fn -> header(ref, requester.("eth_getBlockByNumber", params, opts)) end
     {[], start(run, ref, :header, work)}
   end
@@ -287,9 +287,9 @@ defmodule Lasso.RPC.LogSplitRead do
     {[], start(run, ref, :piece, work)}
   end
 
-  defp carry({:join, refs}, run) do
+  defp carry({:join, refs, anchor}, run) do
     pieces = for ref <- refs, held = Map.fetch!(run.held, ref), do: {held.range, held.rows}
-    {[{:join, LogSplit.joined(pieces)}], %{run | order: refs}}
+    {[{:join, LogSplit.joined(pieces, anchor)}], %{run | order: refs}}
   end
 
   defp carry({:cancel, refs}, run), do: Enum.flat_map_reduce(refs, run, &stop/2)
