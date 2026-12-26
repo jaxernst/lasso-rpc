@@ -292,151 +292,112 @@ defmodule Lasso.Config.ProviderLineTest do
       shipped_dir(ctx)
       assert Enum.sort(sleeps.("public")) == Enum.sort(Map.keys(shipped_chains()))
     end
-  end
 
-  describe "a chain the profile gives its own chain id" do
-    test "gets no line providers, keeps its own, and is named in a warning", ctx do
-      write!(ctx.tmp_dir, "keyed", """
-      providers: [alchemy://#{@key}]
-      chains:
-        base:
-          chain_id: 31337
-          providers:
-            - id: my_node
-              url: http://my-node.example/rpc
-      """)
-
-      {spec, log} = ExUnit.CaptureLog.with_log(fn -> loaded!(ctx.tmp_dir, "keyed") end)
-
-      assert spec.chains["base"].chain_id == 31337
-      assert Enum.map(spec.chains["base"].providers, & &1.id) == ["my_node"]
-      assert Enum.map(spec.chains["ethereum"].providers, & &1.id) == ["alchemy"]
-
-      warning =
-        "Chain base in profile keyed sets chain_id 31337, but the provider line's base " <>
-          "is chain 8453, so the line adds no providers to it"
-
-      assert log =~ warning
-      refute log =~ @key
-      assert FileBackend.line_warnings(ctx.tmp_dir) == [warning]
-    end
-
-    test "with the line's chain id, gets the line's providers after its own", ctx do
-      write!(ctx.tmp_dir, "keyed", """
-      providers: [alchemy://#{@key}]
-      chains:
-        base:
-          chain_id: 8453
-          providers:
-            - id: my_node
-              url: http://my-node.example/rpc
-      """)
-
-      {spec, log} = ExUnit.CaptureLog.with_log(fn -> loaded!(ctx.tmp_dir, "keyed") end)
-
-      assert Enum.map(spec.chains["base"].providers, & &1.id) == ["my_node", "alchemy"]
-      refute log =~ "sets chain_id"
-      assert FileBackend.line_warnings(ctx.tmp_dir) == []
-    end
-
-    test "without a chain id, takes the line's and gets its providers", ctx do
-      write!(ctx.tmp_dir, "keyed", """
-      providers: [alchemy://#{@key}]
-      chains:
-        base:
-          providers:
-            - id: my_node
-              url: http://my-node.example/rpc
-      """)
-
-      spec = profile!(ctx.tmp_dir, "keyed")
-
-      assert spec.chains["base"].chain_id == 8453
-      assert Enum.map(spec.chains["base"].providers, & &1.id) == ["my_node", "alchemy"]
-      assert FileBackend.line_warnings(ctx.tmp_dir) == []
-    end
-
-    test "leaves out the line's chain that has its chain id", ctx do
-      write!(ctx.tmp_dir, "keyed", """
-      providers: [alchemy://#{@key}]
-      chains:
-        base:
-          chain_id: 84532
-          providers:
-            - id: my_node
-              url: http://my-node.example/rpc
-      """)
-
-      {spec, log} = ExUnit.CaptureLog.with_log(fn -> loaded!(ctx.tmp_dir, "keyed") end)
-
-      assert Enum.map(spec.chains["base"].providers, & &1.id) == ["my_node"]
-      refute Map.has_key?(spec.chains, "base-sepolia")
-      assert Map.has_key?(spec.chains, "ethereum")
-      assert profile!(ctx.tmp_dir, "keyed").chains == spec.chains
-
-      warning =
-        "Chain base in profile keyed sets chain_id 84532, but the provider line's base is " <>
-          "chain 8453, so the line adds no providers to it and leaves out base-sepolia, " <>
-          "which has that chain id"
-
-      assert FileBackend.line_warnings(ctx.tmp_dir) == [warning]
-      assert [_] = Regex.scan(~r/sets chain_id/, log)
-      assert log =~ warning
-    end
-
-    test "under a name the line doesn't know, leaves out the line's chain with its id", ctx do
+    test "a chain matched by chain id sleeps under that id", ctx do
       write!(ctx.tmp_dir, "keyed", """
       providers: [alchemy://#{@key}]
       chains:
         my-base:
           chain_id: 8453
-          block_time_ms: 2000
-          providers:
-            - id: my_node
-              url: http://my-node.example/rpc
+        base:
+          chain_id: 84532
       """)
 
       chains = profile!(ctx.tmp_dir, "keyed").chains
 
-      assert Enum.map(chains["my-base"].providers, & &1.id) == ["my_node"]
-      refute Map.has_key?(chains, "base")
+      assert %{chain_id: 8453, sleeps: true} = chains["my-base"]
+      assert url(chains["my-base"], "alchemy") == "https://base-mainnet.g.alchemy.com/v2/#{@key}"
+      assert %{chain_id: 84532, sleeps: true} = chains["base"]
+      assert url(chains["base"], "alchemy") == "https://base-sepolia.g.alchemy.com/v2/#{@key}"
+      refute Map.has_key?(chains, "base-sepolia")
+    end
+  end
 
-      assert FileBackend.line_warnings(ctx.tmp_dir) == [
-               "Chain my-base in profile keyed is chain 8453, so the provider line leaves " <>
-                 "out base, which has that chain id"
-             ]
+  describe "providers are matched to a chain by its chain id" do
+    # A chain's own provider, indented to sit under a chain written at the top of `chains`.
+    @my_node "    providers:\n      - id: my_node\n        url: http://my-node.example/rpc"
+
+    test "a chain with another chain's id gets that chain's providers and settings", ctx do
+      base_sepolia = "https://base-sepolia.g.alchemy.com/v2/#{@key}"
+
+      for {own, ids} <- [{@my_node, ["my_node", "alchemy"]}, {"", ["alchemy"]}] do
+        write!(ctx.tmp_dir, "keyed", """
+        providers: [alchemy://#{@key}]
+        chains:
+          base:
+            chain_id: 84532
+        #{own}
+        """)
+
+        chains = profile!(ctx.tmp_dir, "keyed").chains
+
+        assert chains["base"].chain_id == 84532
+        assert Enum.map(chains["base"].providers, & &1.id) == ids
+        assert url(chains["base"], "alchemy") == base_sepolia
+        assert ws(chains["base"], "alchemy") == "wss://base-sepolia.g.alchemy.com/v2/#{@key}"
+        refute Map.has_key?(chains, "base-sepolia")
+        assert url(chains["ethereum"], "alchemy") ==
+                 "https://eth-mainnet.g.alchemy.com/v2/#{@key}"
+      end
     end
 
-    test "is warned about once per load, and not by validating", ctx do
+    test "settings come from the chain with that id, not from the name", ctx do
+      write!(ctx.tmp_dir, "plain", "providers: [alchemy://#{@key}]\n")
+
+      write!(ctx.tmp_dir, "keyed", """
+      providers: [alchemy://#{@key}]
+      chains:
+        ethereum:
+          chain_id: 8453
+      """)
+
+      base = profile!(ctx.tmp_dir, "plain").chains["base"]
+      chains = profile!(ctx.tmp_dir, "keyed").chains
+      ethereum = chains["ethereum"]
+
+      assert url(ethereum, "alchemy") == "https://base-mainnet.g.alchemy.com/v2/#{@key}"
+      assert ethereum.block_time_ms == base.block_time_ms
+      assert ethereum.websocket == base.websocket
+      assert ethereum.monitoring == base.monitoring
+      refute Map.has_key?(chains, "base")
+    end
+
+    test "a name the line doesn't know, with a chain id it serves, gets its providers", ctx do
+      for own <- [@my_node, ""] do
+        write!(ctx.tmp_dir, "keyed", """
+        providers: [alchemy://#{@key}]
+        chains:
+          my-base:
+            chain_id: 8453
+        #{own}
+        """)
+
+        chains = profile!(ctx.tmp_dir, "keyed").chains
+
+        assert url(chains["my-base"], "alchemy") ==
+                 "https://base-mainnet.g.alchemy.com/v2/#{@key}"
+        assert chains["my-base"].block_time_ms == 200
+        refute Map.has_key?(chains, "base")
+      end
+    end
+
+    test "a chain id the line doesn't serve gets nothing, and its name stays taken", ctx do
       write!(ctx.tmp_dir, "keyed", """
       providers: [alchemy://#{@key}]
       chains:
         base:
           chain_id: 31337
-          providers:
-            - id: my_node
-              url: http://my-node.example/rpc
+          block_time_ms: 1000
+      #{@my_node}
       """)
 
-      refute ExUnit.CaptureLog.capture_log(fn -> profile!(ctx.tmp_dir, "keyed") end) =~
-               "sets chain_id"
+      chains = profile!(ctx.tmp_dir, "keyed").chains
 
-      log = ExUnit.CaptureLog.capture_log(fn -> loaded!(ctx.tmp_dir, "keyed") end)
-      assert [_] = Regex.scan(~r/sets chain_id/, log)
-    end
+      assert Enum.map(chains["base"].providers, & &1.id) == ["my_node"]
+      assert chains["base"].chain_id == 31337
+      assert url(chains["base-sepolia"], "alchemy") ==
+               "https://base-sepolia.g.alchemy.com/v2/#{@key}"
 
-    test "check-config doesn't warn about a file Lasso doesn't load", ctx do
-      write!(ctx.tmp_dir, "_template", """
-      providers: [alchemy://#{@key}]
-      chains:
-        base:
-          chain_id: 31337
-      """)
-
-      assert FileBackend.line_warnings(ctx.tmp_dir) == []
-    end
-
-    test "with no providers of its own, is left out of the profile", ctx do
       write!(ctx.tmp_dir, "keyed", """
       providers: [alchemy://#{@key}]
       chains:
@@ -448,8 +409,73 @@ defmodule Lasso.Config.ProviderLineTest do
       chains = profile!(ctx.tmp_dir, "keyed").chains
 
       refute Map.has_key?(chains, "base")
-      assert Map.has_key?(chains, "ethereum")
-      assert [_warning] = FileBackend.line_warnings(ctx.tmp_dir)
+      assert Map.has_key?(chains, "base-sepolia")
+    end
+
+    test "a chain without a chain id takes its name's and gets that chain's providers", ctx do
+      for {own, ids} <- [
+            {@my_node, ["my_node", "alchemy"]},
+            {"    block_time_ms: 1000", ["alchemy"]}
+          ] do
+        write!(ctx.tmp_dir, "keyed", """
+        providers: [alchemy://#{@key}]
+        chains:
+          base:
+        #{own}
+        """)
+
+        base = profile!(ctx.tmp_dir, "keyed").chains["base"]
+
+        assert base.chain_id == 8453
+        assert Enum.map(base.providers, & &1.id) == ids
+        assert url(base, "alchemy") == "https://base-mainnet.g.alchemy.com/v2/#{@key}"
+      end
+    end
+
+    test "only names the line's chains, which are matched by id", ctx do
+      write!(ctx.tmp_dir, "keyed", """
+      providers:
+        - url: alchemy://#{@key}
+          only: [base-sepolia]
+      chains:
+        base:
+          chain_id: 84532
+      """)
+
+      chains = profile!(ctx.tmp_dir, "keyed").chains
+
+      assert Map.keys(chains) == ["base"]
+      assert url(chains["base"], "alchemy") == "https://base-sepolia.g.alchemy.com/v2/#{@key}"
+    end
+
+    test "the public profile keeps each shipped chain, with the providers for its id", ctx do
+      dir = shipped_dir(ctx)
+      System.put_env("LASSO_PROVIDERS", "alchemy://#{@key}")
+      row = ProviderTable.fetch("alchemy")
+      chains = public!(dir).chains
+
+      assert Enum.sort(Map.keys(chains)) == Enum.sort(Map.keys(shipped_chains()))
+
+      for {name, shipped} <- shipped_chains() do
+        assert chains[name].chain_id == shipped["chain_id"], name
+        assert url(chains[name], "alchemy") == ProviderTable.provider(row, name, @key)["url"],
+               name
+      end
+    end
+
+    test "is warned about once per load, and not by validating", ctx do
+      profile_dir(ctx, """
+      chains:
+        base:
+          chain_id: 8453
+      #{@my_node}
+      """)
+
+      System.put_env("LASSO_PROVIDERS", "alchemy://#{@key}")
+
+      refute ExUnit.CaptureLog.capture_log(fn -> public!(ctx.tmp_dir) end) =~ "leaves out"
+      log = ExUnit.CaptureLog.capture_log(fn -> loaded!(ctx.tmp_dir, "public") end)
+      assert [_] = Regex.scan(~r/leaves out providers/, log)
     end
   end
 
