@@ -185,7 +185,8 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       stability_timer_ref: nil,
       connection_stable: false,
       last_close: nil,
-      connection_id: nil
+      connection_id: nil,
+      asleep: false
     }
 
     Phoenix.PubSub.subscribe(Lasso.PubSub, Lasso.Topics.chain_sleep())
@@ -318,13 +319,9 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     end
   end
 
-  defp connect_now(state) do
-    if state.reconnect_ref, do: Process.cancel_timer(state.reconnect_ref)
-    {:noreply, %{state | reconnect_ref: nil}, {:continue, :connect}}
-  end
-
-  # Runs `fun` unless every chain using this socket sleeps. Asleep, a socket holds no
-  # connection: a live one closes and restarts idle, and no connect or retry is pending.
+  # Runs `fun`, a connect, unless every chain using this socket sleeps. Then a live
+  # connection closes and restarts idle, and a connect held back is marked for the next wake.
+  # A pending retry stays as it is, so its wait is never shortened.
   defp unless_asleep(state, fun) do
     cond do
       not asleep?(state) ->
@@ -333,21 +330,29 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       is_pid(state.connection) ->
         {:stop, {:shutdown, :asleep}, state}
 
+      state.reconnect_ref != nil ->
+        {:noreply, state}
+
       true ->
-        if state.reconnect_ref, do: Process.cancel_timer(state.reconnect_ref)
         write_ws_status(state, :disconnected)
-        {:noreply, %{state | reconnect_ref: nil}}
+        {:noreply, %{state | asleep: true}}
     end
   end
 
-  # Before the socket's first publication commits, its own profile stands in for the refs.
   defp asleep?(state) do
+    ChainSleep.enabled?() and
+      not Enum.any?(profiles(state), &ChainSleep.awake?(&1, state.endpoint.chain_id))
+  end
+
+  defp serves?(state, {profile, chain_id}),
+    do: chain_id == state.endpoint.chain_id and profile in profiles(state)
+
+  # Before the socket's first publication commits, its own profile stands in for the refs.
+  defp profiles(state) do
     case for(id <- state.attached, profile <- Catalog.get_instance_refs(id), do: profile) do
       [] -> [state.profile]
       profiles -> profiles
     end
-    |> Enum.any?(&ChainSleep.awake?(&1, state.endpoint.chain_id))
-    |> Kernel.not()
   end
 
   defp start_jittered(state) do
@@ -1149,16 +1154,17 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     unless_asleep(state, fn -> handle_continue(:connect, state) end)
   end
 
-  # A wake for a subscription connects at once; any other wake keeps the startup spread.
-  def handle_info({:chain_sleep, origin}, state) do
-    unless_asleep(state, fn ->
-      cond do
-        state.connected or state.connection != nil -> {:noreply, state}
-        origin == :subscription -> connect_now(state)
-        state.reconnect_ref == nil -> start_jittered(state)
-        true -> {:noreply, state}
-      end
-    end)
+  # Only a chain this socket serves counts. A sleep closes the socket once none of its chains
+  # is awake. A wake redials only a socket that held back a connect because it was asleep,
+  # never one parked or waiting to retry; a subscription's wake skips the startup spread.
+  def handle_info({:chain_sleep, key, origin}, state) do
+    cond do
+      key != :all and not serves?(state, key) -> {:noreply, state}
+      asleep?(state) and is_pid(state.connection) -> {:stop, {:shutdown, :asleep}, state}
+      asleep?(state) or not state.asleep -> {:noreply, state}
+      origin == :subscription -> {:noreply, %{state | asleep: false}, {:continue, :connect}}
+      true -> start_jittered(%{state | asleep: false})
+    end
   end
 
   def handle_info(:fleet_published, state) do

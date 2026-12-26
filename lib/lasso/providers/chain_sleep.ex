@@ -47,7 +47,9 @@ defmodule Lasso.Providers.ChainSleep do
     :ok
   end
 
-  defp enabled?, do: :persistent_term.get({__MODULE__, :enabled}, false)
+  @doc false
+  @spec enabled?() :: boolean()
+  def enabled?, do: :persistent_term.get({__MODULE__, :enabled}, false)
 
   @doc "Whether `chain` in `profile` is awake. A chain that doesn't sleep is always awake."
   @spec awake?(String.t() | nil, ChainConfig.t() | pos_integer()) :: boolean()
@@ -152,6 +154,13 @@ defmodule Lasso.Providers.ChainSleep do
   @impl true
   def handle_continue(:subscribed, timer) do
     if enabled?() do
+      # The new table has every chain asleep: sockets of chains no longer awake close.
+      Phoenix.PubSub.broadcast(
+        Lasso.PubSub,
+        Lasso.Topics.chain_sleep(),
+        {:chain_sleep, :all, :slept}
+      )
+
       for profile <- ConfigStore.list_profile_ids_for_scope(:system),
           {:ok, chains} <- [ConfigStore.get_profile_chains(profile)],
           %ChainConfig{sleeps: true, chain_id: chain_id} <- Map.values(chains),
@@ -180,7 +189,13 @@ defmodule Lasso.Providers.ChainSleep do
   defp wake({profile, chain_id} = key, origin) do
     if :ets.insert_new(@table, {key, now(), now()}) do
       reconfigure(profile, chain_id)
-      Phoenix.PubSub.broadcast(Lasso.PubSub, Lasso.Topics.chain_sleep(), {:chain_sleep, origin})
+
+      Phoenix.PubSub.broadcast(
+        Lasso.PubSub,
+        Lasso.Topics.chain_sleep(),
+        {:chain_sleep, key, origin}
+      )
+
       emit(:woke, key)
     end
   end
@@ -215,7 +230,13 @@ defmodule Lasso.Providers.ChainSleep do
 
   defp fall_asleep({profile, chain_id} = key) do
     reconfigure(profile, chain_id)
-    Phoenix.PubSub.broadcast(Lasso.PubSub, Lasso.Topics.chain_sleep(), {:chain_sleep, :slept})
+
+    Phoenix.PubSub.broadcast(
+      Lasso.PubSub,
+      Lasso.Topics.chain_sleep(),
+      {:chain_sleep, key, :slept}
+    )
+
     forget(key)
     emit(:slept, key)
   end

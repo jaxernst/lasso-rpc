@@ -109,6 +109,19 @@ defmodule Lasso.ChainSleepIntegrationTest do
     def websocket_info(_message, state), do: {:ok, state}
   end
 
+  # Accepts a WebSocket, reports it, and closes it at once with `code`: 1008 parks the
+  # socket as a rejected key, 1013 asks for a long wait before the next try.
+  defmodule WSCloser do
+    def init(req, state) do
+      send(state.test_pid, {:ws_open, :cowboy_req.path(req), System.monotonic_time(:millisecond)})
+      {:cowboy_websocket, req, state}
+    end
+
+    def websocket_init(state), do: {[{:close, state.code, "closed by the test"}], state}
+    def websocket_handle(_frame, state), do: {:ok, state}
+    def websocket_info(_message, state), do: {:ok, state}
+  end
+
   # Refuses every WebSocket upgrade, and reports each attempt to the test.
   defmodule WSRefuser do
     def init(req, state) do
@@ -569,16 +582,100 @@ defmodule Lasso.ChainSleepIntegrationTest do
     assert %{"method" => "eth_subscription"} = Jason.decode!(raw)
   end
 
-  test "a subscription that wakes a chain whose provider refuses the WebSocket is told why",
+  test "a socket parked for a rejected key isn't redialled when another profile's chain wakes, nor when its own sleeps and wakes",
        %{dir: dir, rows: rows} do
-    ws_upstream!(rows, WSRefuser)
+    ws_upstream!(rows, WSCloser, %{code: 1008})
+    keyed!(dir, ["keyed1"])
     start!(dir, "alpha://#{key(:alpha)}")
+    mine = "/base/" <> key(:alpha)
 
+    keep = keep_awake("/rpc/base", 2_000)
+    assert_receive {:ws_open, ^mine, _}, 2_000
+    refute_receive {:ws_open, ^mine, _}, 800
+
+    assert %{"result" => "0x1"} = rpc("/rpc/profile/keyed1/base", "eth_getBalance", @balance)
+    refute_receive {:ws_open, ^mine, _}, 1_000
+    Task.await(keep, 10_000)
+
+    assert_receive {:chain, :slept}, 4 * @sleep_after_ms
+    assert %{"result" => "0x1"} = rpc("/rpc/base", "eth_getBalance", @balance)
+    assert_receive {:chain, :woke}, 1_000
+    refute_receive {:ws_open, ^mine, _}, 1_000
+  end
+
+  test "a wait the provider asked for isn't cut short by a subscription's wake, on another profile's chain or its own",
+       %{dir: dir, rows: rows} do
+    ws_upstream!(rows, WSCloser, %{code: 1013})
+    keyed!(dir, ["keyed1"])
+    start!(dir, "alpha://#{key(:alpha)}")
+    mine = "/base/" <> key(:alpha)
+
+    keep = keep_awake("/rpc/base", 1_500)
+    assert_receive {:ws_open, ^mine, _}, 2_000
+    refute_receive {:ws_open, ^mine, _}, 500
+
+    other = Lasso.Test.Harness.Rpc.wire!(url("/ws/rpc/profile/keyed1/base", "ws"))
+    on_exit(fn -> if Process.alive?(other.pid), do: Lasso.Test.Harness.Rpc.close!(other) end)
+    Lasso.Test.Harness.Rpc.send!(other, "eth_subscribe", ["newHeads"], 1)
+    refute_receive {:ws_open, ^mine, _}, 1_000
+    Task.await(keep, 10_000)
+
+    # Its own chain sleeps during the wait, and a subscription wakes it.
+    assert_receive {:chain, :slept}, 4 * @sleep_after_ms
     wire = Lasso.Test.Harness.Rpc.wire!(url("/ws/rpc/base", "ws"))
     on_exit(fn -> if Process.alive?(wire.pid), do: Lasso.Test.Harness.Rpc.close!(wire) end)
     Lasso.Test.Harness.Rpc.send!(wire, "eth_subscribe", ["newHeads"], 1)
-    assert_receive {:rpc_frame, _, {:text, raw}}, 20_000
-    assert %{"error" => %{"data" => %{"reason" => "timeout"}}} = Jason.decode!(raw)
+    assert_receive {:chain, :woke}, 1_000
+    refute_receive {:ws_open, ^mine, _}, 1_000
+  end
+
+  test "a restart of the sleep process closes the sockets of chains it finds asleep and redials no parked one",
+       %{dir: dir, rows: rows} do
+    ws_upstream!(rows, WSUpstream)
+    keyed!(dir, ["keyed1"])
+    start!(dir, "alpha://#{key(:alpha)}")
+    open = "/base/" <> key(:alpha)
+    assert %{"result" => "0x1"} = rpc("/rpc/base", "eth_getBalance", @balance)
+    assert_receive {:ws_open, ^open, _}, 2_000
+
+    pid = GenServer.whereis(ChainSleep)
+    [supervisor | _] = Process.info(pid, :dictionary) |> elem(1) |> Keyword.fetch!(:"$ancestors")
+    :ok = Supervisor.terminate_child(supervisor, ChainSleep)
+    {:ok, _} = Supervisor.restart_child(supervisor, ChainSleep)
+    ChainSleep.put_sleep_after(@sleep_after_ms)
+
+    assert_receive :ws_closed, 2_000
+    refute_receive {:ws_open, _, _}, 1_000
+  end
+
+  test "a restart of the sleep process doesn't redial a socket parked for a rejected key",
+       %{dir: dir, rows: rows} do
+    ws_upstream!(rows, WSCloser, %{code: 1008})
+    start!(dir, "alpha://#{key(:alpha)}")
+    mine = "/base/" <> key(:alpha)
+    keep = keep_awake("/rpc/base", 1_500)
+    assert_receive {:ws_open, ^mine, _}, 2_000
+    refute_receive {:ws_open, ^mine, _}, 500
+
+    pid = GenServer.whereis(ChainSleep)
+    [supervisor | _] = Process.info(pid, :dictionary) |> elem(1) |> Keyword.fetch!(:"$ancestors")
+    :ok = Supervisor.terminate_child(supervisor, ChainSleep)
+    {:ok, _} = Supervisor.restart_child(supervisor, ChainSleep)
+    ChainSleep.put_sleep_after(@sleep_after_ms)
+
+    refute_receive {:ws_open, ^mine, _}, 1_500
+    Task.await(keep, 10_000)
+  end
+
+  test "an asleep chain's provider doesn't show its WebSocket as down", %{dir: dir, rows: rows} do
+    ws_upstream!(rows, WSUpstream)
+    start!(dir, "alpha://#{key(:alpha)}")
+    entry = Lasso.Fleet.SystemView.entry(Lasso.Fleet.SystemView.current(), "public")
+    [connection] = LassoWeb.Dashboard.ProviderConnection.fetch_connections(entry)
+    assert connection.ws_url == nil
+
+    assert LassoWeb.Dashboard.ProviderStatusProjection.explain(connection).reason !=
+             :websocket_disconnected
   end
 
   test "chains waking together spread their socket connects", %{dir: dir, rows: rows} do
@@ -680,9 +777,33 @@ defmodule Lasso.ChainSleepIntegrationTest do
     Task.await(keep_awake, 10_000)
   end
 
-  defp ws_upstream!(rows, handler) do
+  defp keyed!(dir, slugs) do
+    for slug <- slugs do
+      File.write!(Path.join(dir, "#{slug}.yml"), """
+      ---
+      name: #{slug}
+      slug: #{slug}
+      ---
+      providers:
+        - alpha://#{key(slug)}
+      """)
+    end
+  end
+
+  # Reads on `path` every 50 ms for `ms`, so its chain stays awake.
+  defp keep_awake(path, ms) do
+    Task.async(fn ->
+      for _ <- 1..div(ms, 50) do
+        rpc(path, "eth_getBalance", @balance)
+        Process.sleep(50)
+      end
+    end)
+  end
+
+  defp ws_upstream!(rows, handler, extra \\ %{}) do
     ref = {__MODULE__, handler}
-    dispatch = :cowboy_router.compile([{:_, [{"/[...]", handler, %{test_pid: self()}}]}])
+    state = Map.put(extra, :test_pid, self())
+    dispatch = :cowboy_router.compile([{:_, [{"/[...]", handler, state}]}])
     {:ok, _} = :cowboy.start_clear(ref, [{:port, 0}], %{env: %{dispatch: dispatch}})
     on_exit(fn -> :cowboy.stop_listener(ref) end)
     ws = "ws://127.0.0.1:#{:ranch.get_port(ref)}/{network}/{key}"
