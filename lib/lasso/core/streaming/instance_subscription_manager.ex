@@ -26,6 +26,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
   use GenServer
   require Logger
 
+  alias Lasso.BlockSync.Registry, as: BlockSyncRegistry
   alias Lasso.Config.ConfigStore
   alias Lasso.Core.Streaming.{InstanceEventBus, InstanceSubscriptionRegistry}
   alias Lasso.Core.Support.ConfiguredValues
@@ -291,24 +292,26 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
         {:noreply, %{state | orphan_event_count: orphan_count}}
 
       sub_key ->
-        if semantically_live_event?(state, sub_key, payload) do
-          for instance <- state.attached,
-              event = {:instance_subscription_event, instance, sub_key, payload, received_at},
-              {:error, refused} <- [
-                InstanceSubscriptionRegistry.dispatch(instance, sub_key, event)
-              ],
-              {pid, meta} <- refused do
-            send(
-              pid,
-              {:instance_subscription_invalidated, instance, sub_key, :ingress_refused,
-               meta.refusal_signal}
-            )
-          end
+        case live_event(state, sub_key, payload) do
+          {:ok, height} ->
+            for instance <- state.attached,
+                event = {:instance_subscription_event, instance, sub_key, payload, received_at},
+                {:error, refused} <- [
+                  InstanceSubscriptionRegistry.dispatch(instance, sub_key, event)
+                ],
+                {pid, meta} <- refused do
+              send(
+                pid,
+                {:instance_subscription_invalidated, instance, sub_key, :ingress_refused,
+                 meta.refusal_signal}
+              )
+            end
 
-          {:noreply, update_subscription_liveness(state, sub_key, received_at)}
-        else
-          emit_telemetry(:invalid_event, state, sub_key)
-          {:noreply, state}
+            {:noreply, update_subscription_liveness(state, sub_key, received_at, height)}
+
+          :invalid ->
+            emit_telemetry(:invalid_event, state, sub_key)
+            {:noreply, state}
         end
     end
   end
@@ -561,6 +564,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
           created_at: now,
           marked_for_teardown_at: nil,
           last_event_at: now,
+          last_height: first_height(state, sub_key),
           event_received?: false,
           staleness_timer_ref: staleness_timer_ref
         }
@@ -791,7 +795,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     timer_ref
   end
 
-  defp update_subscription_liveness(state, sub_key, received_at) do
+  defp update_subscription_liveness(state, sub_key, received_at, height) do
     case Map.get(state.active_subscriptions, sub_key) do
       nil ->
         state
@@ -814,6 +818,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
         updated_info = %{
           sub_info
           | last_event_at: last_event_at,
+            last_height: height || sub_info.last_height,
             event_received?: true,
             staleness_timer_ref: new_timer_ref
         }
@@ -857,25 +862,103 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     # Fan out Subscription.Stale to all profiles referencing this instance
     broadcast_stale_to_profiles(state, sub_key, stale_duration_ms)
 
-    invalidate(state, sub_key, :subscription_stale)
-
-    {:noreply, start_teardown(state, {sub_key, sub_info.upstream_id})}
+    if moved_past?(state, sub_key, sub_info) do
+      invalidate(state, sub_key, :chain_moved_past)
+      state = start_teardown(state, {sub_key, sub_info.upstream_id})
+      {:noreply, carry_logs(state, stale_duration_ms)}
+    else
+      invalidate(state, sub_key, :subscription_stale)
+      {:noreply, start_teardown(state, {sub_key, sub_info.upstream_id})}
+    end
   end
 
-  defp semantically_live_event?(state, {:newHeads}, payload) when is_map(payload) do
-    match?(
-      {:ok, %HeadObservation{}},
-      HeadObservation.new_head(
-        state.chain_id,
-        state.socket_id,
-        payload,
-        System.system_time(:millisecond)
-      )
-    )
+  # A stale newHeads whose last head another source has passed fell behind on this socket. Its
+  # reason, :chain_moved_past, sends it to another provider when there is one; without that
+  # evidence :subscription_stale remakes it on the same provider.
+  defp moved_past?(state, {:newHeads}, %{last_height: last}) when is_integer(last),
+    do: chain_moved_past?(state, last)
+
+  defp moved_past?(_state, _sub_key, _sub_info), do: false
+
+  # The socket's logs subscriptions move with its newHeads through the invalidate and failover
+  # path, with the same reason, and the failover's gap fill covers the stretch before. On a quiet
+  # chain no source is ahead, so they stay where they are.
+  defp carry_logs(state, stale_duration_ms) do
+    for {{:logs, _filter} = key, %{marked_for_teardown_at: nil} = info} <-
+          state.active_subscriptions,
+        reduce: state do
+      acc ->
+        Logger.warning("Subscription moved with its socket's stale newHeads",
+          socket_id: acc.socket_id,
+          sub_key: inspect(key),
+          upstream_id: info.upstream_id
+        )
+
+        :telemetry.execute(
+          [:lasso, :upstream_subscriptions, :staleness_detected],
+          %{count: 1, stale_duration_ms: stale_duration_ms},
+          %{socket_id: acc.socket_id, chain_id: acc.chain_id, sub_key: inspect(key)}
+        )
+
+        broadcast_stale_to_profiles(acc, key, stale_duration_ms)
+        invalidate(acc, key, :chain_moved_past)
+        start_teardown(acc, {key, info.upstream_id})
+    end
   end
 
-  defp semantically_live_event?(_state, {:newHeads}, _payload), do: false
-  defp semantically_live_event?(_state, _sub_key, _payload), do: true
+  # Whether a head Lasso holds from another source is above `last`: any transport of the other
+  # upstreams the socket's profiles route this chain to, or this upstream's HTTP polls, never this
+  # socket's own newHeads feed, whose heads are the silent subscription's.
+  defp chain_moved_past?(state, last) do
+    ids =
+      case Catalog.snapshot() do
+        %{routing_plans: plans} ->
+          plans
+          |> Catalog.head_scopes_by_instance()
+          |> Map.take(state.attached)
+          |> Map.values()
+          |> Enum.concat()
+          |> Enum.flat_map(& &1.instance_ids)
+
+        _unpublished ->
+          []
+      end
+
+    Enum.any?(Enum.uniq(state.attached ++ ids), fn id ->
+      own? = id in state.attached
+
+      Enum.any?(BlockSyncRegistry.get_observations(state.chain_id, id), fn head ->
+        not (own? and head.transport == :ws) and head.height > last
+      end)
+    end)
+  end
+
+  # Before its first head, newHeads is compared with the newest head its upstream has shown on
+  # any transport, when Lasso holds one.
+  defp first_height(state, {:newHeads}) do
+    state.attached
+    |> Enum.flat_map(&BlockSyncRegistry.get_observations(state.chain_id, &1))
+    |> Enum.map(& &1.height)
+    |> Enum.max(fn -> :none end)
+  end
+
+  defp first_height(_state, _sub_key), do: :none
+
+  # A newHeads event is live when it decodes as a head, and carries its height.
+  defp live_event(state, {:newHeads}, payload) when is_map(payload) do
+    case HeadObservation.new_head(
+           state.chain_id,
+           state.socket_id,
+           payload,
+           System.system_time(:millisecond)
+         ) do
+      {:ok, %HeadObservation{height: height}} -> {:ok, height}
+      _invalid -> :invalid
+    end
+  end
+
+  defp live_event(_state, {:newHeads}, _payload), do: :invalid
+  defp live_event(_state, _sub_key, _payload), do: {:ok, nil}
 
   defp reschedule_new_heads_staleness(state) do
     now = System.monotonic_time(:millisecond)

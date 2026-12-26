@@ -1563,6 +1563,19 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
     dispatch_failover(state, pool_key, provider_id, provider_id)
   end
 
+  # The chain has moved past the subscription's socket, so the provider it leaves is the last
+  # choice: another one when there is any, else the same one again.
+  defp handle_subscription_invalidation(
+         state,
+         provider_id,
+         _instance_id,
+         pool_key,
+         :chain_moved_past
+       ) do
+    next = pick_next_provider(state, pool_key, provider_id) || provider_id
+    dispatch_failover(state, pool_key, provider_id, next)
+  end
+
   defp handle_subscription_invalidation(state, provider_id, _instance_id, pool_key, reason) do
     Logger.info("Subscription invalidated, failing over",
       chain_id: state.chain_id,
