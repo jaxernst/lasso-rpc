@@ -174,6 +174,7 @@ defmodule Lasso.RPC.LogSplitRead do
         sends: plan.sends,
         spent: spent,
         providers: plan.providers,
+        declared: plan.declared,
         parallel: @window,
         deadline_us: RequestContext.deadline_us(ctx),
         floor_us: @floor_ms * 1_000,

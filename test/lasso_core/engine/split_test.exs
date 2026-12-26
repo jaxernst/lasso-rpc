@@ -547,6 +547,11 @@ defmodule LassoCore.Engine.SplitTest do
     assert List.last(commands) == [{:finish, {:error, :newest_unread, totals(3)}}]
   end
 
+  test "the opening header goes to the first provider whose stated width takes the newest piece" do
+    {_state, commands} = run(Map.put(@plan, :declared, %{"a" => 5}), [:start])
+    assert commands == [[{:header, 1, "b"}]]
+  end
+
   test "a move starts only when the allowance holds all three of its sends" do
     {_state, commands} =
       run(%{@plan | sends: 4}, [

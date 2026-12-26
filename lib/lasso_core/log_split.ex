@@ -35,7 +35,8 @@ defmodule LassoCore.LogSplit do
       reads included: the pieces and six more when a ready provider declares its span, and
       otherwise `max_pieces` and six more, since pieces laid at a served or trial width may be
       refused and halved. `plan.providers` names the ready providers the pieces may go to, in
-      route order: a resting provider gets none.
+      route order: a resting provider gets none. `plan.declared` maps each of them that
+      declares a span to that span.
     * `{:range, size}`: no plan fits; `size` is the widest range that would be read now, or
       `nil` when none would.
     * `{:busy, retry_at_ms}`: every provider that holds the range's blocks rests, so a smaller
@@ -234,7 +235,16 @@ defmodule LassoCore.LogSplit do
         pieces = lay(from, to, span, [])
         ids = :lists.map(fn %{id: id} -> id end, ready)
         sends = sends(ready, count, settings)
-        {:pieces, %{span: span, pieces: pieces, paired?: paired?, sends: sends, providers: ids}}
+
+        {:pieces,
+         %{
+           span: span,
+           pieces: pieces,
+           paired?: paired?,
+           sends: sends,
+           providers: ids,
+           declared: declared_spans(ready)
+         }}
 
       otherwise == :whole ->
         :whole
@@ -286,6 +296,17 @@ defmodule LassoCore.LogSplit do
           if most == 0, do: nil, else: most * span
         end
     end
+  end
+
+  defp declared_spans(ready) do
+    :lists.foldl(
+      fn
+        %{id: id, declared: span}, acc when is_integer(span) -> Map.put(acc, id, span)
+        _provider, acc -> acc
+      end,
+      %{},
+      ready
+    )
   end
 
   defp sends(ready, count, %{max_pieces: max_pieces}) do

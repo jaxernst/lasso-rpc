@@ -13,8 +13,9 @@ defmodule LassoCore.Engine.Split do
   `LassoCore.LogSplit`), optional `spent` (sends already made for this read, such as a failed
   whole send), `providers` (the candidate ids), `parallel` (children at once), `deadline_us`,
   `floor_us` (the least time an attempt gets), `max_pieces`, `tail` (the newest piece reaches
-  the unsettled depth, so it is never halved) and `compared` (every piece is compared with another
-  operator, so the newest piece is not pinned).
+  the unsettled depth, so it is never halved), `compared` (every piece is compared with another
+  operator, so the newest piece is not pinned) and optional `declared` (each provider's stated
+  span, wider pieces it refuses).
 
   Events:
     * `:start`;
@@ -53,11 +54,12 @@ defmodule LassoCore.Engine.Split do
       The reservation only admits sends; what was really sent is counted where it is sent.
 
   The newest piece is read between two headers from one provider: the opening header, read
-  before any piece from the plan's first provider, and the closing header, read from the provider that read the newest piece the moment it
+  before any piece from the plan's first provider whose stated width (`declared`) takes the newest
+  piece, and the closing header, read from the provider that read the newest piece the moment it
   is held, while the other pieces go on. A provider that names the same hash for the range's last
   block before and after its newest piece had that block during the read, so a provider that was
   behind or on another branch then is caught. An opening header with no block or a failed read
-  goes to the next provider, which then reads the newest piece. When the newest piece fails,
+  goes to the next such provider, which then reads the newest piece. When the newest piece fails,
   the closing header names another hash, has no block or fails, or a row at the range's last block
   carries another hash, that provider is out for the newest piece, and the opening header, the
   newest piece and the closing header move together to the next provider that has failed none of
@@ -107,8 +109,14 @@ defmodule LassoCore.Engine.Split do
       seen: %{},
       tail_failure: :none,
       rate: :none,
-      too_large: %{}
+      too_large: declared(plan)
     }
+  end
+
+  # A provider that declares a span refuses any wider piece, as one that refused it would.
+  defp declared(plan) do
+    spans = Map.get(plan, :declared, %{})
+    :lists.foldl(fn id, acc -> Map.put(acc, id, Map.get(spans, id) + 1) end, %{}, Map.keys(spans))
   end
 
   @doc "Processes one event at `now_us` and returns the commands in execution order."
