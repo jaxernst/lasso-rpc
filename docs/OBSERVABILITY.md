@@ -211,9 +211,9 @@ reconnection was scheduled at that close. It survives reconnection and resets
 when the connection owner is replaced.
 
 Protocol and authentication refusals park the connection. Code 1013, and codes
-1003 and 1008 whose reason mentions a rate limit, "too many", a connection
-limit, capacity, overload or throttling, in any case, wait the existing
-60-second delay before reconnecting. Codes 3000 and above with such a reason,
+1003 and 1008 whose reason mentions a rate limit, "limit exceeded", "too
+many", a connection limit, capacity, overload or throttling, in any case, wait
+the existing 60-second delay before reconnecting. Codes 3000 and above with such a reason,
 and code 4429 with any reason, an empty one included, wait that delay only when
 the socket closes before its 5-second stability mark: the provider is refusing
 the connection. A close after the mark reconnects at once, so a subscription on

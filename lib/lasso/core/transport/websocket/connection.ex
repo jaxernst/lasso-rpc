@@ -2129,7 +2129,10 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   defp close_recovery(_code, _reason, _stable), do: :reconnect
 
   defp capacity_close?(reason) when is_binary(reason) and byte_size(reason) <= 123 do
-    Regex.match?(~r/rate.?limit|too many|connection.?limit|capacity|overload|throttl/i, reason)
+    Regex.match?(
+      ~r/rate.?limit|limit.?exceeded|too many|connection.?limit|capacity|overload|throttl/i,
+      reason
+    )
   end
 
   defp capacity_close?(_reason), do: false
