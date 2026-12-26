@@ -2431,11 +2431,12 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  # A read served in pieces is answered by Lasso from the pieces' bytes: its sends were the
-  # pieces' and header reads' own, and the read's metadata counts them.
+  # A read served in pieces is joined by Lasso from upstream answers. The request's own fact
+  # claims no dispatch, since each piece and header read records its sends as a system request,
+  # so no send is counted twice. Its Outcome is the client's upstream success with those sends.
   defp decide_request_terminal(:ok, _value, %RequestContext{log_split: %{}} = ctx, _replaced?) do
     {RequestTerminal.LocalSuccess.new(request_terminal_attrs(ctx), :split_read),
-     RequestOutcome.terminal(:local_success, nil, ctx)}
+     RequestOutcome.split_terminal()}
   end
 
   defp decide_request_terminal(status, value, ctx, replaced_attempt?) do

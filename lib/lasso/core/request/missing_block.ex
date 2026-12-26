@@ -216,7 +216,7 @@ defmodule Lasso.RPC.MissingBlock do
         [:lasso, :rpc, :missing_block, :final],
         %{
           count: 1,
-          dispatch_count: RequestContext.dispatch_count(ctx),
+          dispatch_count: RequestContext.sends(ctx),
           elapsed_us: max(System.monotonic_time(:microsecond) - ctx.started_at_us, 0)
         },
         metadata
