@@ -336,6 +336,7 @@ defmodule Lasso.Config.ProviderLineTest do
         assert url(chains["base"], "alchemy") == base_sepolia
         assert ws(chains["base"], "alchemy") == "wss://base-sepolia.g.alchemy.com/v2/#{@key}"
         refute Map.has_key?(chains, "base-sepolia")
+
         assert url(chains["ethereum"], "alchemy") ==
                  "https://eth-mainnet.g.alchemy.com/v2/#{@key}"
       end
@@ -376,6 +377,7 @@ defmodule Lasso.Config.ProviderLineTest do
 
         assert url(chains["my-base"], "alchemy") ==
                  "https://base-mainnet.g.alchemy.com/v2/#{@key}"
+
         assert chains["my-base"].block_time_ms == 200
         refute Map.has_key?(chains, "base")
       end
@@ -395,6 +397,7 @@ defmodule Lasso.Config.ProviderLineTest do
 
       assert Enum.map(chains["base"].providers, & &1.id) == ["my_node"]
       assert chains["base"].chain_id == 31337
+
       assert url(chains["base-sepolia"], "alchemy") ==
                "https://base-sepolia.g.alchemy.com/v2/#{@key}"
 
@@ -458,6 +461,7 @@ defmodule Lasso.Config.ProviderLineTest do
 
       for {name, shipped} <- shipped_chains() do
         assert chains[name].chain_id == shipped["chain_id"], name
+
         assert url(chains[name], "alchemy") == ProviderTable.provider(row, name, @key)["url"],
                name
       end
