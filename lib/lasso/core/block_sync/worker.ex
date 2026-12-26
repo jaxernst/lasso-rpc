@@ -19,8 +19,11 @@ defmodule Lasso.BlockSync.Worker do
 
   ## WS-Aware Polling
 
-  When WS head evidence is fresh, HTTP polling uses each reference's backup
-  interval. Normal polling resumes when evidence expires or WS degrades.
+  When WS head evidence is fresh and the instance's HTTP circuit is closed, HTTP
+  polling uses each reference's backup interval. Normal polling resumes when
+  evidence expires, WS degrades or the HTTP circuit leaves closed: with a
+  healthy provider beside it, a half-open HTTP circuit takes no client reads,
+  so only a head check can close it.
   """
 
   use GenServer
@@ -31,6 +34,7 @@ defmodule Lasso.BlockSync.Worker do
   alias Lasso.BlockSync.Strategies.{HttpStrategy, WsStrategy}
   alias Lasso.Cluster.Topology
   alias Lasso.Config.{ConfigStore, MonitoringDefaults, ObservationConfig}
+  alias Lasso.Core.Support.CircuitBreaker.Snapshot, as: BreakerSnapshot
   alias Lasso.Core.Streaming.InstanceEventBus
   alias Lasso.Events.HeadObserved
   alias Lasso.Observations.HeadObservation
@@ -1047,17 +1051,28 @@ defmodule Lasso.BlockSync.Worker do
           ObservationPolicy.current_interval(
             policies,
             state.config.subscribe_new_heads,
-            ws_healthy?: state.http_reduced and ws != nil and ws.status == :active,
+            ws_healthy?:
+              state.http_reduced and ws != nil and ws.status == :active and
+                http_closed?(state.instance_id),
             ws_age_ms: age
           )
 
         nil ->
-          if state.http_reduced,
+          if state.http_reduced and http_closed?(state.instance_id),
             do: state.config.ws_active_poll_interval_ms,
             else: state.config.poll_interval_ms
       end
 
     set_http_interval(state, interval)
+  end
+
+  # A live newHeads feed vouches for heads, not for HTTP. While the HTTP circuit is open or
+  # half-open, only a head check can close it, so checks keep their normal interval.
+  defp http_closed?(instance_id) do
+    case BreakerSnapshot.lookup({instance_id, :http}) do
+      {:ok, %BreakerSnapshot{state: state}} -> state == :closed
+      :missing -> true
+    end
   end
 
   defp schedule_policy_refresh(%{policy_timer_ref: ref} = state) when not is_nil(ref) do
