@@ -852,12 +852,14 @@ shows that any waiting filter's bloom admits the block, unless the node already 
 under the header's hash, which is then used and credited to the route that named the hash.
 Once the answer's rows name the block at a height whose header is still out, its receipts are
 read by that hash beside the header, so a slow provider's two reads take one round instead of
-two. They count only when the proven header carries the same hash and its bloom admits a waiting
-filter; otherwise they are stopped unused. A failed early read fails the block once that header
-arrives, so a source whose receipts fail is not asked twice. For each numbered block the answer
-has no row in, the answering upstream's own header, which a match on another operator's evidence
-must name, is read as the answer arrives rather than after the evidence, when another instance
-can supply that evidence; it is spent when the evidence then settles nothing to compare.
+two. They count when the proven header carries the same hash, even where its bloom rules out
+every waiting filter, since the rows need them; otherwise they are stopped unused. A failed early read fails the block once that header
+arrives, so a source whose receipts fail is not asked twice, except a null: a node a little
+behind may not hold the receipts yet, so they are read once more by the proven hash. For each
+numbered block the answer has no row in, the answering upstream's own header, which a match on
+another operator's evidence must name, is read as the answer arrives rather than after the
+evidence, when the block's first evidence route is another operator's; it is spent when that
+evidence fails, is late or settles nothing to compare.
 Evidence is credited to the route that supplied it when it arrives. A node runs at most 32
 fetches. Verified headers and blocks are cached by hash, shared by the chain's profiles, and
 evicted oldest first past 64 MB for the node. A header is kept only when nothing is cached

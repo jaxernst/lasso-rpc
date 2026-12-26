@@ -9,6 +9,8 @@ defmodule Lasso.RPC.LogEvidence do
   When the request sends its first logs attempt, each covered block not cached gets one fetch,
   joined by other requests while younger than `wait_ms/0`. It reads the header, then the receipts
   when a waiting filter's bloom admits the block, unless the node holds the block under that hash.
+  Once an answer's rows name the block, its receipts by that hash start beside the header and
+  count only when the proven header carries the same hash.
   Reads are system reads outside the send budget, on routes a system selection returns from the
   profile's routes for all three evidence methods, in the request's admitted scope and under its
   exclusions, over HTTP unless the request pins a transport, or, for a request pinned to a
@@ -173,17 +175,20 @@ defmodule Lasso.RPC.LogEvidence do
 
           own = read_own(plan, rows, walk.channel, until_us)
 
-          plan = await(Map.put(plan, :own, own), until_us)
-          verdict = LogEvidence.judge(plan.selectors, plan.results, plan.filter, rows)
-          {verdict, plan} = prove_rows(verdict, plan, rows, until_us)
-          {verdict, plan} = settle(verdict, %{plan | backed: false}, rows, walk.channel, until_us)
-
-          for {_selector, {_id, {_pid, ref}}} <- own do
-            Process.demonitor(ref, [:flush])
-            Process.delete({:own_header, ref})
+          try do
+            plan = await(Map.put(plan, :own, own), until_us)
+            verdict = LogEvidence.judge(plan.selectors, plan.results, plan.filter, rows)
+            {verdict, plan} = prove_rows(verdict, plan, rows, until_us)
+            plan = %{plan | backed: false}
+            {verdict, plan} = settle(verdict, plan, rows, walk.channel, until_us)
+            {verdict, Map.delete(plan, :own)}
+          after
+            for {_selector, {_id, {pid, ref}}} <- own do
+              Process.demonitor(ref, [:flush])
+              Process.exit(pid, :kill)
+              Process.delete({:own_header, ref})
+            end
           end
-
-          {verdict, Map.delete(plan, :own)}
 
         _unreadable ->
           {{:unverified, :unreadable_answer}, %{plan | backed: false}}
@@ -585,30 +590,35 @@ defmodule Lasso.RPC.LogEvidence do
   # with the answer, since only comparing it needs the evidence: a match on that evidence then
   # waits on one round, not two.
   defp read_own(plan, rows, channel, until_us) do
-    if usable_own?(plan, channel, until_us) do
-      head = head(elem(plan.scope, 0))
+    head = head(elem(plan.scope, 0))
 
-      for {selector, _hash} <- LogEvidence.unnamed(plan.selectors, %{}, rows),
-          spares(selector, head) == 1,
-          read = read(plan, channel, selector, until_us),
-          into: %{},
-          do: {selector, {channel.instance_id, read}}
-    else
-      %{}
-    end
+    for {selector, _hash} <- LogEvidence.unnamed(plan.selectors, %{}, rows),
+        spares(selector, head) == 1,
+        usable_own?(plan, selector, channel, until_us),
+        read = read(plan, channel, selector, until_us),
+        into: %{},
+        do: {selector, {channel.instance_id, read}}
   end
 
-  # Without another instance to read evidence from, the answer is never matched, so its own
-  # header would be read for nothing.
-  defp usable_own?(%{candidates: {first, rest}} = plan, channel, until_us) do
-    [selector | _] = plan.selectors
-
+  # Only evidence from another operator is compared with the answering upstream's own header, so
+  # it is read only when the block's evidence came from another operator or, still out, will come
+  # first from another operator's route.
+  defp usable_own?(plan, selector, channel, until_us) do
     names_blocks?(plan, channel) and
       not LogEvidence.failed_since?(failed_at({plan.scope, channel.instance_id}), now_us()) and
-      Enum.any?(
-        routes(first, rest, plan.scope, selector, until_us),
-        &(&1.instance_id != channel.instance_id)
-      )
+      case Map.fetch(plan.sources, selector) do
+        {:ok, source} -> not own?(source, channel)
+        :error -> other_first?(plan, selector, channel, until_us)
+      end
+  end
+
+  defp other_first?(%{candidates: {first, rest}} = plan, selector, channel, until_us) do
+    case plan.scope
+         |> in_order(routes(first, rest, plan.scope, selector, until_us), channel)
+         |> Enum.find(&(&1.instance_id != channel.instance_id)) do
+      nil -> false
+      route -> independent?(SiblingLast.operator(route), [SiblingLast.operator(channel)])
+    end
   end
 
   # The block the rows name at each height still unsettled has its receipts read from now on.
@@ -845,9 +855,13 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   # Receipts that failed to read before the header asked for them fail the block once a header
-  # with their hash does.
+  # with their hash does, except a null: a node a little behind may lack the block's receipts at
+  # first, so they are read once more by the proven hash.
   defp read_done(%{receipts: false} = fetch, :early, {:error, reason}),
     do: {:continue, %{fetch | early: {:failed, reason}}}
+
+  defp read_done(fetch, :early, {:error, :evidence_unavailable}),
+    do: {:continue, start_read(%{fetch | early: nil}, :receipts, {:hash, fetch.named})}
 
   defp read_done(fetch, :early, evidence), do: read_done(fetch, :receipts, evidence)
 
@@ -859,34 +873,36 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   # Receipts are read by the verified header's hash, so an upstream that has moved to another
-  # block at that height lacks them instead of answering with the other block's.
+  # block at that height lacks them instead of answering with the other block's. Receipts the
+  # answer's rows asked for by that hash are used even where the bloom rules the filter out, since
+  # those rows need them.
   defp maybe_receipts(fetch, subscribers, header) do
     cond do
-      not Enum.any?(subscribers, fn {_alias, f} -> admits?(header, f) end) ->
-        fetch
-
       fetch.receipts ->
         fetch
+
+      fetch.named == header.hash and is_pid(fetch.early) ->
+        send(fetch.early, {:header, elem(fetch.header, 1)})
+        %{fetch | receipts: true}
+
+      not Enum.any?(subscribers, fn {_alias, f} -> admits?(header, f) end) ->
+        stop_early(fetch)
 
       fetch.named != header.hash ->
         fetch = stop_early(fetch)
         start_read(%{fetch | receipts: true}, :receipts, {:hash, header.hash})
 
-      is_pid(fetch.early) ->
-        send(fetch.early, {:header, elem(fetch.header, 1)})
-        %{fetch | receipts: true}
-
-      match?({:failed, _reason}, fetch.early) ->
-        %{fetch | receipts: fetch.early}
+      fetch.early in [nil, {:failed, :evidence_unavailable}] ->
+        start_read(%{fetch | receipts: true, early: nil}, :receipts, {:hash, header.hash})
 
       true ->
-        start_read(%{fetch | receipts: true}, :receipts, {:hash, header.hash})
+        %{fetch | receipts: fetch.early}
     end
   end
 
   # Receipts read for another block than the proven header's are never used.
   defp stop_early(%{early: pid, reads: reads} = fetch) when is_pid(pid) do
-    send(pid, :stop)
+    Process.exit(pid, :kill)
 
     case Enum.find(reads, fn {_ref, read} -> read == {:early, pid} end) do
       {ref, _read} ->
@@ -919,8 +935,7 @@ defmodule Lasso.RPC.LogEvidence do
     %{fetch | reads: Map.put(fetch.reads, ref, {:early, pid}), early: pid}
   end
 
-  # Read receipts wait for the proven header and are checked against it. A fetch that ends
-  # without wanting them tells the read to stop, so it releases its own lease.
+  # Read receipts wait for the proven header and are checked against it.
   defp early_receipts(route, chain_id, selector, timeout_ms) do
     {result, response} = read(route, chain_id, :receipts, selector, timeout_ms)
     if response, do: Success.release_capacity(response, :log_evidence)
@@ -929,7 +944,6 @@ defmodule Lasso.RPC.LogEvidence do
       {:ok, _receipts} ->
         receive do
           {:header, json} -> prove(result, :receipts, {nil, json})
-          :stop -> {:error, :evidence_unused}
         after
           timeout_ms -> {:error, :evidence_late}
         end
@@ -975,9 +989,9 @@ defmodule Lasso.RPC.LogEvidence do
   defp prove(result, _kind, _header), do: result
 
   defp stop_reads(%{reads: reads}) do
-    for {ref, {kind, pid}} <- reads do
+    for {ref, {_kind, pid}} <- reads do
       Process.demonitor(ref, [:flush])
-      if kind == :early, do: send(pid, :stop), else: Process.exit(pid, :kill)
+      Process.exit(pid, :kill)
     end
 
     :ok

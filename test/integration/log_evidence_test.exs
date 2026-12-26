@@ -39,6 +39,9 @@ defmodule Lasso.Integration.LogEvidenceTest do
       if method in ~w(eth_getLogs eth_getBlockByNumber eth_getBlockByHash eth_getBlockReceipts),
         do: send(opts[:observer], {:upstream, opts[:name], method})
 
+      if method == "eth_getBlockReceipts",
+        do: send(opts[:observer], {:receipts_read, opts[:name], request["params"]})
+
       case method do
         "eth_chainId" -> reply(conn, request, "0x" <> Integer.to_string(opts[:chain], 16))
         "eth_getLogs" -> reply(conn, request, logs_for(opts[:logs], request["params"]))
@@ -61,6 +64,17 @@ defmodule Lasso.Integration.LogEvidenceTest do
     defp evidence(conn, request, {:slow, ms, block}, part) do
       Process.sleep(ms)
       evidence(conn, request, block, part)
+    end
+
+    defp evidence(conn, request, {:lag, ms, _at, block}, :header) do
+      Process.sleep(ms)
+      evidence(conn, request, block, :header)
+    end
+
+    defp evidence(conn, request, {:lag, _ms, at, block}, :receipts) do
+      if System.monotonic_time(:millisecond) < at,
+        do: reply(conn, request, nil),
+        else: evidence(conn, request, block, :receipts)
     end
 
     defp evidence(conn, request, {:slow_at, ref, ms, block}, part) do
@@ -305,12 +319,11 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert_verdict({:contradicted, :extra}, :independent)
     assert_verdict({:unverified, :own_evidence}, :same_source)
 
-    # b's empty answer starts b's own header, unused once b's own evidence settles it.
     assert_calls(
       %{
         {"a", "eth_getLogs"} => 1,
         {"b", "eth_getLogs"} => 1,
-        {"b", "eth_getBlockByNumber"} => 3,
+        {"b", "eth_getBlockByNumber"} => 2,
         {"b", "eth_getBlockReceipts"} => 1,
         {"a", "eth_getBlockByNumber"} => 1
       },
@@ -328,12 +341,11 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert_verdict({:contradicted, :extra}, :independent)
     assert_verdict({:unverified, :own_evidence}, :same_source)
 
-    # b's empty answer starts b's own header, unused once b's own evidence settles it.
     assert_calls(
       %{
         {"a", "eth_getLogs"} => 1,
         {"b", "eth_getLogs"} => 1,
-        {"b", "eth_getBlockByNumber"} => 3,
+        {"b", "eth_getBlockByNumber"} => 1,
         {"b", "eth_getBlockReceipts"} => 1,
         {"a", "eth_getBlockByNumber"} => 1
       },
@@ -1946,6 +1958,27 @@ defmodule Lasso.Integration.LogEvidenceTest do
            }
   end
 
+  test "receipts a node lacks at first, beside a slow header, are read once more by its hash", %{
+    chain: chain
+  } do
+    at = System.monotonic_time(:millisecond) + 150
+
+    add_upstreams(chain, [
+      {"a", expected(), :server_error},
+      {"b", expected(), {:lag, 300, at, block()}}
+    ])
+
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == expected()
+    assert_verdict(:matched, :independent)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getBlockReceipts"} => 2
+           }
+  end
+
   test "an empty answer starts its provider's own header beside a slow header, so both fit the wait",
        %{chain: chain} do
     slow = {:slow, 300, block()}
@@ -2331,12 +2364,11 @@ defmodule Lasso.Integration.LogEvidenceTest do
       assert %{"result" => []} = get_logs(chain, %{"address" => @absent})
     end
 
-    # Both routes failing keeps their order, so every fetch reads both. The first empty answer
-    # also starts a's own header, before a's failures keep it from being asked.
+    # Both routes failing keeps their order, so every fetch reads both.
     assert calls() == %{
              {"a", "eth_getLogs"} => 8,
              {"b", "eth_getBlockByNumber"} => 8,
-             {"a", "eth_getBlockByNumber"} => 9
+             {"a", "eth_getBlockByNumber"} => 8
            }
   end
 
@@ -3566,12 +3598,22 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
   # The calls, where `upstream` may also have read the receipts of the block the answer's rows
   # name: that read starts beside the header and is spent when the header fails or names another
-  # block, unless the header came back first.
+  # block, unless the header came back first. No block's receipts are read twice there.
   defp assert_calls(expected, upstream) do
     key = {upstream, "eth_getBlockReceipts"}
     seen = calls()
     assert (Map.get(seen, key, 0) - Map.get(expected, key, 0)) in [0, 1]
     assert Map.delete(seen, key) == Map.delete(expected, key)
+    read = receipts_reads(upstream, [])
+    assert Enum.uniq(read) == read
+  end
+
+  defp receipts_reads(upstream, acc) do
+    receive do
+      {:receipts_read, ^upstream, params} -> receipts_reads(upstream, [params | acc])
+    after
+      0 -> acc
+    end
   end
 
   defp drain(acc) do
