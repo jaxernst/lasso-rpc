@@ -67,22 +67,32 @@ defmodule Lasso.RPC.LogSplitRead do
   def engaged(_ctx, _capture), do: nil
 
   @doc """
-  Runs the read: `whole` runs today's request, and `requester` one more request of the same
-  caller, a piece or a header read. `caller` is the monitor of the caller, if it has one: when
-  it goes, the read stops. A result the read makes itself carries `ctx` as given, for
+  Runs the read: `whole` runs today's request, ending by the monotonic microsecond it is given,
+  and `requester` one more request of the same caller, a piece or a header read. A whole send
+  that could be followed by pieces ends, with its failover, within its share of the time
+  (`LassoCore.LogSplit.whole_ms/2`), so the pieces keep the rest. `caller` is the monitor of
+  the caller, if it has one: when it goes, the read stops. A result the read makes itself carries `ctx` as given, for
   the caller to finish; a piece's or the whole request's result carries that request's own.
   """
-  @spec run(map(), RequestContext.t(), reference() | nil, (-> term()), requester()) :: term()
+  @spec run(map(), RequestContext.t(), reference() | nil, (integer() -> term()), requester()) ::
+          term()
   def run(read, ctx, caller, whole, requester) do
     read = Map.put(read, :caller, caller)
+    planned = plan_read(read, ctx, [], :none)
 
-    case LogSplit.plan(plan_read(read, ctx, [], :none), providers(read, ctx), settings(read)) do
+    case LogSplit.plan(planned, providers(read, ctx), settings(read)) do
       {:pieces, plan} -> root(read, ctx, plan, requester, {0, 0})
       {:range, size} when is_integer(size) -> {:error, LogRangeLimit.declared_refusal(size), ctx}
       {:busy, retry_at} -> {:error, busy(retry_at), ctx}
-      _whole -> after_whole(read, ctx, whole.(), requester)
+      _whole -> after_whole(read, ctx, whole.(whole_until(read, planned, ctx)), requester)
     end
   end
+
+  # A one-block read is never split, so its whole send keeps all the time.
+  defp whole_until(%{from: block, to: block}, _planned, ctx), do: RequestContext.deadline_us(ctx)
+
+  defp whole_until(read, planned, _ctx),
+    do: (planned.now_ms + LogSplit.whole_ms(planned, settings(read))) * 1_000
 
   @doc """
   The requester that sends a request of this caller within the same deadline. It is called from

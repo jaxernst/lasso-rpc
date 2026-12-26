@@ -50,6 +50,8 @@ defmodule LassoCore.LogSplit do
   providers that take the span cover every piece.
   """
 
+  alias LassoCore.Budget
+
   @type provider :: %{
           id: term(),
           operator: term() | nil,
@@ -158,6 +160,24 @@ defmodule LassoCore.LogSplit do
   """
   @spec depth(pos_integer()) :: pos_integer()
   def depth(block_time_ms), do: max(@min_depth, div(@unsettled_ms, block_time_ms))
+
+  @doc """
+  Whether a split read with `rounds` rounds of pieces still to run fits in the time `left`: each
+  round, and the closing header read after them, gets the floor.
+  """
+  @spec fits?(integer(), non_neg_integer(), pos_integer()) :: boolean()
+  def fits?(left, rounds, floor), do: (rounds + 1) * floor <= left
+
+  @doc """
+  The time an attempt of a split read gets, with `rounds` rounds still to run counting its own:
+  the first try's share of the time `left`, but no more than leaves each later round the floor,
+  and never under the floor. A hanging provider so costs one attempt, not the read.
+  """
+  @spec share(integer(), pos_integer(), pos_integer()) :: integer()
+  def share(left, rounds, floor) do
+    first_try = div(left * Budget.first_try_percent(), 100)
+    max(min(first_try, left - (rounds - 1) * floor), floor)
+  end
 
   @doc "The time the whole send gets: its share of the time left, at least the floor."
   @spec whole_ms(read(), settings()) :: non_neg_integer()
@@ -281,7 +301,7 @@ defmodule LassoCore.LogSplit do
   # deadline.
   defp timely?(%{now_ms: now_ms, deadline_ms: deadline_ms}, settings, count) do
     %{floor_ms: floor_ms, window: window} = settings
-    (div(count + window - 1, window) + 1) * floor_ms <= deadline_ms - now_ms
+    fits?(deadline_ms - now_ms, div(count + window - 1, window), floor_ms)
   end
 
   defp covered?(ready, span, count) do

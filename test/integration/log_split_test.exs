@@ -813,11 +813,13 @@ defmodule Lasso.Integration.LogSplitTest do
 
   test "a piece started late in a read gets its share of the time left, not less",
        %{chain: chain} do
-    slow_whole = fn from, to -> if to - from + 1 == 30_000, do: 2_500, else: 0 end
+    # The whole send is refused after 1.5 s; each piece then takes 0.8 s, more than a piece would
+    # have if its time were counted from the caller's start.
+    slow = fn from, to -> if to - from + 1 == 30_000, do: 1_500, else: 800 end
     whole_refused = fn from, to -> if to - from + 1 == 30_000, do: :size, else: false end
 
     start(chain, "split", [
-      {"a", 100_000, rows: sparse(), declare: false, delay: slow_whole, fail: whole_refused},
+      {"a", 100_000, rows: sparse(), declare: false, delay: slow, fail: whole_refused},
       {"b", 10_000, rows: sparse(), declare: false}
     ])
 
@@ -825,7 +827,43 @@ defmodule Lasso.Integration.LogSplitTest do
 
     assert %{"result" => rows} = response
     assert length(rows) == 30
-    assert elapsed_us > 2_500_000
+    assert elapsed_us > 1_500_000
+  end
+
+  # The whole send and its failover end at 60 % of the read's 5 s, 3 s, and its first try gets
+  # 60 % of that. Provider a would answer the whole range, correctly, at 3.5 s; long before, the
+  # read has dropped that send and read the range as pieces from b, and the client gets that one
+  # answer.
+  test "a healthy whole answer after the whole send's share of the time is dropped for the pieces'",
+       %{chain: chain} do
+    watch_totals(chain)
+    slow_whole = fn from, to -> if to - from + 1 == 30_000, do: 3_500, else: 0 end
+
+    start(chain, "split", [
+      {"a", 100_000, rows: sparse(), declare: false, delay: slow_whole},
+      {"b", 10_000, rows: sparse(), declare: false}
+    ])
+
+    {elapsed_us, response} = :timer.tc(fn -> get_logs(chain, 15_001, 45_000) end)
+
+    assert %{"result" => rows} = response
+    assert Enum.map(rows, & &1["blockNumber"]) == Enum.map(16_000..45_000//1_000, &Upstream.hex/1)
+    assert elapsed_us < 3_000_000
+    assert_received {:log_split, _totals, %{outcome: :served}}
+    pieces = for {"b", "eth_getLogs", _params} <- calls(), do: :piece
+    assert pieces != []
+  end
+
+  # Provider a answers no log read inside the read's 5 s. Each attempt gets the first try's share
+  # of the time left, so the pieces a holds time out with time to spare, and b serves them all,
+  # the newest with both of its headers.
+  test "a provider that hangs costs one attempt, not the read", %{chain: chain} do
+    start(chain, "split", [{"a", 1_000, delay: fn _from, _to -> 8_000 end}, {"b", 1_000}])
+
+    response = get_logs(chain, @head - 2_999, @head)
+
+    assert length(response["result"]) == 3_000
+    assert response["lasso_meta"]["log_split"]["pieces"] == ["b", "b", "b"]
   end
 
   test "a chain's piece cap decides which reads split", %{chain: chain} do

@@ -345,4 +345,19 @@ defmodule LassoCore.LogSplitTest do
     refute LogSplit.stronger?(:size, :final)
     refute LogSplit.stronger?(:rate, :size)
   end
+
+  test "an attempt gets 60 % of the time left, no more than leaves each later round the floor, and never under it" do
+    assert LogSplit.share(5_000, 1, 250) == 3_000
+    assert LogSplit.share(5_000, 4, 250) == 3_000
+    assert LogSplit.share(2_000, 4, 250) == 1_200
+    assert LogSplit.share(1_500, 4, 250) == 750
+    assert LogSplit.share(1_000, 4, 250) == 250
+    assert LogSplit.share(100, 1, 250) == 250
+  end
+
+  test "a read fits when each round left and the closing header read get the floor" do
+    assert LogSplit.fits?(1_000, 3, 250)
+    refute LogSplit.fits?(999, 3, 250)
+    assert LogSplit.fits?(250, 0, 250)
+  end
 end

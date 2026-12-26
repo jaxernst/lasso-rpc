@@ -206,7 +206,11 @@ defmodule Lasso.RPC.RequestPipeline do
       # The client's request is finished once, with the read's result: a whole send the read
       # went on from is never recorded as a request of its own.
       read ->
-        whole = fn -> walk_request(ctx, execution_scope, caller_guard) end
+        whole = fn until_us ->
+          ctx
+          |> RequestContext.cap_deadline(until_us)
+          |> walk_request(execution_scope, caller_guard)
+        end
 
         read
         |> LogSplitRead.run(

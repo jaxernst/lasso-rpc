@@ -294,6 +294,17 @@ defmodule Lasso.RPC.RequestContext do
   def deadline_us(%__MODULE__{started_at_us: started_at_us, request: request}),
     do: started_at_us + request.budget.deadline_us
 
+  @doc "Ends the request's time no later than `deadline_us`, a monotonic microsecond."
+  @spec cap_deadline(t(), integer()) :: t()
+  def cap_deadline(
+        %__MODULE__{started_at_us: started_at_us, request: request} = ctx,
+        deadline_us
+      ),
+      do: %{
+        ctx
+        | request: %{request | budget: cap_budget(request.budget, started_at_us, deadline_us)}
+      }
+
   @doc """
   Whole monotonic milliseconds since the millisecond the request's budget started in, the
   count `LassoCore.Request` keeps its retry time in.

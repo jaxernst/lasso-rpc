@@ -77,6 +77,8 @@ defmodule LassoCore.Engine.Split do
   was served in this read.
   """
 
+  alias LassoCore.LogSplit
+
   @strength [:none, :not_compared, :compared, :other_disproven, :settled, :proven]
 
   @spec new(map()) :: map()
@@ -536,17 +538,16 @@ defmodule LassoCore.Engine.Split do
     to
   end
 
-  # The time an attempt gets: what is left, shared by the rounds still to run, never under the
-  # floor.
+  # The time rule is `LassoCore.LogSplit`'s, the same the read was planned with.
   defp until(%{plan: plan} = state, now_us, extra_rounds) do
     rounds = max(rounds_left(state) + extra_rounds, 1)
     left = Map.fetch!(plan, :deadline_us) - now_us
-    now_us + max(div(left, rounds), Map.get(plan, :floor_us, 0))
+    now_us + LogSplit.share(left, rounds, Map.get(plan, :floor_us, 1))
   end
 
   defp admitted?(%{plan: plan} = state, now_us, rounds) do
     left = Map.fetch!(plan, :deadline_us) - now_us
-    (rounds_left(state) + rounds) * Map.get(plan, :floor_us, 0) <= left
+    LogSplit.fits?(left, rounds_left(state) + rounds - 1, Map.get(plan, :floor_us, 1))
   end
 
   defp room?(%{sends: sends, spent: spent, queue: queue}, needed),
