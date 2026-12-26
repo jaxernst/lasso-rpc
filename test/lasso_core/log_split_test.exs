@@ -260,6 +260,26 @@ defmodule LassoCore.LogSplitTest do
       assert from <= 5_000 - 1_000 + 1
     end
 
+    test "on a 200 ms chain a provider narrower than the newest minute gets no piece of a read ending at the head" do
+      providers = [provider("a", 98), provider("b", 10_000)]
+      settings = %{@settings | max_pieces: 64}
+      after_whole = [failed: ["b"], whole: :failed, block_time_ms: 200]
+      assert 300 == LogSplit.depth(200)
+
+      assert {:pieces, %{span: 98, pieces: pieces}} =
+               plan(read(1, 5_000, after_whole), providers, settings)
+
+      assert length(pieces) == 52
+
+      assert {:range, 98} ==
+               plan(read(1, 5_000, [head: 5_000] ++ after_whole), providers, settings)
+
+      newest = read(1, 20_000, head: 20_000, block_time_ms: 200)
+      assert {:pieces, plan} = plan(newest, providers, settings)
+      assert plan.span == 10_000
+      assert plan.pieces == [{1, 10_000}, {10_001, 20_000}]
+    end
+
     test "a tail wider than every ready span is refused, naming that span" do
       providers = [provider("a", 2_001), provider("b", 101)]
       assert {:range, 2_001} == plan(read(1, 5_000, head: 5_000, block_time_ms: 20), providers)
