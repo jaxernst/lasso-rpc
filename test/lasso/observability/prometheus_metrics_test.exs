@@ -486,11 +486,8 @@ defmodule Lasso.Observability.PrometheusMetricsTest do
         {StreamCoordinator, {"public", 42_424, {:newHeads}, [primary_provider_id: "drpc"]}}
       )
 
-    tokens =
-      for _ <- 1..Ingress.stats().owner_messages do
-        {:ok, token} = Ingress.reserve(:lasso_stream_ingress, registry, 256)
-        token
-      end
+    full = Ingress.stats().owner_bytes
+    {:ok, token} = Ingress.reserve(:lasso_stream_ingress, registry, full)
 
     try do
       GenServer.cast(
@@ -500,9 +497,9 @@ defmodule Lasso.Observability.PrometheusMetricsTest do
       )
 
       :sys.get_state(pid)
-      assert output() =~ ~s(reason="owner_messages")
+      assert output() =~ ~s(reason="owner_bytes")
     after
-      Enum.each(tokens, &Ingress.release/1)
+      Ingress.release(token)
     end
 
     missing =
@@ -522,7 +519,7 @@ defmodule Lasso.Observability.PrometheusMetricsTest do
     :sys.get_state(missing)
     assert output() =~ ~s(reason="recipient_down")
 
-    for reason <- [:owner_bytes, :node_capacity, :contention, :mailbox_limit] do
+    for reason <- [:node_capacity, :mailbox_limit] do
       :telemetry.execute([:lasso, :stream, :continuity_resource_exhausted], %{count: 1}, %{
         profile: "public",
         chain_id: 1,

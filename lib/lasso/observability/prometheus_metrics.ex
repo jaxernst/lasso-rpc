@@ -39,7 +39,7 @@ defmodule Lasso.Observability.PrometheusMetrics do
     stream_bytes delivery_bytes delivery_messages
     node_limit stream_limit client_limit client_message_limit budget_unavailable
     event_buffer_overflow event_too_large invalid_header invalid_log stale_provider
-    message_limit mailbox_limit owner_messages owner_bytes node_capacity contention recipient_down
+    message_limit mailbox_limit owner_bytes node_capacity recipient_down
     released active recovered
     critical warning available unavailable not_found
     no_candidates providers_exhausted candidate_budget_exhausted dispatch_budget_exhausted
@@ -71,8 +71,8 @@ defmodule Lasso.Observability.PrometheusMetrics do
     {"lasso_stream_budget_bytes", :gauge, "Reserved continuity bytes by kind"},
     {"lasso_stream_budget_messages", :gauge, "Queued downstream delivery messages"},
     {"lasso_stream_budget_owners", :gauge, "Processes retaining continuity bytes"},
-    {"lasso_stream_ingress_bytes", :gauge, "Internal ingress reserved bytes"},
-    {"lasso_stream_ingress_messages", :gauge, "Internal ingress admitted messages"},
+    {"lasso_stream_ingress_bytes", :gauge, "Internal ingress bytes held at the last audit"},
+    {"lasso_stream_ingress_messages", :gauge, "Internal ingress messages held at the last audit"},
     {"lasso_stream_ingress_rejections_total", :counter_value,
      "Cumulative ingress admission rejections"},
     {"lasso_stream_memory_bytes", :gauge, "Combined stream reservations and configured limit"},
