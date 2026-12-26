@@ -315,7 +315,10 @@ defmodule LassoCore.Engine.SplitTest do
            ]
 
     {_state, commands} =
-      run(plan, newest_refused ++ [{:piece, 3, failed("a", :size)}, {:piece, 4, failed("a", :size)}])
+      run(
+        plan,
+        newest_refused ++ [{:piece, 3, failed("a", :size)}, {:piece, 4, failed("a", :size)}]
+      )
 
     assert [{:finish, {:error, {:size, 9}, _totals}}] = List.last(commands)
 

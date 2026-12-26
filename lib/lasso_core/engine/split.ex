@@ -516,7 +516,11 @@ defmodule LassoCore.Engine.Split do
 
   defp launch(%{queue: []} = state, _now_us, commands), do: {state, commands}
 
-  defp launch(%{queue: queue, in_flight: in_flight, plan: plan, pieces: pieces} = state, now_us, commands) do
+  defp launch(
+         %{queue: queue, in_flight: in_flight, plan: plan, pieces: pieces} = state,
+         now_us,
+         commands
+       ) do
     [index | rest] = newest_first(state, queue)
     state = %{state | queue: [index | rest]}
     piece = Map.get(pieces, index)
