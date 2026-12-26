@@ -251,6 +251,35 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     assert_released(context)
   end
 
+  test "wide proofs holding every evidence and header slot leave one-block checks their evidence",
+       %{chain: chain} do
+    hang = &(&1 |> Map.put(:evidence_ms, 3_000) |> Map.put(:by_number, {:slow, 3_000}))
+    hangs = for _ <- 1..4, do: new_chain()
+    for c <- hangs, do: split_cell(c, hang)
+    narrow = [chain | for(_ <- 1..23, do: new_chain())]
+    block = block()
+
+    slow = Map.put(fixture(block), :evidence_ms, 200)
+    for c <- narrow, do: add_upstreams(c, [{"a", block["logs"], slow}, {"b", [], slow}])
+
+    ask = fn c, filter ->
+      {:ok, response} = request(c, filter, 10_000, "/rpc/priority/#{c}?include_meta=body")
+      Jason.decode!(response.body)
+    end
+
+    hung = for c <- hangs, do: Task.async(fn -> ask.(c, block_filter()) end)
+    Process.sleep(100)
+    one = %{"fromBlock" => hex(block_number()), "toBlock" => hex(block_number())}
+    replies = Task.await_many(for(c <- narrow, do: Task.async(fn -> ask.(c, one) end)), 10_000)
+
+    assert Enum.all?(
+             replies,
+             &match?(%{"lasso_meta" => %{"log_check" => %{"completeness" => "verified"}}}, &1)
+           )
+
+    Task.await_many(hung, 10_000)
+  end
+
   # Sides whose rows name different blocks are told apart by one third instance's headers by
   # number; it is agreement, not proof.
   describe "sides on different blocks" do

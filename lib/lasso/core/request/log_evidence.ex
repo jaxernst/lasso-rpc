@@ -1954,33 +1954,28 @@ defmodule Lasso.RPC.LogEvidence do
   defp budgeted?(_config), do: false
 
   # Wide answers' proofs hold at most `@max_proof_fetches` of the node's fetch slots for evidence,
-  # which carries receipts, and at most `@max_proof_headers` for header reads outside it, which
-  # are small, so the checks of one- and two-block answers always have the rest. Without a free
-  # slot a proof's read waits for one until the proof's deadline.
+  # which carries receipts, so the checks of one- and two-block answers always have the rest.
+  # Their header reads outside it are small and count only against `@max_proof_headers` of their
+  # own. Without a free slot a proof's read waits for one until the proof's deadline.
   defp claim_fetch(:client), do: claim(:fetches, @max_fetches)
 
   defp claim_fetch({kind, until_us} = slots) do
-    key = proof_key(kind)
-
     cond do
-      claim(key, proof_limit(kind)) and claim_or_release(key) -> true
+      claim_slot(kind) -> true
       now_us() + @proof_poll_ms * 1_000 >= until_us -> false
       true -> Process.sleep(@proof_poll_ms) && claim_fetch(slots)
     end
   end
 
-  defp claim_or_release(key) do
-    claim(:fetches, @max_fetches) or (release(key) && false)
+  defp claim_slot(:proof) do
+    claim(:proof_fetches, @max_proof_fetches) and
+      (claim(:fetches, @max_fetches) or (release(:proof_fetches) && false))
   end
+
+  defp claim_slot(:proof_header), do: claim(:proof_headers, @max_proof_headers)
 
   defp header_slots({:proof, until_us}), do: {:proof_header, until_us}
   defp header_slots(slots), do: slots
-
-  defp proof_key(:proof), do: :proof_fetches
-  defp proof_key(:proof_header), do: :proof_headers
-
-  defp proof_limit(:proof), do: @max_proof_fetches
-  defp proof_limit(:proof_header), do: @max_proof_headers
 
   defp claim(key, limit) do
     if :ets.update_counter(@table, key, {2, 1}, {key, 0}) > limit,
@@ -1991,7 +1986,8 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   defp release_fetch(:client), do: release(:fetches)
-  defp release_fetch({kind, _until_us}), do: release(proof_key(kind)) && release(:fetches)
+  defp release_fetch({:proof, _until_us}), do: release(:proof_fetches) && release(:fetches)
+  defp release_fetch({:proof_header, _until_us}), do: release(:proof_headers)
 
   defp release(key) do
     :ets.update_counter(@table, key, {2, -1, 0, 0}, {key, 0})
