@@ -32,7 +32,7 @@ defmodule Lasso.Core.Support.LogRangeLimit do
     "range too large",
     "range is too large",
     "ranges over",
-    "max allowed range",
+    "getlogs request exceeded max allowed range",
     "eth_getlogs requests with up to",
     "query exceeds block range limit",
     "query block range exceeds server limit",
@@ -96,8 +96,7 @@ defmodule Lasso.Core.Support.LogRangeLimit do
          )}
 
       local? or wording ->
-        hint = suggested_range(wording, params)
-        cap = cap(hint, max_block_range(wording))
+        {cap, hint} = cap_and_hint(suggested_range(wording, params), max_block_range(wording))
         kind = if local? or result_wording?(wording), do: :results, else: :span
         data = if local?, do: %{limit_fired: :response_volume}, else: %{}
 
@@ -171,12 +170,13 @@ defmodule Lasso.Core.Support.LogRangeLimit do
 
   defp hint_suffix(nil), do: ""
 
+  # A cap of 0, a plan of one block, names no range a splitter can step by, so it is unknown.
   # A cap counts only when it is narrower than the request, measured as `toBlock - fromBlock`
   # like `max_block_range`, so a client that follows it never sends the same range again.
   defp narrower_cap(cap, [%{"fromBlock" => from, "toBlock" => to}]) when is_integer(cap) do
     with {:ok, from} <- numeric_block(from),
          {:ok, to} <- numeric_block(to),
-         true <- cap < to - from do
+         true <- cap > 0 and cap < to - from do
       cap
     else
       _ -> nil
@@ -185,20 +185,26 @@ defmodule Lasso.Core.Support.LogRangeLimit do
 
   defp narrower_cap(_cap, _params), do: nil
 
-  # A refusal that both states a cap and suggests a range gives the narrower of the two. A
-  # suggested range alone counts as a cap only in its decimal form; a hex suggestion sizes one
-  # answer's logs, not the upstream's span limit.
-  defp cap({from, to, _kind}, stated) when is_integer(stated), do: min(stated, to - from)
-  defp cap({from, to, :decimal}, nil), do: to - from
-  defp cap(_hint, stated), do: stated
+  # Beside a stated cap, a suggested range in either form caps the span when it is the narrower,
+  # and is dropped when it is wider, so the message never suggests a range its cap refuses.
+  # Without a stated cap, only a decimal suggestion is a cap; a hex one only adds the suffix.
+  defp cap_and_hint({from, to, _kind}, stated) when is_integer(stated) and stated < to - from,
+    do: {stated, nil}
+
+  defp cap_and_hint({from, to, _kind} = hint, stated) when is_integer(stated),
+    do: {to - from, hint}
+
+  defp cap_and_hint({from, to, :decimal} = hint, nil), do: {to - from, hint}
+  defp cap_and_hint(hint, stated), do: {stated, hint}
 
   # A request names one block when its numeric endpoints are equal, when both endpoints are
-  # the same block tag, or when it selects an EIP-234 blockHash. A missing endpoint is "latest".
+  # the same block tag, or when it selects an EIP-234 blockHash. A missing or null endpoint is
+  # "latest".
   defp one_block?([%{"blockHash" => _hash} = filter]),
     do: not Map.has_key?(filter, "fromBlock") and not Map.has_key?(filter, "toBlock")
 
   defp one_block?([filter]) when is_map(filter) do
-    case {Map.get(filter, "fromBlock", "latest"), Map.get(filter, "toBlock", "latest")} do
+    case {Map.get(filter, "fromBlock") || "latest", Map.get(filter, "toBlock") || "latest"} do
       {block, block} when is_binary(block) ->
         block in @block_tags or match?({:ok, _}, numeric_block(block))
 
@@ -234,7 +240,8 @@ defmodule Lasso.Core.Support.LogRangeLimit do
       ~r/\bblock range exceeds server limit\b[^\r\n]*?:\s*([\d,]+)\b/i,
       ~r/\bquery spans\s+[\d,]+\s+blocks(?:\s+\([^()\r\n]*\))?,\s*but only\s+([\d,]+)\s+are allowed for this request\b/i,
       ~r/\bmaximum allowed number of requested blocks is\s+([\d,]+)\b/i,
-      ~r/\bblock range\b[^\r\n]*?\bmaximum allowed is\s+([\d,]+)\s+blocks\b/i
+      ~r/\bblock range\b[^\r\n]*?\bmaximum allowed is\s+([\d,]+)\s+blocks\b/i,
+      ~r/\branges over\s+([\d,]+)\s+blocks\b/i
     ]
 
   # Small-plan wordings that state a width in blocks, counting both ends of the range: a
@@ -242,8 +249,7 @@ defmodule Lasso.Core.Support.LogRangeLimit do
   defp width_patterns,
     do: [
       ~r/\beth_getlogs is limited to\s+(?:an?\s+)?([\d,]+)\s+(?:block\s+)?range\b/i,
-      ~r/\beth_getlogs requests with up to\s+(?:an?\s+)?([\d,]+)\s+block range\b/i,
-      ~r/\branges over\s+([\d,]+)\s+blocks\b/i
+      ~r/\beth_getlogs requests with up to\s+(?:an?\s+)?([\d,]+)\s+block range\b/i
     ]
 
   defp cap_patterns,

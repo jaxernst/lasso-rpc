@@ -162,10 +162,13 @@ defmodule Lasso.Core.Support.LogRangeLimitTest do
              "#{@stated} 9#{@scope} Try with this block range [0x1000000, 0x1000009]", 9},
             {-32_600, String.replace(@alchemy, "0x1000009", "0x1000004"),
              "#{@stated} 4#{@scope} Try with this block range [0x1000000, 0x1000004]", 4},
-            {-32_600, String.replace(@alchemy, "0x1000009", "0x1000013"),
-             "#{@stated} 9#{@scope} Try with this block range [0x1000000, 0x1000013]", 9},
+            {-32_600, String.replace(@alchemy, "0x1000009", "0x1000013"), "#{@stated} 9#{@scope}",
+             9},
+            {-32_600,
+             "Under the Free tier plan, you can make eth_getLogs requests with up to a 1 block range. Upgrade to PAYG for expanded block range.",
+             @unknown, nil},
             {35, "ranges over 100 blocks are not supported on free plan",
-             "#{@stated} 99#{@scope}", 99},
+             "#{@stated} 100#{@scope}", 100},
             {-32_600,
              "eth_getLogs is limited to a 5 range, upgrade from discover plan at quicknode.com to increase the limit",
              "#{@stated} 4#{@scope}", 4},
@@ -205,6 +208,12 @@ defmodule Lasso.Core.Support.LogRangeLimitTest do
       assert LogRangeLimit.translate("eth_getLogs", upstream, params: @params) == :not_range_limit
       refute LogRangeLimit.plan_range_refusal?(upstream)
     end
+
+    test "an argument error that mentions a max allowed range stays an argument error" do
+      upstream = JError.new(-32_602, "invalid params: topics exceed max allowed range")
+
+      assert LogRangeLimit.translate("eth_getLogs", upstream, params: @params) == :not_range_limit
+    end
   end
 
   describe "a one-block read refused for range or size" do
@@ -226,6 +235,7 @@ defmodule Lasso.Core.Support.LogRangeLimitTest do
           {[%{"fromBlock" => "latest"}], :narrow_filter},
           {[%{"toBlock" => "latest"}], :narrow_filter},
           {[%{}], :narrow_filter},
+          {[%{"fromBlock" => nil, "toBlock" => nil}], :narrow_filter},
           {[%{"fromBlock" => "0x1000000"}], :reduce_block_range},
           {[%{"toBlock" => "0x1010000"}], :reduce_block_range}
         ] do
