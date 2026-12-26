@@ -186,6 +186,36 @@ defmodule Lasso.Integration.LogSplitTest do
     refute response["result"]
   end
 
+  test "under verify_logs full every piece is compared with another operator", %{chain: chain} do
+    start(chain, "on", [{"a", 1_000}, {"b", 1_000}], "full")
+
+    response = get_logs(chain, 10_001, 13_000)
+
+    assert Enum.map(response["result"], & &1["blockNumber"]) ==
+             Enum.map(10_001..13_000, &Upstream.hex/1)
+
+    assert pieces_sent() == %{
+             Upstream.hex(10_001) => ["a", "b"],
+             Upstream.hex(11_001) => ["a", "b"],
+             Upstream.hex(12_001) => ["a", "b"]
+           }
+  end
+
+  test "a piece missing a log fails the read, and no later piece is sent", %{chain: chain} do
+    short = fn from, to -> Enum.reject(from..to, &(&1 == 11_500)) end
+    start(chain, "on", [{"a", 1_000, rows: short}, {"b", 1_000}], "full")
+
+    response = get_logs(chain, 10_001, 13_000)
+
+    assert response["error"]
+    refute response["result"]
+
+    assert pieces_sent() == %{
+             Upstream.hex(10_001) => ["a", "b"],
+             Upstream.hex(11_001) => ["a", "b"]
+           }
+  end
+
   test "a tail rewritten between the two header reads is read again and served once", %{
     chain: chain
   } do
@@ -215,13 +245,14 @@ defmodule Lasso.Integration.LogSplitTest do
     refute response["result"]
   end
 
-  defp start(chain, split, upstreams) do
+  defp start(chain, split, upstreams, verify \\ "off") do
     :ok =
       ChainHelper.put_chain("public", chain, %{
         display_name: "Log split",
         providers: [],
         block_time_ms: 2_000,
-        split_logs: split
+        split_logs: split,
+        verify_logs: verify
       })
 
     for {spec, priority} <- Enum.with_index(upstreams, 1) do
@@ -317,6 +348,12 @@ defmodule Lasso.Integration.LogSplitTest do
       {:upstream, name, method, params} -> calls([{name, method, params} | acc])
     after
       100 -> Enum.reverse(acc)
+    end
+  end
+
+  defp pieces_sent do
+    for {name, "eth_getLogs", [%{"fromBlock" => from}]} <- calls(), reduce: %{} do
+      sent -> Map.update(sent, from, [name], &Enum.sort([name | &1]))
     end
   end
 
