@@ -348,4 +348,83 @@ defmodule LassoCore.LogSplit do
 
   defp replace([_piece | rest], 1, with), do: with ++ rest
   defp replace([piece | rest], index, with), do: [piece | replace(rest, index - 1, with)]
+
+  @doc """
+  Whether the pieces' decoded rows, given in piece order as `{{from, to}, rows}`, join into one
+  answer: every row inside its piece's blocks, rows in strictly rising block and log index
+  order across the whole read, and each block hash at one height. Strict order rules out a log
+  twice, and disjoint pieces a hash in two pieces. Each piece already passed the filter check a
+  whole reply passes.
+  """
+  @spec joined([{piece(), [map()]}]) ::
+          :ok | {:error, :unreadable | :outside_piece | :unordered | :hash_at_two_heights}
+  def joined(pieces) do
+    result =
+      :lists.foldl(
+        fn
+          {piece, rows}, {:ok, last, hashes} when is_list(rows) ->
+            rows_in(piece, rows, last, hashes)
+
+          _piece, {:ok, _last, _hashes} ->
+            {:error, :unreadable}
+
+          _piece, error ->
+            error
+        end,
+        {:ok, nil, %{}},
+        pieces
+      )
+
+    case result do
+      {:ok, _last, _hashes} -> :ok
+      error -> error
+    end
+  end
+
+  defp rows_in(_piece, [], last, hashes), do: {:ok, last, hashes}
+
+  defp rows_in({from, to} = piece, [row | rest], last, hashes) do
+    with {:ok, number, index, hash} <- row_key(row),
+         :ok <- inside(number, from, to),
+         :ok <- after_last(last, {number, index}),
+         :ok <- one_height(hashes, hash, number) do
+      rows_in(piece, rest, {number, index}, Map.put(hashes, hash, number))
+    end
+  end
+
+  defp row_key(%{"blockNumber" => number, "logIndex" => index, "blockHash" => hash})
+       when is_binary(hash) do
+    case {hex_quantity(number), hex_quantity(index)} do
+      {{:ok, number}, {:ok, index}} -> {:ok, number, index, hash}
+      _unreadable -> {:error, :unreadable}
+    end
+  end
+
+  defp row_key(_row), do: {:error, :unreadable}
+
+  defp inside(number, from, to) when number >= from and number <= to, do: :ok
+  defp inside(_number, _from, _to), do: {:error, :outside_piece}
+
+  defp after_last(nil, _key), do: :ok
+  defp after_last(last, key) when key > last, do: :ok
+  defp after_last(_last, _key), do: {:error, :unordered}
+
+  defp one_height(hashes, hash, number) do
+    case Map.get(hashes, hash, number) do
+      ^number -> :ok
+      _other -> {:error, :hash_at_two_heights}
+    end
+  end
+
+  defp hex_quantity(<<?0, x, hex::binary>>)
+       when x in [?x, ?X] and byte_size(hex) >= 1 and byte_size(hex) <= 64 do
+    padded = if div(byte_size(hex), 2) * 2 == byte_size(hex), do: hex, else: "0" <> hex
+
+    case Base.decode16(padded, case: :mixed) do
+      {:ok, bytes} -> {:ok, :binary.decode_unsigned(bytes)}
+      :error -> :error
+    end
+  end
+
+  defp hex_quantity(_value), do: :error
 end

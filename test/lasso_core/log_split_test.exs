@@ -282,4 +282,50 @@ defmodule LassoCore.LogSplitTest do
     assert 1_000 == LogSplit.attempt_ms(plan, 1, 0, 5_000, @settings)
     assert 250 == LogSplit.attempt_ms(plan, 5, 4_900, 5_000, @settings)
   end
+
+  describe "joined/1" do
+    defp row(number, index, hash \\ nil),
+      do: %{
+        "blockNumber" => "0x" <> Integer.to_string(number, 16),
+        "logIndex" => "0x" <> Integer.to_string(index, 16),
+        "blockHash" => hash || "0xh" <> Integer.to_string(number)
+      }
+
+    test "consecutive pieces whose rows keep their blocks join" do
+      assert LogSplit.joined([
+               {{1, 10}, [row(2, 0), row(2, 1), row(10, 0)]},
+               {{11, 20}, []},
+               {{21, 30}, [row(21, 0)]}
+             ]) == :ok
+    end
+
+    row = fn number, index, hash ->
+      %{
+        "blockNumber" => "0x" <> Integer.to_string(number, 16),
+        "logIndex" => "0x" <> Integer.to_string(index, 16),
+        "blockHash" => hash || "0xh" <> Integer.to_string(number)
+      }
+    end
+
+    for {name, pieces, reason} <- [
+          {"a row outside its piece", [{{1, 10}, [row.(11, 0, nil)]}, {{11, 20}, []}],
+           :outside_piece},
+          {"rows out of order across pieces",
+           [
+             {{1, 10}, [row.(10, 1, nil)]},
+             {{11, 20}, [row.(11, 0, nil)]},
+             {{5, 9}, [row.(6, 0, nil)]}
+           ], :unordered},
+          {"a log twice", [{{1, 10}, [row.(3, 0, nil), row.(3, 0, nil)]}], :unordered},
+          {"one hash at two heights",
+           [{{1, 10}, [row.(3, 0, "0xaa")]}, {{11, 20}, [row.(12, 0, "0xaa")]}],
+           :hash_at_two_heights},
+          {"an unreadable row", [{{1, 10}, [%{"blockNumber" => "x"}]}], :unreadable},
+          {"a piece that is not a list", [{{1, 10}, nil}], :unreadable}
+        ] do
+      test "#{name} fails the read" do
+        assert LogSplit.joined(unquote(Macro.escape(pieces))) == {:error, unquote(reason)}
+      end
+    end
+  end
 end

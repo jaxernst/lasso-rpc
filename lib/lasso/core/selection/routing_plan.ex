@@ -9,7 +9,13 @@ defmodule Lasso.RPC.RoutingPlan do
     :provider_priorities,
     :head_scope
   ]
-  defstruct @enforce_keys ++ [scope: :system, routing: nil, route: nil, verify_logs: "off"]
+  defstruct @enforce_keys ++ [
+                            scope: :system,
+                            routing: nil,
+                            route: nil,
+                            verify_logs: "off",
+                            split_logs: "off"
+                          ]
 
   alias Lasso.Config.ChainConfig.Routing
   alias Lasso.RPC.Providers.Capabilities
@@ -39,7 +45,8 @@ defmodule Lasso.RPC.RoutingPlan do
           head_scope: Lasso.Observations.HeadScope.t(),
           routing: Routing.t() | nil,
           route: Routing.route() | nil,
-          verify_logs: String.t()
+          verify_logs: String.t(),
+          split_logs: String.t()
         }
 
   @doc """
