@@ -80,6 +80,18 @@ defmodule Lasso.Integration.LogSplitTest do
         fail == :size ->
           size_refused(conn, request)
 
+        match?({:error, _code, _message}, fail) ->
+          {:error, code, message} = fail
+          error(conn, request, code, message)
+
+        match?({:status, _status, _code, _message}, fail) ->
+          {:status, status, code, message} = fail
+          body = %{jsonrpc: "2.0", id: request["id"], error: %{code: code, message: message}}
+
+          conn
+          |> put_resp_content_type("application/json")
+          |> send_resp(status, Jason.encode!(body))
+
         fail ->
           send_resp(conn, 503, "unavailable")
 
@@ -914,6 +926,57 @@ defmodule Lasso.Integration.LogSplitTest do
 
     assert length(response["result"]) == 3_000
     assert response["lasso_meta"]["log_split"]["pieces"] == ["b", "b", "b"]
+  end
+
+  # a takes 100 blocks and refuses every third log read whatever its width, b takes 49, and both
+  # share an operator, so the pieces are laid at a's width. A piece a refuses, with a plain error
+  # or with a rate limit, is cut to b's width.
+  for {shape, refusal} <- [
+        plain: {:error, -32_000, "request timeout on the free tier"},
+        rate:
+          {:status, 429, 15,
+           "You reached Public endpoint rate limit, please upgrade to paid plan"}
+      ] do
+    test "pieces a narrow provider refuses at random are cut to the next width (#{shape})",
+         %{chain: chain} do
+      reads = :counters.new(1, [])
+      refusal = unquote(Macro.escape(refusal))
+
+      every_third = fn _from, _to ->
+        :counters.add(reads, 1, 1)
+        if rem(:counters.get(reads, 1), 3) == 0, do: refusal
+      end
+
+      start(chain, "split", [
+        {"a", 100, fail: every_third, host: "a.op"},
+        {"b", 49, host: "b.op"}
+      ])
+
+      for from <- [10_001, 20_001, @head - 299, 30_001] do
+        response = get_logs(chain, from, from + 299)
+        assert length(response["result"] || []) == 300, inspect(response["error"])
+        flush()
+      end
+    end
+  end
+
+  # a declares 5,000 blocks but is rate limited; b and c declare nothing and refuse any answer
+  # over 2,000 blocks by its result size. Every read is served from smaller pieces of b and c.
+  test "a wide provider that rests leaves the read to pieces the others cut by result size",
+       %{chain: chain} do
+    too_many = fn from, to -> to - from + 1 > 2_000 end
+
+    start(chain, "split", [
+      {"a", 5_000, fail: :rate, host: "a.op"},
+      {"b", 100_000, declare: false, too_many: too_many, host: "b.op"},
+      {"c", 100_000, declare: false, too_many: too_many, host: "c.op"}
+    ])
+
+    for from <- [10_001, @head - 4_999, 20_001] do
+      response = get_logs(chain, from, from + 4_999)
+      assert length(response["result"] || []) == 5_000, inspect(response["error"])
+      flush()
+    end
   end
 
   test "a newest piece that two providers fail is read with both headers from a third",

@@ -205,7 +205,7 @@ defmodule Lasso.RPC.LogSplitRead do
         deadline_us: RequestContext.deadline_us(ctx),
         floor_us: @floor_ms * 1_000,
         max_pieces: read.plan.log_range_pieces,
-        tail: read.to >= read.head - LogSplit.depth(read.block_time_ms) + 1,
+        unsettled: read.head - LogSplit.depth(read.block_time_ms) + 1,
         compared: read.plan.verify_logs == "full"
       })
 

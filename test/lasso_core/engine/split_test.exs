@@ -11,7 +11,7 @@ defmodule LassoCore.Engine.SplitTest do
     deadline_us: 5_000_000,
     floor_us: 250_000,
     max_pieces: 32,
-    tail: false
+    unsettled: nil
   }
 
   defp ok(provider, comparison \\ :compared),
@@ -413,8 +413,8 @@ defmodule LassoCore.Engine.SplitTest do
            ]
   end
 
-  test "the newest piece is never halved while it reaches the unsettled depth" do
-    plan = %{@plan | pieces: [{1, 10}, {11, 20}], providers: ["a"], sends: 9, tail: true}
+  test "the newest piece is never halved with a seam inside the unsettled depth" do
+    plan = %{@plan | pieces: [{1, 10}, {11, 20}], providers: ["a"], sends: 9, unsettled: 15}
 
     {_state, commands} =
       run(plan, [
@@ -499,7 +499,7 @@ defmodule LassoCore.Engine.SplitTest do
     assert List.last(commands) == [{:cancel, [5]}, {:finish, {:error, :header, totals(5)}}]
   end
 
-  test "a newest piece that fails moves with its headers to every provider left, then ends with its error" do
+  test "a newest piece that fails moves with its headers to every provider left, once more to the last, then ends with its error" do
     failing = [
       :start,
       {:header, 1, {:ok, "h"}, 1},
@@ -510,13 +510,19 @@ defmodule LassoCore.Engine.SplitTest do
       {:piece, 6, failed("b", :retry)}
     ]
 
-    {_state, commands} = run(@plan, failing)
+    {_state, commands} =
+      run(
+        %{@plan | sends: 12},
+        failing ++ [{:header, 7, {:ok, "h"}, 1}, {:piece, 8, failed("b", :retry)}]
+      )
 
     assert Enum.drop(commands, 3) == [
              [{:header, 4, "b"}, {:piece, 5, 1, {1, 10}, [], nil}],
              [],
              [{:piece, 6, 3, {21, 30}, ["a"], "b"}],
-             [{:finish, {:error, {:piece, {21, 30}}, totals(6)}}]
+             [{:header, 7, "b"}],
+             [{:piece, 8, 3, {21, 30}, ["a"], "b"}],
+             [{:finish, {:error, {:piece, {21, 30}}, totals(8)}}]
            ]
 
     {_state, commands} =
@@ -526,6 +532,89 @@ defmodule LassoCore.Engine.SplitTest do
              [{:header, 7, "c"}],
              [{:piece, 8, 3, {21, 30}, ["b", "a"], "c"}]
            ]
+  end
+
+  test "a piece that failed where no provider is left at its width is cut to the widest width another takes" do
+    plan = %{@plan | sends: 20} |> Map.put(:declared, %{"a" => 10, "b" => 4})
+
+    {state, commands} =
+      run(plan, [
+        :start,
+        {:header, 1, {:ok, "h"}, 1},
+        {:piece, 2, failed("a", :retry)},
+        {:piece, 3, ok("a")}
+      ])
+
+    assert List.last(commands) == [{:header, 4, "a"}, {:piece, 5, 2, {11, 14}, [], nil}]
+    assert state.count == 5
+
+    assert Enum.map(1..5, &state.pieces[&1].range) ==
+             [{1, 10}, {11, 14}, {15, 17}, {18, 20}, {21, 30}]
+  end
+
+  test "a cut that the allowance cannot hold reads the piece once more from the provider that failed it" do
+    plan = Map.put(@plan, :declared, %{"a" => 10, "b" => 4})
+
+    {_state, commands} =
+      run(plan, [
+        :start,
+        {:header, 1, {:ok, "h"}, 1},
+        {:piece, 2, failed("a", :retry)},
+        {:piece, 3, ok("a")},
+        {:piece, 5, failed("a", :retry)}
+      ])
+
+    assert Enum.at(commands, 3) == [{:header, 4, "a"}, {:piece, 5, 2, {11, 20}, ["b"], nil}]
+
+    assert List.last(commands) == [
+             {:cancel, [4]},
+             {:finish, {:error, {:piece, {11, 20}}, totals(5)}}
+           ]
+  end
+
+  test "with no other provider, a piece is read once more where it failed, but not after a rest or a size refusal" do
+    plan = %{@plan | providers: ["a"], sends: 12}
+    opened = [:start, {:header, 1, {:ok, "h"}, 1}]
+
+    {_state, commands} =
+      run(
+        plan,
+        opened ++
+          [
+            {:piece, 2, failed("a", :retry)},
+            {:piece, 3, ok("a")},
+            {:piece, 5, failed("a", :retry)}
+          ]
+      )
+
+    assert Enum.at(commands, 3) == [{:header, 4, "a"}, {:piece, 5, 2, {11, 20}, [], nil}]
+
+    assert List.last(commands) == [
+             {:cancel, [4]},
+             {:finish, {:error, {:piece, {11, 20}}, totals(5)}}
+           ]
+
+    {_state, commands} =
+      run(plan, opened ++ [{:piece, 2, failed("a", :rate, %{retry_at_us: 9_000_000})}])
+
+    assert List.last(commands) == [{:finish, {:busy, 9_000_000, totals(2)}}]
+  end
+
+  test "a newest piece with no provider left at its width is cut, and its last part moves with both headers" do
+    plan = %{@plan | sends: 20} |> Map.put(:declared, %{"a" => 10, "b" => 4})
+
+    {state, commands} =
+      run(plan, [
+        :start,
+        {:header, 1, {:ok, "h"}, 1},
+        {:piece, 2, ok("a")},
+        {:piece, 3, failed("a", :rate, %{retry_at_us: 9_000_000})}
+      ])
+
+    assert List.last(commands) == [{:header, 4, "b"}, {:piece, 5, 3, {21, 24}, [], nil}]
+
+    assert Enum.map(1..5, &state.pieces[&1].range) ==
+             [{1, 10}, {11, 20}, {21, 24}, {25, 27}, {28, 30}]
   end
 
   test "a compared read moves an unpinned newest piece without the provider that failed it" do

@@ -12,8 +12,9 @@ defmodule LassoCore.Engine.Split do
   `new/1` takes the plan: `pieces` in block order, `sends` (the allowance, `pieces + 9` from
   `LassoCore.LogSplit`), optional `spent` (sends already made for this read, such as a failed
   whole send), `providers` (the candidate ids), `parallel` (children at once), `deadline_us`,
-  `floor_us` (the least time an attempt gets), `max_pieces`, `tail` (the newest piece reaches
-  the unsettled depth, so it is never halved), `compared` (every piece is compared with another
+  `floor_us` (the least time an attempt gets), `max_pieces`, optional `unsettled` (the first block
+  inside the chain's unsettled depth: no cut of the newest piece leaves a seam at or above it),
+  `compared` (every piece is compared with another
   operator, so the newest piece is not pinned) and optional `declared` (each provider's stated
   span, wider pieces it refuses).
 
@@ -82,6 +83,13 @@ defmodule LassoCore.Engine.Split do
   Once every provider refused a piece no wider than the narrowest the piece cap allows, the read
   ends with the size refusal at once. That refusal names a width only when a piece of that width
   was served in this read.
+
+  A piece that failed otherwise, a rest included, goes to a provider left at its width. With
+  none left, it is cut in equal parts to the widest width a provider that has not failed it
+  takes, while the parts fit as a halving's halves must; the newest piece's last part then moves
+  with both headers. A piece no provider is left for at any width is read once more from the
+  provider that failed it, when that failure named no size or rest and the allowance holds the
+  send. Otherwise the read ends with the piece's error.
   """
 
   alias LassoCore.LogSplit
@@ -245,7 +253,23 @@ defmodule LassoCore.Engine.Split do
       {state, commands} = header(state, now_us, :open, id)
       launch(state, now_us, discard(tail) ++ commands)
     else
-      _no_move -> stop(state, [], ending(state))
+      _no_move -> cut_newest(state, now_us)
+    end
+  end
+
+  # With no provider left for the newest piece at its width, it is cut as `retry/5` cuts a piece:
+  # the older parts are queued, and the last part moves with both headers.
+  defp cut_newest(%{pieces: pieces, count: count, shunned: shunned} = state, now_us) do
+    %{excluded: excluded} = tail = Map.get(pieces, count)
+    failed = %{tail | excluded: shunned ++ excluded}
+
+    with true <- other_provider(state) == nil,
+         %{count: newest, queue: queue} = cut <- narrowed(state, count, failed, now_us) do
+      queue = :lists.filter(fn index -> index != newest end, queue)
+      {state, commands} = move(%{cut | queue: queue}, now_us)
+      {state, discard(tail) ++ commands}
+    else
+      _none -> stop(state, [], ending(state))
     end
   end
 
@@ -333,7 +357,7 @@ defmodule LassoCore.Engine.Split do
           nobody?(state) -> stop(state, [], {:error, {:size, served_width(state)}})
           not left?(state, piece) -> halve(state, index, piece, now_us, [])
           index == count -> move(failed_tail(state, provider), now_us)
-          true -> retry(state, index, piece, now_us)
+          true -> retry(state, index, piece, failure, now_us)
         end
 
       class ->
@@ -341,10 +365,31 @@ defmodule LassoCore.Engine.Split do
           if class == :rate, do: note_rate(state, Map.get(failure, :retry_at_us)), else: state
 
         if index == count,
-          do: move(failed_tail(state, provider), now_us),
-          else: retry(state, index, piece, now_us)
+          do: move(again_tail(failed_tail(state, provider), failure, now_us), now_us),
+          else: retry(state, index, piece, failure, now_us)
     end
   end
+
+  # A newest piece that failed with no other provider left for it at any width is read once
+  # more, with its headers, from the provider that failed it, when that failure named no size or
+  # rest.
+  defp again_tail(%{pieces: pieces, count: count, shunned: shunned} = state, failure, now_us) do
+    %{excluded: excluded} = tail = Map.get(pieces, count)
+    provider = Map.get(failure, :provider)
+
+    if other_provider(state) == nil and again?(tail, failure) and
+         narrowed(state, count, %{tail | excluded: shunned ++ excluded}, now_us) == :none do
+      tail = %{tail | excluded: without(excluded, provider)} |> Map.put(:again, true)
+      %{state | shunned: without(shunned, provider), pieces: Map.put(pieces, count, tail)}
+    else
+      state
+    end
+  end
+
+  defp again?(piece, failure),
+    do:
+      Map.get(failure, :class) == :retry and Map.get(failure, :provider) != nil and
+        not Map.get(piece, :again, false)
 
   # The provider that failed the newest piece is out for it; a pinned piece's failure names its
   # pin even when the failure names no provider.
@@ -376,10 +421,85 @@ defmodule LassoCore.Engine.Split do
 
   defp unchecked?(_state, _facts), do: false
 
-  defp retry(%{queue: queue} = state, index, piece, now_us) do
-    if left?(state, piece) and spare?(state, 1),
-      do: launch(%{state | queue: [index | queue]}, now_us, []),
-      else: stop(state, [], exhausted(state, piece))
+  # A failed piece goes to a provider left at its width. With none left, it is cut to the widest
+  # width a provider that has not failed it takes; with no such provider, it is read once more
+  # from the provider that failed it, when that failure named no size or rest. Otherwise the read
+  # ends with the piece's error.
+  defp retry(%{queue: queue, pieces: pieces} = state, index, piece, failure, now_us) do
+    cond do
+      left?(state, piece) ->
+        if spare?(state, 1),
+          do: launch(%{state | queue: [index | queue]}, now_us, []),
+          else: stop(state, [], exhausted(state, piece))
+
+      (cut = narrowed(state, index, piece, now_us)) != :none ->
+        launch(cut, now_us, [])
+
+      again?(piece, failure) and spare?(state, 1) ->
+        %{excluded: excluded} = piece
+        excluded = without(excluded, Map.get(failure, :provider))
+        again = Map.put(%{piece | excluded: excluded}, :again, true)
+
+        launch(
+          %{state | queue: [index | queue], pieces: Map.put(pieces, index, again)},
+          now_us,
+          []
+        )
+
+      true ->
+        stop(state, [], exhausted(state, piece))
+    end
+  end
+
+  # The piece in equal parts no wider than the widest width a provider that has not failed it
+  # takes, when the parts, the queued pieces and the closing header fit the allowance, the piece
+  # cap and the deadline.
+  defp narrowed(%{plan: plan, count: count, too_large: too_large} = state, index, piece, now_us) do
+    %{range: {from, to}, excluded: excluded} = piece
+
+    widest =
+      :lists.foldl(
+        fn id, widest ->
+          if :lists.member(id, excluded) or not Map.has_key?(too_large, id),
+            do: widest,
+            else: max(widest, Map.get(too_large, id) - 1)
+        end,
+        0,
+        Map.fetch!(plan, :providers)
+      )
+
+    case widest do
+      0 ->
+        :none
+
+      width ->
+        parts = div(to - from + width, width)
+
+        fits =
+          parts >= 2 and settled_seams?(plan, index == count, from, to, parts) and
+            count + parts - 1 <= Map.get(plan, :max_pieces, count + parts - 1) and
+            spare?(state, parts)
+
+        cut = if fits, do: split_piece(state, index, even(from, to, parts)), else: state
+        if fits and admitted?(cut, now_us, 1), do: cut, else: :none
+    end
+  end
+
+  # A cut of the newest piece leaves no seam inside the unsettled depth: its last part starts at
+  # or below the first unsettled block.
+  defp settled_seams?(plan, newest?, from, to, parts) do
+    case Map.get(plan, :unsettled) do
+      first when newest? and is_integer(first) -> to - div(to - from + 1, parts) + 1 <= first
+      _other -> true
+    end
+  end
+
+  # `parts` consecutive ranges covering `from` to `to`, the wider ones first.
+  defp even(from, to, 1), do: [{from, to}]
+
+  defp even(from, to, parts) do
+    width = div(to - from + parts, parts)
+    [{from, from + width - 1} | even(from + width, to, parts - 1)]
   end
 
   defp exhausted(%{rate: :none}, %{range: range}), do: {:error, {:piece, range}}
@@ -394,11 +514,11 @@ defmodule LassoCore.Engine.Split do
 
     refused =
       to == from or
-        (index == count and Map.get(plan, :tail, false)) or
+        not settled_seams?(plan, index == count, from, to, 2) or
         count + 1 > Map.get(plan, :max_pieces, count + 1) or
         not spare?(state, 2)
 
-    halved = if refused, do: state, else: split_piece(state, index, from, to)
+    halved = if refused, do: state, else: split_piece(state, index, even(from, to, 2))
 
     if refused or not admitted?(halved, now_us, 1),
       do: stop(state, commands, {:error, {:size, served_width(state)}}),
@@ -462,30 +582,29 @@ defmodule LassoCore.Engine.Split do
     )
   end
 
-  defp split_piece(state, index, from, to) do
+  # The piece at `index` replaced by pieces over `ranges`, in block order.
+  defp split_piece(state, index, ranges) do
     %{pieces: pieces, count: count, queue: queue, running: running} = state
-    middle = from + div(to - from, 2)
-    lower = %{range: {from, middle}, status: :queued, excluded: []}
-    upper = %{range: {middle + 1, to}, status: :queued, excluded: []}
+    added = length(ranges) - 1
 
     moved =
       :lists.foldl(
         fn
           i, acc when i < index -> Map.put(acc, i, Map.get(pieces, i))
-          i, acc when i == index -> acc |> Map.put(i, lower) |> Map.put(i + 1, upper)
-          i, acc -> Map.put(acc, i + 1, Map.get(pieces, i))
+          i, acc when i == index -> number(ranges, index, acc)
+          i, acc -> Map.put(acc, i + added, Map.get(pieces, i))
         end,
         %{},
         seq(1, count)
       )
 
-    shifted = :lists.map(fn i -> if(i > index, do: i + 1, else: i) end, queue)
+    shifted = :lists.map(fn i -> if(i > index, do: i + added, else: i) end, queue)
 
     renumbered =
       :lists.foldl(
         fn ref, acc ->
           case Map.get(running, ref) do
-            {:piece, i} when i > index -> Map.put(acc, ref, {:piece, i + 1})
+            {:piece, i} when i > index -> Map.put(acc, ref, {:piece, i + added})
             other -> Map.put(acc, ref, other)
           end
         end,
@@ -497,8 +616,8 @@ defmodule LassoCore.Engine.Split do
       state
       | pieces: moved,
         running: renumbered,
-        count: count + 1,
-        queue: [index, index + 1 | shifted]
+        count: count + added,
+        queue: seq(index, index + added) ++ shifted
     }
   end
 
@@ -654,6 +773,8 @@ defmodule LassoCore.Engine.Split do
     barred = barred(state, piece)
     :lists.any(fn id -> not :lists.member(id, barred) end, Map.fetch!(plan, :providers))
   end
+
+  defp without(excluded, provider), do: :lists.filter(fn id -> id != provider end, excluded)
 
   defp exclude(excluded, nil), do: excluded
 
