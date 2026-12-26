@@ -18,8 +18,7 @@ defmodule LassoCore.Engine.Split do
   Events:
     * `:start`;
     * `{:header, ref, {:ok, hash} | :failed, sends}`: the hash of the range's last block;
-    * `{:piece, ref, {:ok, facts}}`, where `facts` holds `provider`, `comparison`, `peer_sends`
-      and `sends`;
+    * `{:piece, ref, {:ok, facts}}`, where `facts` holds `provider`, `comparison` and `sends`;
     * `{:piece, ref, {:failed, failure}}`, where `failure` holds `provider`, `class`, `sends` and,
       for a rest, `retry_at_us`;
     * `{:join, :ok | {:error, reason}}`: whether the held pieces join;
@@ -39,8 +38,8 @@ defmodule LassoCore.Engine.Split do
     * `{:join, refs}` joins the pieces held from these children, in block order;
     * `{:finish, {kind, value, totals}}`, once, where `kind` is `:served` (with each piece's
       provider in block order and the weakest comparison), `:busy` (the earliest retry time) or
-      `:error`, and `totals` counts pieces, sends, comparison sends and the most children in
-      flight.
+      `:error`, and `totals` counts pieces, the sends reserved and the most children in flight.
+      The reservation only admits sends; what was really sent is counted where it is sent.
 
   The header pair runs on every split read: one read before the newest piece and one after
   every piece is held. A changed hash reads the newest piece once more; a second change ends the
@@ -63,7 +62,6 @@ defmodule LassoCore.Engine.Split do
       next_ref: 1,
       sends: sends,
       spent: Map.get(plan, :spent, 0),
-      peer_sends: 0,
       in_flight: 0,
       most_in_flight: 0,
       anchor: :none,
@@ -143,14 +141,9 @@ defmodule LassoCore.Engine.Split do
   defp header_result(state, _failed, _now_us), do: stop(state, [], {:error, :header})
 
   defp piece_result(state, index, ref, {:ok, facts}, now_us) do
-    %{pieces: pieces, peer_sends: peer_sends} =
-      state = settle_sends(state, Map.get(facts, :sends, 1))
-
-    state = %{
-      state
-      | peer_sends: peer_sends + Map.get(facts, :peer_sends, 0),
-        pieces: Map.put(pieces, index, %{Map.get(pieces, index) | status: {:held, ref, facts}})
-    }
+    %{pieces: pieces} = state = settle_sends(state, Map.get(facts, :sends, 1))
+    held = %{Map.get(pieces, index) | status: {:held, ref, facts}}
+    state = %{state | pieces: Map.put(pieces, index, held)}
 
     launch(state, now_us, [])
   end
@@ -404,8 +397,8 @@ defmodule LassoCore.Engine.Split do
   end
 
   defp finish(state, {kind, value}) do
-    %{count: count, spent: spent, peer_sends: peer_sends, most_in_flight: most} = state
-    totals = %{pieces: count, sends: spent, peer_sends: peer_sends, most_in_flight: most}
+    %{count: count, spent: spent, most_in_flight: most} = state
+    totals = %{pieces: count, reserved: spent, most_in_flight: most}
     {%{state | phase: :done}, [{:finish, {kind, value, totals}}]}
   end
 

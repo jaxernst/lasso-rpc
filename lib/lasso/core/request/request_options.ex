@@ -27,6 +27,9 @@ defmodule Lasso.RPC.RequestOptions do
             # On a piece of a split eth_getLogs read, the most sends it may make; such a piece is
             # never split again.
             split_sends: nil,
+            # On a piece of a split read, the counters its sends are counted on as they go out:
+            # the first for its own sends, the second for comparison sends.
+            split_count: nil,
             # Internal owned backfill: borrow this captured route without reselection.
             captured_channel: nil,
             transport: nil,
@@ -57,6 +60,7 @@ defmodule Lasso.RPC.RequestOptions do
           provider_override: String.t() | nil,
           exclude_providers: [String.t()],
           split_sends: pos_integer() | nil,
+          split_count: :counters.counters_ref() | nil,
           captured_channel: Lasso.RPC.Channel.t() | {:unavailable, map()} | nil,
           transport: transport,
           ingress_transport: ingress_transport(),

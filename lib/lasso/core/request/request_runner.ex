@@ -305,6 +305,7 @@ defmodule Lasso.RPC.RequestRunner do
          {:ok, budget, timeout} <-
            Budget.reserve_dispatch(ctx.request.budget, instance, transport, now, fallback),
          {:ok, lease} <- Shell.dispatch_capacity(state.capacity_adapter, walk) do
+      count_send(ctx.opts, 1)
       state = request(state, %{ctx.request | budget: budget})
       activate(state, id, binding, Budget.attempt_deadline_us(budget, now, timeout), lease)
     else
@@ -1384,4 +1385,9 @@ defmodule Lasso.RPC.RequestRunner do
     do: %{state | watcher: LogQuorum.watch(walk, state.capacity_adapter)}
 
   defp watch(state), do: state
+
+  defp count_send(%{split_count: counters}, index) when counters != nil,
+    do: :counters.add(counters, index, 1)
+
+  defp count_send(_opts, _index), do: :ok
 end

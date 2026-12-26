@@ -365,14 +365,51 @@ defmodule Lasso.Integration.LogSplitTest do
     final = fn from, _to -> if from == 12_001, do: :final, else: false end
     start(chain, "split", [{"a", 1_000, fail: final, delay: slow}, {"b", 1_000, delay: slow}])
 
-    {elapsed_us, response} = :timer.tc(fn -> get_logs(chain, 10_001, 13_000) end)
+    watch_totals(chain)
+
+    # The failure can come back before a sibling's request has gone out; such a reservation
+    # counts nothing.
+    for _read <- 1..3 do
+      {elapsed_us, response} = :timer.tc(fn -> get_logs(chain, 10_001, 13_000) end)
+
+      assert response["error"]
+      refute response["result"]
+      assert elapsed_us < 1_000_000
+      Process.sleep(1_200)
+      calls = calls()
+      assert length(for {_name, "eth_getLogs", _params} <- calls, do: :send) <= 3
+      refute_received {:answered, _name, _from}
+      assert_received {:log_split, %{sends: sends, peer_sends: 0}, %{outcome: :error}}
+      assert sends == length(calls)
+    end
+  end
+
+  test "a comparison sent before its piece is cancelled is counted", %{chain: chain} do
+    # The oldest piece is answered at once by a and compared on b, which is slow; the newest
+    # fails for good on a while that comparison is out.
+    final = fn from, _to -> if from == 12_001, do: :final, else: false end
+    a_delay = fn from, _to -> if from == 12_001, do: 300, else: 0 end
+    b_delay = fn _from, _to -> 1_000 end
+
+    start(
+      chain,
+      "split",
+      [{"a", 1_000, fail: final, delay: a_delay}, {"b", 1_000, delay: b_delay}],
+      "full"
+    )
+
+    watch_totals(chain)
+    response = get_logs(chain, 10_001, 13_000)
 
     assert response["error"]
-    refute response["result"]
-    assert elapsed_us < 1_000_000
     Process.sleep(1_200)
-    assert length(for {_name, "eth_getLogs", _params} <- calls(), do: :send) <= 3
-    refute_received {:answered, _name, _from}
+    calls = calls()
+    compared = for {"b", "eth_getLogs", _params} <- calls, do: :compared
+    own = for {"a", _method, _params} <- calls, do: :sent
+
+    assert compared != []
+    assert_received {:log_split, %{sends: sends, peer_sends: peer_sends}, %{outcome: :error}}
+    assert {sends, peer_sends} == {length(own), length(compared)}
   end
 
   test "one provider that refuses a second call at once serves the read whole or answers its rate error, then rests",
@@ -588,6 +625,20 @@ defmodule Lasso.Integration.LogSplitTest do
       other ->
         flunk("no head for chain #{chain}: #{inspect(other)}")
     end
+  end
+
+  defp watch_totals(chain) do
+    test = self()
+    handler = "log-split-totals-#{chain}"
+
+    :telemetry.attach(
+      handler,
+      [:lasso, :rpc, :log_split],
+      fn _event, totals, meta, _config -> send(test, {:log_split, totals, meta}) end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
   end
 
   defp calls(acc \\ []) do

@@ -37,8 +37,8 @@ defmodule LassoCore.Engine.SplitTest do
 
   defp without_until(command), do: command
 
-  defp totals(sends, most \\ 1, pieces \\ 3),
-    do: %{pieces: pieces, sends: sends, peer_sends: 0, most_in_flight: most}
+  defp totals(reserved, most \\ 1, pieces \\ 3),
+    do: %{pieces: pieces, reserved: reserved, most_in_flight: most}
 
   test "one child at a time: header, newest piece first, header again, join, one answer" do
     {_state, commands} =

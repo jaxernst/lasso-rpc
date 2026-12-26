@@ -449,6 +449,8 @@ defmodule Lasso.RPC.LogQuorum do
             chain_id: ctx.chain_id
           })
 
+          count_send(ctx)
+
           Shell.run_attempt(peer)
         after
           ProviderCapacity.release(lease)
@@ -540,6 +542,7 @@ defmodule Lasso.RPC.LogQuorum do
           guard = ExecutionScope.open(ExecutionScope.monitored(self(), owner))
           event = %{chain_id: ctx.chain_id}
           :telemetry.execute([:lasso, :rpc, :log_quorum, :send], %{count: 1}, event)
+          count_send(ctx)
           outcome = Shell.run_attempt(%{peer | guard: guard})
           _handed = Capacity.transfer(outcome, owner)
           send(owner, {ref, outcome})
@@ -553,6 +556,12 @@ defmodule Lasso.RPC.LogQuorum do
     do: %{ctx | prepared_request: %{prepared | budget_share: :half}}
 
   defp half_share(ctx), do: ctx
+
+  # A comparison send of a split read's piece is counted on the read's second counter.
+  defp count_send(%{opts: %{split_count: counters}}) when counters != nil,
+    do: :counters.add(counters, 2, 1)
+
+  defp count_send(_ctx), do: :ok
 
   @doc """
   Settles a peer's outcome in the request process as a client attempt: its breaker,

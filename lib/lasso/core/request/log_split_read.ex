@@ -73,7 +73,7 @@ defmodule Lasso.RPC.LogSplitRead do
   @spec run(map(), RequestContext.t(), (-> term()), requester()) :: term()
   def run(read, ctx, whole, requester) do
     case LogSplit.plan(plan_read(read, ctx, [], :none), providers(read, ctx), settings(read)) do
-      {:pieces, plan} -> root(read, ctx, plan, requester, [], 0)
+      {:pieces, plan} -> root(read, ctx, plan, requester, [], {0, 0})
       {:range, size} when is_integer(size) -> {:error, LogRangeLimit.declared_refusal(size), ctx}
       {:busy, retry_at} -> {:error, busy(retry_at), ctx}
       _whole -> after_whole(read, ctx, whole.(), requester)
@@ -105,7 +105,7 @@ defmodule Lasso.RPC.LogSplitRead do
   defp after_whole(
          read,
          ctx,
-         {:error, %JError{category: category} = error, _ctx} = result,
+         {:error, %JError{category: category} = error, whole_ctx} = result,
          requester
        )
        when category in @split_failures do
@@ -113,9 +113,15 @@ defmodule Lasso.RPC.LogSplitRead do
     failed = if is_binary(error.provider_id), do: [error.provider_id], else: []
 
     case LogSplit.plan(plan_read(read, ctx, failed, whole), providers(read, ctx), settings(read)) do
-      {:pieces, plan} -> root(read, ctx, plan, requester, failed, 1)
-      {:busy, retry_at} -> {:error, busy(retry_at), ctx}
-      _today -> result
+      {:pieces, plan} ->
+        sent = {lane_sends(whole_ctx), peer_sends(whole_ctx)}
+        root(read, ctx, plan, requester, failed, sent)
+
+      {:busy, retry_at} ->
+        {:error, busy(retry_at), ctx}
+
+      _today ->
+        result
     end
   end
 
@@ -138,7 +144,10 @@ defmodule Lasso.RPC.LogSplitRead do
   # window of children send at once. `children` maps a child's tag to its piece ID and process,
   # `held` keeps each held piece's answer by its ID, and `order` the IDs the join named, in
   # block order.
-  defp root(read, ctx, plan, requester, failed, spent) do
+  # `sent` holds the sends and comparison sends the whole request made before the pieces. Every
+  # later send is counted on `count` as it goes out, so a piece that failed or was cancelled
+  # still counts what it sent, and a reservation never sent counts nothing.
+  defp root(read, ctx, plan, requester, failed, {spent, _peer} = sent) do
     ids = for provider <- read.plan.providers, provider.id not in failed, do: provider.id
 
     state =
@@ -163,7 +172,9 @@ defmodule Lasso.RPC.LogSplitRead do
       children: %{},
       monitors: %{},
       held: %{},
-      order: []
+      order: [],
+      sent: sent,
+      count: :counters.new(2, [:atomics])
     }
 
     carry_out(commands, state, run)
@@ -175,7 +186,18 @@ defmodule Lasso.RPC.LogSplitRead do
     carry_out(more, state, run)
   end
 
-  defp carry_out([{:finish, outcome} | _rest], _state, run), do: finish(outcome, run)
+  defp carry_out([{:finish, {kind, value, totals}} | _rest], _state, run) do
+    %{sent: {sends, peer_sends}, count: count} = run
+
+    totals = %{
+      pieces: totals.pieces,
+      sends: sends + :counters.get(count, 1),
+      peer_sends: peer_sends + :counters.get(count, 2),
+      most_in_flight: totals.most_in_flight
+    }
+
+    finish({kind, value, totals}, run)
+  end
 
   defp carry_out([command | rest], state, run) do
     {events, run} = carry(command, run)
@@ -242,7 +264,7 @@ defmodule Lasso.RPC.LogSplitRead do
 
   defp carry({:header, ref, until_us}, %{read: read, requester: requester} = run) do
     params = [Quantity.encode(read.to), false]
-    opts = child_opts(run.ctx, until_us, [])
+    opts = child_opts(run, until_us, [])
     work = fn -> header(ref, requester.("eth_getBlockByNumber", params, opts)) end
     {[], start(run, ref, :header, work)}
   end
@@ -256,7 +278,7 @@ defmodule Lasso.RPC.LogSplitRead do
         "toBlock" => Quantity.encode(to)
       })
 
-    opts = child_opts(run.ctx, until_us, excluded)
+    opts = child_opts(run, until_us, excluded)
     work = fn -> piece(ref, {from, to}, requester.("eth_getLogs", [filter], opts)) end
     {[], start(run, ref, :piece, work)}
   end
@@ -423,8 +445,7 @@ defmodule Lasso.RPC.LogSplitRead do
     %{
       provider: provider_id(piece_ctx),
       comparison: comparison,
-      sends: lane_sends(piece_ctx),
-      peer_sends: peer_sends(piece_ctx)
+      sends: lane_sends(piece_ctx)
     }
   end
 
@@ -479,10 +500,11 @@ defmodule Lasso.RPC.LogSplitRead do
 
   # A child is one send: the root reserved it, and a failover is the root starting the piece
   # again without the provider that failed it.
-  defp child_opts(ctx, until_us, excluded) do
+  defp child_opts(%{ctx: ctx, count: count}, until_us, excluded) do
     %{
       ctx.opts
       | split_sends: 1,
+        split_count: count,
         timeout_ms: max(div(until_us - now_us(), 1_000), 1),
         exclude_providers: Enum.uniq(ctx.opts.exclude_providers ++ excluded),
         request_context: nil
