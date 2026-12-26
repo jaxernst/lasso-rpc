@@ -131,7 +131,7 @@ defmodule Lasso.Integration.LogSplitTest do
       }
 
     def hex(n), do: "0x" <> String.downcase(Integer.to_string(n, 16))
-    defp number("0x" <> hex), do: String.to_integer(hex, 16)
+    def number("0x" <> hex), do: String.to_integer(hex, 16)
 
     defp reply(conn, request, result),
       do:
@@ -735,7 +735,7 @@ defmodule Lasso.Integration.LogSplitTest do
              Enum.map((@head - 2_999)..@head, &{Upstream.hex(&1), hashes.(&1)})
 
     calls = calls()
-    assert length(for {_name, "eth_getBlockByNumber", _params} <- calls, do: :header) == 3
+    assert length(for {_name, "eth_getBlockByNumber", _params} <- calls, do: :header) == 4
     tail = Upstream.hex(@head - 999)
     assert length(for {_name, "eth_getLogs", [%{"fromBlock" => ^tail}]} <- calls, do: :tail) == 2
   end
@@ -776,6 +776,81 @@ defmodule Lasso.Integration.LogSplitTest do
 
     assert length(response["result"]) == 3_000
     assert List.last(response["result"])["blockNumber"] == Upstream.hex(@head)
+  end
+
+  # Provider a is three blocks behind when the read starts: it has no header for the range's
+  # last block and answers the newest piece only up to its own head. By the time the closing
+  # header is read it has caught up. The newest piece must come from the provider whose header
+  # opened the read, so a short newest piece is never served.
+  test "a newest piece from a provider that has caught up since is never served short",
+       %{chain: chain} do
+    headers = :atomics.new(1, [])
+    behind_at_first = fn n -> n == @head and :atomics.add_get(headers, 1, 1) == 1 end
+    behind = fn from, to -> from..min(to, @head - 3) end
+
+    start(chain, "split", [
+      {"a", 1_000, rows: behind, null_header: behind_at_first},
+      {"b", 1_000}
+    ])
+
+    response = get_logs(chain, @head - 2_999, @head)
+
+    assert length(response["result"]) == 3_000
+    assert List.last(response["result"])["blockNumber"] == Upstream.hex(@head)
+  end
+
+  # Provider a is on a losing branch when the read starts: it has no header for the last block
+  # yet, and it answers the newest piece with rows from abandoned blocks below the last block and
+  # no row at the last block. It then switches to the canonical branch. Rows below the last block
+  # are checked by no hash, so only a newest piece read between two headers from its own provider
+  # keeps them out.
+  test "abandoned rows below the newest block are never served", %{chain: chain} do
+    headers = :atomics.new(1, [])
+    switching = fn n -> n == @head and :atomics.add_get(headers, 1, 1) == 1 end
+
+    losing = fn n ->
+      if n in (@head - 2)..(@head - 1), do: canonical(n + 7_000_000), else: canonical(n)
+    end
+
+    below_last = fn from, to -> Enum.filter(from..to, &(&1 != @head)) end
+
+    start(chain, "split", [
+      {"a", 1_000, rows: below_last, row_hashes: losing, null_header: switching},
+      {"b", 1_000, rows: below_last}
+    ])
+
+    response = get_logs(chain, @head - 2_999, @head)
+
+    assert length(response["result"]) == 2_999
+
+    assert Enum.all?(
+             response["result"],
+             &(&1["blockHash"] == canonical(Upstream.number(&1["blockNumber"])))
+           )
+  end
+
+  # Provider a's newest block changes after it served the newest piece, and b's does not. The
+  # opening header, the newest piece and the closing header all move to b together: the closing
+  # header goes to the provider that read the newest piece, never to a by routing.
+  test "a newest piece whose provider moved on is read again with both headers elsewhere",
+       %{chain: chain} do
+    headers = :atomics.new(1, [])
+
+    moving = fn n ->
+      if n == @head and :atomics.add_get(headers, 1, 1) > 1,
+        do: canonical(n + 7_000_000),
+        else: canonical(n)
+    end
+
+    start(chain, "split", [{"a", 1_000, hashes: moving, row_hashes: &canonical/1}, {"b", 1_000}])
+
+    response = get_logs(chain, @head - 2_999, @head)
+
+    assert length(response["result"]) == 3_000
+    calls = calls()
+    assert for({name, "eth_getBlockByNumber", _params} <- calls, do: name) == ~w(a a b b)
+    newest = Upstream.hex(@head - 999)
+    assert for({name, "eth_getLogs", [%{"fromBlock" => ^newest}]} <- calls, do: name) == ~w(a b)
   end
 
   test "a tail that keeps changing fails the read instead of serving a mix", %{chain: chain} do

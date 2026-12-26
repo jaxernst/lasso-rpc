@@ -167,7 +167,8 @@ defmodule Lasso.RPC.LogSplitRead do
         deadline_us: RequestContext.deadline_us(ctx),
         floor_us: @floor_ms * 1_000,
         max_pieces: read.plan.log_range_pieces,
-        tail: read.to >= read.head - LogSplit.depth(read.block_time_ms) + 1
+        tail: read.to >= read.head - LogSplit.depth(read.block_time_ms) + 1,
+        compared: read.plan.verify_logs == "full"
       })
 
     {state, commands} = Split.step(state, :start, now_us())
@@ -181,6 +182,7 @@ defmodule Lasso.RPC.LogSplitRead do
       held: %{},
       bytes: 0,
       errors: %{},
+      header_error: nil,
       order: [],
       sent: sent,
       count: :counters.new(2, [:atomics])
@@ -291,6 +293,9 @@ defmodule Lasso.RPC.LogSplitRead do
     {{:piece, ref, {:failed, failure}}, run}
   end
 
+  defp keep_error(run, {:header, ref, {:failed, provider, error}, sends}),
+    do: {{:header, ref, {:failed, provider}, sends}, %{run | header_error: error}}
+
   defp keep_error(run, event), do: {event, run}
 
   defp forget(run, tag) do
@@ -308,7 +313,7 @@ defmodule Lasso.RPC.LogSplitRead do
     {[], start(run, ref, :header, count, work)}
   end
 
-  defp carry({:piece, ref, _index, {from, to}, excluded, until_us}, run) do
+  defp carry({:piece, ref, _index, {from, to}, excluded, until_us, pin}, run) do
     %{read: read, requester: requester} = run
 
     filter =
@@ -318,7 +323,7 @@ defmodule Lasso.RPC.LogSplitRead do
       })
 
     count = :counters.new(2, [:atomics])
-    opts = child_opts(run.ctx, until_us, excluded, count)
+    opts = %{child_opts(run.ctx, until_us, excluded, count) | provider_override: pin}
     work = fn -> piece(ref, {from, to}, requester.("eth_getLogs", [filter], opts)) end
     {[], start(run, ref, :piece, count, work)}
   end
@@ -333,7 +338,11 @@ defmodule Lasso.RPC.LogSplitRead do
   defp carry({kind, ref}, run) when kind in [:discard, :release] do
     {held, rest} = Map.split(run.held, [ref])
     release(held)
-    {[], %{run | held: rest}}
+
+    bytes =
+      Enum.reduce(held, 0, fn {_ref, %{response: r}}, acc -> acc + byte_size(r.raw_bytes) end)
+
+    {[], %{run | held: rest, bytes: run.bytes - bytes}}
   end
 
   defp start(run, ref, kind, count, work) do
@@ -389,16 +398,17 @@ defmodule Lasso.RPC.LogSplitRead do
     result =
       case decoded do
         {:ok, %{"hash" => hash}} when is_binary(hash) -> {:ok, hash}
-        _no_block -> {:failed, provider_id(header_ctx)}
+        _no_block -> :no_block
       end
 
     {{:header, ref, result, lane_sends(header_ctx)}, nil}
   end
 
   defp header(ref, {:error, error, header_ctx}) do
-    provider = JError.from(error).provider_id || provider_id(header_ctx)
+    error = JError.from(error)
     Capacity.release(error, :split_discarded)
-    {{:header, ref, {:failed, provider}, lane_sends(header_ctx)}, nil}
+    provider = error.provider_id || provider_id(header_ctx)
+    {{:header, ref, {:failed, provider, error}, lane_sends(header_ctx)}, nil}
   end
 
   defp piece(ref, range, {:ok, %Response.Success{} = response, piece_ctx}) do
@@ -446,8 +456,17 @@ defmodule Lasso.RPC.LogSplitRead do
         split = %{sources: sources, comparison: comparison, totals: totals}
         {:ok, response, %{ctx | log_split: split}}
 
-      :refused ->
+      {:refused, :response_too_large} ->
         {:error, too_large(), ctx}
+
+      {:refused, rejection} ->
+        error =
+          ErrorNormalizer.normalize({:local_capacity_rejection, rejection},
+            context: :transport,
+            transport: :http
+          )
+
+        {:error, error, ctx}
     end
   end
 
@@ -496,6 +515,12 @@ defmodule Lasso.RPC.LogSplitRead do
     {:error, error, run.ctx}
   end
 
+  defp finish({:error, :header, totals}, %{header_error: %JError{} = error} = run) do
+    report(run.ctx, :error, totals)
+    release(run.held)
+    {:error, error, run.ctx}
+  end
+
   defp finish({:error, reason, totals}, run) do
     report(run.ctx, :error, totals)
     release(run.held)
@@ -516,9 +541,9 @@ defmodule Lasso.RPC.LogSplitRead do
       nil ->
         {:ok, response}
 
-      {:error, _rejection} ->
+      {:error, rejection} ->
         Response.Success.release_capacity(kept, :split_discarded)
-        :refused
+        {:refused, rejection}
     end
   end
 
