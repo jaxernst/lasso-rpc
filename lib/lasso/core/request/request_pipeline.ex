@@ -57,6 +57,7 @@ defmodule Lasso.RPC.RequestPipeline do
   }
 
   alias Lasso.RPC.ProviderKnowledge.Decision, as: LearningDecision
+  alias Lasso.RPC.LogSplitRead
 
   alias Lasso.RPC.ProviderKnowledge.ShadowAgreement
 
@@ -196,9 +197,18 @@ defmodule Lasso.RPC.RequestPipeline do
       )
 
     ctx = HeadPolicy.initialize(ctx)
-    walk = new_walk(ctx, caller_guard)
+    ctx = if method == "eth_getLogs", do: capture_routing(ctx), else: ctx
+    whole = fn -> walk_request(execution_scope, caller_guard, ctx) end
 
-    walk
+    case LogSplitRead.engaged(ctx, ctx.routing_capture) do
+      nil -> whole.()
+      read -> LogSplitRead.run(read, ctx, whole, LogSplitRead.requester(ctx, &execute_owned/5))
+    end
+  end
+
+  defp walk_request(execution_scope, caller_guard, ctx) do
+    ctx
+    |> new_walk(caller_guard)
     |> Lasso.RPC.RequestRunner.run()
     |> TransactionConfirmation.confirm(
       execution_scope,

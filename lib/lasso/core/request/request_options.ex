@@ -24,6 +24,8 @@ defmodule Lasso.RPC.RequestOptions do
             provider_override: nil,
             # Providers this request may not reach, through selection, failover or a pin.
             exclude_providers: [],
+            # A piece of a split eth_getLogs read, which is never split again.
+            split_piece: false,
             # Internal owned backfill: borrow this captured route without reselection.
             captured_channel: nil,
             transport: nil,
@@ -53,6 +55,7 @@ defmodule Lasso.RPC.RequestOptions do
           strategy: strategy,
           provider_override: String.t() | nil,
           exclude_providers: [String.t()],
+          split_piece: boolean(),
           captured_channel: Lasso.RPC.Channel.t() | {:unavailable, map()} | nil,
           transport: transport,
           ingress_transport: ingress_transport(),

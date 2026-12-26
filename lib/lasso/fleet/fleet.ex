@@ -448,7 +448,9 @@ defmodule Lasso.Fleet do
       end) ->
         {:error, :invalid_verify_logs}
 
-      Enum.any?(chains, fn {_, chain} -> Map.get(chain, :split_logs, "off") not in ["off", "on"] end) ->
+      Enum.any?(chains, fn {_, chain} ->
+        Map.get(chain, :split_logs, "off") not in ["off", "on"]
+      end) ->
         {:error, :invalid_split_logs}
 
       Enum.any?(chains, fn {_, chain} -> Map.get(chain, :head_policy) == "global" end) and
