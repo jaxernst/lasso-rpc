@@ -96,10 +96,23 @@ defmodule Lasso.RPC.LogQuorum do
 
   defp wide(_ctx), do: nil
 
-  @doc "The settlement a request's comparison runs under."
+  @doc """
+  The settlement a request's comparison runs under. `:lasso, :log_quorum_proof_extend_ms`, unset
+  by default, lets a proof cut off at its deadline whose disagreement would end in the error be
+  read once more, until that long after the proof began.
+  """
   @spec settings() :: Quorum.settings()
-  def settings,
-    do: %{@settings | on_dispute: LassoCore.LogEvidence.on_dispute(), observe: false}
+  def settings do
+    settings = %{@settings | on_dispute: LassoCore.LogEvidence.on_dispute(), observe: false}
+
+    case Application.get_env(:lasso, :log_quorum_proof_extend_ms) do
+      ms when is_integer(ms) and ms * 1_000 > settings.proof_us ->
+        Map.put(settings, :extend_us, ms * 1_000)
+
+      _off ->
+        settings
+    end
+  end
 
   defp range(%{prepared_request: %{log_filter: %{block: {:range, from, to}}}})
        when is_integer(from) and is_integer(to),
