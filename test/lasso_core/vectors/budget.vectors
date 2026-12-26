@@ -214,3 +214,18 @@
                             candidate_admission_limit => 16,
                             dispatched_channels => [{<<"a">>,http}]},
                           709}}}.
+
+%% A first try waits at most 30 s for its upstream, so a hung one leaves the rest of a long
+%% timeout to the next; a 45 s timeout keeps its 60% share.
+{reserve_dispatch,[#{deadline_us => 60000000,execution_safety => replay_safe,dispatch_count => 0,execution_nonce => <<"n">>,candidate_admission_count => 0,dispatched_channels => [],original_timeout_ms => 60000,dispatch_limit => 3,candidate_admission_limit => 16,classified_by => registry},<<"a">>,http,0,fallback_available],
+ {ok,{ok,#{deadline_us => 60000000,execution_safety => replay_safe,dispatch_count => 1,execution_nonce => <<"n">>,candidate_admission_count => 0,dispatched_channels => [{<<"a">>,http}],original_timeout_ms => 60000,dispatch_limit => 3,candidate_admission_limit => 16,classified_by => registry},30000}}}.
+{reserve_dispatch,[#{deadline_us => 300000000,execution_safety => replay_safe,dispatch_count => 0,execution_nonce => <<"n">>,candidate_admission_count => 0,dispatched_channels => [],original_timeout_ms => 300000,dispatch_limit => 3,candidate_admission_limit => 16,classified_by => registry},<<"a">>,http,0,fallback_available],
+ {ok,{ok,#{deadline_us => 300000000,execution_safety => replay_safe,dispatch_count => 1,execution_nonce => <<"n">>,candidate_admission_count => 0,dispatched_channels => [{<<"a">>,http}],original_timeout_ms => 300000,dispatch_limit => 3,candidate_admission_limit => 16,classified_by => registry},30000}}}.
+{reserve_dispatch,[#{deadline_us => 45000000,execution_safety => replay_safe,dispatch_count => 0,execution_nonce => <<"n">>,candidate_admission_count => 0,dispatched_channels => [],original_timeout_ms => 45000,dispatch_limit => 3,candidate_admission_limit => 16,classified_by => registry},<<"a">>,http,0,fallback_available],
+ {ok,{ok,#{deadline_us => 45000000,execution_safety => replay_safe,dispatch_count => 1,execution_nonce => <<"n">>,candidate_admission_count => 0,dispatched_channels => [{<<"a">>,http}],original_timeout_ms => 45000,dispatch_limit => 3,candidate_admission_limit => 16,classified_by => registry},27000}}}.
+
+%% A raw transaction send waits at most 30 s for each upstream too.
+{reserve_dispatch,[#{deadline_us => 300000000,execution_safety => raw_transaction_broadcast,dispatch_count => 0,execution_nonce => <<"n">>,candidate_admission_count => 0,dispatched_channels => [],original_timeout_ms => 300000,dispatch_limit => 3,candidate_admission_limit => 16,classified_by => registry},<<"a">>,http,0,fallback_available],
+ {ok,{ok,#{deadline_us => 300000000,execution_safety => raw_transaction_broadcast,dispatch_count => 1,execution_nonce => <<"n">>,candidate_admission_count => 0,dispatched_channels => [{<<"a">>,http}],original_timeout_ms => 300000,dispatch_limit => 3,candidate_admission_limit => 16,classified_by => registry},30000}}}.
+{reserve_dispatch,[#{deadline_us => 300000000,execution_safety => raw_transaction_broadcast,dispatch_count => 1,execution_nonce => <<"n">>,candidate_admission_count => 0,dispatched_channels => [{<<"a">>,http}],original_timeout_ms => 300000,dispatch_limit => 3,candidate_admission_limit => 16,classified_by => registry},<<"b">>,http,0,no_fallback],
+ {ok,{ok,#{deadline_us => 300000000,execution_safety => raw_transaction_broadcast,dispatch_count => 2,execution_nonce => <<"n">>,candidate_admission_count => 0,dispatched_channels => [{<<"b">>,http},{<<"a">>,http}],original_timeout_ms => 300000,dispatch_limit => 3,candidate_admission_limit => 16,classified_by => registry},30000}}}.

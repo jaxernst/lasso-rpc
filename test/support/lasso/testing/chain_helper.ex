@@ -99,6 +99,7 @@ defmodule Lasso.Testing.ChainHelper do
         block_time_ms: data["block_time_ms"],
         providers: providers,
         routing: routing,
+        timeouts: data["timeouts"] || %{},
         websocket: Document.websocket(data["websocket"], data),
         monitoring: Document.monitoring(data["monitoring"] || %{}, data["block_time_ms"])
       }

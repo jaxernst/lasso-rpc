@@ -48,6 +48,8 @@ defmodule Lasso.Config.FileSchema do
          "category" => :string
        }}
   }
+  # The longest method timeout a chain can set.
+  @max_timeout_ms 300_000
   @routes {:routes, %{"only" => {:list, :string}, "prefer" => {:list, :string}}}
   @provider %{
     "id" => :slug,
@@ -84,6 +86,7 @@ defmodule Lasso.Config.FileSchema do
     "head_policy" => {:enum, ["off", "local", "global"]},
     "verify_logs" => :log_check_level,
     "routes" => @routes,
+    "timeouts" => {:map, :method, :timeout},
     "providers" => {:list, @provider},
     "monitoring" => @monitoring,
     "selection" => %{"max_lag_blocks" => :retired, "archival_threshold" => :nonnegative},
@@ -233,6 +236,28 @@ defmodule Lasso.Config.FileSchema do
       if reason = ChainConfig.Routing.key_error(key), do: invalid!(key_path(path, key), reason)
       validate!(route, entry, key_path(path, key))
     end)
+  end
+
+  defp validate!(value, {:map, key_type, type}, path)
+       when is_map(value) and not is_struct(value) do
+    Enum.each(value, fn {key, field} ->
+      validate!(key, key_type, key_path(path, key))
+      validate!(field, type, key_path(path, key))
+    end)
+  end
+
+  defp validate!(value, :method, path) do
+    unless is_binary(value) and value =~ ~r/^[A-Za-z][A-Za-z0-9_]*$/,
+      do: invalid!(path, "expected a JSON-RPC method name")
+  end
+
+  defp validate!(value, :timeout, path) do
+    unless is_integer(value) and value > 0 and value <= @max_timeout_ms,
+      do:
+        invalid!(
+          path,
+          "expected milliseconds from 1 to #{@max_timeout_ms}; found #{found_number(value)}"
+        )
   end
 
   # A retired field still loads so an upgrade never takes a profile offline; the
@@ -412,6 +437,7 @@ defmodule Lasso.Config.FileSchema do
   defp expected(:slug), do: "URL-safe identifier string"
   defp expected({:list, _}), do: "list"
   defp expected({:routes, _}), do: "mapping keyed by method name or sends"
+  defp expected({:map, :method, _}), do: "mapping keyed by method name"
   defp expected(type) when is_map(type), do: "mapping"
   defp expected(type), do: to_string(type)
 

@@ -80,6 +80,7 @@ chains:
 | `head_policy` | string | No | `off` (default), `local` (one running instance), or `global` ([durable fleet setup](BLOCK_CONTINUITY_OPERATIONS.md)). Covers block choice, not automatic pinning of state reads. |
 | `verify_logs` | string | No | `off` (default) or `full`, which checks `eth_getLogs` answers against block evidence. See [Log verification](#log-verification). |
 | `block_time_ms` | integer | No | Average block time in milliseconds. Head comparison uses it to credit observations and size the head band and reference window, and with `head_policy` on it sets the floor lifetime (2 s plus one block time). Without it, all of these use the value for the chain ID in the copy of `config/profiles/public.yml` that Lasso was built with (a `public.yml` edited or mounted later does not change it), or 12000 for a chain Lasso does not ship. In that last case a chain with at least two upstreams gets a warning, logged when the node first publishes the chain and again after its configuration changes or the node restarts. An explicit value always wins. Head-poll intervals and observation freshness read only this field, never the shipped value. See [Head freshness](ROUTING.md#head-freshness). |
+| `timeouts` | mapping | No | Milliseconds a method's request may take on this chain, by method name, from 1 to 300000. See [Timeouts](#timeouts). |
 
 ### Log verification
 
@@ -195,6 +196,53 @@ Limits:
 A shorter `chain_identity_interval_ms` narrows the scheduled window at the cost
 of one `eth_chainId` call per upstream per interval: 48 a day at the default, 288
 a day at 5 minutes, plus any probes that request timeouts or far heads ask for.
+
+### Timeouts
+
+Each request has one deadline for all its tries, set by its method. A chain's
+`timeouts` change it for that chain, and a reload applies them to new requests:
+
+```yaml
+chains:
+  ethereum:
+    timeouts:
+      eth_getLogs: 60000
+      debug_traceBlockByNumber: 120000
+```
+
+Without a value, a method keeps its default: 1 s for `eth_blockNumber`,
+`eth_chainId`, `net_version` and `web3_clientVersion`; 2 s for balances, nonces,
+code, gas price, blocks, transactions by hash and `eth_newFilter`; 3 s for
+`eth_getTransactionReceipt`; 5 s for `eth_call`, `eth_estimateGas`, `eth_getLogs`
+and `eth_getFilterLogs`; 10 s for `eth_getProof` and any other method; 30 s for
+`debug_traceTransaction` and 45 s for `debug_traceBlock`. Over HTTP and WebSocket a
+request past its deadline gets `-32007`.
+
+- A read can try up to three providers inside its deadline. When another provider
+  could answer, the first try waits at most 60% of the deadline and never more than
+  30 s, then Lasso gives up on it and asks the next provider with the time left. A
+  provider that hangs holds a read for at most 30 s, and the given-up try doesn't
+  count against its circuit breaker. Each try of an `eth_sendRawTransaction` also
+  waits at most 30 s.
+- So with more than one provider, a read that takes T seconds on every provider,
+  with T over 30, needs a limit of at least T + 30 s. Under a 60 s limit, a read
+  that takes 40 s everywhere fails with `-32007`; under 71 s it answers after
+  about 70 s, from the second provider. With one provider, the limit itself is
+  enough.
+- Set your client's own timeout above the deadline, or it hangs up first. A load
+  balancer or proxy in front of Lasso with a 60 s idle limit cuts a longer request
+  whatever Lasso allows, so raise its limit too. Over HTTP/2, Lasso can't raise
+  its own 60 s limit either: a request is cut once the connection carries nothing
+  for 60 s, so a client that waits longer in silence should use HTTP/1.1.
+- An HTTP/1.1 connection normally closes after 60 s with nothing received. Once a
+  request whose deadline is over 55 s has been read, Lasso raises that limit for
+  the request to its deadline plus 5 s, or a batch's longest, and the connection
+  goes back to 60 s when the request ends, with an answer, an error or a timeout.
+  A client that stalls while sending its body is still cut at 60 s.
+- A value applies to client requests on this chain. Lasso's own head polls,
+  subscription backfill and latency hedges keep the defaults.
+- A load or reload fails, naming the field, on a key that isn't a method name or a
+  value outside 1 to 300000.
 
 ### Monitoring
 

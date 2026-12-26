@@ -18,6 +18,7 @@ defmodule Lasso.Config.ChainConfig do
           verify_logs: String.t(),
           providers: [__MODULE__.Provider.t()],
           routing: __MODULE__.Routing.t() | nil,
+          timeouts: %{optional(String.t()) => pos_integer()},
           monitoring: __MODULE__.Monitoring.t(),
           websocket: __MODULE__.Websocket.t(),
           topology: __MODULE__.Topology.t() | nil
@@ -35,6 +36,7 @@ defmodule Lasso.Config.ChainConfig do
     :topology,
     head_policy: "off",
     verify_logs: "off",
+    timeouts: %{},
     url_aliases: []
   ]
 

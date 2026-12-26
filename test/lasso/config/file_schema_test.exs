@@ -42,6 +42,37 @@ defmodule Lasso.Config.FileSchemaTest do
     end
   end
 
+  test "timeouts load by method name and refuse values outside 1 to 300000", ctx do
+    write_profile(ctx, body())
+    assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
+    assert spec.chains["local"].timeouts == %{}
+
+    write_profile(ctx, body("url: https://rpc.example.com", "timeouts: {eth_getLogs: 60000}"))
+    assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
+    assert spec.chains["local"].timeouts == %{"eth_getLogs" => 60_000}
+
+    for value <- ["0", "300001", "\"60000\"", "1.5", "null"] do
+      write_profile(
+        ctx,
+        body("url: https://rpc.example.com", "timeouts: {eth_getLogs: #{value}}")
+      )
+
+      assert {:error,
+              {:invalid_profile_config, "profile.public.chains.local.timeouts.eth_getLogs",
+               reason}} =
+               FileBackend.load(ctx.backend, "public")
+
+      assert reason =~ "1 to 300000"
+    end
+
+    for timeouts <- ["{\"eth getLogs\": 1000}", "[eth_getLogs]", "60000"] do
+      write_profile(ctx, body("url: https://rpc.example.com", "timeouts: #{timeouts}"))
+
+      assert {:error, {:invalid_profile_config, "profile.public.chains.local.timeouts" <> _, _}} =
+               FileBackend.load(ctx.backend, "public")
+    end
+  end
+
   test "verify_logs is off unless set, and an unknown level is refused by name", ctx do
     write_profile(ctx, body())
     assert {:ok, spec} = FileBackend.load(ctx.backend, "public")

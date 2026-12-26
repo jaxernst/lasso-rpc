@@ -324,6 +324,7 @@ defmodule Lasso.Config.Backend.File do
       verify_logs: Map.get(chain_data, "verify_logs", "off"),
       providers: providers,
       routing: parse_routing!(chain_name, chain_data, providers),
+      timeouts: Map.get(chain_data, "timeouts", %{}),
       monitoring:
         Document.monitoring(chain_data["monitoring"] || %{}, chain_data["block_time_ms"]),
       websocket: Document.websocket(chain_data["websocket"], chain_data),
