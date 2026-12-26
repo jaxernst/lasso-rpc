@@ -16,8 +16,8 @@ defmodule Lasso.Config.ChainConfig do
           block_time_ms: non_neg_integer() | nil,
           head_policy: String.t(),
           verify_logs: String.t(),
-          split_logs: String.t(),
-          split_logs_max_pieces: pos_integer(),
+          log_ranges: String.t(),
+          log_range_pieces: pos_integer(),
           providers: [__MODULE__.Provider.t()],
           routing: __MODULE__.Routing.t() | nil,
           monitoring: __MODULE__.Monitoring.t(),
@@ -37,8 +37,8 @@ defmodule Lasso.Config.ChainConfig do
     :topology,
     head_policy: "off",
     verify_logs: "off",
-    split_logs: "off",
-    split_logs_max_pieces: 32,
+    log_ranges: "single",
+    log_range_pieces: 32,
     url_aliases: []
   ]
 

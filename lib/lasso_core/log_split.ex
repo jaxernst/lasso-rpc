@@ -16,7 +16,8 @@ defmodule LassoCore.LogSplit do
   when it ran out of time, `:failed` when it failed otherwise. The chain's unsettled depth is
   `depth/1` blocks below the head.
 
-  Settings are `split?`, `max_pieces`, `floor_ms`, the least time an attempt gets, and
+  Settings are `split?`, `max_pieces`, `window`, how many pieces are read at once, `floor_ms`,
+  the least time an attempt gets, and
   `first_try_percent`, the share of the time left the whole send gets, as
   `LassoCore.Budget.first_try_percent/0` sets it for a first try.
 
@@ -39,7 +40,7 @@ defmodule LassoCore.LogSplit do
   A resting provider and one whose whole send failed are left out of the plan from the start.
   Pieces use the widest span two distinct known operators take, when the read then fits in
   `max_pieces`, and otherwise the widest span one ready provider takes. A plan is admitted only
-  when every piece and the header read get the floor before the deadline and the budgets of the
+  when every round of `window` pieces and the header read get the floor before the deadline and the budgets of the
   providers that take the span cover every piece.
   """
 
@@ -66,6 +67,7 @@ defmodule LassoCore.LogSplit do
   @type settings :: %{
           split?: boolean(),
           max_pieces: pos_integer(),
+          window: pos_integer(),
           floor_ms: pos_integer(),
           first_try_percent: pos_integer()
         }
@@ -266,9 +268,12 @@ defmodule LassoCore.LogSplit do
   defp admitted?(read, ready, settings, span, count),
     do: timely?(read, settings, count) and covered?(ready, span, count)
 
-  # Every piece and the header read before serving get the floor before the deadline.
-  defp timely?(%{now_ms: now_ms, deadline_ms: deadline_ms}, %{floor_ms: floor_ms}, count),
-    do: (count + 1) * floor_ms <= deadline_ms - now_ms
+  # Every round of `window` pieces and the header read before serving get the floor before the
+  # deadline.
+  defp timely?(%{now_ms: now_ms, deadline_ms: deadline_ms}, settings, count) do
+    %{floor_ms: floor_ms, window: window} = settings
+    (div(count + window - 1, window) + 1) * floor_ms <= deadline_ms - now_ms
+  end
 
   defp covered?(ready, span, count) do
     budgets =

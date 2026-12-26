@@ -1,6 +1,6 @@
 defmodule Lasso.RPC.LogSplitRead do
   @moduledoc """
-  A numeric `eth_getLogs` read on a `split_logs: on` chain, sent whole or as pieces as
+  A numeric `eth_getLogs` read on a `log_ranges: on` chain, sent whole or as pieces as
   `LassoCore.LogSplit` plans it, with the pieces run by `LassoCore.Engine.Split`.
 
   The plan's input is read once: each provider of the route capture with its operator key, its
@@ -37,13 +37,13 @@ defmodule Lasso.RPC.LogSplitRead do
   @doc """
   The read to plan, or `nil` when splitting does not apply: another method, a range not given
   by two block numbers, a pinned request, a piece of a split read, or a chain without
-  `split_logs: on`.
+  `log_ranges: on`.
   """
   @spec engaged(RequestContext.t(), term()) :: map() | nil
   def engaged(%RequestContext{method: "eth_getLogs", opts: opts} = ctx, capture) do
     with nil <- opts.split_sends,
          nil <- opts.provider_override,
-         {:ok, _snapshot, %{split_logs: "on"} = plan} <- capture,
+         {:ok, _snapshot, %{log_ranges: "split"} = plan} <- capture,
          [%{"fromBlock" => from, "toBlock" => to} = filter] <- ctx.rpc_request["params"],
          false <- Map.has_key?(filter, "blockHash"),
          {:ok, from} <- Quantity.decode(from),
@@ -150,7 +150,7 @@ defmodule Lasso.RPC.LogSplitRead do
         parallel: @window,
         deadline_us: RequestContext.deadline_us(ctx),
         floor_us: @floor_ms * 1_000,
-        max_pieces: read.plan.split_logs_max_pieces,
+        max_pieces: read.plan.log_range_pieces,
         tail: read.to >= read.head - LogSplit.depth(read.block_time_ms) + 1
       })
 
@@ -506,7 +506,8 @@ defmodule Lasso.RPC.LogSplitRead do
   defp settings(%{plan: plan}),
     do: %{
       split?: true,
-      max_pieces: plan.split_logs_max_pieces,
+      max_pieces: plan.log_range_pieces,
+      window: @window,
       floor_ms: @floor_ms,
       first_try_percent: Budget.first_try_percent()
     }

@@ -1,6 +1,6 @@
 defmodule Lasso.Integration.LogSplitTest do
   @moduledoc """
-  Wide `eth_getLogs` reads on a `split_logs: on` chain, served by local fake upstreams that hold
+  Wide `eth_getLogs` reads on a `log_ranges: on` chain, served by local fake upstreams that hold
   one log per block, refuse ranges wider than their own limit and count every call.
   """
   use ExUnit.Case, async: false
@@ -143,7 +143,7 @@ defmodule Lasso.Integration.LogSplitTest do
   test "a range no provider takes whole is read as pieces and joined in block order", %{
     chain: chain
   } do
-    start(chain, "on", [{"a", 1_000}, {"b", 1_000}])
+    start(chain, "split", [{"a", 1_000}, {"b", 1_000}])
     test = self()
     handler = "log-split-#{chain}"
 
@@ -168,8 +168,8 @@ defmodule Lasso.Integration.LogSplitTest do
     assert length(for {_name, "eth_getBlockByNumber", _params} <- calls, do: :header) == 2
   end
 
-  test "with split_logs off the same read is refused with zero calls", %{chain: chain} do
-    start(chain, "off", [{"a", 1_000}, {"b", 1_000}])
+  test "with log_ranges off the same read is refused with zero calls", %{chain: chain} do
+    start(chain, "single", [{"a", 1_000}, {"b", 1_000}])
 
     response = get_logs(chain, 10_001, 13_000)
 
@@ -178,7 +178,7 @@ defmodule Lasso.Integration.LogSplitTest do
   end
 
   test "a read one provider takes whole is sent whole, once", %{chain: chain} do
-    start(chain, "on", [{"a", 5_000}, {"b", 1_000}])
+    start(chain, "split", [{"a", 5_000}, {"b", 1_000}])
 
     response = get_logs(chain, 10_001, 13_000)
 
@@ -189,7 +189,7 @@ defmodule Lasso.Integration.LogSplitTest do
   test "a split read reads its last block's hash before and after the pieces", %{
     chain: chain
   } do
-    start(chain, "on", [{"a", 1_000}, {"b", 1_000}])
+    start(chain, "split", [{"a", 1_000}, {"b", 1_000}])
 
     response = get_logs(chain, @head - 2_999, @head)
 
@@ -201,7 +201,7 @@ defmodule Lasso.Integration.LogSplitTest do
   test "a piece no provider can serve fails the whole read, never a shorter list", %{
     chain: chain
   } do
-    start(chain, "on", [{"a", 1_000, fail: :always}, {"b", 1_000, fail: :always}])
+    start(chain, "split", [{"a", 1_000, fail: :always}, {"b", 1_000, fail: :always}])
 
     response = get_logs(chain, 10_001, 13_000)
 
@@ -212,7 +212,7 @@ defmodule Lasso.Integration.LogSplitTest do
   test "a piece one provider fails is served by another, and the read stays whole", %{
     chain: chain
   } do
-    start(chain, "on", [{"a", 1_000, fail: fn from, _to -> from == 11_001 end}, {"b", 1_000}])
+    start(chain, "split", [{"a", 1_000, fail: fn from, _to -> from == 11_001 end}, {"b", 1_000}])
 
     response = get_logs(chain, 10_001, 13_000)
 
@@ -227,7 +227,7 @@ defmodule Lasso.Integration.LogSplitTest do
 
   test "rows outside their piece never reach the client", %{chain: chain} do
     outside = fn from, to -> Enum.concat(from..to, [to + 1]) end
-    start(chain, "on", [{"a", 1_000, rows: outside}, {"b", 1_000, rows: outside}])
+    start(chain, "split", [{"a", 1_000, rows: outside}, {"b", 1_000, rows: outside}])
 
     response = get_logs(chain, 10_001, 13_000)
 
@@ -236,7 +236,7 @@ defmodule Lasso.Integration.LogSplitTest do
   end
 
   test "under verify_logs full every piece is compared with another operator", %{chain: chain} do
-    start(chain, "on", [{"a", 1_000}, {"b", 1_000}], "full")
+    start(chain, "split", [{"a", 1_000}, {"b", 1_000}], "full")
 
     response = get_logs(chain, 10_001, 13_000)
 
@@ -252,7 +252,7 @@ defmodule Lasso.Integration.LogSplitTest do
 
   test "a piece missing a log is never served short", %{chain: chain} do
     short = fn from, to -> Enum.reject(from..to, &(&1 == 11_500)) end
-    start(chain, "on", [{"a", 1_000, rows: short}, {"b", 1_000}], "full")
+    start(chain, "split", [{"a", 1_000, rows: short}, {"b", 1_000}], "full")
 
     response = get_logs(chain, 10_001, 13_000)
 
@@ -266,7 +266,7 @@ defmodule Lasso.Integration.LogSplitTest do
   end
 
   test "a read's own sends stay within its pieces and four spare", %{chain: chain} do
-    start(chain, "on", [
+    start(chain, "split", [
       {"a", 1_000, fail: :always},
       {"b", 1_000, fail: :always},
       {"c", 1_000}
@@ -283,7 +283,7 @@ defmodule Lasso.Integration.LogSplitTest do
   end
 
   test "a read needing more pieces than allowed is refused with zero calls", %{chain: chain} do
-    start(chain, "on", [{"a", 1_000}, {"b", 1_000}])
+    start(chain, "split", [{"a", 1_000}, {"b", 1_000}])
 
     response = get_logs(chain, 10_001, 50_000)
 
@@ -293,7 +293,7 @@ defmodule Lasso.Integration.LogSplitTest do
 
   test "a piece too large to answer is halved once and the read stays whole", %{chain: chain} do
     dense = fn from, to -> from <= 10_500 and to >= 10_500 and to - from + 1 > 600 end
-    start(chain, "on", [{"a", 1_000, too_many: dense}])
+    start(chain, "split", [{"a", 1_000, too_many: dense}])
 
     response = get_logs(chain, 10_001, 13_000)
 
@@ -307,7 +307,7 @@ defmodule Lasso.Integration.LogSplitTest do
 
   test "a read whose providers all rest gets the rate error with its retry time, and no send",
        %{chain: chain} do
-    start(chain, "on", [{"a", 1_000, fail: :rate}, {"b", 1_000, fail: :rate}])
+    start(chain, "split", [{"a", 1_000, fail: :rate}, {"b", 1_000, fail: :rate}])
 
     assert get_logs(chain, 10_001, 13_000)["error"]
     flush()
@@ -321,7 +321,7 @@ defmodule Lasso.Integration.LogSplitTest do
 
   test "a piece still too large once halved fails the read", %{chain: chain} do
     dense = fn from, to -> from <= 10_500 and to >= 10_500 and to - from + 1 > 100 end
-    start(chain, "on", [{"a", 1_000, too_many: dense}])
+    start(chain, "split", [{"a", 1_000, too_many: dense}])
 
     response = get_logs(chain, 10_001, 13_000)
 
@@ -332,7 +332,7 @@ defmodule Lasso.Integration.LogSplitTest do
 
   test "a range older than every provider's history is refused as a whole read is, with zero calls",
        %{chain: chain} do
-    start(chain, "on", [
+    start(chain, "split", [
       {"a", 1_000, history: %{block: 20_000}},
       {"b", 1_000, history: %{block: 20_000}}
     ])
@@ -347,7 +347,7 @@ defmodule Lasso.Integration.LogSplitTest do
        %{chain: chain} do
     budget = %{requests_per_second: 1 / 86_400, burst: 4}
 
-    start(chain, "on", [
+    start(chain, "split", [
       {"a", 1_000, budget: budget},
       {"b", 1_000, budget: budget},
       {"c", 1_000, history: %{block: 30_000}}
@@ -363,7 +363,7 @@ defmodule Lasso.Integration.LogSplitTest do
        %{chain: chain} do
     slow = fn from, _to -> if from == 12_001, do: 0, else: 1_000 end
     final = fn from, _to -> if from == 12_001, do: :final, else: false end
-    start(chain, "on", [{"a", 1_000, fail: final, delay: slow}, {"b", 1_000, delay: slow}])
+    start(chain, "split", [{"a", 1_000, fail: final, delay: slow}, {"b", 1_000, delay: slow}])
 
     {elapsed_us, response} = :timer.tc(fn -> get_logs(chain, 10_001, 13_000) end)
 
@@ -377,7 +377,7 @@ defmodule Lasso.Integration.LogSplitTest do
 
   test "one provider that refuses a second call at once serves the read whole or answers its rate error, then rests",
        %{chain: chain} do
-    start(chain, "on", [{"a", 1_000, alone: true, delay: fn _from, _to -> 200 end}])
+    start(chain, "split", [{"a", 1_000, alone: true, delay: fn _from, _to -> 200 end}])
 
     response = get_logs(chain, 10_001, 13_000)
 
@@ -397,7 +397,7 @@ defmodule Lasso.Integration.LogSplitTest do
   end
 
   test "a chain's piece cap decides which reads split", %{chain: chain} do
-    start(chain, "on", [{"a", 1_000}, {"b", 1_000}], "off", %{split_logs_max_pieces: 4})
+    start(chain, "split", [{"a", 1_000}, {"b", 1_000}], "off", %{log_range_pieces: 4})
 
     assert length(get_logs(chain, 10_001, 13_000)["result"]) == 3_000
     flush()
@@ -411,7 +411,7 @@ defmodule Lasso.Integration.LogSplitTest do
   } do
     {hashes, on_header} = reorging(:once)
     upstream = [hashes: hashes, on_header: on_header]
-    start(chain, "on", [{"a", 1_000, upstream}, {"b", 1_000, upstream}])
+    start(chain, "split", [{"a", 1_000, upstream}, {"b", 1_000, upstream}])
 
     response = get_logs(chain, @head - 2_999, @head)
 
@@ -427,7 +427,7 @@ defmodule Lasso.Integration.LogSplitTest do
   test "a tail that keeps changing fails the read instead of serving a mix", %{chain: chain} do
     {hashes, on_header} = reorging(:every)
     upstream = [hashes: hashes, on_header: on_header]
-    start(chain, "on", [{"a", 1_000, upstream}, {"b", 1_000, upstream}])
+    start(chain, "split", [{"a", 1_000, upstream}, {"b", 1_000, upstream}])
 
     response = get_logs(chain, @head - 2_999, @head)
 
@@ -445,7 +445,7 @@ defmodule Lasso.Integration.LogSplitTest do
             display_name: "Log split",
             providers: [],
             block_time_ms: 2_000,
-            split_logs: split,
+            log_ranges: split,
             verify_logs: verify
           },
           settings

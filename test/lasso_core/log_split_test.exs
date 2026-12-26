@@ -6,6 +6,7 @@ defmodule LassoCore.LogSplitTest do
   @settings %{
     split?: true,
     max_pieces: 8,
+    window: 4,
     floor_ms: 250,
     first_try_percent: LassoCore.Budget.first_try_percent()
   }
@@ -154,7 +155,19 @@ defmodule LassoCore.LogSplitTest do
 
     test "a deadline that covers fewer pieces names fewer" do
       providers = [provider("a", 10_000), provider("b", 10_000)]
-      assert {:range, 30_000} == plan(read(1, 50_000, deadline_ms: 1_000), providers)
+      assert {:range, 40_000} == plan(read(1, 50_000, deadline_ms: 500), providers)
+    end
+
+    test "pieces are read four at once, so the deadline admits four pieces for each floor" do
+      providers = [provider("a", 1_000), provider("b", 1_000)]
+      settings = %{@settings | max_pieces: 128}
+
+      assert {:pieces, %{pieces: pieces}} = LogSplit.plan(read(1, 76_000), providers, settings)
+      assert length(pieces) == 76
+      assert {:range, 76_000} == LogSplit.plan(read(1, 80_000), providers, settings)
+
+      assert {:range, 19_000} ==
+               LogSplit.plan(read(1, 80_000), providers, %{settings | window: 1})
     end
 
     test "a refusal names today's size with splitting off and the widest admitted range with it on" do
@@ -234,7 +247,7 @@ defmodule LassoCore.LogSplitTest do
     end
 
     test "the read's own error, with no further calls, when it doesn't", %{providers: providers} do
-      settings = %{@settings | first_try_percent: 80}
+      settings = %{@settings | first_try_percent: 90}
       timed_out = LogSplit.whole_ms(read(1, 50_000), settings)
       read = read(1, 50_000, failed: ["a"], whole: :timeout, now_ms: timed_out)
 
