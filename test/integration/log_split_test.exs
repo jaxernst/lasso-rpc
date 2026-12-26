@@ -869,6 +869,50 @@ defmodule Lasso.Integration.LogSplitTest do
     assert response["lasso_meta"]["log_split"]["pieces"] == ["b", "b", "b"]
   end
 
+  # Both providers take the range whole and answer it slowly. No timeout on the whole send
+  # could become pieces, so it keeps the full deadline, as with splitting off.
+  test "a slow whole answer that no pieces could replace keeps the full deadline", %{chain: chain} do
+    slow = fn _from, _to -> 2_500 end
+    start(chain, "split", [{"a", 3_000, delay: slow}, {"b", 3_000, delay: slow}])
+
+    response = get_logs(chain, @head - 2_999, @head)
+
+    assert length(response["result"]) == 3_000
+    assert response["lasso_meta"]["log_split"] == nil
+  end
+
+  test "a slow whole answer from the only provider keeps the full deadline", %{chain: chain} do
+    start(chain, "split", [{"a", 3_000, delay: fn _from, _to -> 2_500 end}])
+
+    assert length(get_logs(chain, @head - 2_999, @head)["result"]) == 3_000
+  end
+
+  # a takes the range whole but hangs; b takes pieces. The whole send is cut to its share so the
+  # pieces keep the rest, and the cut counts against no one: our cut is no failure of a.
+  test "a whole send that hangs where pieces can follow is cut, and the cut is no failure",
+       %{chain: chain} do
+    watch_breaker_failures(chain)
+    start(chain, "split", [{"a", 3_000, delay: fn _from, _to -> 8_000 end}, {"b", 1_000}])
+
+    response = get_logs(chain, @head - 2_999, @head)
+
+    assert length(response["result"]) == 3_000
+    assert response["lasso_meta"]["log_split"]["pieces"] == ["b", "b", "b"]
+    refute_received {:breaker_failure, _meta}
+  end
+
+  # The price of the cut: a healthy whole answer that comes after the share, where pieces were
+  # possible, is cut and the range is read as pieces instead.
+  test "a whole answer later than its share is read as pieces where pieces are possible",
+       %{chain: chain} do
+    start(chain, "split", [{"a", 3_000, delay: fn _from, _to -> 3_100 end}, {"b", 1_000}])
+
+    response = get_logs(chain, @head - 2_999, @head)
+
+    assert length(response["result"]) == 3_000
+    assert response["lasso_meta"]["log_split"]["pieces"] == ["b", "b", "b"]
+  end
+
   test "a newest piece that two providers fail is read with both headers from a third",
        %{chain: chain} do
     newest = @head - 999
@@ -1348,6 +1392,19 @@ defmodule Lasso.Integration.LogSplitTest do
 
       if width > 10_000 or (width >= 3_000 and draw == 0), do: :size, else: false
     end
+  end
+
+  defp watch_breaker_failures(chain) do
+    handler = {__MODULE__, :breaker, chain}
+
+    :telemetry.attach(
+      handler,
+      [:lasso, :circuit_breaker, :failure],
+      fn _event, _measurements, meta, pid -> send(pid, {:breaker_failure, meta}) end,
+      self()
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
   end
 
   defp get_logs(chain, from, to) do

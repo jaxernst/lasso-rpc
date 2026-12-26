@@ -208,7 +208,7 @@ defmodule Lasso.RPC.RequestPipeline do
       read ->
         whole = fn until_us ->
           ctx
-          |> RequestContext.cap_deadline(until_us)
+          |> RequestContext.cut(until_us)
           |> walk_request(execution_scope, caller_guard)
         end
 
@@ -840,26 +840,26 @@ defmodule Lasso.RPC.RequestPipeline do
     {:attempted, observed} = observe_attempt(outcome, channel, ctx)
     observed = breaker_neutral(observed, ctx)
     attempt = new_attempt(outcome, channel, knowledge_dispatch)
+    {decision, ctx} = qualify_response(outcome, ctx, channel)
+    qualification = Request.qualification(elem(decision, 0))
+    reported = reported(outcome, ctx)
+
+    projection =
+      breaker_neutral(ExecutionProjector.qualify(reported.projection, qualification), ctx)
 
     probe =
-      if observed.breaker_effect == :failure and
+      if projection.breaker_effect == :failure and
            (observed.timed_out or match?(Ending.deadline(), observed.ending)),
          do: :probe,
          else: :no_probe
 
-    {decision, ctx} = qualify_response(outcome, ctx, channel)
-    qualification = Request.qualification(elem(decision, 0))
-
-    projection =
-      breaker_neutral(ExecutionProjector.qualify(outcome.projection, qualification), ctx)
-
     origin = ctx.opts.request_origin
-    _ = CircuitBreaker.report_canonical(walk.receipt, outcome.fact, projection, origin)
+    _ = CircuitBreaker.report_canonical(walk.receipt, reported.fact, projection, origin)
     :ok = request_probe(probe, channel)
 
     _projection_result =
       AttemptProjection.process(
-        AttemptProjection.new(outcome.fact, channel.provider_id, ctx.method, qualification),
+        AttemptProjection.new(reported.fact, channel.provider_id, ctx.method, qualification),
         Lasso.ExecutionProjectionDispatcher,
         channel.instance_id
       )
@@ -868,17 +868,17 @@ defmodule Lasso.RPC.RequestPipeline do
       evidence_options(attempt.knowledge_dispatch) ++
         transaction_evidence_options(channel, ctx, outcome)
 
-    marked = SiblingLast.mark(ctx, outcome, channel, options)
+    marked = SiblingLast.mark(ctx, reported, channel, options)
 
     _knowledge_result =
-      ProviderKnowledge.record_attempt(channel, ctx, outcome.fact, qualification, options)
+      ProviderKnowledge.record_attempt(channel, ctx, reported.fact, qualification, options)
 
-    ctx = ShadowAgreement.observe(ctx, channel, outcome, qualification, options)
+    ctx = ShadowAgreement.observe(ctx, channel, reported, qualification, options)
 
     ctx = %{
       ctx
       | attempt_observation:
-          LearningDecision.observe(ctx.attempt_observation, outcome.fact, qualification)
+          LearningDecision.observe(ctx.attempt_observation, reported.fact, qualification)
     }
 
     {disposition, rejection} = disposition(decision)
@@ -937,6 +937,23 @@ defmodule Lasso.RPC.RequestPipeline do
        do: %{effect | breaker_effect: :none}
 
   defp breaker_neutral(effect, _ctx), do: effect
+
+  # An attempt that runs into a time Lasso cut short of the client's deadline was stopped by
+  # Lasso, not failed by its provider: the breaker, the provider's record and its learning hear
+  # it as cancelled.
+  defp reported(%{fact: %AttemptTerminal.Deadline{} = fact} = outcome, %{cut?: true}) do
+    cancelled =
+      AttemptTerminal.Cancelled.new(
+        fact.identity,
+        :superseded,
+        fact.dispatch_certainty,
+        fact.censoring_boundary_us
+      )
+
+    %{outcome | fact: cancelled, projection: ExecutionProjector.project(cancelled)}
+  end
+
+  defp reported(outcome, _ctx), do: outcome
 
   @doc "Admits the walk's channel: its parameters, then its breaker."
   def admit(%{ctx: ctx, channel: channel} = walk, bypass?) do

@@ -279,6 +279,39 @@ defmodule LassoCore.LogSplitTest do
     end
   end
 
+  describe "whether the whole send is cut to its share" do
+    test "not when two providers take the range whole, since a timeout leaves one that does" do
+      refute LogSplit.cut?(
+               read(1, 3_000),
+               [provider("a", 3_000), provider("b", 3_000)],
+               @settings
+             )
+    end
+
+    test "not when one provider takes the range and no other holds it" do
+      refute LogSplit.cut?(read(1, 3_000), [provider("a", 3_000)], @settings)
+      refute LogSplit.cut?(read(1, 3_000), [provider("a", nil, served: 3_000)], @settings)
+    end
+
+    test "not for one block, which is never split" do
+      refute LogSplit.cut?(read(7, 7), [provider("a", nil), provider("b", nil)], @settings)
+    end
+
+    test "when the one whole taker's timeout leaves pieces for the rest" do
+      providers = [provider("a", 50_000), provider("b", 10_000), provider("c", 10_000)]
+      assert LogSplit.cut?(read(1, 50_000), providers, %{@settings | first_try_percent: 60})
+    end
+
+    test "not when the time after the share cannot cover those pieces" do
+      providers = [provider("a", 50_000), provider("b", 10_000), provider("c", 10_000)]
+      refute LogSplit.cut?(read(1, 50_000), providers, %{@settings | first_try_percent: 90})
+    end
+
+    test "when providers with no known span would be tried at half the width" do
+      assert LogSplit.cut?(read(1, 3_000), [provider("a", nil), provider("b", nil)], @settings)
+    end
+  end
+
   describe "joined/2" do
     defp row(number, index, hash \\ nil),
       do: %{

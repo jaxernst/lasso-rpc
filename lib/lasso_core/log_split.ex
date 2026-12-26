@@ -182,6 +182,26 @@ defmodule LassoCore.LogSplit do
     max(min(first_try, left - (rounds - 1) * floor), floor)
   end
 
+  @doc """
+  Whether the whole send is cut to its share (`whole_ms/2`): only when a timeout on it, from any
+  one provider or none, would still leave a plan of pieces. Otherwise the cut would only turn a
+  slow whole answer into the client's timeout, so the whole send keeps the full deadline.
+  """
+  @spec cut?(read(), [provider()], settings()) :: boolean()
+  def cut?(%{now_ms: now_ms, failed: failed} = read, providers, settings) do
+    later = %{read | now_ms: now_ms + whole_ms(read, settings), whole: :timeout}
+
+    :lists.any(
+      fn timed_out ->
+        pieces?(plan(%{later | failed: timed_out ++ failed}, providers, settings))
+      end,
+      [[] | :lists.map(fn %{id: id} -> [id] end, providers)]
+    )
+  end
+
+  defp pieces?({:pieces, _plan}), do: true
+  defp pieces?(_decision), do: false
+
   @doc "The time the whole send gets: its share of the time left, at least the floor."
   @spec whole_ms(read(), settings()) :: non_neg_integer()
   def whole_ms(%{now_ms: now_ms, deadline_ms: deadline_ms}, %{

@@ -74,6 +74,8 @@ defmodule Lasso.RPC.LogSplitRead do
   (`LassoCore.LogSplit.whole_ms/2`), so the pieces keep the rest. `caller` is the monitor of
   the caller, if it has one: when it goes, the read stops. A result the read makes itself carries `ctx` as given, for
   the caller to finish; a piece's or the whole request's result carries that request's own.
+  The whole send is cut to its share only when `LassoCore.LogSplit.cut?/3` says pieces could
+  still follow its timeout; otherwise it has the full deadline, as an unsplit read does.
   """
   @spec run(map(), RequestContext.t(), reference() | nil, (integer() -> term()), requester()) ::
           term()
@@ -81,19 +83,29 @@ defmodule Lasso.RPC.LogSplitRead do
     read = Map.put(read, :caller, caller)
     planned = plan_read(read, ctx, [], :none)
 
-    case LogSplit.plan(planned, providers(read, ctx), settings(read)) do
-      {:pieces, plan} -> root(read, ctx, plan, requester, {0, 0})
-      {:range, size} when is_integer(size) -> {:error, LogRangeLimit.declared_refusal(size), ctx}
-      {:busy, retry_at} -> {:error, busy(retry_at), ctx}
-      _whole -> after_whole(read, ctx, whole.(whole_until(read, planned, ctx)), requester)
+    providers = providers(read, ctx)
+
+    case LogSplit.plan(planned, providers, settings(read)) do
+      {:pieces, plan} ->
+        root(read, ctx, plan, requester, {0, 0})
+
+      {:range, size} when is_integer(size) ->
+        {:error, LogRangeLimit.declared_refusal(size), ctx}
+
+      {:busy, retry_at} ->
+        {:error, busy(retry_at), ctx}
+
+      _whole ->
+        after_whole(read, ctx, whole.(whole_until(read, planned, providers, ctx)), requester)
     end
   end
 
-  # A one-block read is never split, so its whole send keeps all the time.
-  defp whole_until(%{from: block, to: block}, _planned, ctx), do: RequestContext.deadline_us(ctx)
-
-  defp whole_until(read, planned, _ctx),
-    do: (planned.now_ms + LogSplit.whole_ms(planned, settings(read))) * 1_000
+  # The whole send keeps all the time unless its timeout could still be saved by pieces.
+  defp whole_until(read, planned, providers, ctx) do
+    if LogSplit.cut?(planned, providers, settings(read)),
+      do: (planned.now_ms + LogSplit.whole_ms(planned, settings(read))) * 1_000,
+      else: RequestContext.deadline_us(ctx)
+  end
 
   @doc """
   The requester that sends a request of this caller within the same deadline. It is called from
@@ -117,19 +129,34 @@ defmodule Lasso.RPC.LogSplitRead do
     end
   end
 
-  defp after_whole(
-         read,
-         ctx,
-         {:error, %JError{category: category} = error, whole_ctx} = result,
-         requester
-       )
+  defp after_whole(read, ctx, {:error, %JError{} = error, whole_ctx} = result, requester) do
+    case whole_failure(error, whole_ctx) do
+      nil -> result
+      {whole, failed} -> after_failure(read, ctx, result, requester, whole, failed)
+    end
+  end
+
+  defp after_whole(_read, _ctx, result, _requester), do: result
+
+  # A whole send refused for its range or rate, or out of time, may still be read as pieces. A
+  # walk whose every attempt ran into its deadline ran out of time, whatever error closed it.
+  defp whole_failure(%JError{category: :log_range_limit}, _whole_ctx), do: {:failed, []}
+
+  defp whole_failure(%JError{category: category, provider_id: id}, _whole_ctx)
        when category in @split_failures do
     whole = if category == :timeout, do: :timeout, else: :failed
+    {whole, if(is_binary(id), do: [id], else: [])}
+  end
 
-    failed =
-      if is_binary(error.provider_id) and category != :log_range_limit,
-        do: [error.provider_id],
-        else: []
+  defp whole_failure(_error, whole_ctx) do
+    attempts = RequestContext.attempted_channels(whole_ctx)
+
+    if attempts != [] and Enum.all?(attempts, &(&1.category == :deadline_expired)),
+      do: {:timeout, attempts |> Enum.map(& &1.channel.provider_id) |> Enum.uniq()}
+  end
+
+  defp after_failure(read, ctx, result, requester, whole, failed) do
+    whole_ctx = elem(result, 2)
 
     case LogSplit.plan(plan_read(read, ctx, failed, whole), providers(read, ctx), settings(read)) do
       {:pieces, plan} ->
@@ -144,8 +171,6 @@ defmodule Lasso.RPC.LogSplitRead do
         result
     end
   end
-
-  defp after_whole(_read, _ctx, result, _requester), do: result
 
   # Every provider holding the range rests, so a smaller range cannot help: the answer is the
   # rate error with the time the first of them is back.

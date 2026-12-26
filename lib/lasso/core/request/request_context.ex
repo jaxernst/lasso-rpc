@@ -203,6 +203,7 @@ defmodule Lasso.RPC.RequestContext do
             log_evidence: nil,
             log_quorum: nil,
             log_split: nil,
+            cut?: false,
             read_sends: nil,
             verify_logs: nil,
             attempt_observation: nil,
@@ -294,16 +295,20 @@ defmodule Lasso.RPC.RequestContext do
   def deadline_us(%__MODULE__{started_at_us: started_at_us, request: request}),
     do: started_at_us + request.budget.deadline_us
 
-  @doc "Ends the request's time no later than `deadline_us`, a monotonic microsecond."
-  @spec cap_deadline(t(), integer()) :: t()
-  def cap_deadline(
-        %__MODULE__{started_at_us: started_at_us, request: request} = ctx,
-        deadline_us
-      ),
+  @doc """
+  Ends the request's time at `deadline_us`, a monotonic microsecond, when that comes before its
+  deadline, and marks the request cut: an attempt that runs into that time was stopped by Lasso.
+  """
+  @spec cut(t(), integer()) :: t()
+  def cut(%__MODULE__{started_at_us: started_at_us, request: request} = ctx, deadline_us) do
+    if deadline_us < deadline_us(ctx),
       do: %{
         ctx
-        | request: %{request | budget: cap_budget(request.budget, started_at_us, deadline_us)}
-      }
+        | cut?: true,
+          request: %{request | budget: cap_budget(request.budget, started_at_us, deadline_us)}
+      },
+      else: ctx
+  end
 
   @doc """
   Whole monotonic milliseconds since the millisecond the request's budget started in, the
