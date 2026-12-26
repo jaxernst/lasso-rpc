@@ -862,7 +862,9 @@ The proof reads, within its fetch slots and deadline and all at once per height:
 Each answer keeps the tracked head snapshot of the instance that answered, recorded with its
 observation time when the attempt was sent, across failover and missing-block recovery. The proof
 makes up to two own-header reads per checked height, one per answering side; third-operator
-reads and retries can add calls. Lasso infers an operator key from the known vendor
+reads and retries can add calls. A proof that ends at its deadline with reads still out reports a
+disagreement it leaves unsettled as `proof_late`, as it does when its result comes after the
+deadline. Lasso infers an operator key from the known vendor
 or endpoint host ([Operator keys](LOG_VERIFICATION.md#operator-keys)); a third witness needs a
 key distinct from both answering keys, and evidence from an instance of either answering
 operator, or of an unknown one, never counts as a third operator's.

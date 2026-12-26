@@ -161,7 +161,7 @@ defmodule Lasso.Integration.LogQuorumTest do
 
     get_logs(chain, block_filter())
 
-    assert {%{wait_us: wait}, %{verdict: :disputed, reason: :unsettled, disproven: []} = report} =
+    assert {%{wait_us: wait}, %{verdict: :disputed, reason: :proof_late, disproven: []} = report} =
              report()
 
     assert [%{lane: :unproven, peer: :unproven}] = report.differences

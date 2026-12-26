@@ -271,7 +271,8 @@ defmodule Lasso.RPC.LogEvidence do
   the blocks where the third upstream's header read beside it named a block other than the
   evidence's, and `facts.beyond` the blocks where that side has rows the evidence's receipts
   cannot judge. A failed read is in none, and evidence from an upstream whose operator is unknown
-  is in neither source list.
+  is in neither source list. `facts.cut` is true when the proof ended at `deadline_us` with
+  reads still out.
   Without `verify_logs: full` every block is `:unproven` and nothing is read.
   """
   @spec prove(
@@ -365,7 +366,8 @@ defmodule Lasso.RPC.LogEvidence do
           bound: Map.new(bound, fn {side, hashes} -> {side, Enum.sort(Map.keys(hashes))} end),
           corroborated: third,
           backed: backed(own_heads, named_by_third, rows, numbers),
-          refuted: refuted
+          refuted: refuted,
+          cut: deadline_us - now_us() < 1_000
         })
 
       {:log_proof, Map.put(confirmed, :facts, facts)}

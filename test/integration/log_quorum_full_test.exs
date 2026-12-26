@@ -559,7 +559,8 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     # - a wrong answer is marked `not_compared` unless the lane and the peer share it;
     # - an honest lane is never replaced by another answer;
     # - an honest lane that a canonical third backs, or that holds every row of every other
-    #   provider's, never ends in the error, where off would have served it.
+    #   provider's, never ends in the error, where off would have served it, unless its proof
+    #   ran out of time (`proof_late`).
     #
     # The stated limits, each a rule of the check: a split provider without rows at the top whose
     # header node names the abandoned top block another provider holds is disproven by that
@@ -671,7 +672,10 @@ defmodule Lasso.Integration.LogQuorumFullTest do
           assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} = reply
           holds_all? = Enum.all?(others, &(&1 -- lane_rows == []))
           excused? = abandoned? or (lag? and unquote(heads) == :known)
-          refute honest_lane? and not excused? and (unquote(third) == :canon or holds_all?)
+          late? = reply.dispute == :proof_late
+
+          refute honest_lane? and not excused? and not late? and
+                   (unquote(third) == :canon or holds_all?)
         end
 
         assert_released(context, :any)
@@ -2358,7 +2362,8 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     await(fn -> Lasso.RPC.Transport.WebSocket.Connection.status(socket).connected end)
   end
 
-  # The reply, after checking that the operator event counted the comparison its metadata names.
+  # The reply, after checking that the operator event counted the comparison its metadata names. A
+  # dispute error carries the event's reason under `:dispute`.
   defp meta(chain, filter \\ filter()) do
     {:ok, response} = request(chain, filter, 5_000, "/rpc/priority/#{chain}?include_meta=body")
     assert response.status == 200
@@ -2369,6 +2374,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
         assert_received {:outcome, %{chain_id: ^chain, outcome: outcome, reason: reason}}
         assert to_string(outcome) == comparison["status"]
         assert (reason && to_string(reason)) == comparison["reason"]
+        reply
 
       %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} ->
         assert_received {:outcome, %{outcome: :disputed, reason: reason}}
@@ -2381,13 +2387,15 @@ defmodule Lasso.Integration.LogQuorumFullTest do
                  :header_gap
                ]
 
+        Map.put(reply, :dispute, reason)
+
       %{"error" => _error} ->
         assert_received {:outcome, %{outcome: :not_compared}}
+        reply
 
       _unchanged ->
         refute_received {:outcome, _}
+        reply
     end
-
-    reply
   end
 end

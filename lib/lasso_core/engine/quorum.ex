@@ -182,7 +182,8 @@ defmodule LassoCore.Engine.Quorum do
   @doc """
   Per proven block and side, `:matched`, `:contradicted` or `:unproven`, and per side the blocks
   whose own header read found no block (`facts.missing`) or a header (`facts.reached`); a
-  failed read proves neither.
+  failed read proves neither. `facts.cut` is true when the proof ended at its deadline with
+  reads still out; a disagreement it leaves unsettled is then `:proof_late`.
   """
   @spec proven(map(), term()) :: map()
   def proven(
@@ -196,13 +197,19 @@ defmodule LassoCore.Engine.Quorum do
         _none -> %{}
       end
 
-    sides = %{a: side_facts(facts, :lane), b: side_facts(facts, :peer), third: third(facts)}
+    sides = %{
+      a: side_facts(facts, :lane),
+      b: side_facts(facts, :peer),
+      third: third(facts),
+      cut: Map.get(facts, :cut) == true
+    }
+
     %{quorum | proof: {:done, blocks, lane, peer, sides}}
   end
 
   def proven(%{proof: {:pending, blocks, _}} = quorum, _result) do
     unproven = :lists.map(fn _block -> :unproven end, blocks)
-    sides = %{a: no_facts(), b: no_facts(), third: []}
+    sides = %{a: no_facts(), b: no_facts(), third: [], cut: false}
     %{quorum | proof: {:done, blocks, unproven, unproven, sides}}
   end
 
@@ -420,7 +427,7 @@ defmodule LassoCore.Engine.Quorum do
           else: own(quorum, :winner, disproven(lag))
 
       {true, false, {:b, _from}} ->
-        refuse(quorum, :unsettled)
+        refuse(quorum, undecided_reason(quorum))
 
       {true, false, lag} ->
         if refuted?(quorum, :b),
@@ -459,7 +466,7 @@ defmodule LassoCore.Engine.Quorum do
         own(quorum, :winner, {:unavailable, :beyond_receipts})
 
       beyond != [] ->
-        dispute(quorum, blocks, :unsettled)
+        dispute(quorum, blocks, undecided_reason(quorum))
 
       whole and matched?(lane) and matched?(peer) and unread?(blocks) ->
         own(quorum, :winner, :settled)
@@ -468,9 +475,14 @@ defmodule LassoCore.Engine.Quorum do
         own(quorum, :winner, {:unavailable, :unsettled})
 
       true ->
-        dispute(quorum, blocks, :unsettled)
+        dispute(quorum, blocks, undecided_reason(quorum))
     end
   end
+
+  # A proof that ended at its deadline with reads still out reports the disagreement it could
+  # not settle as late, not as unsettled.
+  defp undecided_reason(%{proof: {:done, _, _, _, %{cut: true}}}), do: :proof_late
+  defp undecided_reason(_quorum), do: :unsettled
 
   # The lane, matched on every differing block by evidence a third instance supplied, where the
   # peer was matched on none and neither its rows nor its own header named another block. That
