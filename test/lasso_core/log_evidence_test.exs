@@ -261,6 +261,26 @@ defmodule LassoCore.LogEvidenceTest do
     end
   end
 
+  describe "row_blocks/2" do
+    test "names the block the first readable row at each selector names", ctx do
+      hash = ctx.block.hash
+      by_number = {:number, ctx.number}
+      by_hash = {:hash, hash}
+      fork = Base.decode16!(String.slice(@fork, 2..-1//1), case: :lower)
+      forked = Enum.map(ctx.logs, &Map.put(&1, "blockHash", @fork))
+      unreadable = Map.put(hd(ctx.logs), "blockHash", "0x12")
+
+      assert [{^by_number, ^hash}, {^by_hash, ^hash}] =
+               LogEvidence.row_blocks([by_number, by_hash], ctx.logs)
+
+      assert [{^by_number, ^fork}] = LogEvidence.row_blocks([by_number, by_hash], forked)
+      assert [{^by_number, ^hash}] = LogEvidence.row_blocks([by_number], [unreadable | ctx.logs])
+      assert [] = LogEvidence.row_blocks([{:number, ctx.number + 1}], ctx.logs)
+      assert [] = LogEvidence.row_blocks([by_number], [])
+      assert [] = LogEvidence.row_blocks([by_number], :unreadable)
+    end
+  end
+
   describe "to_confirm/5" do
     test "never names a block for rows naming another block", ctx do
       selector = {:number, ctx.number}

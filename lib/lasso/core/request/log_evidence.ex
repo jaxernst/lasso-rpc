@@ -169,6 +169,7 @@ defmodule Lasso.RPC.LogEvidence do
       case rows(answer) do
         {:ok, rows} ->
           until_us = wait_until(plan, ctx, started_us)
+          read_named(plan, rows)
           plan = await(plan, until_us)
           verdict = LogEvidence.judge(plan.selectors, plan.results, plan.filter, rows)
           {verdict, plan} = prove_rows(verdict, plan, rows, until_us)
@@ -570,6 +571,16 @@ defmodule Lasso.RPC.LogEvidence do
     end
   end
 
+  # The block the rows name at each height still unsettled has its receipts read from now on.
+  defp read_named(plan, rows) do
+    for {selector, hash} <- LogEvidence.row_blocks(plan.selectors, rows),
+        not Map.has_key?(plan.results, selector),
+        {pid, _started_us} <- [owner(plan.scope, {selector, plan.share})],
+        do: send(pid, {:named, hash})
+
+    :ok
+  end
+
   defp watch(plan, pid, selector),
     do: %{plan | owners: Map.put(plan.owners, Process.monitor(pid), selector)}
 
@@ -640,6 +651,8 @@ defmodule Lasso.RPC.LogEvidence do
       until_us: 0,
       header: nil,
       receipts: false,
+      early: nil,
+      named: nil,
       reads: %{}
     }
 
@@ -659,8 +672,19 @@ defmodule Lasso.RPC.LogEvidence do
   defp use_route(fetch, route) do
     stop_reads(fetch)
     until_us = now_us() + @route_ms * 1_000
-    fetch = %{fetch | route: route, until_us: until_us, header: nil, receipts: false, reads: %{}}
-    start_read(fetch, :header, fetch.selector)
+
+    fetch = %{
+      fetch
+      | route: route,
+        until_us: until_us,
+        header: nil,
+        receipts: false,
+        early: nil,
+        reads: %{}
+    }
+
+    fetch = start_read(fetch, :header, fetch.selector)
+    if fetch.named, do: start_early(fetch), else: fetch
   end
 
   defp collect(fetch) do
@@ -673,13 +697,20 @@ defmodule Lasso.RPC.LogEvidence do
           {:done, fetch, evidence} -> next_route(fetch, evidence)
         end
 
+      {:named, hash} ->
+        collect(named(fetch, hash))
+
       {:join, subscriber} ->
         fetch = %{fetch | subscribers: [subscriber | fetch.subscribers]}
 
         case fetch.header do
           {header, _json} ->
             deliver([subscriber], fetch.selector, {:header, header}, fetch.route.instance_id)
-            collect(maybe_receipts(fetch, [subscriber], header))
+
+            case maybe_receipts(fetch, [subscriber], header) do
+              %{receipts: {:failed, reason}} = fetch -> next_route(fetch, {:unverified, reason})
+              fetch -> collect(fetch)
+            end
 
           nil ->
             collect(fetch)
@@ -748,13 +779,23 @@ defmodule Lasso.RPC.LogEvidence do
 
         cached ->
           if cached == nil, do: Cache.put_header(fetch.chain_id, header, fetch.route.instance_id)
-          fetch = maybe_receipts(fetch, fetch.subscribers, header)
 
-          if fetch.receipts do
-            deliver(fetch.subscribers, fetch.selector, {:header, header}, fetch.route.instance_id)
-            {:continue, fetch}
-          else
-            {:done, fetch, {:header, header}}
+          case maybe_receipts(fetch, fetch.subscribers, header) do
+            %{receipts: {:failed, reason}} = fetch ->
+              {:done, fetch, {:unverified, reason}}
+
+            %{receipts: true} = fetch ->
+              deliver(
+                fetch.subscribers,
+                fetch.selector,
+                {:header, header},
+                fetch.route.instance_id
+              )
+
+              {:continue, fetch}
+
+            fetch ->
+              {:done, fetch, {:header, header}}
           end
       end
     else
@@ -762,6 +803,13 @@ defmodule Lasso.RPC.LogEvidence do
       {:unverified, reason} -> {:done, fetch, {:unverified, reason}}
     end
   end
+
+  # Receipts that failed to read before the header asked for them fail the block once a header
+  # with their hash does.
+  defp read_done(%{receipts: false} = fetch, :early, {:error, reason}),
+    do: {:continue, %{fetch | early: {:failed, reason}}}
+
+  defp read_done(fetch, :early, evidence), do: read_done(fetch, :receipts, evidence)
 
   defp read_done(fetch, _kind, {:error, reason}), do: {:done, fetch, {:unverified, reason}}
 
@@ -780,8 +828,74 @@ defmodule Lasso.RPC.LogEvidence do
       fetch.receipts ->
         fetch
 
+      fetch.named != header.hash ->
+        fetch = stop_early(fetch)
+        start_read(%{fetch | receipts: true}, :receipts, {:hash, header.hash})
+
+      is_pid(fetch.early) ->
+        send(fetch.early, {:header, elem(fetch.header, 1)})
+        %{fetch | receipts: true}
+
+      match?({:failed, _reason}, fetch.early) ->
+        %{fetch | receipts: fetch.early}
+
       true ->
         start_read(%{fetch | receipts: true}, :receipts, {:hash, header.hash})
+    end
+  end
+
+  # Receipts read for another block than the proven header's are never used.
+  defp stop_early(%{early: pid, reads: reads} = fetch) when is_pid(pid) do
+    send(pid, :stop)
+
+    case Enum.find(reads, fn {_ref, read} -> read == {:early, pid} end) do
+      {ref, _read} ->
+        Process.demonitor(ref, [:flush])
+        %{fetch | early: nil, reads: Map.delete(reads, ref)}
+
+      nil ->
+        %{fetch | early: nil}
+    end
+  end
+
+  defp stop_early(fetch), do: fetch
+
+  # Once the answer's rows name the block, its receipts are read by that hash beside a header
+  # still out, and count only if the proven header carries the same hash and wants them.
+  defp named(%{named: nil, header: nil} = fetch, hash) do
+    case Cache.get(fetch.chain_id, hash) do
+      {:verified, _block, _supplier} -> fetch
+      _uncached -> start_early(%{fetch | named: hash})
+    end
+  end
+
+  defp named(fetch, _hash), do: fetch
+
+  defp start_early(fetch) do
+    %{route: route, chain_id: chain_id, named: hash} = fetch
+    timeout_ms = 2 * @route_ms
+    read = fn -> exit({:evidence, early_receipts(route, chain_id, {:hash, hash}, timeout_ms)}) end
+    {pid, ref} = :erlang.spawn_opt(read, [:monitor | heap(:receipts)])
+    %{fetch | reads: Map.put(fetch.reads, ref, {:early, pid}), early: pid}
+  end
+
+  # Read receipts wait for the proven header and are checked against it. A fetch that ends
+  # without wanting them tells the read to stop, so it releases its own lease.
+  defp early_receipts(route, chain_id, selector, timeout_ms) do
+    {result, response} = read(route, chain_id, :receipts, selector, timeout_ms)
+    if response, do: Success.release_capacity(response, :log_evidence)
+
+    case result do
+      {:ok, _receipts} ->
+        receive do
+          {:header, json} -> prove(result, :receipts, {nil, json})
+          :stop -> {:error, :evidence_unused}
+        after
+          timeout_ms -> {:error, :evidence_late}
+        end
+
+      failed ->
+        failed
     end
   end
 
@@ -821,9 +935,9 @@ defmodule Lasso.RPC.LogEvidence do
   defp prove(result, _kind, _header), do: result
 
   defp stop_reads(%{reads: reads}) do
-    for {ref, {_kind, pid}} <- reads do
+    for {ref, {kind, pid}} <- reads do
       Process.demonitor(ref, [:flush])
-      Process.exit(pid, :kill)
+      if kind == :early, do: send(pid, :stop), else: Process.exit(pid, :kill)
     end
 
     :ok

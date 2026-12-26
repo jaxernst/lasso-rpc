@@ -299,6 +299,23 @@ defmodule LassoCore.LogEvidence do
 
   defp evidence_timestamp(_evidence), do: nil
 
+  @doc "Each selector with the hash the first row at it names; selectors no row names are left out."
+  @spec row_blocks([selector()], term()) :: [{selector(), <<_::256>>}]
+  def row_blocks(selectors, rows) when is_list(rows),
+    do: :lists.flatmap(fn selector -> row_block(selector, rows) end, selectors)
+
+  def row_blocks(_selectors, _rows), do: []
+
+  defp row_block(_selector, []), do: []
+
+  defp row_block(selector, [row | rest]) do
+    case {selector, row_number(row), row_hash(row)} do
+      {{:number, number}, {:ok, number}, {:ok, hash}} -> [{selector, hash}]
+      {{:hash, hash}, _number, {:ok, hash}} -> [{selector, hash}]
+      _other -> row_block(selector, rest)
+    end
+  end
+
   @doc "The block hash every one of these rows names, or `nil`."
   @spec named_hash([map()]) :: <<_::256>> | nil
   def named_hash([row | rest]) do

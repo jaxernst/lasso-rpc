@@ -324,13 +324,16 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert_verdict({:contradicted, :extra}, :independent)
     assert_verdict({:unverified, :own_evidence}, :same_source)
 
-    assert calls() == %{
-             {"a", "eth_getLogs"} => 1,
-             {"b", "eth_getLogs"} => 1,
-             {"b", "eth_getBlockByNumber"} => 2,
-             {"b", "eth_getBlockReceipts"} => 1,
-             {"a", "eth_getBlockByNumber"} => 1
-           }
+    assert_calls(
+      %{
+        {"a", "eth_getLogs"} => 1,
+        {"b", "eth_getLogs"} => 1,
+        {"b", "eth_getBlockByNumber"} => 2,
+        {"b", "eth_getBlockReceipts"} => 1,
+        {"a", "eth_getBlockByNumber"} => 1
+      },
+      "b"
+    )
   end
 
   test "a liar first whose invented block no one else names ends in the dispute error", %{
@@ -1832,14 +1835,17 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert_verdict({:unverified, :sources_disagree}, :independent)
     assert_verdict({:unverified, :sources_disagree}, :same_source)
 
-    assert calls() == %{
-             {"a", "eth_getLogs"} => 1,
-             {"a", "eth_getBlockByHash"} => 1,
-             {"a", "eth_getBlockReceipts"} => 1,
-             {"x", "eth_getLogs"} => 1,
-             {"x", "eth_getBlockByNumber"} => 1,
-             {"x", "eth_getBlockReceipts"} => 1
-           }
+    assert_calls(
+      %{
+        {"a", "eth_getLogs"} => 1,
+        {"a", "eth_getBlockByHash"} => 1,
+        {"a", "eth_getBlockReceipts"} => 1,
+        {"x", "eth_getLogs"} => 1,
+        {"x", "eth_getBlockByNumber"} => 1,
+        {"x", "eth_getBlockReceipts"} => 1
+      },
+      "x"
+    )
   end
 
   test "a malformed row with no honest alternate is served unverified", %{chain: chain} do
@@ -1919,6 +1925,22 @@ defmodule Lasso.Integration.LogEvidenceTest do
            }
   end
 
+  test "an answer's rows start their block's receipts beside a slow header, so both fit the wait",
+       %{chain: chain} do
+    slow = {:slow, 300, block()}
+    add_upstreams(chain, [{"a", expected(), slow}, {"b", expected(), slow}])
+
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == expected()
+    assert_verdict(:matched, :independent)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getBlockReceipts"} => 1
+           }
+  end
+
   test "slow evidence leaves the answer intact, and a later read never waits on that fetch", %{
     chain: chain
   } do
@@ -1939,14 +1961,19 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert_verdict({:unverified, :evidence_late}, [:independent, :none])
     assert elapsed_us < div(Lasso.RPC.LogEvidence.wait_ms(), 2) * 1_000
 
-    assert calls() == %{{"a", "eth_getLogs"} => 2, {"b", "eth_getBlockByNumber"} => 1}
+    # The receipts of the block the rows name are read beside the slow header.
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 2,
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getBlockReceipts"} => 1
+           }
   end
 
   test "a source that ran past the wait is read after the answering one", %{chain: chain} do
     [first, second] = pair()
     logs = pair_logs()
     evidence = {:blocks, pair_blocks()}
-    add_upstreams(chain, [{"a", logs, evidence}, {"b", logs, {:slow, 1_500, evidence}}])
+    add_upstreams(chain, [{"a", logs, evidence}, {"b", logs, {:slow, 2_500, evidence}}])
 
     {elapsed_us, response} = :timer.tc(fn -> get_block_logs(chain, first) end)
     assert response["result"] == first["logs"]
@@ -1981,12 +2008,12 @@ defmodule Lasso.Integration.LogEvidenceTest do
     [first, second] = pair()
     logs = pair_logs()
     evidence = {:blocks, pair_blocks()}
-    add_upstreams(chain, [{"a", logs, evidence}, {"b", logs, {:slow, 300, evidence}}])
+    add_upstreams(chain, [{"a", logs, evidence}, {"b", logs, {:slow, 600, evidence}}])
 
     assert get_block_logs(chain, first)["result"] == first["logs"]
     assert_verdict({:unverified, :evidence_late}, :none)
     assert_receive {:upstream, "b", "eth_getBlockReceipts"}, 5_000
-    Process.sleep(400)
+    Process.sleep(700)
     calls()
 
     assert get_block_logs(chain, second)["result"] == second["logs"]
@@ -2019,7 +2046,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     add_upstreams(chain, [
       {"a", logs, evidence},
-      {"b", logs, {:slow, 1_500, evidence}},
+      {"b", logs, {:slow, 2_500, evidence}},
       {"c", logs, evidence}
     ])
 
@@ -2448,14 +2475,17 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert_dispute(get_logs(chain, %{"address" => @wanted}))
     refute_received {:verdict, _, %{provider_id: "a", verdict: :contradicted}}
 
-    assert calls() == %{
-             {"a", "eth_getLogs"} => 1,
-             {"a", "eth_getBlockByHash"} => 1,
-             {"b", "eth_getLogs"} => 1,
-             {"b", "eth_getBlockByNumber"} => 1,
-             {"b", "eth_getBlockByHash"} => 1,
-             {"b", "eth_getBlockReceipts"} => 1
-           }
+    assert_calls(
+      %{
+        {"a", "eth_getLogs"} => 1,
+        {"a", "eth_getBlockByHash"} => 1,
+        {"b", "eth_getLogs"} => 1,
+        {"b", "eth_getBlockByNumber"} => 1,
+        {"b", "eth_getBlockByHash"} => 1,
+        {"b", "eth_getBlockReceipts"} => 1
+      },
+      "b"
+    )
   end
 
   test "an answer held on disagreement never gives way to one naming another block", %{
@@ -2584,13 +2614,16 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert_verdict({:unverified, :beyond_receipts}, :same_source)
     assert_verdict(:matched, :independent)
 
-    assert calls() == %{
-             {"a", "eth_getLogs"} => 1,
-             {"a", "eth_getBlockByNumber"} => 1,
-             {"a", "eth_getBlockReceipts"} => 1,
-             {"b", "eth_getLogs"} => 1,
-             {"b", "eth_getBlockByNumber"} => 1
-           }
+    assert_calls(
+      %{
+        {"a", "eth_getLogs"} => 1,
+        {"a", "eth_getBlockByNumber"} => 1,
+        {"a", "eth_getBlockReceipts"} => 1,
+        {"b", "eth_getLogs"} => 1,
+        {"b", "eth_getBlockByNumber"} => 1
+      },
+      "b"
+    )
   end
 
   test "a second answer with a row past the last receipt ends the search", %{chain: chain} do
@@ -3508,6 +3541,16 @@ defmodule Lasso.Integration.LogEvidenceTest do
   defp calls do
     Process.sleep(150)
     drain(%{})
+  end
+
+  # The calls, where `upstream` may also have read the receipts of the block the answer's rows
+  # name: that read starts beside the header and is spent when the header fails or names another
+  # block, unless the header came back first.
+  defp assert_calls(expected, upstream) do
+    key = {upstream, "eth_getBlockReceipts"}
+    seen = calls()
+    assert (Map.get(seen, key, 0) - Map.get(expected, key, 0)) in [0, 1]
+    assert Map.delete(seen, key) == Map.delete(expected, key)
   end
 
   defp drain(acc) do

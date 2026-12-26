@@ -850,7 +850,12 @@ by hash or number, and only then is its bloom read. Receipts are read, by the he
 that they are that block's even if the upstream moves to another at its height, once the header
 shows that any waiting filter's bloom admits the block, unless the node already holds a verified block
 under the header's hash, which is then used and credited to the route that named the hash.
-Evidence is credited to the route that supplied it when it arrives. A node runs at most 32
+Once the answer's rows name the block at a height whose header is still out, its receipts are
+read by that hash beside the header, so a slow provider's two reads take one round instead of
+two. They count only when the proven header carries the same hash and its bloom admits a waiting
+filter; otherwise they are stopped unused. A failed early read fails the block once that header
+arrives, so a source whose receipts fail is not asked twice. Empty answers name no block and
+read as before. Evidence is credited to the route that supplied it when it arrives. A node runs at most 32
 fetches. Verified headers and blocks are cached by hash, shared by the chain's profiles, and
 evicted oldest first past 64 MB for the node. A header is kept only when nothing is cached
 under its hash, so polls of one block neither rewrite nor recount it. An entry is found only by hash, since a header
