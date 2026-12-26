@@ -183,6 +183,8 @@ defmodule Lasso.ChainSleepIntegrationTest do
         Plug.Cowboy.shutdown({__MODULE__, name})
         :persistent_term.erase({Upstream, name})
       end
+
+      TestHelper.forget_chain_sleep()
     end)
 
     Application.put_env(:lasso, :provider_table, rows)
@@ -629,7 +631,7 @@ defmodule Lasso.ChainSleepIntegrationTest do
     refute_receive {:ws_open, ^mine, _}, 1_000
   end
 
-  test "a restart of the sleep process closes the sockets of chains it finds asleep and redials no parked one",
+  test "a restart of the sleep process closes the sockets of chains it finds asleep",
        %{dir: dir, rows: rows} do
     ws_upstream!(rows, WSUpstream)
     keyed!(dir, ["keyed1"])
@@ -728,7 +730,7 @@ defmodule Lasso.ChainSleepIntegrationTest do
     {:ok, _} = Supervisor.restart_child(supervisor, ChainSleep)
     ChainSleep.put_sleep_after(@sleep_after_ms)
 
-    refute :ws_closed in drain()
+    refute_receive :ws_closed, 1_000
   end
 
   test "a subscription right after a reload connects at once, though the socket started before its first publication",

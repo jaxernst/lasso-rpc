@@ -239,6 +239,7 @@ defmodule Lasso.ProviderLineIntegrationTest do
         Plug.Cowboy.shutdown({__MODULE__, name})
         :persistent_term.erase({Upstream, name})
       end
+      TestHelper.forget_chain_sleep()
     end)
 
     Application.put_env(:lasso, :provider_table, rows)

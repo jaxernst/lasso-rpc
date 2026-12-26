@@ -25,6 +25,7 @@ defmodule Lasso.Config.ProviderLineTest do
         else: System.delete_env("LASSO_PROVIDERS")
 
       System.delete_env("LINE_TEST_KEY")
+      TestHelper.forget_chain_sleep()
     end)
 
     System.delete_env("LASSO_PROVIDERS")
