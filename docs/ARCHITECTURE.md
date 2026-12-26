@@ -836,8 +836,9 @@ would, and where the walk alone skips its last candidate on a declared limit and
 terminal error from the primary walk ends the request immediately. A terminal error from the
 peer enters error selection, so a held range error wins over invalid params from the peer.
 
-The proof reads within its fetch slots and deadline in two steps. Every read whose hash or
-height is known when the proof starts goes out at once in the first step:
+The proof reads within its fetch slots and deadline in two steps. The differing blocks'
+evidence and every header whose height is known when the proof starts go out at once in the
+first step:
 
 - evidence for each differing block, from every instance of either answering operator last.
   For a fork the evidence read uses the height. For other differences it uses a hash named by a
@@ -845,13 +846,16 @@ height is known when the proof starts goes out at once in the first step:
   the header, by the same hash or height, and proves them against the header once it is
   verified; receipts read by height that belong to another block are read again by the
   header's hash;
-- evidence by hash for every other block a side's rows name, so rows their own header disowns
-  are judged by the receipts of the block they name without a later fetch;
 - each side's own header by number at every height where the answers name different blocks or
   only one has rows, from the provider that answered it, since a provider can answer logs from
   one node and headers from another;
 - where the sides name different blocks, headers by number for every differing height from one
   instance of a known operator that answered neither side, within the request's routing scope.
+
+Once the differing blocks' evidence is in, evidence by hash for every other block a side's rows
+name is fetched beside the header reads still out, so rows their own header disowns are judged by
+the receipts of the block they name, and a proof whose evidence hangs holds no more fetch slots
+than it has differing blocks.
 
 The second step reads only what depends on the first: an own header to confirm a side the
 evidence's block leaves out where the sides named the same block; another third instance's

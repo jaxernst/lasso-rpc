@@ -318,6 +318,19 @@ defmodule Lasso.Test.LogUpstreams do
 
     # A watcher left from an earlier test would release bytes into this test's baseline.
     await(fn -> helpers() == [] end, 150)
+    receipts = :counters.new(1, [])
+    :persistent_term.put({__MODULE__, :receipts}, receipts)
+
+    :telemetry.attach(
+      "#{handler}-receipts",
+      [:lasso, :rpc, :log_evidence, :read],
+      fn _event, _measurements, metadata, _ ->
+        if metadata.method == "eth_getBlockReceipts", do: :counters.add(receipts, 1, 1)
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach("#{handler}-receipts") end)
     admission = UpstreamAdmission.stats()
     %{chain: chain, bytes: admission.response_bytes, reclaimed: admission.reclaimed}
   end
@@ -610,13 +623,17 @@ defmodule Lasso.Test.LogUpstreams do
   # Every lease was released by its owner. Only an attempt cut off in flight, whose slot its
   # transport held, is reclaimed after that transport exits; `cut` counts them, or is `:killed`
   # when the test killed a helper itself and `:any` when a peer may or may not be in flight.
+  # A receipts read still out when its fetch ends is killed too, so each receipts read the check
+  # started may add one.
   def assert_released(%{bytes: bytes, reclaimed: reclaimed}, cut \\ 0) do
     await(fn -> UpstreamAdmission.stats().response_bytes == bytes end)
     await(fn -> UpstreamAdmission.stats().node_inflight == 0 end)
     await(fn -> helpers() == [] end)
     refute_received {:send_mismatch, _}
 
-    if cut not in [:killed, :any],
-      do: assert(UpstreamAdmission.stats().reclaimed == reclaimed + cut)
+    if cut not in [:killed, :any] do
+      receipts = :counters.get(:persistent_term.get({__MODULE__, :receipts}), 1)
+      assert (UpstreamAdmission.stats().reclaimed - reclaimed - cut) in 0..receipts
+    end
   end
 end

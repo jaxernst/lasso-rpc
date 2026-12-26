@@ -280,6 +280,42 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     Task.await_many(hung, 10_000)
   end
 
+  test "two proofs whose evidence hangs leave the other proofs their slots", %{chain: chain} do
+    top = block()
+    below = at(top, block_number() - 1)
+    top_side = moved(top, %{"extraData" => "0x01"})
+    below_side = moved(below, %{"extraData" => "0x01"})
+    canon = blocks([below, emptied(top)])
+    quiet = &Map.put(&1, :background_observations, false)
+    hang = &(&1 |> Map.put(:evidence_ms, 3_000) |> Map.put(:by_number, {:slow, 3_000}))
+
+    cell = fn c, h ->
+      add_upstreams(c, [
+        {"a", rows_of(below), quiet.(h.(fixture(blocks([below]))))},
+        {"b", rows_of(below_side) ++ rows_of(top_side),
+         quiet.(h.(Map.put(fixture(blocks([below_side, top_side])), :by_number, canon)))},
+        {"c", rows_of(below), quiet.(h.(fixture(canon)))}
+      ])
+    end
+
+    hangs = for _ <- 1..2, do: new_chain()
+    others = [chain | for(_ <- 1..5, do: new_chain())]
+    for c <- hangs, do: cell.(c, hang)
+    for c <- others, do: cell.(c, & &1)
+
+    ask = fn c ->
+      {:ok, response} = request(c, block_filter(), 10_000, "/rpc/priority/#{c}")
+      Jason.decode!(response.body)
+    end
+
+    hung = for c <- hangs, do: Task.async(fn -> ask.(c) end)
+    Process.sleep(30)
+    replies = Task.await_many(for(c <- others, do: Task.async(fn -> ask.(c) end)), 10_000)
+
+    assert Enum.all?(replies, &(&1["result"] == rows_of(below)))
+    Task.await_many(hung, 10_000)
+  end
+
   # Sides whose rows name different blocks are told apart by one third instance's headers by
   # number; it is agreement, not proof.
   describe "sides on different blocks" do

@@ -314,12 +314,21 @@ defmodule Lasso.RPC.LogEvidence do
         do: read_third(reader, [lane, peer], numbers, deadline_us),
         else: {nil, %{}}
 
-    selected = Enum.uniq(Map.values(selectors) ++ named_blocks(rows, numbers))
-    plan = begin(scope, selected, criteria, candidates, share(ctx), [lane, peer], slots)
+    plan =
+      begin(
+        scope,
+        Enum.uniq(Map.values(selectors)),
+        criteria,
+        candidates,
+        share(ctx),
+        [lane, peer],
+        slots
+      )
 
     {plan, own_heads, third_named} =
       try do
         plan = await(plan, deadline_us)
+        plan = fetch_named(plan, named_blocks(rows, numbers), [lane, peer], deadline_us)
         own_heads = collect_own(own_reads, %{}, deadline_us)
         {plan, own_heads, collect_named(third_reads, %{}, deadline_us)}
       after
@@ -504,7 +513,35 @@ defmodule Lasso.RPC.LogEvidence do
     end
   end
 
-  # Every block either side's rows name by hash, so its evidence is fetched with the rest.
+  # Each block a side's rows name by hash and the blocks' own evidence did not cover is fetched
+  # once that evidence is in, beside the header reads still out, so a proof whose evidence hangs
+  # holds no more of the node's proof slots than its blocks.
+  defp fetch_named(plan, named, owners, until_us) do
+    missing =
+      Enum.uniq(for selector <- named, not Map.has_key?(plan.results, selector), do: selector)
+
+    if missing == [] or until_us - now_us() < 1_000 do
+      plan
+    else
+      fetch =
+        begin(plan.scope, missing, plan.filter, plan.candidates, plan.share, owners, plan.slots)
+
+      fetch =
+        try do
+          await(fetch, until_us)
+        after
+          close(fetch)
+        end
+
+      %{
+        plan
+        | results: Map.merge(plan.results, fetch.results),
+          sources: Map.merge(plan.sources, fetch.sources)
+      }
+    end
+  end
+
+  # Every block either side's rows name by hash.
   defp named_blocks(rows, numbers) do
     for n <- numbers,
         side <- [:lane, :peer],
@@ -1190,7 +1227,6 @@ defmodule Lasso.RPC.LogEvidence do
       {:ok, _receipts} ->
         receive do
           {:header, json} -> prove(result, :receipts, {nil, json})
-          :stop -> {:error, :evidence_unused}
         after
           timeout_ms -> {:error, :evidence_late}
         end
@@ -1376,12 +1412,11 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp prove(result, _kind, _header), do: result
 
-  # Receipts read beside the header finish their read and end, so their lease is released by its
-  # owner rather than reclaimed.
+  # Every read still out is killed, so its upstream's place is reclaimed at once.
   defp stop_reads(%{reads: reads}) do
-    for {ref, {kind, pid}} <- reads do
+    for {ref, {_kind, pid}} <- reads do
       Process.demonitor(ref, [:flush])
-      if kind == :early, do: send(pid, :stop), else: Process.exit(pid, :kill)
+      Process.exit(pid, :kill)
     end
 
     :ok
