@@ -1,25 +1,20 @@
 defmodule Lasso.RPC.LogSplitRead do
   @moduledoc """
-  A numeric `eth_getLogs` read on a `split_logs: on` chain, sent whole or as consecutive pieces
-  as `LassoCore.LogSplit` decides.
+  A numeric `eth_getLogs` read on a `split_logs: on` chain, sent whole or as pieces as
+  `LassoCore.LogSplit` plans it, with the pieces run by `LassoCore.Engine.Split`.
 
   The plan's input is read once: each provider of the route capture with its operator key, its
   declared `max_block_range`, the widest span it has served (the span learner's largest success,
   never a refused width) and its rest (`Lasso.Providers.InstanceState.read_rate_limit/3`, the one
   place rests are tracked). A read sent whole that fails with a range refusal, a rate limit or a
-  timeout is planned again without its provider, so a read that works today costs what it costs
-  today.
+  timeout is planned again without its provider, and that send counts in the pieces' allowance.
+  A read whose providers all rest gets the rate error with its retry time, and no send.
 
-  Each piece is an ordinary request through the pipeline with the piece's range, so it passes
-  the filter check a whole reply passes and keeps its own failover. The pieces then pass
-  `LassoCore.LogSplit.joined/1`. A read reaching into the chain's unsettled depth reads the hash
-  of its last block before the newest piece and again before serving; a changed hash reads the
-  newest piece once more, and a second change fails the read. Any piece that cannot be served,
-  or a join that fails, ends the read with that error: never a shorter list.
-
-  The read's own sends stay within the plan's `sends`: each piece keeps one, and the spare ones
-  pay for failover, the header reads and a newest piece read again. A comparison peer's sends
-  belong to `verify_logs` and are not counted here.
+  This module carries out the root's commands: each child is an ordinary request for one
+  piece's range with one send, so it passes the filter check and, under `verify_logs: full`,
+  the comparison a whole read passes. It holds the pieces' bytes, reads the header pair, joins
+  the pieces with `LassoCore.LogSplit.joined/1` and builds the one answer. The client's request
+  is finished once, with each piece's provider and the weakest comparison.
   """
 
   alias Lasso.Core.Request.ExecutionScope
@@ -30,13 +25,13 @@ defmodule Lasso.RPC.LogSplitRead do
   alias Lasso.RPC.{ChainState, ProviderKnowledge, RequestContext, Response, TransportRegistry}
   alias Lasso.RPC.Selection.SiblingLast
   alias LassoCore.{Budget, LogSplit}
+  alias LassoCore.Engine.Split
 
   @max_pieces 8
   @floor_ms 250
   @split_failures [:log_range_limit, :rate_limit, :timeout]
 
   @type requester :: (String.t(), list(), Lasso.RPC.RequestOptions.t() -> term())
-
   @doc """
   The read to plan, or `nil` when splitting does not apply: another method, a range not given
   by two block numbers, a pinned request, a piece of a split read, or a chain without
@@ -76,7 +71,7 @@ defmodule Lasso.RPC.LogSplitRead do
   @spec run(map(), RequestContext.t(), (-> term()), requester()) :: term()
   def run(read, ctx, whole, requester) do
     case LogSplit.plan(plan_read(read, ctx, [], :none), providers(read), settings()) do
-      {:pieces, plan} -> pieces(read, ctx, plan, requester)
+      {:pieces, plan} -> root(read, ctx, plan, requester, [], 0)
       {:range, size} when is_integer(size) -> {:error, LogRangeLimit.declared_refusal(size), ctx}
       {:busy, retry_at} -> {:error, busy(retry_at), ctx}
       _whole -> after_whole(read, ctx, whole.(), requester)
@@ -103,7 +98,7 @@ defmodule Lasso.RPC.LogSplitRead do
     failed = if is_binary(error.provider_id), do: [error.provider_id], else: []
 
     case LogSplit.plan(plan_read(read, ctx, failed, whole), providers(read), settings()) do
-      {:pieces, plan} -> pieces(read, ctx, plan, requester, failed)
+      {:pieces, plan} -> root(read, ctx, plan, requester, failed, 1)
       {:busy, retry_at} -> {:error, busy(retry_at), ctx}
       _today -> result
     end
@@ -113,9 +108,9 @@ defmodule Lasso.RPC.LogSplitRead do
 
   # Every provider holding the range rests, so a smaller range cannot help: the answer is the
   # rate error with the time the first of them is back.
-  defp busy(retry_at) do
+  defp busy(retry_at_ms) do
     JError.new(-32_005, "Rate limited: the providers holding this range are resting, retry",
-      data: %{retry_after_ms: max(retry_at - now_ms(), 1)},
+      data: %{retry_after_ms: max(retry_at_ms - now_ms(), 1)},
       category: :rate_limit,
       retriable?: true,
       breaker_penalty?: false,
@@ -123,206 +118,213 @@ defmodule Lasso.RPC.LogSplitRead do
     )
   end
 
-  defp pieces(read, ctx, plan, requester, failed \\ []) do
-    tail? = read.to >= read.head - LogSplit.depth(read.block_time_ms) + 1
-    spare = :counters.new(1, [])
-    :counters.put(spare, 1, plan.sends - length(plan.pieces))
-    read = Map.put(read, :spare, spare)
+  # Carries out the root's commands, one at a time, feeding each result back as an event until
+  # the root finishes. `held` keeps each held piece's answer by the child that read it, and
+  # `order` the children the join named, in block order.
+  defp root(read, ctx, plan, requester, failed, spent) do
+    ids = for provider <- read.plan.providers, provider.id not in failed, do: provider.id
 
-    read = Map.put(read, :tail?, tail?)
+    state =
+      Split.new(%{
+        pieces: plan.pieces,
+        sends: plan.sends,
+        spent: spent,
+        providers: ids,
+        parallel: 1,
+        deadline_us: RequestContext.deadline_us(ctx),
+        floor_us: @floor_ms * 1_000,
+        max_pieces: @max_pieces,
+        tail: read.to >= read.head - LogSplit.depth(read.block_time_ms) + 1
+      })
 
-    with {:ok, anchor} <- anchor(read, ctx, tail?, requester),
-         {:ok, held, plan} <-
-           read_pieces(read, ctx, Map.put(plan, :halved, []), requester, failed),
-         {:ok, held} <- settle_tail(read, ctx, plan, anchor, held, requester, failed) do
-      serve(ctx, held)
+    {state, commands} = Split.step(state, :start, now_us())
+
+    carry_out(commands, state, %{read: read, ctx: ctx, requester: requester, held: %{}, order: []})
+  end
+
+  defp carry_out([], _state, _run), do: raise("the split root stopped without finishing")
+
+  defp carry_out([{:finish, outcome} | _rest], _state, run), do: finish(outcome, run)
+
+  defp carry_out([command | rest], state, run) do
+    case carry(command, run) do
+      {:event, event, run} ->
+        {state, more} = Split.step(state, event, now_us())
+        carry_out(rest ++ more, state, run)
+
+      {:done, run} ->
+        carry_out(rest, state, run)
     end
   end
 
-  defp anchor(_read, _ctx, false, _requester), do: {:ok, :none}
-  defp anchor(read, ctx, true, requester), do: header_hash(read, ctx, requester)
+  defp carry({:header, ref, until_us}, %{read: read} = run) do
+    params = [Quantity.encode(read.to), false]
 
-  defp read_pieces(read, ctx, plan, requester, failed, index \\ 1, held \\ []) do
-    case Enum.at(plan.pieces, index - 1) do
-      nil ->
-        {:ok, held, plan}
+    case run.requester.("eth_getBlockByNumber", params, child_opts(run.ctx, until_us, [])) do
+      {:ok, %Response.Success{} = response, header_ctx} ->
+        decoded = Response.Success.decode_result(response)
+        Response.Success.release_capacity(response, :split_consumed)
 
-      piece ->
-        case read_piece(read, ctx, plan, index, piece, requester, failed) do
-          {:ok, answer} ->
-            read_pieces(read, ctx, plan, requester, failed, index + 1, held ++ [answer])
+        result =
+          case decoded do
+            {:ok, %{"hash" => hash}} when is_binary(hash) -> {:ok, hash}
+            _other -> :failed
+          end
 
-          {:error, %JError{category: :log_range_limit}, _ctx} = error ->
-            case halve(read, plan, index, piece) do
-              {:ok, plan} ->
-                read_pieces(read, ctx, plan, requester, failed, index, held)
+        {:event, {:header, ref, result, lane_sends(header_ctx)}, run}
 
-              :fail ->
-                release(held)
-                error
-            end
-
-          {:error, _error, _ctx} = error ->
-            release(held)
-            error
-        end
+      {:error, _error, header_ctx} ->
+        {:event, {:header, ref, :failed, lane_sends(header_ctx)}, run}
     end
   end
 
-  # Every provider refused a piece no wider than the spans they serve, so its answer is too
-  # large: the piece is halved once, its halves paid from the spare sends. The newest piece is
-  # never halved while it reaches the unsettled depth, which would put a seam there.
-  defp halve(read, plan, index, piece) do
-    left = :counters.get(read.spare, 1)
-    spent = plan.sends - left - (length(plan.pieces) - index)
-    newest? = index == length(plan.pieces)
-
-    with false <- piece in plan.halved,
-         false <- read.tail? and newest?,
-         true <- left >= 2,
-         {:ok, halved} <- LogSplit.halve(plan, index, spent, settings()) do
-      :counters.sub(read.spare, 1, 2)
-      halves = Enum.slice(halved.pieces, index - 1, 2)
-      {:ok, %{halved | halved: halves ++ plan.halved}}
-    else
-      _no -> :fail
-    end
-  end
-
-  defp read_piece(read, ctx, plan, index, {from, to} = piece, requester, failed, own \\ 1) do
-    now_ms = now_ms()
-    timeout = LogSplit.attempt_ms(plan, index, now_ms, deadline_ms(ctx), settings())
-
+  defp carry({:piece, ref, _index, {from, to}, excluded, until_us}, %{read: read} = run) do
     filter =
       Map.merge(read.filter, %{
         "fromBlock" => Quantity.encode(from),
         "toBlock" => Quantity.encode(to)
       })
 
-    opts = piece_opts(ctx, timeout, failed)
-
-    case send_counted(read, ctx, requester, "eth_getLogs", [filter], opts, own) do
+    case run.requester.("eth_getLogs", [filter], child_opts(run.ctx, until_us, excluded)) do
       {:ok, %Response.Success{} = response, piece_ctx} ->
         case Response.Success.decode_result(response) do
           {:ok, rows} when is_list(rows) ->
-            {:ok, %{piece: piece, rows: rows, response: response, ctx: piece_ctx}}
+            held = %{range: {from, to}, rows: rows, response: response}
+            run = %{run | held: Map.put(run.held, ref, held)}
+            {:event, {:piece, ref, {:ok, facts(piece_ctx)}}, run}
 
           _unreadable ->
             Response.Success.release_capacity(response, :split_discarded)
-            {:error, JError.new(-32_603, "Upstream logs answer was unreadable"), piece_ctx}
+
+            failure = %{
+              provider: provider_id(piece_ctx),
+              class: :retry,
+              sends: lane_sends(piece_ctx)
+            }
+
+            {:event, {:piece, ref, {:failed, failure}}, run}
         end
 
-      {:error, %JError{}, _ctx} = error ->
-        error
-
-      {:error, reason, piece_ctx} ->
-        {:error, JError.from(reason), piece_ctx}
+      {:error, error, piece_ctx} ->
+        {:event, {:piece, ref, {:failed, failure(JError.from(error), piece_ctx)}}, run}
     end
   end
 
-  # The hash of the range's last block read again before serving: unchanged, the pieces stand;
-  # changed, the newest piece is read once more against the new hash.
-  defp settle_tail(_read, _ctx, _plan, :none, held, _requester, _failed), do: {:ok, held}
-
-  defp settle_tail(read, ctx, plan, anchor, held, requester, failed) do
-    case header_hash(read, ctx, requester) do
-      {:ok, ^anchor} ->
-        {:ok, held}
-
-      {:ok, moved} ->
-        {kept, [tail]} = Enum.split(held, -1)
-        release([tail])
-        index = length(plan.pieces)
-
-        case read_piece(read, ctx, plan, index, tail.piece, requester, failed, 0) do
-          {:ok, answer} ->
-            case header_hash(read, ctx, requester) do
-              {:ok, ^moved} ->
-                {:ok, kept ++ [answer]}
-
-              {:ok, _again} ->
-                release(kept ++ [answer])
-
-                {:error,
-                 JError.new(
-                   -32_000,
-                   "The range's newest blocks changed while it was read, retry"
-                 ), ctx}
-
-              {:error, _error, _ctx} = error ->
-                release(kept ++ [answer])
-                error
-            end
-
-          {:error, _error, _ctx} = error ->
-            release(kept)
-            error
-        end
-
-      {:error, _error, _ctx} = error ->
-        release(held)
-        error
-    end
+  defp carry({:discard, ref}, run) do
+    release(Map.take(run.held, [ref]))
+    {:done, %{run | held: Map.delete(run.held, ref)}}
   end
 
-  defp header_hash(read, ctx, requester) do
-    timeout = max(@floor_ms, div(deadline_ms(ctx) - now_ms(), 4))
-
-    case send_counted(
-           read,
-           ctx,
-           requester,
-           "eth_getBlockByNumber",
-           [Quantity.encode(read.to), false],
-           piece_opts(ctx, timeout, []),
-           0
-         ) do
-      {:ok, %Response.Success{} = response, header_ctx} ->
-        decoded = Response.Success.decode_result(response)
-        Response.Success.release_capacity(response, :split_consumed)
-
-        case decoded do
-          {:ok, %{"hash" => hash}} when is_binary(hash) ->
-            {:ok, hash}
-
-          _other ->
-            {:error, JError.new(-32_603, "The range's last block was not found"), header_ctx}
-        end
-
-      {:error, %JError{}, _ctx} = error ->
-        error
-
-      {:error, reason, header_ctx} ->
-        {:error, JError.from(reason), header_ctx}
-    end
+  defp carry({:join, refs}, run) do
+    pieces = for ref <- refs, held = Map.fetch!(run.held, ref), do: {held.range, held.rows}
+    {:event, {:join, LogSplit.joined(pieces)}, %{run | order: refs}}
   end
 
-  defp serve(ctx, held) do
-    result =
-      case LogSplit.joined(Enum.map(held, &{&1.piece, &1.rows})) do
-        :ok ->
-          body =
-            held
-            |> Enum.map(&elements(&1.response))
-            |> Enum.reject(&(&1 == ""))
-            |> Enum.intersperse(",")
+  # One child at a time leaves nothing running to cancel, and no late answer to free.
+  defp carry({:cancel, _refs}, run), do: {:done, run}
+  defp carry({:release, _ref}, run), do: {:done, run}
 
-          id = Jason.encode!(ctx.rpc_request["id"])
+  defp finish({:served, %{sources: sources, comparison: comparison}, totals}, run) do
+    %{ctx: ctx, held: held, order: order} = run
+    report(ctx, :served, totals)
 
-          bytes =
-            IO.iodata_to_binary([~s({"jsonrpc":"2.0","id":), id, ~s(,"result":[), body, "]}"])
+    body =
+      order
+      |> Enum.map(&elements(Map.fetch!(held, &1).response))
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.intersperse(",")
 
-          {:ok, response} = Response.from_bytes(bytes)
-          {:ok, response, List.last(held).ctx}
+    id = Jason.encode!(ctx.rpc_request["id"])
+    bytes = IO.iodata_to_binary([~s({"jsonrpc":"2.0","id":), id, ~s(,"result":[), body, "]}"])
+    {:ok, response} = Response.from_bytes(bytes)
+    release(held)
+    split = %{sources: sources, comparison: comparison, totals: totals}
+    {:ok, response, %{ctx | log_split: split}}
+  end
 
-        {:error, reason} ->
-          {:error, JError.new(-32_000, "Upstream logs pieces did not join (#{reason}), retry"),
-           ctx}
+  defp finish({:busy, retry_at_us, totals}, run) do
+    report(run.ctx, :busy, totals)
+    release(run.held)
+    {:error, busy(div(retry_at_us, 1_000)), run.ctx}
+  end
+
+  defp finish({:error, {:size, _index}, totals}, run) do
+    report(run.ctx, :error, totals)
+    release(run.held)
+    {:error, LogRangeLimit.size_refusal(), run.ctx}
+  end
+
+  defp finish({:error, reason, totals}, run) do
+    report(run.ctx, :error, totals)
+    release(run.held)
+    {:error, JError.new(-32_000, error_message(reason)), run.ctx}
+  end
+
+  defp error_message(:tail_moving),
+    do: "The range's newest blocks changed while it was read, retry"
+
+  defp error_message({:join, reason}), do: "Upstream logs pieces did not join (#{reason}), retry"
+
+  defp error_message(_reason), do: "Upstream logs read could not be completed, retry"
+
+  defp report(ctx, kind, totals) do
+    :telemetry.execute([:lasso, :rpc, :log_split], totals, %{
+      chain_id: ctx.chain_id,
+      outcome: kind
+    })
+  end
+
+  defp facts(piece_ctx) do
+    comparison =
+      case piece_ctx do
+        %RequestContext{outcome: %{log_quorum: %{status: status}}} -> status
+        _other -> :none
       end
 
-    release(held)
-    result
+    %{
+      provider: provider_id(piece_ctx),
+      comparison: comparison,
+      sends: lane_sends(piece_ctx),
+      peer_sends: peer_sends(piece_ctx)
+    }
   end
+
+  defp failure(%JError{} = error, piece_ctx) do
+    class =
+      cond do
+        error.category == :rate_limit -> :rate
+        error.category == :log_range_limit -> :size
+        error.retriable? == false and error.category in [:invalid_params, :client_error] -> :final
+        true -> :retry
+      end
+
+    %{
+      provider: error.provider_id || provider_id(piece_ctx),
+      class: class,
+      sends: lane_sends(piece_ctx),
+      retry_at_us: retry_at_us(error)
+    }
+  end
+
+  defp retry_at_us(%JError{category: :rate_limit, data: %{retry_after_ms: ms}})
+       when is_integer(ms),
+       do: now_us() + ms * 1_000
+
+  defp retry_at_us(%JError{category: :rate_limit}), do: now_us() + 1_000_000
+  defp retry_at_us(_error), do: nil
+
+  defp provider_id(%RequestContext{selected_provider: %{id: id}}), do: id
+  defp provider_id(_ctx), do: nil
+
+  defp lane_sends(%RequestContext{request: %{budget: budget}}),
+    do: budget.dispatch_count - Map.get(budget, :peer_dispatches, 0)
+
+  defp lane_sends(_ctx), do: 0
+
+  defp peer_sends(%RequestContext{request: %{budget: budget}}),
+    do: Map.get(budget, :peer_dispatches, 0)
+
+  defp peer_sends(_ctx), do: 0
 
   # The elements of a piece's result array, as its upstream encoded them.
   defp elements(response) do
@@ -331,32 +333,19 @@ defmodule Lasso.RPC.LogSplitRead do
   end
 
   defp release(held),
-    do: Enum.each(held, &Response.Success.release_capacity(&1.response, :split_discarded))
+    do:
+      Enum.each(held, fn {_index, piece} ->
+        Response.Success.release_capacity(piece.response, :split_discarded)
+      end)
 
-  # One request of the read: `own` is 1 for a planned piece's first send, which the plan holds
-  # for it, and 0 for a send paid from the spare ones.
-  defp send_counted(read, ctx, requester, method, params, opts, own) do
-    case own + :counters.get(read.spare, 1) do
-      0 ->
-        {:error, JError.new(-32_000, "Upstream logs read ran out of sends, retry"), ctx}
-
-      limit ->
-        result = requester.(method, params, %{opts | split_sends: limit})
-        :counters.sub(read.spare, 1, lane_sends(result) - own)
-        result
-    end
-  end
-
-  defp lane_sends({_status, _value, %RequestContext{request: %{budget: budget}}}),
-    do: budget.dispatch_count - Map.get(budget, :peer_dispatches, 0)
-
-  defp lane_sends(_result), do: 0
-
-  defp piece_opts(ctx, timeout_ms, failed) do
+  # A child is one send: the root reserved it, and a failover is the root starting the piece
+  # again without the provider that failed it.
+  defp child_opts(ctx, until_us, excluded) do
     %{
       ctx.opts
-      | timeout_ms: timeout_ms,
-        exclude_providers: Enum.uniq(ctx.opts.exclude_providers ++ failed),
+      | split_sends: 1,
+        timeout_ms: max(div(until_us - now_us(), 1_000), 1),
+        exclude_providers: Enum.uniq(ctx.opts.exclude_providers ++ excluded),
         request_context: nil
     }
   end
@@ -448,5 +437,6 @@ defmodule Lasso.RPC.LogSplitRead do
   end
 
   defp now_ms, do: System.monotonic_time(:millisecond)
+  defp now_us, do: System.monotonic_time(:microsecond)
   defp deadline_ms(ctx), do: div(RequestContext.deadline_us(ctx), 1_000)
 end

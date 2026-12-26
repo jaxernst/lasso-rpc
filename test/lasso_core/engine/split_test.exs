@@ -58,7 +58,7 @@ defmodule LassoCore.Engine.SplitTest do
              [{:piece, 3, 2, {11, 20}, []}],
              [{:piece, 4, 1, {1, 10}, []}],
              [{:header, 5}],
-             [{:join, [1, 2, 3]}],
+             [{:join, [4, 3, 2]}],
              [{:finish, {:served, %{sources: ["a", "b", "a"], comparison: :compared}, totals(5)}}]
            ]
   end
@@ -187,6 +187,22 @@ defmodule LassoCore.Engine.SplitTest do
         :start,
         {:header, 1, {:ok, "h"}, 1},
         {:piece, 2, failed("a", :size)},
+        {:piece, 3, ok("a")},
+        {:piece, 4, ok("a")},
+        {:piece, 5, ok("a")},
+        {:header, 6, {:ok, "h"}, 1},
+        {:join, :ok}
+      ])
+
+    assert List.last(commands) == [
+             {:finish, {:served, %{sources: ["a", "a", "a"], comparison: :compared}, totals(6)}}
+           ]
+
+    {_state, commands} =
+      run(plan, [
+        :start,
+        {:header, 1, {:ok, "h"}, 1},
+        {:piece, 2, failed("a", :size)},
         {:piece, 3, failed("a", :size)}
       ])
 
@@ -216,9 +232,9 @@ defmodule LassoCore.Engine.SplitTest do
     {_state, commands} = run(@plan, events ++ [{:header, 7, {:ok, "moved"}, 1}, {:join, :ok}])
 
     assert Enum.slice(commands, 5..-1//1) == [
-             [{:discard, 3}, {:piece, 6, 3, {21, 30}, []}],
+             [{:discard, 2}, {:piece, 6, 3, {21, 30}, []}],
              [{:header, 7}],
-             [{:join, [1, 2, 3]}],
+             [{:join, [4, 3, 6]}],
              [{:finish, {:served, %{sources: ["a", "a", "b"], comparison: :compared}, totals(7)}}]
            ]
 

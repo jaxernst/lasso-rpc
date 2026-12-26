@@ -100,6 +100,18 @@ defmodule Lasso.Core.Support.LogRangeLimit do
     )
   end
 
+  @doc "The range error for an answer too large to serve at any width the read may still take."
+  @spec size_refusal() :: JError.t()
+  def size_refusal do
+    JError.new(-32_005, @message,
+      data: range_advice(nil),
+      category: :log_range_limit,
+      retriable?: false,
+      breaker_penalty?: false,
+      source: :lasso
+    )
+  end
+
   @doc "Keeps the smallest configured block cap, or uncapped narrowing advice."
   @spec keep_advice(JError.t() | nil, JError.t()) :: JError.t()
   def keep_advice(nil, error), do: error

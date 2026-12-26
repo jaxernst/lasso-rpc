@@ -86,6 +86,22 @@ defmodule Lasso.RPC.RequestOutcome do
   def put_log_quorum(outcome, comparison), do: Map.put(outcome, :log_quorum, comparison)
 
   @doc """
+  Records a split read's pieces: each piece's provider in block order, the weakest comparison
+  among them, and the read's sends.
+  """
+  @spec put_log_split(Outcome.t(), map() | nil) :: Outcome.t()
+  def put_log_split(outcome, nil), do: outcome
+
+  def put_log_split(outcome, %{sources: sources, comparison: comparison, totals: totals}),
+    do:
+      Map.put(outcome, :log_split, %{
+        pieces: sources,
+        comparison: comparison,
+        sends: totals.sends,
+        comparison_sends: totals.peer_sends
+      })
+
+  @doc """
   The Outcome client metadata describes once the reply callback has run. A rewritten
   `eth_getLogs` result is one no check or comparison reached, and a rewritten error is no
   answer at all.

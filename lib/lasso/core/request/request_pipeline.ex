@@ -2372,6 +2372,7 @@ defmodule Lasso.RPC.RequestPipeline do
     log_evidence = ctx.log_evidence
     verify_logs = ctx.verify_logs
     log_quorum = ctx.log_quorum
+    log_split = ctx.log_split
     ctx = release_execution_payloads(ctx)
 
     outcome =
@@ -2380,6 +2381,7 @@ defmodule Lasso.RPC.RequestPipeline do
       |> RequestOutcome.put_log_filter_check(status, value)
       |> RequestOutcome.put_log_evidence(status, log_evidence, verify_logs)
       |> RequestOutcome.put_log_quorum(log_quorum)
+      |> RequestOutcome.put_log_split(log_split)
 
     RequestProjection.record_and_enqueue(
       request_terminal,

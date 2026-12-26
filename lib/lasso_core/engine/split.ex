@@ -32,10 +32,11 @@ defmodule LassoCore.Engine.Split do
   Commands, in execution order:
     * `{:header, ref, until_us}` reads the last block's hash;
     * `{:piece, ref, index, {from, to}, excluded, until_us}` starts a child;
-    * `{:discard, index}` drops a held piece's bytes before it is read again;
+    * `{:discard, ref}` drops the bytes of the piece held from child `ref` before it is read
+      again;
     * `{:cancel, refs}` stops running children; their late results are answered with
       `{:release, ref}`, never with a send or a second answer;
-    * `{:join, indexes}` joins the held pieces in block order;
+    * `{:join, refs}` joins the pieces held from these children, in block order;
     * `{:finish, {kind, value, totals}}`, once, where `kind` is `:served` (with each piece's
       provider in block order and the weakest comparison), `:busy` (the earliest retry time) or
       `:error`, and `totals` counts pieces, sends, comparison sends and the most children in
@@ -98,7 +99,7 @@ defmodule LassoCore.Engine.Split do
 
   def step(%{running: running} = state, {:piece, ref, result}, now_us) do
     case Map.get(running, ref) do
-      {:piece, index} -> piece_result(drop(state, ref), index, result, now_us)
+      {:piece, index} -> piece_result(drop(state, ref), index, ref, result, now_us)
       _unknown -> {state, [{:release, ref}]}
     end
   end
@@ -114,14 +115,15 @@ defmodule LassoCore.Engine.Split do
     do: launch(%{state | phase: :pieces, anchor: hash}, now_us, [])
 
   defp header_result(%{phase: :settle, anchor: hash, count: count} = state, {:ok, hash}, _now_us),
-    do: {%{state | phase: :join}, [{:join, seq(1, count)}]}
+    do: {%{state | phase: :join}, [{:join, held_refs(state, count)}]}
 
   defp header_result(
          %{phase: :settle, reread: false, count: newest, pieces: pieces} = state,
          {:ok, moved},
          now_us
        ) do
-    piece = %{Map.get(pieces, newest) | status: :queued, excluded: []}
+    held = Map.get(pieces, newest)
+    piece = %{held | status: :queued, excluded: []}
 
     state = %{
       state
@@ -132,7 +134,7 @@ defmodule LassoCore.Engine.Split do
         queue: [newest]
     }
 
-    launch(state, now_us, [{:discard, newest}])
+    launch(state, now_us, [{:discard, held_ref(held)}])
   end
 
   defp header_result(%{phase: :settle} = state, {:ok, _again}, _now_us),
@@ -140,20 +142,20 @@ defmodule LassoCore.Engine.Split do
 
   defp header_result(state, _failed, _now_us), do: stop(state, [], {:error, :header})
 
-  defp piece_result(state, index, {:ok, facts}, now_us) do
+  defp piece_result(state, index, ref, {:ok, facts}, now_us) do
     %{pieces: pieces, peer_sends: peer_sends} =
       state = settle_sends(state, Map.get(facts, :sends, 1))
 
     state = %{
       state
       | peer_sends: peer_sends + Map.get(facts, :peer_sends, 0),
-        pieces: Map.put(pieces, index, %{Map.get(pieces, index) | status: {:held, facts}})
+        pieces: Map.put(pieces, index, %{Map.get(pieces, index) | status: {:held, ref, facts}})
     }
 
     launch(state, now_us, [])
   end
 
-  defp piece_result(state, index, {:failed, failure}, now_us) do
+  defp piece_result(state, index, _ref, {:failed, failure}, now_us) do
     %{pieces: pieces} = state = settle_sends(state, Map.get(failure, :sends, 1))
     %{excluded: excluded} = piece = Map.get(pieces, index)
     piece = %{piece | status: :queued, excluded: exclude(excluded, Map.get(failure, :provider))}
@@ -186,7 +188,8 @@ defmodule LassoCore.Engine.Split do
   defp exhausted(%{rate: retry_at}, _index), do: {:busy, retry_at}
 
   # Every provider refused the piece's size, so it is halved once and its halves are paid from
-  # the allowance. The newest piece is never halved while it reaches the unsettled depth.
+  # the allowance, which still keeps a send for each queued piece and the closing header read.
+  # The newest piece is never halved while it reaches the unsettled depth.
   defp halve(state, index, %{range: {from, to} = range}, now_us) do
     %{plan: plan, count: count, halved: halved, sends: sends, spent: spent, queue: queue} = state
 
@@ -194,7 +197,7 @@ defmodule LassoCore.Engine.Split do
       :lists.member(range, halved) or to == from or
         (index == count and Map.get(plan, :tail, false)) or
         count + 1 > Map.get(plan, :max_pieces, count + 1) or
-        sends - spent - length(queue) < 2
+        sends - spent - length(queue) - 1 < 2
 
     if refused,
       do: stop(state, [], {:error, {:size, index}}),
@@ -345,7 +348,8 @@ defmodule LassoCore.Engine.Split do
   defp note_rate(state, _at), do: state
 
   defp all_held?(%{pieces: pieces, count: count}),
-    do: :lists.all(fn i -> match?(%{status: {:held, _}}, Map.get(pieces, i)) end, seq(1, count))
+    do:
+      :lists.all(fn i -> match?(%{status: {:held, _, _}}, Map.get(pieces, i)) end, seq(1, count))
 
   defp new_ref(%{next_ref: ref} = state), do: {ref, %{state | next_ref: ref + 1}}
 
@@ -355,7 +359,12 @@ defmodule LassoCore.Engine.Split do
     {:served, %{sources: sources, comparison: weakest(facts)}}
   end
 
-  defp held_facts(%{status: {:held, facts}}), do: facts
+  defp held_facts(%{status: {:held, _ref, facts}}), do: facts
+
+  defp held_ref(%{status: {:held, ref, _facts}}), do: ref
+
+  defp held_refs(%{pieces: pieces}, count),
+    do: :lists.map(fn i -> held_ref(Map.get(pieces, i)) end, seq(1, count))
 
   defp weakest(facts) do
     ranks = :lists.map(fn f -> strength(Map.get(f, :comparison, :none), @strength, 0) end, facts)

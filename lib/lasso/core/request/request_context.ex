@@ -84,6 +84,7 @@ defmodule Lasso.RPC.RequestContext do
           missing_block: %{original?: boolean(), missing: map() | nil},
           log_evidence: LassoCore.LogEvidence.finding() | nil,
           log_quorum: map() | nil,
+          log_split: map() | nil,
           verify_logs: String.t() | nil,
           attempt_observation: map() | nil,
 
@@ -198,6 +199,7 @@ defmodule Lasso.RPC.RequestContext do
             missing_block: %{original?: false, missing: nil},
             log_evidence: nil,
             log_quorum: nil,
+            log_split: nil,
             verify_logs: nil,
             attempt_observation: nil,
             plug_start_time: nil,

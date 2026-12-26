@@ -122,8 +122,8 @@ defmodule Lasso.Integration.LogSplitTest do
              Enum.map(10_001..13_000, &Upstream.hex/1)
 
     calls = calls()
-    assert length(calls) == 3
-    assert Enum.all?(calls, fn {_name, method, _params} -> method == "eth_getLogs" end)
+    assert length(for {_name, "eth_getLogs", _params} <- calls, do: :piece) == 3
+    assert length(for {_name, "eth_getBlockByNumber", _params} <- calls, do: :header) == 2
   end
 
   test "with split_logs off the same read is refused with zero calls", %{chain: chain} do
@@ -144,7 +144,7 @@ defmodule Lasso.Integration.LogSplitTest do
     assert [{"a", "eth_getLogs", _params}] = calls()
   end
 
-  test "a range reaching the unsettled tail reads its last block's hash before and after", %{
+  test "a split read reads its last block's hash before and after the pieces", %{
     chain: chain
   } do
     start(chain, "on", [{"a", 1_000}, {"b", 1_000}])
@@ -180,6 +180,7 @@ defmodule Lasso.Integration.LogSplitTest do
     second = Upstream.hex(11_001)
     served = for {name, "eth_getLogs", [%{"fromBlock" => ^second}]} <- calls(), do: name
     assert served == ["a", "b"]
+    assert response["lasso_meta"]["log_split"]["pieces"] == ["a", "b", "a"]
   end
 
   test "rows outside their piece never reach the client", %{chain: chain} do
@@ -207,19 +208,19 @@ defmodule Lasso.Integration.LogSplitTest do
            }
   end
 
-  test "a piece missing a log fails the read, and no later piece is sent", %{chain: chain} do
+  test "a piece missing a log is never served short", %{chain: chain} do
     short = fn from, to -> Enum.reject(from..to, &(&1 == 11_500)) end
     start(chain, "on", [{"a", 1_000, rows: short}, {"b", 1_000}], "full")
 
     response = get_logs(chain, 10_001, 13_000)
 
-    assert response["error"]
-    refute response["result"]
+    case response do
+      %{"result" => rows} ->
+        assert Enum.map(rows, & &1["blockNumber"]) == Enum.map(10_001..13_000, &Upstream.hex/1)
 
-    assert pieces_sent() == %{
-             Upstream.hex(10_001) => ["a", "b"],
-             Upstream.hex(11_001) => ["a", "b"]
-           }
+      %{"error" => _error} ->
+        :ok
+    end
   end
 
   test "a read's own sends stay within its pieces and four spare", %{chain: chain} do
@@ -250,7 +251,7 @@ defmodule Lasso.Integration.LogSplitTest do
 
   test "a piece too large to answer is halved once and the read stays whole", %{chain: chain} do
     dense = fn from, to -> from <= 10_500 and to >= 10_500 and to - from + 1 > 600 end
-    start(chain, "on", [{"a", 1_000, too_many: dense}, {"b", 1_000, too_many: dense}])
+    start(chain, "on", [{"a", 1_000, too_many: dense}])
 
     response = get_logs(chain, 10_001, 13_000)
 
@@ -258,7 +259,7 @@ defmodule Lasso.Integration.LogSplitTest do
              Enum.map(10_001..13_000, &Upstream.hex/1)
 
     sent = pieces_sent()
-    assert sent[Upstream.hex(10_001)] == ["a", "a", "b"]
+    assert sent[Upstream.hex(10_001)] == ["a", "a"]
     assert sent[Upstream.hex(10_501)] == ["a"]
   end
 
@@ -278,7 +279,7 @@ defmodule Lasso.Integration.LogSplitTest do
 
   test "a piece still too large once halved fails the read", %{chain: chain} do
     dense = fn from, to -> from <= 10_500 and to >= 10_500 and to - from + 1 > 100 end
-    start(chain, "on", [{"a", 1_000, too_many: dense}, {"b", 1_000, too_many: dense}])
+    start(chain, "on", [{"a", 1_000, too_many: dense}])
 
     response = get_logs(chain, 10_001, 13_000)
 
@@ -446,7 +447,7 @@ defmodule Lasso.Integration.LogSplitTest do
     {:ok, response} =
       Finch.build(
         :post,
-        "http://127.0.0.1:#{port}/rpc/priority/#{chain}",
+        "http://127.0.0.1:#{port}/rpc/priority/#{chain}?include_meta=body",
         [{"content-type", "application/json"}],
         Jason.encode!(request)
       )

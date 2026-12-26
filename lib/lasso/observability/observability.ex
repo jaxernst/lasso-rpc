@@ -39,7 +39,8 @@ defmodule Lasso.RPC.Observability do
       log_check:
         facts[:log_filter_check]
         |> log_check(facts[:log_evidence], facts[:verify_logs])
-        |> comparison(facts[:log_quorum])
+        |> comparison(facts[:log_quorum]),
+      log_split: facts[:log_split]
     })
     |> Enum.reject(fn {_key, value} -> is_nil(value) end)
     |> Map.new()
