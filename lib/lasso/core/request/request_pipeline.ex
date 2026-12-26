@@ -201,10 +201,22 @@ defmodule Lasso.RPC.RequestPipeline do
     whole = fn -> walk_request(execution_scope, caller_guard, ctx) end
 
     case LogSplitRead.engaged(ctx, ctx.routing_capture) do
-      nil -> whole.()
-      read -> LogSplitRead.run(read, ctx, whole, LogSplitRead.requester(ctx, &execute_owned/5))
+      nil ->
+        whole.()
+
+      read ->
+        read
+        |> LogSplitRead.run(ctx, whole, LogSplitRead.requester(ctx, &execute_owned/5))
+        |> finish_split()
     end
   end
+
+  # A split read's own result, a refusal or an error between pieces, is finished as this
+  # request's; a piece's or the whole request's result was finished by that request.
+  defp finish_split({_status, _value, %RequestContext{outcome: nil}} = result),
+    do: finalize_request_terminal(result)
+
+  defp finish_split(result), do: result
 
   defp walk_request(execution_scope, caller_guard, ctx) do
     ctx

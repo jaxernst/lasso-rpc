@@ -91,6 +91,10 @@ defmodule LassoCore.Budget do
     %{budget | deadline_us: min(current, deadline_us)}
   end
 
+  @spec cap_dispatches(t(), pos_integer()) :: t()
+  def cap_dispatches(%{dispatch_limit: limit} = budget, cap) when is_integer(cap) and cap > 0,
+    do: %{budget | dispatch_limit: min(limit, cap)}
+
   @spec admit_candidate(t(), integer()) ::
           {:ok, t()} | {:error, :candidate_budget_exhausted | :deadline_exhausted}
   def admit_candidate(%{deadline_us: deadline_us}, now_us) when now_us >= deadline_us,

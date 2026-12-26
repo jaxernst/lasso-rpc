@@ -478,17 +478,21 @@ defmodule Lasso.RPC.RequestContext do
         nil ->
           started_at_us = ctx.start_time || System.monotonic_time(:microsecond)
 
-          {started_at_us,
-           Request.new(
-             ExecutionEnvelope.budget(
-               ctx.method,
-               ctx.params,
-               timeout_ms,
-               started_at_us,
-               deadline_us
-             ),
-             ctx.method
-           )}
+          budget =
+            ExecutionEnvelope.budget(
+              ctx.method,
+              ctx.params,
+              timeout_ms,
+              started_at_us,
+              deadline_us
+            )
+
+          budget =
+            if is_integer(opts.split_sends),
+              do: Budget.cap_dispatches(budget, opts.split_sends),
+              else: budget
+
+          {started_at_us, Request.new(budget, ctx.method)}
       end
 
     %{

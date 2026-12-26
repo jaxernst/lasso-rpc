@@ -216,6 +216,32 @@ defmodule Lasso.Integration.LogSplitTest do
            }
   end
 
+  test "a read's own sends stay within its pieces and four spare", %{chain: chain} do
+    start(chain, "on", [
+      {"a", 1_000, fail: :always},
+      {"b", 1_000, fail: :always},
+      {"c", 1_000}
+    ])
+
+    response = get_logs(chain, 10_001, 13_000)
+
+    case response do
+      %{"result" => rows} -> assert length(rows) == 3_000
+      %{"error" => _error} -> refute response["result"]
+    end
+
+    assert length(for {_name, "eth_getLogs", _params} <- calls(), do: :send) <= 3 + 4
+  end
+
+  test "a read needing more pieces than allowed is refused with zero calls", %{chain: chain} do
+    start(chain, "on", [{"a", 1_000}, {"b", 1_000}])
+
+    response = get_logs(chain, 10_001, 30_000)
+
+    assert response["error"]["code"] == -32_005
+    assert calls() == []
+  end
+
   test "a tail rewritten between the two header reads is read again and served once", %{
     chain: chain
   } do
