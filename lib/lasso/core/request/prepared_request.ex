@@ -19,7 +19,7 @@ defmodule Lasso.RPC.PreparedRequest do
           encoded: binary(),
           log_filter: LassoCore.LogFilter.filter(),
           log_blocks: boolean(),
-          budget_share: :all | :half
+          budget_share: Lasso.Core.Transport.UpstreamAdmission.share()
         }
 
   @spec new(map(), String.t()) :: {:ok, t()} | {:error, term()}

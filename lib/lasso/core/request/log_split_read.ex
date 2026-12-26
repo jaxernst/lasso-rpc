@@ -9,7 +9,10 @@ defmodule Lasso.RPC.LogSplitRead do
   place rests are tracked). A read sent whole that fails with a rate limit or a timeout is
   planned again without its provider; one that fails with a range refusal keeps it, at its
   declared span or a trial width. Either way that send counts in the pieces' allowance.
-  A read whose providers all rest gets the rate error with its retry time, and no send.
+  A read whose providers all rest gets the rate error with its retry time, and no send. A
+  declared request budget counts at half of what it has left, and a read takes its pieces from
+  the budgets when it plans; when the halves cannot cover them, the read gets the rate error
+  timed to their refill, and no send.
 
   This module carries out the root's commands: each child is an ordinary request for one
   piece's range with one send, run in its own process, so it passes the filter check and, under `verify_logs: full`,
@@ -75,10 +78,11 @@ defmodule Lasso.RPC.LogSplitRead do
   @spec run(map(), RequestContext.t(), reference() | nil, (-> term()), requester()) :: term()
   def run(read, ctx, caller, whole, requester) do
     read = Map.put(read, :caller, caller)
+    providers = providers(read, ctx)
 
-    case LogSplit.plan(plan_read(read, ctx, [], :none), providers(read, ctx), settings(read)) do
-      {:pieces, plan} -> root(read, ctx, plan, requester, {0, 0})
-      {:range, size} when is_integer(size) -> {:error, LogRangeLimit.declared_refusal(size), ctx}
+    case LogSplit.plan(plan_read(read, ctx, [], :none), providers, settings(read)) do
+      {:pieces, plan} -> charged(read, ctx, plan, providers, requester, {0, 0})
+      {:range, size} when is_integer(size) -> narrowed(read, ctx, providers, size)
       {:busy, retry_at} -> {:error, busy(retry_at), ctx}
       _whole -> after_whole(read, ctx, whole.(), requester)
     end
@@ -120,10 +124,12 @@ defmodule Lasso.RPC.LogSplitRead do
         do: [error.provider_id],
         else: []
 
-    case LogSplit.plan(plan_read(read, ctx, failed, whole), providers(read, ctx), settings(read)) do
+    providers = providers(read, ctx)
+
+    case LogSplit.plan(plan_read(read, ctx, failed, whole), providers, settings(read)) do
       {:pieces, plan} ->
         sent = {lane_sends(whole_ctx), peer_sends(whole_ctx)}
-        root(read, ctx, plan, requester, sent)
+        charged(read, ctx, plan, providers, requester, sent)
 
       {:busy, retry_at} ->
         {:error, busy(retry_at), ctx}
@@ -135,10 +141,128 @@ defmodule Lasso.RPC.LogSplitRead do
 
   defp after_whole(_read, _ctx, result, _requester), do: result
 
-  # Every provider holding the range rests, so a smaller range cannot help: the answer is the
-  # rate error with the time the first of them is back.
-  defp busy(retry_at_ms) do
-    JError.new(-32_005, "Rate limited: the providers holding this range are resting, retry",
+  # A read plans on at most half of what is left of each declared request budget and takes its
+  # pieces from those budgets before its first piece, so two reads planning at once cannot both
+  # have the same half. The pieces are spread in route order over the providers that take the
+  # plan's span, at most half of what is left of each; when one of them has no budget, nothing
+  # is taken. When the halves no longer cover the pieces, nothing is taken and the answer is the
+  # rate error, timed to when the budgets refill enough. A piece spends its read's sends for its
+  # provider before that provider's budget, and the sends never spent go back when the read ends.
+  defp charged(read, ctx, plan, providers, requester, sent) do
+    takers = takers(providers, plan)
+
+    if Enum.any?(takers, &(&1.budget == nil)) do
+      root(read, ctx, plan, requester, sent, [])
+    else
+      deadline_us = RequestContext.deadline_us(ctx)
+      buckets = buckets(read, takers)
+
+      {taken, short} =
+        Enum.reduce(buckets, {[], length(plan.pieces)}, fn bucket, {taken, left} ->
+          sends = min(left, div(UpstreamAdmission.budget_sends(bucket, deadline_us), 2))
+
+          if sends > 0 and UpstreamAdmission.take_budget(bucket, sends, deadline_us) == :ok,
+            do: {[{bucket, sends} | taken], left - sends},
+            else: {taken, left}
+        end)
+
+      if short == 0 do
+        root(read, ctx, plan, requester, sent, taken)
+      else
+        give_back(taken)
+        {:error, busy(now_ms() + refill_ms(buckets, short), :budget), ctx}
+      end
+    end
+  end
+
+  # The plan's answer when no plan fits: the rate error when only the budgets' halves keep the
+  # pieces out and their refill before the deadline could cover them, else the range error.
+  defp narrowed(read, ctx, providers, size) do
+    unbudgeted = Enum.map(providers, &%{&1 | budget: nil})
+
+    with {:pieces, plan} <-
+           LogSplit.plan(plan_read(read, ctx, [], :none), unbudgeted, settings(read)),
+         takers = takers(providers, plan),
+         false <- Enum.any?(takers, &(&1.budget == nil)),
+         short when short > 0 <- length(plan.pieces) - Enum.sum(Enum.map(takers, & &1.budget)),
+         buckets = buckets(read, takers),
+         true <- reachable(buckets, RequestContext.deadline_us(ctx)) >= length(plan.pieces) do
+      {:error, busy(now_ms() + refill_ms(buckets, short), :budget), ctx}
+    else
+      _no -> {:error, LogRangeLimit.declared_refusal(size), ctx}
+    end
+  end
+
+  defp takers(providers, %{providers: ids, span: span}) do
+    Enum.filter(providers, fn provider ->
+      provider.id in ids and (provider.declared || provider.served || span) >= span
+    end)
+  end
+
+  # Each distinct budget of these providers, once.
+  defp buckets(%{plan: plan}, takers) do
+    ids = MapSet.new(takers, & &1.id)
+
+    plan.providers
+    |> Enum.filter(&(&1.id in ids))
+    |> Enum.map(& &1.config.request_budget_handle)
+    |> Enum.uniq_by(& &1.identity)
+  end
+
+  # The time until the halves gain `short` sends: the half of each budget still refilling grows
+  # by one every two of its intervals, and a full budget's half grows no more.
+  defp refill_ms(buckets, short) do
+    refilling =
+      Enum.filter(buckets, &(UpstreamAdmission.budget_sends(&1, now_us()) < &1.config.burst))
+
+    per_second =
+      Enum.sum(
+        Enum.map(
+          if(refilling == [], do: buckets, else: refilling),
+          & &1.config.requests_per_second
+        )
+      )
+
+    ceil(short * 2_000 / per_second)
+  end
+
+  # The most sends the halves could ever cover by the deadline: half of a full burst and the
+  # refill until then.
+  defp reachable(buckets, deadline_us) do
+    window_us = max(deadline_us - now_us(), 0)
+
+    Enum.sum(
+      Enum.map(buckets, fn %{config: %{requests_per_second: rate, burst: burst}} ->
+        div(burst + div(window_us, ceil(1_000_000 / rate)), 2)
+      end)
+    )
+  end
+
+  defp give_back(taken),
+    do: Enum.each(taken, fn {bucket, sends} -> UpstreamAdmission.return_budget(bucket, sends) end)
+
+  defp credit([]), do: nil
+
+  defp credit(taken) do
+    Map.new(taken, fn {bucket, sends} ->
+      counter = :atomics.new(1, signed: true)
+      :atomics.put(counter, 1, sends)
+      {bucket.identity, counter}
+    end)
+  end
+
+  # The sends taken that the pieces did not spend go back to their budgets.
+  defp settle_credit(taken, credit) do
+    Enum.each(taken, fn {bucket, _sends} ->
+      left = :atomics.exchange(Map.fetch!(credit, bucket.identity), 1, 0)
+      UpstreamAdmission.return_budget(bucket, max(left, 0))
+    end)
+  end
+
+  # Every provider holding the range rests, or their budgets' halves cannot cover it, so a
+  # smaller range cannot help: the answer is the rate error with the time the read could go.
+  defp busy(retry_at_ms, reason \\ :resting) do
+    JError.new(-32_005, busy_message(reason),
       data: %{retry_after_ms: max(retry_at_ms - now_ms(), 1)},
       category: :rate_limit,
       retriable?: true,
@@ -146,6 +270,12 @@ defmodule Lasso.RPC.LogSplitRead do
       source: :lasso
     )
   end
+
+  defp busy_message(:resting),
+    do: "Rate limited: the providers holding this range are resting, retry"
+
+  defp busy_message(:budget),
+    do: "Rate limited: the request budgets of the providers holding this range are spent, retry"
 
   # Carries out the root's commands, feeding each result back as an event until the root
   # finishes. Each header read and piece runs in its own child process, so up to the root's
@@ -156,7 +286,7 @@ defmodule Lasso.RPC.LogSplitRead do
   # child counts its sends on its own counter as each goes out, and `count` takes them when the
   # child is done with, so a piece that failed or was cancelled still counts the sends it
   # started, and a child that ended before sending counts none and gives its reservation back.
-  defp root(read, ctx, plan, requester, {spent, _peer} = sent) do
+  defp root(read, ctx, plan, requester, {spent, _peer} = sent, taken) do
     state =
       Split.new(%{
         pieces: plan.pieces,
@@ -185,10 +315,15 @@ defmodule Lasso.RPC.LogSplitRead do
       header_error: nil,
       order: [],
       sent: sent,
-      count: :counters.new(2, [:atomics])
+      count: :counters.new(2, [:atomics]),
+      credit: credit(taken)
     }
 
-    carry_out(commands, state, run)
+    try do
+      carry_out(commands, state, run)
+    after
+      settle_credit(taken, run.credit)
+    end
   end
 
   defp carry_out([], state, run) do
@@ -324,7 +459,11 @@ defmodule Lasso.RPC.LogSplitRead do
       })
 
     count = :counters.new(2, [:atomics])
-    opts = %{child_opts(run.ctx, until_us, excluded, count) | provider_override: pin}
+    opts = %{
+      child_opts(run.ctx, until_us, excluded, count)
+      | provider_override: pin,
+        split_credit: run.credit
+    }
     work = fn -> piece(ref, {from, to}, requester.("eth_getLogs", [filter], opts)) end
     {[], start(run, ref, :piece, count, work)}
   end
@@ -699,7 +838,7 @@ defmodule Lasso.RPC.LogSplitRead do
   defp oldest(_history_from, _head), do: nil
 
   defp budget(%{request_budget_handle: bucket}, deadline_us) when is_map(bucket),
-    do: UpstreamAdmission.budget_sends(bucket, deadline_us)
+    do: div(UpstreamAdmission.budget_sends(bucket, deadline_us), 2)
 
   defp budget(_config, _deadline_us), do: nil
 

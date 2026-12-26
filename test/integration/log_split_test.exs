@@ -679,6 +679,53 @@ defmodule Lasso.Integration.LogSplitTest do
     refute_received {:breaker_failure, _meta}
   end
 
+  test "two reads planning at once share half of a provider's budget: the second gets the rate error naming the refill",
+       %{chain: chain} do
+    start(chain, "split", [
+      {"a", 1_000, budget: %{requests_per_second: 0.01, burst: 20}},
+      {"c", 1_000, history: %{block: 30_000}}
+    ])
+
+    responses =
+      [10_001, 20_001]
+      |> Enum.map(fn from -> Task.async(fn -> get_logs(chain, from, from + 7_999) end) end)
+      |> Task.await_many(15_000)
+
+    assert [served] = for(%{"result" => rows} <- responses, do: rows)
+    assert length(served) == 8_000
+
+    assert [%{"code" => -32_005, "data" => %{"retry_after_ms" => retry}}] =
+             for(%{"error" => error} <- responses, do: error)
+
+    assert retry > 100_000
+    assert length(for {_name, "eth_getLogs", _params} <- calls(), do: :piece) == 8
+  end
+
+  test "a read cancelled after its charge gives back the sends it never made", %{chain: chain} do
+    slow_first = fn from, _to -> if from < 30_000, do: 1_000, else: 0 end
+
+    start(chain, "split", [
+      {"a", 1_000, budget: %{requests_per_second: 0.01, burst: 30}, delay: slow_first},
+      {"c", 1_000, history: %{block: 45_000}}
+    ])
+
+    caller = spawn(fn -> Process.sleep(:infinity) end)
+    filter = %{"fromBlock" => Upstream.hex(10_001), "toBlock" => Upstream.hex(22_000)}
+    opts = %RequestOptions{timeout_ms: 5_000, strategy: :priority, ingress_transport: :ws}
+
+    spawn(fn ->
+      Process.sleep(200)
+      Process.exit(caller, :kill)
+    end)
+
+    scope = ExecutionScope.monitored(self(), caller)
+
+    assert {:error, %JError{category: :cancelled}, _ctx} =
+             RequestPipeline.execute_owned(scope, chain, "eth_getLogs", [filter], opts)
+
+    assert length(get_logs(chain, 30_001, 40_000)["result"]) == 10_000
+  end
+
   test "a piece that fails for good answers at once with its provider's error and cancels the pieces still running",
        %{chain: chain} do
     slow = fn from, _to -> if from == 12_001, do: 200, else: 1_000 end

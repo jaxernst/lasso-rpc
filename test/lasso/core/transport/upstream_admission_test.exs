@@ -367,6 +367,46 @@ defmodule Lasso.Core.Transport.UpstreamAdmissionTest do
     assert UpstreamAdmission.admit_budget(bucket, :http) == :ok
   end
 
+  test "concurrent takers of half of what is left never share a half" do
+    bucket = UpstreamAdmission.new_budget(%{requests_per_second: 0.001, burst: 16}, "taken")
+    until_us = System.monotonic_time(:microsecond)
+
+    taken =
+      1..8
+      |> Task.async_stream(fn _ -> UpstreamAdmission.take_budget(bucket, 4, until_us) end,
+        max_concurrency: 8
+      )
+      |> Enum.count(&(&1 == {:ok, :ok}))
+
+    # 4 of 16, of 12 and of 8; the 4 left admit no take of more than 2.
+    assert taken == 3
+    assert UpstreamAdmission.budget_sends(bucket, until_us) == 4
+    assert UpstreamAdmission.take_budget(bucket, 3, until_us) == :refused
+    assert UpstreamAdmission.take_budget(bucket, 2, until_us) == :ok
+  end
+
+  test "sends taken and given back are spendable again, and a credited send spends no budget" do
+    bucket = UpstreamAdmission.new_budget(%{requests_per_second: 0.001, burst: 10}, "credited")
+    until_us = System.monotonic_time(:microsecond)
+    credit = :atomics.new(1, signed: true)
+    :atomics.put(credit, 1, 1)
+
+    assert UpstreamAdmission.take_budget(bucket, 5, until_us) == :ok
+
+    assert UpstreamAdmission.admit_budget(bucket, :http, {:credit, %{"credited" => credit}}) ==
+             :ok
+
+    assert UpstreamAdmission.budget_sends(bucket, until_us) == 5
+
+    # With its credit spent, a send is admitted only while half the burst stays.
+    assert {:error, {:upstream_request_budget_exhausted, _ms}} =
+             UpstreamAdmission.admit_budget(bucket, :http, {:credit, %{"credited" => credit}})
+
+    assert :atomics.get(credit, 1) == 0
+    UpstreamAdmission.return_budget(bucket, 5)
+    assert UpstreamAdmission.budget_sends(bucket, until_us) == 10
+  end
+
   defp await_stat(key, value, attempts \\ 100)
 
   defp await_stat(_key, _value, 0), do: flunk("admission statistic did not converge")

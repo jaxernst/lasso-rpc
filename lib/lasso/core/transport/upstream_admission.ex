@@ -117,16 +117,40 @@ defmodule Lasso.Core.Transport.UpstreamAdmission do
     %{config: config, identity: identity, counters: counters}
   end
 
+  @type share :: :all | :half | {:credit, %{String.t() => :atomics.atomics_ref()}}
+
   @doc """
   Spends one send from the bucket. With `share: :half` the send is refused unless at least half
   the burst stays for other sends, decided in the same atomic step as the debit, so concurrent
-  sends cannot all pass a reading of the same schedule.
+  sends cannot all pass a reading of the same schedule. With `{:credit, credit}` the send uses
+  one of the sends `take_budget/3` already took for this bucket's identity, and with none left
+  it is admitted as `:half`.
   """
   # No-budget admission performs no clock read, lookup, or atomic operation.
-  @spec admit_budget(budget() | nil, :http | :ws, :all | :half) ::
+  @spec admit_budget(budget() | nil, :http | :ws, share()) ::
           :ok | {:error, {:upstream_request_budget_exhausted, pos_integer()}}
   def admit_budget(bucket, transport, share \\ :all)
   def admit_budget(nil, _transport, _share), do: :ok
+
+  def admit_budget(%{identity: identity} = bucket, transport, {:credit, credit}) do
+    with %{^identity => sends} <- credit,
+         left when left >= 0 <- :atomics.sub_get(sends, 1, 1) do
+      :atomics.add(bucket.counters, 2, 1)
+
+      :telemetry.execute([:lasso, :upstream_admission, :accepted], %{count: 1}, %{
+        upstream_instance_id: identity,
+        reason: :upstream_request_budget,
+        transport: transport
+      })
+    else
+      left when is_integer(left) ->
+        :atomics.add(Map.fetch!(credit, identity), 1, 1)
+        admit_budget(bucket, transport, :half)
+
+      _no_credit ->
+        admit_budget(bucket, transport, :half)
+    end
+  end
 
   def admit_budget(bucket, transport, share) do
     result =
@@ -174,6 +198,46 @@ defmodule Lasso.Core.Transport.UpstreamAdmission do
     interval = ceil(1_000_000 / rate)
     committed = div(max(:atomics.get(counters, 1), now) - now + interval - 1, interval)
     max(burst - committed, 0) + div(max(until_us - now, 0), interval)
+  end
+
+  @doc """
+  Takes `count` sends from the bucket at once, refused unless they are at most half of the sends
+  it admits from now until `until_us`, as `budget_sends/2` counts them. The check and the debit
+  are one atomic step, so two takers cannot both have the same half.
+  """
+  @spec take_budget(budget(), pos_integer(), integer()) :: :ok | :refused
+  def take_budget(%{config: %{requests_per_second: rate, burst: burst}} = bucket, count, until_us)
+      when is_integer(count) and count > 0 do
+    now = System.monotonic_time(:microsecond)
+    previous = :atomics.get(bucket.counters, 1)
+    interval = ceil(1_000_000 / rate)
+    committed = div(max(previous, now) - now + interval - 1, interval)
+    left = max(burst - committed, 0) + div(max(until_us - now, 0), interval)
+
+    cond do
+      count * 2 > left ->
+        :refused
+
+      :atomics.compare_exchange(
+        bucket.counters,
+        1,
+        previous,
+        max(previous, now) + count * interval
+      ) ==
+          :ok ->
+        :ok
+
+      true ->
+        take_budget(bucket, count, until_us)
+    end
+  end
+
+  @doc "Gives back sends `take_budget/3` took that were never sent."
+  @spec return_budget(budget(), non_neg_integer()) :: :ok
+  def return_budget(_bucket, 0), do: :ok
+
+  def return_budget(%{config: %{requests_per_second: rate}, counters: counters}, count) do
+    :atomics.sub(counters, 1, count * ceil(1_000_000 / rate))
   end
 
   @spec budget_stats(budget() | nil) :: map() | nil

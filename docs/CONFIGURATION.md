@@ -405,6 +405,16 @@ provider failures. If every eligible route is budget-refused, JSON-RPC returns
 `data.retry_after_ms` for the earliest refill. Mixed failures retain the ordinary
 error rules, including log-range advice. Opt-in `lasso_meta.budget_refusals`
 identifies refused provider/transport routes separately from dispatched attempts.
+
+A split `eth_getLogs` read (`log_ranges: split`) plans on at most half of what is
+left of each budget, counting the refill before its deadline, and takes its
+pieces from those budgets at once when it plans, so two reads planning together
+cannot both have the same half. When the halves cannot cover the pieces but
+their refill could, the read gets `-32005` with `data.retry_after_ms` for when
+it could go, and sends nothing. A piece sent beyond what its read took is
+admitted only while half the burst stays. Sends taken and never made go back
+when the read ends.
+
 Provider details show this node's rate/burst and admitted/refused totals per
 upstream. Counts reset with a fresh bucket.
 

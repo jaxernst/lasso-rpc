@@ -559,7 +559,12 @@ served across every split read, and holds it until its send returns. A piece tha
 taken waits until just before its own deadline; running out ends it as a local deadline that
 sent nothing, which names no upstream failure, and the read's root starts the piece again
 without that provider. The window monitors each holder and waiter, so a piece whose process
-ends frees its place. No other request enters the window. A closed gate comes back as
+ends frees its place. No other request enters the window. Before its first piece, a split read
+takes its pieces from the request budgets of the providers that take its span, at most half of
+what each has left, with one atomic step per budget
+(`Lasso.Core.Transport.UpstreamAdmission.take_budget/3`); its pieces spend those sends through
+`PreparedRequest.budget_share`, and what they never spend goes back when the read ends.
+A closed gate comes back as
 `{:result, id, {:predispatch, binding, reason, retry_after_ms}}`, and the Engine returns the
 send it reserved. A route or quota refusal moves to the next candidate without spending an
 attempt or recording an upstream failure; a request refusal (caller gone, deadline or budget)
