@@ -221,7 +221,9 @@ defmodule Lasso.Integration.LogSplitTest do
 
     # Every call after the refused whole send is a piece or header read, recorded as the
     # system's; the whole send is recorded as no request at all.
-    reads = for {m, :system, _result} <- requests, m in ~w(eth_getLogs eth_getBlockByNumber), do: m
+    reads =
+      for {m, :system, _result} <- requests, m in ~w(eth_getLogs eth_getBlockByNumber), do: m
+
     assert length(reads) == length(calls()) - 1
   end
 
