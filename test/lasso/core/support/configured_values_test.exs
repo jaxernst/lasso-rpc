@@ -101,6 +101,17 @@ defmodule Lasso.Core.Support.ConfiguredValuesTest do
              "at <redacted>!"
   end
 
+  test "mask/2 replaces a hex key that a hex value echoes, and leaves other hex as it is" do
+    key = "5eed5eed5eed5eed5eed5eed5eed5eed"
+    hash = "0x" <> String.duplicate("ab", 32)
+
+    assert ConfiguredValues.mask("0x" <> key, [key]) == "0x<redacted>"
+    assert ConfiguredValues.mask("0xabcd" <> key <> "ef", [key]) == "0xabcd<redacted>ef"
+    assert ConfiguredValues.mask(%{"data" => "0x" <> key}, [key]) == %{"data" => "0x<redacted>"}
+    assert ConfiguredValues.mask(hash, [key]) == hash
+    assert ConfiguredValues.mask("0x12abcdef34", ["abcdef34"]) == "0x12abcdef34"
+  end
+
   test "mask/2 replaces values in the strings of a tuple and a struct" do
     assert ConfiguredValues.mask({:k, ["k1k2k3k4k5"]}, ["k1k2k3k4k5"]) == {:k, ["<redacted>"]}
 

@@ -110,8 +110,13 @@ defmodule Lasso.Core.Support.ConfiguredValues do
     _kind, _reason -> @unprintable
   end
 
+  # A hex value, such as a hash, balance or revert data, has only values of 16 or more
+  # characters replaced, such as a hex key it echoes; a shorter one could match by chance.
   defp text(value, values) when is_binary(value) do
-    if value =~ @hex, do: value, else: String.replace(value, values, @placeholder)
+    case if(value =~ @hex, do: Enum.filter(values, &(byte_size(&1) >= 16)), else: values) do
+      [] -> value
+      values -> String.replace(value, values, @placeholder)
+    end
   end
 
   defp text(map, values) when is_map(map) and not is_struct(map),

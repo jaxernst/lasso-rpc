@@ -30,7 +30,8 @@ defmodule Lasso.ProviderLineIntegrationTest do
     delta: "plantDELTA/close+key0123456789xyz",
     letters: "abcdefghijklmno-pqrstuvwxyzabcd",
     hex: "0x5eed5eed5eed5eed5eed5eed5eed5eed5eed5eed",
-    lower: "plant/lower+key0123456789=="
+    lower: "plant/lower+key0123456789==",
+    plainhex: "5eed5eed5eed5eed5eed5eed5eed5eed"
   }
   @balance ["0x0000000000000000000000000000000000000001", "latest"]
 
@@ -69,13 +70,16 @@ defmodule Lasso.ProviderLineIntegrationTest do
     defp echo(conn, code) do
       path = conn.request_path
       lower = Regex.replace(~r/%[0-9A-F]{2}/, path, &String.downcase/1)
-      text = "invalid key at #{path} (#{lower})"
+
+      text =
+        "invalid key at #{path} (#{lower})"
+
       segment = path |> String.split("/") |> List.last()
 
       %{
         code: code,
         message: text,
-        data: %{"path" => path, "segment" => segment, "detail" => text}
+        data: %{"path" => path, "segment" => segment, "hex" => "0x" <> segment, "detail" => text}
       }
     end
 
@@ -172,6 +176,7 @@ defmodule Lasso.ProviderLineIntegrationTest do
       |> Map.put(:letters, ports.alpha)
       |> Map.put(:hex, ports.alpha)
       |> Map.put(:lower, ports.alpha)
+      |> Map.put(:plainhex, ports.alpha)
 
     ws_ports =
       ws_ports
@@ -179,7 +184,7 @@ defmodule Lasso.ProviderLineIntegrationTest do
       |> Map.put(:letters, ws_ports.alpha)
 
     rows =
-      for name <- [:alpha, :beta, :closed, :delta, :letters, :hex, :lower] do
+      for name <- [:alpha, :beta, :closed, :delta, :letters, :hex, :lower, :plainhex] do
         id = Atom.to_string(name)
 
         %{
@@ -310,7 +315,7 @@ defmodule Lasso.ProviderLineIntegrationTest do
         System.put_env(
           "LASSO_PROVIDERS",
           "alpha://#{@keys.alpha}, beta://#{@keys.beta}, closed://#{@keys.closed}, " <>
-            "delta://#{@keys.delta}, lower://#{@keys.lower}"
+            "delta://#{@keys.delta}, lower://#{@keys.lower}, plainhex://#{@keys.plainhex}"
         )
 
         assert :ok = ConfigStore.reload()
@@ -339,7 +344,7 @@ defmodule Lasso.ProviderLineIntegrationTest do
         :persistent_term.put({Upstream, :beta}, :slow)
 
         replies =
-          for id <- ["alpha", "beta", "closed", "lower"],
+          for id <- ["alpha", "beta", "closed", "lower", "plainhex"],
               meta <- ["", "?include_meta=body", "?include_meta=headers"] do
             post("/rpc/provider/#{id}/base#{meta}", "eth_getBalance")
           end
