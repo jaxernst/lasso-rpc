@@ -87,7 +87,8 @@ defmodule LassoCore.LogSplit do
           pieces: [piece()],
           paired?: boolean(),
           sends: pos_integer(),
-          providers: [term()]
+          providers: [term()],
+          declared: %{optional(term()) => pos_integer()}
         }
   @type decision ::
           :whole
