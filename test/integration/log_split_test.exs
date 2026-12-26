@@ -45,6 +45,9 @@ defmodule Lasso.Integration.LogSplitTest do
         to - from + 1 > opts[:span] ->
           error(conn, request, -32_000, "block range too large, max is #{opts[:span]}")
 
+        opts[:too_many].(from, to) ->
+          error(conn, request, -32_005, "query returned more than 10000 results")
+
         true ->
           reply(conn, request, for(n <- opts[:rows].(from, to), do: log(n, opts[:hashes].(n))))
       end
@@ -242,6 +245,31 @@ defmodule Lasso.Integration.LogSplitTest do
     assert calls() == []
   end
 
+  test "a piece too large to answer is halved once and the read stays whole", %{chain: chain} do
+    dense = fn from, to -> from <= 10_500 and to >= 10_500 and to - from + 1 > 600 end
+    start(chain, "on", [{"a", 1_000, too_many: dense}, {"b", 1_000, too_many: dense}])
+
+    response = get_logs(chain, 10_001, 13_000)
+
+    assert Enum.map(response["result"], & &1["blockNumber"]) ==
+             Enum.map(10_001..13_000, &Upstream.hex/1)
+
+    sent = pieces_sent()
+    assert sent[Upstream.hex(10_001)] == ["a", "a", "b"]
+    assert sent[Upstream.hex(10_501)] == ["a"]
+  end
+
+  test "a piece still too large once halved fails the read", %{chain: chain} do
+    dense = fn from, to -> from <= 10_500 and to >= 10_500 and to - from + 1 > 100 end
+    start(chain, "on", [{"a", 1_000, too_many: dense}, {"b", 1_000, too_many: dense}])
+
+    response = get_logs(chain, 10_001, 13_000)
+
+    assert response["error"]["code"] == -32_005
+    refute response["result"]
+    assert length(for {_name, "eth_getLogs", _params} <- calls(), do: :send) <= 3 + 4
+  end
+
   test "a tail rewritten between the two header reads is read again and served once", %{
     chain: chain
   } do
@@ -300,6 +328,7 @@ defmodule Lasso.Integration.LogSplitTest do
             head: @head,
             fail: fail(opts[:fail]),
             rows: opts[:rows] || fn from, to -> from..to end,
+            too_many: opts[:too_many] || fn _from, _to -> false end,
             hashes: opts[:hashes] || (&canonical/1),
             on_header: opts[:on_header] || fn -> :ok end,
             observer: self()

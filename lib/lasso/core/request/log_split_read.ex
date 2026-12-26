@@ -115,8 +115,11 @@ defmodule Lasso.RPC.LogSplitRead do
     :counters.put(spare, 1, plan.sends - length(plan.pieces))
     read = Map.put(read, :spare, spare)
 
+    read = Map.put(read, :tail?, tail?)
+
     with {:ok, anchor} <- anchor(read, ctx, tail?, requester),
-         {:ok, held} <- read_pieces(read, ctx, plan, requester, failed),
+         {:ok, held, plan} <-
+           read_pieces(read, ctx, Map.put(plan, :halved, []), requester, failed),
          {:ok, held} <- settle_tail(read, ctx, plan, anchor, held, requester, failed) do
       serve(ctx, held)
     end
@@ -125,19 +128,51 @@ defmodule Lasso.RPC.LogSplitRead do
   defp anchor(_read, _ctx, false, _requester), do: {:ok, :none}
   defp anchor(read, ctx, true, requester), do: header_hash(read, ctx, requester)
 
-  defp read_pieces(read, ctx, %{pieces: pieces} = plan, requester, failed) do
-    pieces
-    |> Enum.with_index(1)
-    |> Enum.reduce_while({:ok, []}, fn {piece, index}, {:ok, held} ->
-      case read_piece(read, ctx, plan, index, piece, requester, failed) do
-        {:ok, answer} ->
-          {:cont, {:ok, held ++ [answer]}}
+  defp read_pieces(read, ctx, plan, requester, failed, index \\ 1, held \\ []) do
+    case Enum.at(plan.pieces, index - 1) do
+      nil ->
+        {:ok, held, plan}
 
-        {:error, _error, _ctx} = error ->
-          release(held)
-          {:halt, error}
-      end
-    end)
+      piece ->
+        case read_piece(read, ctx, plan, index, piece, requester, failed) do
+          {:ok, answer} ->
+            read_pieces(read, ctx, plan, requester, failed, index + 1, held ++ [answer])
+
+          {:error, %JError{category: :log_range_limit}, _ctx} = error ->
+            case halve(read, plan, index, piece) do
+              {:ok, plan} ->
+                read_pieces(read, ctx, plan, requester, failed, index, held)
+
+              :fail ->
+                release(held)
+                error
+            end
+
+          {:error, _error, _ctx} = error ->
+            release(held)
+            error
+        end
+    end
+  end
+
+  # Every provider refused a piece no wider than the spans they serve, so its answer is too
+  # large: the piece is halved once, its halves paid from the spare sends. The newest piece is
+  # never halved while it reaches the unsettled depth, which would put a seam there.
+  defp halve(read, plan, index, piece) do
+    left = :counters.get(read.spare, 1)
+    spent = plan.sends - left - (length(plan.pieces) - index)
+    newest? = index == length(plan.pieces)
+
+    with false <- piece in plan.halved,
+         false <- read.tail? and newest?,
+         true <- left >= 2,
+         {:ok, halved} <- LogSplit.halve(plan, index, spent, settings()) do
+      :counters.sub(read.spare, 1, 2)
+      halves = Enum.slice(halved.pieces, index - 1, 2)
+      {:ok, %{halved | halved: halves ++ plan.halved}}
+    else
+      _no -> :fail
+    end
   end
 
   defp read_piece(read, ctx, plan, index, {from, to} = piece, requester, failed, own \\ 1) do
