@@ -21,8 +21,8 @@ defmodule Lasso.RPC.LogSplitRead do
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Support.{ErrorNormalizer, LogRangeLimit}
   alias Lasso.Core.Transport.UpstreamAdmission
-  alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.Discovery.ChainRegistry
+  alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.JSONRPC.Quantity
   alias Lasso.Providers.{HeadEvidence, InstanceState}
   alias Lasso.RPC.{ChainState, ProviderKnowledge, RequestContext, Response, TransportRegistry}
