@@ -603,7 +603,7 @@ application or revert error, finishes the request at once with its own error. A
 fallback-eligible failure is held and the next candidate is tried. When the request runs out
 of candidates, sends or time, `choose_error` in the Engine picks, in order:
 
-1. a held `eth_getLogs` range-limit error, keeping the one with the tightest range cap;
+1. a held `eth_getLogs` range-limit error, keeping the one with the widest stated range cap;
 2. for candidate or send exhaustion, a held typed head-policy rejection;
 3. the latest held error in a definitive client or revert category (`:execution_revert`,
    `:invalid_params`, `:invalid_request`, `:parse_error`, `:client_error` or `:user_error`);

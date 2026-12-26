@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **An oversized `eth_getLogs` now says how far to narrow, in words range splitters read.** The message reads `Block range is too large: query exceeds max block range N for this profile's providers; reduce the eth_getLogs block range`, which Ponder and subsquid narrow on, or `query exceeds max results: ...` for a result-size limit. The code stays `-32005`. `data.max_block_range` is the widest cap a refusing provider stated, or the largest declared cap when Lasso refuses without a send, and `null` when no cap is known. After a send, it used to be the smallest cap declared among the refusing providers, and was absent when none was declared. See [log range exhaustion](docs/RPC_STANDARDS.md#log-range-exhaustion).
+
 ## [0.16.1] - 2026-12-26
 
 ### Security

@@ -1744,7 +1744,6 @@ defmodule Lasso.RPC.RequestPipeline do
            LogRangeLimit.translate(ctx.method, reason,
              params: ctx.params,
              context: %{profile: channel.profile, chain_id: ctx.chain_id},
-             capabilities: channel.provider_capabilities,
              provider_id: channel.provider_id,
              transport: channel.transport
            ) do
