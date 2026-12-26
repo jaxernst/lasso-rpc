@@ -413,7 +413,8 @@ cannot both have the same half. When the halves cannot cover the pieces but
 their refill could, the read gets `-32005` with `data.retry_after_ms` for when
 it could go, and sends nothing. A piece sent beyond what its read took is
 admitted only while half the burst stays. Sends taken and never made go back
-when the read ends.
+when the read ends; if the request's process is killed outright they are not
+given back, and the budget refills them at its own rate.
 
 Provider details show this node's rate/burst and admitted/refused totals per
 upstream. Counts reset with a fresh bucket.
