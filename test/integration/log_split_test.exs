@@ -685,6 +685,61 @@ defmodule Lasso.Integration.LogSplitTest do
     assert Enum.uniq(List.flatten(Map.values(pieces_sent()))) == ["a"]
   end
 
+  test "under verify_logs full a moved piece passes over its comparison's operator for another, and every read stays compared",
+       %{chain: chain} do
+    slow = fn _from, _to -> 300 end
+
+    start(
+      chain,
+      "split",
+      [
+        {"a", 1_000, delay: slow},
+        {"b", 1_000, delay: slow, host: "b.op"},
+        {"c", 1_000, delay: slow, host: "c.op"},
+        {"d", 1_000}
+      ],
+      "full"
+    )
+
+    responses = five_reads(chain)
+
+    for response <- responses do
+      assert length(response["result"]) == 8_000
+      assert response["lasso_meta"]["log_split"]["comparison"] == "compared"
+    end
+
+    refute ["b", "c"] in Map.values(pieces_sent())
+  end
+
+  test "under verify_logs full a piece moved to its comparison's operator for want of another is served as not compared",
+       %{chain: chain} do
+    slow = fn _from, _to -> 300 end
+
+    start(
+      chain,
+      "split",
+      [
+        {"a", 1_000, delay: slow},
+        {"b", 1_000, delay: slow, host: "b.op"},
+        {"c", 1_000, delay: slow, host: "c.op"}
+      ],
+      "full"
+    )
+
+    responses = five_reads(chain)
+    sent = pieces_sent()
+    same = for {from, ["b", "c"]} <- sent, do: Upstream.number(from)
+    assert same != []
+
+    for {response, n} <- Enum.with_index(responses) do
+      assert length(response["result"]) == 8_000
+      read = (n * 8_000 + 1)..((n + 1) * 8_000)
+
+      if Enum.any?(same, &(&1 in read)),
+        do: assert(response["lasso_meta"]["log_split"]["comparison"] in ~w(none not_compared))
+    end
+  end
+
   for {label, b} <- [
         {"can't take the piece's width", {"b", 100}},
         {"holds no history for the range", {"b", 1_000, history: %{block: 30_000}}}
@@ -1304,6 +1359,12 @@ defmodule Lasso.Integration.LogSplitTest do
     )
 
     on_exit(fn -> :telemetry.detach(handler) end)
+  end
+
+  defp five_reads(chain) do
+    for(n <- 1..5, do: n * 8_000 - 7_999)
+    |> Enum.map(fn from -> Task.async(fn -> get_logs(chain, from, from + 7_999) end) end)
+    |> Task.await_many(20_000)
   end
 
   defp receive_moved do

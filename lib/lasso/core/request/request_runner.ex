@@ -20,6 +20,7 @@ defmodule Lasso.RPC.RequestRunner do
   }
 
   alias Lasso.RPC.RequestPipeline, as: Shell
+  alias Lasso.RPC.Selection.SiblingLast
   alias Lasso.RPC.Response.Capacity
   alias LassoCore.{Budget, Classify, Ending, Engine, Request}
 
@@ -92,6 +93,8 @@ defmodule Lasso.RPC.RequestRunner do
       held_logs: nil,
       bypass?: false,
       wait_at: nil,
+      spare: nil,
+      crowded?: false,
       waiting?: false
     }
 
@@ -261,6 +264,12 @@ defmodule Lasso.RPC.RequestRunner do
       {nil, {:capture_closed, reason}, ctx, _held} ->
         refuse(%{state | walk: %{walk | ctx: ctx}}, id, binding, {:request, reason})
 
+      {nil, rest, ctx, held} when is_struct(state.spare, Channel) and not state.crowded? ->
+        channel = state.spare
+        walk = %{walk | ctx: ctx, channel: channel, source: rest, rest: rest}
+        walk = %{walk | passed_over: List.delete(held, channel)}
+        wait(%{state | walk: walk, spare: :taken}, id, binding)
+
       {nil, rest, ctx, held} when state.wait_at != nil and not state.waiting? ->
         channel = state.wait_at
         walk = %{walk | ctx: ctx, channel: channel, source: rest, rest: rest}
@@ -331,8 +340,13 @@ defmodule Lasso.RPC.RequestRunner do
     else
       :full ->
         walk = Shell.effect(:abandon_receipt, walk)
-        state = %{state | walk: walk, wait_at: state.wait_at || walk.channel}
+        crowded? = state.crowded? or state.wait_at != nil
+        state = %{state | walk: walk, wait_at: state.wait_at || walk.channel, crowded?: crowded?}
         refuse(state, id, binding, {:route, :pass_over})
+
+      :peer_operator ->
+        walk = Shell.effect(:abandon_receipt, walk)
+        refuse(%{state | walk: walk, spare: walk.channel}, id, binding, {:route, :pass_over})
 
       {:error, :chain_identity_rejected = reason} ->
         walk = Shell.effect(:log_identity_rejection, Shell.effect(:abandon_receipt, walk))
@@ -361,7 +375,9 @@ defmodule Lasso.RPC.RequestRunner do
   # no candidate left the piece goes back to the first provider and waits there for a place
   # until just before its deadline. The newest piece, pinned to the provider of its headers,
   # always waits. Running out while waiting ends the piece as a local time-out that sent
-  # nothing.
+  # nothing. A moving piece of a compared read passes over a provider of its comparison's
+  # operator. It goes there only when the walk offers no provider of another operator, even a
+  # full one, and the answer is then served as not compared.
   defp place(
          %{walk: %{ctx: %{method: "eth_getLogs", opts: %{split_count: count}}}} = state,
          lease
@@ -371,25 +387,56 @@ defmodule Lasso.RPC.RequestRunner do
     key = {ctx.chain_id, channel.instance_id}
 
     entered =
-      if state.waiting? or state.bypass? or ctx.opts.provider_override != nil,
-        do:
+      cond do
+        state.wait_at != nil and not state.waiting? and state.spare == nil and
+            peer_operator?(state, channel) ->
+          :peer_operator
+
+        state.waiting? or state.bypass? or ctx.opts.provider_override != nil ->
           SplitWindow.enter(
             key,
             RequestContext.deadline_us(ctx) - Budget.minimum_attempt_ms() * 1_000
-          ),
-        else: SplitWindow.try_enter(key)
+          )
+
+        true ->
+          SplitWindow.try_enter(key)
+      end
 
     case entered do
       {:ok, place} ->
         {:ok, {lease, place}}
 
-      failed ->
+      :timeout ->
         ProviderCapacity.release(lease)
-        if failed == :full, do: :full, else: {:error, :deadline_exhausted}
+        {:error, :deadline_exhausted}
+
+      passed ->
+        ProviderCapacity.release(lease)
+        passed
     end
   end
 
   defp place(_state, lease), do: {:ok, {lease, nil}}
+
+  defp peer_operator?(%{quorum: %{peer: peer}}, channel) do
+    case peer_channel(peer) do
+      %Channel{} = peer ->
+        operator = SiblingLast.operator(peer)
+        operator != nil and operator == SiblingLast.operator(channel)
+
+      nil ->
+        false
+    end
+  end
+
+  defp peer_operator?(_state, _channel), do: false
+
+  defp peer_channel({:running, _id, %{walk: %{channel: channel}}}), do: channel
+
+  defp peer_channel({kind, _id, %Channel{} = channel}) when kind in [:cut, :lost, :settled],
+    do: channel
+
+  defp peer_channel(_peer), do: nil
 
   defp let_go({lease, place}) do
     ProviderCapacity.release(lease)

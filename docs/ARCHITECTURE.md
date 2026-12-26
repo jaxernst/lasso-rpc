@@ -559,7 +559,11 @@ served across every split read, and holds it until its send returns. A piece tha
 taken passes over to the next candidate of its own walk, so it reaches only a provider its
 failover could reach, through the same gates, and nothing is recorded against the first. When
 the walk has no candidate left, the piece goes back to the first provider and waits there until
-just before its own deadline; a piece pinned to the provider of its headers always waits.
+just before its own deadline; a piece pinned to the provider of its headers always waits. A
+moving piece of a compared read passes over a provider of its comparison's operator and returns
+to it only when the walk offered no provider of another operator, even a full one, where the comparison core serves the answer as
+not compared (`same_operator`). A failover is not a move: its candidate of the same operator is
+marked the same way by the comparison core.
 Running out ends it as a local deadline that sent nothing, which names no upstream failure, and
 the read's root starts the piece again without that provider. The window monitors each holder and waiter, so a piece whose process
 ends frees its place. No other request enters the window. Before its first piece, a split read
