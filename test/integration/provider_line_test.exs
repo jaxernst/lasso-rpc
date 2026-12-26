@@ -272,6 +272,28 @@ defmodule Lasso.ProviderLineIntegrationTest do
     assert {:ok, _} = Commands.check_config(dir)
   end
 
+  test "a chain given another chain id and no providers is refused at once", %{dir: dir} do
+    File.write!(Path.join(dir, "public.yml"), """
+    ---
+    name: Public
+    slug: public
+    ---
+    chains:
+      base:
+        chain_id: 31337
+    """)
+
+    System.put_env("LASSO_PROVIDERS", "alpha://#{@keys.alpha}")
+    log = capture_log(fn -> assert :ok = ConfigStore.reload() end)
+    assert log =~ "Chain base in profile public sets chain_id 31337"
+    flush()
+
+    {time, response} = :timer.tc(fn -> post("/rpc/base", "eth_getBalance") end)
+    assert response.body =~ "Unknown chain 'base' in profile 'public'"
+    assert time < 2_000_000
+    refute_received {:hit, _, _}
+  end
+
   test "one line gives a working newHeads subscription over the provider's WebSocket" do
     System.put_env("LASSO_PROVIDERS", "alpha://#{@keys.alpha}")
     assert :ok = ConfigStore.reload()
