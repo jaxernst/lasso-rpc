@@ -205,7 +205,7 @@ defmodule LassoCore.Engine.Split do
   end
 
   defp split_piece(state, index, from, to) do
-    %{pieces: pieces, count: count, queue: queue, halved: halved} = state
+    %{pieces: pieces, count: count, queue: queue, halved: halved, running: running} = state
     middle = from + div(to - from, 2)
     lower = %{range: {from, middle}, status: :queued, excluded: []}
     upper = %{range: {middle + 1, to}, status: :queued, excluded: []}
@@ -223,9 +223,22 @@ defmodule LassoCore.Engine.Split do
 
     shifted = :lists.map(fn i -> if(i > index, do: i + 1, else: i) end, queue)
 
+    renumbered =
+      :lists.foldl(
+        fn ref, acc ->
+          case Map.get(running, ref) do
+            {:piece, i} when i > index -> Map.put(acc, ref, {:piece, i + 1})
+            other -> Map.put(acc, ref, other)
+          end
+        end,
+        %{},
+        Map.keys(running)
+      )
+
     %{
       state
       | pieces: moved,
+        running: renumbered,
         count: count + 1,
         queue: [index, index + 1 | shifted],
         halved: [{from, middle}, {middle + 1, to} | halved]

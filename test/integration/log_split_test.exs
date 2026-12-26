@@ -132,7 +132,7 @@ defmodule Lasso.Integration.LogSplitTest do
     assert Enum.map(response["result"], & &1["blockNumber"]) ==
              Enum.map(10_001..13_000, &Upstream.hex/1)
 
-    assert_receive {:log_split, %{pieces: 3, sends: 5, most_in_flight: 1}, %{outcome: :served}}
+    assert_receive {:log_split, %{pieces: 3, sends: 5, most_in_flight: 3}, %{outcome: :served}}
 
     calls = calls()
     assert length(for {_name, "eth_getLogs", _params} <- calls, do: :piece) == 3

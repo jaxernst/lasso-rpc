@@ -11,7 +11,7 @@ defmodule Lasso.RPC.LogSplitRead do
   A read whose providers all rest gets the rate error with its retry time, and no send.
 
   This module carries out the root's commands: each child is an ordinary request for one
-  piece's range with one send, so it passes the filter check and, under `verify_logs: full`,
+  piece's range with one send, run in its own process, so it passes the filter check and, under `verify_logs: full`,
   the comparison a whole read passes. It holds the pieces' bytes, reads the header pair, joins
   the pieces with `LassoCore.LogSplit.joined/1` and builds the one answer. The client's request
   is finished once, with each piece's provider and the weakest comparison.
@@ -24,11 +24,13 @@ defmodule Lasso.RPC.LogSplitRead do
   alias Lasso.JSONRPC.Quantity
   alias Lasso.Providers.InstanceState
   alias Lasso.RPC.{ChainState, ProviderKnowledge, RequestContext, Response, TransportRegistry}
+  alias Lasso.RPC.Response.Capacity
   alias Lasso.RPC.Selection.SiblingLast
   alias LassoCore.{Budget, LogSplit}
   alias LassoCore.Engine.Split
 
   @floor_ms 250
+  @window 4
   @split_failures [:log_range_limit, :rate_limit, :timeout]
 
   @type requester :: (String.t(), list(), Lasso.RPC.RequestOptions.t() -> term())
@@ -78,13 +80,26 @@ defmodule Lasso.RPC.LogSplitRead do
     end
   end
 
-  @doc "The requester that sends a request of this caller within the same deadline."
+  @doc """
+  The requester that sends a request of this caller within the same deadline. It is called from
+  a child process, which owns that request while the caller watches it.
+  """
   @spec requester(RequestContext.t(), (term(), pos_integer(), String.t(), list(), term() ->
                                          term())) :: requester()
   def requester(ctx, execute) do
+    root = self()
+    chain_id = ctx.chain_id
     deadline_us = RequestContext.deadline_us(ctx)
-    scope = ExecutionScope.local(self(), deadline_us)
-    fn method, params, opts -> execute.(scope, ctx.chain_id, method, params, opts) end
+
+    fn method, params, opts ->
+      execute.(
+        ExecutionScope.monitored(self(), root, deadline_us),
+        chain_id,
+        method,
+        params,
+        opts
+      )
+    end
   end
 
   defp after_whole(
@@ -118,9 +133,11 @@ defmodule Lasso.RPC.LogSplitRead do
     )
   end
 
-  # Carries out the root's commands, one at a time, feeding each result back as an event until
-  # the root finishes. `held` keeps each held piece's answer by the child that read it, and
-  # `order` the children the join named, in block order.
+  # Carries out the root's commands, feeding each result back as an event until the root
+  # finishes. Each header read and piece runs in its own child process, so up to the root's
+  # window of children send at once. `children` maps a child's tag to its piece ID and process,
+  # `held` keeps each held piece's answer by its ID, and `order` the IDs the join named, in
+  # block order.
   defp root(read, ctx, plan, requester, failed, spent) do
     ids = for provider <- read.plan.providers, provider.id not in failed, do: provider.id
 
@@ -130,7 +147,7 @@ defmodule Lasso.RPC.LogSplitRead do
         sends: plan.sends,
         spent: spent,
         providers: ids,
-        parallel: 1,
+        parallel: @window,
         deadline_us: RequestContext.deadline_us(ctx),
         floor_us: @floor_ms * 1_000,
         max_pieces: read.plan.split_logs_max_pieces,
@@ -139,90 +156,212 @@ defmodule Lasso.RPC.LogSplitRead do
 
     {state, commands} = Split.step(state, :start, now_us())
 
-    carry_out(commands, state, %{read: read, ctx: ctx, requester: requester, held: %{}, order: []})
+    run = %{
+      read: read,
+      ctx: ctx,
+      requester: requester,
+      children: %{},
+      monitors: %{},
+      held: %{},
+      order: []
+    }
+
+    carry_out(commands, state, run)
   end
 
-  defp carry_out([], _state, _run), do: raise("the split root stopped without finishing")
+  defp carry_out([], state, run) do
+    {event, run} = await(run)
+    {state, more} = Split.step(state, event, now_us())
+    carry_out(more, state, run)
+  end
 
   defp carry_out([{:finish, outcome} | _rest], _state, run), do: finish(outcome, run)
 
   defp carry_out([command | rest], state, run) do
-    case carry(command, run) do
-      {:event, event, run} ->
-        {state, more} = Split.step(state, event, now_us())
-        carry_out(rest ++ more, state, run)
+    {events, run} = carry(command, run)
 
-      {:done, run} ->
-        carry_out(rest, state, run)
+    {state, more} =
+      Enum.reduce(events, {state, []}, fn event, {state, acc} ->
+        {state, commands} = Split.step(state, event, now_us())
+        {state, acc ++ commands}
+      end)
+
+    carry_out(rest ++ more, state, run)
+  end
+
+  # The next child's result, a child that ended without one, or the deadline.
+  defp await(%{children: children, monitors: monitors} = run) do
+    wait_ms = max(div(RequestContext.deadline_us(run.ctx) - now_us() + 999, 1_000), 0)
+
+    receive do
+      {:split_child, tag, event, result} when is_map_key(children, tag) ->
+        adopt(tag, event, result, run)
+
+      {:DOWN, monitor, :process, _pid, _reason} when is_map_key(monitors, monitor) ->
+        lost(Map.fetch!(monitors, monitor), run)
+    after
+      wait_ms -> {:timeout, run}
     end
   end
 
-  defp carry({:header, ref, until_us}, %{read: read} = run) do
+  # Takes a child's held bytes from it; bytes that cannot be taken fail the piece.
+  defp adopt(tag, event, result, run) do
+    %{ref: ref, pid: pid, monitor: monitor} = Map.fetch!(run.children, tag)
+    Process.demonitor(monitor, [:flush])
+    run = forget(run, tag)
+
+    case Capacity.accept(result, pid, tag) do
+      {:ok, response, %{range: range, rows: rows}} ->
+        held = %{range: range, rows: rows, response: response}
+        {event, %{run | held: Map.put(run.held, ref, held)}}
+
+      {:error, :response_handoff_failed, %{failure: failure}} ->
+        {{:piece, ref, {:failed, failure}}, run}
+
+      nil ->
+        {event, run}
+    end
+  end
+
+  defp lost(tag, run) do
+    %{ref: ref, kind: kind} = Map.fetch!(run.children, tag)
+
+    event =
+      case kind do
+        :header -> {:header, ref, :failed, 1}
+        :piece -> {:piece, ref, {:failed, %{provider: nil, class: :retry, sends: 1}}}
+      end
+
+    {event, forget(run, tag)}
+  end
+
+  defp forget(run, tag) do
+    {%{monitor: monitor}, children} = Map.pop!(run.children, tag)
+    %{run | children: children, monitors: Map.delete(run.monitors, monitor)}
+  end
+
+  defp carry({:header, ref, until_us}, %{read: read, requester: requester} = run) do
     params = [Quantity.encode(read.to), false]
-
-    case run.requester.("eth_getBlockByNumber", params, child_opts(run.ctx, until_us, [])) do
-      {:ok, %Response.Success{} = response, header_ctx} ->
-        decoded = Response.Success.decode_result(response)
-        Response.Success.release_capacity(response, :split_consumed)
-
-        result =
-          case decoded do
-            {:ok, %{"hash" => hash}} when is_binary(hash) -> {:ok, hash}
-            _other -> :failed
-          end
-
-        {:event, {:header, ref, result, lane_sends(header_ctx)}, run}
-
-      {:error, _error, header_ctx} ->
-        {:event, {:header, ref, :failed, lane_sends(header_ctx)}, run}
-    end
+    opts = child_opts(run.ctx, until_us, [])
+    work = fn -> header(ref, requester.("eth_getBlockByNumber", params, opts)) end
+    {[], start(run, ref, :header, work)}
   end
 
-  defp carry({:piece, ref, _index, {from, to}, excluded, until_us}, %{read: read} = run) do
+  defp carry({:piece, ref, _index, {from, to}, excluded, until_us}, run) do
+    %{read: read, requester: requester} = run
+
     filter =
       Map.merge(read.filter, %{
         "fromBlock" => Quantity.encode(from),
         "toBlock" => Quantity.encode(to)
       })
 
-    case run.requester.("eth_getLogs", [filter], child_opts(run.ctx, until_us, excluded)) do
-      {:ok, %Response.Success{} = response, piece_ctx} ->
-        case Response.Success.decode_result(response) do
-          {:ok, rows} when is_list(rows) ->
-            held = %{range: {from, to}, rows: rows, response: response}
-            run = %{run | held: Map.put(run.held, ref, held)}
-            {:event, {:piece, ref, {:ok, facts(piece_ctx)}}, run}
-
-          _unreadable ->
-            Response.Success.release_capacity(response, :split_discarded)
-
-            failure = %{
-              provider: provider_id(piece_ctx),
-              class: :retry,
-              sends: lane_sends(piece_ctx)
-            }
-
-            {:event, {:piece, ref, {:failed, failure}}, run}
-        end
-
-      {:error, error, piece_ctx} ->
-        {:event, {:piece, ref, {:failed, failure(JError.from(error), piece_ctx)}}, run}
-    end
-  end
-
-  defp carry({:discard, ref}, run) do
-    release(Map.take(run.held, [ref]))
-    {:done, %{run | held: Map.delete(run.held, ref)}}
+    opts = child_opts(run.ctx, until_us, excluded)
+    work = fn -> piece(ref, {from, to}, requester.("eth_getLogs", [filter], opts)) end
+    {[], start(run, ref, :piece, work)}
   end
 
   defp carry({:join, refs}, run) do
     pieces = for ref <- refs, held = Map.fetch!(run.held, ref), do: {held.range, held.rows}
-    {:event, {:join, LogSplit.joined(pieces)}, %{run | order: refs}}
+    {[{:join, LogSplit.joined(pieces)}], %{run | order: refs}}
   end
 
-  # One child at a time leaves nothing running to cancel, and no late answer to free.
-  defp carry({:cancel, _refs}, run), do: {:done, run}
-  defp carry({:release, _ref}, run), do: {:done, run}
+  defp carry({:cancel, refs}, run), do: Enum.flat_map_reduce(refs, run, &stop/2)
+
+  defp carry({kind, ref}, run) when kind in [:discard, :release] do
+    {held, rest} = Map.split(run.held, [ref])
+    release(held)
+    {[], %{run | held: rest}}
+  end
+
+  defp start(run, ref, kind, work) do
+    root = self()
+    tag = make_ref()
+
+    {pid, monitor} =
+      spawn_monitor(fn ->
+        {event, result} = work.()
+        Capacity.deliver(result, root, tag, {:split_child, tag, event, result})
+      end)
+
+    child = %{ref: ref, kind: kind, pid: pid, monitor: monitor}
+
+    %{
+      run
+      | children: Map.put(run.children, tag, child),
+        monitors: Map.put(run.monitors, monitor, tag)
+    }
+  end
+
+  # Ends a running child. An answer it delivered first is a late result: its bytes went with the
+  # child, and the root hears it so that it answers with a release, never a send.
+  defp stop(ref, run) do
+    case Enum.find(run.children, fn {_tag, child} -> child.ref == ref end) do
+      nil ->
+        {[], run}
+
+      {tag, %{pid: pid, monitor: monitor}} ->
+        Process.exit(pid, :kill)
+
+        receive do
+          {:DOWN, ^monitor, :process, _pid, _reason} -> :ok
+        end
+
+        run = forget(run, tag)
+
+        receive do
+          {:split_child, ^tag, event, result} ->
+            Capacity.release(result, :split_cancelled)
+            {[event], run}
+        after
+          0 -> {[], run}
+        end
+    end
+  end
+
+  # A child's work: the event for the root and the bytes it hands over, if any.
+  defp header(ref, {:ok, %Response.Success{} = response, header_ctx}) do
+    decoded = Response.Success.decode_result(response)
+    Response.Success.release_capacity(response, :split_consumed)
+
+    result =
+      case decoded do
+        {:ok, %{"hash" => hash}} when is_binary(hash) -> {:ok, hash}
+        _other -> :failed
+      end
+
+    {{:header, ref, result, lane_sends(header_ctx)}, nil}
+  end
+
+  defp header(ref, {:error, error, header_ctx}) do
+    Capacity.release(error, :split_discarded)
+    {{:header, ref, :failed, lane_sends(header_ctx)}, nil}
+  end
+
+  defp piece(ref, range, {:ok, %Response.Success{} = response, piece_ctx}) do
+    facts = facts(piece_ctx)
+    failure = %{provider: facts.provider, class: :retry, sends: facts.sends}
+
+    case Response.Success.decode_result(response) do
+      {:ok, rows} when is_list(rows) ->
+        held = %{range: range, rows: Enum.map(rows, &join_keys/1), failure: failure}
+        {{:piece, ref, {:ok, facts}}, {:ok, response, held}}
+
+      _unreadable ->
+        Response.Success.release_capacity(response, :split_discarded)
+        {{:piece, ref, {:failed, failure}}, nil}
+    end
+  end
+
+  defp piece(ref, _range, {:error, error, piece_ctx}) do
+    failure = failure(JError.from(error), piece_ctx)
+    Capacity.release(error, :split_discarded)
+    {{:piece, ref, {:failed, failure}}, nil}
+  end
+
+  # The join reads only these fields, so only they cross to the root.
+  defp join_keys(row) when is_map(row), do: Map.take(row, ~w(blockNumber logIndex blockHash))
+  defp join_keys(row), do: row
 
   defp finish({:served, %{sources: sources, comparison: comparison}, totals}, run) do
     %{ctx: ctx, held: held, order: order} = run

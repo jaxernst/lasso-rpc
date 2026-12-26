@@ -209,6 +209,37 @@ defmodule LassoCore.Engine.SplitTest do
     assert [{:finish, {:error, {:size, 2}, _totals}}] = List.last(commands)
   end
 
+  test "pieces still running when another is halved keep their place in block order" do
+    plan = %{@plan | providers: ["a"], parallel: 4}
+
+    {_state, commands} =
+      run(plan, [
+        :start,
+        {:header, 1, {:ok, "h"}, 1},
+        {:piece, 4, failed("a", :size)},
+        {:piece, 3, ok("a")},
+        {:piece, 2, ok("a")},
+        {:piece, 5, ok("a")},
+        {:piece, 6, ok("a")},
+        {:header, 7, {:ok, "h"}, 1},
+        {:join, :ok}
+      ])
+
+    assert Enum.slice(commands, 2..-1//1) == [
+             [{:piece, 5, 1, {1, 5}, []}, {:piece, 6, 2, {6, 10}, []}],
+             [],
+             [],
+             [],
+             [{:header, 7}],
+             [{:join, [5, 6, 3, 2]}],
+             [
+               {:finish,
+                {:served, %{sources: ["a", "a", "a", "a"], comparison: :compared},
+                 totals(7, 4, 4)}}
+             ]
+           ]
+  end
+
   test "the newest piece is never halved while it reaches the unsettled depth" do
     plan = %{@plan | pieces: [{1, 10}, {11, 20}], providers: ["a"], sends: 6, tail: true}
 
