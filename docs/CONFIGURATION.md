@@ -415,7 +415,10 @@ with `data.retry_after_ms` for when the budgets refill enough; if not, retrying
 would not help, and it gets the range error whose `data.max_block_range` is the
 widest range half of the full budgets cover. With the default burst (the rate
 rounded up) and one budgeted provider, that is 5 pieces at 10 requests a second,
-12 at 25 and 25 at 50; at 100 the read's piece cap of 32 decides first. A piece sent beyond what its read took is
+12 at 25 and 25 at 50; at 100 the read's piece cap of 32 decides first. To
+read wider ranges on a small budget, raise `burst`: 10 requests a second with
+`burst: 60` gives 30 pieces. Set it only as high as the provider really allows
+a burst, or its own rate-limit refusals come back in place of Lasso's. A piece sent beyond what its read took is
 admitted only while half the burst stays. Sends taken and never made go back
 when the read ends, also when its process is killed, as an HTTP client's
 disconnect does; only a process killed in the instant between taking its sends
