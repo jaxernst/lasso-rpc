@@ -836,16 +836,17 @@ would, and where the walk alone skips its last candidate on a declared limit and
 terminal error from the primary walk ends the request immediately. A terminal error from the
 peer enters error selection, so a held range error wins over invalid params from the peer.
 
-The proof reads, within its fetch slots and deadline and all at once per height:
+The proof reads within its fetch slots and deadline, in this order. Each step reads all its
+heights at once; the first two steps run together, and each later step waits for the one before:
 
 - evidence for each differing block, from every instance of either answering operator last.
   For a fork the first evidence read uses the height. For other differences it uses a hash
-  named by a side's rows when available, and the height otherwise;
-- one third operator's header by number at each height where the sides name different blocks,
-  which costs no extra read beside the next item;
+  named by a side's rows when available, and the height otherwise. Each evidence fetch reads
+  the header, then the receipts;
 - each side's own header by number at every height where the answers name different blocks or
   only one has rows, from the provider that answered it, since a provider can answer logs from
   one node and headers from another;
+- one third operator's header by number at each height where the sides name different blocks;
 - for rows their own header disowns, the receipts of the block they name, by hash, with the
   other side's provider asked last;
 - when the sides name different blocks somewhere and at least one side is not disproven,

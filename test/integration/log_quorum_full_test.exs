@@ -477,7 +477,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert_released(context)
     end
 
-    test "mark the lane left late when the third instance's headers come after the proof",
+    test "serve a wrong lane, marked late, when the third instance's headers come after the proof",
          %{chain: chain, canonical: canonical, side: side} = context do
       below = at(canonical, block_number() - 1)
       other = moved(canonical, %{"extraData" => "0x02"})

@@ -63,6 +63,8 @@ Costs of the wide check:
 - When two answers name different forks at more than eight heights, the request ends in the retryable dispute error unless a checked height disproves one answer. Lasso checks at most eight differing heights, and a contradiction at one of them rules out that entire answer.
 - Two operators on the same wrong block agree, and the answer is served `compared`.
 - With only two operators, a peer on an abandoned block whose header service is slow or refuses reads can't back the lane with its own header, so an honest lane becomes the retryable error during a reorg.
+- A wide proof holds at most eight of a node's fetch slots. A few slow disagreements on a node, two in our tests, send every other wide disagreement into the retryable error until they end. One-block checks aren't affected.
+- A proof is a chain of about five reads, one after another, within the request's deadline. At about 100 ms a read, some honest disagreements end in the retryable error, and a wrong answer can be served, marked `proof_late`, when the third operator's header comes late.
 
 ## Operator keys
 
