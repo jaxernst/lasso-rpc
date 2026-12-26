@@ -838,8 +838,9 @@ peer enters error selection, so a held range error wins over invalid params from
 
 The proof reads, within its fetch slots and deadline and all at once per height:
 
-- evidence for each differing block, by hash where either answer's rows name one and by number
-  otherwise, from every instance of either answering operator last;
+- evidence for each differing block, from every instance of either answering operator last.
+  For a fork the first evidence read uses the height. For other differences it uses a hash
+  named by a side's rows when available, and the height otherwise;
 - one third operator's header by number at each height where the sides name different blocks,
   which costs no extra read beside the next item;
 - each side's own header by number at every height where the answers name different blocks or
@@ -847,16 +848,17 @@ The proof reads, within its fetch slots and deadline and all at once per height:
   one node and headers from another;
 - for rows their own header disowns, the receipts of the block they name, by hash, with the
   other side's provider asked last;
-- when neither answer is contradicted or behind and one side's rows name another block
-  somewhere, headers by number for every differing height from one instance of a known operator
-  that answered neither side, within the request's routing scope; an instance that does not
+- when the sides name different blocks somewhere and at least one side is not disproven,
+  headers by number for every differing height from one instance of a known operator that
+  answered neither side, within the request's routing scope, so that with one side disproven a
+  third header can still refute the other; an instance that does not
   return them all in time gives way to the next, which is asked for all of them again, and a
   block one answer has no evidence of yet is fetched by hash.
 
 Each answer keeps the tracked head snapshot of the instance that answered, recorded with its
-observation time when the attempt was sent, across failover and missing-block recovery. These
-reads add at most two header fetches per differing height, and one block fetch by hash per
-disowned block the proof did not already hold. Lasso infers an operator key from the known vendor
+observation time when the attempt was sent, across failover and missing-block recovery. The proof
+makes up to two own-header reads per checked height, one per answering side; third-operator
+reads and retries can add calls. Lasso infers an operator key from the known vendor
 or endpoint host ([Operator keys](LOG_VERIFICATION.md#operator-keys)); a third witness needs a
 key distinct from both answering keys, and evidence from an instance of either answering
 operator, or of an unknown one, never counts as a third operator's.

@@ -20,7 +20,8 @@ defmodule LassoCore.Engine.Quorum do
   An operator of `nil` or `:unknown` is unknown: such a lane gets no peer, and its accepted
   answer is served at once as `{:unavailable, :operator_unknown}` without waiting for one. A
   lane answer too large to read (`:too_large` in place of its digests) is likewise served at
-  once as `{:unavailable, :too_large}`.
+  once as `{:unavailable, :too_large}`, and an accepted lane answer beside a peer answer too
+  large to read is served as `{:unavailable, :too_large}`.
   An `:unread` block is no disagreement, since the digest cannot tell whether its rows differ:
   when the proof is late or inconclusive and every difference is `:unread`, the answer is
   served with the comparison unavailable. When the proof is late or inconclusive and every
@@ -314,6 +315,9 @@ defmodule LassoCore.Engine.Quorum do
       do: {quorum, own(quorum, :winner, {:unavailable, :operator_unknown})}
 
   def decide(%{lane: {:answer, _, :too_large, _, _}} = quorum, _now_us, _deadline_us),
+    do: {quorum, own(quorum, :winner, {:unavailable, :too_large})}
+
+  def decide(%{peer: {:answer, _, :too_large, _, _}} = quorum, _now_us, _deadline_us),
     do: {quorum, own(quorum, :winner, {:unavailable, :too_large})}
 
   def decide(%{peer: :pending, wait_until_us: until} = quorum, now_us, _deadline_us) do

@@ -624,7 +624,7 @@ defmodule Lasso.RPC.LogQuorum do
   def facts(%{decision: {:ok, %Success{} = success}, channel: %Channel{} = channel}, sent_head) do
     check =
       cond do
-        is_list(success.log_blocks) -> {:matched, blocks(success)}
+        success.log_blocks != nil -> {:matched, blocks(success)}
         not is_binary(success.raw_bytes) -> :unchecked
         large?(success.raw_bytes) -> :too_large
         true -> {:matched, blocks(success)}

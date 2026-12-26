@@ -1462,6 +1462,27 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     end
   end
 
+  # A reply over the size limit whose digests the HTTP transport could not take is unreadable, not
+  # too large: only an answer without transport digests is read again or skipped for its size.
+  test "a peer's oversized answer whose digests are unreadable leaves the lane served",
+       %{chain: chain} = context do
+    limit = Application.get_env(:lasso, :log_quorum_max_bytes)
+    on_exit(fn -> restore(:log_quorum_max_bytes, limit) end)
+    Application.put_env(:lasso, :log_quorum_max_bytes, 64)
+    [first, second, third] = rows()
+    "0x" <> number = second["blockNumber"]
+    unreadable = [first, Map.put(second, "blockNumber", "0x0" <> number), third]
+    add_upstreams(chain, [{"a", rows()}, {"b", unreadable}])
+
+    assert %{"result" => result, "lasso_meta" => meta} = meta(chain)
+    assert result == rows()
+
+    assert %{"status" => "not_compared", "reason" => "unreadable"} =
+             meta["log_check"]["comparison"]
+
+    assert_released(context, :any)
+  end
+
   describe "a side that is only behind" do
     test "is not an error when the short side's head is below the missing tail",
          %{chain: chain} = context do
