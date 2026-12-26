@@ -9,6 +9,8 @@ defmodule Lasso.Core.Support.LogRangeLimitTest do
   @unknown "Block range is too large: query exceeds max results or max block range of this profile's providers; reduce the eth_getLogs block range"
   @results "query exceeds max results: eth_getLogs response is too big for one request; reduce the block range"
   @hint " Try with this block range [0x1000000, 0x10003e7]"
+  @stated "Block range is too large: query exceeds max block range"
+  @scope " for this profile's providers; reduce the eth_getLogs block range"
 
   defp stated(cap),
     do:
@@ -29,7 +31,7 @@ defmodule Lasso.Core.Support.LogRangeLimitTest do
           {"maximum block range: 10,000 blocks", 10_000},
           {"range 65537 exceeds limit of 10000.", 10_000},
           {"block range greater than 10000 max", 10_000},
-          {"eth_getLogs is limited to 10000 block range", 10_000},
+          {"eth_getLogs is limited to 10000 block range", 9_999},
           {"query spans 65537 blocks, but only 10000 are allowed for this request", 10_000},
           {"maximum allowed number of requested blocks is 10000", 10_000},
           {"block range exceeds the limit; maximum allowed is 10000 blocks", 10_000},
@@ -150,6 +152,61 @@ defmodule Lasso.Core.Support.LogRangeLimitTest do
     end
   end
 
+  # Each refusal arrives with its own code, so the classifier, not the test, picks its category.
+  describe "a plan that allows only a small block range" do
+    @alchemy "Under the Free tier plan, you can make eth_getLogs requests with up to a 10 block range. Based on your parameters, this block range should work: [0x1000000, 0x1000009]. Upgrade to PAYG for expanded block range."
+
+    for {{code, message, expected_message, cap}, index} <-
+          Enum.with_index([
+            {-32_600, @alchemy,
+             "#{@stated} 9#{@scope} Try with this block range [0x1000000, 0x1000009]", 9},
+            {-32_600, String.replace(@alchemy, "0x1000009", "0x1000004"),
+             "#{@stated} 4#{@scope} Try with this block range [0x1000000, 0x1000004]", 4},
+            {-32_600, String.replace(@alchemy, "0x1000009", "0x1000013"),
+             "#{@stated} 9#{@scope} Try with this block range [0x1000000, 0x1000013]", 9},
+            {35, "ranges over 100 blocks are not supported on free plan",
+             "#{@stated} 99#{@scope}", 99},
+            {-32_600,
+             "eth_getLogs is limited to a 5 range, upgrade from discover plan at quicknode.com to increase the limit",
+             "#{@stated} 4#{@scope}", 4},
+            {-32_200, "query exceeds max results 10000, retry with the range 16777216-16787216",
+             @results <> " Try with this block range [0x1000000, 0x1002710]", 10_000},
+            {-32_200, "query exceeds max results 10000", @results, nil},
+            {-32_012, "getLogs request exceeded max allowed range", @unknown, nil},
+            {-32_000, "query returned more than 10,000 results", @results, nil},
+            {-32_600,
+             "Under the Free tier plan, you can make eth_getLogs requests with up to a 2K block range. Upgrade to PAYG for expanded block range.",
+             @unknown, nil},
+            {-32_000,
+             "block range too large: plans from $49 per month at 2,000 requests a second",
+             @unknown, nil},
+            {-32_000, "ranges over the free plan limit are not supported until 2027-01-15",
+             @unknown, nil}
+          ]) do
+      test "#{index}: #{code} #{inspect(String.slice(message, 0, 90))} names #{inspect(cap)}" do
+        upstream = JError.new(unquote(code), unquote(message))
+
+        assert {:ok, :upstream, %JError{code: -32_005} = error} =
+                 LogRangeLimit.translate("eth_getLogs", upstream, params: @params)
+
+        assert error.data.max_block_range == unquote(cap)
+        assert error.message == unquote(expected_message)
+      end
+    end
+
+    test "a method the plan excludes stays the upstream's plan restriction" do
+      upstream =
+        JError.new(
+          -32_600,
+          "eth_getLogs is not available on the free tier. Upgrade your plan to use it."
+        )
+
+      assert upstream.category == :capability_violation
+      assert LogRangeLimit.translate("eth_getLogs", upstream, params: @params) == :not_range_limit
+      refute LogRangeLimit.plan_range_refusal?(upstream)
+    end
+  end
+
   describe "a one-block read refused for range or size" do
     test "asks the client to narrow the filter, not to suspect missing history" do
       params = [%{"fromBlock" => "0x1000000", "toBlock" => "0x1000000"}]
@@ -163,6 +220,26 @@ defmodule Lasso.Core.Support.LogRangeLimitTest do
                LogRangeLimit.translate("eth_getLogs", upstream, params: params)
 
       assert error.data.action == :narrow_filter
+    end
+
+    for {params, action} <- [
+          {[%{"fromBlock" => "latest"}], :narrow_filter},
+          {[%{"toBlock" => "latest"}], :narrow_filter},
+          {[%{}], :narrow_filter},
+          {[%{"fromBlock" => "0x1000000"}], :reduce_block_range},
+          {[%{"toBlock" => "0x1010000"}], :reduce_block_range}
+        ] do
+      test "reads a missing endpoint as latest in #{inspect(params)}" do
+        upstream =
+          JError.new(-32_602, "request exceeds the allowed range or size; narrow the request")
+
+        assert {:ok, :upstream, error} =
+                 LogRangeLimit.translate("eth_getLogs", upstream,
+                   params: unquote(Macro.escape(params))
+                 )
+
+        assert error.data.action == unquote(action)
+      end
     end
   end
 end

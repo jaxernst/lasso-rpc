@@ -139,8 +139,11 @@ defmodule Lasso.RPC.RequestPipelineIntegrationTest do
       end
     end
 
-    for {label, message} <- [{"Alchemy", @alchemy_limit}, {"translated", @translated_limit}] do
-      test "a sole #{label} range-capped upstream preserves its code, message and data", %{
+    for {label, message, cap} <- [
+          {"Alchemy", @alchemy_limit, 9},
+          {"translated", @translated_limit, nil}
+        ] do
+      test "a sole #{label} range-capped upstream answers with a range refusal", %{
         chain: chain
       } do
         message = unquote(message)
@@ -163,13 +166,12 @@ defmodule Lasso.RPC.RequestPipelineIntegrationTest do
                    %RequestOptions{profile: "public", strategy: :priority, timeout_ms: 5_000}
                  )
 
-        assert {error.code, error.message, error.data} == {-32_600, message, data}
-        assert error.category == :capability_violation
-        assert error.resolution.category == :capability_violation
-        assert error.resolution.baseline_path == :message_pattern
-        assert JError.to_map(error) == %{"code" => -32_600, "message" => message, "data" => data}
-        refute Map.has_key?(Jason.decode!(Jason.encode!(error)), "resolution")
-        assert length(ctx.request.attempted_channels) == 1
+        assert %JError{code: -32_005, category: :log_range_limit, retriable?: false} = error
+        assert error.data.action == :reduce_block_range
+        assert error.data.max_block_range == unquote(cap)
+
+        assert [%{category: :capability_violation, code: -32_600}] =
+                 ctx.request.attempted_channels
       end
     end
   end

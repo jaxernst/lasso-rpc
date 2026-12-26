@@ -29,6 +29,7 @@ defmodule Lasso.Integration.GetLogsExhaustionTest do
   @wide_cap "Block range is too large: query exceeds max block range 20000 for this profile's providers; reduce the eth_getLogs block range"
   @unknown_cap "Block range is too large: query exceeds max results or max block range of this profile's providers; reduce the eth_getLogs block range"
   @results "query exceeds max results: eth_getLogs response is too big for one request; reduce the block range"
+  @small_plan "Under the Free tier plan, you can make eth_getLogs requests with up to a 10 block range. Based on your parameters, this block range should work: [0x1000000, 0x1000009]. Upgrade to PAYG for expanded block range."
 
   for {label, failures, expected_cap, expected_message} <- [
         {"deadline", [10_000, :always_timeout], 10_000, @stated_cap},
@@ -61,6 +62,11 @@ defmodule Lasso.Integration.GetLogsExhaustionTest do
         {"a suggested range past toBlock",
          [{:narrow, "query exceeds max results 20000, retry with the range 16777216-16842753"}],
          nil, @results},
+        {"a small plan's stated width", [{:refuse, -32_600, @small_plan}], 9,
+         "Block range is too large: query exceeds max block range 9 for this profile's providers; reduce the eth_getLogs block range Try with this block range [0x1000000, 0x1000009]"},
+        {"a free plan's range",
+         [{:refuse, 35, "ranges over 100 blocks are not supported on free plan"}], 99,
+         "Block range is too large: query exceeds max block range 99 for this profile's providers; reduce the eth_getLogs block range"},
         {"two wordings with different caps",
          [
            {:narrow, "range 65537 exceeds limit of 20000"},
@@ -121,6 +127,49 @@ defmodule Lasso.Integration.GetLogsExhaustionTest do
       refute Map.has_key?(error["data"], "retry_after_ms")
       for index <- 1..length(failures), do: assert_receive({:attempt, ^index, "eth_getLogs"})
     end
+  end
+
+  test "HTTP serves a read a small plan refuses from the next provider", %{chain: chain} do
+    observer = self()
+    logs = [%{"blockNumber" => "0x1000001", "data" => "0x01"}]
+
+    setup_providers([
+      %{
+        id: "small_plan",
+        priority: 1,
+        background_observations: false,
+        behavior:
+          {:conditional,
+           fn "eth_getLogs", params, _state ->
+             send(observer, {:upstream, "small_plan", params})
+             {:error, JError.new(-32_600, @small_plan)}
+           end}
+      },
+      %{
+        id: "server",
+        priority: 2,
+        background_observations: false,
+        behavior:
+          {:conditional,
+           fn "eth_getLogs", params, _state ->
+             send(observer, {:upstream, "server", params})
+             {:ok, logs}
+           end}
+      }
+    ])
+
+    {:ok, _} = Application.ensure_all_started(:inets)
+    port = LassoWeb.Endpoint.config(:http)[:port]
+    url = String.to_charlist("http://127.0.0.1:#{port}/rpc/priority/#{chain}")
+    filter = %{"fromBlock" => "0x1000000", "toBlock" => "0x1010000"}
+    body = Jason.encode!(%{jsonrpc: "2.0", method: "eth_getLogs", params: [filter], id: 1})
+
+    assert {:ok, {{_, 200, _}, _, response}} =
+             :httpc.request(:post, {url, [], ~c"application/json", body}, [], [])
+
+    assert Jason.decode!(to_string(response))["result"] == logs
+    assert_receive {:upstream, "small_plan", [^filter]}
+    assert_receive {:upstream, "server", [^filter]}
   end
 
   @range_then_errors [
@@ -259,6 +308,7 @@ defmodule Lasso.Integration.GetLogsExhaustionTest do
   defp behavior({:configured_result, _cap}), do: behavior(:result_limit)
 
   defp behavior({:narrow, message}), do: {:error, JError.new(-32_602, message)}
+  defp behavior({:refuse, code, message}), do: {:error, JError.new(code, message)}
 
   defp behavior(10_000),
     do: {:error, JError.new(-32_000, "range too large, max 10,000 blocks")}

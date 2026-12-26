@@ -1,0 +1,17 @@
+%% LassoCore.Classify: eth_getLogs refusals from plans that allow only a small block range, and
+%% refusals of a range or a result count under codes outside the JSON-RPC set. Each term after the
+%% first is {Function, Args, Result}. Each one is a capability of this upstream that another may
+%% serve, so none ends the read as an invalid request. A -32600 that names a plan limit without a
+%% range stays a plan restriction, and an upgrade phrase alone does not make one.
+{module,'Elixir.LassoCore.Classify'}.
+{baseline,[-32600,<<"Under the Free tier plan, you can make eth_getLogs requests with up to a 10 block range. Based on your parameters, this block range should work: [0x1735fc9, 0x1735fd2]. Upgrade to PAYG for expanded block range.">>,<<"Under the Free tier plan, you can make eth_getLogs requests with up to a 10 block range. Based on your parameters, this block range should work: [0x1735fc9, 0x1735fd2]. Upgrade to PAYG for expanded block range.">>,nil,nil],{ok,{capability_violation,message_pattern,block_span}}}.
+{'invalid_request_plan_restriction?',[-32600,<<"Under the Free tier plan, you can make eth_getLogs requests with up to a 10 block range. Based on your parameters, this block range should work: [0x1735fc9, 0x1735fd2]. Upgrade to PAYG for expanded block range.">>,nil],{ok,true}}.
+{baseline,[35,<<"ranges over 100 blocks are not supported on free plan">>,<<"ranges over 100 blocks are not supported on free plan">>,nil,400],{ok,{capability_violation,message_pattern,block_span}}}.
+{baseline,[-32600,<<"eth_getLogs is limited to a 5 range, upgrade from discover plan at quicknode.com to increase the limit">>,<<"eth_getLogs is limited to a 5 range, upgrade from discover plan at quicknode.com to increase the limit">>,nil,nil],{ok,{capability_violation,message_pattern,block_span}}}.
+{'invalid_request_plan_restriction?',[-32600,<<"eth_getLogs is limited to a 5 range, upgrade from discover plan at quicknode.com to increase the limit">>,nil],{ok,true}}.
+{baseline,[-32200,<<"query exceeds max results 10000, retry with the range 16777216-16787216">>,<<"query exceeds max results 10000, retry with the range 16777216-16787216">>,nil,nil],{ok,{capability_violation,message_pattern,result_volume}}}.
+{baseline,[-32012,<<"getLogs request exceeded max allowed range">>,<<"getLogs request exceeded max allowed range">>,nil,nil],{ok,{capability_violation,message_pattern,block_span}}}.
+{'invalid_request_plan_restriction?',[-32600,<<"eth_getLogs is not available on the free tier. Upgrade your plan to use it.">>,nil],{ok,true}}.
+{'invalid_request_plan_restriction?',[-32600,<<"Please upgrade to continue">>,nil],{ok,false}}.
+{baseline,[-32600,<<"Please upgrade to continue">>,<<"Please upgrade to continue">>,nil,nil],{ok,{invalid_request,definitive_code,unknown}}}.
+{'invalid_request_plan_restriction?',[-32600,<<"eth_getLogs is limited to 5 blocks">>,nil],{ok,false}}.

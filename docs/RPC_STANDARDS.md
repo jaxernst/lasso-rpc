@@ -80,7 +80,14 @@ the widest cap a refusing upstream stated in its own refusal, so a client keeps
 the largest reads some provider serves. A stated block-range limit such as
 `exceed maximum block range 10000` sets it, and so does a decimal suggested
 range such as `retry with the range A-B` that meets the rule above; a hex
-suggested range only adds the `Try with this block range` suffix. No cap is
+suggested range alone only adds the `Try with this block range` suffix. A plan
+limit stated as a width in blocks, such as `ranges over 100 blocks are not
+supported`, `requests with up to a 10 block range` or `eth_getLogs is limited to
+a 5 range`, counts both ends of the range, so 10 blocks give a cap of 9. When a
+refusal states a cap and also suggests a range, the narrower of the two is the
+cap. A plan restriction that names a block range is a range refusal like any
+other; one that names no range, such as a method the plan excludes, stays the
+upstream's own error. No cap is
 read from a message that mentions history, historical, retain or prune, from a
 result count such as `logs matched by query exceeds limit of N`, or from a
 number directly followed by a letter or a decimal fraction, such as `10K` or `1.5M`. Lasso

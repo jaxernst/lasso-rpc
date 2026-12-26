@@ -32,6 +32,8 @@ defmodule Lasso.Core.Support.LogRangeLimit do
     "range too large",
     "range is too large",
     "ranges over",
+    "max allowed range",
+    "eth_getlogs requests with up to",
     "query exceeds block range limit",
     "query block range exceeds server limit",
     "request exceeds the allowed range or size"
@@ -95,7 +97,7 @@ defmodule Lasso.Core.Support.LogRangeLimit do
 
       local? or wording ->
         hint = suggested_range(wording, params)
-        cap = stated_cap(hint) || max_block_range(wording)
+        cap = cap(hint, max_block_range(wording))
         kind = if local? or result_wording?(wording), do: :results, else: :span
         data = if local?, do: %{limit_fired: :response_volume}, else: %{}
 
@@ -183,16 +185,27 @@ defmodule Lasso.Core.Support.LogRangeLimit do
 
   defp narrower_cap(_cap, _params), do: nil
 
-  defp stated_cap({from, to, :decimal}), do: to - from
-  defp stated_cap(_hint), do: nil
+  # A refusal that both states a cap and suggests a range gives the narrower of the two. A
+  # suggested range alone counts as a cap only in its decimal form; a hex suggestion sizes one
+  # answer's logs, not the upstream's span limit.
+  defp cap({from, to, _kind}, stated) when is_integer(stated), do: min(stated, to - from)
+  defp cap({from, to, :decimal}, nil), do: to - from
+  defp cap(_hint, stated), do: stated
 
   # A request names one block when its numeric endpoints are equal, when both endpoints are
-  # the same block tag, or when it selects an EIP-234 blockHash.
-  defp one_block?([%{"fromBlock" => block, "toBlock" => block}]) when is_binary(block),
-    do: block in @block_tags or match?({:ok, _}, numeric_block(block))
-
+  # the same block tag, or when it selects an EIP-234 blockHash. A missing endpoint is "latest".
   defp one_block?([%{"blockHash" => _hash} = filter]),
     do: not Map.has_key?(filter, "fromBlock") and not Map.has_key?(filter, "toBlock")
+
+  defp one_block?([filter]) when is_map(filter) do
+    case {Map.get(filter, "fromBlock", "latest"), Map.get(filter, "toBlock", "latest")} do
+      {block, block} when is_binary(block) ->
+        block in @block_tags or match?({:ok, _}, numeric_block(block))
+
+      _ ->
+        false
+    end
+  end
 
   defp one_block?(_params), do: false
 
@@ -219,10 +232,18 @@ defmodule Lasso.Core.Support.LogRangeLimit do
       ~r/\bblock range greater than\s+([\d,]+)\s+max\b/i,
       ~r/\bblock range exceeds maximum\s+([\d,]+)\b/i,
       ~r/\bblock range exceeds server limit\b[^\r\n]*?:\s*([\d,]+)\b/i,
-      ~r/\beth_getlogs is limited to\s+([\d,]+)\s+block range\b/i,
       ~r/\bquery spans\s+[\d,]+\s+blocks(?:\s+\([^()\r\n]*\))?,\s*but only\s+([\d,]+)\s+are allowed for this request\b/i,
       ~r/\bmaximum allowed number of requested blocks is\s+([\d,]+)\b/i,
       ~r/\bblock range\b[^\r\n]*?\bmaximum allowed is\s+([\d,]+)\s+blocks\b/i
+    ]
+
+  # Small-plan wordings that state a width in blocks, counting both ends of the range: a
+  # 10-block range has `toBlock - fromBlock` of 9.
+  defp width_patterns,
+    do: [
+      ~r/\beth_getlogs is limited to\s+(?:an?\s+)?([\d,]+)\s+(?:block\s+)?range\b/i,
+      ~r/\beth_getlogs requests with up to\s+(?:an?\s+)?([\d,]+)\s+block range\b/i,
+      ~r/\branges over\s+([\d,]+)\s+blocks\b/i
     ]
 
   defp cap_patterns,
@@ -271,10 +292,19 @@ defmodule Lasso.Core.Support.LogRangeLimit do
   # history, historical, retain or prune gives no cap, since its number is a history depth.
   defp max_block_range(message) when is_binary(message) do
     if not String.contains?(String.downcase(message), @history_words),
-      do: Enum.find_value(cap_patterns(), &stated_limit(&1, message))
+      do:
+        Enum.find_value(width_patterns(), &width_limit(&1, message)) ||
+          Enum.find_value(cap_patterns(), &stated_limit(&1, message))
   end
 
   defp max_block_range(_message), do: nil
+
+  defp width_limit(pattern, message) do
+    case stated_limit(pattern, message) do
+      blocks when is_integer(blocks) -> blocks - 1
+      nil -> nil
+    end
+  end
 
   # A number followed by a letter or a decimal fraction, such as `10K` or `1.5M`, states a
   # unit Lasso does not read, so it gives no cap.
@@ -318,9 +348,9 @@ defmodule Lasso.Core.Support.LogRangeLimit do
   @doc """
   Whether an upstream plan restriction refuses an eth_getLogs block range.
 
-  The pipeline keeps such a refusal as the upstream's own capability error, so
-  a caller that can narrow the range recognizes it here. A plan restriction
-  without range wording, such as a method the plan excludes, does not qualify.
+  A caller that reads an upstream directly and can narrow the range recognizes
+  it here. A plan restriction without range wording, such as a method the plan
+  excludes, does not qualify.
   """
   @spec plan_range_refusal?(term()) :: boolean()
   def plan_range_refusal?(%JError{code: code, message: message, data: data})
@@ -345,10 +375,8 @@ defmodule Lasso.Core.Support.LogRangeLimit do
   # Some providers put the refusal in `data` beneath a generic message such as "invalid params",
   # so a string `data` is read when the message names no range and reports no argument error.
   defp provider_range_wording(%JError{category: category, message: message} = error)
-       when category in @provider_categories and is_binary(message) do
-    if not ErrorClassification.invalid_request_plan_restriction?(error.code, message, error.data),
-      do: range_text(message) || data_range_text(message, error.data)
-  end
+       when category in @provider_categories and is_binary(message),
+       do: range_text(message) || data_range_text(message, error.data)
 
   defp provider_range_wording(_error), do: nil
 
@@ -375,7 +403,8 @@ defmodule Lasso.Core.Support.LogRangeLimit do
     String.contains?(lower, @patterns) or stated_cap?(text)
   end
 
-  defp stated_cap?(text), do: Enum.any?(stated_cap_patterns(), &Regex.match?(&1, text))
+  defp stated_cap?(text),
+    do: Enum.any?(stated_cap_patterns() ++ width_patterns(), &Regex.match?(&1, text))
 
   defp result_wording?(text), do: String.contains?(String.downcase(text), @result_patterns)
 
