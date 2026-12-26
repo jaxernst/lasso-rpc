@@ -208,17 +208,72 @@ defmodule LassoCore.Engine.Quorum do
       a: side_facts(facts, :lane),
       b: side_facts(facts, :peer),
       third: third(facts),
-      cut: Map.get(facts, :cut) == true
+      cut: Map.get(facts, :cut) == true,
+      changed: false
     }
 
-    %{quorum | proof: {:done, blocks, lane, peer, sides}}
+    done(quorum, blocks, lane, peer, sides)
   end
 
   def proven(%{proof: {:pending, blocks, _}} = quorum, _result) do
     unproven = :lists.map(fn _block -> :unproven end, blocks)
-    sides = %{a: no_facts(), b: no_facts(), third: [], cut: false}
-    %{quorum | proof: {:done, blocks, unproven, unproven, sides}}
+    sides = %{a: no_facts(), b: no_facts(), third: [], cut: false, changed: false}
+    done(quorum, blocks, unproven, unproven, sides)
   end
+
+  # A second reading adds to the first: what either found stays a fact. A block proven matched in
+  # one and contradicted in the other, or a third instance's header by number that named a side's
+  # block in one and another block in the other, marks the proof `changed`.
+  defp done(%{extended: {lane0, peer0, sides0}} = quorum, blocks, lane, peer, sides) do
+    %{a: a0, b: b0, third: third0} = sides0
+    %{a: a, b: b, third: third} = sides
+    a = merge_facts(a0, a)
+    b = merge_facts(b0, b)
+
+    changed =
+      conflict?(lane0, lane) or conflict?(peer0, peer) or both?(a) or both?(b)
+
+    sides = %{sides | a: a, b: b, third: union(third0, third), changed: changed}
+    lane = merge_verdicts(lane0, lane)
+    peer = merge_verdicts(peer0, peer)
+    %{quorum | proof: {:done, blocks, lane, peer, sides}}
+  end
+
+  defp done(quorum, blocks, lane, peer, sides),
+    do: %{quorum | proof: {:done, blocks, lane, peer, sides}}
+
+  defp merge_facts(first, second),
+    do:
+      :lists.foldl(
+        fn key, acc ->
+          Map.put(acc, key, union(Map.fetch!(first, key), Map.fetch!(second, key)))
+        end,
+        second,
+        Map.keys(second)
+      )
+
+  defp union(first, second),
+    do: first ++ :lists.filter(fn number -> not :lists.member(number, first) end, second)
+
+  defp merge_verdicts([first | firsts], [second | seconds]),
+    do: [merge_verdict(first, second) | merge_verdicts(firsts, seconds)]
+
+  defp merge_verdicts([], []), do: []
+
+  defp merge_verdict(:unproven, second), do: second
+  defp merge_verdict(first, :unproven), do: first
+  defp merge_verdict(_first, :contradicted), do: :contradicted
+  defp merge_verdict(first, _second), do: first
+
+  defp conflict?([first | firsts], [second | seconds]),
+    do:
+      {first, second} in [{:matched, :contradicted}, {:contradicted, :matched}] or
+        conflict?(firsts, seconds)
+
+  defp conflict?([], []), do: false
+
+  defp both?(%{corroborated: corroborated, refuted: refuted}),
+    do: :lists.any(fn number -> :lists.member(number, refuted) end, corroborated)
 
   # Per side, the blocks its own provider answered with no header (`missing`), with a header
   # (`reached`) or with a header naming another block (`forked`), those where a third instance's
@@ -402,6 +457,9 @@ defmodule LassoCore.Engine.Quorum do
       else: {quorum, {:hold, until}}
   end
 
+  def decide(%{proof: {:done, _, _, _, %{changed: true}}} = quorum, _now_us, _deadline_us),
+    do: {quorum, refuse(quorum, :unsettled)}
+
   def decide(
         %{compared: {:differ, blocks, _}, proof: {:done, chosen, lane, peer, _}} = quorum,
         now_us,
@@ -411,7 +469,9 @@ defmodule LassoCore.Engine.Quorum do
 
     case extension(quorum, action, now_us, deadline_us) do
       {:extend, until} ->
-        {%{quorum | proof: {:pending, chosen, until}, extended: true}, {:prove, chosen, until}}
+        %{proof: {:done, _, _, _, sides}} = quorum
+        quorum = %{quorum | proof: {:pending, chosen, until}, extended: {lane, peer, sides}}
+        {quorum, {:prove, chosen, until}}
 
       :none ->
         {quorum, action}

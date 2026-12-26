@@ -48,12 +48,20 @@ defmodule Lasso.Test.LogUpstreams do
     end
 
     # A provider whose headers by number come from another node than its logs and receipts: other
-    # blocks, slow, refused, or none.
+    # blocks, slow, slow from a moment on, refused, or none.
     defp by_number(conn, _request, _opts, :error), do: send_resp(conn, 500, "unavailable")
     defp by_number(conn, request, _opts, :absent), do: reply(conn, request, nil)
 
     defp by_number(conn, request, opts, {:slow, ms}) do
       Process.sleep(ms)
+      served(conn, request, opts, "eth_getBlockByNumber", opts[:block])
+    end
+
+    # Fast until the monotonic millisecond stored under `key`, then `ms` slow.
+    defp by_number(conn, request, opts, {:slow_from, key, ms}) do
+      if System.monotonic_time(:millisecond) >= :persistent_term.get(key, :infinity),
+        do: Process.sleep(ms)
+
       served(conn, request, opts, "eth_getBlockByNumber", opts[:block])
     end
 

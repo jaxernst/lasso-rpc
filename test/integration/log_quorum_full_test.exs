@@ -517,6 +517,31 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert_released(context, :any)
     end
 
+    test "keep the third instance's header from the first reading when the longer proof misses it",
+         %{chain: chain, canonical: canonical, side: side} = context do
+      extended = Application.get_env(:lasso, :log_quorum_proof_extend_ms)
+      on_exit(fn -> restore(:log_quorum_proof_extend_ms, extended) end)
+      Application.put_env(:lasso, :log_quorum_proof_extend_ms, 1_500)
+      below = at(canonical, block_number() - 1)
+      other = moved(canonical, %{"extraData" => "0x02"})
+      flip = {__MODULE__, chain}
+      third = Map.put(fixture(blocks([below, canonical])), :by_number, {:slow_from, flip, 3_000})
+
+      add_upstreams(chain, [
+        {"a", rows_of(below), fixture(blocks([below, emptied(side)]))},
+        {"b", rows_of(other), Map.put(fixture(blocks([below, other])), :by_number, {:slow, 700})},
+        {"c", rows_of(below) ++ rows_of(canonical), third}
+      ])
+
+      :persistent_term.put(flip, System.monotonic_time(:millisecond) + 300)
+      on_exit(fn -> :persistent_term.erase(flip) end)
+
+      assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} =
+               meta(chain, block_filter())
+
+      assert_released(context, :any)
+    end
+
     for {name, third} <- [
           {"names its block", :names},
           {"has no header there", :silent},
