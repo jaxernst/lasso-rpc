@@ -119,12 +119,37 @@ defmodule Lasso.Config.Backend.File do
   def line_warnings(profiles_dir) when is_binary(profiles_dir) do
     path = Path.join(profiles_dir, "public.yml")
 
-    with true <- File.exists?(path),
-         {:ok, body} <- path |> File.read!() |> profile_body(),
-         warning when is_binary(warning) <- ProviderLine.left_out_warning(body, "public") do
-      [warning]
+    left_out =
+      with true <- File.exists?(path),
+           {:ok, body} <- path |> File.read!() |> profile_body(),
+           warning when is_binary(warning) <- ProviderLine.left_out_warning(body, "public") do
+        [warning]
+      else
+        _ -> []
+      end
+
+    chain_ids =
+      for file <- Path.wildcard(Path.join(profiles_dir, "*.yml")),
+          {slug, body} <- [slug_and_body(File.read!(file))],
+          warning <- ProviderLine.chain_id_warnings(body, slug),
+          do: warning
+
+    left_out ++ chain_ids
+  end
+
+  # The slug and body a profile file loads with, or {nil, nil} when it doesn't parse.
+  defp slug_and_body(content) do
+    with [frontmatter, body] <- String.split(content, ~r/\r?\n---\r?\n/, parts: 2),
+         frontmatter = String.replace_prefix(String.trim(frontmatter), "---", ""),
+         {:ok, %{"slug" => slug}} <- YamlElixir.read_from_string(frontmatter),
+         {:ok, body} when is_map(body) <- YamlElixir.read_from_string(body) do
+      {slug, body}
     else
-      _ -> []
+      _ ->
+        case YamlElixir.read_from_string(content) do
+          {:ok, body} when is_map(body) -> {legacy_slug(body), body}
+          _ -> {nil, nil}
+        end
     end
   end
 
@@ -324,6 +349,7 @@ defmodule Lasso.Config.Backend.File do
 
   defp warn_left_out(body, slug) do
     if warning = ProviderLine.left_out_warning(body, slug), do: Logger.warning(warning)
+    body |> ProviderLine.chain_id_warnings(slug) |> Enum.each(&Logger.warning/1)
     :ok
   end
 

@@ -252,6 +252,85 @@ defmodule Lasso.Config.ProviderLineTest do
     end
   end
 
+  describe "a chain the profile gives its own chain id" do
+    test "gets no line providers, keeps its own, and is named in a warning", ctx do
+      write!(ctx.tmp_dir, "keyed", """
+      providers: [alchemy://#{@key}]
+      chains:
+        base:
+          chain_id: 31337
+          providers:
+            - id: my_node
+              url: http://my-node.example/rpc
+      """)
+
+      {spec, log} = ExUnit.CaptureLog.with_log(fn -> profile!(ctx.tmp_dir, "keyed") end)
+
+      assert spec.chains["base"].chain_id == 31337
+      assert Enum.map(spec.chains["base"].providers, & &1.id) == ["my_node"]
+      assert Enum.map(spec.chains["ethereum"].providers, & &1.id) == ["alchemy"]
+
+      warning =
+        "Chain base in profile keyed sets chain_id 31337, but the provider line's base " <>
+          "is chain 8453, so the line adds no providers to it"
+
+      assert log =~ warning
+      refute log =~ @key
+      assert FileBackend.line_warnings(ctx.tmp_dir) == [warning]
+    end
+
+    test "with the line's chain id, gets the line's providers after its own", ctx do
+      write!(ctx.tmp_dir, "keyed", """
+      providers: [alchemy://#{@key}]
+      chains:
+        base:
+          chain_id: 8453
+          providers:
+            - id: my_node
+              url: http://my-node.example/rpc
+      """)
+
+      {spec, log} = ExUnit.CaptureLog.with_log(fn -> profile!(ctx.tmp_dir, "keyed") end)
+
+      assert Enum.map(spec.chains["base"].providers, & &1.id) == ["my_node", "alchemy"]
+      refute log =~ "sets chain_id"
+      assert FileBackend.line_warnings(ctx.tmp_dir) == []
+    end
+
+    test "without a chain id, takes the line's and gets its providers", ctx do
+      write!(ctx.tmp_dir, "keyed", """
+      providers: [alchemy://#{@key}]
+      chains:
+        base:
+          providers:
+            - id: my_node
+              url: http://my-node.example/rpc
+      """)
+
+      spec = profile!(ctx.tmp_dir, "keyed")
+
+      assert spec.chains["base"].chain_id == 8453
+      assert Enum.map(spec.chains["base"].providers, & &1.id) == ["my_node", "alchemy"]
+      assert FileBackend.line_warnings(ctx.tmp_dir) == []
+    end
+
+    test "with no providers of its own, is left out of the profile", ctx do
+      write!(ctx.tmp_dir, "keyed", """
+      providers: [alchemy://#{@key}]
+      chains:
+        base:
+          chain_id: 31337
+          block_time_ms: 1000
+      """)
+
+      chains = profile!(ctx.tmp_dir, "keyed").chains
+
+      refute Map.has_key?(chains, "base")
+      assert Map.has_key?(chains, "ethereum")
+      assert [_warning] = FileBackend.line_warnings(ctx.tmp_dir)
+    end
+  end
+
   test "a one-line list takes quoted entries with variables", ctx do
     System.put_env("LINE_TEST_KEY", @key)
     write!(ctx.tmp_dir, "keyed", ~s(providers: ["drpc://${LINE_TEST_KEY}", public]\n))

@@ -61,6 +61,43 @@ defmodule Lasso.Config.ProviderLine do
 
   def left_out_warning(_body, _slug), do: nil
 
+  @doc """
+  A warning for each chain the profile writes with a `chain_id` other than the one the line
+  knows for that name, naming both. The line adds no providers to such a chain.
+  """
+  @spec chain_id_warnings(term(), String.t() | nil) :: [String.t()]
+  def chain_id_warnings(body, slug) when is_map(body) do
+    case line(body, slug) do
+      nil ->
+        []
+
+      {path, items, chains} ->
+        served = for entry <- parse(items, path), chain <- entry.chains, do: chain
+
+        for {name, own} <- Enum.sort(chains),
+            name in served,
+            known = other_chain_id(name, own) do
+          "Chain #{name} in profile #{slug} sets chain_id #{own["chain_id"]}, but the " <>
+            "provider line's #{name} is chain #{known}, so the line adds no providers to it"
+        end
+    end
+  catch
+    # A profile with errors gives no warnings: loading it reports the error.
+    {:invalid_profile_config, _path, _reason} -> []
+  end
+
+  def chain_id_warnings(_body, _slug), do: []
+
+  # The chain id the line knows for `name` when the profile writes another one, else nil.
+  defp other_chain_id(name, %{"chain_id" => id}) when is_integer(id) do
+    case ProviderTable.chain_settings(name)["chain_id"] do
+      known when is_integer(known) and known != id -> known
+      _ -> nil
+    end
+  end
+
+  defp other_chain_id(_name, _own), do: nil
+
   # The file's own provider line, named by position since an entry holds a key.
   defp own_line(items) when is_list(items),
     do: for({_item, index} <- Enum.with_index(items, 1), do: "providers[#{index}]")
@@ -250,7 +287,8 @@ defmodule Lasso.Config.ProviderLine do
   end
 
   # A chain the profile writes keeps its own settings and providers; the line fills in the
-  # rest. A chain left without providers is dropped.
+  # rest, unless the profile gives the name another chain id. A chain left without providers
+  # is dropped.
   defp chain(name, entries, own) when is_map(own) or is_nil(own) do
     own = own || %{}
 
@@ -264,7 +302,7 @@ defmodule Lasso.Config.ProviderLine do
 
     line =
       entries
-      |> Enum.filter(&(name in &1.chains))
+      |> Enum.filter(&(name in &1.chains and is_nil(other_chain_id(name, own))))
       |> Enum.flat_map(&providers(&1, name))
       |> Enum.with_index(1)
       |> Enum.map(fn {provider, priority} -> Map.put(provider, "priority", priority) end)
