@@ -420,14 +420,14 @@ defmodule Lasso.RPC.LogSplitRead do
     {event, run} = forget(run, tag) |> keep_error(event)
 
     case Capacity.accept(result, pid, tag) do
-      {:ok, response, %{range: range, rows: rows}} ->
+      {:ok, response, %{range: range, rows: rows, elements: elements}} ->
         bytes = run.bytes + byte_size(response.raw_bytes)
 
         if bytes > UpstreamAdmission.response_limit() do
           Response.Success.release_capacity(response, :split_discarded)
           {:too_large, run}
         else
-          held = %{range: range, rows: rows, response: response}
+          held = %{range: range, rows: rows, elements: elements, response: response}
           {event, %{run | held: Map.put(run.held, ref, held), bytes: bytes}}
         end
 
@@ -599,7 +599,13 @@ defmodule Lasso.RPC.LogSplitRead do
 
     case Response.Success.decode_result(response) do
       {:ok, rows} when is_list(rows) ->
-        held = %{range: range, rows: Enum.map(rows, &join_keys/1), failure: failure}
+        held = %{
+          range: range,
+          rows: Enum.map(rows, &join_keys/1),
+          elements: elements(response),
+          failure: failure
+        }
+
         {{:piece, ref, {:ok, facts}}, {:ok, response, held}}
 
       _unreadable ->
@@ -625,7 +631,7 @@ defmodule Lasso.RPC.LogSplitRead do
 
     body =
       order
-      |> Enum.map(&elements(Map.fetch!(held, &1).response))
+      |> Enum.map(&Map.fetch!(held, &1).elements)
       |> Enum.reject(&(&1 == ""))
       |> Enum.intersperse(",")
 
@@ -811,8 +817,9 @@ defmodule Lasso.RPC.LogSplitRead do
 
   defp peer_sends(_ctx), do: 0
 
-  # The elements of a piece's result array, as its upstream encoded them. JSON whitespace is four
-  # ASCII bytes, so the trim works on bytes and never walks the rows as text.
+  # The elements of a piece's result array, as its upstream encoded them, cut out in the piece's
+  # own process so the root only joins them. JSON whitespace is four ASCII bytes, so the trim
+  # works on bytes and never walks the rows as text.
   defp elements(response) do
     {:ok, array} = Response.Success.result_bytes(response)
     "[" <> inner = array |> trimmed_start() |> trimmed_end()
