@@ -9,6 +9,8 @@
 // Setups: Lasso, a second copy of the same Lasso, and the script, each with its own fake providers. The second copy is
 // the noise: how far two copies of one build land apart is how far a gap has to be before it means anything.
 import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { NAMES, ALLOWED, DEADLINE_MS, SHARING, FAILURES, CHAIN_IDS, LATE_MS, LATE_SHARE, failuresStart, failuresRound, runSeconds } from "./plans.mjs";
 import { BLOCK_MS } from "./chain.mjs";
@@ -19,6 +21,16 @@ const SCRIPT = process.env.QUICK_SCRIPT ?? "script", REPEATS = Number(process.en
 const SETUPS = ["lasso", "lasso-again", SCRIPT];
 const here = (f) => new URL(f, import.meta.url).pathname;
 if (!fs.existsSync(path.join(REL, "bin/lasso"))) { console.error(`no Lasso release at LASSO_REL=${REL}`); process.exit(1); }
+// Each setup uses a control port, four provider ports per chain, and Lasso's port, all on 127.0.0.1.
+const PORTS = SETUPS.flatMap((_, s) => [...Array(1 + 4 * CHAIN_IDS.length).keys(), 100].map((i) => BASE + 200 * s + i));
+const free = (port) => new Promise((ok) => { const srv = net.createServer().once("error", () => ok(false)).listen(port, "127.0.0.1", () => srv.close(() => ok(true))); });
+const taken = (await Promise.all(PORTS.map(async (p) => ((await free(p)) ? null : p)))).filter(Boolean);
+if (taken.length) {
+  console.error(`ports in use on 127.0.0.1: ${taken.join(", ")}. Set QUICK_PORT to the start of a free block of ${200 * SETUPS.length} ports (now ${BASE}).`);
+  process.exit(1);
+}
+const cores = os.availableParallelism?.() ?? os.cpus().length;
+if (cores < 4) console.log(`This machine shows ${cores} cores; the check wants 4. If the report says the machine was too busy, run again with QUICK_AT_ONCE=2.`);
 
 async function repeat(seed) {
   const dir = path.join(OUT, `r${seed}`);
@@ -79,11 +91,8 @@ function verdict(per) {
   return { v, close, noise, margin: Math.round(margin), gaps };
 }
 const counts = (per, setup) => per.map((p) => `${p[setup].ok}/${p[setup].n}`).join(", ");
-const lostText = (per, setup) => {
-  const all = {};
-  for (const p of per) for (const [k, v] of Object.entries(p[setup].lost)) all[k] = (all[k] ?? 0) + v;
-  return Object.entries(all).map(([k, v]) => `${v} ${k}`).join(", ") || "none";
-};
+// Why reads weren't right, per repeat.
+const lostText = (per, setup) => per.map((p) => Object.entries(p[setup].lost).map(([k, v]) => `${v} ${k}`).join(", ") || "none").join(" / ");
 const row = (xs) => `| ${xs.join(" | ")} |`, header = (xs) => [row(xs), row(xs.map(() => "---"))];
 
 function report(results) {
@@ -146,4 +155,6 @@ for (let seed = 1; seed <= REPEATS; seed++) {
 const { text, loses, busy } = report(results);
 fs.writeFileSync(path.join(OUT, "report.md"), text);
 console.log(text);
+console.log(busy ? "Not judged: this machine was too busy. Free some cores, or run again with QUICK_AT_ONCE=2." : loses.length ? `Lasso loses: ${loses.join("; ")}.` : "Lasso loses nothing here.");
+console.log(`Report: ${path.join(OUT, "report.md")}. Each setup's logs: ${OUT}/r<repeat>/<setup>/.`);
 process.exit(busy ? 3 : loses.length ? 2 : 0);

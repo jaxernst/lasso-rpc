@@ -51,7 +51,7 @@ To run one scenario by hand: `node scripts/trial/runner.mjs <scenario> [candidat
 scripts/trial/run.sh quick
 ```
 
-This puts Lasso beside a script that has every plan's limits typed in, on four fake providers that enforce published free-tier limits. It takes about 11 minutes on four cores, says so before it starts, and prints progress every 30 s. It uses the same release `run.sh` downloads, or `LASSO_REL`. It writes `report.md` into the results directory and prints it, losses first.
+It needs Node.js 18 or newer, `curl` and `tar` (or a release directory in `LASSO_REL`), and four free cores. This puts Lasso beside a script that has every plan's limits typed in, on four fake providers that enforce published free-tier limits. It takes about 11 minutes on four cores, says so before it starts, and prints progress every 30 s. It uses the same release `run.sh` downloads, or `LASSO_REL`. It writes `report.md` into the results directory and prints it, losses first.
 
 Three setups run side by side, each with its own providers: Lasso, a second copy of the same Lasso, and the script. The second copy measures noise. How far two copies of one build land apart is how large a gap has to be before it means anything.
 
@@ -78,11 +78,11 @@ Each step and case is judged against the script. The margin is the larger of the
 - **Loses:** a repeat is below the script by more than the margin.
 - **Wins:** every repeat is above the script by more than the margin.
 - **Level:** anything else, unless the copies are more than 1% apart, in which case it can't be judged.
-- **Close:** a repeat lies within twice the margin. Settle these with `REPEATS=3`, which runs the whole check again with the next seeds.
+- **Close:** a repeat's gap from the script is between half the margin and twice it. Settle these with `REPEATS=3`, which runs the whole check again with the next seeds.
 
-Raw counts are always printed. The check also times its own reads. If more than 1% of them leave more than 100 ms after their scheduled time, the machine decided the result rather than the setups: the report says this machine was too busy, gives no verdict, and `run.sh` exits 3. Otherwise it exits 2 when Lasso loses a step or a case.
+Raw counts are always printed. The check also times its own reads. If more than 1% of them leave more than 100 ms after their scheduled time, the machine decided the result rather than the setups: the report says this machine was too busy, gives no verdict, and `run.sh` exits 3. Otherwise it exits 2 when Lasso loses a step or a case, and 0 when it loses none. The last lines say which, and where the report and each setup's logs are.
 
-`QUICK_PORT` (default 25000) moves the block of ports the check uses: 200 per setup, all on 127.0.0.1. The fake providers model limits and faults, not a network. Their delays are assumed, and the read mix is one mix among many. A different mix changes each read's cost under the plans, and so the sharing result.
+`QUICK_PORT` (default 25000) moves the block of ports the check uses: 200 per setup, 600 in all, on 127.0.0.1. The check stops at once and names any that are in use. The fake providers model limits and faults, not a network. Their delays are assumed, and the read mix is one mix among many. A different mix changes each read's cost under the plans, and so the sharing result.
 
 ## Candidates
 

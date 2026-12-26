@@ -8,6 +8,7 @@
 # Exits nonzero when any run failed, when an expected outcome failed in an exploratory run, or when a
 # qualification failed or is incomplete; the remaining runs still go ahead.
 set -eu
+node -e 'process.exit(Number(process.versions.node.split(".")[0]) < 18 ? 1 : 0)' 2> /dev/null || { echo "run.sh needs Node.js 18 or newer on PATH" >&2; exit 1; }
 
 KIT="$(cd "$(dirname "$0")" && pwd)"
 SPEC=""
@@ -66,6 +67,7 @@ case "$CANDIDATES" in
       esac
       NAME="lasso-$VERSION-$PLATFORM"
       URL="https://github.com/jaxernst/lasso-rpc/releases/download/v$VERSION"
+      command -v curl > /dev/null || { echo "downloading the release needs curl; or set LASSO_REL to a release directory" >&2; exit 1; }
       echo "downloading $NAME from $URL"
       mkdir "$OUT/release"
       if ! curl -fsSL -o "$OUT/release/$NAME.tar.gz" "$URL/$NAME.tar.gz" || ! curl -fsSL -o "$OUT/release/$NAME.sha256" "$URL/$NAME.sha256"; then
