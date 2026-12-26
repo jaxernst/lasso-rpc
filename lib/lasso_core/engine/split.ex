@@ -17,7 +17,8 @@ defmodule LassoCore.Engine.Split do
 
   Events:
     * `:start`;
-    * `{:header, ref, {:ok, hash} | :failed, sends}`: the hash of the range's last block;
+    * `{:header, ref, {:ok, hash} | {:failed, provider} | :failed, sends}`: the hash of the
+      range's last block, or no hash and the provider that gave none, if known;
     * `{:piece, ref, {:ok, facts}}`, where `facts` holds `provider`, `comparison` and `sends`;
     * `{:piece, ref, {:failed, failure}}`, where `failure` holds `provider`, `class`, `sends` and,
       for a rest, `retry_at_us`;
@@ -46,7 +47,8 @@ defmodule LassoCore.Engine.Split do
       The reservation only admits sends; what was really sent is counted where it is sent.
 
   The header pair runs on every split read: one read by ordinary routing before the newest
-  piece, and one after every piece is held, sent to the provider that served the newest piece.
+  piece, sent once more to another provider if it finds no block, and one after every piece is
+  held, sent to the provider that served the newest piece.
   When that provider names another hash, has no header for the block or fails the read, or when
   a row at the range's last block carries another hash than the first read, the newest piece is
   read once more from another provider, against the hash the second read named, if any. A second
@@ -81,6 +83,7 @@ defmodule LassoCore.Engine.Split do
       most_in_flight: 0,
       anchor: :none,
       reread: false,
+      anchor_retried: false,
       rate: :none,
       too_large: %{}
     }
@@ -136,7 +139,28 @@ defmodule LassoCore.Engine.Split do
   defp header_result(%{phase: :settle} = state, result, now_us),
     do: off_anchor(state, result, now_us)
 
+  # A first header read that found no block or failed is sent once more, to another provider,
+  # when the allowance holds a send for it.
+  defp header_result(%{phase: :anchor, anchor_retried: false} = state, failed, now_us) do
+    with id when id != nil <- other_provider(state, failed_provider(failed)),
+         {:ok, state} <- reserve(state) do
+      header(%{state | anchor_retried: true}, now_us, id)
+    else
+      _none -> stop(state, [], {:error, :header})
+    end
+  end
+
   defp header_result(state, _failed, _now_us), do: stop(state, [], {:error, :header})
+
+  defp failed_provider({:failed, id}), do: id
+  defp failed_provider(_failed), do: nil
+
+  defp other_provider(%{plan: plan}, failed),
+    do: first_other(Map.fetch!(plan, :providers), failed)
+
+  defp first_other([failed | rest], failed), do: first_other(rest, failed)
+  defp first_other([id | _rest], _failed), do: id
+  defp first_other([], _failed), do: nil
 
   # The newest piece does not match the first header read: it is read once more, from a provider
   # other than the one that served it, against the hash the closing read named, if any. With no

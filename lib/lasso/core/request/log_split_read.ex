@@ -374,15 +374,16 @@ defmodule Lasso.RPC.LogSplitRead do
     result =
       case decoded do
         {:ok, %{"hash" => hash}} when is_binary(hash) -> {:ok, hash}
-        _other -> :failed
+        _no_block -> {:failed, provider_id(header_ctx)}
       end
 
     {{:header, ref, result, lane_sends(header_ctx)}, nil}
   end
 
   defp header(ref, {:error, error, header_ctx}) do
+    provider = JError.from(error).provider_id || provider_id(header_ctx)
     Capacity.release(error, :split_discarded)
-    {{:header, ref, :failed, lane_sends(header_ctx)}, nil}
+    {{:header, ref, {:failed, provider}, lane_sends(header_ctx)}, nil}
   end
 
   defp piece(ref, range, {:ok, %Response.Success{} = response, piece_ctx}) do

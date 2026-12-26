@@ -101,6 +101,30 @@ defmodule LassoCore.Engine.SplitTest do
     assert List.last(commands) == [{:finish, {:error, {:piece, {21, 30}}, totals(2)}}]
   end
 
+  test "a first header read with no block goes once more to another provider, and a second ends the read" do
+    {_state, commands} =
+      run(@plan, [:start, {:header, 1, {:failed, "a"}, 1}, {:header, 2, {:ok, "h"}, 1}])
+
+    assert commands == [[{:header, 1, nil}], [{:header, 2, "b"}], [{:piece, 3, 3, {21, 30}, []}]]
+
+    {_state, commands} =
+      run(@plan, [:start, {:header, 1, {:failed, "b"}, 1}, {:header, 2, {:failed, "a"}, 1}])
+
+    assert commands == [
+             [{:header, 1, nil}],
+             [{:header, 2, "a"}],
+             [{:finish, {:error, :header, totals(2, 0)}}]
+           ]
+
+    {_state, commands} =
+      run(%{@plan | providers: ["a"]}, [:start, {:header, 1, {:failed, "a"}, 1}])
+
+    assert List.last(commands) == [{:finish, {:error, :header, totals(1, 0)}}]
+
+    {_state, commands} = run(%{@plan | sends: 1}, [:start, {:header, 1, {:failed, "a"}, 1}])
+    assert List.last(commands) == [{:finish, {:error, :header, totals(1, 0)}}]
+  end
+
   test "the header pair counts in the allowance" do
     {_state, commands} =
       run(%{@plan | sends: 4}, [

@@ -251,6 +251,21 @@ defmodule Lasso.Integration.LogSplitTest do
     assert headers == [[Upstream.hex(@head), false], [Upstream.hex(@head), false]]
   end
 
+  test "a first header read with no block is read once more from another provider", %{
+    chain: chain
+  } do
+    calls = :atomics.new(1, [])
+    first = fn _n -> :atomics.add_get(calls, 1, 1) == 1 end
+    start(chain, "split", [{"a", 1_000, null_header: first}, {"b", 1_000, null_header: first}])
+
+    response = get_logs(chain, @head - 2_999, @head)
+
+    assert length(response["result"]) == 3_000
+    headers = for {name, "eth_getBlockByNumber", _params} <- calls(), do: name
+    assert [first, second, _closing] = headers
+    assert first != second
+  end
+
   test "a piece no provider can serve fails the whole read, never a shorter list", %{
     chain: chain
   } do
