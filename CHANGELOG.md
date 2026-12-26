@@ -7,9 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed
+## [0.16.1] - 2026-12-27
 
-- Without `RELEASE_COOKIE`, Lasso runs without Erlang distribution in the container image as in the release archives, even when `CLUSTER_DNS_QUERY` or `RELEASE_DISTRIBUTION` is set. Before, the image, and an archive with `CLUSTER_DNS_QUERY` set, turned distribution on with the cookie written into the release at build time, which is the same in every copy. Such a node now starts alone, logs that it ignores those settings, and opens no EPMD or distribution port; `lasso reload`, `rpc`, `remote`, `stop` and `pid` say that they need `RELEASE_COOKIE`. Restart a container started without `RELEASE_COOKIE` to apply edited profiles. With `RELEASE_COOKIE` set nothing changes, including the image's short node names, and the Compose file already sets it.
+### Security
+
+**Set `RELEASE_COOKIE` if you run the container image without one.** Until now, a container started without it opened Erlang's clustering ports, protected only by a secret that is the same in every copy of that image. So did a download started with `CLUSTER_DNS_QUERY` set and no cookie. Anyone who could reach those ports could run code in Lasso and read its provider keys.
+
+- **Not affected:** Compose installs, which set their own cookie.
+- **Who can reach the ports:** publishing only port 4000 keeps them closed outside the host, unless the container uses host networking. Other containers on the same network can reach them; in Kubernetes that's usually every pod in the cluster.
+- **What changed:** Lasso opens those ports only when `RELEASE_COOKIE` is set, in the container and in the downloads. Without it, a node runs alone, and `lasso reload`, `rpc`, `remote`, `stop` and `pid` say that they need it. Check any health check or shutdown hook that calls them.
+- **If your nodes form a cluster,** set the same private cookie on all of them before you upgrade (`openssl rand -hex 32`), or each one runs alone and the dashboard stops showing the others.
+- **If you can't upgrade,** set the cookie and restart.
+- **If someone you don't trust could reach those ports,** replace your provider keys.
 
 ## [0.16.0] - 2026-12-26
 
