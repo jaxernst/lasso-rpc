@@ -876,6 +876,11 @@ ends without reporting releases its capacity. Every lease, slot and response byt
 held is released when the request ends. The proof reads the answers the Engine compared,
 including a lane answer missing-block recovery restored.
 
+An evidence fetch the proof has started isn't cancelled when the request ends or the client
+leaves. It fills the cache for the next request and goes on for up to about 4 s: two routes of 2 s
+each, the second asked when the first doesn't answer. Until then it holds its fetch slot, and its
+reads count against each provider's rate allowance. A proof's own header reads stop at its deadline.
+
 ### Log answer observation
 
 With `:lasso, :log_quorum` set to `:observe`, a client's numeric `eth_getLogs` range of three
