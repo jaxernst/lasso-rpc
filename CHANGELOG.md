@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Mint is updated to 1.12.2, which fixes [CVE-2026-155482](https://osv.dev/vulnerability/EEF-CVE-2026-155482) (medium). A provider in your config, if hostile or compromised, could send an oversized `content-length` header that made Lasso spend extra CPU on each part of the response. Lasso's own clients can't trigger it.
+
 ## [0.16.1] - 2026-12-26
 
 ### Security

@@ -25,6 +25,7 @@ jobs:
           version-type: strict
       - run: mix deps.get
       - name: Audit Hex dependencies
+        shell: bash
         run: mix hex.audit 2>&1 | tee "$RUNNER_TEMP/audit.txt"
       - name: Report a failing scheduled audit in an issue
         if: failure() && github.event_name != 'pull_request'
