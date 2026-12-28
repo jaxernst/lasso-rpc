@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Mint is updated to 1.12.2, which fixes [CVE-2026-155482](https://osv.dev/vulnerability/EEF-CVE-2026-155482) (medium). A provider in your config, if hostile or compromised, could send an oversized `content-length` header that made Lasso spend extra CPU on each part of the response. Lasso's own clients can't trigger it.
 
+### Fixed
+
+- Builds that download the Tailwind compiler work again. The `tailwind` installer 0.2.4 refused github.com's current certificate chain and stopped with `max_path_length_reached`; 0.5.3 accepts it. The compiler stays at 3.4.3.
+
 ## [0.16.1] - 2026-12-26
 
 ### Security
