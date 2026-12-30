@@ -194,7 +194,7 @@ defmodule LassoCore.LogEvidence do
         case Map.get(evidence, selector) do
           {kind, %{number: number}} = found when kind in [:verified, :ruled_out] ->
             hash = evidence_hash(found)
-            in_block = in_block(rows, number, others(evidence, hash))
+            in_block = in_block(rows, number, others(Map.values(evidence), hash))
             verdict = at_height(selector, found, filter, in_block)
 
             if verdict == {:contradicted, :missing} and
@@ -401,17 +401,20 @@ defmodule LassoCore.LogEvidence do
 
   @doc """
   The numbered blocks where a row names another hash than the evidence's, each with the first
-  such hash: the block whose receipts judge the answer there.
+  such hash: the block whose receipts judge the answer there. A row that names no single block
+  and has the hash of another selected block's evidence is left out, as `judge/5` leaves it out.
   """
   @spec named_blocks([selector()], %{optional(selector()) => evidence()}, [map()]) ::
           [{selector(), <<_::256>>}]
   def named_blocks(selectors, evidence, rows) do
+    selected = :lists.map(fn selector -> Map.get(evidence, selector) end, selectors)
+
     :lists.flatmap(
       fn
         {:number, number} = selector ->
           case evidence_hash(Map.get(evidence, selector)) do
             nil -> []
-            hash -> other_named(selector, number, hash, rows)
+            hash -> other_named(selector, hash, in_block(rows, number, others(selected, hash)))
           end
 
         {:hash, _hash} ->
@@ -421,14 +424,12 @@ defmodule LassoCore.LogEvidence do
     )
   end
 
-  defp other_named(_selector, _number, _hash, []), do: []
+  defp other_named(_selector, _hash, []), do: []
 
-  defp other_named(selector, number, hash, [row | rest]) do
-    with {:ok, ^number} <- row_number(row),
-         {:ok, named} when named != hash <- row_hash(row) do
-      [{selector, named}]
-    else
-      _same -> other_named(selector, number, hash, rest)
+  defp other_named(selector, hash, [row | rest]) do
+    case row_hash(row) do
+      {:ok, named} when named != hash -> [{selector, named}]
+      _same -> other_named(selector, hash, rest)
     end
   end
 
@@ -652,7 +653,7 @@ defmodule LassoCore.LogEvidence do
   # second number or hash, may be in the block at `number` with this hash unless its numbers, or
   # its hashes, all name the other block and nothing in it names this one.
   defp unplaced?(rows, number, hash, evidence) do
-    others = others(evidence, hash)
+    others = others(Map.values(evidence), hash)
 
     :lists.any(
       fn row ->
@@ -672,7 +673,7 @@ defmodule LassoCore.LogEvidence do
 
   # The hashes of the other blocks whose evidence is in hand, as `row_hash/1` reads them.
   defp others(evidence, hash) do
-    known = :lists.map(fn found -> {:ok, evidence_hash(found)} end, Map.values(evidence))
+    known = :lists.map(fn found -> {:ok, evidence_hash(found)} end, evidence)
     :lists.filter(fn other -> other not in [{:ok, hash}, {:ok, nil}] end, known)
   end
 
