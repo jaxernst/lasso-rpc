@@ -102,46 +102,29 @@ defmodule LassoCore.LogEvidenceBlocksTest do
         assert verdict(ctx, [wrong, stamped.("0xzz")]) == :contradicted
       end
 
-      test "a row that does not read hides no altered or added row beside it", ctx do
+      test "a row with a field that does not read contradicts verified receipts", ctx do
         [first | rest] = ctx.logs
-        altered = Map.put(first, "data", "0x" <> String.duplicate("ab", 32))
-        extra = Map.put(first, "logIndex", hex(10_000))
-
-        for unread <- [Map.put(first, "blockHash", "0x"), Map.put(first, "address", "0x")] do
-          assert verdict(ctx, [unread, altered | rest]) == :contradicted
-          assert verdict(ctx, [altered, unread | rest]) == :contradicted
-          assert verdict(ctx, [unread, extra | rest]) == :contradicted
-          assert verdict(ctx, [unread | rest]) == :unproven
-        end
-      end
-
-      test "a field that does not read hides nothing the others show", ctx do
-        [first, second | rest] = ctx.logs
-        altered = Map.put(first, "data", "0x" <> String.duplicate("ab", 32))
+        past = %{"transactionIndex" => hex(ctx.block.receipts), "logIndex" => nil}
 
         for {field, value} <- [
-              {"blockTimestamp", "0xzz"},
+              {"blockHash", "0x"},
+              {"transactionIndex", nil},
+              {"transactionIndex", "0X" <> String.slice(first["transactionIndex"], 2..-1//1)},
               {"logIndex", nil},
               {"address", "0x"},
               {"topics", ["0x" | tl(first["topics"])]},
               {"topics", nil},
+              {"data", nil},
               {"removed", "no"}
             ] do
-          unread = &Map.put(&1, field, value)
+          unread = Map.put(first, field, value)
 
-          assert verdict(ctx, [unread.(first), second | rest]) == :unproven
-          assert verdict(ctx, [unread.(altered), second | rest]) == :contradicted
-          assert verdict(ctx, [unread.(first) | rest]) == :contradicted
-          assert verdict(ctx, [unread.(first), first, second | rest]) == :contradicted
+          assert verdict(ctx, [unread | rest]) == :contradicted
+          assert verdict(ctx, [first, unread | rest]) == :contradicted
+          assert verdict(ctx, [unread | rest], nil) == :unproven
         end
-      end
 
-      test "a row whose transaction index does not read may be a log outside the receipts", ctx do
-        [first | _rest] = ctx.logs
-        outside = Map.merge(first, %{"transactionIndex" => nil, "logIndex" => hex(9_999)})
-
-        assert verdict(ctx, ctx.logs ++ [outside]) == :unproven
-        assert verdict(ctx, [outside | tl(ctx.logs)]) == :contradicted
+        assert verdict(ctx, ctx.logs ++ [Map.merge(first, past)]) == :unproven
       end
 
       test "a header that counts milliseconds dates rows that do too", ctx do

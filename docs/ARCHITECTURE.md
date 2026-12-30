@@ -864,7 +864,9 @@ heights at once; the first two steps run together, and each later step waits for
   can still refute a side, and a block one answer has no evidence of yet is fetched by hash;
 - with that fetch, a block an answer's rows name that the other side's own header names too.
   A header backs an answer only by the block it names, so when that block could be read, an
-  answer its receipts contradict is disproven, whoever's header names the block. An answer
+  answer its receipts contradict is disproven, whoever's header names the block. So is one with
+  a row there that `LogProof` cannot read, unless the row is readably past the receipts: held as
+  unverified, as the narrow check holds it, it could be served over a disproven peer. An answer
   without rows at a height is held to the block its own provider's header names, unless a third
   operator's header names another block there.
 
