@@ -778,16 +778,18 @@ before. Settlement asks for it on the HTTP transport's own pass over each answer
 digests cost no second read.
 
 `compare/3` takes both lists and the range the request named. Within it, a block is
-`:content` (same hash and a known difference: another count of rows, digest or timestamp),
-`:unbound` (a known difference where the sides name no one block), `:fork` (another hash),
+`:content` (same hash and a known difference: another count of rows, digest or timestamp, or a
+digest that doesn't read), `:unbound` (a known difference where the sides name no one block, or
+where a hash doesn't read or is on one side only), `:fork` (another hash),
 `{:only, side}`, `:order` (out of ascending order or given twice), `{:order, side}` (the same
-where the other side has no rows, so that disorder does not hide a one-sided block), `:unread`
-(same hash, no known difference and a field the digest does not read) or `:unnamed` (no known
-difference, and no hash both sides name). An unreadable field never hides a difference in
-another that reads. A row spelling the digest does not read, such as
-a case variant of a field name, a repeated key, a quantity that is no hex string or has
-leading zeros, or more than four topics, makes its block at least `:unread`, never equal, so it
-can cost a proof of that block but cannot hide a difference. A side is cut short when it is a
+where the other side has no rows, so that disorder does not hide a one-sided block) or `:unread`
+(the same rows, and only a timestamp that doesn't read or was given oddly). A row spelling the
+digest does not read, such as a case variant of a field name, a repeated key, a quantity that is
+no hex string or has leading zeros, or more than four topics, is a known difference even when
+both sides share it, because it may hide one: without receipts nothing can say it doesn't. A
+timestamp is kept apart from the digest. One that doesn't read, is given twice or is spelled in
+another case still counts as a difference when its value reads and the other side's differs, and
+otherwise leaves the block `:unread`, never equal. A side is cut short when it is a
 per-block prefix of the other. The comparison never says which side is right; proving the
 differing blocks ([Log proofs](#log-proofs)) does. Rows outside the range are the filter check's to catch: an
 answer is compared only after passing it, and one that fails it is a failed attempt.
@@ -880,15 +882,20 @@ The price is more retryable errors, listed in
 Two findings need no receipts: rows naming two blocks at one height disprove their own answer,
 since no chain holds both, and a checked header disproves a false `blockTimestamp` on rows that
 name its block, whichever read brought it and whether or not the receipts came. A
-`blockTimestamp` spelled in another case or given twice is held to the header as well. The transport's digest
-leaves its block unread, so two answers that share one go to the proof instead of agreeing.
+`blockTimestamp` spelled in another case or given twice is held to the header as well. The
+comparison leaves its block unread, so two answers that share one go to the proof instead of
+agreeing. A header disproves only the timestamp: the answer served instead still needs receipts
+that match its rows, and any timestamp it gives must agree with that header.
 
 Each answer keeps the tracked head snapshot of the instance that answered, recorded with its
 observation time when the attempt was sent, across failover and missing-block recovery. Only a
-finished proof clears a difference the digests show; a block they could not read is none yet.
+finished proof clears a known difference; an `:unread` block is none.
 When a read did not come back by the deadline, or the result is handed over at or after it, a
 request with such a difference ends in the dispute error as `proof_late`, and when the proof
-failed, as `unsettled`, whatever it had already found. Lasso infers an operator key from the
+failed, as `unsettled`, whatever it had already found. A finding taken within 20 ms of the
+proof's deadline counts as cut. It and one that arrives after the proof's end can still turn an
+answer that would be served unverified into the error, but never pick a winner, clear a
+difference or extend the request's deadline. Lasso infers an operator key from the
 known vendor or endpoint host ([Operator keys](LOG_VERIFICATION.md#operator-keys)).
 
 Each compared request emits one `[:lasso, :rpc, :log_quorum, :outcome]` event with the chain,

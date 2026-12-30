@@ -14,27 +14,30 @@ defmodule LassoCore.Engine.Quorum do
   `{:log_proof, [{number, kind}]}` wire spec.
 
   An unavailable comparison is told apart from a confirmed disagreement. The peer may be late,
-  refused before sending, failed or without an answer; either answer may be unreadable or too
-  large to read (`:too_large` in place of its digests); or an operator may be unknown or the one
-  that answered the lane. Then the lane's answer is served. An operator of `nil` or `:unknown` is
-  unknown: such a lane gets no peer, and its accepted answer is served at once. A lane error the
-  lane alone would return at once ends the request at once with that error and cancels the peer;
+  refused before sending, failed or without an answer; either answer may be too large to read
+  (`:too_large` in place of its digests); the peer's answer, or both, may be unreadable or
+  unchecked; or an operator may be unknown or the one that answered the lane. Then the lane's
+  answer is served. Only the lane's being unreadable beside a peer's that reads is a dispute,
+  since the peer may show what the lane hides. An operator of `nil` or `:unknown` is unknown:
+  such a lane gets no peer, and its accepted answer is served at once. A lane error the lane
+  alone would return at once ends the request at once with that error and cancels the peer;
   after any other lane failure the peer's answer is awaited until its deadline and served. Waits
   and proofs end 50 ms before the request deadline.
 
   One whole answer must win every known difference. Both answers name the same block there, and
   that block's receipts match the winner and disprove the other answer. Nothing is stitched from
-  two answers. An `:unread` block is no known difference, since the digest cannot tell whether its
-  rows differ, but an answer that wins elsewhere must be matched there too. When every difference
-  is unread or `:unnamed` and the proof disproves neither answer, the lane is served: `:settled`
-  when a finished proof matched both answers everywhere, `{:unavailable, :unread}` otherwise.
+  two answers. An `:unread` block is no known difference, since only its timestamp doesn't read,
+  but an answer that wins elsewhere must be matched there too. When every difference is unread
+  and the proof disproves neither answer, the lane is served: `:settled` when a finished proof
+  matched both answers everywhere, `{:unavailable, :unread}` otherwise.
 
   Any other known difference ends the request in the retryable dispute error: answers that name
-  different blocks, blocks only one answer has rows in, wins split between the answers, a
-  difference left unproven or past the proof's cap, and a proof that failed, was cut at its
-  deadline or was handed over at or after it. A header cannot settle these: an empty answer names
-  no block, and in a reorg every lagging provider names the same abandoned one. A dispute that no
-  proof can settle reads nothing.
+  different blocks or none that reads, blocks only one answer has rows in, wins split between
+  the answers, a difference left unproven or past the proof's cap, and a proof that failed, was
+  cut at its deadline or was handed over at or after it. A peer compared at or after the end of
+  its wait gets no proof. A header cannot settle these: an empty answer names no block, and in a
+  reorg every lagging provider names the same abandoned one. A dispute that no proof can settle
+  reads nothing.
 
   One exception keeps the lane's rows. A peer whose only difference is a missing tail, from block
   `from` on, is behind rather than in dispute when its tracked head, fresh when its attempt was
@@ -290,18 +293,21 @@ defmodule LassoCore.Engine.Quorum do
   def decide(%{compared: :agree} = quorum, _now_us, _deadline_us),
     do: {quorum, own(quorum, :winner, :agreed)}
 
+  def decide(%{compared: {:unreadable, [:a]}} = quorum, _now_us, _deadline_us),
+    do: {quorum, refuse(:unsettled)}
+
   def decide(%{compared: {:unreadable, _}} = quorum, _now_us, _deadline_us),
     do: {quorum, own(quorum, :winner, {:unavailable, :unreadable})}
 
   def decide(%{compared: {:differ, blocks, cut}, proof: :none} = quorum, now_us, deadline_us) do
-    %{settings: %{proof_us: proof, prove_max: most}} = quorum
+    %{settings: %{proof_us: proof, prove_max: most}, wait_until_us: wait_until} = quorum
     until = min(now_us + proof, deadline_us - @margin_us)
 
     cond do
       not provable?(blocks, cut, most) ->
         {quorum, refuse(:unsettled)}
 
-      until <= now_us ->
+      now_us >= wait_until ->
         {quorum, late(quorum, blocks)}
 
       true ->
@@ -334,7 +340,7 @@ defmodule LassoCore.Engine.Quorum do
 
   defp unread?(blocks), do: :lists.all(&unknown?/1, blocks)
 
-  defp unknown?({_number, kind}), do: kind in [:unread, :unnamed]
+  defp unknown?({_number, kind}), do: kind == :unread
 
   # Known differences go before unread blocks.
   defp choose(blocks, most) do

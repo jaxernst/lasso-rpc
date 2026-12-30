@@ -63,8 +63,9 @@ defmodule LassoCore.Engine do
   reports an accepted answer as `{:ok, route, %{log_check: {:matched, blocks}, operator: operator}}`,
   with the answering provider's tracked head as `head` when known:
   its block digests travel only inside a filter check that matched, so an answer that was not
-  checked carries none and reads as unreadable, one too large to read reports `log_check:
-  :too_large` and is served at once, and one that failed the check is a failure. A
+  checked carries none and reads as unreadable, which is a dispute when only the lane's does.
+  One too large to read reports `log_check: :too_large` and is served at once, and one that
+  failed the check is a failure. A
   lane answer that missing-block recovery may replace carries the same facts as a fifth element,
   `{:missing_block, route, answer, evidence, facts}`, and recovery runs as it does alone; the
   answer settled is the one recovery serves, with the ending it would have had. A cancelled lane

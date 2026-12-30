@@ -5,10 +5,10 @@ defmodule LassoCore.LogCompare do
 
   Each side is the list of block digests the shell's reply parse builds, in arrival order:
   `{number, block_hash, timestamp, row_count, digest}`, where the hash is the block's 32 bytes,
-  `:missing` or `:unreadable`, the timestamp is the rows' `blockTimestamp`, `:missing` or
-  `:unreadable`, and the digest covers the block's rows in order over the fields two honest
-  providers agree on, or is `:unreadable`. A side whose rows could not be grouped by block is
-  `:unreadable` as a whole.
+  `:missing` or `:unreadable`, the timestamp is the rows' `blockTimestamp`, `:missing`,
+  `:unreadable`, or `{:partial, n}` when some row gives `n` in an odd way or not at all, and the
+  digest covers the block's rows in order over the fields two honest providers agree on, or is
+  `:unreadable`. A side whose rows could not be grouped by block is `:unreadable` as a whole.
 
   An answer reaches the comparison only after the filter check every served answer gets, so
   rows outside the range or the filter are that check's to catch, and blocks outside the range
@@ -18,14 +18,15 @@ defmodule LassoCore.LogCompare do
   differ, never which side is right:
 
     * `:content`: the same block hash with a known difference: another count of rows, another
-      digest or another timestamp, whatever else about the block is unreadable;
-    * `:unbound`: a known difference where the sides name no one block;
+      digest, another timestamp or a digest that is `:unreadable` on either side, since what
+      doesn't read may hide a difference;
+    * `:unbound`: a known difference where the sides name no one block. A block hash that is
+      unreadable, or missing on one side only, is a known difference, and so is a block only one
+      side has rows in whose hash or digest doesn't read;
     * `:fork`: another block hash at the same height;
-    * `{:only, side}`: the block holds logs on one side only;
-    * `:unread`: the same block hash, no known difference and a spelling the digest does not
-      read, so only a proof can say whether the rows differ;
-    * `:unnamed`: no known difference, but only one side names a readable block hash or a hash
-      does not read;
+    * `{:only, side}`: the block holds logs on one side only, under one readable hash;
+    * `:unread`: the same rows under the same block hash, or none, with a timestamp that doesn't
+      read or was given oddly and none that is known to differ;
     * `:order`: the block came out of ascending order or twice on a side, and both sides have
       rows in it;
     * `{:order, side}`: it did on the only side that has rows in it.
@@ -37,7 +38,7 @@ defmodule LassoCore.LogCompare do
 
   @type side :: :a | :b
   @type block_hash :: binary() | :missing | :unreadable
-  @type timestamp :: non_neg_integer() | :missing | :unreadable
+  @type timestamp :: non_neg_integer() | {:partial, non_neg_integer()} | :missing | :unreadable
   @type block ::
           {non_neg_integer(), block_hash(), timestamp(), non_neg_integer(),
            binary() | :unreadable}
@@ -48,7 +49,6 @@ defmodule LassoCore.LogCompare do
           | :fork
           | {:only, side()}
           | :unread
-          | :unnamed
           | :order
           | {:order, side()}
   @type result ::
@@ -122,38 +122,38 @@ defmodule LassoCore.LogCompare do
   defp kind(:absent, :order), do: {:order, :b}
   defp kind(:order, _b), do: :order
   defp kind(_a, :order), do: :order
-  defp kind(:absent, _b), do: {:only, :b}
-  defp kind(_a, :absent), do: {:only, :a}
+  defp kind(:absent, b), do: if(bound?(b), do: {:only, :b}, else: :unbound)
+  defp kind(a, :absent), do: if(bound?(a), do: {:only, :a}, else: :unbound)
 
   # A timestamp on one side only is equal: providers differ on sending it.
   defp kind({hash_a, time_a, count_a, digest_a}, {hash_b, time_b, count_b, digest_b}) do
-    bound? = is_binary(hash_a) and hash_a == hash_b
-
     known? =
-      count_a != count_b or differ?(digest_a, digest_b) or
-        differ?(seconds(time_a), seconds(time_b))
-
-    unread? = :lists.member(:unreadable, [hash_a, hash_b, digest_a, digest_b, time_a, time_b])
+      count_a != count_b or digest_a != digest_b or digest_a == :unreadable or
+        dated_apart?(seconds(time_a), seconds(time_b))
 
     cond do
       is_binary(hash_a) and is_binary(hash_b) and hash_a != hash_b -> :fork
-      known? and bound? -> :content
+      hash_a != hash_b or hash_a == :unreadable -> :unbound
+      known? and is_binary(hash_a) -> :content
       known? -> :unbound
-      hash_a == hash_b and not unread? -> :same
-      bound? -> :unread
-      true -> :unnamed
+      clean?(time_a) and clean?(time_b) -> :same
+      true -> :unread
     end
   end
 
-  # Only two values that both read can differ.
-  defp differ?(a, b),
-    do: a not in [:missing, :unreadable] and b not in [:missing, :unreadable] and a != b
+  defp bound?({hash, _time, _count, digest}), do: is_binary(hash) and is_binary(digest)
+
+  defp dated_apart?(a, b), do: is_integer(a) and is_integer(b) and a != b
+
+  defp clean?(time), do: is_integer(time) or time == :missing
 
   @doc """
   A `blockTimestamp` in seconds. A value above 99,999,999,999 is in milliseconds and keeps its
-  whole seconds; any other value is in seconds. `:missing` and `:unreadable` stay as they are.
+  whole seconds; any other value is in seconds. A partial one is its value. `:missing` and
+  `:unreadable` stay as they are.
   """
-  @spec seconds(timestamp()) :: timestamp()
+  @spec seconds(timestamp()) :: non_neg_integer() | :missing | :unreadable
+  def seconds({:partial, value}), do: seconds(value)
   def seconds(value) when is_integer(value) and value > 99_999_999_999, do: div(value, 1_000)
   def seconds(value), do: value
 
