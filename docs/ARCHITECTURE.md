@@ -931,8 +931,9 @@ candidates are tried within its pins, deadline and send budget. So is a `malform
 blocks are proven, but a row the proof cannot read cannot be shown to match them. A held answer
 with no row in a numbered block whose evidence has not come tries no alternate, since that
 evidence could come later and show logs there. When it has none at a height where an alternate has
-rows naming another block than the evidence's, the request ends in the dispute error, even if a
-header backs those rows: an abandoned block's logs would otherwise replace a right silence there.
+rows, and the alternate's blocks stay in dispute at either height, the request ends in the dispute
+error, even if a header backs those rows: an abandoned block's logs would otherwise replace a
+right silence there.
 While an answer is held, a history refusal spends one of those sends, so a caller who already has an
 answer does not wait on every provider that pruned the block. An answer with
 rows past the last receipt (`beyond_receipts`) is held too, since one provider can add such a

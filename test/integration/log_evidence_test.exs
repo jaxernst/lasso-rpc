@@ -1203,7 +1203,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert_omitted(get_logs(chain, pair_filter(), meta_path(chain), false))
   end
 
-  test "an answer omitting a block whose own header names a third one stays held though its side block is backed",
+  test "an answer omitting a block whose own header names a third one ends the request though its side block is backed",
        %{chain: chain} do
     [first, second] = pair()
     side = moved(first)
@@ -1223,6 +1223,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     )
 
     assert_dispute(get_logs(chain, pair_filter(), meta_path(chain), false))
+    refute Map.has_key?(calls(), {"b", "eth_getLogs"})
   end
 
   # An answer is held with its rows naming a side block at one height. A later alternate names
