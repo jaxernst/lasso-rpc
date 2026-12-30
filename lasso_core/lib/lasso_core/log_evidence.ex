@@ -639,7 +639,7 @@ defmodule LassoCore.LogEvidence do
   # naming another block whose evidence is in hand.
   defp unplaced?(rows, hash, evidence) do
     known = :lists.map(fn found -> {:ok, evidence_hash(found)} end, Map.values(evidence))
-    others = :lists.delete({:ok, hash}, known)
+    others = :lists.filter(fn other -> other != {:ok, hash} end, known)
 
     :lists.any(
       fn row -> row_number(row) == :error and not :lists.member(row_hash(row), others) end,

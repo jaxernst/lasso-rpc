@@ -491,6 +491,57 @@ defmodule LassoCore.LogEvidenceTest do
     end
   end
 
+  # The exact key names one block and a miscased one the other, so the row may be in either.
+  for {label, change} <- [
+        {"numbers, no hash",
+         quote(
+           do:
+             &Map.merge(&1, %{
+               "blockNumber" => &2["blockNumber"],
+               "blocknumber" => &1["blockNumber"],
+               "blockHash" => nil
+             })
+         )},
+        {"hashes, no number",
+         quote(
+           do:
+             &Map.merge(&1, %{
+               "blockNumber" => nil,
+               "blockHash" => &2["blockHash"],
+               "blockhash" => &1["blockHash"]
+             })
+         )},
+        {"numbers and hashes",
+         quote(
+           do:
+             &Map.merge(&1, %{
+               "blockNumber" => &2["blockNumber"],
+               "blocknumber" => &1["blockNumber"],
+               "blockHash" => &2["blockHash"],
+               "blockhash" => &1["blockHash"]
+             })
+         )}
+      ],
+      at <- [0, 1] do
+    test "a range's block #{at} logs under two keys' conflicting #{label}, are not missing" do
+      blocks = [{low, _}, {high, _}] = pair_blocks()
+      selectors = [{:number, low.number}, {:number, high.number}]
+      filter = %{"fromBlock" => hex(low.number), "toBlock" => hex(high.number)}
+
+      evidence =
+        Map.new(blocks, fn {block, _} -> {{:number, block.number}, {:verified, block}} end)
+
+      {_block, logs} = Enum.at(blocks, unquote(at))
+      {_other, other_logs} = Enum.at(blocks, 1 - unquote(at))
+      change = unquote(change)
+      rows = Enum.map(logs, &change.(&1, hd(other_logs))) ++ other_logs
+
+      verdict = LogEvidence.judge(selectors, evidence, filter, rows)
+      assert verdict == {:unverified, :malformed_answer}
+      assert LogEvidence.to_confirm(verdict, selectors, evidence, filter, rows) == []
+    end
+  end
+
   test "block numbers padded with any number of zeros match in a range as in one block" do
     blocks = [{low, _}, {high, _}] = pair_blocks()
     selectors = [{:number, low.number}, {:number, high.number}]
