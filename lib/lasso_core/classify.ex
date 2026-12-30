@@ -1008,14 +1008,17 @@ defmodule LassoCore.Classify do
 
   defp pattern_matches?(message, :block_span_allowance) do
     Regex.match?(
-      ~r/\bquery spans\s+[\d,]+\s+blocks(?:\s+\([^()\r\n]*\))?,\s*but only\s+[\d,]+\s+are allowed for this request\b/,
+      ~r/\bquery spans\s+\d[\d,]*\s+blocks(?:\s+\([^()\r\n]*\))?,\s*but only\s+\d[\d,]*\s+are allowed for this request\b/,
       message
     ) or
-      Regex.match?(~r/\bblock range\b[^\r\n]*?\bmaximum allowed is\s+[\d,]+\s+blocks\b/, message)
+      Regex.match?(
+        ~r/\bblock range\b[^\r\n]*?\bmaximum allowed is\s+\d[\d,]*\s+blocks\b/,
+        message
+      )
   end
 
   defp pattern_matches?(message, :requested_blocks_allowance),
-    do: Regex.match?(~r/\bmaximum allowed number of requested blocks is\s+[\d,]+\b/, message)
+    do: Regex.match?(~r/\bmaximum allowed number of requested blocks is\s+\d[\d,]*\b/, message)
 
   defp pattern_matches?(message, :method_not_allowed),
     do: Regex.match?(~r/\bmethod [a-z][a-z0-9]*_\w+ not allowed\b/, message)

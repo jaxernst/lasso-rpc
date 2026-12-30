@@ -33,3 +33,5 @@
 {baseline,[-32005,<<"maximum allowed number of requests is 1000">>,<<"maximum allowed number of requests is 1000">>,nil,nil],{ok,{rate_limit,code_based,unknown}}}.
 {baseline,[-32000,<<"maximum block range: 10,000 blocks">>,<<"maximum block range: 10,000 blocks">>,nil,nil],{ok,{capability_violation,message_pattern,block_span}}}.
 {baseline,[-32005,<<"maximum block range: 10,000 blocks">>,<<"maximum block range: 10,000 blocks">>,nil,nil],{ok,{capability_violation,message_pattern,block_span}}}.
+{baseline,[-32000,<<"query spans , blocks, but only , are allowed for this request">>,<<"query spans , blocks, but only , are allowed for this request">>,nil,nil],{ok,{unclassified_server_error,code_based,unknown}}}.
+{baseline,[-32000,<<"maximum allowed number of requested blocks is ,1">>,<<"maximum allowed number of requested blocks is ,1">>,nil,nil],{ok,{unclassified_server_error,code_based,unknown}}}.

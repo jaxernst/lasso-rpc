@@ -198,21 +198,22 @@ defmodule Lasso.Core.Support.LogRangeLimit do
   # of blocks counts both ends, so it allows a span one lower.
   defp stated_cap_patterns,
     do: [
-      {~r/\brange [\d,]+ exceeds limit of\s+([\d,]+)\b/i, :blocks},
-      {~r/\bblock range greater than\s+([\d,]+)\s+max\b/i, :span},
-      {~r/\beth_getlogs is limited to\s+([\d,]+)\s+block range\b/i, :span},
-      {~r/\bquery spans\s+[\d,]+\s+blocks(?:\s+\([^()\r\n]*\))?,\s*but only\s+([\d,]+)\s+are allowed for this request\b/i,
+      {~r/\brange \d[\d,]* exceeds limit of\s+(\d[\d,]*)\b/i, :blocks},
+      {~r/\bblock range greater than\s+(\d[\d,]*)\s+max\b/i, :span},
+      {~r/\beth_getlogs is limited to\s+(\d[\d,]*)\s+block range\b/i, :span},
+      {~r/\bquery spans\s+\d[\d,]*\s+blocks(?:\s+\([^()\r\n]*\))?,\s*but only\s+(\d[\d,]*)\s+are allowed for this request\b/i,
        :blocks},
-      {~r/\bmaximum allowed number of requested blocks is\s+([\d,]+)\b/i, :blocks},
-      {~r/\bblock range\b[^\r\n]*?\bmaximum allowed is\s+([\d,]+)\s+blocks\b/i, :blocks}
+      {~r/\bmaximum allowed number of requested blocks is\s+(\d[\d,]*)\b/i, :blocks},
+      {~r/\bblock range\b[^\r\n]*?\bmaximum allowed is\s+(\d[\d,]*)\s+blocks\b/i, :blocks}
     ]
 
   defp cap_patterns,
     do:
       stated_cap_patterns() ++
         [
-          {~r/max(?:imum)?(?: block range)?(?: is|:)?\s+([\d,]+)\s*blocks/i, :blocks},
-          {~r/max(?:imum)? block range[: =]+([\d,]+)/i, :span}
+          {~r/max(?:imum)?(?: block range)?(?: is\s+|[:=\s]+)(\d[\d,]*)\s*blocks?\b(?! range)/i,
+           :blocks},
+          {~r/max(?:imum)? block range[: =]+(\d[\d,]*)/i, :span}
         ]
 
   # Suggested ranges in precedence order; a hex pair counts only after its lead-in.
@@ -244,18 +245,34 @@ defmodule Lasso.Core.Support.LogRangeLimit do
   # An explicit block-span ceiling stated in an upstream's refusal. A message that mentions
   # history, historical, retain or prune gives no cap, since its number is a history depth.
   defp max_block_range(message) when is_binary(message) do
-    if not String.contains?(String.downcase(message), @history_words),
-      do: Enum.find_value(cap_patterns(), &stated_span(&1, message))
+    with false <- String.contains?(String.downcase(message), @history_words),
+         {position, unit} <- stated_number(message) do
+      stated_span(message, position, unit)
+    else
+      _ -> nil
+    end
   end
 
   defp max_block_range(_message), do: nil
 
+  # The first matching wording decides, so a number of blocks that gives no cap is never
+  # read again as a span.
+  defp stated_number(message) do
+    Enum.find_value(cap_patterns(), fn {pattern, unit} ->
+      with [_, position] <- Regex.run(pattern, message, return: :index), do: {position, unit}
+    end)
+  end
+
   # A number that goes on in a form Lasso does not read, such as `10K`, `1.5M` or `10 000`,
   # gives no cap.
-  defp stated_span({pattern, unit}, message) do
-    with [_, {start, length}] <- Regex.run(pattern, message, return: :index),
-         rest = binary_part(message, start + length, byte_size(message) - start - length),
-         false <- Regex.match?(~r/^(?:[a-z_\d]|[.,\s]\d|\s*[kmb]\b)/i, rest),
+  defp stated_span(message, {start, length}, unit) do
+    rest = binary_part(message, start + length, byte_size(message) - start - length)
+
+    with false <-
+           Regex.match?(
+             ~r/^(?:[a-z_'\d]|[.,]\d|\s+\d|\s*(?:[kmb]|thousand|million|billion)\b)/i,
+             rest
+           ),
          {limit, ""} <-
            message |> binary_part(start, length) |> String.replace(",", "") |> Integer.parse(),
          span when span > 0 <- if(unit == :blocks, do: limit - 1, else: limit) do
