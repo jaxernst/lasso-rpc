@@ -225,10 +225,19 @@ defmodule Lasso.RPC.LogEvidence do
     :atomics.put(closed, 1, 1)
     :erlang.unalias(alias)
     for {ref, _selector} <- owners, do: Process.demonitor(ref, [:flush])
-    :ok
+    flush(alias)
   end
 
   def close(_plan), do: :ok
+
+  # Evidence delivered after the last wait and before the alias ended.
+  defp flush(alias) do
+    receive do
+      {^alias, _, _, _} -> flush(alias)
+    after
+      0 -> :ok
+    end
+  end
 
   @doc """
   The error a request returns, under `LassoCore.LogEvidence.on_dispute/0`, when upstreams
@@ -356,7 +365,7 @@ defmodule Lasso.RPC.LogEvidence do
 
     bound = Map.new(verdicts, fn {side, by} -> {side, bound(plan, selectors, rows[side], by)} end)
 
-    {bound, third, refuted, named_by_third} =
+    {confirmed, bound, third, refuted, named_by_third} =
       corroborate(plan, {sides, rows}, bound, {confirmed, reads, own_heads}, numbers, deadline_us)
 
     facts =
@@ -738,7 +747,8 @@ defmodule Lasso.RPC.LogEvidence do
   # of: rows bound to or naming another hash, or rows that failed against the named block's
   # evidence, beside those the third headers read for `confirm_sides/6` refuted. Where the peer's
   # own header names the lane's block, another operator backs the lane, and that instance's header
-  # refutes nothing there.
+  # refutes nothing there. A header backs rows only by the block they name, so a block the other
+  # side's own header names is fetched too, and rows its receipts contradict disprove their side.
   defp corroborate(plan, {sides, rows}, bound, {confirmed, reads, own_heads}, numbers, until_us) do
     fork? =
       reads.forked.lane != [] or reads.forked.peer != [] or
@@ -764,7 +774,8 @@ defmodule Lasso.RPC.LogEvidence do
         else: {%{}, []}
 
     pairs = Enum.uniq(Enum.sort(named) ++ partial)
-    verdicts = judged(plan, rows, bound, {pairs, [lane, peer]}, until_us)
+    vouched = named_by_other(own_heads, rows, numbers)
+    verdicts = judged(plan, rows, bound, {Enum.uniq(pairs ++ vouched), [lane, peer]}, until_us)
 
     bound =
       for {{side, n, hash}, :matched} <- verdicts,
@@ -789,7 +800,28 @@ defmodule Lasso.RPC.LogEvidence do
         {side, Enum.uniq(reads.refuted[side] ++ refuted)}
       end)
 
-    {bound, third, refuted, named}
+    {disprove(confirmed, verdicts, rows, numbers), bound, third, refuted, named}
+  end
+
+  # The blocks a side's rows name that only the other side's own header names too.
+  defp named_by_other(own_heads, rows, numbers) do
+    for {side, other} <- [lane: :peer, peer: :lane],
+        n <- numbers,
+        hash <- [named_in(rows[side], n)],
+        hash != nil and own_heads[{other, n}] == hash,
+        named_in(rows[other], n) not in [nil, hash],
+        do: {n, hash}
+  end
+
+  defp disprove(confirmed, verdicts, rows, numbers) do
+    Map.new(confirmed, fn {side, by} ->
+      {side,
+       for {n, verdict} <- Enum.zip(numbers, by) do
+         if verdicts[{side, n, named_in(rows[side], n)}] == :contradicted,
+           do: :contradicted,
+           else: verdict
+       end}
+    end)
   end
 
   # A named block refutes rows that fail against its evidence, and rows of another block unless

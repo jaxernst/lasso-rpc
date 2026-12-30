@@ -119,6 +119,15 @@ defmodule Lasso.Test.LogUpstreams do
       conn
     end
 
+    # Sends the head of the reply, then never the rest.
+    defp logs(conn, request, {:cut, logs}) do
+      body = Jason.encode!(%{jsonrpc: "2.0", id: request["id"], result: logs})
+      conn = send_chunked(conn, 200)
+      {:ok, conn} = chunk(conn, binary_part(body, 0, div(byte_size(body), 2)))
+      Process.sleep(5_000)
+      conn
+    end
+
     # Sends the head of the reply, then drops the connection.
     defp logs(conn, request, {:dropped, logs}) do
       body = Jason.encode!(%{jsonrpc: "2.0", id: request["id"], result: logs})
@@ -361,6 +370,8 @@ defmodule Lasso.Test.LogUpstreams do
 
   def spawned(tracer) do
     :erlang.trace(:new_processes, false, [:procs])
+    delivered = :erlang.trace_delivered(:all)
+    assert_receive {:trace_delivered, :all, ^delivered}, 1_000
     send(tracer, {:spawned, self()})
     assert_receive {:spawned, spawned}, 1_000
     spawned

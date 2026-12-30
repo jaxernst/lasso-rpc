@@ -437,6 +437,44 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert_released(context)
     end
 
+    # The first evidence at the height is the peer's block, from an instance of unknown operator,
+    # so only a read of the lane's own block by hash shows the row it left out.
+    test "never serve a lane its own block's receipts contradict, though a third instance names it",
+         %{chain: chain, canonical: canonical, side: side} = context do
+      unknown = Map.put(fixture(blocks([side])), :ws_url, "ws://127.0.0.1:1/")
+
+      add_upstreams(chain, [
+        {"a", tl(rows_of(canonical)), fixture(canonical)},
+        {"b", rows_of(side), fixture(side)},
+        {"c", rows_of(side), unknown},
+        {"d", rows_of(canonical), fixture(canonical)}
+      ])
+
+      assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} =
+               meta(chain, block_filter())
+
+      assert_released(context, :any)
+    end
+
+    test "never serve a lane its own block's receipts contradict, though the peer's header names it",
+         %{chain: chain, canonical: canonical, side: side} = context do
+      unknown = Map.put(fixture(blocks([side])), :ws_url, "ws://127.0.0.1:1/")
+      peer = Map.put(fixture(side), :by_number, blocks([canonical]))
+
+      add_upstreams(chain, [
+        {"a", tl(rows_of(canonical)), fixture(canonical)},
+        {"b", rows_of(side), peer},
+        {"c", rows_of(side), unknown}
+      ])
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain, block_filter())
+      assert result == rows_of(side)
+
+      assert %{"status" => "other_disproven"} = meta["log_check"]["comparison"]
+
+      assert_released(context, :any)
+    end
+
     test "stay disputed when a third instance names the peer's block",
          %{chain: chain, canonical: canonical, side: side} = context do
       add_upstreams(chain, [
@@ -1992,6 +2030,19 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert %{"result" => result, "lasso_meta" => meta} = reply
       assert result == rows()
       assert elapsed_us < 1_500_000
+
+      assert %{"status" => "not_compared", "reason" => "peer_late"} =
+               meta["log_check"]["comparison"]
+
+      assert_released(context, 1)
+    end
+
+    test "is cut off mid-reply returns its bytes and the lane is served",
+         %{chain: chain} = context do
+      add_upstreams(chain, [{"a", rows()}, {"b", {:cut, rows()}}])
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain)
+      assert result == rows()
 
       assert %{"status" => "not_compared", "reason" => "peer_late"} =
                meta["log_check"]["comparison"]

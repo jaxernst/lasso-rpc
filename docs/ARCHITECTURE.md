@@ -860,7 +860,10 @@ heights at once; the first two steps run together, and each later step waits for
   answered neither side, within the request's routing scope, so that with one side disproven a
   third header can still refute the other; an instance that does not return them all in time
   gives way to the next, which is asked for all of them again, though the headers it did return
-  can still refute a side, and a block one answer has no evidence of yet is fetched by hash.
+  can still refute a side, and a block one answer has no evidence of yet is fetched by hash;
+- with that fetch, a block an answer's rows name that the other side's own header names too.
+  A header backs an answer only by the block it names, so an answer that block's receipts
+  contradict is disproven, whoever's header names the block.
 
 Each answer keeps the tracked head snapshot of the instance that answered, recorded with its
 observation time when the attempt was sent, across failover and missing-block recovery. The proof
