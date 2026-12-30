@@ -1,4 +1,5 @@
 """Publication guards for immutable versions and verified platform identities."""
+import base64
 import json
 import os
 from pathlib import Path
@@ -27,9 +28,26 @@ class PromotionTest(unittest.TestCase):
         patch("sys.argv", ["release.py", "promote", "--tag", "v0.3.4", "--directory", str(self.directory)]).start()
         patch.object(release, "identity", return_value=self.meta).start()
         patch.object(release, "descriptor", return_value={"digest": self.digest}).start()
-        self.commands = patch.object(release, "command", return_value="").start()
-        self.api = patch.object(release, "api", return_value={"tag_name": "v0.3.4"}).start()
+        self.kept_digest = self.digest
+        self.commands = patch.object(release, "command", side_effect=self.fake_command).start()
+        self.latest = "v0.3.4"
+        self.attached = []
+        self.broken = []
+        self.api = patch.object(release, "api", side_effect=self.fake_api).start()
         self.probe = patch.object(release.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "manifest unknown")).start()
+
+    def fake_api(self, path):
+        if path.endswith("/releases/latest"):
+            return {"tag_name": self.latest}
+        return {"assets": [{"name": name, "state": "uploaded"} for name in self.attached] + [{"name": name, "state": "open"} for name in self.broken]}
+
+    def fake_command(self, *args):
+        if args[:3] == ("gh", "release", "download"):
+            return json.dumps(dict(self.saved, digest=self.kept_digest))
+        return ""
+
+    def uploads(self):
+        return [call.args for call in self.commands.call_args_list if call.args[:3] == ("gh", "release", "upload")]
 
     def test_refuses_replacing_an_existing_version_with_different_content(self):
         self.probe.return_value = subprocess.CompletedProcess([], 0, json.dumps({"digest": "sha256:" + "d" * 64}), "")
@@ -62,7 +80,7 @@ class PromotionTest(unittest.TestCase):
         self.commands.assert_not_called()
 
     def test_older_release_rerun_does_not_move_latest_backwards(self):
-        self.api.return_value = {"tag_name": "v0.3.5"}
+        self.latest = "v0.3.5"
         release.main()
         self.assertFalse(any(self.meta["image"] + ":latest" in call.args for call in self.commands.call_args_list))
         self.assertTrue(any(self.meta["image"] + ":v0.3.4" in call.args for call in self.commands.call_args_list))
@@ -71,7 +89,78 @@ class PromotionTest(unittest.TestCase):
         self.probe.return_value = subprocess.CompletedProcess([], 0, json.dumps({"digest": self.digest}), "")
         release.main()
         self.assertFalse(any(self.meta["image"] + ":v0.3.4" in call.args for call in self.commands.call_args_list))
-        self.assertTrue(any(call.args[:3] == ("gh", "release", "upload") for call in self.commands.call_args_list))
+        self.assertTrue(self.uploads())
+
+    def test_first_publication_attaches_every_file_without_replacing(self):
+        release.main()
+        [upload] = self.uploads()
+        self.assertNotIn("--clobber", upload)
+        self.assertEqual(
+            sorted(Path(arg).name for arg in upload[6:]),
+            ["compose.yml", "container-release.json", "container-verification.md", "verification-amd64.json", "verification-arm64.json"],
+        )
+
+    def test_retry_keeps_files_already_attached(self):
+        self.attached = ["compose.yml", "container-verification.md", "verification-amd64.json"]
+        release.main()
+        [upload] = self.uploads()
+        self.assertNotIn("--clobber", upload)
+        self.assertEqual(sorted(Path(arg).name for arg in upload[6:]), ["container-release.json", "verification-arm64.json"])
+
+    def test_an_unfinished_upload_is_not_kept(self):
+        self.attached = ["container-verification.md"]
+        self.broken = ["compose.yml"]
+        with self.assertRaisesRegex(ValueError, "compose.yml .* did not finish"):
+            release.main()
+        self.assertEqual(self.uploads(), [])
+
+    def test_kept_files_naming_another_digest_stop_the_retry(self):
+        self.attached = ["container-release.json", "container-verification.md"]
+        self.kept_digest = "sha256:" + "d" * 64
+        with self.assertRaisesRegex(ValueError, "names sha256:d+, not the published"):
+            release.main()
+        self.assertEqual(self.uploads(), [])
+
+    def test_retry_with_every_file_attached_uploads_nothing(self):
+        self.attached = ["compose.yml", "container-release.json", "container-verification.md", "verification-amd64.json", "verification-arm64.json"]
+        release.main()
+        self.assertEqual(self.uploads(), [])
+
+
+class SourceCiTest(unittest.TestCase):
+    def setUp(self):
+        self.sha = "b" * 40
+        self.addCleanup(patch.stopall)
+        patch.dict(os.environ, {"GITHUB_REPOSITORY": "jaxernst/lasso-rpc"}).start()
+        self.branch = "main"
+        self.event = "push"
+        patch.object(release, "api", side_effect=self.answer).start()
+
+    def answer(self, path):
+        if "/releases/tags/" in path:
+            return {"draft": False, "prerelease": False}
+        if "/commits/" in path:
+            return {"sha": self.sha}
+        if "/contents/mix.exs" in path:
+            return {"content": base64.b64encode(b'version: "0.15.1",').decode()}
+        run = {"head_sha": self.sha, "event": self.event, "head_branch": self.branch, "conclusion": "success"}
+        return {"workflow_runs": [run]}
+
+    def test_main_and_the_matching_release_branch_are_accepted(self):
+        for branch in ["main", "release/v0.15.x"]:
+            self.branch = branch
+            self.assertEqual(release.identity("v0.15.1")["revision"], self.sha)
+
+    def test_another_release_branch_or_a_feature_branch_is_refused(self):
+        for branch in ["release/v0.14.x", "release/anything", "feature/wide-logs", "v0.15.1"]:
+            self.branch = branch
+            with self.assertRaisesRegex(ValueError, "push to main or release/v0.15.x"):
+                release.identity("v0.15.1")
+
+    def test_a_pull_request_run_on_the_release_branch_is_refused(self):
+        self.branch, self.event = "release/v0.15.x", "pull_request"
+        with self.assertRaisesRegex(ValueError, "push to main or release/v0.15.x"):
+            release.identity("v0.15.1")
 
 
 if __name__ == "__main__":

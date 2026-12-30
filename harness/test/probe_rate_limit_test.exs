@@ -36,7 +36,13 @@ defmodule Lasso.Harness.ProbeRateLimitTest do
       tenant =
         Tenant.open!(fleets,
           chain: %{"monitoring" => %{"probe_interval_ms" => 1_000}},
-          providers: Map.new(fleets, &{&1.name, %{"background_observations" => true}})
+          # A probe sent before a test scripts its hold is followed by another within the
+          # hold's wait.
+          providers:
+            Map.new(fleets, fn fleet ->
+              {fleet.name,
+               %{"background_observations" => true, "chain_identity_interval_ms" => 1_000}}
+            end)
         )
 
       try do

@@ -241,13 +241,19 @@ defmodule Lasso.Observability.Prometheus do
 
       line ->
         name = line |> String.split(["{", " "], parts: 2) |> hd()
-        base = String.replace(name, ~r/_(bucket|sum|count)$/, "")
-        if MapSet.member?(names, name), do: name, else: base
+        if MapSet.member?(names, name), do: name, else: base(name)
     end)
     |> Enum.sort_by(fn {name, _} -> name end)
     |> Enum.flat_map(fn {_name, family} ->
       {headers, samples} = Enum.split_with(family, &String.starts_with?(&1, "#"))
       Enum.sort(Enum.uniq(headers)) ++ samples
+    end)
+  end
+
+  defp base(name) do
+    Enum.find_value(["_bucket", "_sum", "_count"], name, fn suffix ->
+      if String.ends_with?(name, suffix),
+        do: binary_part(name, 0, byte_size(name) - byte_size(suffix))
     end)
   end
 

@@ -1,0 +1,456 @@
+defmodule LassoCore.LogEvidenceTest do
+  @moduledoc """
+  Coverage and verdict vectors for `LassoCore.LogEvidence`, judged against a real Arbitrum
+  block verified through `Lasso.RPC.LogProof`.
+  """
+  use ExUnit.Case, async: true
+
+  alias Lasso.RPC.LogProof, as: Shell
+  alias LassoCore.LogEvidence
+
+  @path Path.expand("log_proof/arbitrum_535543687.json.gz", __DIR__)
+  @other_path Path.expand("log_proof/arbitrum_535535424.json.gz", __DIR__)
+  @external_resource @path
+  @external_resource @other_path
+
+  @wanted "0xe844701934d9c6085b292e428f41b911cc0b3872"
+  @fork "0x" <> String.duplicate("03", 32)
+  @some_hash "0x" <> String.duplicate("02", 32)
+
+  setup_all do
+    fixture = load(@path)
+    {:verified, block} = Shell.verify_block(fixture["header"], fixture["receipts"])
+    {:verified, header} = Shell.verify_header(fixture["header"])
+    other = load(@other_path)
+    {:verified, other_block} = Shell.verify_block(other["header"], other["receipts"])
+    {:verified, other_header} = Shell.verify_header(other["header"])
+    logs = Enum.filter(fixture["logs"], &(String.downcase(&1["address"]) == @wanted))
+    number = block.number
+
+    %{
+      block: block,
+      header: header,
+      other_block: other_block,
+      other_header: other_header,
+      logs: logs,
+      number: number,
+      filter: %{"address" => @wanted, "fromBlock" => hex(number), "toBlock" => hex(number)}
+    }
+  end
+
+  describe "coverage/1" do
+    test "names a block hash, a single block and a two-block range", %{block: block} do
+      hash = "0x" <> Base.encode16(block.hash, case: :lower)
+      hash_bytes = block.hash
+
+      assert {:covered, [{:hash, ^hash_bytes}], _} =
+               LogEvidence.coverage([%{"blockHash" => hash}])
+
+      assert {:covered, [{:number, 500}], _} =
+               LogEvidence.coverage([%{"fromBlock" => "0x1f4", "toBlock" => "0x1f4"}])
+
+      assert {:covered, [{:number, 499}, {:number, 500}], _} =
+               LogEvidence.coverage([%{"fromBlock" => "0x1f3", "toBlock" => "0x1f4"}])
+
+      assert {:covered, [{:number, 500}], _} =
+               LogEvidence.coverage([%{"fromBlock" => "0x01f4", "toBlock" => "0x1F4"}])
+    end
+
+    for {label, filter, reason} <- [
+          {"wide range", %{"fromBlock" => "0x1f0", "toBlock" => "0x1f4"}, :span_too_wide},
+          {"moving bound", %{"fromBlock" => "0x1f4", "toBlock" => "latest"}, :moving_bound},
+          {"filter without bounds", %{}, :moving_bound},
+          {"reversed range", %{"fromBlock" => "0x1f5", "toBlock" => "0x1f4"}, :invalid_range},
+          {"case-folded key", %{"blockhash" => @some_hash}, :unsupported_filter},
+          {"empty topic alternative",
+           %{"fromBlock" => "0x1f4", "toBlock" => "0x1f4", "topics" => [[]]}, :ambiguous_filter},
+          {"hash with a bound", %{"blockHash" => @some_hash, "fromBlock" => "0x1"},
+           :ambiguous_filter}
+        ] do
+      test "leaves a #{label} unverified" do
+        assert {:uncovered, unquote(reason)} =
+                 LogEvidence.coverage([unquote(Macro.escape(filter))])
+      end
+    end
+
+    test "leaves params that are not one filter unverified" do
+      assert {:uncovered, :unsupported_filter} = LogEvidence.coverage([])
+      assert {:uncovered, :unsupported_filter} = LogEvidence.coverage(["0x1"])
+    end
+  end
+
+  describe "judge/4" do
+    test "matches an honest answer and contradicts an omitted log", ctx do
+      selector = {:number, ctx.number}
+      evidence = %{selector => {:verified, ctx.block}}
+
+      assert :matched = LogEvidence.judge([selector], evidence, ctx.filter, ctx.logs)
+
+      assert {:contradicted, :missing} =
+               LogEvidence.judge([selector], evidence, ctx.filter, Enum.drop(ctx.logs, 1))
+
+      assert {:contradicted, :missing} = LogEvidence.judge([selector], evidence, ctx.filter, [])
+    end
+
+    test "a requested block hash binds an empty answer at any height", ctx do
+      selector = {:hash, ctx.block.hash}
+      filter = %{"address" => @wanted, "blockHash" => "0x" <> Base.encode16(ctx.block.hash)}
+      evidence = %{selector => {:verified, ctx.block}}
+
+      assert {:contradicted, :missing} =
+               LogEvidence.judge([selector], evidence, filter, [])
+    end
+
+    test "evidence for another block is never used", ctx do
+      number = {:number, ctx.number}
+      hash = {:hash, ctx.block.hash}
+
+      for {selector, evidence} <- [
+            {number, {:verified, ctx.other_block}},
+            {number, {:ruled_out, ctx.other_header}},
+            {hash, {:verified, ctx.other_block}}
+          ] do
+        assert {:unverified, :evidence_mismatch} =
+                 LogEvidence.judge([selector], %{selector => evidence}, ctx.filter, [])
+      end
+    end
+
+    test "rows from another block at a requested height are a possible fork", ctx do
+      selector = {:number, ctx.number}
+      forked = Enum.map(ctx.logs, &Map.put(&1, "blockHash", @fork))
+      evidence = %{selector => {:verified, ctx.block}}
+
+      assert {:unverified, :different_block} =
+               LogEvidence.judge([selector], evidence, ctx.filter, forked)
+    end
+
+    test "a row outside the requested blocks contradicts", ctx do
+      selector = {:number, ctx.number}
+      stray = Map.put(hd(ctx.logs), "blockNumber", hex(ctx.number + 1))
+      evidence = %{selector => {:verified, ctx.block}}
+
+      assert {:contradicted, :extra} =
+               LogEvidence.judge([selector], evidence, ctx.filter, ctx.logs ++ [stray])
+    end
+
+    test "a header whose bloom rules the filter out settles only an empty answer", ctx do
+      selector = {:number, ctx.number}
+      evidence = %{selector => {:ruled_out, ctx.header}}
+
+      assert :matched = LogEvidence.judge([selector], evidence, ctx.filter, [])
+
+      assert {:unverified, :bloom_only} =
+               LogEvidence.judge([selector], evidence, ctx.filter, ctx.logs)
+    end
+
+    test "rows past the block's receipts are unverified, an extra row within them convicts",
+         ctx do
+      selector = {:number, ctx.number}
+      evidence = %{selector => {:verified, ctx.block}}
+      last = List.last(ctx.logs)
+      within = Map.put(last, "logIndex", hex(10_000))
+      past = Map.put(within, "transactionIndex", hex(ctx.block.receipts))
+      data = "0x" <> String.duplicate("ff", 32)
+      altered = List.update_at(ctx.logs, 0, &Map.put(&1, "data", data))
+      judge = &LogEvidence.judge([selector], evidence, ctx.filter, &1)
+
+      assert {:unverified, :beyond_receipts} = judge.(ctx.logs ++ [past])
+      assert {:contradicted, :extra} = judge.(ctx.logs ++ [within])
+      assert {:contradicted, :altered} = judge.(altered ++ [past])
+    end
+
+    test "missing or failed evidence leaves the answer unverified", ctx do
+      first = {:number, ctx.number}
+      second = {:number, ctx.number + 1}
+      filter = %{ctx.filter | "toBlock" => hex(ctx.number + 1)}
+      verified = {:verified, ctx.block}
+
+      assert {:unverified, :evidence_late} =
+               LogEvidence.judge([first, second], %{first => verified}, filter, ctx.logs)
+
+      failed = %{first => verified, second => {:unverified, :evidence_error}}
+
+      assert {:unverified, :evidence_error} =
+               LogEvidence.judge([first, second], failed, filter, ctx.logs)
+    end
+
+    test "an unreadable row never hides that the rows name another block", ctx do
+      selector = {:number, ctx.number}
+      evidence = %{selector => {:verified, ctx.block}}
+      [first | rest] = ctx.logs
+      odd = Map.put(first, "data", "0xz")
+      judge = &LogEvidence.judge([selector], evidence, ctx.filter, &1)
+
+      assert {:unverified, :malformed_answer} = judge.([odd | rest])
+
+      fork = Enum.map([odd | rest], &Map.put(&1, "blockHash", @fork))
+      assert {:unverified, :different_block} = judge.(fork)
+    end
+
+    test "receipts that name no transaction leave the rows' names unjudged", ctx do
+      %{number: number, filter: filter, logs: logs} = ctx
+      fixture = load(@path)
+      receipts = Enum.map(fixture["receipts"], &Map.delete(&1, "transactionHash"))
+      {:verified, block} = Shell.verify_block(fixture["header"], receipts)
+      evidence = %{{:number, number} => {:verified, block}}
+
+      assert :matched = LogEvidence.judge([{:number, number}], evidence, filter, logs)
+    end
+
+    test "rows naming another transaction are neither proven nor convicted", ctx do
+      %{block: block, logs: logs, number: number, filter: filter} = ctx
+      evidence = %{{:number, number} => {:verified, block}}
+      renamed = List.update_at(logs, -1, &Map.put(&1, "transactionHash", @some_hash))
+
+      assert {:unverified, :transaction_hash_mismatch} =
+               LogEvidence.judge([{:number, number}], evidence, filter, renamed)
+    end
+
+    test "a row that repeated a key is judged on its values, and its marker changes no verdict",
+         ctx do
+      %{block: block, logs: logs, number: number, filter: filter} = ctx
+      selector = {:number, number}
+      evidence = %{selector => {:verified, block}}
+      marked = fn rows -> List.update_at(rows, -1, &Map.put(&1, :repeated, true)) end
+      altered = List.update_at(logs, -1, &Map.put(&1, "data", "0x" <> String.duplicate("ff", 32)))
+      past = %{"transactionIndex" => hex(10_000), "logIndex" => hex(10_000)}
+      cases = [logs, altered, Enum.drop(logs, 1), logs ++ [Map.merge(List.last(logs), past)]]
+
+      for rows <- cases do
+        unmarked = LogEvidence.judge([selector], evidence, filter, rows)
+        repeated = LogEvidence.judge([selector], evidence, filter, marked.(rows))
+        expected = if unmarked == :matched, do: {:unverified, :malformed_answer}, else: unmarked
+        assert repeated == expected
+      end
+
+      assert {:contradicted, :altered} =
+               LogEvidence.judge([selector], evidence, filter, marked.(altered))
+    end
+  end
+
+  describe "to_confirm/5" do
+    test "names a block whose evidence rows naming another block dispute", ctx do
+      selector = {:number, ctx.number}
+      forked = Enum.map(ctx.logs, &Map.put(&1, "blockHash", @fork))
+      evidence = %{selector => {:verified, ctx.block}}
+      hash = ctx.block.hash
+      verdict = {:unverified, :different_block}
+      confirm = &LogEvidence.to_confirm(verdict, [selector], &1, ctx.filter, &2)
+
+      assert [{^selector, ^hash}] = confirm.(evidence, forked)
+      assert [] = confirm.(evidence, ctx.logs)
+      assert [] = confirm.(%{}, forked)
+
+      by_hash = {:hash, hash}
+      by_hash_evidence = %{by_hash => {:verified, ctx.block}}
+
+      assert [] =
+               LogEvidence.to_confirm(verdict, [by_hash], by_hash_evidence, ctx.filter, forked)
+    end
+
+    test "names a numbered block the answer left empty where the evidence selects a log", ctx do
+      selector = {:number, ctx.number}
+      evidence = %{selector => {:verified, ctx.block}}
+      hash = ctx.block.hash
+      absent = %{ctx.filter | "address" => "0x" <> String.duplicate("cc", 20)}
+      verdict = {:contradicted, :missing}
+      confirm = &LogEvidence.to_confirm(verdict, [selector], &1, &2, &3)
+
+      assert [{^selector, ^hash}] = confirm.(evidence, ctx.filter, [])
+      assert [] = confirm.(evidence, ctx.filter, Enum.drop(ctx.logs, 1))
+      assert [] = confirm.(evidence, absent, [])
+      assert [] = confirm.(%{selector => {:ruled_out, ctx.header}}, ctx.filter, [])
+
+      for other <- [:matched, {:contradicted, :altered}, {:unverified, :evidence_late}] do
+        assert [] = LogEvidence.to_confirm(other, [selector], evidence, ctx.filter, [])
+      end
+
+      by_hash = {:hash, hash}
+      by_hash_evidence = %{by_hash => {:verified, ctx.block}}
+
+      assert [] =
+               LogEvidence.to_confirm(verdict, [by_hash], by_hash_evidence, ctx.filter, [])
+    end
+  end
+
+  test "confirmed/2 refuses only when every fresh header names the evidence's hash" do
+    missing = {:contradicted, :missing}
+    fork = {:unverified, :different_block}
+
+    assert ^missing = LogEvidence.confirmed(missing, [:same, :same])
+    assert {:contradicted, :different_block} = LogEvidence.confirmed(fork, [:same])
+
+    for verdict <- [missing, fork] do
+      assert {:unverified, :sources_disagree} = LogEvidence.confirmed(verdict, [:same, :other])
+      assert {:unverified, :sources_disagree} = LogEvidence.confirmed(verdict, [:none, :other])
+      assert {:unverified, :unconfirmed} = LogEvidence.confirmed(verdict, [:same, :none])
+    end
+  end
+
+  test "unnamed/3 lists each numbered block the answer has no row in, with its evidence's hash",
+       ctx do
+    selector = {:number, ctx.number}
+    next = {:number, ctx.number + 1}
+    hash = ctx.block.hash
+    evidence = %{selector => {:verified, ctx.block}}
+
+    assert [{^selector, ^hash}, {^next, nil}] =
+             LogEvidence.unnamed([selector, next], evidence, [])
+
+    assert [{^next, nil}] = LogEvidence.unnamed([selector, next], evidence, ctx.logs)
+    assert [] = LogEvidence.unnamed([{:hash, hash}], %{}, [])
+  end
+
+  test "named/2 needs every own header to name the evidence's block" do
+    fork = {:unverified, :different_block}
+
+    assert LogEvidence.named(:matched, []) == :same
+    assert LogEvidence.named({:contradicted, :missing}, [:same, :same]) == :same
+    assert LogEvidence.named(fork, []) == :other
+    assert LogEvidence.named(:matched, [:same, :other]) == :other
+    assert LogEvidence.named(fork, [:none]) == :none
+    assert LogEvidence.named(:matched, [:other, :none]) == :none
+  end
+
+  test "names_side?/2 needs every own header to name the evidence's hash at its block", ctx do
+    selector = {:number, ctx.number}
+    next = {:number, ctx.number + 1}
+    hash = ctx.block.hash
+    evidence = %{selector => {:verified, ctx.block}, next => {:ruled_out, %{hash: <<2::256>>}}}
+
+    assert LogEvidence.names_side?([], evidence)
+    assert LogEvidence.names_side?([{selector, hash}, {next, <<2::256>>}], evidence)
+    refute LogEvidence.names_side?([{selector, <<1::256>>}], evidence)
+    refute LogEvidence.names_side?([{selector, hash}, {next, <<1::256>>}], evidence)
+    refute LogEvidence.names_side?([{selector, hash}], %{selector => {:unverified, :late}})
+    refute LogEvidence.names_side?([{selector, nil}], %{selector => {:unverified, :late}})
+  end
+
+  test "held/2 refuses only a known disagreement, and only under :error" do
+    held = fn reason -> %{verdict: {:unverified, reason}, basis: :independent, blocks: []} end
+    disputed = held.(:sources_disagree)
+
+    assert LogEvidence.held(disputed, :error) == :error
+    assert LogEvidence.held(disputed, :serve_marked) == :serve_marked
+
+    for reason <- [
+          :unconfirmed,
+          :evidence_late,
+          :evidence_unavailable,
+          :unreadable_answer,
+          :beyond_receipts,
+          :transaction_hash_mismatch,
+          :malformed_answer
+        ],
+        on_dispute <- [:error, :serve_marked] do
+      assert LogEvidence.held(held.(reason), on_dispute) == :serve_marked
+    end
+
+    assert LogEvidence.on_dispute() in [:error, :serve_marked]
+  end
+
+  describe "source_order/3" do
+    @now 1_000_000_000
+
+    for {label, routes, expected} <- [
+          {"other routes in the given order, the answering one last",
+           [{"b", nil}, {"c", nil}, {"a", nil}], ~w(b c a)},
+          {"the answering route first in the list still last", [{"a", nil}, {"b", nil}], ~w(b a)},
+          {"a route that failed after the answering one", [{"b", @now}, {"c", nil}, {"a", nil}],
+           ~w(c a b)},
+          {"failed routes last in the given order, the answering one among them",
+           [{"a", @now}, {"c", @now - 1}, {"b", nil}], ~w(b a c)},
+          {"a failure five minutes old as failed", [{"b", @now - 300_000_000}, {"a", nil}],
+           ~w(a b)},
+          {"a failure older than five minutes as forgotten",
+           [{"b", @now - 300_000_001}, {"a", nil}], ~w(b a)}
+        ] do
+      test "puts #{label}" do
+        assert LogEvidence.source_order(unquote(Macro.escape(routes)), "a", @now) ==
+                 unquote(expected)
+      end
+    end
+  end
+
+  describe "failed?/2" do
+    for {label, evidence, in_time, expected} <- [
+          {"a whole block in time is no failure", {:verified, %{}}, true, false},
+          {"a header in time is no failure", {:header, %{}}, true, false},
+          {"a bloom's header in time is no failure", {:ruled_out, %{}}, true, false},
+          {"a whole block after the wait is a failure", {:verified, %{}}, false, true},
+          {"reads past the route's time are a failure", {:unverified, :evidence_late}, false,
+           true},
+          {"an error answer is a failure", {:unverified, :evidence_error}, true, true},
+          {"an unreadable answer is a failure", {:unverified, :unreadable_evidence}, true, true},
+          {"a header of another block is a failure", {:unverified, :evidence_mismatch}, true,
+           true},
+          {"a header that does not hash to itself is a failure",
+           {:unverified, :header_hash_mismatch}, true, true},
+          {"receipts that do not rebuild the root are a failure",
+           {:unverified, :receipts_root_mismatch}, true, true},
+          {"a block not there yet says nothing", {:unverified, :evidence_unavailable}, true, nil},
+          {"a local refusal says nothing", {:unverified, :evidence_busy}, false, nil},
+          {"a crashed read says nothing", {:unverified, :evidence_failed}, false, nil},
+          {"a format Lasso cannot read says nothing", {:unverified, :unknown_receipt_type}, true,
+           nil}
+        ] do
+      test "finds #{label}" do
+        assert LogEvidence.failed?(unquote(Macro.escape(evidence)), unquote(in_time)) ==
+                 unquote(expected)
+      end
+    end
+  end
+
+  test "settled?/2 waits for every requested block", ctx do
+    first = {:number, ctx.number}
+    second = {:number, ctx.number + 1}
+    verified = {:verified, ctx.block}
+
+    refute LogEvidence.settled?([first, second], %{first => verified})
+
+    assert LogEvidence.settled?([first, second], %{
+             first => verified,
+             second => {:unverified, :evidence_error}
+           })
+  end
+
+  test "finding/5 names whose evidence a verdict rests on and the blocks it checked", ctx do
+    first = {:number, ctx.number}
+    second = {:number, ctx.number + 1}
+    evidence = %{first => {:verified, ctx.block}, second => {:unverified, :evidence_late}}
+    sources = %{first => :b, second => :c}
+
+    assert LogEvidence.finding(:matched, [first, second], evidence, sources, :a) ==
+             %{verdict: :matched, basis: :independent, blocks: [ctx.block.hash]}
+
+    assert %{basis: :same_source} =
+             LogEvidence.finding(:matched, [first, second], evidence, sources, :c)
+
+    ruled_out = %{first => {:ruled_out, ctx.header}}
+
+    assert %{basis: :none, blocks: [hash]} =
+             LogEvidence.finding(:matched, [first], ruled_out, %{}, :a)
+
+    assert hash == ctx.header.hash
+  end
+
+  test "facts/1 reports a match as verified only with whose headers it rests on" do
+    hash = <<1::256>>
+
+    for basis <- [:independent, :same_source] do
+      assert LogEvidence.facts(%{verdict: :matched, basis: basis, blocks: [hash]}) ==
+               %{completeness: :verified, log_contents: :verified, basis: basis, blocks: [hash]}
+    end
+
+    assert %{completeness: :unverified, log_contents: :unverified, basis: :none} =
+             LogEvidence.facts(%{verdict: :matched, basis: :none, blocks: []})
+
+    for verdict <- [{:unverified, :evidence_late}, {:contradicted, :missing}] do
+      assert %{completeness: :unverified, log_contents: :unverified, basis: :independent} =
+               LogEvidence.facts(%{verdict: verdict, basis: :independent, blocks: [hash]})
+    end
+  end
+
+  defp load(path), do: path |> File.read!() |> :zlib.gunzip() |> Jason.decode!()
+  defp hex(n), do: "0x" <> String.downcase(Integer.to_string(n, 16))
+end

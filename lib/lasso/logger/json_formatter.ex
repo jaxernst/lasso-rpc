@@ -19,6 +19,10 @@ defmodule Lasso.Logger.JSONFormatter do
     :transport,
     :status,
     :error_category,
+    :error_class,
+    :detail,
+    :body_bytes,
+    :content_type,
     :duration_ms,
     :profile_id,
     :profile_slug

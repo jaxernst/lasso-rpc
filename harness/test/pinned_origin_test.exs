@@ -387,8 +387,7 @@ defmodule Lasso.Harness.PinnedOriginTest do
 
     [refused, allowed] = fleets = Enum.map(["poll-refused", "poll-allowed"], &start_fleet/1)
 
-    # Lasso's pool does not trust the test CA and the certificate names another host, so every
-    # handshake fails.
+    # The certificate names another host, so every handshake fails.
     tls = %{
       name: "poll-tls-#{Unique.integer()}",
       url: "https://tls-other.invalid:#{start_tls_upstream("tls.invalid", tmp_dir)}"
@@ -507,7 +506,6 @@ defmodule Lasso.Harness.PinnedOriginTest do
   test "TLS names and verifies the hostname", %{tmp_dir: tmp_dir} do
     port = start_tls_upstream("pinned.invalid", tmp_dir)
 
-    # Upstream pools take the trusted roots at start, so this one trusts the test CA.
     finch = :"pinned_tls_#{Unique.integer()}"
 
     start_supervised!(
@@ -629,7 +627,7 @@ defmodule Lasso.Harness.PinnedOriginTest do
     :ranch.get_port(ref)
   end
 
-  # Serves a certificate for `name` from a CA the test adds to the system trust store.
+  # Serves a certificate for `name` from a CA the test loads as the system trust store.
   defp start_tls_upstream(name, tmp_dir) do
     ref = {Upstream, make_ref()}
     observer = self()

@@ -8,6 +8,7 @@ defmodule Lasso.Config.ConfigValidator do
 
   require Logger
   alias Lasso.Config.{ChainConfig, ObservationConfig}
+  alias Lasso.Core.Support.ConfiguredValues
   alias Lasso.Providers.ProviderHeaders
   alias Lasso.RPC.Transport.HTTP.Client.Finch, as: BoundedHTTP
 
@@ -61,8 +62,13 @@ defmodule Lasso.Config.ConfigValidator do
   @spec test_provider_connectivity(ChainConfig.Provider.t()) :: :ok | {:error, term()}
   def test_provider_connectivity(provider) do
     case make_test_request(provider.url) do
-      {:ok, _response} -> :ok
-      {:error, reason} -> {:error, {:connectivity_failed, provider.id, reason}}
+      {:ok, _response} ->
+        :ok
+
+      {:error, reason} ->
+        {:error,
+         {:connectivity_failed, provider.id,
+          ConfiguredValues.mask(reason, ConfiguredValues.of(provider))}}
     end
   end
 

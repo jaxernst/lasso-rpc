@@ -8,36 +8,47 @@ defmodule LassoCore.Breaker do
 
   @type phase :: :closed | :open | :half_open
   @type mode :: :shared | :dedicated
-  @type admission :: :half_open | :closed | :unleased
+  @type origin :: :client | :system
 
   @doc """
-  Whether a retriable failure counts against a breaker, given how its attempt was admitted:
-  under the half-open lease, while closed, or reported with no lease, as a WebSocket
-  connection reports its own connects and drops. A breaker shared across profiles counts only
-  provider-wide failures: a server or network error always, an authentication refusal never,
-  and anything else as the error marks itself. A timeout counts only for a half-open attempt.
-  Elsewhere it shows only that the provider was slower than one attempt's share of one
-  request's budget; but the lease admits one attempt at a time, so a neutral half-open timeout
-  would let callers wait on the same hanging provider one after another.
+  Whether a retriable failure counts against a breaker. A breaker shared across profiles counts
+  only provider-wide failures: a server or network error always, an authentication refusal or a
+  timeout never, and anything else as the error marks itself. A timeout shows only that the
+  provider was slower than one attempt's share of one request's budget, and budgets differ by
+  caller, so it stays neutral in every phase. A half-open trial that times out leaves the
+  breaker half-open for the next success from any caller to close; counting it would let
+  callers whose budget is too short for a working provider win trial after trial and keep it
+  out of service. The cost is that while a hung provider is half-open, callers take its trial
+  one after another and each waits out its attempt, until its own failures open the circuit:
+  two probe timeouts in a row.
   """
-  @spec counts?(mode(), admission(), atom(), boolean()) :: boolean()
-  def counts?(:shared, :half_open, :timeout, _marked), do: true
-  def counts?(:shared, _admission, :server_error, _marked), do: true
-  def counts?(:shared, _admission, :network_error, _marked), do: true
-  def counts?(:shared, _admission, :timeout, _marked), do: false
-  def counts?(:shared, _admission, :auth_error, _marked), do: false
-  def counts?(_mode, _admission, _category, marked), do: marked
+  @spec counts?(mode(), atom(), boolean()) :: boolean()
+  def counts?(:shared, :server_error, _marked), do: true
+  def counts?(:shared, :network_error, _marked), do: true
+  def counts?(:shared, :timeout, _marked), do: false
+  def counts?(:shared, :auth_error, _marked), do: false
+  def counts?(_mode, _category, marked), do: marked
 
   @doc """
-  What a success does: a closed breaker forgets its failures, and an open or half-open one
-  closes. One success is enough because the half-open lease admits one attempt at a time for
+  What a success does, given whether a client request has failed since the last success: a
+  closed breaker forgets its failures, and an open or half-open one closes.
+  A system request's success, such as a head poll's, leaves a closed breaker's failures in place
+  while a client failure is that recent, since answering a poll says little about serving reads.
+  Every success clears the flag, so a second poll with no failed read between clears what earlier
+  reads left. One success closes because the half-open lease admits one attempt at a time for
   every profile sharing the breaker: requiring a second success in a row lets any caller whose
   attempt cannot fit the provider's latency reset the count, so a recovered but slow provider
-  could stay out of service for as long as short-budget callers keep arriving.
+  could stay out of service while short-budget callers keep arriving.
   """
-  @spec success(phase()) :: :clear_failures | :close
-  def success(:closed), do: :clear_failures
-  def success(_phase), do: :close
+  @spec success(phase(), origin(), boolean()) :: :clear_failures | :keep_failures | :close
+  def success(:closed, :system, true), do: :keep_failures
+  def success(:closed, _origin, _client_failed?), do: :clear_failures
+  def success(_phase, _origin, _client_failed?), do: :close
+
+  @doc "Whether a client request has failed since the last success, after a counted failure."
+  @spec client_failed?(origin(), boolean()) :: boolean()
+  def client_failed?(:client, _client_failed?), do: true
+  def client_failed?(:system, client_failed?), do: client_failed?
 
   @doc "How many counted failures open a closed breaker: the category's own count, or the default."
   @spec failure_threshold(%{optional(atom()) => pos_integer()}, atom(), pos_integer()) ::

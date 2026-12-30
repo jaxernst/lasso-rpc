@@ -120,7 +120,7 @@ chains:
         url: "https://base-sepolia-public.nodies.app"
         capabilities:
           limits:
-            max_block_range: 500
+            max_block_range: 49
 
   arbitrum_sepolia:
     chain_id: 421614

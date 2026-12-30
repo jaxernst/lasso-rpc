@@ -77,9 +77,21 @@ upstream on a chain is asked for its head in the same tick. An upstream fed by a
 live `newHeads` subscription answers with its latest head and needs no poll; any
 other is polled over HTTP. A route is compared with the other upstreams its
 profile observes in that round, and an upstream's HTTP and WebSocket routes
-share its verdict. The round's mark is their highest height; with three or more
-upstreams, a height more than the agreement band above their lower median is an
-outlier and cannot be the mark. A route's lag is the mark less its own height.
+share its verdict. A route is judged by its own fresh head observation, or,
+when it has none, by its upstream's fresh observation from the other transport.
+So a WebSocket route without a `newHeads` subscription, or one whose feed has
+gone quiet and whose last head has expired, takes the lag its HTTP polls
+measured. A WebSocket stuck at an old block while the same upstream's HTTP
+polls keep up stays in use: once its feed goes
+`new_heads_staleness_threshold_ms` (35 s by default) without a head, the
+upstream's rounds use its HTTP polls. Until then, and for a feed that keeps
+sending heads at an old height, rounds measure the upstream by its WebSocket
+head and defer both of its routes. Stale evidence is never borrowed: when the
+other transport's polls fail, its evidence expires and the route reads unknown
+again. The round's mark
+is the highest height among its answers; with three or more upstreams, a height
+more than the agreement band above their lower median is an outlier and cannot
+be the mark. A route's lag is the mark less its own height.
 Answers land at different moments, since an HTTP poll may take up to its 3 s
 deadline, so a route that answered before the mark is also credited with the
 whole blocks its block time fits between the two answers. The credit
@@ -91,6 +103,17 @@ from 1 to 20, the same span of time on a 250 ms chain and a 12 s chain. A route
 whose lag exceeds the band is deferred behind the others in its health tier
 until a later round measures it within the band. Client head reads and
 `newHeads` events between rounds never change a route's moving-head verdict.
+Lasso judges how far behind an upstream is from its block number only. It
+does not check that the upstream's state reads, such as `eth_call` at
+`latest`, come from a block as new as the one it reports, so an upstream whose
+block number keeps up while its state is older stays in use.
+
+When a provider is behind, `eth_getLogs` over recent blocks can come back
+with some logs missing and without an error. Lasso doesn't detect an answer
+that has some of a range's logs but not all; only an empty answer gets one more
+try, as in [Missing-block failover](#missing-block-failover). If you need every
+log, read blocks well behind the head, or read a recent range again once it's
+older.
 
 Head comparison takes the chain's block time from the profile's
 `block_time_ms` when it sets one, even when that value is wrong for the chain.
@@ -127,10 +150,10 @@ ever read. Until a round that started after the change has heights from at
 least two of the profile's observing upstreams, the profile has no lag verdict,
 and its moving-head reads keep strategy order as they do with no stored lag. A
 route that errors or skips a round keeps its last measured lag until that
-measurement is older than the freshness window of the route's own head
-observations. When an upstream switches between `newHeads` and HTTP polling, or
-its `newHeads` head moves backward, a round starts at once, so the change is
-measured without waiting for the next tick.
+measurement is older than the freshness window of the head observation the
+route is judged by. When an upstream switches between `newHeads` and HTTP
+polling, or its `newHeads` head moves backward, a round starts at once, so the
+change is measured without waiting for the next tick.
 
 A profile with background observations off gets no round lag, so its
 moving-head reads keep strategy order even when another profile observes the
@@ -144,8 +167,14 @@ answer plus its lag), gets no such credit, so a measured laggard is deferred for
 every block above its observation until it reports a head within the band of
 that height. A
 fresh route that reports the qualified reference height on a different block
-hash is deferred the same way. Deferral never excludes a route, so when every
-current route fails or lacks the method, a lagging route still serves.
+hash is deferred the same way. At a fixed block, a route whose own observation
+of any age already reached the block borrows nothing from its other transport
+and keeps its unknown verdict, since a block it reported does not disappear. Nor
+does a route borrow an observation below its own last height, however old: the
+lower one most likely comes from a different backend and says nothing about the
+blocks this route can serve.
+Deferral never excludes a route, so when every current route fails or lacks the
+method, a lagging route still serves.
 
 What a request needs comes from its own parameters:
 
@@ -200,14 +229,20 @@ history. A recognized pruned-history refusal (such as geth's `missing trie node`
 to a replay-safe state, proof, trace or log read selected by block hash, or whose
 lowest fixed block is below the qualified head, does not spend the read's dispatch
 budget, so the read can reach an archive behind several full nodes; the deadline,
-the cursor's 10-channel limit and the admission cap still bound it. Without a
-qualified head, a height-based read keeps its ordinary send cap; a block-hash read
-still qualifies. For `eth_getLogs`, only a recognized execution-client
+the cursor's 10-channel limit and the admission cap still bound it. An exact
+refusal, an old-block-window refusal or one of the client texts below, qualifies
+when the read's lowest block is a fixed number (a block number, or a range starting
+at one), even without a qualified head, since a wrong one costs one send and never
+a wrong answer; only a block above a qualified head is excluded. Broad wording such as `missing trie node` keeps the reference
+check, because a syncing node can say it about a recent block; without a qualified
+head such a height-based read keeps its ordinary send cap. A moving tag, `safe` and
+`finalized` included, never qualifies. For `eth_getLogs`, only a recognized execution-client
 pruned-history error or an exact old-block-window refusal earns an extra send. The
 client errors are code `4444` with geth's or reth's
 `pruned history unavailable` text, or `-32000` with Erigon's
 `old data not available due to pruning` text, matched with case against the whole
-message. The read then skips that provider's other transports, so each provider
+message; a text that names the requested and earliest blocks counts only when the
+requested one is lower. The read then skips that provider's other transports, so each provider
 that refuses for history is asked at most once. An HTTP timeout leaves the
 provider's WebSocket channel eligible if the read still has send budget.
 Block and receipt reads keep spending the budget. Span

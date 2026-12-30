@@ -1,0 +1,536 @@
+defmodule LassoCore.LogEvidence do
+  @moduledoc """
+  Which `eth_getLogs` answers are checked against block evidence, and the verdict on one.
+
+  A request is covered when its filter names one block by hash, or a numeric range of at most
+  two blocks, and `LassoCore.LogProof` can read its criteria. Every other request is
+  served as before with an unverified reason.
+
+  Evidence for a requested block is a block `LassoCore.LogProof` verified, a verified header
+  whose bloom rules the filter out, or the reason there is none. A verified header only proves
+  the block with its own hash, so evidence counts only when its hash or number is the one the
+  request names. The answer is then compared with every requested block at once. A bloom only
+  confirms an empty answer: rows in a block whose only evidence is its header leave the answer
+  unverified, as do rows past the block's last receipt, which its receipts root does not
+  commit. Rows naming another hash at a requested height are a possible honest fork, and logs
+  missing from a numbered block the answer returned no rows for may come from another block at
+  that height, so neither refuses the answer on the evidence alone: `to_confirm/5` names the
+  blocks whose hash a header read now must report first, and `confirmed/2` gives the verdict
+  once it has. Only a contradiction rejects the answer.
+  """
+
+  alias LassoCore.{LogCompare, LogProof}
+
+  @max_span 2
+  @failed_ttl_us 300_000_000
+
+  # The route's own doing: an error answer, an unreadable one, a header for another block,
+  # evidence that does not hash to what it claims, or reads that outlast the route's time. A
+  # format Lasso cannot read fails on every source and is not one source's fault.
+  @route_faults [
+    :evidence_late,
+    :evidence_error,
+    :unreadable_evidence,
+    :evidence_mismatch,
+    :malformed_header,
+    :header_hash_missing,
+    :header_hash_mismatch,
+    :malformed_receipts,
+    :receipts_root_mismatch
+  ]
+
+  @type selector :: {:hash, <<_::256>>} | {:number, non_neg_integer()}
+  @type evidence ::
+          {:verified, LogProof.block()}
+          | {:ruled_out, LogProof.header()}
+          | {:unverified, atom()}
+  @type verdict :: :matched | {:contradicted, atom()} | {:unverified, atom()}
+  @type basis :: :independent | :same_source | :none
+  @type finding :: %{verdict: verdict(), basis: basis(), blocks: [<<_::256>>]}
+  @type facts :: %{
+          completeness: :verified | :unverified,
+          log_contents: :verified | :unverified,
+          basis: basis(),
+          blocks: [<<_::256>>]
+        }
+
+  @doc """
+  The blocks a logs request's params name, or why it is not checked. `LogProof.span/1` reads
+  the criteria through `LassoCore.LogFilter`, as strictly as a proof needs.
+  """
+  @spec coverage(term()) :: {:covered, [selector()], map()} | {:uncovered, atom()}
+  def coverage([criteria]) when is_map(criteria) do
+    case LogProof.span(criteria) do
+      {:ok, {:hash, hash}} ->
+        {:covered, [{:hash, hash}], criteria}
+
+      {:ok, {:range, from, to}} when to - from < @max_span ->
+        {:covered, numbers(from, to, []), criteria}
+
+      {:ok, {:range, _from, _to}} ->
+        {:uncovered, :span_too_wide}
+
+      {:unverified, reason} ->
+        {:uncovered, reason}
+    end
+  end
+
+  def coverage(_params), do: {:uncovered, :unsupported_filter}
+
+  defp numbers(from, to, acc) when to < from, do: acc
+  defp numbers(from, to, acc), do: numbers(from, to - 1, [{:number, to} | acc])
+
+  @doc "Whether a verified header or block is the one a selector names."
+  @spec names?(selector(), term()) :: boolean()
+  def names?({:hash, hash}, %{hash: hash}), do: true
+  def names?({:number, number}, %{number: number}), do: true
+  def names?(_selector, _header), do: false
+
+  @doc """
+  The order a fetch reads evidence routes in, each route given as its instance with when its last
+  read failed, or `nil`: the routes other than the answering one in the given order, then the
+  answering one, then every route that failed within five minutes, in the given order. Some
+  upstreams fail every evidence read, so without this they would take a fetch's two routes again
+  and again.
+  """
+  @spec source_order([{term(), integer() | nil}], term(), integer()) :: [term()]
+  def source_order(routes, answering, now_us) do
+    :lists.flatmap(
+      fn place -> placed(place, routes, answering, now_us) end,
+      [:other, :answering, :failed]
+    )
+  end
+
+  @doc "Whether a route whose last read failed at `at_us`, or `nil`, still counts as failed."
+  @spec failed_since?(integer() | nil, integer()) :: boolean()
+  def failed_since?(at_us, now_us), do: is_integer(at_us) and now_us - at_us <= @failed_ttl_us
+
+  defp placed(place, routes, answering, now_us) do
+    :lists.flatmap(
+      fn {id, at_us} ->
+        if place(id == answering, failed_since?(at_us, now_us)) == place, do: [id], else: []
+      end,
+      routes
+    )
+  end
+
+  defp place(_answering?, true), do: :failed
+  defp place(true, false), do: :answering
+  defp place(false, false), do: :other
+
+  @doc """
+  Whether a route's evidence reads count as failed for `source_order/3`, given how they ended and
+  whether they ended within the request's wait: `true` when the upstream answered with an error,
+  something unreadable or evidence that does not verify, when the reads outlasted the route's
+  time, or when evidence came after the wait; `false` for evidence within the wait; `nil` when
+  Lasso itself refused or lost the read, or the block has no evidence there yet, which says
+  nothing about the route.
+  """
+  @spec failed?(evidence() | {:header, term()}, boolean()) :: boolean() | nil
+  def failed?({:unverified, reason}, _in_time) when reason in @route_faults, do: true
+  def failed?({:unverified, _reason}, _in_time), do: nil
+  def failed?(_evidence, in_time), do: not in_time
+
+  @doc "Whether every requested block has evidence or a reason it has none."
+  @spec settled?([selector()], %{optional(selector()) => evidence()}) :: boolean()
+  def settled?(selectors, evidence),
+    do: :lists.all(fn selector -> Map.has_key?(evidence, selector) end, selectors)
+
+  @doc """
+  The verdict on decoded `rows` for the covered `selectors`, given the evidence for each. A row
+  marked `:repeated` held a key twice and is judged on each key's last value: a contradiction
+  stands, and a match is `malformed_answer`, since clients that keep the first value read
+  another row.
+  """
+  @spec judge(
+          [selector()],
+          %{optional(selector()) => evidence()},
+          map(),
+          term(),
+          :request | :proven
+        ) :: verdict()
+  def judge(selectors, evidence, filter, rows, scope \\ :request) do
+    case blocks(selectors, evidence, []) do
+      {:ok, blocks} ->
+        {committed, reason} = committed(rows, evidence)
+        reason = reason || if(repeated?(rows), do: :malformed_answer)
+
+        case verdict(LogProof.compare(blocks, filter, committed, scope)) do
+          :matched when reason != nil -> {:unverified, reason}
+          verdict -> verdict
+        end
+
+      {:unverified, _reason} = unverified ->
+        unverified
+    end
+  end
+
+  @doc """
+  One side's verdict on one block named inside a wide answer, given the block's evidence under
+  `selector` and the side's rows in that block, or `:unreadable`. The answer's block bounds
+  count as met. A contradiction stands on the receipts alone only when every one of the side's
+  rows names the evidence's hash. Then a row's `blockTimestamp` contradicts too unless
+  `LassoCore.LogCompare.seconds/1` reads it as the header's timestamp, and one that cannot be
+  read leaves the block `:unproven`. A side with no rows there, or rows naming another
+  hash, is `:confirm`: contradicted only once its own upstream's header read now by number names
+  that hash. Late, missing or unreadable evidence, rows past the receipts or proven only by a
+  bloom, and transaction hashes the receipts disagree with are `:unproven`.
+  """
+  @spec proven(selector(), evidence() | nil, map(), [map()] | :unreadable) ::
+          :matched | :contradicted | :confirm | :unproven
+  def proven(_selector, _evidence, _filter, :unreadable), do: :unproven
+
+  def proven(selector, evidence, filter, rows) do
+    hash = evidence_hash(evidence)
+    named? = hash != nil and named_hash(rows) == hash
+
+    case named? and timestamps(rows, evidence_timestamp(evidence)) do
+      :unreadable -> :unproven
+      :other -> :contradicted
+      _same -> proven_receipts(selector, evidence, filter, rows, named?)
+    end
+  end
+
+  defp proven_receipts(selector, evidence, filter, rows, named?) do
+    case judge([selector], %{selector => evidence}, filter, rows, :proven) do
+      :matched ->
+        :matched
+
+      {:contradicted, _reason} ->
+        if named?, do: :contradicted, else: :confirm
+
+      {:unverified, :different_block} ->
+        :confirm
+
+      _unproven ->
+        :unproven
+    end
+  end
+
+  # Rows naming the evidence's block are held to its header's timestamp; a row without one says
+  # nothing about it.
+  defp timestamps(rows, timestamp) when is_integer(timestamp),
+    do: :lists.foldl(&row_timestamp(&1, &2, timestamp), :same, rows)
+
+  defp timestamps(_rows, _timestamp), do: :same
+
+  defp row_timestamp(_row, :unreadable, _timestamp), do: :unreadable
+
+  defp row_timestamp(row, acc, timestamp) do
+    case Map.get(row, "blockTimestamp") do
+      nil ->
+        acc
+
+      value ->
+        case quantity(value) do
+          {:ok, value} -> if LogCompare.seconds(value) == timestamp, do: acc, else: :other
+          :error -> :unreadable
+        end
+    end
+  end
+
+  defp evidence_timestamp({kind, %{timestamp: timestamp}}) when kind in [:verified, :ruled_out],
+    do: timestamp
+
+  defp evidence_timestamp(_evidence), do: nil
+
+  @doc "The block hash every one of these rows names, or `nil`."
+  @spec named_hash([map()]) :: <<_::256>> | nil
+  def named_hash([row | rest]) do
+    with {:ok, hash} <- row_hash(row),
+         true <- :lists.all(fn other -> row_hash(other) == {:ok, hash} end, rest) do
+      hash
+    else
+      _other -> nil
+    end
+  end
+
+  def named_hash(_rows), do: nil
+
+  @doc """
+  The numbered blocks, with their evidence's hash, whose hash a header read now must report
+  before the verdict refuses the answer. For missing logs they are the blocks the answer has no
+  row in while their evidence holds a log the filter selects, since such an answer names no
+  block there. For rows naming another block they are the blocks where rows do. Any other
+  verdict, and a block the answer's own rows tie to the evidence's hash, needs none.
+  """
+  @spec to_confirm(
+          verdict(),
+          [selector()],
+          %{optional(selector()) => evidence()},
+          map(),
+          term()
+        ) :: [{selector(), <<_::256>>}]
+  def to_confirm(verdict, selectors, evidence, filter, rows) when is_list(rows) do
+    :lists.flatmap(
+      fn
+        {:number, number} = selector ->
+          case dispute(verdict, Map.get(evidence, selector), number, {filter, rows}) do
+            nil -> []
+            hash -> [{selector, hash}]
+          end
+
+        {:hash, _hash} ->
+          []
+      end,
+      selectors
+    )
+  end
+
+  def to_confirm(_verdict, _selectors, _evidence, _filter, _rows), do: []
+
+  defp dispute({:contradicted, :missing}, {:verified, %{hash: hash} = block}, number, answer) do
+    {filter, rows} = answer
+    if LogProof.selects?(block, filter) and not row_at?(rows, number), do: hash
+  end
+
+  defp dispute({:unverified, :different_block}, evidence, number, {_filter, rows}) do
+    hash = evidence_hash(evidence)
+    if hash != nil and names_other?(rows, number, hash), do: hash
+  end
+
+  defp dispute(_verdict, _evidence, _number, _answer), do: nil
+
+  defp names_other?(rows, number, hash) do
+    :lists.any(
+      fn row -> row_number(row) == {:ok, number} and other_hash?(row_hash(row), hash) end,
+      rows
+    )
+  end
+
+  @doc "The numbered blocks the answer has no row in, each with its evidence's hash or `nil`."
+  @spec unnamed([selector()], %{optional(selector()) => evidence()}, [map()]) ::
+          [{selector(), <<_::256>> | nil}]
+  def unnamed(selectors, evidence, rows) do
+    :lists.flatmap(
+      fn
+        {:number, number} = selector ->
+          hash = evidence_hash(Map.get(evidence, selector))
+          if row_at?(rows, number), do: [], else: [{selector, hash}]
+
+        {:hash, _hash} ->
+          []
+      end,
+      selectors
+    )
+  end
+
+  @doc """
+  Whether an alternate named the original evidence's block at every height, from its verdict and
+  its own headers for `unnamed/3`'s blocks: `:none` if any is missing, `:other` if one differs.
+  """
+  @spec named(verdict(), [:same | :other | :none]) :: :same | :other | :none
+  def named(verdict, outcomes) do
+    cond do
+      :lists.member(:none, outcomes) -> :none
+      :lists.member(:other, outcomes) or verdict == {:unverified, :different_block} -> :other
+      true -> :same
+    end
+  end
+
+  @doc """
+  Whether each hash the alternate's own headers named is the one `evidence` holds at that block,
+  so its answer can be judged on that evidence. Rows need no check here: a row naming another
+  hash never matches the evidence.
+  """
+  @spec names_side?([{selector(), <<_::256>> | nil}], %{optional(selector()) => evidence()}) ::
+          boolean()
+  def names_side?(headers, evidence) do
+    :lists.all(
+      fn {selector, hash} ->
+        hash != nil and evidence_hash(Map.get(evidence, selector)) == hash
+      end,
+      headers
+    )
+  end
+
+  @doc """
+  The verdict once each block `to_confirm/5` named was read again: `:same` when the header names
+  the evidence's hash, `:other` when it names another and `:none` without a header in time. Only
+  every block agreeing refuses the answer; otherwise it is unverified and held while other
+  upstreams are tried.
+  """
+  @spec confirmed(verdict(), [:same | :other | :none]) :: verdict()
+  def confirmed(verdict, outcomes) do
+    cond do
+      :lists.member(:other, outcomes) -> {:unverified, :sources_disagree}
+      :lists.all(fn outcome -> outcome == :same end, outcomes) -> convicted(verdict)
+      true -> {:unverified, :unconfirmed}
+    end
+  end
+
+  defp convicted({:unverified, :different_block}), do: {:contradicted, :different_block}
+  defp convicted(verdict), do: verdict
+
+  @doc """
+  What a request gets when the answer it held is all that is left: `:error`, a retryable error,
+  when upstreams disagree about a block and none of the others settled it, otherwise
+  `:serve_marked`, the held answer marked unverified. A check that could not finish is always
+  served, and `on_dispute` names what a dispute gets.
+  """
+  @spec held(finding(), :error | :serve_marked) :: :error | :serve_marked
+  def held(%{verdict: {:unverified, :sources_disagree}}, :error), do: :error
+  def held(_finding, _on_dispute), do: :serve_marked
+
+  @doc "What a request whose upstreams disagree about a block gets, as `held/2` reads it."
+  @spec on_dispute() :: :error | :serve_marked
+  def on_dispute, do: :error
+
+  defp repeated?(rows) when is_list(rows),
+    do: :lists.any(fn row -> match?(%{repeated: true}, row) end, rows)
+
+  defp repeated?(_rows), do: false
+
+  # The rows the evidence commits, and why any other row leaves the answer unverified: a block
+  # proven only by its header's bloom commits no row, and verified receipts commit none past
+  # their count.
+  defp committed(rows, evidence) when is_list(rows) do
+    index = :lists.foldl(&index/2, %{}, Map.values(evidence))
+
+    {kept, reason} =
+      :lists.foldl(
+        fn row, {kept, reason} ->
+          case uncommitted(row, index) do
+            nil -> {[row | kept], reason}
+            found -> {kept, reason || found}
+          end
+        end,
+        {[], nil},
+        rows
+      )
+
+    {:lists.reverse(kept, []), reason}
+  end
+
+  defp committed(rows, _evidence), do: {rows, nil}
+
+  defp index({:verified, %{hash: hash, receipts: count}}, acc), do: Map.put(acc, hash, count)
+  defp index({:ruled_out, %{hash: hash}}, acc), do: Map.put(acc, hash, :bloom)
+  defp index(_evidence, acc), do: acc
+
+  defp uncommitted(row, index) do
+    case row_hash(row) do
+      {:ok, hash} -> beyond(Map.get(index, hash), row)
+      :error -> nil
+    end
+  end
+
+  defp beyond(:bloom, _row), do: :bloom_only
+
+  defp beyond(count, %{"transactionIndex" => position}) when is_integer(count) do
+    case quantity(position) do
+      {:ok, position} when position >= count -> :beyond_receipts
+      _within -> nil
+    end
+  end
+
+  defp beyond(_count, _row), do: nil
+
+  @doc """
+  The finding on a verdict: whose evidence it rests on, given the instance credited with each
+  block's evidence and the answering instance, and the hashes of the blocks it was judged
+  against. The basis is `:same_source` when the answering instance supplied any block's
+  evidence, `:independent` when other upstream instances, which may share an operator, supplied
+  all of it, and `:none` without evidence.
+  """
+  @spec finding(verdict(), [selector()], %{optional(selector()) => evidence()}, map(), term()) ::
+          finding()
+  def finding(verdict, selectors, evidence, sources, answering) do
+    %{
+      verdict: verdict,
+      basis: basis(Map.values(sources), answering),
+      blocks: :lists.flatmap(&checked(Map.get(evidence, &1)), selectors)
+    }
+  end
+
+  defp basis([], _answering), do: :none
+
+  defp basis(sources, answering),
+    do: if(:lists.member(answering, sources), do: :same_source, else: :independent)
+
+  defp checked(evidence) do
+    case evidence_hash(evidence) do
+      nil -> []
+      hash -> [hash]
+    end
+  end
+
+  @doc """
+  What a served answer's finding establishes, in the terms of client log metadata, with whose
+  headers it rests on: `:same_source` when any block's evidence came from the answering
+  upstream itself, `:independent` when it all came from others.
+  """
+  @spec facts(finding()) :: facts()
+  def facts(%{verdict: :matched, basis: basis, blocks: blocks}) when basis != :none,
+    do: %{completeness: :verified, log_contents: :verified, basis: basis, blocks: blocks}
+
+  def facts(%{basis: basis, blocks: blocks}),
+    do: %{completeness: :unverified, log_contents: :unverified, basis: basis, blocks: blocks}
+
+  defp other_hash?({:ok, named}, hash), do: named != hash
+  defp other_hash?(:error, _hash), do: false
+
+  defp evidence_hash({:verified, %{hash: hash}}), do: hash
+  defp evidence_hash({:ruled_out, %{hash: hash}}), do: hash
+  defp evidence_hash(_evidence), do: nil
+
+  defp blocks([], _evidence, acc), do: {:ok, :lists.reverse(acc, [])}
+
+  defp blocks([selector | rest], evidence, acc) do
+    case Map.get(evidence, selector) do
+      {:verified, block} ->
+        if names?(selector, block),
+          do: blocks(rest, evidence, [block | acc]),
+          else: {:unverified, :evidence_mismatch}
+
+      # The bloom proves no log in the block matches the filter, which is all `compare` reads.
+      {:ruled_out, %{hash: hash, number: number} = header} ->
+        if names?(selector, header),
+          do: blocks(rest, evidence, [%{hash: hash, number: number, logs: []} | acc]),
+          else: {:unverified, :evidence_mismatch}
+
+      {:unverified, reason} ->
+        {:unverified, reason}
+
+      _late ->
+        {:unverified, :evidence_late}
+    end
+  end
+
+  # The receipts root does not commit to transaction hashes, so rows that name another one than
+  # the receipts are neither proven nor convicted.
+  defp verdict({:matched, %{label_mismatches: 0}}), do: :matched
+  defp verdict({:matched, _info}), do: {:unverified, :transaction_hash_mismatch}
+  defp verdict({:different_block, _info}), do: {:unverified, :different_block}
+  defp verdict({:unverified, reason}), do: {:unverified, reason}
+  defp verdict({:contradicted, reason, _counts}), do: {:contradicted, reason}
+
+  defp row_at?(rows, number), do: :lists.any(fn row -> row_number(row) == {:ok, number} end, rows)
+
+  defp row_number(%{"blockNumber" => number}), do: quantity(number)
+  defp row_number(_row), do: :error
+
+  # Every reader of a row takes either case of the `0x` prefix, so no spelling hides its hash.
+  defp row_hash(%{"blockHash" => <<?0, x, hex::binary-size(64)>>}) when x in [?x, ?X] do
+    case Base.decode16(hex, case: :mixed) do
+      {:ok, hash} -> {:ok, hash}
+      :error -> :error
+    end
+  end
+
+  defp row_hash(_row), do: :error
+
+  defp quantity(<<?0, x, hex::binary>>)
+       when x in [?x, ?X] and byte_size(hex) >= 1 and byte_size(hex) <= 64 do
+    padded = if odd?(byte_size(hex)), do: "0" <> hex, else: hex
+
+    case Base.decode16(padded, case: :mixed) do
+      {:ok, bytes} -> {:ok, :binary.decode_unsigned(bytes)}
+      :error -> :error
+    end
+  end
+
+  defp quantity(_value), do: :error
+
+  defp odd?(size), do: size - div(size, 2) * 2 == 1
+end

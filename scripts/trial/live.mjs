@@ -499,13 +499,13 @@ async function main() {
   say(`run directory ${repoRelative(runDir) ?? sanitize(runDir)}`);
 
   // Upstreams: real endpoints, or local mocks. The second mock is slower and answers every 7th
-  // read wrongly; a mock slug starting with "dead" points at a closed port, and one starting with
-  // "limited" answers every 25th read with a 429.
+  // read wrongly; a mock slug starting with "dead" points at port 1, which nothing listens on and
+  // no later server can be given, and one starting with "limited" answers every 25th read with a 429.
   const mocks = [];
   const upstreamUrl = {};
   if (o.mock) {
     for (const [i, u] of o.upstreams.entries()) {
-      if (u.startsWith("dead")) { upstreamUrl[u] = `http://127.0.0.1:${await freePort()}`; continue; }
+      if (u.startsWith("dead")) { upstreamUrl[u] = "http://127.0.0.1:1"; continue; }
       const m = await startMockUpstream({ latencyMs: 5 + 15 * i, wrongEvery: i === 1 ? 7 : 0, limitEvery: u.startsWith("limited") ? 25 : 0, blockMs: 1000 });
       mocks.push(m);
       upstreamUrl[u] = m.url;

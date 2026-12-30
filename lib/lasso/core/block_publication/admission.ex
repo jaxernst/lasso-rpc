@@ -37,7 +37,12 @@ defmodule Lasso.BlockPublication.Admission do
 
   defp admitted(:continue, _grant, _key, ctx), do: {:continue, ctx}
   defp admitted({:close, reason}, _grant, _key, ctx), do: {:error, reason, ctx}
-  defp admitted({:refuse, reason}, _grant, _key, ctx), do: {:error, error(reason), ctx}
+
+  defp admitted({:refuse, reason}, _grant, _key, ctx) do
+    error = error(reason)
+    :ok = record_refusal(ctx, error)
+    {:error, error, ctx}
+  end
 
   defp admitted(:fetch_published, {:granted, grant}, key, ctx),
     do: {:continue, granted(ctx, key, grant)}
@@ -107,6 +112,20 @@ defmodule Lasso.BlockPublication.Admission do
         }
     }
   end
+
+  @doc "Counts one refused head read by its bounded reason."
+  @spec record_refusal(RequestContext.t(), Error.t()) :: :ok
+  def record_refusal(ctx, %Error{data: %{reason: reason}}) do
+    :telemetry.execute([:lasso, :rpc, :head_policy, :refused], %{count: 1}, %{
+      reason: reason,
+      mode: refusal_mode(ctx),
+      profile: ctx.opts.profile,
+      chain_id: ctx.chain_id
+    })
+  end
+
+  defp refusal_mode(%{head_policy: %{mode: mode}}), do: mode
+  defp refusal_mode(_ctx), do: "off"
 
   @spec selection_request(RequestContext.t()) :: {String.t(), list()}
   def selection_request(ctx),

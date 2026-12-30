@@ -202,7 +202,7 @@ Response body includes a `lasso_meta` field:
   "lasso_meta": {
     "request_id": "abc-123",
     "strategy": "fastest",
-    "selected_provider": {"id": "ethereum_llamarpc"},
+    "selected_provider": {"id": "ethereum_drpc"},
     "upstream_latency_ms": 45,
     "end_to_end_latency_ms": 48,
     "lasso_overhead_ms": 3,
@@ -473,7 +473,7 @@ Preflight responses are cached for 24 hours.
 
 Every response to a request under a [route](CONFIGURATION.md#routes-and-reserved-providers) includes `route: {key: "sends", mode: "only", providers: [provider_id]}` in opt-in `lasso_meta`. Send-class error data carries the same object, and selected-provider metadata names the provider that received the send. When a listed provider is missing from the providers captured for the request, because the chain's published configuration does not hold it or its declared capabilities refuse the method, `route` also reports `unavailable_providers: [provider_id]`. The field does not report health: a listed provider with an open circuit or a rate limit stays out of it and is skipped by selection.
 
-When no send could be dispatched under a `sends` route, the request returns JSON-RPC `-32000` with `reason: "transaction_providers_unavailable"`, `error_type: "transaction_provider_unavailable"`, `retryable: true` and `upstream_attempts: 0`. `retry_after_ms`, when present, is the soonest circuit recovery among the providers the route allows on the requested transport.
+When no send could be dispatched under a `sends` route, the request returns JSON-RPC `-32000` with `reason: "transaction_providers_unavailable"`, `error_type: "transaction_provider_unavailable"`, `retryable: true` and `upstream_attempts: 0`. `retry_after_ms`, when present, is the soonest time a provider the route allows on the requested transport may take the send again: a circuit recovering or a `request_budget` refilling. When any budget refused the send, it is the soonest refill among the refusing budgets, even if a circuit would recover sooner.
 
 When dispatched sends fail and no hash lookup finds the transaction, the request returns the last upstream error, with `route` in its data under a route. After an ambiguous outcome, a send classified only by its signed bytes returns `-32000` with the message `Upstream dispatch outcome is indeterminate` instead, as does an `eth_sendRawTransactionSync` that timed out after dispatch and an `eth_sendRawTransaction` whose earlier send may have broadcast the transaction when a required lookup stayed unknown and none found the hash (`null` from every required lookup keeps the rejection); `data.upstream_message`, when present, is a shortened copy of the upstream message. A pin to a provider an `only` route does not list returns `-32602` with `pin_outside_route`; a pin to a reserved provider the request's route does not name returns `-32602` with `provider_reserved`.
 

@@ -321,6 +321,7 @@ defmodule Lasso.Config.Backend.File do
       url_aliases: parse_url_aliases(chain_name, chain_data),
       block_time_ms: chain_data["block_time_ms"],
       head_policy: Map.get(chain_data, "head_policy", "off"),
+      verify_logs: Map.get(chain_data, "verify_logs", "off"),
       providers: providers,
       routing: parse_routing!(chain_name, chain_data, providers),
       monitoring:

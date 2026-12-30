@@ -149,6 +149,47 @@ defmodule Lasso.BlockPublication.PublicationTest do
     assert apply!(disabled, :enable)["phase"] == "joining"
   end
 
+  test "only a disabled scope takes a new roster, and never by dropping a bound boot", c do
+    published = publish(c.state, c.boots, block(101))
+    preparing = apply!(published, {:propose, "a", c.boots["a"], block(102)})
+
+    refusing = [
+      Publication.new(@members, 60_000),
+      published,
+      preparing,
+      prepare(published, c.boots, block(102)),
+      apply!(published, :disable)
+    ]
+
+    assert Enum.map(refusing, & &1["phase"]) ==
+             ["joining", "active", "preparing", "closing", "disabling"]
+
+    for state <- refusing,
+        do:
+          assert({:error, :stale_command} = Publication.apply(state, {:set_members, ["a", "d"]}))
+
+    disabled = close(apply!(published, :disable), c.boots)
+    assert disabled["phase"] == "disabled"
+
+    assert {:error, :member_requires_fence} =
+             Publication.apply(disabled, {:set_members, ["a", "b", "d"]})
+
+    fenced =
+      disabled
+      |> apply!({:fence, "a", c.boots["a"], "VM externally stopped"})
+      |> apply!({:fence, "c", c.boots["c"], "VM externally stopped"})
+
+    edited = apply!(fenced, {:set_members, ["a", "b", "d"]})
+    assert edited["phase"] == "disabled"
+    assert edited["members"] == %{"a" => nil, "b" => c.boots["b"], "d" => nil}
+
+    for field <- ["published", "epoch", "minimum_height", "fences", "fenced_boots"],
+        do: assert(edited[field] == fenced[field])
+
+    assert {:error, :boot_fenced} = Publication.apply(edited, {:join, "a", c.boots["a"], 0})
+    assert {:ok, ^edited} = Publication.apply(edited, {:set_members, ["d", "b", "a"]})
+  end
+
   test "disabled roster edits keep grants closed and preserve the floor and boot fences", c do
     published = publish(c.state, c.boots, block(101))
     disabling = apply!(published, :disable)

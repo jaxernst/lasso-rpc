@@ -49,7 +49,11 @@ defmodule Lasso.Core.Support.ErrorClassifier do
       if Classify.definitive_baseline?(baseline_category, baseline_path) do
         {baseline_category, baseline_path}
       else
-        classify_with_path(code, message, data, provider_id, profile, chain, capabilities)
+        case classify_with_path(code, message, data, provider_id, profile, chain, capabilities) do
+          {_category, :provider_rule} = rule -> rule
+          _static when baseline_path == :gateway_status -> {baseline_category, baseline_path}
+          static -> static
+        end
       end
 
     shared_control? =
@@ -85,7 +89,8 @@ defmodule Lasso.Core.Support.ErrorClassifier do
       resolution.shared_control?
     )
 
-    if resolution.category == :unclassified_server_error do
+    if resolution.category == :unclassified_server_error or
+         resolution.classification_path == :gateway_status do
       Logger.warning("Unclassified upstream RPC error",
         code: resolution.code,
         provider_id: provider_id,

@@ -29,7 +29,7 @@ defmodule Lasso.BlockSync.Registry do
   alias Lasso.BlockSync.ObservationProjection
   alias Lasso.Core.BlockSync.BlockTimeMeasurement
   alias Lasso.Observations.{HeadCadence, HeadComparison, HeadObservation, HeadScope, HeadSnapshot}
-  alias Lasso.Providers.{Catalog, HeadEvidence}
+  alias Lasso.Providers.{Catalog, ChainIdentity, HeadEvidence}
   alias Lasso.RPC.RoutingPlan
 
   @table :block_sync_registry
@@ -683,6 +683,7 @@ defmodule Lasso.BlockSync.Registry do
 
     rows =
       for instance <- scope.instance_ids,
+          ChainIdentity.check(instance, :http) == :ok,
           transport <- [:http, :ws],
           {_key, value} <-
             :ets.lookup(@table, {:head_observation, scope.chain_id, instance, transport}),

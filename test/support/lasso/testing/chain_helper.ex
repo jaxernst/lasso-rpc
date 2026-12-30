@@ -95,6 +95,7 @@ defmodule Lasso.Testing.ChainHelper do
         name: display_name,
         url_aliases: data["url_aliases"] || [],
         head_policy: data["head_policy"] || "off",
+        verify_logs: Map.get(data, "verify_logs", "off"),
         block_time_ms: data["block_time_ms"],
         providers: providers,
         routing: routing,

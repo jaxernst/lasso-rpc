@@ -138,7 +138,12 @@ defmodule Lasso.RPC.CircuitBreakerControlRingTest do
     current = invalid_fact(id, receipt, ConfigStore.route_generation())
 
     assert :ok =
-             CircuitBreaker.report_canonical(receipt, stale, ExecutionProjector.project(stale))
+             CircuitBreaker.report_canonical(
+               receipt,
+               stale,
+               ExecutionProjector.project(stale),
+               :client
+             )
 
     assert %{occupied: 0} = ControlRing.stats(id)
 
@@ -146,7 +151,8 @@ defmodule Lasso.RPC.CircuitBreakerControlRingTest do
              CircuitBreaker.report_canonical(
                receipt,
                current,
-               ExecutionProjector.project(current)
+               ExecutionProjector.project(current),
+               :client
              )
 
     assert %{occupied: 1} = ControlRing.stats(id)
@@ -173,6 +179,23 @@ defmodule Lasso.RPC.CircuitBreakerControlRingTest do
              ControlRing.drain(id, 2, receipt.generation, receipt.epoch)
 
     assert [{:failure, :timeout, true}] =
+             ControlRing.drain(id, 2, receipt.generation, receipt.epoch)
+  end
+
+  test "a later system success keeps its own slot behind a pending client success" do
+    {id, breaker_pid} =
+      start_breaker(control_ring_capacity: 2, category_thresholds: %{timeout: 100})
+
+    {:ok, receipt} = Admission.check(id, deadline_us())
+    assert :ok = CircuitBreaker.report_closed(receipt, {:error, :timeout})
+    await_failure_count(id, 1)
+    :sys.suspend(breaker_pid)
+    on_exit(fn -> resume_breaker(breaker_pid) end)
+
+    assert :ok = ControlRing.enqueue(receipt, :success)
+    assert :ok = ControlRing.enqueue(receipt, {:system, :success})
+
+    assert [:success, {:system, :success}] =
              ControlRing.drain(id, 2, receipt.generation, receipt.epoch)
   end
 

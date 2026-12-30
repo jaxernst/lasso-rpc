@@ -66,11 +66,14 @@ defmodule LassoCore.Attempt.Http do
 
   @doc """
   Which received body keeps its capacity lease: none outside a tracked attempt, and an
-  authentication refusal keeps its status beside the lease.
+  authentication refusal or a gateway failure keeps its status beside the lease.
   """
   @spec retention(:tracked | :untracked, integer()) :: :plain | :leased | :leased_with_status
   def retention(:untracked, _status), do: :plain
-  def retention(:tracked, status) when status in [401, 403], do: :leased_with_status
+
+  def retention(:tracked, status) when status in [401, 403, 502, 503, 504],
+    do: :leased_with_status
+
   def retention(:tracked, _status), do: :leased
 
   @doc """

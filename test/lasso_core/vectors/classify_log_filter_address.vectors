@@ -1,0 +1,20 @@
+%% LassoCore.Classify: refusals of a valid eth_getLogs filter that names no address. Each term
+%% after the first is {Function, Args, Result}. "missing required field 'address' for log filter"
+%% is a capability violation even inside geth-style "invalid argument" wording, and "Please
+%% specify an address in your request" under -32701 already was one, so another provider may
+%% serve the filter. Neither is archival or span evidence. Other argument errors, including
+%% other missing fields and a malformed address, stay invalid params.
+{module,'Elixir.LassoCore.Classify'}.
+{categorize,[-32602,<<"invalid argument 0: missing required field 'address' for log filter">>],{ok,capability_violation}}.
+{categorize,[-32000,<<"invalid argument 0: missing required field 'address' for log filter">>],{ok,capability_violation}}.
+{categorize,[-32602,<<"Missing required field 'address' for log filter">>],{ok,capability_violation}}.
+{'retriable?',[-32602,<<"invalid argument 0: missing required field 'address' for log filter">>],{ok,true}}.
+{baseline,[-32602,<<"invalid argument 0: missing required field 'address' for log filter">>,<<"invalid argument 0: missing required field 'address' for log filter">>,nil,nil],{ok,{capability_violation,message_pattern,unknown}}}.
+{constraint_kind,[#{code => -32602,data => nil,message => <<"invalid argument 0: missing required field 'address' for log filter">>,category => capability_violation,http_status => nil,resolution => nil}],{ok,nil}}.
+{categorize,[-32701,<<"Please specify an address in your request">>],{ok,capability_violation}}.
+{'retriable?',[-32701,<<"Please specify an address in your request">>],{ok,true}}.
+{categorize,[-32602,<<"invalid argument 0: missing required field 'topics' for log filter">>],{ok,invalid_params}}.
+{categorize,[-32602,<<"invalid argument 0: missing required field 'address'">>],{ok,invalid_params}}.
+{categorize,[-32602,<<"invalid argument 0: hex string has odd length">>],{ok,invalid_params}}.
+{categorize,[-32602,<<"invalid address">>],{ok,invalid_params}}.
+{categorize,[-32000,<<"execution reverted: missing required field 'address' for log filter">>],{ok,execution_revert}}.

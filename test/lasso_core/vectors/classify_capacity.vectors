@@ -1,0 +1,40 @@
+%% LassoCore.Classify on capacity replies. Each term after the first is {Function, Args, Result}.
+%% A JSON-RPC error with code 429 carries HTTP 429 in the error envelope, so it is a rate limit
+%% whatever its wording, and a rate limit carries no circuit-breaker penalty. Spent-allowance
+%% wording under 429 keeps its definitive path. Explicit execution and argument wording, and
+%% revert data in either shape, still outrank the code, and the same wording under another code
+%% keeps its own reading. "request limit reached" is a rate limit only as the whole message, case,
+%% surrounding whitespace and one trailing period ignored, under any code that is not definitive:
+%% the same words inside block-range or gas-limit wording keep their categories, and the reply is
+%% a throttle, not a spent allowance.
+{module,'Elixir.LassoCore.Classify'}.
+{categorize,[429,<<"Too many request, try again later">>],{ok,rate_limit}}.
+{categorize,[429,<<"Too many request, try again later">>,nil],{ok,rate_limit}}.
+{categorize,[429,nil],{ok,rate_limit}}.
+{categorize_with_path,[429,<<"Too many request, try again later">>,nil],{ok,{rate_limit,code_based}}}.
+{categorize_with_path,[429,nil,nil],{ok,{rate_limit,code_based}}}.
+{categorize_with_path,[429,<<"Monthly capacity limit exceeded">>,nil],{ok,{rate_limit,definitive_capacity_message}}}.
+{baseline,[429,<<"Too many request, try again later">>,<<"Too many request, try again later">>,nil,200],{ok,{rate_limit,code_based,unknown}}}.
+{'retriable?',[429,<<"Too many request, try again later">>],{ok,true}}.
+{'breaker_penalty?',[rate_limit],{ok,false}}.
+{categorize,[429,<<"Too many request, try again later">>,<<"0x08c379a0">>],{ok,execution_revert}}.
+{categorize,[429,<<"Too many request, try again later">>,#{<<"data">> => <<"0x08c379a0">>}],{ok,execution_revert}}.
+{categorize,[429,<<"execution reverted: insufficient allowance">>],{ok,execution_revert}}.
+{categorize,[429,<<"execution reverted: insufficient allowance">>,nil],{ok,execution_revert}}.
+{categorize_with_path,[429,<<"execution reverted: insufficient allowance">>,nil],{ok,{execution_revert,message_pattern}}}.
+{categorize,[429,<<"invalid argument 0: hex string has length 3, want 40 for common.Address">>],{ok,invalid_params}}.
+{categorize_with_path,[429,<<"invalid argument 0: hex string has length 3, want 40 for common.Address">>,nil],{ok,{invalid_params,message_pattern}}}.
+{categorize,[-32000,<<"Too many request, try again later">>],{ok,server_error}}.
+{categorize,[-32011,<<"request limit reached">>],{ok,rate_limit}}.
+{categorize,[-32005,<<"request limit reached">>],{ok,rate_limit}}.
+{categorize,[-32000,<<"request limit reached">>],{ok,rate_limit}}.
+{categorize,[-32011,<<"Request limit reached">>],{ok,rate_limit}}.
+{categorize,[-32011,<<"request limit reached.">>],{ok,rate_limit}}.
+{categorize,[-32011,<<"request limit reached\n">>],{ok,rate_limit}}.
+{categorize,[-32011,<<" request limit reached ">>],{ok,rate_limit}}.
+{categorize,[-32601,<<"request limit reached">>],{ok,method_not_found}}.
+{categorize_with_path,[-32011,<<"request limit reached">>,nil],{ok,{rate_limit,message_pattern}}}.
+{'quota_exhausted?',[<<"request limit reached">>],{ok,false}}.
+{categorize,[-32000,<<"gas limit reached">>],{ok,execution_revert}}.
+{categorize,[-32000,<<"block range limit reached">>],{ok,capability_violation}}.
+{categorize,[-32011,<<"request limit reached: max block range is 10000">>],{ok,capability_violation}}.

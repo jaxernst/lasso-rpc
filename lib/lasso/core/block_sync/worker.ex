@@ -34,7 +34,8 @@ defmodule Lasso.BlockSync.Worker do
   alias Lasso.Core.Streaming.InstanceEventBus
   alias Lasso.Events.HeadObserved
   alias Lasso.Observations.HeadObservation
-  alias Lasso.Providers.{Catalog, HeadEvidence, ObservationPolicy, RestartCounter}
+  alias Lasso.Providers.{Catalog, ChainIdentity, HeadEvidence, ObservationPolicy}
+  alias Lasso.Providers.{ProbeCoordinator, RestartCounter}
   alias Lasso.RPC.Transport.WebSocket.Connection
 
   @reconnect_delay_ms 5_000
@@ -80,6 +81,7 @@ defmodule Lasso.BlockSync.Worker do
     :start_timer_ref,
     :policy_timer_ref,
     :round_ref,
+    identity: {nil, :clear},
     ws_retry_count: 0,
     http_reduced: false,
     restart_count_cleared: false
@@ -321,6 +323,8 @@ defmodule Lasso.BlockSync.Worker do
         state
       )
       when instance_id == state.instance_id and state.http_strategy != nil do
+    state = check_head(state, result)
+
     {:ok, new_http_state} =
       HttpStrategy.handle_message(
         {:poll_result, owner_id, owner_pid, result},
@@ -482,6 +486,29 @@ defmodule Lasso.BlockSync.Worker do
     end
   end
 
+  # A far polled head asks for an identity probe and counts as usual. Its last head is the one
+  # this Worker polled, never one that a client read reported.
+  defp check_head(%{identity: identity} = state, %{result: {:ok, height}}) do
+    {now, sequence} = {System.system_time(:millisecond), BlockSyncRegistry.next_sequence()}
+    configured = instance_block_time_ms(state.instance_id)
+    {_source, block_ms} = HeadEvidence.block_time_ms(state.chain_id, configured)
+    verdict = ChainIdentity.verdict_sequence(state.instance_id)
+
+    peers =
+      for {id, {peer, at, _, _}} <- BlockSyncRegistry.get_all_heights(state.chain_id),
+          id != state.instance_id and now - at <= state.config.evidence_freshness_ms,
+          ChainIdentity.check(id, :http) == :ok,
+          do: peer
+
+    {action, identity} =
+      LassoCore.Head.identity_check(height, now, peers, identity, verdict, sequence, block_ms)
+
+    if action == :ask, do: ProbeCoordinator.probe_identity_soon(state.chain_id, state.instance_id)
+    %{state | identity: identity}
+  end
+
+  defp check_head(state, _no_height), do: state
+
   # A fed head below the last one is measured in a round at once, not at the next tick.
   defp regressed?(%{last_height: previous}, %{last_height: height})
        when is_integer(previous) and is_integer(height),
@@ -489,9 +516,9 @@ defmodule Lasso.BlockSync.Worker do
 
   defp regressed?(_previous, _current), do: false
 
-  defp fed_height(%{http_reduced: true, ws_strategy: %{last_height: height}})
+  defp fed_height(%{http_reduced: true, ws_strategy: %{last_height: height}} = state)
        when is_integer(height),
-       do: height
+       do: if(ChainIdentity.check(state.instance_id, :ws) == :ok, do: height)
 
   defp fed_height(_state), do: nil
 

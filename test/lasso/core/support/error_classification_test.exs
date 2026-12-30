@@ -343,6 +343,51 @@ defmodule Lasso.RPC.ErrorClassificationTest do
     end
   end
 
+  describe "gateway status over a JSON-RPC error body" do
+    @daily_limit %{
+      error_rules: [
+        %{code: -32_000, message_contains: "daily request limit", category: :rate_limit}
+      ]
+    }
+
+    test "a matching provider rule wins under 503, 500 and 200" do
+      for status <- [503, 500, 200] do
+        resolution =
+          ErrorClassifier.resolve(-32_000, "daily request limit exceeded",
+            provider_id: "custom-provider",
+            provider_capabilities: @daily_limit,
+            shared_instance?: false,
+            http_status: status,
+            emit?: false
+          )
+
+        assert {status, :rate_limit, :provider_rule} ==
+                 {status, resolution.category, resolution.classification_path}
+      end
+    end
+
+    test "with no matching rule a 502, 503 or 504 is a server error and a 500 is not" do
+      resolve = fn status ->
+        ErrorClassifier.resolve(-32_000, "Service unavailable",
+          provider_id: "custom-provider",
+          provider_capabilities: @daily_limit,
+          shared_instance?: false,
+          http_status: status,
+          emit?: false
+        )
+      end
+
+      for status <- [502, 503, 504] do
+        assert %{category: :server_error, classification_path: :gateway_status} =
+                 resolve.(status)
+
+        assert resolve.(status).breaker_penalty?
+      end
+
+      assert %{category: :unclassified_server_error, breaker_penalty?: false} = resolve.(500)
+    end
+  end
+
   describe "execution_revert classification" do
     test "intrinsic gas too low is non-retriable execution_revert" do
       category = ErrorClassification.categorize(-32_000, "intrinsic gas too low")
