@@ -564,6 +564,19 @@ defmodule LassoCore.LogEvidenceTest do
     end
   end
 
+  test "a row that is not an object may be a range's missing log" do
+    blocks = [{low, logs}, {high, high_logs}] = pair_blocks()
+    selectors = [{:number, low.number}, {:number, high.number}]
+    filter = %{"fromBlock" => hex(low.number), "toBlock" => hex(high.number)}
+    evidence = Map.new(blocks, fn {block, _} -> {{:number, block.number}, {:verified, block}} end)
+
+    for row <- [nil, 1, "0x1", []], rows <- [[row | high_logs], [row | tl(logs)] ++ high_logs] do
+      verdict = LogEvidence.judge(selectors, evidence, filter, rows)
+      assert verdict == {:unverified, :malformed_answer}
+      assert LogEvidence.to_confirm(verdict, selectors, evidence, filter, rows) == []
+    end
+  end
+
   test "block numbers padded with any number of zeros match in a range as in one block" do
     blocks = [{low, _}, {high, _}] = pair_blocks()
     selectors = [{:number, low.number}, {:number, high.number}]

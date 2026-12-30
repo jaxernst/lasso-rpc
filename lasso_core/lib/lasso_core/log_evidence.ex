@@ -193,11 +193,12 @@ defmodule LassoCore.LogEvidence do
       fn selector ->
         case Map.get(evidence, selector) do
           {kind, %{number: number}} = found when kind in [:verified, :ruled_out] ->
-            in_block = :lists.filter(fn row -> row_number(row) == {:ok, number} end, rows)
+            hash = evidence_hash(found)
+            in_block = in_block(rows, number, others(evidence, hash))
             verdict = at_height(selector, found, filter, in_block)
 
             if verdict == {:contradicted, :missing} and
-                 unplaced?(rows, evidence_hash(found), evidence) and
+                 unplaced?(rows, number, hash, evidence) and
                  only_missing?(found, filter, in_block),
                do: ranked({:unverified, :malformed_answer}, in_block),
                else: ranked(verdict, in_block)
@@ -207,6 +208,18 @@ defmodule LassoCore.LogEvidence do
         end
       end,
       selectors
+    )
+  end
+
+  # The rows at the number, without any that names no single block and has the other's hash: that
+  # hash is no fork here.
+  defp in_block(rows, number, others) do
+    :lists.filter(
+      fn row ->
+        row_number(row) == {:ok, number} and
+          not (:lists.member(row_hash(row), others) and ambiguous?(row))
+      end,
+      rows
     )
   end
 
@@ -380,7 +393,7 @@ defmodule LassoCore.LogEvidence do
     {filter, rows, evidence} = answer
 
     if LogProof.selects?(block, filter) and not row_at?(rows, number) and
-         not unplaced?(rows, hash, evidence),
+         not unplaced?(rows, number, hash, evidence),
        do: hash
   end
 
@@ -635,23 +648,59 @@ defmodule LassoCore.LogEvidence do
 
   defp row_at?(rows, number), do: :lists.any(fn row -> row_number(row) == {:ok, number} end, rows)
 
-  # Whether a row whose block number does not read, or that a miscased key gives a second one, may
-  # be in the block with this hash: any but one whose only hash is another block's evidence.
-  defp unplaced?(rows, hash, evidence) do
-    known = :lists.map(fn found -> {:ok, evidence_hash(found)} end, Map.values(evidence))
-    others = :lists.filter(fn other -> other != {:ok, hash} end, known)
+  # A row that names no single block, since its number does not read or a miscased key gives a
+  # second number or hash, may be in the block at `number` with this hash unless its numbers, or
+  # its hashes, all name the other block and nothing in it names this one.
+  defp unplaced?(rows, number, hash, evidence) do
+    others = others(evidence, hash)
 
     :lists.any(
       fn row ->
-        (row_number(row) == :error or aliased?(row, "blockNumber")) and
-          (not :lists.member(row_hash(row), others) or aliased?(row, "blockHash"))
+        ambiguous?(row) and
+          not elsewhere?(numbers(row), hashes(row), {:ok, number}, {:ok, hash}, others)
       end,
       rows
     )
   end
 
-  defp aliased?(row, field),
-    do: :lists.any(fn key -> LogFilter.alias_of(key) == field end, Map.keys(row))
+  defp elsewhere?(numbers, hashes, number, hash, others) do
+    (:lists.all(fn read -> read not in [number, :error] end, numbers) and
+       not :lists.member(hash, hashes)) or
+      (:lists.all(fn read -> :lists.member(read, others) end, hashes) and
+         not :lists.member(number, numbers))
+  end
+
+  # The hashes of the other blocks whose evidence is in hand, as `row_hash/1` reads them.
+  defp others(evidence, hash) do
+    known = :lists.map(fn found -> {:ok, evidence_hash(found)} end, Map.values(evidence))
+    :lists.filter(fn other -> other not in [{:ok, hash}, {:ok, nil}] end, known)
+  end
+
+  defp ambiguous?(row) do
+    row_number(row) == :error or
+      :lists.any(
+        fn key -> LogFilter.alias_of(key) in ["blockNumber", "blockHash"] end,
+        Map.keys(row)
+      )
+  end
+
+  defp numbers(row),
+    do:
+      :lists.map(
+        fn value -> row_number(%{"blockNumber" => value}) end,
+        spelled(row, "blockNumber")
+      )
+
+  defp hashes(row),
+    do: :lists.map(fn value -> row_hash(%{"blockHash" => value}) end, spelled(row, "blockHash"))
+
+  # The field's value under its own key, nil without one, and under each miscased key.
+  defp spelled(row, _field) when not is_map(row), do: [nil]
+
+  defp spelled(row, field) do
+    keys = :lists.filter(fn key -> LogFilter.alias_of(key) == field end, Map.keys(row))
+    :lists.map(fn key -> Map.get(row, key) end, [field | keys])
+  end
 
   # Read as the proof reads it, so a row never names a block to one and not to the other.
   defp row_number(row), do: LogProof.row_number(row)
