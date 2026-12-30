@@ -560,6 +560,23 @@ defmodule LassoCore.LogProofTest do
         &Map.update!(&1, "logs", fn l -> List.update_at(l, local, fun) end)
       )
 
+  describe "an all-zero bloom" do
+    @empty_root <<0x56E81F171BCC55A6FF8345E692C0F86E5B48E01B996CADC001622FB5E363B421::256>>
+
+    for {label, root, filter_groups, expected} <- [
+          {"with the empty receipts root rules out a filter", :empty, [[<<1::256>>]], :ruled_out},
+          {"with the empty receipts root rules out every log", :empty, [], :ruled_out},
+          {"with receipts rules out nothing", :full, [[<<1::256>>]], :possible},
+          {"with receipts admits every log", :full, [], :possible}
+        ] do
+      test label do
+        root = if unquote(root) == :empty, do: @empty_root, else: <<7::256>>
+        header = %{bloom: <<0::2048>>, receipts_root: root}
+        assert LogProof.bloom(header, unquote(filter_groups)) == unquote(expected)
+      end
+    end
+  end
+
   defp flip("0x"), do: "0x01"
 
   defp flip(data) do
