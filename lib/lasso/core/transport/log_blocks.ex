@@ -116,8 +116,8 @@ defmodule Lasso.Core.Transport.LogBlocks do
   only rows in those blocks are ever kept. A row whose `blockNumber` cannot be read makes the
   whole reply `:unreadable`. A log field a row repeats or spells in another case, `blockNumber`
   among them, has the value `:unreadable`, since clients differ on what it holds. A
-  `blockTimestamp` spelled in another case has the value `{:spelled, values}`, every value the
-  row gives under any spelling, so that a false one is seen beside a true one.
+  `blockTimestamp` given twice or spelled in another case has the value `{:spelled, values}`,
+  every value the row gives under any spelling, so that a false one is seen beside a true one.
   """
   @spec rows(iodata(), [non_neg_integer()]) ::
           %{optional(non_neg_integer()) => [map()]} | :unreadable
@@ -143,15 +143,20 @@ defmodule Lasso.Core.Transport.LogBlocks do
     kept =
       if spelled? and map_size(object) == length(pairs), do: kept, else: ambiguous(kept, pairs)
 
-    case for {key, value} <- pairs, timestamp_alias?(key), do: value do
-      [] -> {kept, outer}
-      values -> {spelled(kept, values), outer}
-    end
+    {timestamp(kept, pairs), outer}
   end
 
-  defp spelled(kept, values) do
-    exact = Map.get(kept, "blockTimestamp")
-    Map.put(kept, "blockTimestamp", {:spelled, [exact | values]})
+  defp timestamp(kept, pairs) do
+    given =
+      for {key, value} <- pairs,
+          key == "blockTimestamp" or timestamp_alias?(key),
+          do: {key, value}
+
+    case given do
+      [] -> kept
+      [{"blockTimestamp", _value}] -> kept
+      _spelled -> Map.put(kept, "blockTimestamp", {:spelled, :lists.map(&elem(&1, 1), given)})
+    end
   end
 
   defp ambiguous(kept, pairs) do

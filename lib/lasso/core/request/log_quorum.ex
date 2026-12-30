@@ -369,7 +369,6 @@ defmodule Lasso.RPC.LogQuorum do
   defp status(:settled), do: {:settled, nil, nil}
   defp status({:settled, reason}), do: {:settled, reason, nil}
   defp status(:other_disproven), do: {:other_disproven, nil, nil}
-  defp status({:other_disproven, reason}), do: {:other_disproven, reason, nil}
   defp status({:unavailable, {:behind, from}}), do: {:not_compared, :behind, from}
   defp status({:unavailable, {:peer_refused, reason}}), do: {:not_compared, flat(reason), nil}
   defp status({:unavailable, reason}), do: {:not_compared, flat(reason), nil}

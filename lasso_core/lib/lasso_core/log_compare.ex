@@ -22,7 +22,9 @@ defmodule LassoCore.LogCompare do
     * `{:only, side}`: the block holds logs on one side only;
     * `:unread`: a spelling the digest does not read stands in the block, so only a proof can
       say whether the rows differ;
-    * `:order`: the block came out of ascending order or twice on a side.
+    * `:order`: the block came out of ascending order or twice on a side, and both sides have
+      rows in it;
+    * `{:order, side}`: it did on the only side that has rows in it.
 
   A side is cut short when it is a per-block prefix of the other: every difference is a block
   the other side holds after this side's last block, except that this side's last block may
@@ -36,7 +38,7 @@ defmodule LassoCore.LogCompare do
           {non_neg_integer(), block_hash(), timestamp(), non_neg_integer(),
            binary() | :unreadable}
   @type blocks :: [block()] | :unreadable
-  @type kind :: :content | :fork | {:only, side()} | :unread | :order
+  @type kind :: :content | :fork | {:only, side()} | :unread | :order | {:order, side()}
   @type result ::
           :agree
           | {:differ, [{non_neg_integer(), kind()}], side() | :none}
@@ -104,6 +106,8 @@ defmodule LassoCore.LogCompare do
     :lists.sort(fn x, y -> x <= y end, Map.keys(both))
   end
 
+  defp kind(:order, :absent), do: {:order, :a}
+  defp kind(:absent, :order), do: {:order, :b}
   defp kind(:order, _b), do: :order
   defp kind(_a, :order), do: :order
   defp kind(:absent, _b), do: {:only, :b}

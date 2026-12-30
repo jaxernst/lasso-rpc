@@ -779,7 +779,8 @@ digests cost no second read.
 
 `compare/3` takes both lists and the range the request named. Within it, a block is
 `:content` (same hash, other rows), `:fork` (another hash), `{:only, side}`, `:order` (out of
-ascending order or given twice) or `:unread`. A row spelling the digest does not read, such as
+ascending order or given twice), `{:order, side}` (the same where the other side has no rows, so
+that disorder does not hide a one-sided block) or `:unread`. A row spelling the digest does not read, such as
 a case variant of a field name, a repeated key, a quantity that is no hex string or has
 leading zeros, or more than four topics, makes its block `:unread`, never equal, so it can cost a proof of that block but
 cannot hide a difference. A side is cut short when it is a per-block prefix of the other. The
@@ -885,25 +886,30 @@ heights at once; the first two steps run together, and each later step waits for
 An answer without rows in a block names no block there. The provider's header is a separate read
 that can come from another node, so the answer may have left logs out or be right on another
 branch, and the reads look the same. `LassoCore.Engine.Quorum` therefore lets neither answer
-replace the other over such a block unless its receipts hold no matching log, and otherwise ends
-in the dispute error, a third operator's backing notwithstanding. The lane that has the rows is
-still served, not compared, beside a peer known to be behind or after a proof that ran out of
-time before it read anything about those blocks.
+replace the other over such a block unless the receipts of the block the rows name hold no
+matching log, and otherwise ends in the dispute error, a third operator's backing
+notwithstanding. Receipts read by number are of the branch their source is on, so they never
+clear the answer without rows. The lane that has the rows is still served, not compared, beside a
+peer a finished proof shows to be behind.
+
+Every differing block is decided together, because an answer wrong at one height says nothing
+about which branch owns another. One answer is served over the other only when evidence disproves
+the other at every difference, up to the eight a proof covers.
 
 Two findings need no receipts: rows naming two blocks at one height disprove their own answer,
 since no chain holds both, and a checked header disproves a false `blockTimestamp` on rows that
 name its block, whichever read brought it and whether or not the receipts came. A
-`blockTimestamp` spelled in another case is held to the header as well. The transport's digest
+`blockTimestamp` spelled in another case or given twice is held to the header as well. The transport's digest
 leaves its block unread, so two answers that share one go to the proof instead of agreeing.
 
 Each answer keeps the tracked head snapshot of the instance that answered, recorded with its
 observation time when the attempt was sent, across failover and missing-block recovery. The proof
 makes up to two own-header reads per checked height, one per answering side; third-operator
-reads and retries can add calls. A proof that runs to its deadline because a read did not come
-back in time reports a disagreement it leaves unsettled as `proof_late`, as it does when its
-result comes after the deadline, and an answer it serves over a disproven one carries the same
-reason. Lasso infers an operator key from the known vendor
-or endpoint host ([Operator keys](LOG_VERIFICATION.md#operator-keys)); a third witness needs a
+reads and retries can add calls. Only a finished proof clears a difference the digests show; a
+block they could not read is none yet. When a read did not come back by the deadline, or the
+result comes after it, a request with such a difference ends in the dispute error as `proof_late`, and when the proof
+failed, as `unsettled`, whatever it had already found. Lasso infers an operator key from the
+known vendor or endpoint host ([Operator keys](LOG_VERIFICATION.md#operator-keys)); a third witness needs a
 key distinct from both answering keys, and evidence from an instance of either answering
 operator, or of an unknown one, never counts as a third operator's.
 

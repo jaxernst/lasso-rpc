@@ -435,7 +435,8 @@ defmodule Lasso.RPC.LogEvidence do
       bound: none,
       corroborated: none,
       backed: none,
-      refuted: none
+      refuted: none,
+      failed: true
     }
 
     {:log_proof, %{lane: verdicts, peer: verdicts, facts: facts}}
@@ -459,12 +460,19 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp named_in(_unreadable, _n), do: nil
 
+  # Receipts read by number are of the branch their source is on, which need not be the one an
+  # answer without rows was read from, so they never clear that answer.
   defp block_verdict(plan, selector, by_block, number) do
     rows = in_block(by_block, number)
 
-    if misdated?(plan, rows),
-      do: :contradicted,
-      else: LogEvidence.proven(selector, Map.get(plan.results, selector), plan.filter, rows)
+    if misdated?(plan, rows) do
+      :contradicted
+    else
+      case LogEvidence.proven(selector, Map.get(plan.results, selector), plan.filter, rows) do
+        :matched when rows == [] and elem(selector, 0) == :number -> :unproven
+        verdict -> verdict
+      end
+    end
   end
 
   # Any verified header of the block these rows name dates them, whichever read brought it and
