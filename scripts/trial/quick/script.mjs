@@ -6,8 +6,8 @@
 // to the next plan. A refusal rests that plan for its Retry-After, else 1 s doubling to 60 s.
 //
 // script-c is the default with three cheap additions. It also rests a plan after a refused connection or an attempt that
-// used its whole 1.5 s; an attempt cut short by the read's own deadline says nothing about the plan. Once a block time
-// it asks every plan for its block number, charged to that plan like any read, and skips a plan more than one block
+// used its whole 1.5 s; an attempt cut short by the read's own deadline says nothing about the plan. A little
+// more often than once a block it asks every plan for its block number, charged to that plan like any read, and skips a plan more than one block
 // behind the best of the others, or ahead of all the others on two checks in a row, since one provider alone can't
 // vouch for a block. A skipped plan gets no reads unless every plan is skipped.
 import { setTimeout as sleep } from "node:timers/promises";
@@ -49,7 +49,9 @@ export function script(urlOf, { checks = false } = {}) {
         p.skip = p.head < Math.max(...others) - 1 || p.ahead >= 2;
       }
     };
-    setInterval(check, BLOCK_MS).unref();
+    // Not the block time itself: checks at the same point in every block could keep finding the plan that gets blocks
+    // first alone ahead, and skip it while it is healthy.
+    setInterval(check, 0.9 * BLOCK_MS).unref();
     check();
   }
   let turn = 0;
