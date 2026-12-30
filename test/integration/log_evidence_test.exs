@@ -1915,6 +1915,28 @@ defmodule Lasso.Integration.LogEvidenceTest do
     end
   end
 
+  for {height, position} <- [{"first", 0}, {"second", 1}] do
+    test "logs whose block number does not read at a range's #{height} block are not refused as missing",
+         %{chain: chain} do
+      evidence = {:blocks, pair_blocks()}
+      number = Enum.at(pair(), unquote(position))["header"]["number"]
+
+      rows =
+        Enum.map(
+          honest_pair(),
+          &if(&1["blockNumber"] == number, do: Map.put(&1, "blockNumber", nil), else: &1)
+        )
+
+      no_logs = %{capabilities: %{unsupported_methods: ["eth_getLogs"]}}
+      add_upstreams(chain, [{"a", rows, evidence}, {"b", [], evidence, no_logs}], pair_head())
+
+      response = get_logs(chain, pair_filter(), meta_path(chain), false)
+      assert response["result"] == rows
+      assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+      assert_verdict({:unverified, :malformed_answer}, :independent)
+    end
+  end
+
   for {height, odd, late} <- [{"first", 0, 1}, {"second", 1, 0}] do
     test "an unreadable block hash at a range's #{height} block is held while the other's evidence is late",
          %{chain: chain} do

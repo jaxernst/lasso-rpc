@@ -387,6 +387,51 @@ defmodule LassoCore.LogEvidenceTest do
     end
   end
 
+  for {height, at} <- [{"first", 0}, {"second", 1}], hash <- [:named, nil] do
+    test "a log whose block number does not read is not missing from a range's #{height} block, hash #{hash || "unreadable"}" do
+      blocks = [{low, _}, {high, _}] = pair_blocks()
+      selectors = [{:number, low.number}, {:number, high.number}]
+      filter = %{"fromBlock" => hex(low.number), "toBlock" => hex(high.number)}
+
+      evidence =
+        Map.new(blocks, fn {block, _} -> {{:number, block.number}, {:verified, block}} end)
+
+      {_block, logs} = Enum.at(blocks, unquote(at))
+      {other, other_logs} = Enum.at(blocks, 1 - unquote(at))
+
+      unplaced = fn row ->
+        row = Map.put(row, "blockNumber", nil)
+        if unquote(hash), do: row, else: Map.put(row, "blockHash", nil)
+      end
+
+      judge = fn rows ->
+        verdict = LogEvidence.judge(selectors, evidence, filter, rows)
+        {verdict, LogEvidence.to_confirm(verdict, selectors, evidence, filter, rows)}
+      end
+
+      held = {{:unverified, :malformed_answer}, []}
+      assert judge.(Enum.map(logs, unplaced) ++ other_logs) == held
+      assert judge.(List.update_at(logs, 0, unplaced) ++ other_logs) == held
+
+      # A row that reads and is wrong still refuses the answer.
+      altered = &Map.put(&1, "data", "0x" <> String.duplicate("ff", 32))
+      rows = logs |> List.update_at(0, unplaced) |> List.update_at(-1, altered)
+      assert {{:contradicted, _}, []} = judge.(rows ++ other_logs)
+
+      # A row that names one block does not stand for the other's missing logs.
+      if unquote(hash) do
+        assert judge.(Enum.map(logs, unplaced)) ==
+                 {{:contradicted, :missing}, [{{:number, other.number}, other.hash}]}
+      end
+
+      # The same holds while the other block's evidence is missing.
+      evidence = Map.put(evidence, {:number, other.number}, {:unverified, :evidence_late})
+
+      assert {:unverified, :malformed_answer} =
+               LogEvidence.judge(selectors, evidence, filter, Enum.map(logs, unplaced))
+    end
+  end
+
   test "a repeated key at one block of a range hides no transaction hash mismatch at the other" do
     [{low, low_logs}, {high, high_logs}] = pair_blocks()
     selectors = [{:number, low.number}, {:number, high.number}]
