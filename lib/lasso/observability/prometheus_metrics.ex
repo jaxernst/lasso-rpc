@@ -16,6 +16,7 @@ defmodule Lasso.Observability.PrometheusMetrics do
   @capacity 4_096
   @probes 16
   @buckets [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30]
+  @le Enum.map(@buckets, &~s(le="#{&1}"))
   @methods ~w(eth_blockNumber eth_call eth_chainId eth_estimateGas eth_feeHistory
     eth_getBalance eth_getBlockByHash eth_getBlockByNumber eth_getCode eth_getLogs
     eth_getStorageAt eth_getTransactionByHash eth_getTransactionCount
@@ -423,7 +424,7 @@ defmodule Lasso.Observability.PrometheusMetrics do
 
   @doc "Additional bounded metric families as Prometheus text lines."
   def scrape do
-    rows = :ets.tab2list(@table)
+    rows = Enum.group_by(:ets.tab2list(@table), &elem(elem(&1, 1), 0))
 
     families =
       Enum.flat_map(@definitions, fn {name, type, help} ->
@@ -432,11 +433,8 @@ defmodule Lasso.Observability.PrometheusMetrics do
         [
           "# HELP #{name} #{help}",
           "# TYPE #{name} #{wire_type}"
-          | Enum.flat_map(rows, fn row ->
-              case elem(row, 1) do
-                {^name, labels} -> render(name, type, labels, row)
-                _ -> []
-              end
+          | Enum.flat_map(Map.get(rows, name, []), fn row ->
+              render(name, type, labels(elem(elem(row, 1), 1)), row)
             end)
         ]
       end)
@@ -463,42 +461,52 @@ defmodule Lasso.Observability.PrometheusMetrics do
       ]
   end
 
-  defp render(name, :counter, labels, row), do: [sample(name, elem(row, 2), labels)]
+  # A row's labels are encoded once and shared by all of its lines.
+  defp render(name, :counter, labels, row), do: [line(name, labels, elem(row, 2))]
 
   defp render(name, type, labels, row) when type in [:gauge, :counter_value],
-    do: [sample(name, elem(row, 3), labels)]
+    do: [line(name, labels, elem(row, 3))]
 
   defp render(name, :histogram, labels, row) do
+    bucket = name <> "_bucket"
+    prefix = if labels == "", do: "", else: labels <> ","
+
     {lines, _count} =
-      Enum.map_reduce(Enum.with_index(@buckets), 0, fn {boundary, index}, count ->
+      Enum.map_reduce(Enum.with_index(@le), 0, fn {le, index}, count ->
         count = count + elem(row, 4 + index)
-        {sample(name <> "_bucket", count, labels ++ [le: boundary]), count}
+        {line(bucket, prefix <> le, count), count}
       end)
 
     lines ++
       [
-        sample(name <> "_bucket", elem(row, 2), labels ++ [le: "+Inf"]),
-        sample(name <> "_count", elem(row, 2), labels),
-        sample(name <> "_sum", elem(row, 3) / 1_000_000, labels)
+        line(bucket, prefix <> ~s(le="+Inf"), elem(row, 2)),
+        line(name <> "_count", labels, elem(row, 2)),
+        line(name <> "_sum", labels, elem(row, 3) / 1_000_000)
       ]
   end
 
   @doc "Formats one exposition line, encoding profile and provider labels."
-  def sample(name, value, labels) do
-    encoded =
-      Enum.map_join(labels, ",", fn {key, item} ->
-        item = if key in [:profile, :provider], do: identity(item), else: item
-        ~s(#{key}="#{escape(item)}")
-      end)
+  def sample(name, value, labels), do: line(name, labels(labels), value)
 
-    if encoded == "", do: "#{name} #{value}", else: "#{name}{#{encoded}} #{value}"
+  defp labels(labels) do
+    Enum.map_join(labels, ",", fn {key, item} ->
+      item = if key in [:profile, :provider], do: identity(item), else: item
+      ~s(#{key}="#{escape(item)}")
+    end)
   end
 
+  defp line(name, "", value), do: "#{name} #{value}"
+  defp line(name, labels, value), do: "#{name}{#{labels}} #{value}"
+
   defp escape(value) do
-    value
-    |> to_string()
-    |> String.replace("\\", "\\\\")
-    |> String.replace("\n", "\\n")
-    |> String.replace("\"", "\\\"")
+    value = to_string(value)
+
+    if :binary.match(value, ["\\", "\n", "\""]) == :nomatch,
+      do: value,
+      else:
+        value
+        |> String.replace("\\", "\\\\")
+        |> String.replace("\n", "\\n")
+        |> String.replace("\"", "\\\"")
   end
 end
