@@ -309,7 +309,8 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
       with_decline_writer(tenant, mode, fn ->
         releases = Settle.listen([:lasso, :upstream_admission, :released])
         instance = Catalog.lookup_instance_id(tenant.profile, 31_337, fleet.name)
-        %{reservations: reservations, used_bytes: used_bytes} = ByteBudget.stats()
+        # An earlier test's request can still be releasing its reservation.
+        await_no_reservations()
 
         wire =
           tenant.rpc_url
@@ -320,21 +321,23 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
         Rpc.send!(wire, "eth_getBlockByNumber", ["0x2710", false])
         assert_receive {:decline_writer_paused, request}, 2_000
         monitor = Process.monitor(request)
-        assert %{reservations: active, used_bytes: active_bytes} = ByteBudget.stats()
-        assert active == reservations + 1
-        assert active_bytes > used_bytes
+        assert %{reservations: 1, used_bytes: active_bytes} = ByteBudget.stats()
+        assert active_bytes > 0
 
         Rpc.close!(wire)
-
-        Settle.await("socket releases its item reservation", fn ->
-          case ByteBudget.stats() do
-            %{reservations: ^reservations, used_bytes: ^used_bytes} -> {:ok, :released}
-            other -> other
-          end
-        end)
+        await_no_reservations()
 
         check.({request, monitor}, releases, instance, tenant)
       end)
+    end)
+  end
+
+  defp await_no_reservations do
+    Settle.await("every item reservation is released", fn ->
+      case ByteBudget.stats() do
+        %{reservations: 0, used_bytes: 0} -> {:ok, :released}
+        other -> other
+      end
     end)
   end
 
