@@ -1,6 +1,7 @@
 defmodule Lasso.RPC.Transport.WebSocket.ClientTest do
   use ExUnit.Case, async: false
 
+  alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.RPC.Transport.WebSocket.Client
 
   defmodule Handler do
@@ -231,7 +232,7 @@ defmodule Lasso.RPC.Transport.WebSocket.ClientTest do
   test "fails closed when the resolver rejects any answer set" do
     server = start_server(self())
 
-    assert {:error, {:network_error, "blocked answer"}} =
+    assert {:error, {:local_capacity_rejection, :dial_refused}} =
              Client.start_link(
                "ws://blocked.example.test:#{server.port}/rpc",
                Handler,
@@ -243,6 +244,17 @@ defmodule Lasso.RPC.Transport.WebSocket.ClientTest do
 
     refute_receive {:handshake, _request}, 150
     stop_server(server)
+  end
+
+  test "a hostname ordinary DNS can't resolve counts against the upstream" do
+    assert {:error, {:network_error, :dns_resolution_failed} = error} =
+             Client.start_link("ws://missing.invalid/rpc", Handler, %{owner: self()},
+               owner: self(),
+               resolver: nil
+             )
+
+    assert %JError{category: :network_error, breaker_penalty?: true} =
+             JError.from(error, provider_id: "missing", transport: :ws)
   end
 
   test "rejects URL fragments before DNS resolution" do

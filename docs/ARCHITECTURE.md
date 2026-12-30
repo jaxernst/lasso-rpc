@@ -1701,8 +1701,8 @@ connection uses it, so a refusal takes effect for a hostname as its connections
 are replaced, and for a literal origin on its next send. Identity probes and
 head polls count a refusal as local, so it leaves provider health and readiness
 unchanged; a failed connect or TLS handshake still counts against the upstream.
-A WebSocket connection treats the same result as a failed connection and follows
-its reconnect handling.
+When the resolver refuses a WebSocket connection, no circuit records a failure
+either, and the connection retries on its reconnect schedule.
 
 ### Shared provider capacity
 

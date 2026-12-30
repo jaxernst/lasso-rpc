@@ -156,14 +156,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Client do
   end
 
   defp connect(url, opts) do
-    resolver =
-      Keyword.get_lazy(opts, :resolver, fn ->
-        Application.get_env(
-          :lasso,
-          :custom_origin_resolver,
-          &OriginResolver.resolve_addresses/1
-        )
-      end)
+    resolver = Keyword.get(opts, :resolver, Application.get_env(:lasso, :custom_origin_resolver))
 
     timeout = Keyword.get(opts, :connect_timeout, @default_connect_timeout)
     deadline = System.monotonic_time(:millisecond) + timeout
@@ -173,14 +166,27 @@ defmodule Lasso.RPC.Transport.WebSocket.Client do
 
     with :ok <- ProviderHeaders.validate_url_auth(%{ws_url: url, headers: headers}),
          {:ok, uri} <- parse_url(clean_url),
-         {:ok, addresses} <- OriginResolver.resolve(uri.host, resolver) do
+         {:ok, addresses} <- resolve(uri.host, resolver) do
       addresses
       |> order_addresses(opts)
       |> connect_addresses(uri, Keyword.put(opts, :extra_headers, headers ++ auth), deadline, nil)
     else
       {:error, {:network_error, _reason} = error} -> {:error, error}
+      {:error, {:local_capacity_rejection, :dial_refused} = refused} -> {:error, refused}
       {:error, reason} -> {:error, {:network_error, reason}}
       _other -> {:error, {:network_error, :invalid_resolver_result}}
+    end
+  end
+
+  defp resolve(host, nil),
+    do: OriginResolver.resolve(host, &OriginResolver.resolve_addresses/1)
+
+  # A custom resolver's refusal is the host's own decision, as for an HTTP dial, so it never
+  # counts against the upstream.
+  defp resolve(host, resolver) do
+    case OriginResolver.resolve(host, resolver) do
+      {:ok, addresses} -> {:ok, addresses}
+      {:error, _reason} -> {:error, {:local_capacity_rejection, :dial_refused}}
     end
   end
 
