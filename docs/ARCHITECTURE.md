@@ -877,8 +877,9 @@ held is released when the request ends. The proof reads the answers the Engine c
 including a lane answer missing-block recovery restored.
 
 An evidence fetch the proof has started isn't cancelled when the request ends or the client
-leaves. It fills the cache for the next request and goes on for up to about 4 s: two routes of 2 s
-each, the second asked when the first doesn't answer. Until then it holds its fetch slot, and its
+leaves. It fills the cache for the next request. Its first route may run its full 2 s, and a second
+is asked only if a request is still waiting when the first ends, so with no other request waiting
+the fetch ends within about 2.5 s. Until then it holds its fetch slot, and its
 reads count against each provider's rate allowance. A proof's own header reads stop at its deadline.
 
 ### Log answer observation

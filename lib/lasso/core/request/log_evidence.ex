@@ -706,7 +706,7 @@ defmodule Lasso.RPC.LogEvidence do
 
   # Sides naming different blocks are told apart by one instance of an operator that answered
   # neither: its headers by number for every differing block, read at once, each holding one of
-  # the node's fetch slots. An instance that does not return all of them in time gives way to the
+  # the node's header slots. An instance that does not return all of them in time gives way to the
   # next, which is asked for all of them again, while the proof's deadline allows. Where a side
   # has no evidence of the block that instance names, such as a block in which only the other side
   # has rows, that block's evidence is fetched by hash and the side's rows judged against it. Per
