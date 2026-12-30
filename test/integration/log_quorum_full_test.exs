@@ -1015,7 +1015,9 @@ defmodule Lasso.Integration.LogQuorumFullTest do
         add_upstreams(chain, [{"a", lane_rows, lane_up}, {"b", peer_rows, peer_up}])
         put_heights(chain, [{"a", block_number() + 2}, {"b", block_number() + 2}])
 
-        assert %{dispute: :header_gap} = meta(chain, block_filter())
+        # Nothing can settle rows only the peer has, so nothing is read for them.
+        expected = if unquote(side) == :lane, do: :unsettled, else: :header_gap
+        assert %{dispute: ^expected} = meta(chain, block_filter())
         assert_released(context, :any)
       end
     end
@@ -1266,19 +1268,19 @@ defmodule Lasso.Integration.LogQuorumFullTest do
              {"a", :below, :empty, by_number: :lagging},
              {"b", :stale, :orphan},
              {"c", :stale, :orphan}
-           ], :unknown, {:error, :header_gap}},
+           ], :unknown, {:error, :unsettled}},
           {"the same with fresh heads ends in the error",
            [
              {"a", :below, :empty, by_number: :lagging},
              {"b", :stale, :orphan},
              {"c", :stale, :orphan}
-           ], :fresh, {:error, :header_gap}},
+           ], :fresh, {:error, :unsettled}},
           {"the same without a third ends in the error",
            [{"a", :below, :empty, by_number: :lagging}, {"b", :stale, :orphan}], :fresh,
-           {:error, :header_gap}},
+           {:error, :unsettled}},
           {"a rightly empty lane whose header node has no blocks ends in the error under fresh heads",
            [{"a", :below, :empty, by_number: :absent}, {"b", :stale, :orphan}], :fresh,
-           {:error, :header_gap}},
+           {:error, :unsettled}},
           {"a rightly empty lane with a coherent header beside a peer and third on the orphan " <>
              "ends in the error",
            [{"a", :below, :empty}, {"b", :stale, :orphan}, {"c", :stale, :orphan}], :fresh,
@@ -1288,10 +1290,10 @@ defmodule Lasso.Integration.LogQuorumFullTest do
              {"a", :below, :canon, by_number: :lagging},
              {"b", :full, :canon},
              {"c", :full, :canon}
-           ], :fresh, {:error, :header_gap}},
+           ], :fresh, {:error, :unsettled}},
           {"a lane truly behind, its head below the top, ends in the error beside the complete peer",
            [{"a", :below, :lagging}, {"b", :full, :canon}, {"c", :full, :canon}], :lane_behind,
-           {:error, :header_gap}},
+           {:error, :unsettled}},
           {"a complete lane beside a peer whose header lags under a fresh head ends in the error",
            [
              {"a", :full, :canon},
@@ -1393,18 +1395,18 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert_released(context)
     end
 
-    test "whose own header, read over that socket, lacks the top block ends in the error",
+    test "has its own header read over that socket beside a peer without the top block",
          %{chain: chain} = context do
       top = block()
       below = at(top, block_number() - 1)
       honest = rows_of(below) ++ rows_of(top)
       quiet = %{background_observations: false}
       canon = Map.merge(fixture(blocks([below, top])), quiet)
-      low = Map.merge(fixture(blocks([below])), Map.put(quiet, :transport, :ws))
+      low = Map.merge(fixture(blocks([below])), quiet)
 
       add_upstreams(chain, [
-        {"a", rows_of(below), low},
-        {"b", honest, canon},
+        {"a", honest, Map.put(canon, :transport, :ws)},
+        {"b", rows_of(below), low},
         {"c", honest, canon}
       ])
 
@@ -1593,7 +1595,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       behind = %{block: :absent, head: number - 1}
       add_upstreams(chain, [{"a", [], behind}, {"b", block["logs"], fixture(block)}])
 
-      assert %{dispute: :header_gap} = meta(chain, block_filter())
+      assert %{dispute: :unsettled} = meta(chain, block_filter())
 
       assert_released(context)
     end
@@ -1609,7 +1611,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
         {"b", rows_of(peer), fixture(peer)}
       ])
 
-      assert %{dispute: :header_gap} = meta(chain, block_filter())
+      assert %{dispute: :unsettled} = meta(chain, block_filter())
 
       assert_released(context)
     end
@@ -1628,7 +1630,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
         {"c", [], fixture(blocks([first, below, top]))}
       ])
 
-      assert %{dispute: :header_gap} = meta(chain, block_filter())
+      assert %{dispute: :unsettled} = meta(chain, block_filter())
 
       assert_released(context)
     end
@@ -1645,7 +1647,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
         {"c", [], fixture(blocks([emptied(block)]))}
       ])
 
-      assert %{dispute: :header_gap} = meta(chain, block_filter())
+      assert %{dispute: :unsettled} = meta(chain, block_filter())
 
       assert_released(context)
     end

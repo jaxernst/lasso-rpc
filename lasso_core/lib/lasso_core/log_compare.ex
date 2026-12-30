@@ -17,11 +17,15 @@ defmodule LassoCore.LogCompare do
   `compare/3` reads only the blocks in the requested range and says where they
   differ, never which side is right:
 
-    * `:content`: the same block hash with other rows, or another timestamp on both sides;
+    * `:content`: the same block hash with a known difference: another count of rows, another
+      digest or another timestamp, whatever else about the block is unreadable;
+    * `:unbound`: a known difference where the sides name no one block;
     * `:fork`: another block hash at the same height;
     * `{:only, side}`: the block holds logs on one side only;
-    * `:unread`: a spelling the digest does not read stands in the block, so only a proof can
-      say whether the rows differ;
+    * `:unread`: the same block hash, no known difference and a spelling the digest does not
+      read, so only a proof can say whether the rows differ;
+    * `:unnamed`: no known difference, but only one side names a readable block hash or a hash
+      does not read;
     * `:order`: the block came out of ascending order or twice on a side, and both sides have
       rows in it;
     * `{:order, side}`: it did on the only side that has rows in it.
@@ -38,7 +42,15 @@ defmodule LassoCore.LogCompare do
           {non_neg_integer(), block_hash(), timestamp(), non_neg_integer(),
            binary() | :unreadable}
   @type blocks :: [block()] | :unreadable
-  @type kind :: :content | :fork | {:only, side()} | :unread | :order | {:order, side()}
+  @type kind ::
+          :content
+          | :unbound
+          | :fork
+          | {:only, side()}
+          | :unread
+          | :unnamed
+          | :order
+          | {:order, side()}
   @type result ::
           :agree
           | {:differ, [{non_neg_integer(), kind()}], side() | :none}
@@ -115,16 +127,27 @@ defmodule LassoCore.LogCompare do
 
   # A timestamp on one side only is equal: providers differ on sending it.
   defp kind({hash_a, time_a, count_a, digest_a}, {hash_b, time_b, count_b, digest_b}) do
+    bound? = is_binary(hash_a) and hash_a == hash_b
+
+    known? =
+      count_a != count_b or differ?(digest_a, digest_b) or
+        differ?(seconds(time_a), seconds(time_b))
+
+    unread? = :lists.member(:unreadable, [hash_a, hash_b, digest_a, digest_b, time_a, time_b])
+
     cond do
       is_binary(hash_a) and is_binary(hash_b) and hash_a != hash_b -> :fork
-      hash_a != hash_b or hash_a == :unreadable -> :unread
-      digest_a == :unreadable or digest_b == :unreadable -> :unread
-      time_a == :unreadable or time_b == :unreadable -> :unread
-      different_time?(seconds(time_a), seconds(time_b)) -> :content
-      count_a == count_b and digest_a == digest_b -> :same
-      true -> :content
+      known? and bound? -> :content
+      known? -> :unbound
+      hash_a == hash_b and not unread? -> :same
+      bound? -> :unread
+      true -> :unnamed
     end
   end
+
+  # Only two values that both read can differ.
+  defp differ?(a, b),
+    do: a not in [:missing, :unreadable] and b not in [:missing, :unreadable] and a != b
 
   @doc """
   A `blockTimestamp` in seconds. A value above 99,999,999,999 is in milliseconds and keeps its
@@ -133,9 +156,6 @@ defmodule LassoCore.LogCompare do
   @spec seconds(timestamp()) :: timestamp()
   def seconds(value) when is_integer(value) and value > 99_999_999_999, do: div(value, 1_000)
   def seconds(value), do: value
-
-  defp different_time?(a, b) when is_integer(a) and is_integer(b), do: a != b
-  defp different_time?(_a, _b), do: false
 
   defp cut_short(differences, indexed_a, indexed_b) do
     cond do

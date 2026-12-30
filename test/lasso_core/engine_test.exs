@@ -86,8 +86,7 @@ defmodule LassoCore.EngineTest do
       settings = %{
         wait_us: pick([50_000, 200_000, 2_000_000, 2_000_000]),
         proof_us: pick([100_000, 300_000]),
-        prove_max: pick([1, 2, 8]),
-        on_dispute: pick([:error, :serve_marked])
+        prove_max: pick([1, 2, 8])
       }
 
       policy = %{
@@ -135,10 +134,10 @@ defmodule LassoCore.EngineTest do
       Engine.step(Engine.new(policy, deadline), signed, 0, 0)
     end
 
-    settings = %{wait_us: 1, proof_us: 1, prove_max: 1, on_dispute: :error}
+    settings = %{wait_us: 1, proof_us: 1, prove_max: 1}
     quorum = %{policy | settle: {:log_quorum, settings}}
 
-    for outside <- [%{settings | prove_max: 0}, %{settings | on_dispute: :serve}] do
+    for outside <- [%{settings | prove_max: 0}, %{settings | proof_us: 0}] do
       assert_raise FunctionClauseError, fn ->
         Engine.new(%{quorum | settle: {:log_quorum, outside}}, deadline)
       end

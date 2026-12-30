@@ -281,8 +281,8 @@ defmodule LassoCore.LogEvidence do
   names another hash, a row with a field the proof cannot read contradicts verified receipts,
   unless its hash and transaction index read and put it past them: no log there has such a
   field, and a row passed over could hide one altered or missing. A side with
-  no rows there, or rows naming another hash, is `:confirm`: contradicted only once its own
-  upstream's header read now by number names that hash. Late, missing or unreadable evidence,
+  no rows there, or rows naming another hash, is `:confirm`: these receipts
+  are of a block it never named, so they disprove nothing. Late, missing or unreadable evidence,
   rows past the receipts or proven only by a bloom, and transaction hashes the receipts disagree
   with are `:unproven`.
   """
@@ -327,17 +327,6 @@ defmodule LassoCore.LogEvidence do
       verdict -> verdict
     end
   end
-
-  @doc """
-  Whether a side's rows in one block include one the block's receipts in `evidence` cannot
-  judge: at or past the count of its receipts, or in a block its bloom rules out, as a log some
-  chains add outside the receipts is.
-  """
-  @spec outside_receipts?(evidence() | nil, [map()] | :unreadable) :: boolean()
-  def outside_receipts?(evidence, rows) when is_list(rows),
-    do: elem(committed(rows, %{block: evidence}), 1) != nil
-
-  def outside_receipts?(_evidence, _rows), do: false
 
   defp proven_receipts(selector, evidence, filter, rows, named?) do
     case judge([selector], %{selector => evidence}, filter, rows, :proven) do

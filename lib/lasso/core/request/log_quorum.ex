@@ -34,8 +34,7 @@ defmodule Lasso.RPC.LogQuorum do
   @settings %{
     wait_us: 500_000,
     proof_us: 500_000,
-    prove_max: 8,
-    on_dispute: LassoCore.LogEvidence.on_dispute()
+    prove_max: 8
   }
 
   # Candidates looked at for a peer before the comparison is refused.
@@ -337,7 +336,7 @@ defmodule Lasso.RPC.LogQuorum do
 
     proven =
       Enum.count(differences, fn {_n, _kind, sides} ->
-        Enum.any?(Tuple.to_list(sides), &(&1 in [:matched, :contradicted, :omitted]))
+        Enum.any?(Tuple.to_list(sides), &(&1 in [:matched, :contradicted]))
       end)
 
     {status, reason, from} = status(verdict)
@@ -367,7 +366,6 @@ defmodule Lasso.RPC.LogQuorum do
 
   defp status(:agreed), do: {:compared, nil, nil}
   defp status(:settled), do: {:settled, nil, nil}
-  defp status({:settled, reason}), do: {:settled, reason, nil}
   defp status(:other_disproven), do: {:other_disproven, nil, nil}
   defp status({:unavailable, {:behind, from}}), do: {:not_compared, :behind, from}
   defp status({:unavailable, {:peer_refused, reason}}), do: {:not_compared, flat(reason), nil}

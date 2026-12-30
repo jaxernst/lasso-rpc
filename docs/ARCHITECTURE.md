@@ -778,14 +778,18 @@ before. Settlement asks for it on the HTTP transport's own pass over each answer
 digests cost no second read.
 
 `compare/3` takes both lists and the range the request named. Within it, a block is
-`:content` (same hash, other rows), `:fork` (another hash), `{:only, side}`, `:order` (out of
-ascending order or given twice), `{:order, side}` (the same where the other side has no rows, so
-that disorder does not hide a one-sided block) or `:unread`. A row spelling the digest does not read, such as
+`:content` (same hash and a known difference: another count of rows, digest or timestamp),
+`:unbound` (a known difference where the sides name no one block), `:fork` (another hash),
+`{:only, side}`, `:order` (out of ascending order or given twice), `{:order, side}` (the same
+where the other side has no rows, so that disorder does not hide a one-sided block), `:unread`
+(same hash, no known difference and a field the digest does not read) or `:unnamed` (no known
+difference, and no hash both sides name). An unreadable field never hides a difference in
+another that reads. A row spelling the digest does not read, such as
 a case variant of a field name, a repeated key, a quantity that is no hex string or has
-leading zeros, or more than four topics, makes its block `:unread`, never equal, so it can cost a proof of that block but
-cannot hide a difference. A side is cut short when it is a per-block prefix of the other. The
-comparison never says which side is right; proving the differing blocks
-([Log proofs](#log-proofs)) does. Rows outside the range are the filter check's to catch: an
+leading zeros, or more than four topics, makes its block at least `:unread`, never equal, so it
+can cost a proof of that block but cannot hide a difference. A side is cut short when it is a
+per-block prefix of the other. The comparison never says which side is right; proving the
+differing blocks ([Log proofs](#log-proofs)) does. Rows outside the range are the filter check's to catch: an
 answer is compared only after passing it, and one that fails it is a failed attempt.
 
 ### Wide log answer settlement
@@ -852,49 +856,26 @@ would, and where the walk alone skips its last candidate on a declared limit and
 terminal error from the primary walk ends the request immediately. A terminal error from the
 peer enters error selection, so a held range error wins over invalid params from the peer.
 
-The proof reads within its fetch slots and deadline, in this order. Each step reads all its
-heights at once; the first two steps run together, and each later step waits for the one before:
+A proof is asked for only when it can settle the answers: every differing block is one both
+sides name, up to eight of them, or none has a known difference, or the peer's only difference is
+a missing tail, where the first eight blocks are read. Any other difference ends in the dispute
+error at once, without a read. Within its fetch slots and deadline the proof makes two kinds of
+read, all beside each other:
 
-- evidence for each differing block, from every instance of either answering operator last.
-  For a fork the first evidence read uses the height. For other differences it uses a hash
-  named by a side's rows when available, and the height otherwise. Each evidence fetch reads
-  the header, then the receipts;
-- each side's own header by number at every height where the answers name different blocks or
-  only one has rows, from the provider that answered it, since a provider can answer logs from
-  one node and headers from another;
-- one third operator's header by number at each height where the sides name different blocks;
-- for rows their own header disowns, the receipts of the block they name, by hash, with the
-  other side's provider asked last. An answer without rows there is judged against the same
-  receipts;
-- when the sides name different blocks somewhere, or one side's rows name two at one height,
-  and at least one side is not disproven, headers by number for every differing height from
-  one instance of a known operator that answered neither side, within the request's routing scope, so that with one side disproven a
-  third header can still refute the other; an instance that does not return them all in time
-  gives way to the next, which is asked for all of them again, though the headers it did return
-  can still refute a side, and a block one answer has no evidence of yet is fetched by hash;
-- with that fetch, a block an answer's rows name that the other side's own header names too.
-  A header backs an answer only by the block it names, so when that block could be read, an
-  answer whose rows its receipts contradict is disproven, whoever's header names the block. So is one with
-  a row at that height that `LogProof` cannot read, a repeated or re-cased field it reads included, when
-  no row there names another block and `LogProof` can read the request's filter.
-  Only a row whose `blockHash` and `transactionIndex` read and put it past the receipts is excused. Held as unverified, as the narrow check holds it, such an
-  answer could be served over a disproven peer. An answer
-  without rows at a height is held to the block its own provider's header names, unless a third
-  operator's header names another block there, and when that block holds logs it is reported as
-  `omitted`, never as disproven.
+- evidence for each block, its header and then its receipts, by the hash a side's rows name when
+  there is one and by height otherwise. Every instance of either answering operator is asked last;
+- for a missing tail, each side's own header by number, from the provider that answered.
 
-An answer without rows in a block names no block there. The provider's header is a separate read
-that can come from another node, so the answer may have left logs out or be right on another
-branch, and the reads look the same. `LassoCore.Engine.Quorum` therefore lets neither answer
-replace the other over such a block unless the receipts of the block the rows name hold no
-matching log, and otherwise ends in the dispute error, a third operator's backing
-notwithstanding. Receipts read by number are of the branch their source is on, so they never
-clear the answer without rows. The lane that has the rows is still served, not compared, beside a
-peer a finished proof shows to be behind.
+Receipts judge only rows that name their block. An answer without rows in a block names none, so
+receipts neither match nor disprove it, and a header read by number is reported as a fact and
+disproves no one. `LassoCore.Engine.Quorum` then serves an answer over the other only when, at
+every known difference, receipts match it and disprove the other.
 
-Every differing block is decided together, because an answer wrong at one height says nothing
-about which branch owns another. One answer is served over the other only when evidence disproves
-the other at every difference, up to the eight a proof covers.
+This is deliberately narrow. Near the newest block, both providers' headers and a third
+operator's can all name an abandoned block, so asking more providers cannot show which answer is
+right, and each rule for weighing such witnesses had a reorg that made it replace a right answer.
+The price is more retryable errors, listed in
+[Wide ranges](LOG_VERIFICATION.md#wide-ranges).
 
 Two findings need no receipts: rows naming two blocks at one height disprove their own answer,
 since no chain holds both, and a checked header disproves a false `blockTimestamp` on rows that
@@ -903,15 +884,12 @@ name its block, whichever read brought it and whether or not the receipts came. 
 leaves its block unread, so two answers that share one go to the proof instead of agreeing.
 
 Each answer keeps the tracked head snapshot of the instance that answered, recorded with its
-observation time when the attempt was sent, across failover and missing-block recovery. The proof
-makes up to two own-header reads per checked height, one per answering side; third-operator
-reads and retries can add calls. Only a finished proof clears a difference the digests show; a
-block they could not read is none yet. When a read did not come back by the deadline, or the
-result comes after it, a request with such a difference ends in the dispute error as `proof_late`, and when the proof
+observation time when the attempt was sent, across failover and missing-block recovery. Only a
+finished proof clears a difference the digests show; a block they could not read is none yet.
+When a read did not come back by the deadline, or the result is handed over at or after it, a
+request with such a difference ends in the dispute error as `proof_late`, and when the proof
 failed, as `unsettled`, whatever it had already found. Lasso infers an operator key from the
-known vendor or endpoint host ([Operator keys](LOG_VERIFICATION.md#operator-keys)); a third witness needs a
-key distinct from both answering keys, and evidence from an instance of either answering
-operator, or of an unknown one, never counts as a third operator's.
+known vendor or endpoint host ([Operator keys](LOG_VERIFICATION.md#operator-keys)).
 
 Each compared request emits one `[:lasso, :rpc, :log_quorum, :outcome]` event with the chain,
 the `status` as `outcome` and the `reason`, which `lasso_rpc_log_comparisons_total` counts; it

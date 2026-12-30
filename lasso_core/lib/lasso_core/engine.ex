@@ -74,7 +74,8 @@ defmodule LassoCore.Engine do
   it leaves no error to answer with. `LassoCore.Engine.Quorum` decides settlement from the held
   answers, and a difference sends one proof,
   `{:dispatch, id, :evidence, :none, {:log_proof, blocks}, until}`,
-  which spends no send and reports `{:log_proof, %{lane: [verdict], peer: [verdict]}}`. A wait
+  which spends no send and reports `{:log_proof, %{lane: [verdict], peer: [verdict], facts: facts}}`;
+  one reported at or after `until` is late. A wait
   emits `{:timer, at_us}`, which replaces any earlier timer; the runner delivers `:timeout` at
   the earlier of the timer and the deadline. The finish adds `log_quorum: verdict`; at the
   finish the shell releases every accepted answer except the one the reply names.
@@ -688,7 +689,7 @@ defmodule LassoCore.Engine do
         settle_quorum(%{state | quorum: Quorum.peer(quorum, peer(id, result))}, now_us)
 
       :evidence ->
-        settle_quorum(%{state | quorum: Quorum.proven(quorum, result)}, now_us)
+        settle_quorum(%{state | quorum: Quorum.proven(quorum, result, now_us)}, now_us)
     end
   end
 
