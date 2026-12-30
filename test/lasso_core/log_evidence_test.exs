@@ -300,13 +300,23 @@ defmodule LassoCore.LogEvidenceTest do
 
       assert omission.([number], %{number => evidence}, stray) == missing
 
-      # A row whose number does not read, or a block whose height is not known, shows no such row.
+      # So does one beside a block judged by hash, though its evidence is not in hand.
+      late = %{
+        number => evidence,
+        {:number, ctx.number + 1} => {:unverified, :evidence_late},
+        next => {:unverified, :evidence_late}
+      }
+
+      asked = [Map.put(hd(stray), "blockNumber", hex(ctx.number + 1))]
+      assert omission.([number, next], late, stray) == missing
+      assert omission.([number, next], late, asked) == {:unverified, :omitted}
+
+      # A row whose number does not read shows no such row.
       unclear = [
         Map.merge(hd(stray), %{"blocknumber" => hex(ctx.number + 8), "blockHash" => @fork})
       ]
 
       assert omission.([number], %{number => evidence}, unclear) == {:unverified, :omitted}
-      assert omission.([number, next], %{number => evidence}, stray) == {:unverified, :omitted}
     end
 
     test "refuses an empty answer to a request that names its block by hash", ctx do

@@ -1264,6 +1264,35 @@ defmodule Lasso.Integration.LogEvidenceTest do
     end
   end
 
+  # `a` is held over a side block at the first height and has no rows at the second, where the
+  # receipts hold none. `b` invents logs there: they are wrong whichever block is on the chain, so
+  # they end nothing, and `c` still backs `a`.
+  test "an alternate with invented logs where the held answer has none leaves the rest to back it",
+       %{chain: chain} do
+    [first, second] = pair()
+    [n, m] = for block <- [first, second], do: block["header"]["number"]
+    {side, quiet} = {moved(first), quiet(second)}
+    held = named(first["logs"], side["header"]["hash"])
+    made_up = first["logs"] ++ named(second["logs"], quiet["header"]["hash"])
+    others = {:blocks, %{n => first, m => quiet}}
+
+    add_upstreams(
+      chain,
+      [
+        {"a", held, {:blocks, %{n => side, m => quiet}}},
+        {"b", made_up, others},
+        {"c", held, others}
+      ],
+      pair_head()
+    )
+
+    response = get_logs(chain, pair_filter(), meta_path(chain), false)
+    assert response["result"] == held
+    assert response["lasso_meta"]["selected_provider"]["id"] == "c"
+    assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+    assert_receive {:verdict, _, %{provider_id: "b", verdict: :contradicted}}, 2_000
+  end
+
   # Whichever provider answers and whichever supplies the evidence, the caller gets the right
   # answer or the error, never the fork's logs.
   for strategy <- ["priority", "load-balanced"] do
