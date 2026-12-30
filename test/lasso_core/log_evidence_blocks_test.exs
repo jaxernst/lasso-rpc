@@ -301,6 +301,39 @@ defmodule LassoCore.LogEvidenceBlocksTest do
     assert LogBlocks.rows(wide(block, nested), [block.number])[block.number] == logs
   end
 
+  test "a row keeps every blockTimestamp it gives, a key given twice included", ctx do
+    ctx = ctx.blocks["arbitrum_535543687"]
+    number = ctx.block.number
+
+    read = fn stamps ->
+      members = for {key, value} <- stamps, do: ~s(,"#{key}":"#{value}")
+
+      logs =
+        for log <- ctx.logs do
+          json = log |> Map.delete("blockTimestamp") |> Jason.encode!()
+          String.trim_trailing(json, "}") <> Enum.join(members) <> "}"
+        end
+
+      raw = ~s({"jsonrpc":"2.0","id":1,"result":[#{Enum.join(logs, ",")}]})
+      %{^number => rows} = LogBlocks.rows(raw, [number])
+      proven(ctx, rows)
+    end
+
+    right = {"blockTimestamp", hex(ctx.block.timestamp)}
+    wrong = {"blockTimestamp", hex(ctx.block.timestamp + 1)}
+    other = {"BlockTimestamp", hex(ctx.block.timestamp)}
+
+    assert read.([right]) == :matched
+    assert read.([right, right]) == :matched
+    assert read.([right, right, other]) == :matched
+
+    for stamps <- [[wrong, right], [right, wrong]] do
+      assert read.(stamps) == :contradicted
+      assert read.(stamps ++ [other]) == :contradicted
+      assert read.([other | stamps]) == :contradicted
+    end
+  end
+
   defp verdict(ctx, rows, evidence \\ :proof) do
     evidence = if evidence == :proof, do: {:verified, ctx.block}, else: evidence
     %{} = by_block = LogBlocks.rows(wide(ctx.block, rows), [ctx.block.number])

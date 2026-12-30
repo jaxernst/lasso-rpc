@@ -145,6 +145,12 @@ defmodule Lasso.Test.LogUpstreams do
           })
         )
 
+    # A result as JSON text, for what a decoded term cannot hold, such as a key given twice.
+    defp logs(conn, request, {:raw, json}) do
+      id = Jason.encode!(request["id"])
+      send_resp(conn, 200, ~s({"jsonrpc":"2.0","id":#{id},"result":#{json}}))
+    end
+
     defp logs(conn, request, logs), do: reply(conn, request, logs)
 
     defp reply(conn, request, result),

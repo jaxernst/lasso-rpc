@@ -352,8 +352,8 @@ defmodule LassoCore.EngineTest do
 
       assert match?({:attempt, _}, outcome.reply) or
                (outcome.reply == {:local, :log_disputed} and disputed and
-                  (settings.on_dispute == :error or verdict == {:disputed, :both_disproven} or
-                     one_sided?(answers(roles, reports)))),
+                  (settings.on_dispute == :error or one_sided?(answers(roles, reports)) or
+                     not finished_proof?(reports) or lane_contradicted?(reports))),
              context
     end
 
@@ -383,11 +383,21 @@ defmodule LassoCore.EngineTest do
       if peer?, do: assert(:contradicted in lane, context)
     end
 
+    # An answer wins only when receipts disprove the other at every block they differ on.
+    with verdict when verdict == :other_disproven <- verdict,
+         {:attempt, id} <- outcome.reply,
+         [{lane, peer}] <- proofs,
+         differences = differences(answers),
+         false <- Enum.any?(differences, &(elem(&1, 1) == :unread)) do
+      beaten = if roles[id] == :quorum, do: lane, else: peer
+      assert length(beaten) == length(differences), context
+      assert Enum.all?(beaten, &(&1 == :contradicted)), context
+    end
+
     # Unread blocks alone end in a dispute error only when a proof contradicts an answer.
     contradicted = Enum.any?(proofs, fn {lane, peer} -> :contradicted in (lane ++ peer) end)
 
-    with %{lane: %{log_check: {:matched, lane}}, peer: %{log_check: {:matched, peer}}} <- answers,
-         {:differ, differences, _} <- LassoCore.LogCompare.compare(lane, peer, {100, 199}),
+    with [_ | _] = differences <- differences(answers),
          true <- Enum.all?(differences, &(elem(&1, 1) == :unread)),
          false <- contradicted do
       refute outcome.reply == {:local, :log_disputed}, context
@@ -402,14 +412,25 @@ defmodule LassoCore.EngineTest do
   end
 
   # Whether one answer has rows in a block where the other has none.
-  defp one_sided?(%{lane: %{log_check: {_, lane}}, peer: %{log_check: {_, peer}}}) do
+  defp one_sided?(answers), do: Enum.any?(differences(answers), &match?({_, {_, _}}, &1))
+
+  defp differences(%{lane: %{log_check: {_, lane}}, peer: %{log_check: {_, peer}}}) do
     case LassoCore.LogCompare.compare(lane, peer, {100, 199}) do
-      {:differ, differences, _} -> Enum.any?(differences, &match?({_, {:only, _}}, &1))
-      _other -> false
+      {:differ, differences, _cut} -> differences
+      _other -> []
     end
   end
 
-  defp one_sided?(_answers), do: false
+  defp differences(_answers), do: []
+
+  defp finished_proof?(reports), do: Enum.any?(reports, &match?({_, {:log_proof, _}}, &1))
+
+  defp lane_contradicted?(reports) do
+    Enum.any?(reports, fn
+      {_, {:log_proof, %{lane: lane}}} -> :contradicted in lane
+      _other -> false
+    end)
+  end
 
   defp check_laws(run, policy, context) do
     {before, rest} =

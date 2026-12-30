@@ -95,6 +95,11 @@ defmodule LassoCore.LogCompareTest do
      {:differ, [{150, :order}], :none}},
     {"a descending answer is out of order", blocks([199, 150, 100]), blocks([100, 150, 199]),
      {:differ, [{100, :order}, {150, :order}], :none}},
+    {"a block out of order that only one side has names that side",
+     [block(150, digest: "other"), block(100)], [block(150)],
+     {:differ, [{100, {:order, :a}}, {150, :content}], :none}},
+    {"a repeated block that only one side has names that side", blocks([100]),
+     blocks([100, 150, 150]), {:differ, [{150, {:order, :b}}], :none}},
     {"an unreadable first answer", :unreadable, blocks([100]), {:unreadable, [:a]}},
     {"an unreadable second answer", blocks([100]), :unreadable, {:unreadable, [:b]}},
     {"two unreadable answers", :unreadable, :unreadable, {:unreadable, [:a, :b]}}
@@ -166,7 +171,7 @@ defmodule LassoCore.LogCompareTest do
   defp swap({:differ, differences, cut}) do
     differences =
       Enum.map(differences, fn
-        {n, {:only, side}} -> {n, {:only, other(side)}}
+        {n, {one_sided, side}} -> {n, {one_sided, other(side)}}
         difference -> difference
       end)
 
