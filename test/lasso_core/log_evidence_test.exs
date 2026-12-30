@@ -306,11 +306,27 @@ defmodule LassoCore.LogEvidenceTest do
     assert {:unverified, :unreached} = LogEvidence.confirmed(missing, [:absent, :absent])
   end
 
-  # Each block of a two-block range in one of six states, in both orders; what the shell then does
+  # Each block of a two-block range in one of seven states, in both orders; what the shell then does
   # with the verdict: opens a dispute when rows name another block, and reads the answering
   # upstream's own header for each block `to_confirm/5` names.
-  @states [:matched, :contradicted, :other_block, :omission_named, :omission_unread, :no_evidence]
-  @ranked [:contradicted, :other_block, :omission_named, :omission_unread, :no_evidence, :matched]
+  @states [
+    :matched,
+    :contradicted,
+    :other_block,
+    :omission_named,
+    :omission_unread,
+    :malformed,
+    :no_evidence
+  ]
+  @ranked [
+    :contradicted,
+    :other_block,
+    :omission_named,
+    :omission_unread,
+    :malformed,
+    :no_evidence,
+    :matched
+  ]
 
   for first <- @states, second <- @states do
     test "a two-block range with the first block #{first} and the second #{second}" do
@@ -364,6 +380,7 @@ defmodule LassoCore.LogEvidenceTest do
                  other_block: :dispute,
                  omission_named: {:contradicted, :missing},
                  omission_unread: {:unverified, :unconfirmed},
+                 malformed: {:unverified, :malformed_answer},
                  no_evidence: {:unverified, :evidence_unavailable},
                  matched: :matched
                }[worst]
@@ -583,6 +600,7 @@ defmodule LassoCore.LogEvidenceTest do
 
   defp rows_in(state, _logs) when state in [:omission_named, :omission_unread], do: []
   defp rows_in(:other_block, logs), do: Enum.map(logs, &Map.put(&1, "blockHash", @fork))
+  defp rows_in(:malformed, logs), do: Enum.map(logs, &Map.put(&1, "blockHash", nil))
 
   defp rows_in(:contradicted, logs),
     do: List.update_at(logs, -1, &Map.put(&1, "data", "0x" <> String.duplicate("ff", 32)))

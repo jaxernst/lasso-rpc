@@ -1915,6 +1915,37 @@ defmodule Lasso.Integration.LogEvidenceTest do
     end
   end
 
+  for {height, odd, late} <- [{"first", 0, 1}, {"second", 1, 0}] do
+    test "an unreadable block hash at a range's #{height} block is held while the other's evidence is late",
+         %{chain: chain} do
+      [odd, late] =
+        for i <- [unquote(odd), unquote(late)], do: Enum.at(pair(), i)["header"]["number"]
+
+      rows =
+        Enum.map(
+          honest_pair(),
+          &if(&1["blockNumber"] == odd, do: Map.put(&1, "blockHash", nil), else: &1)
+        )
+
+      evidence = {:blocks, pair_blocks()}
+
+      # The late block's evidence comes after the wait and before the honest answer.
+      add_upstreams(
+        chain,
+        [
+          {"a", rows, evidence},
+          {"b", {:slow, 1_000, honest_pair()}, {:slow_at, late, 800, evidence}}
+        ],
+        pair_head()
+      )
+
+      response = get_logs(chain, pair_filter(), meta_path(chain), false)
+      assert response["result"] == honest_pair()
+      assert response["lasso_meta"]["selected_provider"]["id"] == "b"
+      assert_verdict({:unverified, :malformed_answer}, [:independent, :none])
+    end
+  end
+
   test "a repeated key whose last value is wrong on every upstream is refused", %{chain: chain} do
     add_upstreams(chain, [{"a", repeated(:wrong), block()}, {"b", repeated(:wrong), block()}])
 
@@ -2255,6 +2286,27 @@ defmodule Lasso.Integration.LogEvidenceTest do
       assert response["result"] == expected()
       assert response["lasso_meta"]["selected_provider"]["id"] == "b"
       assert_verdict({:contradicted, :missing}, :independent)
+    end
+
+    test "an empty answer no header could convict is held for an honest one", %{chain: chain} do
+      gate = :counters.new(1, [])
+
+      add_upstreams(chain, [
+        {"a", [], block()},
+        {"b", :server_error, {:gated, gate, block()}},
+        {"c", expected(), block()}
+      ])
+
+      response =
+        with_slots_taken("b", gate, fn ->
+          get_logs(chain, %{"address" => @wanted}, meta_path(chain))
+        end)
+
+      assert response["result"] == expected()
+      assert response["lasso_meta"]["selected_provider"]["id"] == "c"
+      assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+      assert_verdict({:unverified, :unconfirmed}, :independent)
+      refute Map.has_key?(calls(), {"a", "eth_getBlockByNumber"})
     end
 
     test "an empty range one header has already convicted is refused without the other", %{
