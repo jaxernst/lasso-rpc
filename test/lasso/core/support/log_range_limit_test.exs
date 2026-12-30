@@ -26,13 +26,14 @@ defmodule Lasso.Core.Support.LogRangeLimitTest do
   describe "a cap stated in the refusal" do
     for {message, cap} <- [
           {"exceed maximum block range 10000", 10_000},
-          {"maximum block range: 10,000 blocks", 10_000},
-          {"range 65537 exceeds limit of 10000.", 10_000},
+          {"maximum block range: 10,000 blocks", 9_999},
+          {"range 65537 exceeds limit of 10000.", 9_999},
           {"block range greater than 10000 max", 10_000},
           {"eth_getLogs is limited to 10000 block range", 10_000},
-          {"query spans 65537 blocks, but only 10000 are allowed for this request", 10_000},
-          {"maximum allowed number of requested blocks is 10000", 10_000},
-          {"block range exceeds the limit; maximum allowed is 10000 blocks", 10_000},
+          {"query spans 65537 blocks, but only 10000 are allowed for this request", 9_999},
+          {"maximum allowed number of requested blocks is 10000", 9_999},
+          {"block range exceeds the limit; maximum allowed is 10000 blocks", 9_999},
+          {"maximum allowed number of requested blocks is 1", nil},
           {"maximum block range: 10K", nil},
           {"maximum block range: 10k blocks", nil},
           {"maximum block range: 1.5M", nil},
@@ -49,28 +50,25 @@ defmodule Lasso.Core.Support.LogRangeLimitTest do
   end
 
   describe "a range the upstream suggests" do
-    for {message, expected_message, cap} <- [
+    for {message, expected_message} <- [
           {"query returned more than 10000 results. Try with this block range [0x1000000, 0x10003E7]",
-           @results <> @hint, nil},
+           @results <> @hint},
           {"Log response size exceeded. this block range should work: [0x1000000, 0x10003e7]",
-           @results <> @hint, nil},
+           @results <> @hint},
           {"query exceeds max results 20000, retry with the range 16777216-16787216",
-           @results <> " Try with this block range [0x1000000, 0x1002710]", 10_000},
-          {"query exceeds max results 20000, retry with the range 16777216-16842752", @results,
-           nil},
-          {"query exceeds max results 20000, retry with the range 16777216-16842753", @results,
-           nil},
-          {"query exceeds max results 20000, retry with the range 16777217-16787217", @results,
-           nil},
+           @results <> " Try with this block range [0x1000000, 0x1002710]"},
+          {"query exceeds max results 20000, retry with the range 16777216-16842752", @results},
+          {"query exceeds max results 20000, retry with the range 16777216-16842753", @results},
+          {"query exceeds max results 20000, retry with the range 16777217-16787217", @results},
           {"query returned more than 10000 results. Try with this block range [0x1000001, 0x10003e7]",
-           @results, nil},
-          {"response too large", @results, nil}
+           @results},
+          {"response too large", @results}
         ] do
       test "#{inspect(message)}" do
         error = refusal(unquote(message))
 
         assert error.message == unquote(expected_message)
-        assert error.data.max_block_range == unquote(cap)
+        assert error.data.max_block_range == nil
       end
     end
   end

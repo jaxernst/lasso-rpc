@@ -25,18 +25,19 @@ defmodule Lasso.Integration.GetLogsExhaustionTest do
     :ok
   end
 
-  @stated_cap "Block range is too large: query exceeds max block range 10000 for this profile's providers; reduce the eth_getLogs block range"
-  @wide_cap "Block range is too large: query exceeds max block range 20000 for this profile's providers; reduce the eth_getLogs block range"
+  @stated_cap "Block range is too large: query exceeds max block range 9999 for this profile's providers; reduce the eth_getLogs block range"
+  @wide_cap "Block range is too large: query exceeds max block range 19999 for this profile's providers; reduce the eth_getLogs block range"
+  @geth_cap "Block range is too large: query exceeds max block range 10000 for this profile's providers; reduce the eth_getLogs block range"
   @unknown_cap "Block range is too large: query exceeds max results or max block range of this profile's providers; reduce the eth_getLogs block range"
   @results "query exceeds max results: eth_getLogs response is too big for one request; reduce the block range"
 
   for {label, failures, expected_cap, expected_message} <- [
-        {"deadline", [10_000, :always_timeout], 10_000, @stated_cap},
-        {"rate limit", [10_000, :rate_limit], 10_000, @stated_cap},
-        {"dispatch budget", [10_000, :rate_limit, :rate_limit], 10_000, @stated_cap},
-        {"smaller then larger stated number", [10_000, 20_000, :rate_limit], 20_000, @wide_cap},
-        {"larger then smaller stated number", [20_000, 10_000, :rate_limit], 20_000, @wide_cap},
-        {"uncapped refusal", [10_000, :uncapped, :rate_limit], 10_000, @stated_cap},
+        {"deadline", [10_000, :always_timeout], 9_999, @stated_cap},
+        {"rate limit", [10_000, :rate_limit], 9_999, @stated_cap},
+        {"dispatch budget", [10_000, :rate_limit, :rate_limit], 9_999, @stated_cap},
+        {"smaller then larger stated number", [10_000, 20_000, :rate_limit], 19_999, @wide_cap},
+        {"larger then smaller stated number", [20_000, 10_000, :rate_limit], 19_999, @wide_cap},
+        {"uncapped refusal", [10_000, :uncapped, :rate_limit], 9_999, @stated_cap},
         {"no advertised cap", [:uncapped, :rate_limit], nil, @unknown_cap},
         {"result count", [:result_limit, :rate_limit], nil, @results},
         {"result count within configured cap",
@@ -44,20 +45,32 @@ defmodule Lasso.Integration.GetLogsExhaustionTest do
         {"stated cap over the request", [{:narrow, "range too large, max 100000 blocks"}], nil,
          @unknown_cap},
         {"span over a stated limit",
-         [{:narrow, "range 65537 exceeds limit of 10000"}, :rate_limit], 10_000, @stated_cap},
+         [{:narrow, "range 65537 exceeds limit of 10000"}, :rate_limit], 9_999, @stated_cap},
         {"span over a per-request allowance",
          [
            {:narrow,
             "query spans 65537 blocks (0x1000000-0x1010000), but only 10000 are allowed for this request; narrow the block range, or add an address filter"},
            :rate_limit
-         ], 10_000, @stated_cap},
+         ], 9_999, @stated_cap},
         {"logs over a limit", [{:narrow, "logs matched by query exceeds limit of 10000"}], nil,
          @results},
         {"results with a suggested range",
          [{:narrow, "query exceeds max results 20000, retry with the range 16777216-16787216"}],
-         10_000, @results <> " Try with this block range [0x1000000, 0x1002710]"},
-        {"geth's stated cap", [{:narrow, "exceed maximum block range 10000"}], 10_000,
-         @stated_cap},
+         nil, @results <> " Try with this block range [0x1000000, 0x1002710]"},
+        {"geth's stated cap", [{:narrow, "exceed maximum block range 10000"}], 10_000, @geth_cap},
+        {"a block allowance under a server error",
+         [
+           {:upstream, -32_000,
+            "query spans 65537 blocks, but only 10000 are allowed for this request"},
+           :rate_limit
+         ], 9_999, @stated_cap},
+        {"a block allowance under the limit code",
+         [
+           {:upstream, -32_005, "maximum allowed number of requested blocks is 10000"},
+           :rate_limit
+         ], 9_999, @stated_cap},
+        {"a result limit under the limit code",
+         [{:upstream, -32_005, "query exceeds max results 20000"}, :rate_limit], nil, @results},
         {"a suggested range past toBlock",
          [{:narrow, "query exceeds max results 20000, retry with the range 16777216-16842753"}],
          nil, @results},
@@ -65,7 +78,7 @@ defmodule Lasso.Integration.GetLogsExhaustionTest do
          [
            {:narrow, "range 65537 exceeds limit of 20000"},
            {:narrow, "exceed maximum block range 10000"}
-         ], 20_000, @wide_cap}
+         ], 19_999, @wide_cap}
       ] do
     test "HTTP retains range advice after #{label}", %{chain: chain} do
       failures = unquote(Macro.escape(failures))
@@ -219,6 +232,9 @@ defmodule Lasso.Integration.GetLogsExhaustionTest do
   for {label, params, action} <- [
         {"a block range", [%{"fromBlock" => "0x1", "toBlock" => "latest"}], :reduce_block_range},
         {"one block", [%{"fromBlock" => "0x1", "toBlock" => "0x1"}], :narrow_filter},
+        {"omitted bounds", [%{}], :narrow_filter},
+        {"earliest and its number", [%{"fromBlock" => "earliest", "toBlock" => "0x0"}],
+         :narrow_filter},
         {"a blockHash", [%{"blockHash" => "0x" <> String.duplicate("1", 64)}], :narrow_filter}
       ] do
     test "a local log response limit ends the walk for #{label}", %{chain: chain} do
@@ -258,7 +274,8 @@ defmodule Lasso.Integration.GetLogsExhaustionTest do
 
   defp behavior({:configured_result, _cap}), do: behavior(:result_limit)
 
-  defp behavior({:narrow, message}), do: {:error, JError.new(-32_602, message)}
+  defp behavior({:narrow, message}), do: behavior({:upstream, -32_602, message})
+  defp behavior({:upstream, code, message}), do: {:error, JError.new(code, message)}
 
   defp behavior(10_000),
     do: {:error, JError.new(-32_000, "range too large, max 10,000 blocks")}

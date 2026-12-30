@@ -63,8 +63,8 @@ The message uses wording that client range splitters already match:
 |---|---|
 | Block range, cap known | `Block range is too large: query exceeds max block range N for this profile's providers; reduce the eth_getLogs block range` |
 | Block range, cap unknown | `Block range is too large: query exceeds max results or max block range of this profile's providers; reduce the eth_getLogs block range` |
-| Result size, including Lasso's own response cap | `query exceeds max results: eth_getLogs response is too big for one request; reduce the block range` |
-| One block or `blockHash` | `eth_getLogs response is too big for this filter; narrow the address or topics` |
+| Result size, including Lasso's own response cap on a wider read | `query exceeds max results: eth_getLogs response is too big for one request; reduce the block range` |
+| Lasso's own response cap on one block or a `blockHash` | `eth_getLogs response is too big for this filter; narrow the address or topics` |
 
 When an upstream suggested a range that starts at the request's `fromBlock` and
 ends before its `toBlock`, the message ends with `Try with this block range
@@ -78,9 +78,9 @@ there it is the largest declared cap, the widest range any provider serves (see
 [declared capabilities](ROUTING.md#declared-capabilities)). After a send, it is
 the widest cap a refusing upstream stated in its own refusal, so a client keeps
 the largest reads some provider serves. A stated block-range limit such as
-`exceed maximum block range 10000` sets it, and so does a decimal suggested
-range such as `retry with the range A-B` that meets the rule above; a hex
-suggested range only adds the `Try with this block range` suffix. No cap is
+`exceed maximum block range 10000` sets it. A limit stated as a number of blocks,
+such as `only 10000 are allowed`, counts both ends, so it gives a cap one lower.
+A suggested range adds only the `Try with this block range` suffix. No cap is
 read from a message that mentions history, historical, retain or prune, from a
 result count such as `logs matched by query exceeds limit of N`, or from a
 number directly followed by a letter or a decimal fraction, such as `10K` or `1.5M`. Lasso
@@ -88,14 +88,16 @@ names a cap only when it is narrower than the request, so following it never
 repeats the request. A cap is a span limit, not a guarantee that every filter or
 upstream will serve that range. A successful fallback still returns its result.
 
-A one-block or `blockHash` read cannot be narrowed, so it gets
-`data.action: "narrow_filter"`, no `max_block_range` key, and
-`data.next_action` asking for a narrower address or topics filter. An upstream refusal of such a read is treated
-as a per-provider capability failure: the resolved `fromBlock` and `toBlock` are
-equal, or the filter specifies `blockHash`. Narrowing cannot resolve those
-refusals (for example, missing retained history). Lasso tries the remaining
-providers, and these refusals contribute no range advice at exhaustion. If every
-reached provider refuses, candidate or dispatch exhaustion returns `-32006`
+A read selects one block when its resolved `fromBlock` and `toBlock` are equal,
+with an omitted bound read as `latest`, or when the filter specifies `blockHash`.
+Its range cannot be narrowed. When Lasso's own response-size cap refuses one, the
+error has `data.action: "narrow_filter"`, no `max_block_range` key, and
+`data.next_action` asking for a narrower address or topics filter.
+
+An upstream refusal of such a read is treated as a per-provider capability
+failure instead. Narrowing cannot resolve those refusals (for example, missing
+retained history). Lasso tries the remaining providers, and these refusals
+contribute no range advice at exhaustion. If every reached provider refuses, candidate or dispatch exhaustion returns `-32006`
 (`capability_violation`) with the message "This provider cannot serve eth_getLogs
 for this block; history may not be retained" and no advice data. Upstream
 narrowing instructions are not forwarded for these one-block refusals. A query

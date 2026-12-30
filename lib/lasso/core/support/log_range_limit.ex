@@ -12,8 +12,9 @@ defmodule Lasso.Core.Support.LogRangeLimit do
   candidate's declared cap refuses the request or an upstream stated the range
   while refusing it, and only when that range is narrower than the request, so
   following the advice never repeats the request.
-  A one-block or `blockHash` read has no narrower range and is told to narrow its
-  address or topics filter instead.
+  A one-block or `blockHash` read has no narrower range. When Lasso's own response cap
+  refuses one, the error asks for a narrower address or topics filter instead. An upstream's
+  refusal of one is that upstream's capability error.
   """
 
   alias Lasso.Core.Support.ErrorClassification
@@ -46,7 +47,6 @@ defmodule Lasso.Core.Support.LogRangeLimit do
   ]
   @patterns @span_patterns ++ @result_patterns
   @history_words ["history", "historical", "retain", "prune"]
-  @block_tags ["earliest", "latest", "pending", "safe", "finalized"]
   @argument_validation_patterns [
     "invalid argument",
     "cannot unmarshal",
@@ -71,9 +71,10 @@ defmodule Lasso.Core.Support.LogRangeLimit do
     params = Keyword.get(opts, :params)
     local? = local_response_too_large?(error)
     wording = if not local?, do: provider_range_wording(error)
+    single_block? = (local? or wording != nil) and single_block?(opts)
 
     cond do
-      wording && within_known_span?(opts) ->
+      wording && single_block? ->
         {:capability_refusal,
          JError.new(
            -32_006,
@@ -89,12 +90,12 @@ defmodule Lasso.Core.Support.LogRangeLimit do
 
       local? or wording ->
         hint = suggested_range(wording, params)
-        cap = stated_cap(hint) || max_block_range(wording)
+        cap = max_block_range(wording)
         kind = if local? or result_wording?(wording), do: :results, else: :span
         data = if local?, do: %{limit_fired: :response_volume}, else: %{}
 
         rendered =
-          if one_block?(params),
+          if single_block?,
             do: narrow_filter(data),
             else: reduce_block_range(kind, narrower_cap(cap, params), hint, data)
 
@@ -158,7 +159,7 @@ defmodule Lasso.Core.Support.LogRangeLimit do
     do:
       "Block range is too large: query exceeds max results or max block range of this profile's providers; reduce the eth_getLogs block range"
 
-  defp hint_suffix({from, to, _kind}),
+  defp hint_suffix({from, to}),
     do: " Try with this block range [#{hex(from)}, #{hex(to)}]"
 
   defp hint_suffix(nil), do: ""
@@ -177,28 +178,15 @@ defmodule Lasso.Core.Support.LogRangeLimit do
 
   defp narrower_cap(_cap, _params), do: nil
 
-  defp stated_cap({from, to, :decimal}), do: to - from
-  defp stated_cap(_hint), do: nil
-
-  # A request names one block when its numeric endpoints are equal, when both endpoints are
-  # the same block tag, or when it selects an EIP-234 blockHash.
-  defp one_block?([%{"fromBlock" => block, "toBlock" => block}]) when is_binary(block),
-    do: block in @block_tags or match?({:ok, _}, numeric_block(block))
-
-  defp one_block?([%{"blockHash" => _hash} = filter]),
-    do: not Map.has_key?(filter, "fromBlock") and not Map.has_key?(filter, "toBlock")
-
-  defp one_block?(_params), do: false
-
   # An upstream suggestion counts only when it starts at the request's fromBlock and ends
   # before its toBlock.
   defp suggested_range(message, [%{"fromBlock" => from, "toBlock" => to}])
        when is_binary(message) do
     with {:ok, from} <- numeric_block(from),
          {:ok, to} <- numeric_block(to),
-         {^from, suggested_to, kind} <- range_hint(message),
+         {^from, suggested_to} <- range_hint(message),
          true <- from <= suggested_to and suggested_to < to do
-      {from, suggested_to, kind}
+      {from, suggested_to}
     else
       _ -> nil
     end
@@ -206,47 +194,41 @@ defmodule Lasso.Core.Support.LogRangeLimit do
 
   defp suggested_range(_message, _params), do: nil
 
-  # Refusal wordings that state a block-span cap, in precedence order. Each captures the cap.
+  # Refusal wordings that state a cap, in precedence order. Each captures the number. A number
+  # of blocks counts both ends, so it allows a span one lower.
   defp stated_cap_patterns,
     do: [
-      ~r/\brange [\d,]+ exceeds limit of\s+([\d,]+)\b/i,
-      ~r/\bblock range greater than\s+([\d,]+)\s+max\b/i,
-      ~r/\beth_getlogs is limited to\s+([\d,]+)\s+block range\b/i,
-      ~r/\bquery spans\s+[\d,]+\s+blocks(?:\s+\([^()\r\n]*\))?,\s*but only\s+([\d,]+)\s+are allowed for this request\b/i,
-      ~r/\bmaximum allowed number of requested blocks is\s+([\d,]+)\b/i,
-      ~r/\bblock range\b[^\r\n]*?\bmaximum allowed is\s+([\d,]+)\s+blocks\b/i
+      {~r/\brange [\d,]+ exceeds limit of\s+([\d,]+)\b/i, :blocks},
+      {~r/\bblock range greater than\s+([\d,]+)\s+max\b/i, :span},
+      {~r/\beth_getlogs is limited to\s+([\d,]+)\s+block range\b/i, :span},
+      {~r/\bquery spans\s+[\d,]+\s+blocks(?:\s+\([^()\r\n]*\))?,\s*but only\s+([\d,]+)\s+are allowed for this request\b/i,
+       :blocks},
+      {~r/\bmaximum allowed number of requested blocks is\s+([\d,]+)\b/i, :blocks},
+      {~r/\bblock range\b[^\r\n]*?\bmaximum allowed is\s+([\d,]+)\s+blocks\b/i, :blocks}
     ]
 
   defp cap_patterns,
     do:
       stated_cap_patterns() ++
         [
-          ~r/max(?:imum)?(?: block range)?(?: is|:)?\s+([\d,]+)\s*blocks/i,
-          ~r/max(?:imum)? block range[: =]+([\d,]+)/i
+          {~r/max(?:imum)?(?: block range)?(?: is|:)?\s+([\d,]+)\s*blocks/i, :blocks},
+          {~r/max(?:imum)? block range[: =]+([\d,]+)/i, :span}
         ]
 
   # Suggested ranges in precedence order; a hex pair counts only after its lead-in.
   defp range_hints,
     do: [
-      {~r/try with this block range \[\s*(0x[0-9a-f]+)\s*,\s*(0x[0-9a-f]+)\s*\]/i, :hex},
-      {~r/retry with the range ([0-9]+)-([0-9]+)/i, :decimal},
-      {~r/this block range should work\s*:?\s*\[\s*(0x[0-9a-f]+)\s*,\s*(0x[0-9a-f]+)\s*\]/i, :hex}
+      {~r/try with this block range \[\s*0x([0-9a-f]+)\s*,\s*0x([0-9a-f]+)\s*\]/i, 16},
+      {~r/retry with the range ([0-9]+)-([0-9]+)/i, 10},
+      {~r/this block range should work\s*:?\s*\[\s*0x([0-9a-f]+)\s*,\s*0x([0-9a-f]+)\s*\]/i, 16}
     ]
 
   defp range_hint(message) do
-    Enum.find_value(range_hints(), fn {pattern, kind} ->
+    Enum.find_value(range_hints(), fn {pattern, base} ->
       with [_, from, to] <- Regex.run(pattern, message),
-           {:ok, from} <- hint_block(from, kind),
-           {:ok, to} <- hint_block(to, kind) do
-        {from, to, kind}
-      else
-        _ -> nil
-      end
+           do: {String.to_integer(from, base), String.to_integer(to, base)}
     end)
   end
-
-  defp hint_block(value, :hex), do: numeric_block(value)
-  defp hint_block(value, :decimal), do: {:ok, String.to_integer(value)}
 
   defp numeric_block("0x" <> digits) do
     case Integer.parse(digits, 16) do
@@ -263,28 +245,30 @@ defmodule Lasso.Core.Support.LogRangeLimit do
   # history, historical, retain or prune gives no cap, since its number is a history depth.
   defp max_block_range(message) when is_binary(message) do
     if not String.contains?(String.downcase(message), @history_words),
-      do: Enum.find_value(cap_patterns(), &stated_limit(&1, message))
+      do: Enum.find_value(cap_patterns(), &stated_span(&1, message))
   end
 
   defp max_block_range(_message), do: nil
 
   # A number followed by a letter or a decimal fraction, such as `10K` or `1.5M`, states a
   # unit Lasso does not read, so it gives no cap.
-  defp stated_limit(pattern, message) do
+  defp stated_span({pattern, unit}, message) do
     with [_, {start, length}] <- Regex.run(pattern, message, return: :index),
          rest = binary_part(message, start + length, byte_size(message) - start - length),
          false <- Regex.match?(~r/^(?:[a-z]|\.\d)/i, rest),
-         {limit, ""} when limit > 0 <-
-           message |> binary_part(start, length) |> String.replace(",", "") |> Integer.parse() do
-      limit
+         {limit, ""} <-
+           message |> binary_part(start, length) |> String.replace(",", "") |> Integer.parse(),
+         span when span > 0 <- if(unit == :blocks, do: limit - 1, else: limit) do
+      span
     else
       _ -> nil
     end
   end
 
-  # Use the same span calculation as configured provider admission. Error text
-  # cannot turn retained history (or another capability) into a request span cap.
-  defp within_known_span?(opts) do
+  # Whether the request selects one block: an EIP-234 blockHash, equal endpoints, or endpoints
+  # that resolve to the same height. It uses the same defaults and span calculation as
+  # configured provider admission.
+  defp single_block?(opts) do
     case Keyword.get(opts, :params) do
       [%{"blockHash" => _hash}] ->
         true
@@ -292,15 +276,10 @@ defmodule Lasso.Core.Support.LogRangeLimit do
       [filter] when is_map(filter) ->
         from = Map.get(filter, "fromBlock", "latest")
         to = Map.get(filter, "toBlock", "latest")
-        context = Keyword.get(opts, :context, %{})
 
-        case AdapterHelpers.compute_block_range(from, to, context) do
-          {:ok, span} ->
-            span == 0
-
-          :error ->
-            false
-        end
+        from == to or
+          AdapterHelpers.compute_block_range(from, to, Keyword.get(opts, :context, %{})) ==
+            {:ok, 0}
 
       _ ->
         false
@@ -349,7 +328,7 @@ defmodule Lasso.Core.Support.LogRangeLimit do
     lower = String.downcase(text)
 
     String.contains?(lower, @patterns) or
-      Enum.any?(stated_cap_patterns(), &Regex.match?(&1, text))
+      Enum.any?(stated_cap_patterns(), fn {pattern, _unit} -> Regex.match?(pattern, text) end)
   end
 
   defp result_wording?(text), do: String.contains?(String.downcase(text), @result_patterns)
