@@ -145,9 +145,10 @@ function report(results) {
       c.kase === "down" ? "-" : SETUPS.map((s) => c.calls.map((x) => x[s].failing).join("/")).join(", ")]));
   }
   const ahead = line2.find((c) => c.kase === "ahead");
-  out.push("", "## Not handled yet: a provider that makes up the next block", "",
+  out.push("", "## Shown apart: a provider that makes up the next block", "",
     "It answers one block past the newest, with a hash nobody else has. " +
-    (SCRIPT === "script" ? "Neither Lasso nor the script handles this yet" : `Lasso doesn't handle this yet; ${SCRIPT} skips a plan that is alone ahead on two checks in a row`) + ". It gets no verdict.", "",
+    (SCRIPT === "script" ? "In this test, both Lasso and the default script can return answers from the made-up block."
+      : `In this test, Lasso can return answers from the made-up block. ${SCRIPT} skips a plan that is alone ahead on two checks in a row.`) + " This case gets no verdict.", "",
     ...header(["Setup", "Right", "Not right"]), ...SETUPS.map((s) => row([s, counts(ahead.per, s), lostText(ahead.per, s)])));
   out.push("", `Reads that left more than ${LATE_MS} ms after their scheduled time: ${lateReads} of ${sent}; the latest left ${latest} ms late.`);
   return { text: out.join("\n") + "\n", loses, unsettled, tooBusy };

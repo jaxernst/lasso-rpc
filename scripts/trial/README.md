@@ -67,7 +67,7 @@ Three setups run side by side, each with its own providers: Lasso, a second copy
 | slow | answers right, with a median of 2 s |
 | refuses | answers everything with its plan's used-up reply |
 | behind | answers right for a block 5 behind the newest |
-| ahead | makes up the next block. Neither Lasso nor the default script handles this yet, so the report shows it apart and gives it no verdict. |
+| ahead | makes up the next block. In this test, both Lasso and the default script can return answers from the made-up block. The report shows this case apart and gives it no verdict. |
 
 A read is right when its answer is exact for its own input, its block is at most one behind the newest when it was asked and not past the newest when the answer arrived, and it arrives within 3 s of its scheduled time. Truth comes from the made-up chain's clock, which the providers and the scorer share, so no answer from Lasso or a provider decides it. Reads go out on a fixed timetable whether or not earlier ones have come back. Every setup gets the same reads at the same moments: 40% `eth_call`, 20% each `eth_blockNumber` and `eth_getBalance`, 10% `eth_getBlockByNumber`, 7% receipts and 3% logs.
 
