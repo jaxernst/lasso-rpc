@@ -18,6 +18,9 @@ defmodule Lasso.RPC.Transport.WebSocket.Client do
     :handler,
     :handler_state,
     :owner_monitor,
+    # Started by the sync start_link: the frames that came with the 101 and any socket
+    # messages wait here until the caller has linked, so the client can't stop before then.
+    :until_linked,
     frame_limit: {<<>>, 0, 0, false}
   ]
 
@@ -26,9 +29,10 @@ defmodule Lasso.RPC.Transport.WebSocket.Client do
     if Keyword.get(opts, :async_connect, false) do
       GenServer.start_link(__MODULE__, {:async_connect, url, handler, handler_state, opts})
     else
-      case GenServer.start(__MODULE__, {url, handler, handler_state, opts}) do
-        {:ok, pid} -> link_started_process(pid)
-        error -> error
+      with {:ok, pid} <- GenServer.start(__MODULE__, {url, handler, handler_state, opts}),
+           {:ok, pid} <- link_started_process(pid) do
+        GenServer.cast(pid, {__MODULE__, :linked})
+        {:ok, pid}
       end
     end
   end
@@ -59,7 +63,8 @@ defmodule Lasso.RPC.Transport.WebSocket.Client do
          websocket: connection.websocket,
          handler: handler,
          handler_state: handler_state,
-         owner_monitor: owner_monitor
+         owner_monitor: owner_monitor,
+         until_linked: {connection.early_data, []}
        )}
     else
       {:error, reason} -> {:stop, reason}
@@ -70,14 +75,16 @@ defmodule Lasso.RPC.Transport.WebSocket.Client do
   def handle_continue({:connect, url, opts}, state) do
     with {:ok, connection} <- connect(url, opts),
          {:ok, handler_state} <- state.handler.handle_connect(%{}, state.handler_state) do
-      {:noreply,
-       %{
-         state
-         | conn: connection.conn,
-           request_ref: connection.request_ref,
-           websocket: connection.websocket,
-           handler_state: handler_state
-       }}
+      handle_continue(
+        {:early_frames, connection.early_data},
+        %{
+          state
+          | conn: connection.conn,
+            request_ref: connection.request_ref,
+            websocket: connection.websocket,
+            handler_state: handler_state
+        }
+      )
     else
       {:error, reason} ->
         state.handler.handle_connect_error(reason, state.handler_state)
@@ -85,7 +92,25 @@ defmodule Lasso.RPC.Transport.WebSocket.Client do
     end
   end
 
+  # Frames the server sent in the same read as its 101 response, decoded after the handler
+  # has heard of the connection, so they keep their order.
+  def handle_continue({:early_frames, <<>>}, state), do: {:noreply, state}
+
+  def handle_continue({:early_frames, data}, state),
+    do: process_responses([{:data, state.request_ref, data}], state)
+
   @impl true
+  def handle_cast({__MODULE__, :linked}, %{until_linked: {early, held}} = state) do
+    first = handle_continue({:early_frames, early}, %{state | until_linked: nil})
+
+    Enum.reduce_while(Enum.reverse(held), first, fn
+      message, {:noreply, state} -> {:cont, handle_info(message, state)}
+      _message, stop -> {:halt, stop}
+    end)
+  end
+
+  def handle_cast({__MODULE__, :linked}, state), do: {:noreply, state}
+
   def handle_cast(message, state) do
     state.handler.handle_cast(message, state.handler_state)
     |> apply_handler_result(state)
@@ -95,6 +120,9 @@ defmodule Lasso.RPC.Transport.WebSocket.Client do
   def handle_info({:DOWN, monitor, :process, _pid, _reason}, %{owner_monitor: monitor} = state) do
     {:stop, :normal, state}
   end
+
+  def handle_info(message, %{until_linked: {early, held}} = state),
+    do: {:noreply, %{state | until_linked: {early, [message | held]}}}
 
   def handle_info(message, state) do
     case Mint.WebSocket.stream(state.conn, message) do
@@ -238,7 +266,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Client do
              request_path(uri),
              safe_headers(Keyword.get(opts, :extra_headers, []))
            ) do
-      await_upgrade(conn, request_ref, deadline, nil, [])
+      await_upgrade(conn, request_ref, deadline, {nil, [], []})
     else
       {:error, conn, reason} ->
         Mint.HTTP.close(conn)
@@ -253,19 +281,19 @@ defmodule Lasso.RPC.Transport.WebSocket.Client do
     kind, reason -> {:error, {kind, reason}}
   end
 
-  defp await_upgrade(conn, request_ref, deadline, status, headers) do
+  defp await_upgrade(conn, request_ref, deadline, acc) do
     case remaining_timeout(deadline) do
       {:ok, timeout} ->
         receive do
           message ->
             case Mint.WebSocket.stream(conn, message) do
               {:ok, conn, responses} ->
-                case collect_upgrade(responses, request_ref, status, headers) do
-                  {:continue, status, headers} ->
-                    await_upgrade(conn, request_ref, deadline, status, headers)
+                case collect_upgrade(responses, request_ref, acc) do
+                  {:continue, acc} ->
+                    await_upgrade(conn, request_ref, deadline, acc)
 
-                  {:done, status, headers} ->
-                    finish_upgrade(conn, request_ref, status, headers)
+                  {:done, acc} ->
+                    finish_upgrade(conn, request_ref, acc)
 
                   {:error, reason} ->
                     Mint.HTTP.close(conn)
@@ -277,7 +305,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Client do
                 {:error, reason}
 
               :unknown ->
-                await_upgrade(conn, request_ref, deadline, status, headers)
+                await_upgrade(conn, request_ref, deadline, acc)
             end
         after
           timeout ->
@@ -291,33 +319,40 @@ defmodule Lasso.RPC.Transport.WebSocket.Client do
     end
   end
 
-  defp collect_upgrade(responses, request_ref, initial_status, initial_headers) do
-    Enum.reduce_while(
-      responses,
-      {:continue, initial_status, initial_headers},
-      fn
-        {:status, ^request_ref, status}, {:continue, _old, headers} ->
-          {:cont, {:continue, status, headers}}
+  # The bytes after a 101 response belong to the WebSocket, so data in the same read as the
+  # upgrade is kept for the connection's first frames. The body of a refused upgrade is dropped.
+  defp collect_upgrade(responses, request_ref, acc) do
+    Enum.reduce_while(responses, {:continue, acc}, fn
+      {:status, ^request_ref, status}, {:continue, {_old, headers, data}} ->
+        {:cont, {:continue, {status, headers, data}}}
 
-        {:headers, ^request_ref, headers}, {:continue, status, existing} ->
-          {:cont, {:continue, status, existing ++ headers}}
+      {:headers, ^request_ref, headers}, {:continue, {status, existing, data}} ->
+        {:cont, {:continue, {status, existing ++ headers, data}}}
 
-        {:done, ^request_ref}, {:continue, status, headers} ->
-          {:halt, {:done, status, headers}}
+      {:data, ^request_ref, chunk}, {:continue, {101, headers, data}} ->
+        {:cont, {:continue, {101, headers, [data, chunk]}}}
 
-        {:error, ^request_ref, reason}, _state ->
-          {:halt, {:error, reason}}
+      {:done, ^request_ref}, {:continue, acc} ->
+        {:halt, {:done, acc}}
 
-        _response, state ->
-          {:cont, state}
-      end
-    )
+      {:error, ^request_ref, reason}, _state ->
+        {:halt, {:error, reason}}
+
+      _response, state ->
+        {:cont, state}
+    end)
   end
 
-  defp finish_upgrade(conn, request_ref, status, headers) when is_integer(status) do
+  defp finish_upgrade(conn, request_ref, {status, headers, data}) when is_integer(status) do
     case Mint.WebSocket.new(conn, request_ref, status, headers) do
       {:ok, conn, websocket} ->
-        {:ok, %{conn: conn, request_ref: request_ref, websocket: websocket}}
+        {:ok,
+         %{
+           conn: conn,
+           request_ref: request_ref,
+           websocket: websocket,
+           early_data: IO.iodata_to_binary(data)
+         }}
 
       {:error, conn, %Mint.WebSocket.UpgradeFailureError{} = error} ->
         Mint.HTTP.close(conn)
@@ -329,7 +364,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Client do
     end
   end
 
-  defp finish_upgrade(conn, _request_ref, _status, _headers) do
+  defp finish_upgrade(conn, _request_ref, _acc) do
     Mint.HTTP.close(conn)
     {:error, :invalid_upgrade_response}
   end
