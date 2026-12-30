@@ -107,6 +107,16 @@
  [{0,{start,#{log_range => {100,199}},#{},#{}},[{dispatch,1,primary,next,request,1000000},{dispatch,2,quorum,peer,request,1000000}]},
   {10,{result,1,{ok,a,#{log_check => {matched,[{100,<<"0xaa">>,1700000100,1,<<"d1">>},{150,<<"0xbb">>,1700000150,2,<<"d2">>}]}, operator => <<"op-a">>}}},[{timer,200010}]},
   {20,{result,2,{failure,b,server_error,fallback,#{}}},[{finish,#{v => 1, ending => winner, reply => {attempt,1}, sends => 2, log_quorum => {unavailable,peer_failed}}}]}]}.
+%% A peer whose helper ended without reporting has no error to answer with, and its send counts.
+{quorum_peer_lost, #{max_sends => 2, hedge_after_us => none, settle => {log_quorum, #{wait_us => 200000, proof_us => 300000, prove_max => 8, on_dispute => error, observe => false}}}, 1000000,
+ [{0,{start,#{log_range => {100,199}},#{},#{}},[{dispatch,1,primary,next,request,1000000},{dispatch,2,quorum,peer,request,1000000}]},
+  {10,{result,1,{ok,a,#{log_check => {matched,[{100,<<"0xaa">>,1700000100,1,<<"d1">>}]}, operator => <<"op-a">>}}},[{timer,200010}]},
+  {20,{result,2,lost},[{finish,#{v => 1, ending => winner, reply => {attempt,1}, sends => 2, log_quorum => {unavailable,peer_failed}}}]}]}.
+{quorum_exhausted_lane_answers_its_own_error_over_a_lost_peer, #{max_sends => 2, hedge_after_us => none, settle => {log_quorum, #{wait_us => 200000, proof_us => 300000, prove_max => 8, on_dispute => error, observe => false}}}, 1000000,
+ [{0,{start,#{log_range => {100,199}},#{},#{}},[{dispatch,1,primary,next,request,1000000},{dispatch,2,quorum,peer,request,1000000}]},
+  {10,{result,1,{failure,a,server_error,fallback,#{}}},[{dispatch,3,retry,{next,{fallback,[]}},request,1000000}]},
+  {20,{result,3,{predispatch,{next,{fallback,[]}},no_candidate,nil}},[]},
+  {30,{result,2,lost},[{finish,#{v => 1, ending => fallback_exhausted, reply => {held,1,as_is}, sends => 2, log_quorum => none}}]}]}.
 {quorum_peer_unsent_failure_returns_send, #{max_sends => 2, hedge_after_us => none, settle => {log_quorum, #{wait_us => 200000, proof_us => 300000, prove_max => 8, on_dispute => error, observe => false}}}, 1000000,
  [{0,{start,#{log_range => {100,199}},#{},#{}},[{dispatch,1,primary,next,request,1000000},{dispatch,2,quorum,peer,request,1000000}]},
   {5,{result,2,{failure,b,server_error,fallback,#{budget_effect => release}}},[]},

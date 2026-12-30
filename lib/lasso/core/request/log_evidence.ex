@@ -707,12 +707,13 @@ defmodule Lasso.RPC.LogEvidence do
   # Sides naming different blocks are told apart by one instance of an operator that answered
   # neither: its headers by number for every differing block, read at once, each holding one of
   # the node's header slots. An instance that does not return all of them in time gives way to the
-  # next, which is asked for all of them again, while the proof's deadline allows. Where a side
-  # has no evidence of the block that instance names, such as a block in which only the other side
-  # has rows, that block's evidence is fetched by hash and the side's rows judged against it. Per
-  # side, the blocks bound to evidence, those where the headers named the bound block, and those
-  # where they named a block the side's rows are not of: rows bound to or naming another hash, or
-  # rows that failed against the named block's evidence. Where the peer's own header names the
+  # next, which is asked for all of them again, while the proof's deadline allows; the headers it
+  # did return still count against a side they refute. Where a side has no evidence of a block
+  # named, such as one in which only the other side has rows, that block's evidence is fetched by
+  # hash and the side's rows judged against it. Per side, the blocks bound to evidence, those where
+  # the headers named the bound block, and those where they named a block the side's rows are not
+  # of: rows bound to or naming another hash, or rows that failed against the named block's
+  # evidence. Where the peer's own header names the
   # lane's block, another operator backs the lane, and that instance's header refutes nothing there.
   defp corroborate(plan, {sides, rows}, bound, {confirmed, reads, own_heads}, numbers, until_us) do
     fork? =
@@ -730,18 +731,22 @@ defmodule Lasso.RPC.LogEvidence do
     {lane, _raw} = sides.lane
     {peer, _raw} = sides.peer
 
-    named =
+    {named, partial} =
       if candidate?,
         do:
           plan
           |> third_routes({:number, Enum.max(numbers)}, [lane, peer], lane, until_us)
-          |> named_by_one(plan, numbers, until_us),
-        else: %{}
+          |> named_by_one(plan, numbers, until_us, []),
+        else: {%{}, []}
 
-    {bound, failed} =
-      if named == %{},
-        do: {bound, []},
-        else: bind(plan, rows, bound, {named, [lane, peer]}, until_us)
+    pairs = Enum.uniq(Enum.sort(named) ++ partial)
+    verdicts = judged(plan, rows, bound, {pairs, [lane, peer]}, until_us)
+
+    bound =
+      for {{side, n, hash}, :matched} <- verdicts,
+          named[n] == hash,
+          reduce: bound,
+          do: (bound -> put_in(bound, [side, n], hash))
 
     third =
       Map.new(bound, fn {side, hashes} ->
@@ -750,18 +755,24 @@ defmodule Lasso.RPC.LogEvidence do
 
     refuted =
       Map.new(bound, fn {side, hashes} ->
-        {side,
-         for(
-           {n, hash} <- Enum.sort(named),
-           of <- [Map.get(hashes, n) || named_in(rows[side], n)],
-           side == :peer or of == nil or Map.get(own_heads, {:peer, n}) != of,
-           (of != nil and of != hash) or {side, n} in failed,
-           do: n
-         )}
+        refuted =
+          for {n, hash} <- pairs,
+              of <- [Map.get(hashes, n) || named_in(rows[side], n)],
+              side == :peer or of == nil or Map.get(own_heads, {:peer, n}) != of,
+              refutes?(verdicts[{side, n, hash}], of, hash),
+              do: n
+
+        {side, Enum.uniq(refuted)}
       end)
 
     {bound, third, refuted, named}
   end
+
+  # A named block refutes rows that fail against its evidence, and rows of another block unless
+  # that evidence matched them.
+  defp refutes?(verdict, _of, _hash) when verdict in [:contradicted, :confirm], do: true
+  defp refutes?(:matched, _of, _hash), do: false
+  defp refutes?(_unread, of, hash), do: of != nil and of != hash
 
   defp other_side(:lane), do: :peer
   defp other_side(:peer), do: :lane
@@ -781,24 +792,25 @@ defmodule Lasso.RPC.LogEvidence do
     end)
   end
 
-  defp named_by_one([route | routes], plan, numbers, until_us) do
+  # The headers of the one instance that returned them all, and those of the instances before it
+  # that returned only some: these can refute a side but never back one.
+  defp named_by_one([route | routes], plan, numbers, until_us, partial) do
     if until_us - now_us() >= 1_000 do
       named = headers_by_number(route, plan, numbers, until_us)
 
       if map_size(named) == length(numbers),
-        do: named,
-        else: named_by_one(routes, plan, numbers, until_us)
+        do: {named, partial},
+        else: named_by_one(routes, plan, numbers, until_us, partial ++ Enum.sort(named))
     else
-      %{}
+      {%{}, partial}
     end
   end
 
-  defp named_by_one([], _plan, _numbers, _until_us), do: %{}
+  defp named_by_one([], _plan, _numbers, _until_us, partial), do: {%{}, partial}
 
-  # Each side's rows judged against the named block's evidence where the side has no evidence
-  # of that block yet and its rows name no other, with the sides and blocks whose rows that
-  # evidence contradicts or cannot judge.
-  defp bind(plan, rows, bound, {named, owners}, until_us) do
+  # Each side's rows judged against a named block's evidence where the side has no evidence of
+  # that block yet and its rows name no other, by side, height and hash.
+  defp judged(plan, rows, bound, {named, owners}, until_us) do
     wanted =
       for {side, hashes} <- bound,
           {n, hash} <- named,
@@ -807,7 +819,7 @@ defmodule Lasso.RPC.LogEvidence do
           do: {side, n, hash}
 
     if wanted == [] or until_us - now_us() < 1_000 do
-      {bound, []}
+      %{}
     else
       selectors = Enum.uniq(for {_side, _n, hash} <- wanted, do: {:hash, hash})
 
@@ -821,12 +833,8 @@ defmodule Lasso.RPC.LogEvidence do
           close(fetched)
         end
 
-      Enum.reduce(wanted, {bound, []}, fn {side, n, hash}, {bound, failed} ->
-        case block_verdict(fetched, {:hash, hash}, rows[side], n) do
-          :matched -> {put_in(bound, [side, n], hash), failed}
-          verdict when verdict in [:contradicted, :confirm] -> {bound, [{side, n} | failed]}
-          _unread -> {bound, failed}
-        end
+      Map.new(wanted, fn {side, n, hash} = key ->
+        {key, block_verdict(fetched, {:hash, hash}, rows[side], n)}
       end)
     end
   end

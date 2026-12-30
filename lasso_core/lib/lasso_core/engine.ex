@@ -70,8 +70,10 @@ defmodule LassoCore.Engine do
   answer settled is the one recovery serves, with the ending it would have had. A cancelled lane
   attempt is never an answer to settle: the lane ends with the reply it would have had alone,
   unless it restores an original answer, which is still settled. A peer refused before sending
-  returns its reservation. `LassoCore.Engine.Quorum` decides settlement from the held answers, and a
-  difference sends one proof, `{:dispatch, id, :evidence, :none, {:log_proof, blocks}, until}`,
+  returns its reservation, and one that ended without reporting is `:lost`: its send counts, and
+  it leaves no error to answer with. `LassoCore.Engine.Quorum` decides settlement from the held
+  answers, and a difference sends one proof,
+  `{:dispatch, id, :evidence, :none, {:log_proof, blocks}, until}`,
   which spends no send and reports `{:log_proof, %{lane: [verdict], peer: [verdict]}}`. A wait
   emits `{:timer, at_us}`, which replaces any earlier timer; the runner delivers `:timeout` at
   the earlier of the timer and the deadline. The finish adds `log_quorum: verdict`; at the
@@ -721,6 +723,7 @@ defmodule LassoCore.Engine do
   defp peer(_id, {:predispatch, _, reason, _}), do: {:unavailable, {:peer_refused, reason}}
   defp peer(_id, {:failure, _, :log_range_limit, _, _}), do: {:unavailable, :peer_range}
   defp peer(id, {:failure, _, _, _, _}), do: {:failed, id}
+  defp peer(_id, :lost), do: {:unavailable, :peer_failed}
   defp peer(_id, _no_answer), do: {:unavailable, :peer_no_answer}
 
   defp answer(id, facts) do

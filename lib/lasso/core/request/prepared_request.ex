@@ -10,7 +10,7 @@ defmodule Lasso.RPC.PreparedRequest do
   alias Lasso.Core.Transport.UpstreamResponse
 
   @enforce_keys [:transport_id, :client_id, :method, :encoded]
-  defstruct @enforce_keys ++ [log_filter: :none, log_blocks: false, budget_share: :all]
+  defstruct @enforce_keys ++ [log_filter: :none, log_blocks: false, budget_paid: false]
 
   @type t :: %__MODULE__{
           transport_id: String.t(),
@@ -19,7 +19,7 @@ defmodule Lasso.RPC.PreparedRequest do
           encoded: binary(),
           log_filter: LassoCore.LogFilter.filter(),
           log_blocks: boolean(),
-          budget_share: :all | :half
+          budget_paid: boolean()
         }
 
   @spec new(map(), String.t()) :: {:ok, t()} | {:error, term()}

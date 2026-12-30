@@ -486,13 +486,16 @@ defmodule Lasso.RPC.LogQuorum do
   end
 
   # A candidate becomes the peer once it is admitted for the request's params through a closed
-  # circuit, holds a send reservation and has provider capacity; otherwise the next one is tried.
+  # circuit, holds a send reservation and provider capacity, and has paid for its send from the
+  # provider's budget; otherwise the next one is tried. A peer refused here leaves its provider
+  # to the lane.
   defp ready(walk, adapter, channel, rest) do
     peer = %{walk | channel: channel, source: rest, rest: rest, passed_over: []}
 
     with {:ok, peer} <- admit(peer),
          {:ok, peer, deadline} <- reserved(reserve_peer(peer), peer),
          {:ok, lease} <- reserved(peer_capacity(adapter, peer), peer),
+         :ok <- reserved(pay(channel, lease), peer),
          {:ok, peer} <- activate(peer, deadline, lease) do
       {:ok, peer, lease}
     end
@@ -526,8 +529,15 @@ defmodule Lasso.RPC.LogQuorum do
 
   # The peer's send spends from its provider's budget only while half the burst stays for
   # ordinary requests.
+  defp pay(channel, lease) do
+    with {:error, _exhausted} <- UpstreamAdmission.admit_budget(bucket(channel), :http, :half) do
+      ProviderCapacity.release(lease)
+      {:refused, :peer_budget}
+    end
+  end
+
   defp spawn_peer(%{ctx: ctx} = peer, lease) do
-    peer = %{peer | ctx: half_share(ctx)}
+    peer = %{peer | ctx: put_in(ctx.prepared_request.budget_paid, true)}
     head = sent_head(ctx.chain_id, peer.channel)
     owner = self()
     ref = make_ref()
@@ -548,11 +558,6 @@ defmodule Lasso.RPC.LogQuorum do
 
     %{pid: pid, monitor: monitor, ref: ref, walk: peer, lease: lease, sent_head: head}
   end
-
-  defp half_share(%{prepared_request: %PreparedRequest{} = prepared} = ctx),
-    do: %{ctx | prepared_request: %{prepared | budget_share: :half}}
-
-  defp half_share(ctx), do: ctx
 
   @doc """
   Settles a peer's outcome in the request process as a client attempt: its breaker,

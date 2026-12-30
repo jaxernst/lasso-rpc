@@ -797,7 +797,9 @@ The peer is the next candidate `LassoCore.Engine.Quorum.eligible?/2` admits, as 
 observation, with two differences: a provider with a declared request budget may be the peer
 when it can take a call now and at least half its burst stays free, a floor its send's debit
 enforces atomically on the shared bucket, and a candidate whose tracked head is below the
-range's end is taken only when no other is. It must pass the same circuit, history and block
+range's end is taken only when no other is. The request process takes that debit before the
+lane's send, so a provider it refuses stays free for the lane to fail over to; a peer that then
+never sends has still spent it. The peer must pass the same circuit, history and block
 range limits ordinary routing applies, and get a send reservation and provider capacity; a
 candidate that fails one is passed over for the next, up to 16 candidates, and only the one
 chosen is sent to. Peer selection runs before the lane's send and reads only stored state: a
@@ -852,9 +854,9 @@ heights at once; the first two steps run together, and each later step waits for
 - when the sides name different blocks somewhere and at least one side is not disproven,
   headers by number for every differing height from one instance of a known operator that
   answered neither side, within the request's routing scope, so that with one side disproven a
-  third header can still refute the other; an instance that does not
-  return them all in time gives way to the next, which is asked for all of them again, and a
-  block one answer has no evidence of yet is fetched by hash.
+  third header can still refute the other; an instance that does not return them all in time
+  gives way to the next, which is asked for all of them again, though the headers it did return
+  can still refute a side, and a block one answer has no evidence of yet is fetched by hash.
 
 Each answer keeps the tracked head snapshot of the instance that answered, recorded with its
 observation time when the attempt was sent, across failover and missing-block recovery. The proof

@@ -193,6 +193,7 @@ defmodule Lasso.RPC.RequestRunner do
     end
 
     result = finish(reply, ending, state)
+    :ok = release_replaced(state, reply, result)
     :ok = LogQuorum.served(state.watcher, served(reply, result, state.attempts))
     result
   end
@@ -1247,16 +1248,21 @@ defmodule Lasso.RPC.RequestRunner do
         id != served,
         do: Capacity.release(outcome, :log_quorum_unserved)
 
-    # A served error that is not the request's last one, such as the peer's, holds bytes the
-    # reply's render never sees, as a lane error a later retry retired would not.
-    current = Capacity.lease(walk.ctx.last_attempt_error)
-
-    for %{error: %{}, outcome: outcome} <- [Map.get(attempts, served)],
-        Capacity.lease(outcome) != current,
-        do: Capacity.release(outcome, :translated_or_replaced)
-
     state
   end
+
+  # A compared request's served error, such as the peer's, need not be the last one its context
+  # holds, so its bytes are let go here unless the reply still carries them.
+  defp release_replaced(%{quorum: %{}, attempts: attempts}, {:held, id, _retry}, result) do
+    with %{error: %{}, outcome: outcome} <- Map.get(attempts, id),
+         true <- Capacity.lease(outcome) != Capacity.lease(result) do
+      Capacity.release(outcome, :translated_or_replaced)
+    else
+      _carried -> :ok
+    end
+  end
+
+  defp release_replaced(_state, _reply, _result), do: :ok
 
   defp peer_id({_tag, id, _peer}), do: id
   defp peer_id(_peer), do: nil
@@ -1294,7 +1300,7 @@ defmodule Lasso.RPC.RequestRunner do
       {:DOWN, ^monitor, :process, _pid, _reason} ->
         :ok = LogQuorum.lose_peer(peer)
         state = put_in(state.quorum.peer, {:lost, id, peer.walk.channel})
-        step(state, {:result, id, {:failure, nil, :network_error, :fallback, %{}}})
+        step(state, {:result, id, :lost})
     after
       wait_ms(state) -> timeout(state)
     end

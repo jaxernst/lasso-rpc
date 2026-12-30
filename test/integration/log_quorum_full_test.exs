@@ -11,6 +11,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
 
   alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.Test.CircuitBreakerHelper
+  alias Lasso.Test.Harness.Rpc
 
   @moduletag :integration
 
@@ -84,6 +85,24 @@ defmodule Lasso.Integration.LogQuorumFullTest do
                meta["log_check"]["comparison"]
 
       assert_receive {:lease_released, ^peer}, 1_000
+      assert_released(context, :killed)
+    end
+
+    test "a peer helper killed mid-send leaves a failed lane its own error",
+         %{chain: chain} = context do
+      quiet = %{background_observations: false}
+
+      add_upstreams(chain, [
+        {"a", {:slow, 300, {:error, -32_603, "lane failed"}}, quiet},
+        {"b", {:slow, 1_000, rows()}, quiet}
+      ])
+
+      task = Task.async(fn -> request(chain, filter(), 5_000) end)
+      assert_receive {:upstream, "b", _handler}, 1_000
+      Enum.each(peers(), &Process.exit(&1, :kill))
+
+      assert {:ok, %{status: 200} = response} = Task.await(task)
+      assert %{"error" => %{"code" => -32_603}} = Jason.decode!(response.body)
       assert_released(context, :killed)
     end
 
@@ -470,6 +489,21 @@ defmodule Lasso.Integration.LogQuorumFullTest do
 
         assert_released(context)
       end
+    end
+
+    test "stay disputed when a third instance names another block and returns no header elsewhere",
+         %{chain: chain, canonical: canonical, side: side} = context do
+      below = at(canonical, block_number() - 1)
+      other = moved(canonical, %{"extraData" => "0x02"})
+
+      add_upstreams(chain, [
+        {"a", rows_of(other), fixture(blocks([below, other]))},
+        {"b", rows_of(below) ++ rows_of(side), fixture(blocks([below, side]))},
+        {"c", rows_of(canonical), fixture(blocks([canonical]))}
+      ])
+
+      assert %{dispute: :third_named_other} = meta(chain, block_filter())
+      assert_released(context)
     end
 
     test "serve the lane left over a disproven peer whose own header names the lane's block where a third instance names another",
@@ -1978,6 +2012,31 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     assert_released(context, :any)
   end
 
+  test "a budgeted peer whose last free call another request took is left to the lane",
+       %{chain: chain} = context do
+    capacity = Application.get_env(:lasso, :provider_capacity)
+    on_exit(fn -> restore(:provider_capacity, capacity) end)
+    quiet = %{background_observations: false}
+    budget = Map.put(quiet, :request_budget, %{requests_per_second: 1 / 86_400, burst: 2})
+    add_upstreams(chain, [{"a", logs(:server_error), quiet}, {"b", rows(), budget}])
+
+    # Both requests read b's budget before either spends from it.
+    b = Lasso.Providers.Catalog.lookup_instance_id("public", chain, "b")
+    :persistent_term.put(Lasso.Test.LogUpstreams.Rendezvous, {b, :counters.new(1, [])})
+    on_exit(fn -> :persistent_term.erase(Lasso.Test.LogUpstreams.Rendezvous) end)
+    Application.put_env(:lasso, :provider_capacity, Lasso.Test.LogUpstreams.Rendezvous)
+
+    replies =
+      1..2
+      |> Enum.map(fn _ -> Task.async(fn -> Jason.decode!(get_logs(chain))["result"] end) end)
+      |> Task.await_many(5_000)
+
+    assert replies == [rows(), rows()]
+    assert calls() == %{"a" => 2, "b" => 2}
+    assert sends(0) == 1
+    assert_released(context)
+  end
+
   test "a candidate peer whose breaker is busy never delays the lane", %{chain: chain} do
     timeouts = Application.get_env(:lasso, :method_timeouts)
     on_exit(fn -> restore(:method_timeouts, timeouts) end)
@@ -2167,6 +2226,29 @@ defmodule Lasso.Integration.LogQuorumFullTest do
 
       assert %{"error" => error} = meta(chain)
       refute get_in(error, ["data", "reason"]) == "sources_disagree"
+      assert calls() == %{"a" => 1, "b" => 1}
+      assert_released(context)
+    end
+
+    test "and the peer both failing hand a WebSocket client the peer's error with its bytes",
+         %{chain: chain} = context do
+      quiet = %{background_observations: false}
+
+      add_upstreams(chain, [
+        {"a", {:error, -32_603, "lane failed"}, quiet},
+        {"b", {:slow, 100, {:error, -32_603, "peer failed"}}, quiet}
+      ])
+
+      port = LassoWeb.Endpoint.config(:http)[:port]
+      wire = Rpc.wire!("ws://127.0.0.1:#{port}/ws/rpc/priority/#{chain}")
+      on_exit(fn -> if Process.alive?(wire.pid), do: Rpc.close!(wire) end)
+
+      Rpc.send!(wire, "eth_getLogs", [filter()], 7)
+      assert_receive {:rpc_frame, _, {:text, raw}}, 5_000
+
+      assert %{"id" => 7, "error" => %{"code" => -32_603, "message" => "peer failed"}} =
+               Jason.decode!(raw)
+
       assert calls() == %{"a" => 1, "b" => 1}
       assert_released(context)
     end

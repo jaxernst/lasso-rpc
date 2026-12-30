@@ -245,6 +245,32 @@ defmodule Lasso.Test.LogUpstreams do
     end
   end
 
+  defmodule Rendezvous do
+    @moduledoc "Provider capacity that holds two requests at one instance until both are there."
+    @behaviour Lasso.RPC.ProviderCapacity
+
+    @impl true
+    def acquire(_kind, %{target: target}) do
+      with {instance, arrived} <- :persistent_term.get(__MODULE__),
+           ^instance <- elem(target, 1) do
+        :counters.add(arrived, 1, 1)
+        wait(arrived, 200)
+      end
+
+      {:ok, nil}
+    end
+
+    @impl true
+    def release(_lease), do: :ok
+
+    defp wait(arrived, tries) do
+      if tries > 0 and :counters.get(arrived, 1) < 2 do
+        Process.sleep(10)
+        wait(arrived, tries - 1)
+      end
+    end
+  end
+
   # A fresh chain under `verify_logs: full` with `:lasso, :log_quorum` at `setting` (`nil` leaves
   # it unset), and the events and baselines the assertions read.
   def setup_quorum(setting) do

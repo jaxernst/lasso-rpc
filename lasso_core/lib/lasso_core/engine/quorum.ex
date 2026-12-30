@@ -218,11 +218,12 @@ defmodule LassoCore.Engine.Quorum do
   # Per side, the blocks its own provider answered with no header (`missing`), with a header
   # (`reached`) or with a header naming another block (`forked`), those where a third instance's
   # header named a block other than the evidence's (`contested`), those whose rows matched
-  # evidence of the block they name (`bound`), those where one third instance's header by number
-  # named that same block (`corroborated`) or a block the side's rows are not of (`refuted`),
-  # those where a header of another operator than the side's, a third instance's or the other
-  # side's own, named the block its rows name (`backed`), and those where it has rows the block's
-  # receipts cannot judge (`beyond`).
+  # evidence of the block they name (`bound`), those where the header by number of the one third
+  # instance that returned them all named that same block (`corroborated`), those where any third
+  # instance's named a block the side's rows are not of (`refuted`), those where a header of
+  # another operator than the side's, a third instance's or the other side's own, named the block
+  # its rows name (`backed`), and those where it has rows the block's receipts cannot judge
+  # (`beyond`).
   defp side_facts(facts, side),
     do: %{
       missing: numbers(facts, :missing, side),
