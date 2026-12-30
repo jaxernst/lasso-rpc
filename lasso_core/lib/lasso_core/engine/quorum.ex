@@ -469,7 +469,11 @@ defmodule LassoCore.Engine.Quorum do
   end
 
   defp one_sided?(blocks),
-    do: :lists.any(fn {_number, kind} -> match?({_one_sided, _side}, kind) end, blocks)
+    do:
+      :lists.any(
+        fn {_number, kind} -> kind not in [:content, :fork, :unread, :order] end,
+        blocks
+      )
 
   defp refuted?(%{proof: {:done, _, _, _, sides}}, side) do
     %{refuted: refuted} = Map.fetch!(sides, side)
