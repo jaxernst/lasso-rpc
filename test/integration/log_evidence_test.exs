@@ -272,48 +272,54 @@ defmodule Lasso.Integration.LogEvidenceTest do
     end
   end
 
-  test "a false empty answer is refused when the provider's own header names the block", %{
+  # An empty answer names no block, so its provider is asked for no header, and no other provider
+  # is asked for the logs.
+  test "an empty answer at a block whose evidence has logs ends in the dispute error", %{
     chain: chain
   } do
     add_upstreams(chain, [{"a", [], block()}, {"b", expected(), block()}], number() + 2)
 
-    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
-    assert result == expected()
-    assert_verdict({:contradicted, :missing}, :independent)
+    assert_omitted(get_logs(chain, %{"address" => @wanted}))
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
-             {"b", "eth_getLogs"} => 1,
              {"b", "eth_getBlockByNumber"} => 1,
-             {"b", "eth_getBlockReceipts"} => 1,
-             {"a", "eth_getBlockByNumber"} => 2
+             {"b", "eth_getBlockReceipts"} => 1
            }
   end
 
   # The chain's block has none of the wanted logs, and `a` says so. Its header call reaches a node
-  # still on the abandoned block that `b` holds, whose receipts do have some.
-  for order <- [~w(b c), ~w(c b)] do
-    test "logs of an abandoned block never replace a right empty answer whose header read is stale, then #{Enum.join(order, ", ")}",
+  # still on the abandoned block that `b` holds, whose receipts do have some. Evidence from `b`
+  # leaves the conflict open; evidence from `c` agrees with `a`.
+  for {others, outcome} <- [{~w(b), :error}, {~w(b c), :error}, {~w(c b), :served}] do
+    test "logs of an abandoned block never replace a right empty answer whose header read is stale, then #{Enum.join(others, ", ")}",
          %{chain: chain} do
       others = %{"b" => {"b", expected(), block()}, "c" => {"c", [], without_wanted()}}
-      add_upstreams(chain, [{"a", [], block()} | Enum.map(unquote(order), &others[&1])])
+      add_upstreams(chain, [{"a", [], block()} | Enum.map(unquote(others), &others[&1])])
 
       response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
 
-      assert response["result"] in [[], nil],
-             "served #{response["lasso_meta"]["selected_provider"]["id"]}'s logs after " <>
-               inspect({Enum.map(verdicts(), &{&1.verdict, &1.reason, &1.basis}), calls()})
-    end
+      case unquote(outcome) do
+        :error ->
+          assert_omitted(response)
 
-    test "a false empty answer is replaced beside two providers on its block, then #{Enum.join(order, ", ")}",
-         %{chain: chain} do
-      others = for name <- unquote(order), do: {name, expected(), block()}
-      add_upstreams(chain, [{"a", [], block()} | others])
-
-      assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
-      assert result == expected()
-      assert_verdict({:contradicted, :missing}, :independent)
+        :served ->
+          assert response["result"] == []
+          assert response["lasso_meta"]["selected_provider"]["id"] == "a"
+          assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+      end
     end
+  end
+
+  # The same answer when it is false. Nothing tells it from the right one above, so it is not
+  # repaired even though every other provider has the logs, and a retry can end the same way.
+  test "a false empty answer is an error, not repaired, beside two providers on its block", %{
+    chain: chain
+  } do
+    others = for name <- ~w(b c), do: {name, expected(), block()}
+    add_upstreams(chain, [{"a", [], block()} | others])
+
+    for _retry <- 1..2, do: assert_omitted(get_logs(chain, %{"address" => @wanted}))
   end
 
   test "logs short of the filter's trailing null positions are served returned or left out", %{
@@ -390,7 +396,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
   end
 
   for order <- [~w(b c), ~w(b a c)] do
-    test "a forked evidence source with two honest upstreams is served unverified, #{Enum.join(order, ", ")}",
+    test "a right empty answer beside a forked evidence source is an error, #{Enum.join(order, ", ")}",
          %{chain: chain} do
       no_logs = %{capabilities: %{unsupported_methods: ["eth_getLogs"]}}
 
@@ -401,11 +407,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
       add_upstreams(chain, [{"b", [], block()}, forked, {"c", [], block()}])
 
-      path = "/rpc/priority/#{chain}?include_meta=body"
-      response = get_logs(chain, %{"address" => @absent}, path)
-      assert response["result"] == []
-      assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
-      assert_verdict({:unverified, :sources_disagree}, :independent)
+      assert_omitted(get_logs(chain, %{"address" => @absent}))
     end
   end
 
@@ -445,23 +447,6 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert response["result"] == expected()
     assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
     assert_verdict({:unverified, :sources_disagree}, :independent)
-  end
-
-  for {label, a} <- [
-        {"beside a source",
-         quote(do: {"a", [], block(), %{capabilities: %{unsupported_methods: ["eth_getLogs"]}}})},
-        {"after a false empty", quote(do: {"a", [], block()})}
-      ] do
-    test "an empty answer from behind is served unverified once its own block's receipts refute an empty answer, #{label}",
-         %{chain: chain} do
-      add_upstreams(chain, [{"l", [], invented(:empty_bloom)}, unquote(a), {"b", [], :null}])
-
-      response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
-      assert response["result"] == []
-      assert response["lasso_meta"]["selected_provider"]["id"] == "b"
-      assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
-      assert_verdict({:contradicted, :missing}, :independent)
-    end
   end
 
   test "an empty answer from behind matching the disputed source is not served", %{
@@ -514,8 +499,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert_dispute(get_logs(chain, filter, nil, false))
   end
 
-  test "a liar's own match is not verified once another upstream's header named another block",
-       %{chain: chain} do
+  test "a liar's logs never replace an empty answer from behind", %{chain: chain} do
     honest = {:then, :counters.new(1, []), :error, block()}
 
     add_upstreams(chain, [
@@ -524,34 +508,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
       {"l", forged_rows(), invented(:absent_log)}
     ])
 
-    path = "/rpc/priority/#{chain}?include_meta=body"
-    response = get_logs(chain, %{"address" => @absent}, path)
-    refute response["result"] == forged_rows()
-    assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
-  end
-
-  for {label, later} <- [{"late", quote(do: {:slow, 1_000, block()})}, {"failing", :error}] do
-    test "a right empty answer beside a forked source is served unverified within the wait, #{label} later reads",
-         %{chain: chain} do
-      no_logs = %{capabilities: %{unsupported_methods: ["eth_getLogs"]}}
-      honest = {:then, :counters.new(1, []), block(), unquote(later)}
-
-      add_upstreams(chain, [
-        {"b", [], honest},
-        {"a", [], invented(:absent_log), no_logs},
-        {"c", [], block()}
-      ])
-
-      {ms, response} =
-        :timer.tc(
-          fn -> get_logs(chain, %{"address" => @absent}, meta_path(chain)) end,
-          :millisecond
-        )
-
-      assert response["result"] == []
-      assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
-      assert ms < 900
-    end
+    assert_omitted(get_logs(chain, %{"address" => @absent}))
   end
 
   test "an answer another operator backs is served unverified beside a source of another block",
@@ -795,48 +752,6 @@ defmodule Lasso.Integration.LogEvidenceTest do
       end
     end
 
-    # An empty alternate names a disputed block only through its own header: naming the held
-    # answer's block it backs it, and naming another it settles nothing.
-    for {label, header, outcome} <- [
-          {"names the held block", :canon, :served},
-          {"names another block", :side, :error}
-        ] do
-      test "an empty alternate whose own header #{label} is #{outcome}", %{chain: chain} do
-        no_logs = %{capabilities: %{unsupported_methods: ["eth_getLogs"]}}
-        side = invented(:absent_log)
-
-        alternate =
-          case unquote(header) do
-            :canon ->
-              block()
-
-            :side ->
-              {:blocks,
-               %{block()["header"]["number"] => side, block()["header"]["hash"] => block()}}
-          end
-
-        add_upstreams(chain, [
-          {"a", [], block()},
-          {"b", [], side, no_logs},
-          {"c", [], side, no_logs},
-          {"d", [], alternate}
-        ])
-
-        assert unchecked(chain, %{"address" => @absent})["result"] == []
-        response = get_logs(chain, %{"address" => @absent}, meta_path(chain))
-
-        case unquote(outcome) do
-          :served ->
-            assert response["result"] == []
-            assert response["lasso_meta"]["selected_provider"]["id"] == "d"
-            assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
-
-          :error ->
-            assert_dispute(response)
-        end
-      end
-    end
-
     # A right answer ends in the retryable error only when no other operator stands behind its
     # block, by its header or its rows, whether or not that block's receipts can be read.
     for receipts <- [:read, :unread],
@@ -1049,8 +964,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
   # The rows at the block whose receipts are in hand name another block, or leave its logs out;
   # the other block's receipts cannot be read.
   for unread <- [:first, :second],
-      {rows, header} <- [{:other_block, :read}, {:omitted, :read}, {:omitted, :unread}] do
-    test "a two-block answer with #{rows} rows, own header #{header}, beside the #{unread} block's unread receipts",
+      rows <- [:other_block, :omitted] do
+    test "a two-block answer with #{rows} rows beside the #{unread} block's unread receipts",
          %{chain: chain} do
       [first, second] = pair()
       {gone, kept} = if unquote(unread) == :first, do: {first, second}, else: {second, first}
@@ -1073,29 +988,17 @@ defmodule Lasso.Integration.LogEvidenceTest do
             honest -- kept["logs"]
         end
 
-      config = if unquote(header) == :unread, do: [no_headers()], else: []
-
       add_upstreams(
         chain,
-        [List.to_tuple(["a", answer, {:blocks, held}] ++ config), {"b", honest, {:blocks, held}}],
+        [{"a", answer, {:blocks, held}}, {"b", honest, {:blocks, held}}],
         pair_head()
       )
 
       response = get_logs(chain, pair_filter(), meta_path(chain), false)
 
-      case {unquote(rows), unquote(header)} do
-        {:other_block, _read} ->
-          assert_dispute(response)
-
-        {:omitted, :read} ->
-          assert response["result"] == honest
-          assert response["lasso_meta"]["selected_provider"]["id"] == "b"
-          assert_verdict({:contradicted, :missing}, :independent)
-
-        {:omitted, :unread} ->
-          refute Map.has_key?(response, "error")
-          assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
-          refute_received {:verdict, _, %{provider_id: "a", verdict: :contradicted}}
+      case unquote(rows) do
+        :other_block -> assert_dispute(response)
+        :omitted -> assert_omitted(response)
       end
     end
   end
@@ -1134,41 +1037,10 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert_verdict({:contradicted, :missing}, :independent)
   end
 
-  # The answer has no rows, and its own header confirms the evidence's block at one height and
-  # names a side block at the other. That header is served once, so nothing can confirm the
-  # omission again.
-  for omitted <- [:first, :second], alternative? <- [true, false] do
-    test "logs left out of the #{omitted} block beside a fork never reach the caller, honest alternative #{alternative?}",
-         %{chain: chain} do
-      {o, d, no, nd, _side} = held_pair(unquote(omitted))
-      side = moved(d)
-      own = {:blocks, %{no => {:then, :counters.new(1, []), o, :error}, nd => side}}
-      right = {:blocks, pair_blocks()}
-      no_logs = %{capabilities: %{unsupported_methods: ["eth_getLogs"]}}
-
-      others =
-        if unquote(alternative?),
-          do: [{"b", honest_pair(), right}, {"c", honest_pair(), right}],
-          else: [{"b", [], right, no_logs}, {"c", [], {:blocks, %{no => o, nd => side}}, no_logs}]
-
-      add_upstreams(chain, [{"a", [], own} | others], pair_head())
-      response = get_logs(chain, pair_filter(), meta_path(chain), false)
-
-      if unquote(alternative?) do
-        assert response["result"] == honest_pair()
-      else
-        refute Map.has_key?(response, "result")
-        assert response["error"]["message"] == "Upstream logs contradict block evidence"
-      end
-
-      assert_verdict({:contradicted, :missing}, :independent)
-    end
-  end
-
-  # The evidence holds logs at both heights, but the answer's own header names other blocks there,
-  # whose blooms rule the filter out.
+  # The evidence holds logs at both heights, on a fork the answer's own provider is not on. Another
+  # operator's header naming the answer's block changes nothing, since the answer names none.
   for backed? <- [true, false] do
-    test "an empty answer whose own headers name forks at both blocks is not refused, backed #{backed?}",
+    test "an empty answer beside a source of forks at both blocks is an error, not refused, backed #{backed?}",
          %{chain: chain} do
       no_logs = %{capabilities: %{unsupported_methods: ["eth_getLogs"]}}
       own = {:blocks, pair_blocks()}
@@ -1182,16 +1054,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
       )
 
       filter = Map.put(pair_filter(), "address", @absent)
-      response = get_logs(chain, filter, meta_path(chain), false)
-
-      if unquote(backed?) do
-        assert response["result"] == []
-        assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
-      else
-        assert_dispute(response)
-      end
-
-      refute_received {:verdict, _, %{verdict: :contradicted}}
+      assert_omitted(get_logs(chain, filter, meta_path(chain), false))
     end
   end
 
@@ -1323,44 +1186,21 @@ defmodule Lasso.Integration.LogEvidenceTest do
   end
 
   # The answer's rows name a side block at the first height and it has none at the second, where
-  # the evidence holds logs; what its own header says at the second height decides.
-  for {own, outcome} <- [{:same, :refused}, {:third, :error}, {:slow, :error}] do
-    test "an answer omitting a block inside a dispute, own header #{own}, is #{outcome}",
-         %{chain: chain} do
-      [first, second] = pair()
-      side = moved(first)
-      rows = Enum.map(first["logs"], &Map.put(&1, "blockHash", side["header"]["hash"]))
-      n1 = first["header"]["number"]
-      n2 = second["header"]["number"]
+  # the evidence holds logs.
+  test "an answer omitting a block inside a dispute is an error, not refused", %{chain: chain} do
+    [first, second] = pair()
+    side = moved(first)
+    rows = named(first["logs"], side["header"]["hash"])
+    own = {:blocks, %{first["header"]["number"] => side, second["header"]["number"] => second}}
+    right = {:blocks, pair_blocks()}
 
-      own =
-        case unquote(own) do
-          :same -> {:blocks, %{n1 => side, n2 => second}}
-          :third -> {:blocks, %{n1 => side, n2 => moved(second, "0x03")}}
-          :slow -> {:slow_at, n2, 2_000, {:blocks, %{n1 => side, n2 => second}}}
-        end
+    add_upstreams(
+      chain,
+      [{"a", rows, own}, {"b", honest_pair(), right}, {"c", honest_pair(), right}],
+      pair_head()
+    )
 
-      honest = first["logs"] ++ second["logs"]
-      right = {:blocks, pair_blocks()}
-
-      add_upstreams(
-        chain,
-        [{"a", rows, own}, {"b", honest, right}, {"c", honest, right}],
-        pair_head()
-      )
-
-      response = get_logs(chain, pair_filter(), meta_path(chain), false)
-
-      case unquote(outcome) do
-        :refused ->
-          assert response["result"] == honest
-          assert_verdict({:contradicted, :missing}, :independent)
-
-        :error ->
-          assert_dispute(response)
-          refute_received {:verdict, _, %{provider_id: "a", verdict: :contradicted}}
-      end
-    end
+    assert_omitted(get_logs(chain, pair_filter(), meta_path(chain), false))
   end
 
   test "an answer omitting a block whose own header names a third one stays held though its side block is backed",
@@ -1386,31 +1226,22 @@ defmodule Lasso.Integration.LogEvidenceTest do
   end
 
   # An answer is held with its rows naming a side block at one height. A later alternate names
-  # that side block too, and at the other height it names a new block or has no rows there,
-  # where what its own header says decides.
+  # that side block too, and at the other height it names a new block or has no rows there. It
+  # settles nothing, and is not refused as wrong.
   for disputed <- [:first, :second],
-      {other, outcome} <- [
-        {:new_block, :error},
-        {:same, :refused},
-        {:third, :error},
-        {:slow, :served}
-      ] do
-    test "an alternate backing the #{disputed} block of a held answer, #{other} at the other, is #{outcome}",
+      other <- [:new_block, :no_rows] do
+    test "an alternate backing the #{disputed} block of a held answer, #{other} at the other, settles nothing",
          %{chain: chain} do
       {d, o, nd, no, side} = held_pair(unquote(disputed))
       side_rows = named(d["logs"], side["header"]["hash"])
       held = by_height([{nd, side_rows}, {no, o["logs"]}])
 
-      {rows, own} =
+      rows =
         case unquote(other) do
-          :new_block -> {named(o["logs"], moved(o, "0x04")["header"]["hash"]), o}
-          :same -> {[], o}
-          :third -> {[], moved(o, "0x03")}
-          :slow -> {[], o}
+          :new_block -> named(o["logs"], moved(o, "0x04")["header"]["hash"])
+          :no_rows -> []
         end
 
-      headers = {:blocks, %{nd => d, no => own}}
-      headers = if unquote(other) == :slow, do: {:slow_at, no, 2_000, headers}, else: headers
       alternate = by_height([{nd, side_rows}, {no, rows}])
 
       add_upstreams(
@@ -1418,73 +1249,25 @@ defmodule Lasso.Integration.LogEvidenceTest do
         [
           {"a", held, {:blocks, %{nd => side, no => o}}},
           {"b", honest_pair(), {:blocks, pair_blocks()}},
-          {"c", alternate, headers}
+          {"c", alternate, {:blocks, pair_blocks()}}
         ],
         pair_head()
       )
 
-      response = get_logs(chain, pair_filter(), meta_path(chain), false)
+      assert_dispute(get_logs(chain, pair_filter(), meta_path(chain), false))
 
-      case unquote(outcome) do
-        :error ->
-          assert_dispute(response)
-          refute_received {:verdict, _, %{provider_id: "c", verdict: :contradicted}}
-
-        :refused ->
-          assert_dispute(response)
-          assert_receive {:verdict, _, %{provider_id: "c", verdict: :contradicted}}, 2_000
-
-        :served ->
-          assert response["result"] == alternate
-          assert response["lasso_meta"]["selected_provider"]["id"] == "c"
-          assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+      if unquote(other) == :no_rows do
+        assert_receive {:verdict, _, %{provider_id: "c", reason: :omitted}}, 2_000
       end
+
+      refute_received {:verdict, _, %{provider_id: "c", verdict: :contradicted}}
     end
   end
 
-  # The held answer names a side block at one height and has no rows at the other, where its own
-  # header names a third block; an alternate must name both to settle it.
-  for disputed <- [:first, :second],
-      {alternate, outcome} <- [{:evidence, :error}, {:own, :served}] do
-    test "an answer held at the #{disputed} block and its own header's block, alternate naming the #{alternate} block, is #{outcome}",
-         %{chain: chain} do
-      {d, o, nd, no, side} = held_pair(unquote(disputed))
-      third = moved(o, "0x05")
-      side_rows = named(d["logs"], side["header"]["hash"])
-
-      other_rows =
-        if unquote(alternate) == :evidence,
-          do: o["logs"],
-          else: named(o["logs"], third["header"]["hash"])
-
-      rows = by_height([{nd, side_rows}, {no, other_rows}])
-
-      add_upstreams(
-        chain,
-        [
-          {"a", side_rows, {:blocks, %{nd => side, no => third}}},
-          {"b", honest_pair(), {:blocks, pair_blocks()}},
-          {"c", rows, {:blocks, %{nd => d, no => o}}}
-        ],
-        pair_head()
-      )
-
-      response = get_logs(chain, pair_filter(), meta_path(chain), false)
-
-      case unquote(outcome) do
-        :error ->
-          assert_dispute(response)
-
-        :served ->
-          assert response["result"] == rows
-          assert response["lasso_meta"]["selected_provider"]["id"] == "c"
-          assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
-      end
-    end
-  end
-
+  # Whichever provider answers and whichever supplies the evidence, the caller gets the right
+  # answer or the error, never the fork's logs.
   for strategy <- ["priority", "load-balanced"] do
-    test "one forked provider of three never turns a right answer into an error, #{strategy}",
+    test "one forked provider of three can turn a right empty answer into an error, #{strategy}",
          %{chain: chain} do
       add_upstreams(chain, [
         {"a", [], block()},
@@ -1494,7 +1277,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
       for _request <- 1..5 do
         response = get_logs(chain, %{"address" => @absent}, "/rpc/#{unquote(strategy)}/#{chain}")
-        assert response["result"] == []
+        if response["result"] != [], do: assert_dispute(response)
         Process.sleep(600)
       end
     end
@@ -1521,19 +1304,12 @@ defmodule Lasso.Integration.LogEvidenceTest do
       {"c", [], block()}
     ])
 
-    response = get_logs(chain, %{"address" => @absent}, meta_path(chain))
-    assert response["result"] == []
-    assert response["lasso_meta"]["selected_provider"]["id"] == "a"
-    assert_verdict({:unverified, :sources_disagree}, :independent)
+    assert_omitted(get_logs(chain, %{"address" => @absent}))
 
-    # The answer's own block is read by hash and backed by a header from the third operator.
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
-             {"a", "eth_getBlockByNumber"} => 1,
              {"b", "eth_getBlockByNumber"} => 1,
-             {"b", "eth_getBlockReceipts"} => 1,
-             {"c", "eth_getBlockByHash"} => 1,
-             {"c", "eth_getBlockByNumber"} => 1
+             {"b", "eth_getBlockReceipts"} => 1
            }
   end
 
@@ -1666,37 +1442,26 @@ defmodule Lasso.Integration.LogEvidenceTest do
       {"k2", [], invented(:absent_log)}
     ])
 
-    assert_dispute(get_logs(chain, %{"address" => @absent}))
-    assert_verdict({:unverified, :sources_disagree}, :independent)
-    refute_received {:verdict, _measurements, %{verdict: :contradicted}}
+    assert_omitted(get_logs(chain, %{"address" => @absent}))
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
-             {"a", "eth_getBlockByNumber"} => 1,
-             {"a", "eth_getBlockByHash"} => 1,
-             {"k1", "eth_getLogs"} => 1,
-             {"k1", "eth_getBlockByNumber"} => 2,
-             {"k1", "eth_getBlockReceipts"} => 1,
-             {"k2", "eth_getLogs"} => 1,
-             {"k2", "eth_getBlockByNumber"} => 2,
-             {"k2", "eth_getBlockByHash"} => 1
+             {"k1", "eth_getBlockByNumber"} => 1,
+             {"k1", "eth_getBlockReceipts"} => 1
            }
   end
 
-  test "a provider behind is held and replaced by an honest one", %{chain: chain} do
+  test "an empty answer from a provider behind is an error once the block has logs", %{
+    chain: chain
+  } do
     add_upstreams(chain, [{"a", [], :null}, {"b", expected(), block()}])
 
-    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
-    assert result == expected()
-    assert_verdict({:unverified, :unreached}, :independent)
-    assert_verdict({:unverified, :own_evidence}, :same_source)
+    assert_omitted(get_logs(chain, %{"address" => @wanted}))
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
-             {"b", "eth_getLogs"} => 1,
              {"b", "eth_getBlockByNumber"} => 1,
-             {"b", "eth_getBlockReceipts"} => 1,
-             {"a", "eth_getBlockByNumber"} => 2
+             {"b", "eth_getBlockReceipts"} => 1
            }
   end
 
@@ -1729,16 +1494,13 @@ defmodule Lasso.Integration.LogEvidenceTest do
     refute_received {:verdict, _, %{provider_id: "a", verdict: :contradicted}}
   end
 
-  test "an answering provider the profile doesn't route headers to never confirms a missing log",
-       %{chain: chain} do
+  test "an empty answer from a provider the profile doesn't route headers to is an error too", %{
+    chain: chain
+  } do
     add_upstreams(chain, [{"a", [], block()}, {"b", expected(), block()}])
     route(chain, %{"eth_getBlockByNumber" => %{"only" => ["b"]}})
 
-    response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
-    assert response["result"] == []
-    assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
-    assert_verdict({:unverified, :unconfirmed}, :independent)
-    refute Map.has_key?(calls(), {"a", "eth_getBlockByNumber"})
+    assert_omitted(get_logs(chain, %{"address" => @wanted}))
   end
 
   test "a block the cross-check disputed is backed by an operator other than the one that disputed it",
@@ -1946,21 +1708,6 @@ defmodule Lasso.Integration.LogEvidenceTest do
           assert_dispute(response)
         end
       end
-    end
-
-    test "replaces an answer whose own header is late with a match on another operator's evidence, unverified",
-         %{chain: chain} do
-      add_upstreams(chain, [
-        {"a", [], {:slow, 2_000, block()}},
-        {"b", expected(), block()},
-        {"c", expected(), block()}
-      ])
-
-      response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
-      assert response["result"] == expected()
-      assert response["lasso_meta"]["selected_provider"]["id"] == "c"
-      assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
-      refute Map.has_key?(response["lasso_meta"]["log_check"], "evidence_basis")
     end
   end
 
@@ -2188,21 +1935,16 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert calls() == %{{"a", "eth_getLogs"} => 1, {"b", "eth_getBlockByNumber"} => 1}
   end
 
-  test "a false empty for a block above the known head is replaced by a provider that has it", %{
+  test "an empty answer for a block above the known head is an error once the block has logs", %{
     chain: chain
   } do
     add_upstreams(chain, [{"a", [], block()}, {"b", expected(), block()}], number() - 1)
     await_head(chain, number() - 1)
 
-    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
-    assert result == expected()
-    assert_verdict({:contradicted, :missing}, :independent)
-    assert_verdict({:unverified, :own_evidence}, :same_source)
+    assert_omitted(get_logs(chain, %{"address" => @wanted}))
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
-             {"a", "eth_getBlockByNumber"} => 2,
-             {"b", "eth_getLogs"} => 1,
              {"b", "eth_getBlockByNumber"} => 1,
              {"b", "eth_getBlockReceipts"} => 1
            }
@@ -2404,52 +2146,6 @@ defmodule Lasso.Integration.LogEvidenceTest do
       assert response["result"] == expected()
       assert response["lasso_meta"]["selected_provider"]["id"] == "b"
       assert_verdict({:contradicted, :missing}, :independent)
-    end
-
-    test "an empty answer no header could convict is held for an honest one", %{chain: chain} do
-      gate = :counters.new(1, [])
-
-      add_upstreams(chain, [
-        {"a", [], block()},
-        {"b", :server_error, {:gated, gate, block()}},
-        {"c", expected(), block()}
-      ])
-
-      response =
-        with_slots_taken("b", gate, fn ->
-          get_logs(chain, %{"address" => @wanted}, meta_path(chain))
-        end)
-
-      assert response["result"] == expected()
-      assert response["lasso_meta"]["selected_provider"]["id"] == "c"
-      assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
-      assert_verdict({:unverified, :unconfirmed}, :independent)
-      refute Map.has_key?(calls(), {"a", "eth_getBlockByNumber"})
-    end
-
-    test "an empty range one header has already convicted is refused without the other", %{
-      chain: chain
-    } do
-      gate = :counters.new(1, [])
-      blocks = {:blocks, pair_blocks()}
-
-      add_upstreams(
-        chain,
-        [{"a", [], {:gated, gate, blocks}}, {"b", honest_pair(), blocks}],
-        pair_head()
-      )
-
-      # The slots are taken while a's header for the first block is out.
-      response =
-        with_slots_taken("a", gate, fn ->
-          get_logs(chain, pair_filter(), meta_path(chain), false)
-        end)
-
-      assert response["result"] == honest_pair()
-      assert response["lasso_meta"]["selected_provider"]["id"] == "b"
-      assert_verdict({:contradicted, :missing}, :independent)
-      # The helper took the message for the first block's header; a gets no other header read.
-      refute Map.has_key?(calls(), {"a", "eth_getBlockByNumber"})
     end
   end
 
@@ -2990,11 +2686,10 @@ defmodule Lasso.Integration.LogEvidenceTest do
     calls()
 
     response = get_logs(chain, %{"address" => @wanted}, "/rpc/provider/c/#{chain}")
-    assert %{"error" => %{"message" => "Upstream logs contradict block evidence"}} = response
-    assert_verdict({:contradicted, :missing}, :same_source)
+    assert_omitted(response, :same_source)
 
     # c names the block b already supplied, so its receipts are not read again.
-    assert calls() == %{{"c", "eth_getLogs"} => 1, {"c", "eth_getBlockByNumber"} => 2}
+    assert calls() == %{{"c", "eth_getLogs"} => 1, {"c", "eth_getBlockByNumber"} => 1}
   end
 
   test "a block hash request is checked by hash", %{chain: chain} do
@@ -3035,19 +2730,19 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert_verdict({:contradicted, :missing}, :independent)
   end
 
-  test "a held false empty gives way to an answer with a row past the last receipt", %{
+  test "a held malformed answer gives way to an answer with a row past the last receipt", %{
     chain: chain
   } do
+    odd = List.update_at(expected(), -1, &Map.put(&1, "data", "0xz"))
     longer = bad(:past)
-    add_upstreams(chain, [{"a", [], :null}, {"b", longer, block()}])
+    add_upstreams(chain, [{"a", odd, block()}, {"b", longer, block()}])
 
     assert %{"result" => ^longer} = get_logs(chain, %{"address" => @wanted})
-    assert_verdict({:unverified, :unreached}, :independent)
+    assert_verdict({:unverified, :malformed_answer}, :independent)
     assert_verdict({:unverified, :beyond_receipts}, :same_source)
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
-             {"a", "eth_getBlockByNumber"} => 1,
              {"b", "eth_getLogs"} => 1,
              {"b", "eth_getBlockByNumber"} => 1,
              {"b", "eth_getBlockReceipts"} => 1
@@ -3162,18 +2857,16 @@ defmodule Lasso.Integration.LogEvidenceTest do
            }
   end
 
-  test "a lone provider's false empty near the head is refused by its own header", %{
+  test "a lone provider's empty answer that its own receipts contradict is an error", %{
     chain: chain
   } do
     add_upstreams(chain, [{"a", [], block()}], number() + 2)
 
-    response = get_logs(chain, %{"address" => @wanted})
-    assert %{"error" => %{"message" => "Upstream logs contradict block evidence"}} = response
-    assert_verdict({:contradicted, :missing}, :same_source)
+    assert_omitted(get_logs(chain, %{"address" => @wanted}), :same_source)
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
-             {"a", "eth_getBlockByNumber"} => 2,
+             {"a", "eth_getBlockByNumber"} => 1,
              {"a", "eth_getBlockReceipts"} => 1
            }
   end
@@ -3188,22 +2881,17 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert calls() == %{{"a", "eth_getLogs"} => 1, {"a", "eth_getBlockByNumber"} => 1}
   end
 
-  test "false empties from two providers reach an honest third", %{chain: chain} do
+  test "an honest third provider is not asked after an empty answer its evidence contradicts", %{
+    chain: chain
+  } do
     add_upstreams(chain, [{"a", [], block()}, {"b", [], block()}, {"c", expected(), block()}])
 
-    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
-    assert result == expected()
-    assert_verdict({:contradicted, :missing}, :independent)
-    assert_verdict({:contradicted, :missing}, :same_source)
-    assert_verdict(:matched, :independent)
+    assert_omitted(get_logs(chain, %{"address" => @wanted}))
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
-             {"a", "eth_getBlockByNumber"} => 1,
-             {"b", "eth_getLogs"} => 1,
-             {"b", "eth_getBlockByNumber"} => 2,
-             {"b", "eth_getBlockReceipts"} => 1,
-             {"c", "eth_getLogs"} => 1
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getBlockReceipts"} => 1
            }
   end
 
@@ -3217,38 +2905,52 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert_verdict(:matched, :independent)
     calls()
 
-    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
-    assert result == expected()
-    assert_verdict({:contradicted, :missing}, :independent)
-    assert_verdict({:unverified, :own_evidence}, :same_source)
+    assert_omitted(get_logs(chain, %{"address" => @wanted}))
 
-    # b's header names the cached block, and one header from a convicts a's answer.
-    assert calls() == %{
-             {"a", "eth_getLogs"} => 1,
-             {"a", "eth_getBlockByNumber"} => 2,
-             {"b", "eth_getLogs"} => 1,
-             {"b", "eth_getBlockByNumber"} => 1
-           }
+    # b's header names the cached block.
+    assert calls() == %{{"a", "eth_getLogs"} => 1, {"b", "eth_getBlockByNumber"} => 1}
   end
 
-  test "a provider that returns only the older block of a range is refused", %{chain: chain} do
-    [first, second] = pair()
-    honest = first["logs"] ++ second["logs"]
-    evidence = {:blocks, pair_blocks()}
-    head = pair_number(second) + 2
-    add_upstreams(chain, [{"a", first["logs"], evidence}, {"b", honest, evidence}], head)
+  # The rows prove the block they name, and say nothing about the other one.
+  for {label, kept} <- [{"older", 0}, {"newer", 1}] do
+    test "an answer with only the #{label} block of a range is an error", %{chain: chain} do
+      evidence = {:blocks, pair_blocks()}
+      rows = Enum.at(pair(), unquote(kept))["logs"]
+      head = pair_number(List.last(pair())) + 2
+      add_upstreams(chain, [{"a", rows, evidence}, {"b", honest_pair(), evidence}], head)
 
-    assert %{"result" => ^honest} = get_logs(chain, pair_filter(), nil, false)
-    assert_verdict({:contradicted, :missing}, :independent)
-    assert_verdict({:unverified, :own_evidence}, :same_source)
+      assert_omitted(get_logs(chain, pair_filter(), nil, false))
 
-    assert calls() == %{
-             {"a", "eth_getLogs"} => 1,
-             {"a", "eth_getBlockByNumber"} => 3,
-             {"b", "eth_getLogs"} => 1,
-             {"b", "eth_getBlockByNumber"} => 2,
-             {"b", "eth_getBlockReceipts"} => 2
-           }
+      assert calls() == %{
+               {"a", "eth_getLogs"} => 1,
+               {"b", "eth_getBlockByNumber"} => 2,
+               {"b", "eth_getBlockReceipts"} => 2
+             }
+    end
+  end
+
+  # The answer is held for a row that does not read, and has none at the height whose evidence is
+  # late. That evidence could come later and show logs there, so no alternate replaces it.
+  for {height, odd} <- [{"first", 0}, {"second", 1}] do
+    test "an answer held at a range's #{height} block, silent where evidence is late, tries no alternate",
+         %{chain: chain} do
+      odd = Enum.at(pair(), unquote(odd))
+      late = Enum.at(pair(), 1 - unquote(odd))["header"]["number"]
+      rows = Enum.map(odd["logs"], &Map.put(&1, "blockHash", nil))
+      evidence = {:blocks, pair_blocks()}
+
+      add_upstreams(
+        chain,
+        [{"a", rows, evidence}, {"b", honest_pair(), {:slow_at, late, 800, evidence}}],
+        pair_head()
+      )
+
+      response = get_logs(chain, pair_filter(), meta_path(chain), false)
+      assert response["result"] == rows
+      assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+      assert_verdict({:unverified, :malformed_answer}, [:independent, :none])
+      refute Map.has_key?(calls(), {"b", "eth_getLogs"})
+    end
   end
 
   test "concurrent reads of one cold block share one fetch", %{chain: chain} do
@@ -3312,7 +3014,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     add_upstreams(chain, [{"a", [], block()}, {"b", [], block()}])
 
     get_logs(chain, %{"address" => @absent}, "/rpc/profile/#{other}/priority/#{chain}")
-    assert_verdict({:contradicted, :missing}, :same_source)
+    assert_verdict({:unverified, :omitted}, :same_source)
     calls()
 
     assert %{"result" => []} = get_logs(chain, %{"address" => @absent})
@@ -3355,20 +3057,15 @@ defmodule Lasso.Integration.LogEvidenceTest do
     response =
       get_logs(chain, %{"address" => @wanted}, "/rpc/profile/#{other}/priority/#{chain}")
 
-    assert %{"error" => %{"message" => "Upstream logs contradict block evidence"}} = response
-    assert_verdict({:contradicted, :missing}, :same_source)
+    assert_omitted(response, :same_source)
     calls()
 
-    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
-    assert result == expected()
-    assert_verdict({:contradicted, :missing}, :independent)
+    assert_omitted(get_logs(chain, %{"address" => @wanted}))
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
-             {"b", "eth_getLogs"} => 1,
              {"b", "eth_getBlockByNumber"} => 1,
-             {"b", "eth_getBlockReceipts"} => 1,
-             {"a", "eth_getBlockByNumber"} => 2
+             {"b", "eth_getBlockReceipts"} => 1
            }
   end
 
@@ -3690,6 +3387,14 @@ defmodule Lasso.Integration.LogEvidenceTest do
     after
       0 -> []
     end
+  end
+
+  # The answer has no row in a block whose evidence has logs for it: the request ends in the
+  # dispute error, and no provider is called wrong.
+  defp assert_omitted(response, basis \\ :independent) do
+    assert_dispute(response)
+    assert_verdict({:unverified, :omitted}, basis)
+    refute_received {:verdict, _, %{verdict: :contradicted}}
   end
 
   defp flush_verdicts do
