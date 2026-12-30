@@ -84,15 +84,6 @@ chains:
             - message_contains: "pruned"
               category: requires_archival
 
-      - id: "ethereum_merkle"
-        name: "Merkle Ethereum"
-        priority: 4
-        url: "https://eth.merkle.io"
-        capabilities:
-          limits:
-            history_from: {age: 128}
-            max_block_range: 1000
-
       - id: "ethereum_1rpc"
         name: "1RPC Ethereum"
         priority: 4
@@ -118,11 +109,6 @@ chains:
           limits:
             max_block_range: 49
 
-      - id: "ethereum_onfinality"
-        name: "OnFinality Ethereum"
-        priority: 10
-        url: "https://eth.api.onfinality.io/public"
-
       - id: "ethereum_flashbots"
         name: "Flashbots Ethereum"
         priority: 11
@@ -146,6 +132,7 @@ chains:
         priority: 13
         url: "https://eth.rpc.blxrbdn.com"
         capabilities:
+          unsupported_methods: ["eth_getLogs"]
           limits:
             history_from: {age: 128}
 
@@ -196,7 +183,7 @@ chains:
           unsupported_categories: [debug, trace, txpool]
           unsupported_methods: ["eth_protocolVersion"]
           limits:
-            history_from: {blocks: {age: 750}, debug: {age: 750}, logs: {age: 2000000}, state: {age: 750}, trace: {age: 750}}
+            history_from: {blocks: {age: 750}, debug: {age: 750}, logs: {age: 2000000}, state: {age: 1900000}, trace: {age: 750}}
             max_block_range: 50000
 
       - id: "base_tenderly"
@@ -366,7 +353,7 @@ chains:
         subscribe_new_heads: false
         capabilities:
           limits:
-            history_from: {blocks: {age: 6000}, logs: {age: 6000}, state: {age: 6000}}
+            history_from: {blocks: {age: 6000}, logs: {age: 6000}, state: {age: 64}}
             max_block_range: 100
 
       - id: "arbitrum_thirdweb"
@@ -396,7 +383,7 @@ chains:
         subscribe_new_heads: true
         capabilities:
           limits:
-            history_from: {age: 6000}
+            history_from: {blocks: {age: 6000}, debug: {age: 6000}, logs: {age: 6000}, state: {age: 64}, trace: {age: 6000}}
           unsupported_categories: [debug, trace, txpool, filters]
           unsupported_methods: ["eth_protocolVersion"]
 
@@ -961,12 +948,5 @@ chains:
         name: "Arbitrum Official Sepolia"
         priority: 4
         url: "https://sepolia-rollup.arbitrum.io/rpc"
-        capabilities:
-          unsupported_methods: ["eth_protocolVersion"]
-
-      - id: "arb_sepolia_onfinality"
-        name: "OnFinality Arbitrum Sepolia"
-        priority: 5
-        url: "https://arbitrum-sepolia.api.onfinality.io/public"
         capabilities:
           unsupported_methods: ["eth_protocolVersion"]

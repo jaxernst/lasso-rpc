@@ -1,7 +1,9 @@
 defmodule Lasso.LogsPrunedRefusalTest do
   use ExUnit.Case, async: false
 
+  alias Lasso.Core.Support.CircuitBreaker.Snapshot
   alias Lasso.Providers
+  alias Lasso.Providers.Catalog
   alias Lasso.Testing.ChainHelper
 
   @moduletag :integration
@@ -45,12 +47,19 @@ defmodule Lasso.LogsPrunedRefusalTest do
           send(opts[:observer], {:called, opts[:name]})
           answer(conn, request, opts[:reply])
 
+        "eth_getProof" ->
+          send(opts[:observer], {:proof_requested, opts[:name], request["params"]})
+          answer(conn, request, opts[:reply])
+
         _other ->
           reply(conn, 200, request, %{result: "0x1312d00"})
       end
     end
 
     defp answer(conn, request, :serve), do: reply(conn, 200, request, %{result: []})
+
+    defp answer(conn, request, {:result, result}),
+      do: reply(conn, 200, request, %{result: result})
 
     defp answer(conn, request, {:sleep, ms}) do
       Process.sleep(ms)
@@ -135,6 +144,41 @@ defmodule Lasso.LogsPrunedRefusalTest do
 
     assert Enum.any?(candidates, &String.starts_with?(&1, archive)),
            inspect(response["lasso_meta"])
+  end
+
+  test "a historical proof refusal falls back without penalizing the first provider", %{
+    chain: chain
+  } do
+    refusal =
+      {200, %{code: -32_602, message: "distance to target block exceeds maximum proof window"}}
+
+    params = ["0x0000000000000000000000000000000000000001", [], "0x1312918"]
+
+    proof = %{
+      "address" => hd(params),
+      "balance" => "0x1",
+      "accountProof" => [],
+      "storageProof" => []
+    }
+
+    first =
+      add_upstream(chain, "recent-proof", 1, refusal, %{
+        capabilities: %{limits: %{history_from: %{state: %{age: 1_900_000}}}}
+      })
+
+    archive = add_upstream(chain, "archive-proof", 2, {:result, proof})
+    await_reference_head(chain)
+
+    instance = Catalog.lookup_instance_id("public", chain, first)
+    assert {:ok, before} = Snapshot.lookup({instance, :http})
+
+    assert %{"result" => ^proof, "lasso_meta" => %{"attempted_channels" => [_, _]}} =
+             rpc(chain, "eth_getProof", params)
+
+    assert_receive {:proof_requested, ^first, ^params}
+    assert_receive {:proof_requested, ^archive, ^params}
+    assert {:ok, after_snapshot} = Snapshot.lookup({instance, :http})
+    assert after_snapshot.failure_count == before.failure_count
   end
 
   for {client, reply} <- @other_clients do

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Updated the Public profile's Ethereum and Arbitrum Sepolia providers and excluded Ethereum's bloXroute from log searches.
+- Adjusted how far back PublicNode and dRPC are eligible for Arbitrum state reads and widened PublicNode's eligibility for Base state reads.
+
 ## [0.16.2] - 2026-12-30
 
 ### Security
