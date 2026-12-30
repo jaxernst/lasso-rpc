@@ -1892,6 +1892,29 @@ defmodule Lasso.Integration.LogEvidenceTest do
     end
   end
 
+  for {height, position} <- [{"first", 0}, {"second", 1}],
+      {label, change} <- [
+        {"missing", quote(do: &Map.delete(&1, "blockHash"))},
+        {"null", quote(do: &Map.put(&1, "blockHash", nil))},
+        {"malformed", quote(do: &Map.put(&1, "blockHash", "0xzz"))}
+      ] do
+    test "a #{label} block hash at a range's #{height} block is held and an honest answer is served",
+         %{chain: chain} do
+      evidence = {:blocks, pair_blocks()}
+      number = Enum.at(pair(), unquote(position))["header"]["number"]
+      change = unquote(change)
+
+      odd = Enum.map(honest_pair(), &if(&1["blockNumber"] == number, do: change.(&1), else: &1))
+      refute odd == honest_pair()
+      add_upstreams(chain, [{"a", odd, evidence}, {"b", honest_pair(), evidence}], pair_head())
+
+      response = get_logs(chain, pair_filter(), meta_path(chain), false)
+      assert response["result"] == honest_pair()
+      assert response["lasso_meta"]["selected_provider"]["id"] == "b"
+      assert_verdict({:unverified, :malformed_answer}, :independent)
+    end
+  end
+
   test "a repeated key whose last value is wrong on every upstream is refused", %{chain: chain} do
     add_upstreams(chain, [{"a", repeated(:wrong), block()}, {"b", repeated(:wrong), block()}])
 
@@ -2166,6 +2189,97 @@ defmodule Lasso.Integration.LogEvidenceTest do
              {"c", "eth_getBlockByNumber"} => 1,
              {"c", "eth_getBlockReceipts"} => 1
            }
+  end
+
+  describe "with every fetch slot of the node taken" do
+    test "an empty answer's provider is not asked to name the block until a slot is free", %{
+      chain: chain
+    } do
+      gate = :counters.new(1, [])
+      add_upstreams(chain, [{"a", [], block()}, {"b", [], {:gated, gate, block()}}])
+      ask = fn -> get_logs(chain, %{"address" => @absent}, meta_path(chain)) end
+
+      response = with_slots_taken("b", gate, ask)
+      assert response["result"] == []
+      assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+      assert_verdict({:unverified, :unnamed}, :independent)
+      refute Map.has_key?(calls(), {"a", "eth_getBlockByNumber"})
+
+      # The provider was not marked as failed, so the next request asks it at once.
+      response = ask.()
+      assert response["result"] == []
+      assert response["lasso_meta"]["log_check"]["completeness"] == "verified"
+      assert_verdict(:matched, :independent)
+      assert calls()[{"a", "eth_getBlockByNumber"}] == 1
+    end
+
+    test "a disputed answer's backer is not asked until a slot is free", %{chain: chain} do
+      gate = :counters.new(1, [])
+      no_logs = %{capabilities: %{unsupported_methods: ["eth_getLogs"]}}
+
+      add_upstreams(chain, [
+        {"b", expected(), block()},
+        {"a", expected(), {:gated, gate, invented(:empty_bloom)}, no_logs},
+        {"c", expected(), block(), no_logs}
+      ])
+
+      # The answer's own block is cached, so the dispute needs only the backer's header.
+      get_logs(chain, %{"address" => @wanted}, "/rpc/provider/b/#{chain}")
+      assert_verdict({:unverified, :own_evidence}, :same_source)
+      ask = fn -> get_logs(chain, %{"address" => @wanted}, meta_path(chain)) end
+
+      assert_dispute(with_slots_taken("a", gate, ask))
+      assert_verdict({:unverified, :sources_disagree}, :independent)
+      refute Map.has_key?(calls(), {"c", "eth_getBlockByNumber"})
+
+      response = ask.()
+      assert response["result"] == expected()
+      assert response["lasso_meta"]["selected_provider"]["id"] == "b"
+      assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+      assert calls()[{"c", "eth_getBlockByNumber"}] == 1
+    end
+
+    test "an answer its rows show to be missing a log is still refused", %{chain: chain} do
+      gate = :counters.new(1, [])
+
+      add_upstreams(chain, [
+        {"a", bad(:omitted), block()},
+        {"b", expected(), {:gated, gate, block()}}
+      ])
+
+      response =
+        with_slots_taken("b", gate, fn ->
+          get_logs(chain, %{"address" => @wanted}, meta_path(chain))
+        end)
+
+      assert response["result"] == expected()
+      assert response["lasso_meta"]["selected_provider"]["id"] == "b"
+      assert_verdict({:contradicted, :missing}, :independent)
+    end
+
+    test "an empty range one header has already convicted is refused without the other", %{
+      chain: chain
+    } do
+      gate = :counters.new(1, [])
+      blocks = {:blocks, pair_blocks()}
+
+      add_upstreams(
+        chain,
+        [{"a", [], {:gated, gate, blocks}}, {"b", honest_pair(), blocks}],
+        pair_head()
+      )
+
+      # The slots are taken while a's header for the first block is out.
+      response =
+        with_slots_taken("a", gate, fn ->
+          get_logs(chain, pair_filter(), meta_path(chain), false)
+        end)
+
+      assert response["result"] == honest_pair()
+      assert response["lasso_meta"]["selected_provider"]["id"] == "b"
+      assert_verdict({:contradicted, :missing}, :independent)
+      assert calls()[{"a", "eth_getBlockByNumber"}] == 1
+    end
   end
 
   test "a request whose block the header settled causes no second read of it", %{chain: chain} do
@@ -3750,6 +3864,23 @@ defmodule Lasso.Integration.LogEvidenceTest do
         {:ok, timeouts} -> Application.put_env(:lasso, :method_timeouts, timeouts)
         :error -> Application.delete_env(:lasso, :method_timeouts)
       end
+    end
+  end
+
+  # Runs `ask` with every fetch slot taken from the moment `name`, whose evidence waits at `gate`,
+  # is asked for a header. That read's own slot is counted on top, so its end frees none.
+  defp with_slots_taken(name, gate, ask) do
+    await_no_fetch()
+    calls()
+    asked = Task.async(ask)
+    assert_receive {:upstream, ^name, "eth_getBlockByNumber"}, 2_000
+    :ets.update_counter(:lasso_log_evidence, :fetches, 32)
+
+    try do
+      :counters.add(gate, 1, 1)
+      Task.await(asked)
+    after
+      :ets.update_counter(:lasso_log_evidence, :fetches, -32)
     end
   end
 
