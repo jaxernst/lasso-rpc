@@ -1370,7 +1370,7 @@ defmodule Lasso.RPC.LogEvidence do
   # under its hash, so repeated reads of one block neither rewrite nor recount it.
   defp read_done(fetch, :header, {:ok, json}) do
     with {:verified, header} <- LogProof.verify_header(json),
-         true <- LogEvidence.names?(fetch.selector, header) do
+         {true, _header} <- {LogEvidence.names?(fetch.selector, header), header} do
       fetch = %{fetch | header: {header, json}}
 
       case Cache.get(fetch.chain_id, header.hash) do
@@ -1389,8 +1389,13 @@ defmodule Lasso.RPC.LogEvidence do
           end
       end
     else
-      false -> {:done, fetch, {:unverified, :evidence_mismatch}}
-      {:unverified, reason} -> {:done, fetch, {:unverified, reason}}
+      # A header of another block still dates the rows that name it.
+      {false, header} ->
+        Cache.put_timestamp(fetch.chain_id, header)
+        {:done, fetch, {:unverified, :evidence_mismatch}}
+
+      {:unverified, reason} ->
+        {:done, fetch, {:unverified, reason}}
     end
   end
 

@@ -987,7 +987,7 @@ block already held under that hash is then used and credited to the route that n
 by hash is credited to the instance whose bytes the cache holds, since the caller, not an
 upstream, chose the hash. The cache lives in
 `Lasso.RPC.LogEvidence.Cache`, which stores each entry encoded with `term_to_binary` and counts
-its size, so the bound covers the memory held; decoded, a response's strings can be slices of
+its size, so the bound covers the entries, not the tables' own overhead; decoded, a response's strings can be slices of
 the whole response. A match on a block the caller named by hash stands whoever supplied it. A
 match on a numbered block credited to the answering upstream's operator, for this request or an
 earlier attempt of it, is served as a match but unverified (`own_evidence`): it needs no extra

@@ -102,6 +102,32 @@ defmodule LassoCore.LogEvidenceBlocksTest do
         assert verdict(ctx, [wrong, stamped.("0xzz")]) == :contradicted
       end
 
+      test "a row that does not read hides no altered or added row beside it", ctx do
+        [first | rest] = ctx.logs
+        altered = Map.put(first, "data", "0x" <> String.duplicate("ab", 32))
+        extra = Map.put(first, "logIndex", hex(10_000))
+
+        for unread <- [Map.put(first, "blockHash", "0x"), Map.put(first, "address", "0x")] do
+          assert verdict(ctx, [unread, altered | rest]) == :contradicted
+          assert verdict(ctx, [altered, unread | rest]) == :contradicted
+          assert verdict(ctx, [unread, extra | rest]) == :contradicted
+          assert verdict(ctx, [unread | rest]) == :unproven
+        end
+
+        undated = &Map.put(&1, "blockTimestamp", "0xzz")
+        assert verdict(ctx, [undated.(altered) | rest]) == :contradicted
+        assert verdict(ctx, [undated.(first) | rest]) == :unproven
+      end
+
+      test "a header that counts milliseconds dates rows that do too", ctx do
+        [first | _rest] = ctx.logs
+        timestamp = ctx.block.timestamp * 1_000
+        row = &Map.put(first, "blockTimestamp", hex(&1))
+
+        refute LogEvidence.misdated?([row.(timestamp)], ctx.block.hash, timestamp)
+        assert LogEvidence.misdated?([row.(timestamp + 1_000)], ctx.block.hash, timestamp)
+      end
+
       test "rows naming two blocks at one height contradict, whatever the evidence", ctx do
         [first | rest] = ctx.logs
         rows = [Map.put(first, "blockHash", @fork), first | rest]

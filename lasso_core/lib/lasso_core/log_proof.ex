@@ -228,6 +228,10 @@ defmodule LassoCore.LogProof do
     end
   end
 
+  @doc "The answer rows `compare/4` can read."
+  @spec readable([term()]) :: [map()]
+  def readable(rows), do: :lists.filter(fn row -> read_row(row) != :error end, rows)
+
   @doc "The block number an answer row names, as `compare/4` reads it."
   @spec row_number(term()) :: {:ok, non_neg_integer()} | :error
   def row_number(%{"blockNumber" => value}), do: number(value)
