@@ -5,11 +5,11 @@
 // is full it waits for the soonest room, up to the read's deadline. Each attempt gets 1.5 s, and any error moves the read
 // to the next plan. A refusal rests that plan for its Retry-After, else 1 s doubling to 60 s.
 //
-// script-c is the default with three cheap additions. It also rests a plan after a refused connection or an attempt that
-// used its whole 1.5 s; an attempt cut short by the read's own deadline says nothing about the plan. A little
-// more often than once a block it asks every plan for its block number, charged to that plan like any read, and skips a plan more than one block
-// behind the best of the others, or ahead of all the others on two checks in a row, since one provider alone can't
-// vouch for a block. A skipped plan gets no reads unless every plan is skipped.
+// script-c is the default with three cheap additions. It also rests a plan after a refused connection or an attempt
+// that used its whole 1.5 s; an attempt cut short by the read's own deadline says nothing about the plan. A little more
+// often than once a block it asks every plan for its block number, charged to that plan like any read, and skips a plan
+// more than one block behind the best of the others, or ahead of all the others on two checks in a row, since one
+// provider alone can't vouch for a block. A skipped plan gets no reads unless every plan is skipped.
 import { setTimeout as sleep } from "node:timers/promises";
 import { PLANS, NAMES, Window } from "./plans.mjs";
 import { BLOCK_MS } from "./chain.mjs";
