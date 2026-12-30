@@ -12,6 +12,7 @@ defmodule Lasso.MixProject do
       listeners: [Phoenix.CodeReloader],
       elixirc_paths: elixirc_paths(Mix.env()),
       elixirc_options: [tracers: [LassoCore.Purity]],
+      compilers: Mix.compilers() ++ [:core_purity],
       test_paths:
         if(System.get_env("LASSO_TEST_HARNESS") == "1", do: ["harness/test"], else: ["test"]),
       releases: releases(),
@@ -119,12 +120,14 @@ defmodule Lasso.MixProject do
   end
 
   defp dialyzer do
+    build_path = Mix.Project.build_path(build_per_environment: true)
+
     [
       plt_core_path: "priv/plts/core.plt",
       plt_local_path: "priv/plts/local.plt",
       # The core builds as a path dependency; analyze it with the shell instead of the PLT.
       plt_ignore_apps: [:lasso_core],
-      paths: for(app <- ["lasso", "lasso_core"], do: "_build/#{Mix.env()}/lib/#{app}/ebin"),
+      paths: for(app <- ["lasso", "lasso_core"], do: Path.join([build_path, "lib", app, "ebin"])),
       ignore_warnings: ".dialyzer_ignore.exs",
       list_unused_filters: true
     ]

@@ -117,8 +117,9 @@ defmodule LassoCore.PurityTest do
     assert config[:version] == Mix.Project.config()[:version]
   end
 
-  test "the shell's build runs the purity tracer" do
+  test "the shell's build runs the purity tracer and the compiled-module check" do
     assert LassoCore.Purity in Mix.Project.config()[:elixirc_options][:tracers]
+    assert :core_purity in Mix.Project.config()[:compilers]
   end
 
   test "a pure core module compiles" do
