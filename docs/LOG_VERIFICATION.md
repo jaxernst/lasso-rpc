@@ -18,7 +18,7 @@ With `verify_logs: full`, Lasso checks a client `eth_getLogs` answer for one blo
 - **Never verified:** a pinned request or a chain with one provider, by number; an answer served from a dispute that is still open; an answer whose own provider did not name its block in time.
 - The reply carries the finding for the answer actually served. Restoring the original also restores its finding.
 
-`verified` means the logs match the block's receipts and two providers run by different operators, as far as their addresses show, named that block, or the caller named it by hash. It doesn't mean every provider was asked, or that the block is final.
+`verified` means the logs match the block's evidence and two providers run by different operators, as far as their addresses show, named that block, or the caller named it by hash. It doesn't mean every provider was asked, or that the block is final.
 
 It also doesn't show that the block is on the chain: `canonicality` is always `unverified`. For a read by number, compare `checked_blocks` with a node you trust if that matters. An empty answer may rest on the header's bloom instead of the receipts. `evidence_basis: independent` says who named the block; the receipts may have come from the answering provider, since the block hash proves them.
 

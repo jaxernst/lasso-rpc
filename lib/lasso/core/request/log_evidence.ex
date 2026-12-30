@@ -699,7 +699,7 @@ defmodule Lasso.RPC.LogEvidence do
   # the spare, if the fetch has one and a request still waits for the block.
   defp next_route(%{spare: [route]} = fetch, {:unverified, _reason} = evidence) do
     note_route(fetch, evidence)
-    fetch = take_joins(%{fetch | spare: []})
+    fetch = take_joins(%{fetch | spare: [], subscribers: unsettled(fetch)})
 
     if awaited?(fetch) do
       collect(use_route(fetch, route))
@@ -716,6 +716,12 @@ defmodule Lasso.RPC.LogEvidence do
     note_route(fetch, evidence)
     finish(fetch, evidence)
   end
+
+  # The delivered header already settled the block for a filter its bloom rules out.
+  defp unsettled(%{header: nil, subscribers: subscribers}), do: subscribers
+
+  defp unsettled(%{header: {header, _json}, subscribers: subscribers}),
+    do: Enum.filter(subscribers, fn {_alias, filter, _request} -> admits?(header, filter) end)
 
   # The claim goes before the last look for joins, so a request that joined while the fetch was
   # giving up still gets the spare.
@@ -1082,7 +1088,8 @@ defmodule Lasso.RPC.LogEvidence do
 
   # An answer with no row in a numbered block names its block only through its own upstream's
   # header, read now: naming the evidence's block, that block's receipts refuse the answer, and
-  # naming another, that block's receipts judge it. Without a header in time, or from a route the
+  # naming another, that block's receipts judge it. One block confirmed is enough to refuse the
+  # answer, whatever its header names at the other. Without a header in time, or from a route the
   # profile keeps from headers, the answer is unverified.
   defp confirm(verdict, blocks, plan, channel, until_us) do
     route = if names_blocks?(plan, channel), do: channel
@@ -1091,14 +1098,13 @@ defmodule Lasso.RPC.LogEvidence do
       for {selector, hash} <- blocks,
           do: {selector, hash, own_header(plan, selector, route, until_us)}
 
-    case for {s, hash, named} <- read, is_binary(named), named != hash, do: s do
-      [] ->
-        outcomes = for {_s, hash, named} <- read, do: if(named == hash, do: :same, else: named)
-        {:settled, LogEvidence.confirmed(verdict, outcomes)}
+    others = for {s, hash, named} <- read, is_binary(named), named != hash, do: {s, named}
 
-      others ->
-        {:disputed,
-         for({s, _hash, named} <- read, s in others, do: {s, named, Map.get(plan.sources, s)})}
+    if others == [] or Enum.any?(read, fn {_s, hash, named} -> named == hash end) do
+      outcomes = for {_s, hash, named} <- read, do: if(named == hash, do: :same, else: named)
+      {:settled, LogEvidence.confirmed(verdict, outcomes)}
+    else
+      {:disputed, for({s, named} <- others, do: {s, named, Map.get(plan.sources, s)})}
     end
   end
 
@@ -1120,7 +1126,7 @@ defmodule Lasso.RPC.LogEvidence do
   # null or a failed read says nothing about a block, it is served unverified once another
   # operator backs its blocks, and otherwise held until an alternate does.
   defp dispute(blocks, plan, rows, {channel, until_us}) do
-    others = for {_s, _hash, instance} <- blocks, instance != nil, do: instance
+    others = Enum.uniq(for {_s, _hash, instance} <- blocks, instance != nil, do: instance)
     named = Map.new(blocks, fn {s, hash, _instance} -> {s, {:hash, hash}} end)
     head = head(elem(plan.scope, 0))
     proving = %{plan | selectors: Enum.map(plan.selectors, &Map.get(named, &1, &1))}
@@ -1192,6 +1198,9 @@ defmodule Lasso.RPC.LogEvidence do
       Enum.all?(reads, fn {read, selector, hash} ->
         read != nil and vouch(read, selector, hash, until_us) == :same
       end)
+
+    # The first block not backed decides, so a read of the other is no longer waited for.
+    for {{_pid, ref}, _selector, _hash} <- reads, do: Process.demonitor(ref, [:flush])
 
     plan =
       if backed?,
