@@ -9,7 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- WebSocket subscriptions no longer close with `1011` because several of them got events in the same instant. Inside Lasso, their processes update one shared counter before each hand-over, and one that lost that race 16 times was treated as overloaded, although nothing was full. It could happen with ten `logs` filters on one busy block, and was likelier right after a start. The counters now can't lose a race. The limit of 128 queued messages for each receiving process is gone too, so one block with hundreds of matching logs no longer reaches it. The byte limits stay: 32 MiB for each receiving process and 128 MiB on the node, with at least 4 KiB counted for each message. A client that reads too slowly is still closed with `1013` at its own limit. In Prometheus, `lasso_stream_ingress_bytes` and `lasso_stream_ingress_messages` now show what was held at the last audit, every 100 ms, and the rejection reasons `contention` and `owner_messages` no longer occur.
+- WebSocket subscriptions no longer close with `1011` because several of them got events in the same instant. Inside Lasso, their processes update one shared counter before each hand-over, and one that lost that race 16 times was treated as overloaded, although nothing was full. It could happen with ten `logs` filters on one busy block, and was likelier right after a start. The counters now can't lose a race. The limit of 128 queued messages for each receiving process is gone too, so one block with hundreds of matching logs no longer reaches it. The byte limits stay: 32 MiB for each receiving process inside Lasso and 128 MiB on the node, with at least 4 KiB counted for each message. A client that reads too slowly is still closed with `1013` at its own, unchanged limit of 16 MiB or 32 queued notifications. In Prometheus, `lasso_stream_ingress_bytes` and `lasso_stream_ingress_messages` now show what was held at the last audit, every 100 ms, and the rejection reasons `contention` and `owner_messages` no longer occur.
+
+## [0.16.2] - 2026-12-30
+
+### Security
+
+- Mint is updated to 1.12.2, which fixes [CVE-2026-155482](https://osv.dev/vulnerability/EEF-CVE-2026-155482) (medium). A provider in your config, if hostile or compromised, could send a response with an oversized `content-length` header that made Lasso spend extra CPU reading it. Requests from your own clients don't trigger it.
+
+### Fixed
+
+- Builds that download the Tailwind compiler work again. The `tailwind` installer 0.2.4 refused github.com's current certificate chain and stopped with `max_path_length_reached`; 0.5.3 accepts it. The compiler stays at 3.4.3. The installer now trusts the operating system's certificates, so if you build behind a custom certificate authority, add it there.
+- A provider's API key or header value in your config can contain non-ASCII characters. Lasso accepted such a value, but Mint 1.12.1 refused to send the request.
+- The dependency audit in CI fails when it finds an advisory. It used to print the advisory and pass.
 
 ## [0.16.1] - 2026-12-26
 
@@ -1054,7 +1066,8 @@ With no host hook configured, routing, replies and wire bytes are unchanged.
 - Credo and Dialyzer static analysis
 - Comprehensive test suite (unit + integration)
 
-[Unreleased]: https://github.com/jaxernst/lasso-rpc/compare/v0.16.1...HEAD
+[Unreleased]: https://github.com/jaxernst/lasso-rpc/compare/v0.16.2...HEAD
+[0.16.2]: https://github.com/jaxernst/lasso-rpc/compare/v0.16.1...v0.16.2
 [0.16.1]: https://github.com/jaxernst/lasso-rpc/compare/v0.15.1...v0.16.1
 [0.16.0]: https://github.com/jaxernst/lasso-rpc/releases/tag/v0.16.1
 [0.15.1]: https://github.com/jaxernst/lasso-rpc/compare/v0.15.0...v0.15.1
