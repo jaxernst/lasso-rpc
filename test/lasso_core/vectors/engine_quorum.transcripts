@@ -162,6 +162,37 @@
   {5,{result,2,{failure,b,log_range_limit,fallback,#{range_cap => 50}}},[]},
   {10,{result,1,{failure,a,server_error,fallback,#{}}},[{dispatch,3,retry,{next,{fallback,[]}},request,1000000}]},
   {20,{result,3,{predispatch,{next,{fallback,[]}},no_candidate,nil}},[{finish,#{v => 1, ending => fallback_exhausted, reply => {held,2,as_is}, sends => 2, log_quorum => none}}]}]}.
+%% The wider of two range caps is named whichever send refuses first; on equal caps, the earlier send.
+{quorum_wider_peer_cap_last, #{max_sends => 2, hedge_after_us => none, settle => {log_quorum, #{wait_us => 200000, proof_us => 300000, prove_max => 8, on_dispute => error, observe => false}}}, 1000000,
+ [{0,{start,#{log_range => {100,199}},#{},#{}},[{dispatch,1,primary,next,request,1000000},{dispatch,2,quorum,peer,request,1000000}]},
+  {10,{result,1,{failure,a,log_range_limit,fallback,#{range_cap => 50}}},[{dispatch,3,retry,{next,{fallback,[]}},request,1000000}]},
+  {20,{result,3,{predispatch,{next,{fallback,[]}},no_candidate,nil}},[]},
+  {30,{result,2,{failure,b,log_range_limit,fallback,#{range_cap => 80}}},[{finish,#{v => 1, ending => fallback_exhausted, reply => {held,2,as_is}, sends => 2, log_quorum => none}}]}]}.
+{quorum_wider_peer_cap_first, #{max_sends => 2, hedge_after_us => none, settle => {log_quorum, #{wait_us => 200000, proof_us => 300000, prove_max => 8, on_dispute => error, observe => false}}}, 1000000,
+ [{0,{start,#{log_range => {100,199}},#{},#{}},[{dispatch,1,primary,next,request,1000000},{dispatch,2,quorum,peer,request,1000000}]},
+  {5,{result,2,{failure,b,log_range_limit,fallback,#{range_cap => 80}}},[]},
+  {10,{result,1,{failure,a,log_range_limit,fallback,#{range_cap => 50}}},[{dispatch,3,retry,{next,{fallback,[]}},request,1000000}]},
+  {20,{result,3,{predispatch,{next,{fallback,[]}},no_candidate,nil}},[{finish,#{v => 1, ending => fallback_exhausted, reply => {held,2,as_is}, sends => 2, log_quorum => none}}]}]}.
+{quorum_wider_lane_cap_first, #{max_sends => 2, hedge_after_us => none, settle => {log_quorum, #{wait_us => 200000, proof_us => 300000, prove_max => 8, on_dispute => error, observe => false}}}, 1000000,
+ [{0,{start,#{log_range => {100,199}},#{},#{}},[{dispatch,1,primary,next,request,1000000},{dispatch,2,quorum,peer,request,1000000}]},
+  {10,{result,1,{failure,a,log_range_limit,fallback,#{range_cap => 80}}},[{dispatch,3,retry,{next,{fallback,[]}},request,1000000}]},
+  {20,{result,3,{predispatch,{next,{fallback,[]}},no_candidate,nil}},[]},
+  {30,{result,2,{failure,b,log_range_limit,fallback,#{range_cap => 50}}},[{finish,#{v => 1, ending => fallback_exhausted, reply => {held,1,as_is}, sends => 2, log_quorum => none}}]}]}.
+{quorum_wider_lane_cap_last, #{max_sends => 2, hedge_after_us => none, settle => {log_quorum, #{wait_us => 200000, proof_us => 300000, prove_max => 8, on_dispute => error, observe => false}}}, 1000000,
+ [{0,{start,#{log_range => {100,199}},#{},#{}},[{dispatch,1,primary,next,request,1000000},{dispatch,2,quorum,peer,request,1000000}]},
+  {5,{result,2,{failure,b,log_range_limit,fallback,#{range_cap => 50}}},[]},
+  {10,{result,1,{failure,a,log_range_limit,fallback,#{range_cap => 80}}},[{dispatch,3,retry,{next,{fallback,[]}},request,1000000}]},
+  {20,{result,3,{predispatch,{next,{fallback,[]}},no_candidate,nil}},[{finish,#{v => 1, ending => fallback_exhausted, reply => {held,1,as_is}, sends => 2, log_quorum => none}}]}]}.
+{quorum_equal_caps_lane_first, #{max_sends => 2, hedge_after_us => none, settle => {log_quorum, #{wait_us => 200000, proof_us => 300000, prove_max => 8, on_dispute => error, observe => false}}}, 1000000,
+ [{0,{start,#{log_range => {100,199}},#{},#{}},[{dispatch,1,primary,next,request,1000000},{dispatch,2,quorum,peer,request,1000000}]},
+  {10,{result,1,{failure,a,log_range_limit,fallback,#{range_cap => 50}}},[{dispatch,3,retry,{next,{fallback,[]}},request,1000000}]},
+  {20,{result,3,{predispatch,{next,{fallback,[]}},no_candidate,nil}},[]},
+  {30,{result,2,{failure,b,log_range_limit,fallback,#{range_cap => 50}}},[{finish,#{v => 1, ending => fallback_exhausted, reply => {held,1,as_is}, sends => 2, log_quorum => none}}]}]}.
+{quorum_equal_caps_peer_first, #{max_sends => 2, hedge_after_us => none, settle => {log_quorum, #{wait_us => 200000, proof_us => 300000, prove_max => 8, on_dispute => error, observe => false}}}, 1000000,
+ [{0,{start,#{log_range => {100,199}},#{},#{}},[{dispatch,1,primary,next,request,1000000},{dispatch,2,quorum,peer,request,1000000}]},
+  {5,{result,2,{failure,b,log_range_limit,fallback,#{range_cap => 50}}},[]},
+  {10,{result,1,{failure,a,log_range_limit,fallback,#{range_cap => 50}}},[{dispatch,3,retry,{next,{fallback,[]}},request,1000000}]},
+  {20,{result,3,{predispatch,{next,{fallback,[]}},no_candidate,nil}},[{finish,#{v => 1, ending => fallback_exhausted, reply => {held,1,as_is}, sends => 2, log_quorum => none}}]}]}.
 {quorum_lane_never_sent_peer_failed, #{max_sends => 2, hedge_after_us => none, settle => {log_quorum, #{wait_us => 200000, proof_us => 300000, prove_max => 8, on_dispute => error, observe => false}}}, 1000000,
  [{0,{start,#{log_range => {100,199}},#{},#{}},[{dispatch,1,primary,next,request,1000000},{dispatch,2,quorum,peer,request,1000000}]},
   {1,{result,1,{predispatch,next,no_candidate,nil}},[]},

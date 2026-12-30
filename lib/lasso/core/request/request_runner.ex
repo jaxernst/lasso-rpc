@@ -737,14 +737,11 @@ defmodule Lasso.RPC.RequestRunner do
     {Map.merge(attempt, %{error: error, kind: kind}), Map.merge(evidence, refusal(error))}
   end
 
-  # A refusal of the range's width or of its result's size, named for the Engine's error choice.
-  defp refusal(%{category: :capability_violation} = error) do
-    claim = if error.resolution, do: error.resolution.constraint_claim
-
-    if claim in [:block_span, :result_volume] or Classify.result_size_refusal?(error.message),
-      do: %{refusal: true},
-      else: %{}
-  end
+  # A refusal of the range's width or of its result's size that isn't translated into range
+  # advice, named for the Engine's error choice.
+  defp refusal(%{category: :capability_violation, resolution: %{constraint_claim: claim}})
+       when claim in [:block_span, :result_volume],
+       do: %{refusal: true}
 
   defp refusal(_error), do: %{}
 

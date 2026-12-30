@@ -522,7 +522,7 @@ defmodule Lasso.RPC.LogEvidence do
   # silent or absent it changes nothing. When the side's own header names another hash, neither
   # side has settled the block, so a side matched there is unproven too. Own headers already read
   # beside the evidence are not read again; the rest start at once under the proof's deadline,
-  # each holding one of the node's fetch slots, and none starts with under a millisecond left,
+  # each holding one of the node's header slots, and none starts with under a millisecond left,
   # which is where a wait for the deadline can end.
   defp confirm_sides(plan, {sides, rows}, verdicts, selectors, own_heads, until_us) do
     confirm =

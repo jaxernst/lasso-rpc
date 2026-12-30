@@ -825,7 +825,7 @@ result, so a lane that ends at the deadline is settled against the peer's answer
 candidate's would. When every provider refuses, a range or size refusal from any of them,
 whether translated range advice or the provider's own message refusing the range's width or
 its result's size, wins over every other error, so a compared request never answers a 500
-over it. Between two such refusals the narrower declared cap wins, and on equal caps the
+over it. Between two such refusals the wider declared cap wins, and on equal caps the
 earlier send. Otherwise the preferred error is chosen as without a comparison, else the
 failure from the latest send by dispatch ID, whichever arrives last. The peer is sent second,
 but it need not be the candidate the walk alone would try second: the walk may try a sibling

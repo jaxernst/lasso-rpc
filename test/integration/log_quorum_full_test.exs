@@ -2328,6 +2328,9 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     end
   end
 
+  # A range refusal Lasso recognizes and answers in the provider's own words.
+  @own_words "You can make eth_getLogs requests with up to a 2K block range"
+
   defp refusal(kind, name) do
     quiet = %{background_observations: false}
 
@@ -2345,7 +2348,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
         {name, logs(:range_refused), quiet}
 
       :range ->
-        {name, {:error, -32_000, "exceed maximum block range: 5000"}, quiet}
+        {name, {:error, -32_000, @own_words}, quiet}
 
       :invalid ->
         {name, logs(:invalid_params), quiet}
@@ -2358,8 +2361,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     end
   end
 
-  # A range refusal whose message names its limit is answered as the range advice a `:cap`
-  # refusal gets.
+  # Lasso answers a size refusal with the range advice a `:cap` refusal gets.
   @refusals [:size, :cap, :range]
 
   defp allowed?(_order, same, same, _siblings?), do: true
@@ -2370,7 +2372,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
 
     cond do
       Enum.any?(sent, &(&1 in @refusals)) ->
-        kind in @refusals and (kind in sent or (kind == :cap and :range in sent))
+        kind in @refusals and (kind in sent or (kind == :cap and :size in sent))
 
       siblings? or kind_of(off) == :exhausted ->
         kind in sent
@@ -2382,8 +2384,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
 
   defp kind_of(%{"data" => %{"reason" => "log_range_too_large"}}), do: :cap
   defp kind_of(%{"data" => %{"reason" => "upstream_attempts_exhausted"}}), do: :exhausted
-  defp kind_of(%{"message" => "Log response size exceeded" <> _}), do: :size
-  defp kind_of(%{"message" => "exceed maximum block range: 5000"}), do: :range
+  defp kind_of(%{"message" => @own_words}), do: :range
   defp kind_of(%{"message" => "invalid params"}), do: :invalid
   defp kind_of(%{"code" => -32_002}), do: :s500
   defp kind_of(%{"code" => -32_005}), do: :s429
