@@ -37,8 +37,8 @@ defmodule Lasso.RPC.RequestRunner do
   # evidence.
   @contested {:unverified, :sources_disagree}
 
-  # An answer with no row in a numbered block whose evidence has logs for it. Either may be from
-  # another branch, so the request ends in the dispute error without another candidate.
+  # An answer with no row in a numbered block that evidence, or an alternate, has logs for. Either
+  # may be from another branch, so the request ends in the dispute error without another candidate.
   @omitted {:unverified, :omitted}
 
   # Verdicts on an answer that holds every log the evidence has, so a held answer gives way to it.
@@ -451,15 +451,18 @@ defmodule Lasso.RPC.RequestRunner do
   # a numbered block whose evidence has logs for it ends the request in the dispute error; as an
   # alternate it is only refused. An answer that names other transaction hashes, or with a row the
   # proof cannot read, is held while the request's other candidates are tried, unless it has no row
-  # in a numbered block whose evidence has not come. It gives way to an alternate that matches the
-  # evidence or holds every log it has, or that was not checked. Once any header in the request has
-  # named another block, only evidence from another operator than the alternate's can show it
-  # complete. An answer whose blocks upstreams disagree about, and whose contents their receipts
-  # prove, is served unverified once another operator backs its blocks, through a header or, as
-  # an alternate, through rows that name each of them; otherwise it is held. An answer with rows
-  # past the last receipt is held the same way, and gives way only to an alternate that matches
-  # the same blocks, whoever supplied their evidence, since it is bound to their hashes; an
-  # alternate with such rows too ends the search, and the original is served.
+  # in a numbered block whose evidence has not come. An alternate whose rows name another block at a
+  # height where the held answer has none ends the request in the dispute error too, backed or
+  # not: those logs may be an abandoned block's. Otherwise the held answer gives way to an
+  # alternate that matches the evidence or holds every log it has, or that was not checked. Once
+  # any header in the request has named another block, only evidence from another operator than
+  # the alternate's can show it complete. An answer whose blocks upstreams disagree about, and
+  # whose contents their receipts prove, is served unverified once another operator backs its
+  # blocks, through a header or, as an alternate, through rows that name each of them; otherwise
+  # it is held. An answer with rows past the last receipt is held the same way, and gives way only
+  # to an alternate that matches the same blocks, whoever supplied their evidence, since it is
+  # bound to their hashes; an alternate with such rows too ends the search, and the original is
+  # served.
   # During a missing-block recovery, an alternate that contradicts the evidence, or is missing the
   # same logs, gives way to the held original.
   defp verify_logs(
@@ -472,10 +475,15 @@ defmodule Lasso.RPC.RequestRunner do
 
     {disagreed?, trusted?} = trust(finding, plan, state.held_logs)
     backed? = match?(%{backed: true}, plan)
+    conflict? = conflict?(state.held_logs, plan)
 
     serving = if finding.verdict in @unnamed, do: :matched, else: finding.verdict
 
     case {state.held_logs, state.recovery, serving} do
+      {%{}, _, @contested} when conflict? ->
+        state = put_in(state.held_logs.finding.verdict, @omitted)
+        refused(last(state), @contested)
+
       {%{finding: %{verdict: @beyond} = held}, _, _} ->
         past(held, serving, finding, state, report)
 
@@ -513,7 +521,7 @@ defmodule Lasso.RPC.RequestRunner do
         {:gap, last(state)}
 
       {nil, nil, {:unverified, reason} = verdict} when reason in @held or verdict == @beyond ->
-        {:gap, if(plan.open, do: last(state), else: state)}
+        {:gap, if(List.keymember?(plan.silent, nil, 1), do: last(state), else: state)}
 
       {nil, nil, _unverified} ->
         {state, report}
@@ -531,6 +539,12 @@ defmodule Lasso.RPC.RequestRunner do
 
     {disagreed?, finding.basis == :independent or not disagreed?}
   end
+
+  # Whether the checked answer has a row in a numbered block where the held one has none.
+  defp conflict?(%{silent: silent}, %{silent: checked}),
+    do: Enum.any?(silent, fn {selector, _hash} -> not List.keymember?(checked, selector, 0) end)
+
+  defp conflict?(_held, _plan), do: false
 
   # No candidate is left, so the walk ends with the held original.
   defp last(state), do: put_in(state.walk.rest, [])
@@ -569,8 +583,16 @@ defmodule Lasso.RPC.RequestRunner do
 
   # The original answer stays unreleased, with its finding, until an alternate replaces it or
   # the request ends and serves it.
-  defp hold(%{walk: walk} = state, id),
-    do: %{state | held_logs: %{id: id, attempt: walk.attempt, finding: walk.ctx.log_evidence}}
+  defp hold(%{walk: walk} = state, id) do
+    held = %{
+      id: id,
+      attempt: walk.attempt,
+      finding: walk.ctx.log_evidence,
+      silent: state.evidence.silent
+    }
+
+    %{state | held_logs: held}
+  end
 
   # The alternate is released and the engine restores the held original, as for a null one.
   defp unproven(state, id, route, observed) do

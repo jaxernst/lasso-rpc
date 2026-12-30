@@ -290,6 +290,25 @@ defmodule LassoCore.LogEvidenceTest do
       assert LogEvidence.omission(other, [selector], evidence, ctx.filter, forked) == other
     end
 
+    test "lets a contradiction stand beside a row at a height nobody asked for", ctx do
+      evidence = {:verified, ctx.block}
+      stray = [Map.put(hd(ctx.logs), "blockNumber", hex(ctx.number + 7))]
+      number = {:number, ctx.number}
+      next = {:hash, <<1::256>>}
+      missing = {:contradicted, :missing}
+      omission = &LogEvidence.omission(missing, &1, &2, ctx.filter, &3)
+
+      assert omission.([number], %{number => evidence}, stray) == missing
+
+      # A row whose number does not read, or a block whose height is not known, shows no such row.
+      unclear = [
+        Map.merge(hd(stray), %{"blocknumber" => hex(ctx.number + 8), "blockHash" => @fork})
+      ]
+
+      assert omission.([number], %{number => evidence}, unclear) == {:unverified, :omitted}
+      assert omission.([number, next], %{number => evidence}, stray) == {:unverified, :omitted}
+    end
+
     test "refuses an empty answer to a request that names its block by hash", ctx do
       selector = {:hash, ctx.block.hash}
       evidence = %{selector => {:verified, ctx.block}}
@@ -517,7 +536,8 @@ defmodule LassoCore.LogEvidenceTest do
           expected =
             cond do
               hash == :fork and number != :none ->
-                {{:unverified, :different_block}, {:unverified, :different_block}}
+                {{:unverified, :different_block},
+                 {:unverified, if(by_number?, do: :omitted, else: :different_block)}}
 
               by_number? or by_hash? ->
                 {{:contradicted, :missing}, {:unverified, :omitted}}

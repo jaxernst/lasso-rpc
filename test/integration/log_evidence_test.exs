@@ -1338,6 +1338,35 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert_verdict({:unverified, :sources_disagree}, :same_source)
   end
 
+  # `b`'s empty answer is held over the block `c` and `e` name. A later empty alternate names a
+  # block only through its own header: naming `b`'s it backs it, and naming another it settles
+  # nothing.
+  for {label, own?} <- [{"names the held block", true}, {"names another block", false}] do
+    test "an empty alternate whose own header #{label} is #{if own?, do: "served", else: "refused"}",
+         %{chain: chain} do
+      no_logs = %{capabilities: %{unsupported_methods: ["eth_getLogs"]}}
+      held = invented(:empty_bloom)
+
+      add_upstreams(chain, [
+        {"a", :server_error, :server_error},
+        {"b", [], held},
+        {"c", [], block(), no_logs},
+        {"e", [], block(), no_logs},
+        {"d", [], if(unquote(own?), do: held, else: block())}
+      ])
+
+      response = get_logs(chain, %{"address" => @absent}, meta_path(chain))
+
+      if unquote(own?) do
+        assert response["result"] == []
+        assert response["lasso_meta"]["selected_provider"]["id"] == "d"
+        assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+      else
+        assert_dispute(response)
+      end
+    end
+  end
+
   test "a pinned request never joins another request's fetch", %{chain: chain} do
     add_upstreams(chain, [
       {"a", [], block()},
@@ -2953,6 +2982,46 @@ defmodule Lasso.Integration.LogEvidenceTest do
     end
   end
 
+  # `a` is held for a row that does not read, and rightly has none at the second height. Its header
+  # call reaches a node still on the abandoned block there, whose logs `b` returns, so `a`'s own
+  # header would back them against its answer.
+  for {label, others, outcome} <- [
+        {"alone", ~w(b), :error},
+        {"before a right answer", ~w(b c), :error},
+        {"after a right answer", ~w(c b), :served}
+      ] do
+    test "logs of an abandoned block never replace an answer held at a range's other height, #{label}",
+         %{chain: chain} do
+      [first, second] = pair()
+      [n, m] = for block <- [first, second], do: block["header"]["number"]
+      quiet = {:blocks, %{n => first, m => quiet(second)}}
+      odd = List.update_at(first["logs"], -1, &Map.put(&1, "data", "0xz"))
+
+      upstreams = %{
+        "b" => {"b", honest_pair(), quiet},
+        "c" => {"c", first["logs"], quiet}
+      }
+
+      add_upstreams(
+        chain,
+        [{"a", odd, {:blocks, pair_blocks()}} | Enum.map(unquote(others), &upstreams[&1])],
+        pair_head()
+      )
+
+      response = get_logs(chain, pair_filter(), nil, false)
+      assert_verdict({:unverified, :malformed_answer}, :independent)
+
+      case unquote(outcome) do
+        :served ->
+          assert response["result"] == first["logs"]
+
+        :error ->
+          assert_dispute(response)
+          assert calls()[{"b", "eth_getLogs"}] == 1
+      end
+    end
+  end
+
   test "concurrent reads of one cold block share one fetch", %{chain: chain} do
     slow = {:slow, 200, expected()}
     add_upstreams(chain, [{"a", slow, block()}, {"b", slow, {:slow, 100, block()}}])
@@ -3860,6 +3929,14 @@ defmodule Lasso.Integration.LogEvidenceTest do
       %{"receiptsRoot" => hash_hex(root), "logsBloom" => "0x" <> String.duplicate("ff", 256)},
       receipts
     )
+  end
+
+  # A block at `base`'s height with its transactions and no logs.
+  defp quiet(base) do
+    receipts = Enum.map(base["receipts"], &Map.put(&1, "logs", []))
+    {:ok, root} = Lasso.RPC.LogProof.receipts_root(receipts)
+    bloom = "0x" <> String.duplicate("00", 256)
+    invented(%{"receiptsRoot" => hash_hex(root), "logsBloom" => bloom}, receipts, base)
   end
 
   # The fixture's block as a provider on a side branch serves it: its header by number names the

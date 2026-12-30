@@ -176,7 +176,7 @@ defmodule Lasso.RPC.LogEvidence do
           plan = await(plan, until_us)
           verdict = LogEvidence.judge(plan.selectors, plan.results, plan.filter, rows)
           {verdict, plan} = prove_rows(verdict, plan, rows, until_us)
-          plan = %{plan | backed: false, open: open?(plan, rows)}
+          plan = %{plan | backed: false, silent: silent(plan, rows)}
           settle(verdict, plan, rows, walk.channel, until_us)
 
         _unreadable ->
@@ -195,12 +195,11 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp verify(plan, _walk), do: {unverified(:unreadable_answer), plan}
 
-  # Whether the answer has no row in a numbered block without evidence yet: were it held, evidence
-  # that comes later could show logs there that an alternate has.
-  defp open?(plan, rows) when is_list(rows),
-    do: List.keymember?(LogEvidence.unnamed(plan.selectors, plan.results, rows), nil, 1)
+  # The numbered blocks the checked answer has no row in, each with its evidence's hash or `nil`.
+  defp silent(plan, rows) when is_list(rows),
+    do: LogEvidence.unnamed(plan.selectors, plan.results, rows)
 
-  defp open?(_plan, _rows), do: false
+  defp silent(_plan, _rows), do: []
 
   defp unverified(reason), do: LogEvidence.finding({:unverified, reason}, [], %{}, %{}, nil)
 
@@ -501,7 +500,7 @@ defmodule Lasso.RPC.LogEvidence do
       disagreed: false,
       disputed: nil,
       backed: false,
-      open: false,
+      silent: [],
       candidates: candidates,
       selectors: selectors,
       filter: filter,

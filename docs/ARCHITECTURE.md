@@ -915,9 +915,9 @@ named the evidence's block is asked last. An answer with no row in a numbered bl
 receipts hold a log the filter selects is `omitted`. It names no block there, and a header read
 separately, even from its own upstream, does not say which block it came from: near the tip the
 answer can be right and the logs an abandoned block's. So neither is served and no other
-candidate is tried: the request ends in the dispute error, whatever `on_dispute/0` says and
+candidate is tried when it is the request's first answer: the request ends in the dispute error, whatever `on_dispute/0` says and
 whatever the rows at a range's other height show, unless rows contradict the receipts of the
-block they name. This gives up replacing an answer that left out a whole block's logs. A block
+block they name. As an alternate it is only refused. This gives up replacing an answer that left out a whole block's logs. A block
 the caller named by hash has no such doubt, so a log missing there refuses the answer. What
 refuses, backs or holds an answer once upstreams name different blocks is described in
 [When providers disagree](LOG_VERIFICATION.md#when-providers-disagree); a backed answer is served
@@ -930,8 +930,10 @@ request's pins, deadline and send budget, and exhaustion answers
 candidates are tried within its pins, deadline and send budget. So is a `malformed_answer`: its
 blocks are proven, but a row the proof cannot read cannot be shown to match them. A held answer
 with no row in a numbered block whose evidence has not come tries no alternate, since that
-evidence could come later and show logs there. While an
-answer is held, a history refusal spends one of those sends, so a caller who already has an
+evidence could come later and show logs there. When it has none at a height where an alternate has
+rows naming another block than the evidence's, the request ends in the dispute error, even if a
+header backs those rows: an abandoned block's logs would otherwise replace a right silence there.
+While an answer is held, a history refusal spends one of those sends, so a caller who already has an
 answer does not wait on every provider that pruned the block. An answer with
 rows past the last receipt (`beyond_receipts`) is held too, since one provider can add such a
 row. It gives way only to an alternate that matches the same blocks' evidence, whoever supplied

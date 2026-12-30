@@ -355,7 +355,8 @@ defmodule LassoCore.LogEvidence do
   log the filter selects, nor an unreadable row that may be in it. Such an answer names no block
   there, so it may be right about another block at that height, and the logs may be another
   branch's: neither side is wrong for certain. A contradiction for any other reason stands, as
-  one does in any block the rows name.
+  one does in any block the rows name, and so does one beside a row numbered at none of the
+  requested blocks, which no branch explains.
   """
   @spec omission(
           verdict(),
@@ -377,12 +378,34 @@ defmodule LassoCore.LogEvidence do
         selectors
       )
 
-    if omitted? and not refused_height?(selectors, evidence, filter, rows),
+    refused? =
+      refused_height?(selectors, evidence, filter, rows) or
+        (match?({:contradicted, _reason}, verdict) and stray?(selectors, evidence, rows))
+
+    if omitted? and not refused?,
       do: {:unverified, :omitted},
       else: verdict
   end
 
   def omission(verdict, _selectors, _evidence, _filter, _rows), do: verdict
+
+  # Whether a row names one block, at a height that is none of the selected blocks'.
+  defp stray?(selectors, evidence, rows) do
+    heights =
+      :lists.map(
+        fn
+          {:number, number} -> {:ok, number}
+          selector -> evidence_number(Map.get(evidence, selector))
+        end,
+        selectors
+      )
+
+    not :lists.member(:error, heights) and
+      :lists.any(
+        fn row -> not ambiguous?(row) and not :lists.member(row_number(row), heights) end,
+        rows
+      )
+  end
 
   defp omitted?({:number, number}, {:verified, %{hash: hash} = block}, {filter, rows, evidence}),
     do:
@@ -591,6 +614,10 @@ defmodule LassoCore.LogEvidence do
   defp evidence_hash({:verified, %{hash: hash}}), do: hash
   defp evidence_hash({:ruled_out, %{hash: hash}}), do: hash
   defp evidence_hash(_evidence), do: nil
+
+  defp evidence_number({:verified, %{number: number}}), do: {:ok, number}
+  defp evidence_number({:ruled_out, %{number: number}}), do: {:ok, number}
+  defp evidence_number(_evidence), do: :error
 
   defp blocks([], _evidence, acc), do: {:ok, :lists.reverse(acc, [])}
 
