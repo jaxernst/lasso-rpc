@@ -56,7 +56,7 @@ It needs Node.js 18 or newer, `curl` and `tar` (or a release directory in `LASSO
 Three setups run side by side, each with its own providers: Lasso, a second copy of the same Lasso, and the script. The second copy measures noise. How far two copies of one build land apart is how large a gap has to be before it means anything.
 
 - **Sharing:** reads right as load rises. The load runs for 1 minute each at 25, 55, 70, 85 and 100 reads a second, against plans that allow about 94 together. Lasso gets the four URLs and the chain id, nothing else.
-- **Failures:** reads right when one provider fails, at 60% of what the plans allow. Here Lasso also gets the block time, as the full-length rig does. The fault is on the quickest provider, which Lasso uses most; the script takes turns. Each case gets its own chain in one Lasso: 30 s healthy, then 120 s of fault, counted. Cases run four at a time; `QUICK_AT_ONCE=2` suits a slower machine and takes about 17 minutes.
+- **Failures:** reads right when one provider fails, at 60% of what the plans allow. Here Lasso also gets the block time. The fault is on the quickest provider, which Lasso uses most; the script takes turns. Each case gets its own chain in one Lasso: 30 s healthy, then 120 s of fault, counted. Cases run four at a time; `QUICK_AT_ONCE=2` suits a slower machine and takes about 17 minutes.
 
 | case | the failing provider |
 |---|---|
@@ -67,20 +67,29 @@ Three setups run side by side, each with its own providers: Lasso, a second copy
 | slow | answers right, with a median of 2 s |
 | refuses | answers everything with its plan's used-up reply |
 | behind | answers right for a block 5 behind the newest |
-| ahead | makes up the next block. The report shows it apart, as a case neither Lasso nor the script handles yet, and it judges nothing. |
+| ahead | makes up the next block. Neither Lasso nor the default script handles this yet, so the report shows it apart and gives it no verdict. |
 
 A read is right when its answer is exact for its own input, its block is at most one behind the newest when it was asked and not past the newest when the answer arrived, and it arrives within 3 s of its scheduled time. Truth comes from the made-up chain's clock, which the providers and the scorer share, so no answer from Lasso or a provider decides it. Reads go out on a fixed timetable whether or not earlier ones have come back. Every setup gets the same reads at the same moments: 40% `eth_call`, 20% each `eth_blockNumber` and `eth_getBalance`, 10% `eth_getBlockByNumber`, 7% receipts and 3% logs.
 
-The script (`quick/script.mjs`) takes turns. It spends at most 95% of each plan's window, counting each method's cost. When every plan is full it waits for the soonest room, gives each attempt 1.5 s, and rests a plan that refuses. `QUICK_SCRIPT=script-c` adds three things: it rests a plan after a refused connection or a full-length timeout, checks every plan's head once a block, and skips a plan behind the others or alone ahead of them.
+The script (`quick/script.mjs`) takes turns. It spends at most 95% of each plan's window, counting each method's cost. When every plan is full it waits for the soonest room, gives each attempt 1.5 s, and rests a plan that refuses. It never checks which block a plan is on, so a Lasso win in the `behind` case is a win over a script that doesn't look. `QUICK_SCRIPT=script-c` adds three things: it rests a plan after a refused connection or a full-length timeout, checks every plan's head once a block, and skips a plan behind the others or alone ahead of them. Use it to test `behind` against a script that looks.
 
 Each step and case is judged against the script. The margin is the larger of the gap between Lasso's two copies and 0.5% of the reads.
 
 - **Loses:** a repeat is below the script by more than the margin.
 - **Wins:** every repeat is above the script by more than the margin.
-- **Level:** anything else, unless the copies are more than 1% apart, in which case it can't be judged.
+- **Level:** anything else, unless the copies are more than 1% apart. Then it can't be judged.
 - **Close:** a repeat's gap from the script is between half the margin and twice it. Settle these with `REPEATS=3`, which runs the whole check again with the next seeds.
 
-Raw counts are always printed. The check also times its own reads. If more than 1% of them leave more than 100 ms after their scheduled time, the machine decided the result rather than the setups: the report says this machine was too busy, gives no verdict, and `run.sh` exits 3. Otherwise it exits 2 when Lasso loses a step or a case, and 0 when it loses none. The last lines say which, and where the report and each setup's logs are.
+Raw counts are always printed. The check also times its own reads. If more than 1% of any setup's reads in a step or case leave more than 100 ms after their scheduled time, the machine decided that result rather than the setups, so it is not judged.
+
+| `run.sh` exits | when |
+|---|---|
+| 0 | every step and case has a verdict, and Lasso loses none |
+| 1 | the check didn't finish |
+| 2 | Lasso loses a step or a case, whether or not others have no verdict |
+| 3 | Lasso loses none, but at least one can't be judged or wasn't |
+
+The last lines name each loss and each step or case without a verdict, and say where the report and each setup's logs are.
 
 `QUICK_PORT` (default 25000) moves the block of ports the check uses: 200 per setup, 600 in all, on 127.0.0.1. The check stops at once and names any that are in use. The fake providers model limits and faults, not a network. Their delays are assumed, and the read mix is one mix among many. A different mix changes each read's cost under the plans, and so the sharing result.
 

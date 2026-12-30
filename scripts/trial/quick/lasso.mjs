@@ -8,7 +8,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 const kids = [];
 export const stopAll = () => { for (const k of kids.splice(0)) try { process.kill(-k.pid, "SIGKILL"); } catch {} };
 process.on("exit", stopAll);
-for (const s of ["SIGINT", "SIGTERM"]) process.on(s, () => process.exit(1));
+for (const s of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(s, () => process.exit(1));
 
 export function launch(cmd, args, env, log) {
   const fd = fs.openSync(log, "w"), k = spawn(cmd, args, { env, stdio: ["ignore", fd, fd], detached: true });

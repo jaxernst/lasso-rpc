@@ -21,7 +21,8 @@ function chainDriver(k, call) {
     const q = makeRead(pick(), r), t = Date.now(), rec = { l: line, k, step, t: t - T, late: Math.round(t - at), m: q.method };
     const p = call(q.method, q.params, Math.floor(at) + DEADLINE_MS).then(
       (x) => { let v = "wrong"; try { v = q.ok(x); } catch {} if (v !== true) rec.bad = v; },
-      (e) => { rec.bad = String(e.message).slice(0, 90); },
+      // Cut off at the deadline is late. Timers and rounding can put that a few ms early.
+      (e) => { rec.bad = e.name === "TimeoutError" && Date.now() >= at + DEADLINE_MS - 5 ? "late" : String(e.message).slice(0, 90); },
     ).then(() => { rec.ms = Date.now() - t; reads.push(rec); open.delete(p); });
     open.add(p);
   };

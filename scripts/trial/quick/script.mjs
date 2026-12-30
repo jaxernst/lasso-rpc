@@ -1,11 +1,11 @@
 // The script Lasso is measured against: what a careful author writes with every plan's limits typed in from its page.
 // Each is (method, params, deadline) => result, or throws.
 //
-// script-b takes turns. It spends at most 95% of each plan's window, counting each method's cost, and when every plan
+// The default, `script`, takes turns. It never checks which block a plan is on. It spends at most 95% of each plan's window, counting each method's cost, and when every plan
 // is full it waits for the soonest room, up to the read's deadline. Each attempt gets 1.5 s, and any error moves the read
 // to the next plan. A refusal rests that plan for its Retry-After, else 1 s doubling to 60 s.
 //
-// script-c is script-b with three cheap additions. It also rests a plan after a refused connection or an attempt that
+// script-c is the default with three cheap additions. It also rests a plan after a refused connection or an attempt that
 // used its whole 1.5 s; an attempt cut short by the read's own deadline says nothing about the plan. Once a block time
 // it asks every plan for its block number, charged to that plan like any read, and skips a plan more than one block
 // behind the best of the others, or ahead of all the others on two checks in a row, since one provider alone can't

@@ -26,7 +26,7 @@ export const ALLOWED = NAMES.reduce((t, n) => t + PLANS[n].window.max / (PLANS[n
 // which Lasso uses most; the script takes turns.
 // A read is right only when its answer is right and arrives within DEADLINE_MS of its scheduled time.
 export const DEADLINE_MS = 3000, WARM_S = 10;
-// A run whose reads leave late this often can't be judged: the machine, not the setups, decided the result.
+// A row where any setup's reads leave late this often isn't judged: the machine, not the setups, decided it.
 export const LATE_MS = 100, LATE_SHARE = 0.01;
 export const SHARING = { chainId: 10, loads: [25, 55, 70, 85, 100], stepS: 60 };
 export const FAILURES = { rate: 0.6 * ALLOWED, healthyS: 30, faultS: 120, atOnce: Number(process.env.QUICK_AT_ONCE || 4),
