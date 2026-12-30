@@ -20,7 +20,7 @@ defmodule LassoCore.LogEvidence do
   wrong; only receipts do. Only a contradiction rejects the answer.
   """
 
-  alias LassoCore.{LogCompare, LogProof}
+  alias LassoCore.{LogCompare, LogFilter, LogProof}
 
   @max_span 2
   @failed_ttl_us 10_000_000
@@ -635,17 +635,23 @@ defmodule LassoCore.LogEvidence do
 
   defp row_at?(rows, number), do: :lists.any(fn row -> row_number(row) == {:ok, number} end, rows)
 
-  # Whether a row whose block number does not read may be in the block with this hash: any but one
-  # naming another block whose evidence is in hand.
+  # Whether a row whose block number does not read, or that a miscased key gives a second one, may
+  # be in the block with this hash: any but one whose only hash is another block's evidence.
   defp unplaced?(rows, hash, evidence) do
     known = :lists.map(fn found -> {:ok, evidence_hash(found)} end, Map.values(evidence))
     others = :lists.filter(fn other -> other != {:ok, hash} end, known)
 
     :lists.any(
-      fn row -> row_number(row) == :error and not :lists.member(row_hash(row), others) end,
+      fn row ->
+        (row_number(row) == :error or aliased?(row, "blockNumber")) and
+          (not :lists.member(row_hash(row), others) or aliased?(row, "blockHash"))
+      end,
       rows
     )
   end
+
+  defp aliased?(row, field),
+    do: :lists.any(fn key -> LogFilter.alias_of(key) == field end, Map.keys(row))
 
   # Read as the proof reads it, so a row never names a block to one and not to the other.
   defp row_number(row), do: LogProof.row_number(row)
