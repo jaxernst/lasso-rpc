@@ -837,8 +837,9 @@ The fetch skips a route that refuses `eth_getBlockByNumber`, `eth_getBlockByHash
 learned for system reads, and any provider with a declared `request_budget` in every role, the
 answering one included, whether its spec spells the key as an atom or a string. With no route left the answer is served unverified with `no_evidence_route`. It
 reads from the first route, and from the second only when the first lacks the block, fails,
-runs out of time or returns evidence that does not verify. A numbered block above the chain's
-consensus height gets no second route, so polling for a block that does not exist yet costs one
+runs out of time or returns evidence that does not verify, and a request it serves is still
+running. Once they have all ended, the first route's reads finish for the cache and no other route
+is read. A numbered block above the chain's consensus height gets no second route, so polling for a block that does not exist yet costs one
 header read. One route's reads get at most 2 s together, so a fetch holds its slot for about
 4 s at worst, and reads still out on the first route are stopped when the fetch moves on. The
 fetch reads the header first, as a system request pinned to its route, outside the request's

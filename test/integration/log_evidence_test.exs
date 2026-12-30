@@ -1953,14 +1953,14 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert_verdict({:unverified, :evidence_late}, :none)
     assert elapsed_us < (Lasso.RPC.LogEvidence.wait_ms() + 750) * 1_000
 
-    # The fetch goes on after the answer: b runs out of route time, then a supplies the block.
-    assert_receive {:upstream, "a", "eth_getBlockReceipts"}, 5_000
+    # b's reads go on after the answer until its route time runs out, 500 ms after its header.
+    # Nobody waits for the block by then, so a is never read for it.
+    assert_receive {:upstream, "b", "eth_getBlockReceipts"}, 5_000
+    Process.sleep(1_000)
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
-             {"b", "eth_getBlockByNumber"} => 1,
-             {"b", "eth_getBlockReceipts"} => 1,
-             {"a", "eth_getBlockByNumber"} => 1
+             {"b", "eth_getBlockByNumber"} => 1
            }
 
     {elapsed_us, response} = :timer.tc(fn -> get_block_logs(chain, second) end)
@@ -2025,14 +2025,39 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     assert get_block_logs(chain, first)["result"] == first["logs"]
     assert_verdict({:unverified, :evidence_late}, :none)
-    assert_receive {:upstream, "c", "eth_getBlockReceipts"}, 5_000
-    calls()
+    assert_receive {:upstream, "b", "eth_getBlockReceipts"}, 5_000
+    Process.sleep(1_000)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1
+           }
 
     assert get_block_logs(chain, second)["result"] == second["logs"]
     assert_verdict(:matched, :independent)
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
+             {"c", "eth_getBlockByNumber"} => 1,
+             {"c", "eth_getBlockReceipts"} => 1
+           }
+  end
+
+  test "a source that runs out of time gives way to a second while the logs are still awaited", %{
+    chain: chain
+  } do
+    add_upstreams(chain, [
+      {"a", {:slow, 2_300, expected()}, block()},
+      {"b", expected(), {:slow, 4_000, block()}},
+      {"c", expected(), block()}
+    ])
+
+    assert get_logs(chain, %{"address" => @wanted})["result"] == expected()
+    assert_verdict(:matched, :independent)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1,
              {"c", "eth_getBlockByNumber"} => 1,
              {"c", "eth_getBlockReceipts"} => 1
            }

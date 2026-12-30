@@ -16,9 +16,9 @@ defmodule Lasso.RPC.LogEvidence do
   of an evidence method. Other upstream instances go first in the selection's order, then the
   answering one, and last, for ten seconds, a route whose reads failed or ended after the wait,
   as `LassoCore.LogEvidence.source_order/3` decides. One route's reads get at most 2 s in total.
-  When they fail or their evidence does not verify, the fetch reads one more route, except for a
-  numbered block above the known head, so a poll for a block that does not exist yet costs one
-  header read.
+  When they fail or their evidence does not verify, the fetch reads one more route while a request
+  it serves is still running, except for a numbered block above the known head, so a poll for a
+  block that does not exist yet costs one header read.
   `Lasso.RPC.LogEvidence.Cache` keeps what verifies. A fetch belongs to the request's profile; the
   request that starts it chooses its routes, and others in the profile may join it.
 
@@ -207,9 +207,13 @@ defmodule Lasso.RPC.LogEvidence do
     LogEvidence.finding(verdict, selectors, results, sources, :own)
   end
 
-  @doc "Stops delivery of evidence the request no longer waits for."
+  @doc """
+  Stops delivery of evidence the request no longer waits for. A fetch no other request waits for
+  then reads no further route.
+  """
   @spec close(plan()) :: :ok
-  def close(%{alias: alias, owners: owners}) when is_reference(alias) do
+  def close(%{alias: alias, owners: owners, closed: closed}) when is_reference(alias) do
+    :atomics.put(closed, 1, 1)
     :erlang.unalias(alias)
     for {ref, _selector} <- owners, do: Process.demonitor(ref, [:flush])
     :ok
@@ -491,6 +495,7 @@ defmodule Lasso.RPC.LogEvidence do
       results: %{},
       owners: %{},
       alias: :erlang.alias(),
+      closed: :atomics.new(1, signed: false),
       sources: %{},
       proving: %{},
       waited_us: 0
@@ -546,7 +551,7 @@ defmodule Lasso.RPC.LogEvidence do
   # Otherwise a new fetch claims the block. The request watches the fetch's owner, so an owner
   # that ends without evidence for it leaves the block late at once.
   defp fetch(plan, selector, filter, head, last \\ []) do
-    subscriber = {plan.alias, filter}
+    subscriber = {plan.alias, filter, {self(), plan.closed}}
     identity = {selector, plan.share}
 
     case owner(plan.scope, identity) do
@@ -598,10 +603,10 @@ defmodule Lasso.RPC.LogEvidence do
     ArgumentError -> nil
   end
 
-  # One process owns each block's fetch. It outlives the requests that wait for it, so a late
-  # block still reaches the cache, and it releases its claim and the node's fetch slot exactly
-  # once. A claim whose owner died is taken over by the next request that finds it. A process
-  # that loses the claim to another hands that one its subscriber and ends with it.
+  # One process owns each block's fetch. The route it is reading outlives the requests that wait
+  # for it, so a late block still reaches the cache, and it releases its claim and the node's fetch
+  # slot exactly once. A claim whose owner died is taken over by the next request that finds it. A
+  # process that loses the claim to another hands that one its subscriber and ends with it.
   defp own(scope, {selector, fetch_scope} = identity, subscriber, candidates, reads) do
     claim = {{scope, :claim, selector, fetch_scope}, self(), now_us()}
 
@@ -691,16 +696,24 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   # A route that fails, runs out of time or returns evidence that does not verify gives way to
-  # the spare, if the fetch has one.
+  # the spare, if the fetch has one and a request still waits for the block.
   defp next_route(%{spare: [route]} = fetch, {:unverified, _reason} = evidence) do
     note_route(fetch, evidence)
-    collect(use_route(%{fetch | spare: []}, route))
+    fetch = %{fetch | spare: [], subscribers: queued_joins(fetch.subscribers)}
+
+    if Enum.any?(fetch.subscribers, &waiting?/1),
+      do: collect(use_route(fetch, route)),
+      else: finish(fetch, evidence)
   end
 
   defp next_route(fetch, evidence) do
     note_route(fetch, evidence)
     finish(fetch, evidence)
   end
+
+  # A request that ended without closing its plan has a dead process.
+  defp waiting?({_alias, _filter, {pid, closed}}),
+    do: :atomics.get(closed, 1) == 0 and Process.alive?(pid)
 
   # When the route's reads failed, or ended after the wait, later fetches in the scope read it
   # last for a while, as `LassoCore.LogEvidence.failed?/2` and `source_order/3` decide.
@@ -774,7 +787,7 @@ defmodule Lasso.RPC.LogEvidence do
   # block at that height lacks them instead of answering with the other block's.
   defp maybe_receipts(fetch, subscribers, header) do
     cond do
-      not Enum.any?(subscribers, fn {_alias, f} -> admits?(header, f) end) ->
+      not Enum.any?(subscribers, fn {_alias, f, _request} -> admits?(header, f) end) ->
         fetch
 
       fetch.receipts ->
@@ -848,7 +861,9 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   defp deliver(subscribers, selector, evidence, source) do
-    for {alias, _filter} <- subscribers, do: send(alias, {alias, selector, evidence, source})
+    for {alias, _filter, _request} <- subscribers,
+        do: send(alias, {alias, selector, evidence, source})
+
     :ok
   end
 
