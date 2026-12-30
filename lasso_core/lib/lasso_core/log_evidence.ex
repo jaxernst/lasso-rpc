@@ -197,15 +197,15 @@ defmodule LassoCore.LogEvidence do
     )
   end
 
-  # Rows at the block that do not all name its evidence's hash name another block there.
-  defp at_height(selector, found, filter, [_ | _] = in_block) do
-    if named_hash(in_block) == evidence_hash(found),
-      do: judge([selector], %{selector => found}, filter, in_block, :proven),
-      else: {:unverified, :different_block}
-  end
+  # A row at the block names another one there only by a hash that reads; one that does not is
+  # judged as a malformed row.
+  defp at_height(selector, found, filter, in_block) do
+    hash = evidence_hash(found)
 
-  defp at_height(selector, found, filter, []),
-    do: judge([selector], %{selector => found}, filter, [], :proven)
+    if :lists.any(fn row -> row_hash(row) not in [{:ok, hash}, :error] end, in_block),
+      do: {:unverified, :different_block},
+      else: judge([selector], %{selector => found}, filter, in_block, :proven)
+  end
 
   defp ranked({:contradicted, :missing} = verdict, []), do: {2, verdict}
   defp ranked({:contradicted, _reason} = verdict, _rows), do: {0, verdict}
@@ -436,13 +436,14 @@ defmodule LassoCore.LogEvidence do
 
   @doc """
   The verdict once the answering upstream's own header was read for each block `to_confirm/5`
-  named, none of which named another block: `:same` when the header names the evidence's hash,
-  `:absent` when the upstream has no such block, and `:none` without a header in time. Any block
-  agreeing refuses the answer, since that block's receipts hold the log it left out; otherwise it
-  is unverified and held while other upstreams are tried, as `:unconfirmed` when a header did not
+  named: `:same` when the header names the evidence's hash, the hash it names when that is
+  another, `:absent` when the upstream has no such block, and `:none` without a header in time.
+  Another hash comes only beside a `:same`, since alone it is a dispute. Any block agreeing
+  refuses the answer, since that block's receipts hold the log it left out; otherwise it is
+  unverified and held while other upstreams are tried, as `:unconfirmed` when a header did not
   come, and as `:unreached` when the upstream has not reached the blocks.
   """
-  @spec confirmed(verdict(), [:same | :absent | :none]) :: verdict()
+  @spec confirmed(verdict(), [:same | :absent | :none | <<_::256>>]) :: verdict()
   def confirmed(verdict, outcomes) do
     cond do
       :lists.member(:same, outcomes) -> verdict

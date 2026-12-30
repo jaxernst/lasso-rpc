@@ -23,7 +23,9 @@ defmodule Lasso.RPC.LogEvidence do
   request that starts it chooses its routes, and others in the profile may join it.
 
   An answer waits for evidence at most `wait_ms/0` per request, and never within 50 ms of the
-  deadline. Missing or unreadable evidence leaves it unchanged and unverified.
+  deadline. Missing or unreadable evidence leaves it unchanged and unverified. A node runs at most
+  32 fetches, and each header read for one answer counts as one: with none free it is not made,
+  which leaves that header missing and says nothing about its provider.
   Within that wait, rows in a block proven only by its bloom get its receipts from a further
   fetch. No header proves logs wrong; only receipts do. Rows naming another block than the
   evidence's are judged by that block's receipts, read by hash, and an answer missing a log of a
@@ -402,7 +404,7 @@ defmodule Lasso.RPC.LogEvidence do
           third <- [third_route(plan, {sides, rows}, {side, n, selectors[n]}, hash, until_us)],
           {role, route} <- [own: channel, third: third],
           %Channel{} <- [route],
-          {_pid, ref} <- [counted_header(route, plan, n, until_us)],
+          {_pid, ref} <- [counted_header(route, plan, {:number, n}, until_us)],
           into: %{} do
         {ref, {{side, n, role}, hash}}
       end
@@ -445,18 +447,18 @@ defmodule Lasso.RPC.LogEvidence do
 
   # A header read outside any fetch holds one of the node's fetch slots until it ends; with none
   # free it is not read.
-  defp counted_header(route, plan, n, until_us) do
+  defp counted_header(route, plan, selector, until_us) do
     if claim_fetch() do
       timeout_ms = max(div(until_us - now_us(), 1_000), 1)
       chain_id = elem(plan.scope, 0)
 
-      read = fn -> exit({:evidence, counted_read(route, chain_id, n, timeout_ms)}) end
+      read = fn -> exit({:evidence, counted_read(route, chain_id, selector, timeout_ms)}) end
       :erlang.spawn_opt(read, [:monitor])
     end
   end
 
-  defp counted_read(route, chain_id, n, timeout_ms) do
-    proven_read(route, chain_id, :header, {:number, n}, timeout_ms, nil)
+  defp counted_read(route, chain_id, selector, timeout_ms) do
+    proven_read(route, chain_id, :header, selector, timeout_ms, nil)
   after
     release_fetch()
   end
@@ -832,7 +834,7 @@ defmodule Lasso.RPC.LogEvidence do
   # Receipts are proven in the process that read them, so only the proven block leaves it. That
   # process starts with a heap that holds a large block's decoded receipts without growing step by
   # step through repeated collections.
-  defp spawn_read(route, chain_id, kind, selector, timeout_ms, header \\ nil) do
+  defp spawn_read(route, chain_id, kind, selector, timeout_ms, header) do
     :erlang.spawn_opt(
       fn ->
         exit({:evidence, proven_read(route, chain_id, kind, selector, timeout_ms, header)})
@@ -1324,10 +1326,8 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp read(plan, %Channel{} = route, selector, until_us) do
     if until_us > now_us() and
-         not LogEvidence.failed_since?(failed_at({plan.scope, route.instance_id}), now_us()) do
-      timeout_ms = max(div(until_us - now_us(), 1_000), 1)
-      spawn_read(route, elem(plan.scope, 0), :header, selector, timeout_ms)
-    end
+         not LogEvidence.failed_since?(failed_at({plan.scope, route.instance_id}), now_us()),
+       do: counted_header(route, plan, selector, until_us)
   end
 
   defp read(_plan, nil, _selector, _until_us), do: nil
@@ -1390,22 +1390,27 @@ defmodule Lasso.RPC.LogEvidence do
 
   # One header read within the answer's remaining wait; one still out then finishes on its own.
   # An error or a late end marks the route as failed, and an answer clears the mark, as for
-  # evidence fetches; Lasso's own refusal, a crash or a block the upstream lacks changes nothing.
+  # evidence fetches; Lasso's own refusal, one for want of a fetch slot included, a crash or a
+  # block the upstream lacks changes nothing.
   defp header_at(route, plan, selector, until_us) do
-    timeout_ms = max(div(until_us - now_us(), 1_000), 1)
-    {pid, ref} = spawn_read(route, elem(plan.scope, 0), :header, selector, timeout_ms)
-
     result =
-      receive do
-        {:DOWN, ^ref, :process, ^pid, reason} -> read_result(reason)
-      after
-        timeout_ms ->
-          Process.demonitor(ref, [:flush])
-          {:error, :evidence_late}
+      case counted_header(route, plan, selector, until_us) do
+        nil -> {:error, :evidence_busy}
+        read -> await_header(read, until_us)
       end
 
     note_header({plan.scope, :failed, route.instance_id}, result)
     result
+  end
+
+  defp await_header({pid, ref}, until_us) do
+    receive do
+      {:DOWN, ^ref, :process, ^pid, reason} -> read_result(reason)
+    after
+      max(div(until_us - now_us(), 1_000), 1) ->
+        Process.demonitor(ref, [:flush])
+        {:error, :evidence_late}
+    end
   end
 
   defp note_header(key, result) do

@@ -852,7 +852,9 @@ that they are that block's even if the upstream moves to another at its height, 
 shows that any waiting filter's bloom admits the block, unless the node already holds a verified block
 under the header's hash, which is then used and credited to the route that named the hash.
 Evidence is credited to the route that supplied it when it arrives. A node runs at most 32
-fetches. Verified headers and blocks are cached by hash, shared by the chain's profiles, and
+fetches, and each header read made for one answer, to name, cross-check or back its block, counts
+as one until it ends. With none free the read is not made: the header is missing, as if it had
+not come in time, but its provider is not marked as failed. Verified headers and blocks are cached by hash, shared by the chain's profiles, and
 evicted oldest first past 64 MB for the node. A header is kept only when nothing is cached
 under its hash, so polls of one block neither rewrite nor recount it. An entry is found only by hash, since a header
 proves only its own hash: a numbered block always reads its header from a route, and a verified
