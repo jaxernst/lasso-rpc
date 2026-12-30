@@ -118,6 +118,7 @@ defmodule LassoCore.LogEvidenceBlocksTest do
               {"address", "0x"},
               {"topics", ["0x" | tl(first["topics"])]},
               {"topics", nil},
+              {"topics", first["topics"] ++ [%{"blockNumber" => "0x1"}]},
               {"data", nil},
               {"removed", "no"}
             ] do
@@ -194,10 +195,13 @@ defmodule LassoCore.LogEvidenceBlocksTest do
 
         recased = String.replace(encode(first), ~s("data":), ~s("Data":), global: false)
 
+        two_hashes =
+          String.replace_prefix(encode(first), "{", ~s({"transactionHash":"#{@fork}",))
+
         elsewhere =
           Map.merge(first, %{"blockNumber" => hex(ctx.block.number + 1), "blockHash" => @fork})
 
-        for raw_row <- [repeated, recased] do
+        for raw_row <- [repeated, recased, two_hashes] do
           raw = reply([raw_row | Enum.map(rest ++ [elsewhere], &encode/1)])
           rows = LogBlocks.rows(raw, [ctx.block.number, ctx.block.number + 1])
 

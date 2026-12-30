@@ -142,19 +142,23 @@ defmodule Lasso.Core.Transport.LogBlocks do
         do: {name, :unreadable}
   end
 
+  # An object pushed here may sit inside a log's own field, so one that is dropped leaves a mark:
+  # the field then doesn't read, instead of reading as if the object weren't there.
   defp named_row(%{} = row, acc, named) do
     case quantity(Map.get(row, "blockNumber")) do
       :error -> [:unreadable | acc]
       number when is_map_key(named, number) -> [{number, row} | acc]
-      _other -> acc
+      _other -> [:elsewhere | acc]
     end
   end
 
   defp named_row(value, acc, _named), do: [value | acc]
 
   defp by_block(result) do
-    if :lists.all(&match?({_number, _row}, &1), result),
-      do: Enum.group_by(result, &elem(&1, 0), &elem(&1, 1)),
+    named = :lists.filter(&(&1 != :elsewhere), result)
+
+    if :lists.all(&match?({_number, _row}, &1), named),
+      do: Enum.group_by(named, &elem(&1, 0), &elem(&1, 1)),
       else: :unreadable
   end
 

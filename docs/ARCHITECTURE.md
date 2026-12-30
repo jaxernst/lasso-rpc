@@ -866,8 +866,8 @@ heights at once; the first two steps run together, and each later step waits for
   A header backs an answer only by the block it names, so when that block could be read, an
   answer its receipts contradict is disproven, whoever's header names the block. So is one with
   a row at that height that `LogProof` cannot read, a repeated or re-cased field included, when
-  no row there names another block. Only a row whose `blockHash` and `transactionIndex` read and
-  put it past the receipts is excused. Held as unverified, as the narrow check holds it, such an
+  no row there names another block and `LogProof` can read the request's filter.
+  Only a row whose `blockHash` and `transactionIndex` read and put it past the receipts is excused. Held as unverified, as the narrow check holds it, such an
   answer could be served over a disproven peer. An answer
   without rows at a height is held to the block its own provider's header names, unless a third
   operator's header names another block there.
