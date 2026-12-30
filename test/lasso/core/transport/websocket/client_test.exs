@@ -245,6 +245,14 @@ defmodule Lasso.RPC.Transport.WebSocket.ClientTest do
     stop_server(server)
   end
 
+  test "a hostname ordinary DNS can't resolve is the upstream's network error" do
+    assert {:error, {:network_error, :dns_resolution_failed}} =
+             Client.start_link("ws://missing.invalid/rpc", Handler, %{owner: self()},
+               owner: self(),
+               resolver: nil
+             )
+  end
+
   test "rejects URL fragments before DNS resolution" do
     resolver = fn _host ->
       flunk("fragment-bearing URL reached DNS resolution")
