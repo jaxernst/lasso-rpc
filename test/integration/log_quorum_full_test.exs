@@ -145,6 +145,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
         end)
 
       assert_receive {:upstream, "a", gated}, 1_000
+      assert_receive {:upstream, "b", _handler}, 1_000
       await_report()
       send(gated, :release)
 
@@ -2004,20 +2005,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
           {"rate limits", :rate_limited, "peer_failed"}
         ] do
       test "#{name} leaves the lane's answer served, not compared", %{chain: chain} = context do
-        observer = self()
-        handler = {__MODULE__, make_ref()}
-
-        :telemetry.attach(
-          handler,
-          [:lasso, :rpc, :request, :terminal],
-          fn _event, _measurements, metadata, _ ->
-            if metadata.chain_id == chain,
-              do: send(observer, {:terminal, metadata.provider_id, metadata.result})
-          end,
-          nil
-        )
-
-        on_exit(fn -> :telemetry.detach(handler) end)
+        observe_terminals(chain)
 
         add_upstreams(chain, [
           {"a", rows(), %{background_observations: false}},
@@ -2034,6 +2022,69 @@ defmodule Lasso.Integration.LogQuorumFullTest do
         assert_receive {:terminal, "a", :success}, 1_000
         assert_released(context)
       end
+    end
+
+    for {name, lane, expected} <- [
+          {"answer", :rows, quote(do: {rows(), nil})},
+          {"refusal", :invalid_params, {nil, "invalid params"}}
+        ] do
+      test "is never sent, its provider being full, leaves the lane its own #{name}",
+           %{chain: chain} = context do
+        quiet = %{background_observations: false}
+        add_upstreams(chain, [{"a", {:gated, logs(unquote(lane))}, quiet}, {"b", rows(), quiet}])
+        port = :ranch.get_port({Lasso.Test.LogUpstreams, chain, "b"})
+        held = fill({:http, "b.localhost", port})
+
+        task = Task.async(fn -> request(chain, filter(), 5_000) end)
+        assert_receive {:upstream, "a", gated}, 1_000
+        await_report()
+        send(gated, :release)
+
+        assert {:ok, %{status: 200} = response} = Task.await(task)
+        Enum.each(held, &UpstreamAdmission.release/1)
+        reply = Jason.decode!(response.body)
+
+        assert {reply["result"], reply["error"]["message"]} == unquote(expected)
+        assert sends(0) == 1
+        assert calls() == %{}
+        assert_released(context)
+      end
+    end
+
+    test "fails before a behind lane's recovery does leaves the lane's answer its own record",
+         %{chain: chain} = context do
+      block = block()
+      number = block_number()
+      quiet = %{background_observations: false}
+      behind = Map.merge(quiet, %{fixture(block) | head: number - 1})
+      ahead = Map.merge(quiet, fixture(block))
+
+      observe_terminals(chain)
+
+      add_upstreams(
+        chain,
+        [
+          {"a", {:gated, []}, behind},
+          {"c", :server_error, ahead},
+          {"b", {:error, -32_603, "peer failed"}, ahead}
+        ],
+        same_host(["a", "c"])
+      )
+
+      put_heights(chain, [{"a", number - 1}, {"b", number + 0x100}, {"c", number + 0x100}])
+
+      filter = Map.put(block_filter(), "address", @deposit)
+      task = Task.async(fn -> request(chain, filter, 5_000) end)
+      assert_receive {:upstream, "a", gated}, 1_000
+      assert_receive {:upstream, "b", _handler}, 1_000
+      await_report()
+      send(gated, :release)
+
+      assert {:ok, %{status: 200} = response} = Task.await(task)
+      assert %{"result" => []} = Jason.decode!(response.body)
+      assert calls() == %{"c" => 1}
+      assert_receive {:terminal, "a", :success}, 1_000
+      assert_released(context)
     end
   end
 
@@ -2477,10 +2528,43 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     end
   end
 
-  # The peer's helper has sent its report and waits for the request to take it.
+  # The peer's helper has sent its report: it waits for the request to take the bytes, or it has
+  # ended because the report held none.
   defp await_report do
-    delivering = {:current_function, {Lasso.RPC.Response.Capacity, :deliver, 4}}
-    await(fn -> Enum.any?(peers(), &(Process.info(&1, :current_function) == delivering)) end)
+    delivered = [
+      current_function: {Lasso.RPC.Response.Capacity, :deliver, 4},
+      status: :waiting
+    ]
+
+    await(fn ->
+      Enum.all?(peers(), &(Process.info(&1, [:current_function, :status]) in [delivered, nil]))
+    end)
+  end
+
+  # Holds every request slot an origin has.
+  defp fill(origin, held \\ []) do
+    case UpstreamAdmission.acquire(origin, "held") do
+      {:ok, lease} -> fill(origin, [lease | held])
+      {:error, :upstream_capacity} -> held
+    end
+  end
+
+  # Tells the test which provider each of the chain's requests ends on, and how.
+  defp observe_terminals(chain) do
+    observer = self()
+    handler = {__MODULE__, make_ref()}
+
+    :telemetry.attach(
+      handler,
+      [:lasso, :rpc, :request, :terminal],
+      fn _event, _measurements, metadata, _ ->
+        if metadata.chain_id == chain,
+          do: send(observer, {:terminal, metadata.provider_id, metadata.result})
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
   end
 
   defp assert_beyond(chain, filter, lane_rows) do

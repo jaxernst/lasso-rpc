@@ -742,7 +742,7 @@ defmodule Lasso.RPC.RequestPipeline do
       | null_recovery: %NullRecovery.State{
           original: result,
           original_channel: channel,
-          original_fact: ctx.terminal_attempt_fact
+          original_fact: fact
         }
     }
 
@@ -2475,12 +2475,21 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp terminal_value(_value), do: :none
 
+  # An attempt sent beside a comparison peer counts the peer's reservation, which returns when the
+  # peer's send never left, so the attempt can then count more sends than the request made.
   defp build_upstream_request_terminal(ctx, attempt) do
+    sent = RequestContext.dispatch_count(ctx)
+
+    attempt =
+      if attempt.identity.dispatch_count > sent,
+        do: put_in(attempt.identity.dispatch_count, sent),
+        else: attempt
+
     RequestTerminal.UpstreamResponse.new_runtime(
       attempt,
       request_elapsed_us(ctx),
       RequestContext.candidate_admission_count(ctx),
-      RequestContext.dispatch_count(ctx),
+      sent,
       nil
     )
   end

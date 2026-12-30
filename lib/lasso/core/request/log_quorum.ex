@@ -562,11 +562,13 @@ defmodule Lasso.RPC.LogQuorum do
 
   @doc """
   Takes the bytes of a reported answer from the peer's helper and lets the helper go. The bytes
-  of a helper that ended after its report are already released, so its answer is not used.
+  of a helper that ended after its report are already released, so its answer is not used. A
+  transfer that timed out may still happen, so a failed one is followed by a release.
   """
   @spec take_peer(map(), map()) :: :ok | {:error, term()}
   def take_peer(outcome, %{pid: pid, ref: ref}) do
     taken = Capacity.transfer(outcome, self())
+    if taken != :ok, do: Capacity.release(outcome, :handoff_failed)
     send(pid, {:response_capacity_received, ref})
     taken
   end
