@@ -177,7 +177,7 @@ defmodule LassoCore.LogEvidenceTest do
     end
 
     for {label, step} <- [{"after", 1}, {"before", -1}] do
-      test "rows its receipts contradict are refused, and an omission needs naming, beside a block #{label} it whose evidence is missing",
+      test "rows its receipts contradict are refused, and a whole omission is left open, beside a block #{label} it whose evidence is missing",
            ctx do
         proven = {:number, ctx.number}
         missing = {:number, ctx.number + unquote(step)}
@@ -202,8 +202,8 @@ defmodule LassoCore.LogEvidenceTest do
         missing = LogEvidence.judge(selectors, evidence, filter, [])
         assert {:contradicted, :missing} = missing
 
-        assert [{^proven, _hash}] =
-                 LogEvidence.to_confirm(missing, selectors, evidence, filter, [])
+        assert {:unverified, :omitted} =
+                 LogEvidence.omission(missing, selectors, evidence, filter, [])
       end
     end
 
@@ -261,68 +261,93 @@ defmodule LassoCore.LogEvidenceTest do
     end
   end
 
-  describe "to_confirm/5" do
-    test "never names a block for rows naming another block", ctx do
-      selector = {:number, ctx.number}
-      forked = Enum.map(ctx.logs, &Map.put(&1, "blockHash", @fork))
-      evidence = %{selector => {:verified, ctx.block}}
-      verdict = {:unverified, :different_block}
-
-      assert [] = LogEvidence.to_confirm(verdict, [selector], evidence, ctx.filter, forked)
-    end
-
-    test "names a numbered block the answer left empty where the evidence selects a log", ctx do
+  describe "omission/5" do
+    test "leaves open a numbered block the answer left empty where the evidence selects a log",
+         ctx do
       selector = {:number, ctx.number}
       evidence = %{selector => {:verified, ctx.block}}
-      hash = ctx.block.hash
       absent = %{ctx.filter | "address" => "0x" <> String.duplicate("cc", 20)}
-      verdict = {:contradicted, :missing}
-      confirm = &LogEvidence.to_confirm(verdict, [selector], &1, &2, &3)
+      missing = {:contradicted, :missing}
+      omission = &LogEvidence.omission(missing, [selector], &1, &2, &3)
 
-      assert [{^selector, ^hash}] = confirm.(evidence, ctx.filter, [])
-      assert [] = confirm.(evidence, ctx.filter, Enum.drop(ctx.logs, 1))
-      assert [] = confirm.(evidence, absent, [])
-      assert [] = confirm.(%{selector => {:ruled_out, ctx.header}}, ctx.filter, [])
+      assert omission.(evidence, ctx.filter, []) == {:unverified, :omitted}
 
-      for other <- [:matched, {:contradicted, :altered}, {:unverified, :evidence_late}] do
-        assert [] = LogEvidence.to_confirm(other, [selector], evidence, ctx.filter, [])
-      end
+      # Nothing is left open where a row names the block, the filter selects no log there, or only
+      # a bloom is in hand.
+      assert omission.(evidence, ctx.filter, Enum.drop(ctx.logs, 1)) == missing
+      assert omission.(evidence, absent, []) == missing
+      assert omission.(%{selector => {:ruled_out, ctx.header}}, ctx.filter, []) == missing
+    end
 
-      by_hash = {:hash, hash}
-      by_hash_evidence = %{by_hash => {:verified, ctx.block}}
+    test "changes no other contradiction, nor rows naming another block", ctx do
+      selector = {:number, ctx.number}
+      evidence = %{selector => {:verified, ctx.block}}
+      forked = Enum.map(ctx.logs, &Map.put(&1, "blockHash", @fork))
+      altered = {:contradicted, :altered}
+      other = {:unverified, :different_block}
 
-      assert [] =
-               LogEvidence.to_confirm(verdict, [by_hash], by_hash_evidence, ctx.filter, [])
+      assert LogEvidence.omission(altered, [selector], evidence, ctx.filter, []) == altered
+      assert LogEvidence.omission(other, [selector], evidence, ctx.filter, forked) == other
+    end
+
+    test "lets a contradiction stand beside a row at a height nobody asked for", ctx do
+      evidence = {:verified, ctx.block}
+      stray = [Map.put(hd(ctx.logs), "blockNumber", hex(ctx.number + 7))]
+      number = {:number, ctx.number}
+      next = {:hash, <<1::256>>}
+      missing = {:contradicted, :missing}
+      filter = %{ctx.filter | "toBlock" => hex(ctx.number + 1)}
+      omission = &LogEvidence.omission(missing, &1, &2, filter, &3)
+
+      assert omission.([number], %{number => evidence}, stray) == missing
+
+      # So does one beside a block judged by hash, though its evidence is not in hand.
+      late = %{
+        number => evidence,
+        {:number, ctx.number + 1} => {:unverified, :evidence_late},
+        next => {:unverified, :evidence_late}
+      }
+
+      asked = [Map.put(hd(stray), "blockNumber", hex(ctx.number + 1))]
+      assert omission.([number, next], late, stray) == missing
+      assert omission.([number, next], late, asked) == {:unverified, :omitted}
+
+      # A requested height counts as asked for while its evidence is still on the way.
+      selectors = [number, {:number, ctx.number + 1}]
+      assert omission.(selectors, %{number => evidence}, asked) == {:unverified, :omitted}
+      assert omission.(selectors, %{number => evidence}, stray) == missing
+
+      # A row whose number does not read shows no such row.
+      unclear = [
+        Map.merge(hd(stray), %{"blocknumber" => hex(ctx.number + 8), "blockHash" => @fork})
+      ]
+
+      assert omission.([number], %{number => evidence}, unclear) == {:unverified, :omitted}
+    end
+
+    test "refuses an empty answer to a request that names its block by hash", ctx do
+      selector = {:hash, ctx.block.hash}
+      evidence = %{selector => {:verified, ctx.block}}
+      missing = {:contradicted, :missing}
+
+      assert LogEvidence.omission(missing, [selector], evidence, ctx.filter, []) == missing
     end
   end
 
-  test "confirmed/2 refuses once any own header names the evidence's hash" do
-    missing = {:contradicted, :missing}
-
-    assert ^missing = LogEvidence.confirmed(missing, [:same, :same])
-    assert ^missing = LogEvidence.confirmed(missing, [:same, :none])
-    assert ^missing = LogEvidence.confirmed(missing, [:same, :absent])
-    assert {:unverified, :unconfirmed} = LogEvidence.confirmed(missing, [:absent, :none])
-    assert {:unverified, :unreached} = LogEvidence.confirmed(missing, [:absent, :absent])
-  end
-
-  # Each block of a two-block range in one of seven states, in both orders; what the shell then does
-  # with the verdict: opens a dispute when rows name another block, and reads the answering
-  # upstream's own header for each block `to_confirm/5` names.
+  # Each block of a two-block range in one of six states, in both orders. A block left out whole
+  # stays open whatever the other block holds, except a contradiction there.
   @states [
     :matched,
     :contradicted,
     :other_block,
-    :omission_named,
-    :omission_unread,
+    :omitted,
     :malformed,
     :no_evidence
   ]
   @ranked [
     :contradicted,
+    :omitted,
     :other_block,
-    :omission_named,
-    :omission_unread,
     :malformed,
     :no_evidence,
     :matched
@@ -347,26 +372,11 @@ defmodule LassoCore.LogEvidenceTest do
 
       rows = Enum.flat_map(states, fn {{_block, logs}, state} -> rows_in(state, logs) end)
 
-      headers =
-        Map.new(states, fn {{block, _}, state} -> {{:number, block.number}, header_of(state)} end)
-
       verdict = LogEvidence.judge(selectors, evidence, filter, rows)
+      outcome = LogEvidence.omission(verdict, selectors, evidence, filter, rows)
 
-      outcome =
-        case verdict do
-          {:unverified, :different_block} ->
-            assert LogEvidence.named_blocks(selectors, evidence, rows) != []
-            :dispute
-
-          {:contradicted, :missing} ->
-            case LogEvidence.to_confirm(verdict, selectors, evidence, filter, rows) do
-              [] -> verdict
-              blocks -> LogEvidence.confirmed(verdict, for({s, _hash} <- blocks, do: headers[s]))
-            end
-
-          verdict ->
-            verdict
-        end
+      if outcome == {:unverified, :different_block},
+        do: assert(LogEvidence.named_blocks(selectors, evidence, rows) != [])
 
       worst =
         Enum.min_by(
@@ -377,9 +387,8 @@ defmodule LassoCore.LogEvidenceTest do
       assert outcome ==
                %{
                  contradicted: {:contradicted, :altered},
-                 other_block: :dispute,
-                 omission_named: {:contradicted, :missing},
-                 omission_unread: {:unverified, :unconfirmed},
+                 omitted: {:unverified, :omitted},
+                 other_block: {:unverified, :different_block},
                  malformed: {:unverified, :malformed_answer},
                  no_evidence: {:unverified, :evidence_unavailable},
                  matched: :matched
@@ -406,10 +415,10 @@ defmodule LassoCore.LogEvidenceTest do
 
       judge = fn rows ->
         verdict = LogEvidence.judge(selectors, evidence, filter, rows)
-        {verdict, LogEvidence.to_confirm(verdict, selectors, evidence, filter, rows)}
+        LogEvidence.omission(verdict, selectors, evidence, filter, rows)
       end
 
-      held = {{:unverified, :malformed_answer}, []}
+      held = {:unverified, :malformed_answer}
       assert judge.(Enum.map(logs, unplaced) ++ other_logs) == held
       assert judge.(List.update_at(logs, 0, unplaced) ++ other_logs) == held
 
@@ -422,12 +431,11 @@ defmodule LassoCore.LogEvidenceTest do
       # A row that reads and is wrong still refuses the answer.
       altered = &Map.put(&1, "data", "0x" <> String.duplicate("ff", 32))
       rows = logs |> List.update_at(0, unplaced) |> List.update_at(-1, altered)
-      assert {{:contradicted, _}, []} = judge.(rows ++ other_logs)
+      assert {:contradicted, _} = judge.(rows ++ other_logs)
 
       # A row that names one block does not stand for the other's missing logs.
       if unquote(hash) do
-        assert judge.(Enum.map(logs, unplaced)) ==
-                 {{:contradicted, :missing}, [{{:number, other.number}, other.hash}]}
+        assert judge.(Enum.map(logs, unplaced)) == {:unverified, :omitted}
       end
 
       # The same holds while the other block's evidence is missing.
@@ -487,7 +495,7 @@ defmodule LassoCore.LogEvidenceTest do
 
       verdict = LogEvidence.judge(selectors, evidence, filter, rows)
       assert verdict == {:unverified, expected}
-      assert LogEvidence.to_confirm(verdict, selectors, evidence, filter, rows) == []
+      assert LogEvidence.omission(verdict, selectors, evidence, filter, rows) == verdict
     end
   end
 
@@ -498,7 +506,7 @@ defmodule LassoCore.LogEvidenceTest do
     test "a range's block #{at} logs that name no single block are judged as in the whole answer" do
       pair = pair_blocks()
       [{low, _}, {high, _}] = pair
-      {here, logs} = Enum.at(pair, unquote(at))
+      {_here, logs} = Enum.at(pair, unquote(at))
       {there, other_logs} = Enum.at(pair, 1 - unquote(at))
       selectors = [{:number, low.number}, {:number, high.number}]
       filter = %{"fromBlock" => hex(low.number), "toBlock" => hex(high.number)}
@@ -544,20 +552,21 @@ defmodule LassoCore.LogEvidenceTest do
           expected =
             cond do
               hash == :fork and number != :none ->
-                {{:unverified, :different_block}, []}
+                {{:unverified, :different_block},
+                 {:unverified, if(by_number?, do: :omitted, else: :different_block)}}
 
               by_number? or by_hash? ->
-                {{:contradicted, :missing}, [{{:number, here.number}, here.hash}]}
+                {{:contradicted, :missing}, {:unverified, :omitted}}
 
               true ->
-                {{:unverified, :malformed_answer}, []}
+                {{:unverified, :malformed_answer}, {:unverified, :malformed_answer}}
             end
 
           verdict = LogEvidence.judge(selectors, evidence, filter, rows)
-          to_confirm = LogEvidence.to_confirm(verdict, selectors, evidence, filter, rows)
+          open = LogEvidence.omission(verdict, selectors, evidence, filter, rows)
           alone = LogEvidence.judge(selectors, late, filter, rows)
 
-          {verdict, to_confirm} == expected and match?({:contradicted, _}, alone) == by_number?
+          {verdict, open} == expected and match?({:contradicted, _}, alone) == by_number?
         end)
 
       assert wrong == []
@@ -573,7 +582,7 @@ defmodule LassoCore.LogEvidenceTest do
     for row <- [nil, 1, "0x1", []], rows <- [[row | high_logs], [row | tl(logs)] ++ high_logs] do
       verdict = LogEvidence.judge(selectors, evidence, filter, rows)
       assert verdict == {:unverified, :malformed_answer}
-      assert LogEvidence.to_confirm(verdict, selectors, evidence, filter, rows) == []
+      assert LogEvidence.omission(verdict, selectors, evidence, filter, rows) == verdict
     end
   end
 
@@ -706,15 +715,16 @@ defmodule LassoCore.LogEvidenceTest do
     assert [] = LogEvidence.unnamed([{:hash, hash}], %{}, [])
   end
 
-  test "held/2 refuses only a known disagreement, and only under :error" do
+  test "held/2 refuses a known disagreement under :error, and a block left out under either" do
     held = fn reason -> %{verdict: {:unverified, reason}, basis: :independent, blocks: []} end
     disputed = held.(:sources_disagree)
 
     assert LogEvidence.held(disputed, :error) == :error
     assert LogEvidence.held(disputed, :serve_marked) == :serve_marked
+    assert LogEvidence.held(held.(:omitted), :error) == :error
+    assert LogEvidence.held(held.(:omitted), :serve_marked) == :error
 
     for reason <- [
-          :unconfirmed,
           :evidence_late,
           :evidence_unavailable,
           :unreadable_answer,
@@ -840,7 +850,7 @@ defmodule LassoCore.LogEvidenceTest do
     end
   end
 
-  defp rows_in(state, _logs) when state in [:omission_named, :omission_unread], do: []
+  defp rows_in(:omitted, _logs), do: []
   defp rows_in(:other_block, logs), do: Enum.map(logs, &Map.put(&1, "blockHash", @fork))
   defp rows_in(:malformed, logs), do: Enum.map(logs, &Map.put(&1, "blockHash", nil))
 
@@ -849,7 +859,5 @@ defmodule LassoCore.LogEvidenceTest do
 
   defp rows_in(_state, logs), do: logs
 
-  defp header_of(:omission_unread), do: :none
-  defp header_of(_state), do: :same
   defp hex(n), do: "0x" <> String.downcase(Integer.to_string(n, 16))
 end

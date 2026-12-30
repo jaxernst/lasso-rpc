@@ -14,10 +14,9 @@ defmodule LassoCore.LogEvidence do
   unverified, as do rows past the block's last receipt, which its receipts root does not
   commit. Rows naming another hash at a requested height are a possible honest fork, judged by
   the receipts of the block they name, which `named_blocks/3` lists. Logs missing from a
-  numbered block the answer returned no rows for may come from another block at that height, so
-  they refuse the answer only once its own upstream's header names the evidence's block:
-  `to_confirm/5` names those blocks and `confirmed/2` gives the verdict. No header proves logs
-  wrong; only receipts do. Only a contradiction rejects the answer.
+  numbered block the answer returned no rows for may come from another block at that height, and
+  no header says which block an empty answer came from, so `omission/5` leaves that conflict
+  open. No header proves logs wrong; only receipts do. Only a contradiction rejects the answer.
   """
 
   alias LassoCore.{LogCompare, LogFilter, LogProof}
@@ -184,8 +183,8 @@ defmodule LassoCore.LogEvidence do
 
   # Each requested block is judged on its own evidence and its own rows, whatever the other
   # block's evidence, and the range takes the first verdict in this order: a contradiction, a row
-  # naming another block, a log missing where the answer has no row (which its own upstream's
-  # header must confirm), a row that does not read, missing evidence, a match. The whole answer is
+  # naming another block, a log missing where the answer has no row (which `omission/5` leaves
+  # open), a row that does not read, missing evidence, a match. The whole answer is
   # judged too when every block's evidence is in hand, for rows outside the blocks and their order
   # across them.
   defp heights(selectors, evidence, filter, rows) do
@@ -403,52 +402,59 @@ defmodule LassoCore.LogEvidence do
   def named_hash(_rows), do: nil
 
   @doc """
-  The numbered blocks, with their evidence's hash, whose hash the answering upstream's own
-  header must report before missing logs refuse the answer: the blocks the answer has no row in,
-  nor an unreadable row that may be in them, while their evidence holds a log the filter
-  selects, since such an answer names no block there. Any other verdict needs none, nor does one
-  where any block's rows contradict its evidence.
+  The verdict, or `:omitted` when the answer has no row in a numbered block whose receipts hold a
+  log the filter selects, nor an unreadable row that may be in it. Such an answer names no block
+  there, so it may be right about another block at that height, and the logs may be another
+  branch's: neither side is wrong for certain. A contradiction for any other reason stands, as
+  one does in any block the rows name, and so does one beside a row numbered at none of the
+  requested blocks, which no branch explains.
   """
-  @spec to_confirm(
+  @spec omission(
           verdict(),
           [selector()],
           %{optional(selector()) => evidence()},
           map(),
           term()
-        ) :: [{selector(), <<_::256>>}]
-  def to_confirm(verdict, selectors, evidence, filter, rows) when is_list(rows) do
-    if refused_height?(selectors, evidence, filter, rows),
-      do: [],
-      else: omitted(verdict, selectors, evidence, filter, rows)
+        ) :: verdict()
+  def omission({:contradicted, reason} = verdict, _selectors, _evidence, _filter, _rows)
+      when reason != :missing,
+      do: verdict
+
+  def omission(verdict, selectors, evidence, filter, rows) when is_list(rows) do
+    omitted? =
+      :lists.any(
+        fn selector ->
+          omitted?(selector, Map.get(evidence, selector), {filter, rows, evidence})
+        end,
+        selectors
+      )
+
+    refused? =
+      refused_height?(selectors, evidence, filter, rows) or
+        (match?({:contradicted, _reason}, verdict) and stray?(filter, rows))
+
+    if omitted? and not refused?,
+      do: {:unverified, :omitted},
+      else: verdict
   end
 
-  def to_confirm(_verdict, _selectors, _evidence, _filter, _rows), do: []
+  def omission(verdict, _selectors, _evidence, _filter, _rows), do: verdict
 
-  defp omitted(verdict, selectors, evidence, filter, rows) do
-    :lists.flatmap(
-      fn
-        {:number, number} = selector ->
-          case dispute(verdict, Map.get(evidence, selector), number, {filter, rows, evidence}) do
-            nil -> []
-            hash -> [{selector, hash}]
-          end
-
-        {:hash, _hash} ->
-          []
-      end,
-      selectors
-    )
+  # Whether a row names one block, at a height outside the filter's range.
+  defp stray?(filter, rows) do
+    span = LogProof.span(filter)
+    :lists.any(fn row -> not ambiguous?(row) and not asked?(span, row_number(row)) end, rows)
   end
 
-  defp dispute({:contradicted, :missing}, {:verified, %{hash: hash} = block}, number, answer) do
-    {filter, rows, evidence} = answer
+  defp asked?({:ok, {:range, from, to}}, {:ok, number}), do: number >= from and number <= to
+  defp asked?(_span, _number), do: true
 
-    if LogProof.selects?(block, filter) and not row_at?(rows, number) and
-         not unplaced?(rows, number, hash, evidence),
-       do: hash
-  end
+  defp omitted?({:number, number}, {:verified, %{hash: hash} = block}, {filter, rows, evidence}),
+    do:
+      LogProof.selects?(block, filter) and not row_at?(rows, number) and
+        not unplaced?(rows, number, hash, evidence)
 
-  defp dispute(_verdict, _evidence, _number, _answer), do: nil
+  defp omitted?(_selector, _evidence, _answer), do: false
 
   @doc """
   The numbered blocks where a row names another hash than the evidence's, each with the first
@@ -530,30 +536,14 @@ defmodule LassoCore.LogEvidence do
   end
 
   @doc """
-  The verdict once the answering upstream's own header was read for each block `to_confirm/5`
-  named: `:same` when the header names the evidence's hash, the hash it names when that is
-  another, `:absent` when the upstream has no such block, and `:none` without a header in time.
-  Another hash comes only beside a `:same`, since alone it is a dispute. Any block agreeing
-  refuses the answer, since that block's receipts hold the log it left out; otherwise it is
-  unverified and held while other upstreams are tried, as `:unconfirmed` when a header did not
-  come, and as `:unreached` when the upstream has not reached the blocks.
-  """
-  @spec confirmed(verdict(), [:same | :absent | :none | <<_::256>>]) :: verdict()
-  def confirmed(verdict, outcomes) do
-    cond do
-      :lists.member(:same, outcomes) -> verdict
-      :lists.member(:none, outcomes) -> {:unverified, :unconfirmed}
-      true -> {:unverified, :unreached}
-    end
-  end
-
-  @doc """
   What a request gets when the answer it held is all that is left: `:error`, a retryable error,
   when upstreams disagree about a block and none of the others settled it, otherwise
   `:serve_marked`, the held answer marked unverified. A check that could not finish is always
-  served, and `on_dispute` names what a dispute gets.
+  served, and `on_dispute` names what a dispute gets, except that an answer with no row in a
+  block whose evidence has logs for it is always an error.
   """
   @spec held(finding(), :error | :serve_marked) :: :error | :serve_marked
+  def held(%{verdict: {:unverified, :omitted}}, _on_dispute), do: :error
   def held(%{verdict: {:unverified, :sources_disagree}}, :error), do: :error
   def held(_finding, _on_dispute), do: :serve_marked
 

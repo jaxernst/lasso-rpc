@@ -29,8 +29,9 @@ defmodule Lasso.RPC.LogEvidence do
   which leaves that header missing and says nothing about its provider.
   Within that wait, rows in a block proven only by its bloom get its receipts from a further
   fetch. No header proves logs wrong; only receipts do. Rows naming another block than the
-  evidence's are judged by that block's receipts, read by hash, and an answer missing a log of a
-  numbered block is refused only once its own upstream's header names the evidence's block.
+  evidence's are judged by that block's receipts, read by hash. An answer with no row in a
+  numbered block whose receipts have logs for it may come from another block at that height, so
+  neither it nor those logs are served: the request ends in the dispute error.
   Only a contradiction rejects the answer, which then fails over like a typed head-policy
   rejection.
   """
@@ -181,7 +182,8 @@ defmodule Lasso.RPC.LogEvidence do
           plan = await(plan, until_us)
           verdict = LogEvidence.judge(plan.selectors, plan.results, plan.filter, rows)
           {verdict, plan} = prove_rows(verdict, plan, rows, until_us)
-          settle(verdict, %{plan | backed: false}, rows, walk.channel, until_us)
+          plan = %{plan | backed: false, silent: silent(plan, rows)}
+          settle(verdict, plan, rows, walk.channel, until_us)
 
         _unreadable ->
           {{:unverified, :unreadable_answer}, %{plan | backed: false}}
@@ -198,6 +200,12 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   defp verify(plan, _walk), do: {unverified(:unreadable_answer), plan}
+
+  # The numbered blocks the checked answer has no row in, each with its evidence's hash or `nil`.
+  defp silent(plan, rows) when is_list(rows),
+    do: LogEvidence.unnamed(plan.selectors, plan.results, rows)
+
+  defp silent(_plan, _rows), do: []
 
   defp unverified(reason), do: LogEvidence.finding({:unverified, reason}, [], %{}, %{}, nil)
 
@@ -534,6 +542,7 @@ defmodule Lasso.RPC.LogEvidence do
       disagreed: false,
       disputed: nil,
       backed: false,
+      silent: [],
       candidates: candidates,
       selectors: selectors,
       filter: filter,
@@ -1084,8 +1093,9 @@ defmodule Lasso.RPC.LogEvidence do
   # answer names there; a match on the answering operator's own evidence is cross-checked, and a
   # match on others' evidence needs the answering upstream to name each numbered block its rows
   # leave out. While a held answer's blocks are disputed and not disproven, an alternate settles
-  # nothing unless it names each of them, by its rows or, where it has none, by its own header,
-  # and is then judged against them; naming another block at any height, it settles nothing.
+  # nothing unless it names each of them, by its rows or, where the held answer has none either, by
+  # its own header, and is then judged against them; naming another block at any height, it settles
+  # nothing.
   defp settle(verdict, %{disputed: nil} = plan, rows, channel, until_us) do
     case disputes(verdict, plan, rows, channel, until_us) do
       {:disputed, blocks} -> dispute(blocks, plan, rows, {channel, until_us})
@@ -1093,21 +1103,24 @@ defmodule Lasso.RPC.LogEvidence do
     end
   end
 
-  defp settle(_verdict, %{disputed: disputed} = plan, rows, channel, until_us) do
+  defp settle(verdict, %{disputed: disputed} = plan, rows, channel, until_us) do
     if independent?(SiblingLast.operator(channel), [disputed.operator]) and
          names_held?(disputed, plan, rows, channel, until_us) do
       backed = %{plan | selectors: disputed.selectors}
 
-      verdict = LogEvidence.judge(backed.selectors, backed.results, backed.filter, rows)
+      judged = LogEvidence.judge(backed.selectors, backed.results, backed.filter, rows)
 
-      case omission(verdict, backed, rows, {channel, until_us}) do
+      case omission(judged, backed, rows) do
         {:contradicted, _reason} = refused -> {refused, plan}
+        {:unverified, :omitted} = omitted -> {omitted, plan}
         {:unverified, :different_block} -> {{:unverified, :sources_disagree}, plan}
-        {:disputed, _more} -> {{:unverified, :sources_disagree}, plan}
         _unrefuted -> {{:unverified, :sources_disagree}, %{backed | backed: true}}
       end
     else
-      {{:unverified, :sources_disagree}, plan}
+      case omission(verdict, plan, rows) do
+        {:contradicted, _reason} = refused -> {refused, plan}
+        _unrefuted -> {{:unverified, :sources_disagree}, plan}
+      end
     end
   end
 
@@ -1120,7 +1133,7 @@ defmodule Lasso.RPC.LogEvidence do
         route = if names_blocks?(plan, channel), do: channel
 
         Enum.all?(blocks, fn {n, hash} ->
-          own_header(plan, {:number, n}, route, until_us) == hash
+          n in disputed.silent and compare(plan, {{:number, n}, hash}, route, until_us) == :same
         end)
     end
   end
@@ -1134,50 +1147,13 @@ defmodule Lasso.RPC.LogEvidence do
     end
   end
 
-  defp disputes({:contradicted, :missing} = verdict, plan, rows, channel, until_us) do
-    case LogEvidence.to_confirm(verdict, plan.selectors, plan.results, plan.filter, rows) do
-      [] -> {:settled, verdict}
-      blocks -> confirm(verdict, blocks, plan, channel, until_us)
-    end
-  end
-
   defp disputes(:matched, plan, _rows, channel, until_us), do: vouched(plan, channel, until_us)
-  defp disputes(verdict, _plan, _rows, _channel, _until_us), do: {:settled, verdict}
 
-  # An answer with no row in a numbered block names its block only through its own upstream's
-  # header, read now: naming the evidence's block, that block's receipts refuse the answer, and
-  # naming another, that block's receipts judge it. One block confirmed is enough to refuse the
-  # answer, whatever its header names at the other. Without a header in time, or from a route the
-  # profile keeps from headers, the answer is unverified.
-  defp confirm(verdict, blocks, plan, channel, until_us) do
-    route = if names_blocks?(plan, channel), do: channel
+  defp disputes(verdict, plan, rows, _channel, _until_us),
+    do: {:settled, omission(verdict, plan, rows)}
 
-    read =
-      for {selector, hash} <- blocks,
-          do: {selector, hash, own_header(plan, selector, route, until_us)}
-
-    others = for {s, hash, named} <- read, is_binary(named), named != hash, do: {s, named}
-
-    if others == [] or Enum.any?(read, fn {_s, hash, named} -> named == hash end) do
-      outcomes = for {_s, hash, named} <- read, do: if(named == hash, do: :same, else: named)
-      {:settled, LogEvidence.confirmed(verdict, outcomes)}
-    else
-      {:disputed, for({s, named} <- others, do: {s, named, Map.get(plan.sources, s)})}
-    end
-  end
-
-  defp own_header(plan, selector, %Channel{} = route, until_us) do
-    if until_us > now_us() do
-      case header_at(route, plan, selector, until_us) do
-        {:error, :evidence_unavailable} -> :absent
-        read -> read_hash(read, selector) || :none
-      end
-    else
-      :none
-    end
-  end
-
-  defp own_header(_plan, _selector, nil, _until_us), do: :none
+  defp omission(verdict, plan, rows),
+    do: LogEvidence.omission(verdict, plan.selectors, plan.results, plan.filter, rows)
 
   # The answer is judged with each disputed block's evidence read by hash within the same wait,
   # the other side's routes last. Only those receipts can refuse it. Matched or unproven, since a
@@ -1208,44 +1184,29 @@ defmodule Lasso.RPC.LogEvidence do
 
     held = %{proving | selectors: plan.selectors}
 
-    case omission(verdict, proving, rows, {channel, until_us}) do
+    disputed = held_disputed(held, blocks, proving, {channel, rows})
+
+    case omission(verdict, proving, rows) do
       {:contradicted, _reason} = refused ->
         {refused, held}
 
-      {:unverified, :different_block} ->
-        {{:unverified, :sources_disagree}, held_disputed(held, blocks, proving, channel)}
+      {:unverified, :omitted} = omitted ->
+        {omitted, held}
 
-      {:disputed, more} ->
-        named = Map.new(more, fn {s, hash, _instance} -> {s, {:hash, hash}} end)
-        proving = %{proving | selectors: Enum.map(proving.selectors, &Map.get(named, &1, &1))}
-        {{:unverified, :sources_disagree}, held_disputed(held, blocks ++ more, proving, channel)}
+      {:unverified, :different_block} ->
+        {{:unverified, :sources_disagree}, disputed}
 
       _unrefuted ->
-        backing(blocks, others, proving, held, {channel, until_us})
+        if backed?(blocks, others, held, {channel, until_us}),
+          do: {{:unverified, :sources_disagree}, %{proving | backed: true, disagreed: true}},
+          else: {{:unverified, :sources_disagree}, disputed}
     end
   end
-
-  # A log missing where the answer has no row refuses it only once its own upstream's header
-  # names the block, as outside a dispute; naming another, that block is disputed too.
-  defp omission({:contradicted, :missing} = verdict, plan, rows, {channel, until_us}) do
-    case LogEvidence.to_confirm(verdict, plan.selectors, plan.results, plan.filter, rows) do
-      [] ->
-        verdict
-
-      blocks ->
-        case confirm(verdict, blocks, plan, channel, until_us) do
-          {:settled, settled} -> settled
-          disputed -> disputed
-        end
-    end
-  end
-
-  defp omission(verdict, _plan, _rows, _context), do: verdict
 
   # One header from a known operator that is neither the answering one's nor the other side's
   # backs a block when it names the answer's hash there. A route whose reads failed lately is
   # not asked. The reads start at once.
-  defp backing(blocks, others, proving, held, {channel, until_us}) do
+  defp backed?(blocks, others, held, {channel, until_us}) do
     reads =
       for {{:number, _} = selector, hash, _instance} <- blocks do
         route = other_route(held, {selector, hash}, channel, until_us, others)
@@ -1260,16 +1221,15 @@ defmodule Lasso.RPC.LogEvidence do
     # The first block not backed decides, so a read of the other is no longer waited for.
     for {{_pid, ref}, _selector, _hash} <- reads, do: Process.demonitor(ref, [:flush])
 
-    plan =
-      if backed?,
-        do: %{proving | backed: true, disagreed: true},
-        else: held_disputed(held, blocks, proving, channel)
-
-    {{:unverified, :sources_disagree}, plan}
+    backed?
   end
 
-  defp held_disputed(held, blocks, proving, channel) do
+  defp held_disputed(held, blocks, proving, {channel, rows}) do
+    silent =
+      for {{:number, n}, _hash} <- LogEvidence.unnamed(held.selectors, held.results, rows), do: n
+
     disputed = %{
+      silent: silent,
       blocks: for({{:number, n}, hash, _instance} <- blocks, do: {n, hash}),
       selectors: proving.selectors,
       operator: SiblingLast.operator(channel)

@@ -1044,24 +1044,30 @@ evidence fetch does. Rows in a block name its hash, so a block with a returned r
 read. Only receipts refuse rows. Rows at a numbered height that name another hash than
 the evidence's are judged by that block's receipts, read by hash within the same wait; the
 header hash commits the receipts root, so any route may serve them, and the instance whose header
-named the evidence's block is asked last. An answer with no row in a numbered block names that
-block only through its own upstream's header, read within the remaining wait: naming the
-evidence's hash, that block's receipts refuse an answer missing one of its logs; naming another
-hash, that block is read by hash and judges the answer. A null block from the answering
-upstream's own route says it has not reached the block (`unreached`); a late, failed or
-unreadable header, or a route that cannot serve headers, leaves it `unconfirmed`. What refuses,
-backs or holds an answer once upstreams name different blocks is described in
+named the evidence's block is asked last. An answer with no row in a numbered block whose
+receipts hold a log the filter selects is `omitted`. It names no block there, and a header read
+separately, even from its own upstream, does not say which block it came from: near the tip the
+answer can be right and the logs an abandoned block's. So neither is served and no other
+candidate is tried when it is the request's first answer: the request ends in the dispute error, whatever `on_dispute/0` says and
+whatever the rows at a range's other height show, unless rows contradict the receipts of the
+block they name. As an alternate it is only refused. This gives up replacing an answer that left out a whole block's logs. A block
+the caller named by hash has no such doubt, so a log missing there refuses the answer. What
+refuses, backs or holds an answer once upstreams name different blocks is described in
 [When providers disagree](LOG_VERIFICATION.md#when-providers-disagree); a backed answer is served
 unverified (`sources_disagree`), and an unbacked one is held as `sources_disagree`.
 A contradiction (an omitted, altered, extra or
 reordered row) releases the answer and fails over like a typed head-policy rejection, within the
 request's pins, deadline and send budget, and exhaustion answers
-`-32000 Upstream logs contradict block evidence`, also when every upstream's own header names a
-block whose logs each one left out. An
-`unreached`, `unconfirmed`, `sources_disagree` or `transaction_hash_mismatch` answer is held, unreleased, and the request's other
+`-32000 Upstream logs contradict block evidence`. A `sources_disagree` or
+`transaction_hash_mismatch` answer is held, unreleased, and the request's other
 candidates are tried within its pins, deadline and send budget. So is a `malformed_answer`: its
-blocks are proven, but a row the proof cannot read cannot be shown to match them. While an
-answer is held, a history refusal spends one of those sends, so a caller who already has an
+blocks are proven, but a row the proof cannot read cannot be shown to match them. A held answer
+with no row in a numbered block whose evidence has not come tries no alternate, since that
+evidence could come later and show logs there. When it has none at a height where an alternate has
+rows, and the alternate's blocks stay in dispute at either height, the request ends in the dispute
+error, even if a header backs those rows: an abandoned block's logs would otherwise replace a
+right silence there.
+While an answer is held, a history refusal spends one of those sends, so a caller who already has an
 answer does not wait on every provider that pruned the block. An answer with
 rows past the last receipt (`beyond_receipts`) is held too, since one provider can add such a
 row. It gives way only to an alternate that matches the same blocks' evidence, whoever supplied
@@ -1076,23 +1082,20 @@ an answer rather than a walk over every candidate. Any other alternate is releas
 goes on. For an answer held for another reason, the first alternate that
 matches the evidence is served, as is one that holds every log the evidence has
 (`beyond_receipts`, `bloom_only`) or that no check judged (`disabled`); any other is released
-and the walk goes on. A checked alternate replaces an `unconfirmed` or `transaction_hash_mismatch`
+and the walk goes on. A checked alternate replaces a `transaction_hash_mismatch`
 hold only when its evidence is `independent`, so a provider, or another endpoint of its operator,
-whose answer matches a block it invented itself never does, even when the held answer's own header
-was only late. Such a replacement, and any alternate served after a header in the request named
-another block, is served unverified (`sources_disagree`): the held answer's upstream was never
+whose answer matches a block it invented itself never does. Such a replacement, and any
+alternate served after a header in the request named another block, is served unverified (`sources_disagree`): the held answer's upstream was never
 shown to hold the same block, and a block that hashes correctly is not shown to be on the chain.
-An `unreached` hold, from a provider that is behind, gives way to the first alternate that
-matches, its own evidence included. An own-evidence replacement for an `unreached` hold is served
-unverified (`own_evidence`); an independently supported one can verify. The runner retains the provisional answer and its evidence, and the Engine
+The runner retains the provisional answer and its evidence, and the Engine
 drives the alternate client sends through the existing retry path. If no eligible alternate
-replaces the held answer, the runner serves it unverified to a live caller, so a provider that is
-behind and answers `[]` is replaced when an honest one is available. A held `sources_disagree`
-answer is the exception: upstreams name different blocks at one height and none of the others
+replaces the held answer, the runner serves it unverified to a live caller. A held
+`sources_disagree` answer is the exception: upstreams name different blocks at one height and none of the others
 settled it, so the caller gets the retryable `-32000 Upstreams disagree about this block, retry`
 instead, its Outcome carries `log_dispute: true`, and `[:lasso, :rpc, :log_evidence, :dispute]`
 counts it. Before that, the other candidates are tried, and only one that backs the disputed
-blocks settles it. `LassoCore.LogEvidence.on_dispute/0` holds the choice of the error;
+blocks settles it, by its rows or, where the held answer has no rows either, by its own header.
+`LassoCore.LogEvidence.on_dispute/0` holds the choice of the error;
 `:serve_marked` serves the answer unverified as for any other hold. Missing evidence alone leaves
 an answer unverified. Once the providers have named conflicting blocks, an unfinished check can
 leave that dispute unresolved. With the default policy, the caller then receives the retryable
