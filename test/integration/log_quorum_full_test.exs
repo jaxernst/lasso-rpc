@@ -437,17 +437,15 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert_released(context)
     end
 
-    # The first evidence at the height is the peer's block, from an instance of unknown operator,
-    # so only a read of the lane's own block by hash shows the row it left out.
+    # The first instance asked at the height names the lane's block but lacks its receipts, so the
+    # first evidence is the peer's block, and only a read of the lane's own block by hash shows the
+    # row the lane left out.
     test "never serve a lane its own block's receipts contradict, though a third instance names it",
          %{chain: chain, canonical: canonical, side: side} = context do
-      unknown = Map.put(fixture(blocks([side])), :ws_url, "ws://127.0.0.1:1/")
-
       add_upstreams(chain, [
         {"a", tl(rows_of(canonical)), fixture(canonical)},
-        {"b", rows_of(side), fixture(side)},
-        {"c", rows_of(side), unknown},
-        {"d", rows_of(canonical), fixture(canonical)}
+        {"b", rows_of(side), Map.put(fixture(canonical), :by_number, blocks([side]))},
+        {"c", rows_of(canonical), Map.put(fixture(canonical), :by_hash, :absent)}
       ])
 
       assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}} =
@@ -458,8 +456,13 @@ defmodule Lasso.Integration.LogQuorumFullTest do
 
     test "never serve a lane its own block's receipts contradict, though the peer's header names it",
          %{chain: chain, canonical: canonical, side: side} = context do
-      unknown = Map.put(fixture(blocks([side])), :ws_url, "ws://127.0.0.1:1/")
-      peer = Map.put(fixture(side), :by_number, blocks([canonical]))
+      peer = Map.merge(fixture(side), %{by_number: blocks([canonical]), by_hash: :absent})
+
+      unknown =
+        Map.merge(fixture(canonical), %{
+          by_number: blocks([side]),
+          ws_url: "ws://127.0.0.1:1/"
+        })
 
       add_upstreams(chain, [
         {"a", tl(rows_of(canonical)), fixture(canonical)},
@@ -471,6 +474,30 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert result == rows_of(side)
 
       assert %{"status" => "other_disproven"} = meta["log_check"]["comparison"]
+
+      assert_released(context, :any)
+    end
+
+    # The peer's row at the top names an empty block under a false timestamp. The lane has no rows
+    # there, though its own header and the third instance's name a block that holds some.
+    test "never serve a lane without the rows of the block its own header names",
+         %{chain: chain, canonical: canonical} = context do
+      below = at(canonical, block_number() - 1)
+      below_side = moved(below, %{"extraData" => "0x01"})
+      empty = emptied(canonical)
+      name = %{"blockHash" => empty["header"]["hash"], "blockTimestamp" => "0x1"}
+      false_row = canonical |> rows_of() |> hd() |> Map.merge(name)
+
+      add_upstreams(chain, [
+        {"a", rows_of(below), fixture(blocks([below, canonical]))},
+        {"b", rows_of(below_side) ++ [false_row], fixture(blocks([below_side, empty]))},
+        {"c", rows_of(below) ++ rows_of(canonical), fixture(blocks([below, canonical]))}
+      ])
+
+      assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}, dispute: dispute} =
+               meta(chain, block_filter())
+
+      assert dispute == :both_disproven
 
       assert_released(context, :any)
     end

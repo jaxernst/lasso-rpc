@@ -748,7 +748,8 @@ defmodule Lasso.RPC.LogEvidence do
   # evidence, beside those the third headers read for `confirm_sides/6` refuted. Where the peer's
   # own header names the lane's block, another operator backs the lane, and that instance's header
   # refutes nothing there. A header backs rows only by the block they name, so a block the other
-  # side's own header names is fetched too, and rows its receipts contradict disprove their side.
+  # side's own header names is fetched too. A side fails against the block its rows name, or its
+  # own header where it has none, once that block's receipts contradict it.
   defp corroborate(plan, {sides, rows}, bound, {confirmed, reads, own_heads}, numbers, until_us) do
     fork? =
       reads.forked.lane != [] or reads.forked.peer != [] or
@@ -800,7 +801,7 @@ defmodule Lasso.RPC.LogEvidence do
         {side, Enum.uniq(reads.refuted[side] ++ refuted)}
       end)
 
-    {disprove(confirmed, verdicts, rows, numbers), bound, third, refuted, named}
+    {disprove(confirmed, verdicts, rows, own_heads, numbers), bound, third, refuted, named}
   end
 
   # The blocks a side's rows name that only the other side's own header names too.
@@ -813,11 +814,13 @@ defmodule Lasso.RPC.LogEvidence do
         do: {n, hash}
   end
 
-  defp disprove(confirmed, verdicts, rows, numbers) do
+  defp disprove(confirmed, verdicts, rows, own_heads, numbers) do
     Map.new(confirmed, fn {side, by} ->
       {side,
        for {n, verdict} <- Enum.zip(numbers, by) do
-         if verdicts[{side, n, named_in(rows[side], n)}] == :contradicted,
+         hash = named_in(rows[side], n) || own_heads[{side, n}]
+
+         if verdicts[{side, n, hash}] in [:contradicted, :confirm],
            do: :contradicted,
            else: verdict
        end}
