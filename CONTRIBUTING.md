@@ -48,7 +48,7 @@ mix test
 # Run specific test file
 mix test test/lasso/core/request/request_pipeline_test.exs
 
-# Run with coverage of lib/ (the report leaves out the pure core in lasso_core/)
+# Run with coverage of the root application (the report leaves out lasso_core/)
 mix test --cover
 
 # Run local mock-provider integration tests

@@ -104,13 +104,14 @@ defmodule RequestCost.CertifyTest do
     end
 
     # A baseline from before the core had its own project keeps the core's modules in :lasso.
-    for app <- @apps, ebin = Path.join([path, "#{app}", "ebin"]), File.dir?(ebin) do
-      {:ok, [spec]} = :file.consult(String.to_charlist(Path.join(ebin, "#{app}.app")))
-      {:application, ^app, properties} = spec
+    dependencies = Keyword.fetch!(app_properties!(path, :lasso), :applications)
+
+    for app <- @apps, app == :lasso or app in dependencies do
+      properties = app_properties!(path, app)
       current = Keyword.fetch!(properties, :modules) |> Enum.reject(&support_module?/1)
 
       for module <- current do
-        beam = Path.join(ebin, Atom.to_string(module))
+        beam = Path.join([path, "#{app}", "ebin", Atom.to_string(module)])
         {:module, ^module} = :code.load_abs(String.to_charlist(beam))
       end
 
@@ -120,6 +121,12 @@ defmodule RequestCost.CertifyTest do
 
     Application.put_all_env(lasso: env)
     {:ok, _} = Application.ensure_all_started(:lasso)
+  end
+
+  defp app_properties!(path, app) do
+    file = Path.join([path, "#{app}", "ebin", "#{app}.app"])
+    {:ok, [{:application, ^app, properties}]} = :file.consult(String.to_charlist(file))
+    properties
   end
 
   defp support_module?(module),
