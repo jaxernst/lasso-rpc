@@ -1218,16 +1218,12 @@ defmodule Lasso.Integration.LogEvidenceTest do
       no_logs = %{capabilities: %{unsupported_methods: ["eth_getLogs"]}}
       right = {:blocks, pair_blocks()}
 
-      honest =
+      others =
         if unquote(alternative?),
-          do: {"b", honest_pair(), right},
-          else: {"b", [], right, no_logs}
+          do: [{"b", honest_pair(), right}, {"c", [], right, no_logs}],
+          else: [{"b", [], right, no_logs}, {"c", [], {:blocks, forks}, no_logs}]
 
-      add_upstreams(
-        chain,
-        [{"a", tl(rows), {:blocks, forks}}, honest, {"c", [], {:blocks, forks}, no_logs}],
-        pair_head()
-      )
+      add_upstreams(chain, [{"a", tl(rows), {:blocks, forks}} | others], pair_head())
 
       response = get_logs(chain, pair_filter(), meta_path(chain), false)
 
