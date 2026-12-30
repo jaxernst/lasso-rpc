@@ -86,6 +86,32 @@ defmodule LassoCore.LogEvidenceBlocksTest do
         assert verdict(ctx, forked) == :confirm
       end
 
+      test "a blockTimestamp in another case is held to the header's, beside any other", ctx do
+        right = hex(ctx.block.timestamp)
+        wrong = hex(ctx.block.timestamp + 1)
+        bare = Enum.map(ctx.logs, &Map.delete(&1, "blockTimestamp"))
+        stamped = fn stamps -> Enum.map(bare, &Map.merge(&1, stamps)) end
+
+        for name <- ["BlockTimestamp", "blocktimestamp", "bloc\u212Atimestamp"] do
+          assert verdict(ctx, stamped.(%{name => right})) == :matched
+          assert verdict(ctx, stamped.(%{name => nil})) == :matched
+          assert verdict(ctx, stamped.(%{name => wrong})) == :contradicted
+          assert verdict(ctx, stamped.(%{name => "0xzz"})) == :unproven
+
+          for {exact, other, expected} <- [
+                {right, right, :matched},
+                {right, wrong, :contradicted},
+                {wrong, right, :contradicted},
+                {wrong, "0xzz", :contradicted},
+                {"0xzz", wrong, :contradicted},
+                {right, "0xzz", :unproven}
+              ] do
+            rows = stamped.(%{"blockTimestamp" => exact, name => other})
+            assert verdict(ctx, rows) == expected
+          end
+        end
+      end
+
       test "a header dates each row that names its block, whatever the rows beside it", ctx do
         [first | _rest] = ctx.logs
         stamped = fn value -> Map.put(first, "blockTimestamp", value) end

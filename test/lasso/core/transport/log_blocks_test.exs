@@ -193,6 +193,8 @@ defmodule Lasso.Core.Transport.LogBlocksTest do
       {"null topics", &__MODULE__.null_topics/1},
       {"nested topics", &__MODULE__.nested_topics/1},
       {"a recased blockHash", &__MODULE__.recase_hash/1},
+      {"a recased blockTimestamp", &__MODULE__.recase_timestamp/1},
+      {"a recased blockTimestamp beside the exact one", &__MODULE__.second_timestamp/1},
       {"a block hash that is not 32 bytes", &__MODULE__.short_hash/1},
       {"upper-case hex that is not valid hex", &__MODULE__.odd_upper/1},
       {"five topics", &__MODULE__.five_topics/1},
@@ -321,6 +323,8 @@ defmodule Lasso.Core.Transport.LogBlocksTest do
   def null_topics(row), do: put(row, "topics", nil)
   def nested_topics(row), do: put(row, "topics", [get(row, "topics")])
   def recase_hash(row), do: rename(row, "blockHash", "BlockHash")
+  def recase_timestamp(row), do: rename(row, "blockTimestamp", "BlockTimestamp")
+  def second_timestamp(row), do: row ++ [{"BlockTimestamp", get(row, "blockTimestamp")}]
   def short_hash(row), do: put(row, "blockHash", "0x" <> String.duplicate("ab", 31))
 
   def json_number(row),

@@ -3738,7 +3738,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
       slow = {:slow_at, other_block()["header"]["hash"], 1_000, blocks}
       add_upstreams(chain, [{"a", [], blocks}, {"b", [], blocks}, {"c", [], slow}])
 
-      assert {%{peer: [:contradicted]}, _ms} = prove(chain, [{number(), {:only, :lane}}])
+      assert {%{peer: [:omitted]}, _ms} = prove(chain, [{number(), {:only, :lane}}])
       assert calls()[{"b", "eth_getBlockByNumber"}] == 1
 
       handler = "late-header-#{chain}"
@@ -3756,11 +3756,11 @@ defmodule Lasso.Integration.LogEvidenceTest do
       on_exit(fn -> :telemetry.detach(handler) end)
 
       # The first block's evidence is cached; the second's is still out at the deadline. Own
-      # headers are read at the start, beside the evidence, so the cached block still convicts.
+      # headers are read at the start, beside the evidence, so the cached block still counts.
       both = [{other_number(), {:only, :lane}}, {number(), {:only, :lane}}]
       lane = other_block()["logs"] ++ all_logs()
 
-      assert {%{peer: [:unproven, :contradicted]}, ms} = prove(chain, both, 150, lane)
+      assert {%{peer: [:unproven, :omitted]}, ms} = prove(chain, both, 150, lane)
       # Each wait rounds down to whole milliseconds, so it can end just before the deadline.
       assert ms >= 140
       flush_reads()
@@ -3787,7 +3787,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
           {quote(do: block()), 3_000},
           {quote(do: {:slow, 1_000, block()}), 400}
         ] do
-      test "a third upstream's header that is #{if wait_ms == 400, do: "late", else: "the same"} lets the own header convict",
+      test "a third upstream's header that is #{if wait_ms == 400, do: "late", else: "the same"} lets the own header show an omission",
            %{chain: chain} do
         add_upstreams(chain, [
           {"a", [], block()},
@@ -3796,7 +3796,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
           {"d", [], unquote(third)}
         ])
 
-        assert {%{lane: [:matched], peer: [:contradicted]}, ms} =
+        assert {%{lane: [:matched], peer: [:omitted]}, ms} =
                  prove(chain, [{number(), {:only, :lane}}], unquote(wait_ms))
 
         assert ms < unquote(wait_ms) + 500
@@ -3849,10 +3849,10 @@ defmodule Lasso.Integration.LogEvidenceTest do
       assert calls()[{"a", "eth_getBlockByNumber"}] == 1
     end
 
-    test "a side whose own header names the block it left out is contradicted", %{chain: chain} do
+    test "a side whose own header names the block it left out omitted it", %{chain: chain} do
       add_upstreams(chain, [{"a", [], block()}, {"b", [], block()}, {"c", [], block()}])
 
-      assert {%{lane: [:matched], peer: [:contradicted], facts: %{own_source: own}}, _ms} =
+      assert {%{lane: [:matched], peer: [:omitted], facts: %{own_source: own}}, _ms} =
                prove(chain, [{number(), {:only, :lane}}])
 
       assert own == %{lane: [], peer: []}
@@ -3867,7 +3867,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
       both = [{other_number(), {:only, :lane}}, {number(), {:only, :lane}}]
       lane = other_block()["logs"] ++ all_logs()
 
-      assert {%{lane: [:matched, :matched], peer: [:contradicted, :contradicted]}, ms} =
+      assert {%{lane: [:matched, :matched], peer: [:omitted, :omitted]}, ms} =
                prove(chain, both, 3_000, lane)
 
       assert ms < 700

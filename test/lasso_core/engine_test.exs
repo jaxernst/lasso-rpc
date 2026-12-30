@@ -260,7 +260,7 @@ defmodule LassoCore.EngineTest do
   end
 
   defp proof do
-    verdicts = [:matched, :matched, :contradicted, :unproven]
+    verdicts = [:matched, :matched, :contradicted, :omitted, :unproven]
 
     %{
       delay: pick([5_000, 100_000, 400_000]),
@@ -352,7 +352,8 @@ defmodule LassoCore.EngineTest do
 
       assert match?({:attempt, _}, outcome.reply) or
                (outcome.reply == {:local, :log_disputed} and disputed and
-                  (settings.on_dispute == :error or verdict == {:disputed, :both_disproven})),
+                  (settings.on_dispute == :error or verdict == {:disputed, :both_disproven} or
+                     one_sided?(answers(roles, reports)))),
              context
     end
 
@@ -362,13 +363,7 @@ defmodule LassoCore.EngineTest do
   end
 
   defp check_quorum_evidence(settings, roles, reports, %{log_quorum: verdict} = outcome, context) do
-    answers =
-      for {id, result} <- reports, is_tuple(result), elem(result, 0) == :ok do
-        facts = if tuple_size(result) == 3, do: elem(result, 2), else: %{}
-        {if(roles[id] == :quorum, do: :peer, else: :lane), facts}
-      end
-      |> Map.new()
-
+    answers = answers(roles, reports)
     operators = Enum.map(Map.values(answers), &Map.get(&1, :operator))
 
     # Agreement needs two known, distinct operators.
@@ -382,7 +377,10 @@ defmodule LassoCore.EngineTest do
     proofs = for {_, {:log_proof, %{lane: lane, peer: peer}}} <- reports, do: {lane, peer}
 
     with {:attempt, id} <- outcome.reply, [{lane, peer}] <- proofs do
-      refute :contradicted in if(roles[id] == :quorum, do: peer, else: lane), context
+      peer? = roles[id] == :quorum
+      refute :contradicted in if(peer?, do: peer, else: lane), context
+      # The peer is served only over a lane receipts disprove: leaving rows out is no proof.
+      if peer?, do: assert(:contradicted in lane, context)
     end
 
     # Unread blocks alone end in a dispute error only when a proof contradicts an answer.
@@ -395,6 +393,23 @@ defmodule LassoCore.EngineTest do
       refute outcome.reply == {:local, :log_disputed}, context
     end
   end
+
+  defp answers(roles, reports) do
+    for {id, result} <- reports, is_tuple(result), elem(result, 0) == :ok, into: %{} do
+      facts = if tuple_size(result) == 3, do: elem(result, 2), else: %{}
+      {if(roles[id] == :quorum, do: :peer, else: :lane), facts}
+    end
+  end
+
+  # Whether one answer has rows in a block where the other has none.
+  defp one_sided?(%{lane: %{log_check: {_, lane}}, peer: %{log_check: {_, peer}}}) do
+    case LassoCore.LogCompare.compare(lane, peer, {100, 199}) do
+      {:differ, differences, _} -> Enum.any?(differences, &match?({_, {:only, _}}, &1))
+      _other -> false
+    end
+  end
+
+  defp one_sided?(_answers), do: false
 
   defp check_laws(run, policy, context) do
     {before, rest} =

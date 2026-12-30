@@ -112,13 +112,6 @@ defmodule Lasso.Test.LogUpstreams do
       end
     end
 
-    # Answers, then tells the test the answer is on its way.
-    defp logs(conn, request, {:announced, observer, name, logs}) do
-      conn = logs(conn, request, logs)
-      send(observer, {:answered, name})
-      conn
-    end
-
     # Sends the head of the reply, then never the rest.
     defp logs(conn, request, {:cut, logs}) do
       body = Jason.encode!(%{jsonrpc: "2.0", id: request["id"], result: logs})
