@@ -132,7 +132,10 @@ defmodule LassoCore.LogEvidenceBlocksTest do
         assert verdict(ctx, [altered | rest] ++ [beyond]) == :contradicted
         assert verdict(ctx, [altered | rest] ++ [unnamed]) == :contradicted
         assert verdict(ctx, rest ++ [unnamed]) == :contradicted
-        assert verdict(ctx, Enum.map(ctx.logs, &Map.put(&1, "removed", nil))) == :matched
+
+        for field <- ["removed", "blockTimestamp"] do
+          assert verdict(ctx, Enum.map(ctx.logs, &Map.put(&1, field, nil))) == :matched
+        end
 
         forked = Map.merge(first, %{"blockHash" => @fork, "topics" => nil})
         assert verdict(ctx, [forked]) == :unproven
@@ -199,7 +202,7 @@ defmodule LassoCore.LogEvidenceBlocksTest do
           rows = LogBlocks.rows(raw, [ctx.block.number, ctx.block.number + 1])
 
           assert proven(ctx, rows[ctx.block.number]) == :contradicted
-          assert rows[ctx.block.number + 1] == [elsewhere]
+          assert [%{"blockHash" => @fork}] = rows[ctx.block.number + 1]
         end
       end
 

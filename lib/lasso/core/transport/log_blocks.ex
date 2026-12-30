@@ -110,7 +110,7 @@ defmodule Lasso.Core.Transport.LogBlocks do
           %{optional(non_neg_integer()) => [map()]} | :unreadable
   def rows(raw, numbers) do
     named = :maps.from_list(:lists.map(&{&1, true}, numbers))
-    decoders = %{array_push: &named_row(&1, &2, named), object_finish: &object/2}
+    decoders = %{null: nil, array_push: &named_row(&1, &2, named), object_finish: &object/2}
 
     case :json.decode(IO.iodata_to_binary(raw), :ok, decoders) do
       {%{"result" => result}, :ok, _rest} when is_list(result) -> by_block(result)
