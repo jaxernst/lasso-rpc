@@ -563,6 +563,23 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert_released(context, :any)
     end
 
+    # No block is found by hash, so only the lane's own header, read by number, dates its rows.
+    test "never serve a lane its own header dates otherwise",
+         %{chain: chain, canonical: canonical, side: side} = context do
+      misdated = Enum.map(rows_of(canonical), &Map.put(&1, "blockTimestamp", "0x1"))
+
+      add_upstreams(chain, [
+        {"a", misdated, Map.put(fixture(canonical), :by_hash, :absent)},
+        {"b", rows_of(side), Map.put(fixture(side), :by_hash, :absent)}
+      ])
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain, block_filter())
+      assert result == rows_of(side)
+      assert %{"status" => "other_disproven"} = meta["log_check"]["comparison"]
+
+      assert_released(context, :any)
+    end
+
     test "never serve a peer's rows of another block over a lane whose rows name two",
          %{chain: chain, canonical: canonical, side: side} = context do
       mixed = [canonical |> rows_of() |> hd(), side |> rows_of() |> List.last()]

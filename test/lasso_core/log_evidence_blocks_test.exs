@@ -86,19 +86,20 @@ defmodule LassoCore.LogEvidenceBlocksTest do
         assert verdict(ctx, forked) == :confirm
       end
 
-      test "a header without its receipts judges only timestamps of rows naming its block", ctx do
-        header = {:header, ctx.block}
-        stamped = fn value -> Enum.map(ctx.logs, &Map.put(&1, "blockTimestamp", value)) end
+      test "a header dates each row that names its block, whatever the rows beside it", ctx do
+        [first | _rest] = ctx.logs
+        stamped = fn value -> Map.put(first, "blockTimestamp", value) end
         wrong = stamped.(hex(ctx.block.timestamp + 1))
+        misdated? = &LogEvidence.misdated?(&1, ctx.block.hash, ctx.block.timestamp)
 
-        assert verdict(ctx, wrong, header) == :contradicted
-        assert verdict(ctx, stamped.(hex(ctx.block.timestamp)), header) == :unproven
-        assert verdict(ctx, stamped.("0xzz"), header) == :unproven
-
-        assert verdict(ctx, Enum.map(wrong, &Map.put(&1, "blockHash", @fork)), header) ==
-                 :unproven
-
-        assert verdict(ctx, [], header) == :unproven
+        assert misdated?.([wrong])
+        assert misdated?.([wrong, stamped.("0xzz")])
+        assert misdated?.([stamped.("0xzz"), wrong])
+        assert misdated?.([wrong, Map.put(first, "blockHash", "0x")])
+        refute misdated?.([stamped.(hex(ctx.block.timestamp)), stamped.("0xzz")])
+        refute misdated?.([Map.put(wrong, "blockHash", @fork)])
+        refute misdated?.([first])
+        assert verdict(ctx, [wrong, stamped.("0xzz")]) == :contradicted
       end
 
       test "rows naming two blocks at one height contradict, whatever the evidence", ctx do

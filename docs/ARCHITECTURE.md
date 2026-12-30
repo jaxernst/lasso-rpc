@@ -870,7 +870,7 @@ heights at once; the first two steps run together, and each later step waits for
 
 Two findings need no receipts: rows naming two blocks at one height disprove their own answer,
 since no chain holds both, and a checked header disproves a false `blockTimestamp` on rows that
-name its block when that block's receipts can't be read.
+name its block, whichever read brought it and whether or not the receipts came.
 
 Each answer keeps the tracked head snapshot of the instance that answered, recorded with its
 observation time when the attempt was sent, across failover and missing-block recovery. The proof
@@ -980,7 +980,8 @@ fetches, and each header read made for one answer, to name, cross-check or back 
 as one until it ends. With none free the read is not made: the header is missing, as if it had
 not come in time, but its provider is not marked as failed. Verified headers and blocks are cached by hash, shared by the chain's profiles, and
 evicted oldest first past 64 MB for the node. A header is kept only when nothing is cached
-under its hash, so polls of one block neither rewrite nor recount it. An entry is found only by hash, since a header
+under its hash, so polls of one block neither rewrite nor recount it. A header read only to name a block leaves just its
+timestamp there, so it is never evidence itself. An entry is found only by hash, since a header
 proves only its own hash: a numbered block always reads its header from a route, and a verified
 block already held under that hash is then used and credited to the route that named it. A read
 by hash is credited to the instance whose bytes the cache holds, since the caller, not an
