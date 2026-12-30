@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **When providers refuse for different reasons,** a refusal of the range or the result's size is the error the client gets, and the widest stated limit wins.
   - **It can serve a wrong answer where the first one was right,** right after a reorg at the newest block. That answer is marked `other_disproven` or `not_compared`, never `compared`. Reading further behind the newest block than the chain's reorgs reach avoids it.
   - **Cost.** Every compared request sends a second `eth_getLogs`. The client waits up to 500 ms for the second answer, then up to 500 ms more to prove a difference. When providers answer slowly, some honest disagreements end in the retryable error.
-  - `:lasso, :log_quorum` set to `:observe` compares in the background and never changes the answer. `:lasso, :log_evidence` set to `false` stops this comparison too. `lasso_rpc_log_comparisons_total` counts the outcomes.
+  - Setting `:lasso, :log_evidence` to `false` stops this comparison too. `lasso_rpc_log_comparisons_total` counts the outcomes.
 
 ### Changed
 

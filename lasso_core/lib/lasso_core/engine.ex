@@ -517,7 +517,7 @@ defmodule LassoCore.Engine do
 
   # In a compared request, a refusal of the range's width or of its result's size ranks with range
   # advice, so the comparison's extra send never puts another provider's error in its place.
-  defp error_priority(%{quorum: %{settings: %{observe: false}}}, _category, %{refusal: true}),
+  defp error_priority(%{quorum: %{settings: _}}, _category, %{refusal: true}),
     do: @range_priority
 
   defp error_priority(_state, category, _evidence), do: error_priority(category)
@@ -596,10 +596,9 @@ defmodule LassoCore.Engine do
   defp choose_error(state, :fallback_exhausted), do: choose_error(state, :no_candidate)
 
   # A compared request's peer leaves the lane's walk, so the lane can run out of candidates
-  # after a failure the walk without comparison would have answered with. An observed lane
-  # keeps the walk's own reply.
+  # after a failure the walk without comparison would have answered with.
   defp choose_error(
-         %{quorum: %{settings: %{observe: false}}, sends: sends, last_failure: {id, category}},
+         %{quorum: %{settings: _}, sends: sends, last_failure: {id, category}},
          :no_candidate
        )
        when sends > 0 and category != :method_not_found,
@@ -694,10 +693,7 @@ defmodule LassoCore.Engine do
   end
 
   # A peer's failure ranks in the lane's error choice as another candidate's would, so a lane
-  # that ran out of candidates answers with the error the whole walk would have chosen. An
-  # observed lane keeps its own reply.
-  defp peer_error(%{quorum: %{settings: %{observe: true}}} = state, _id, _result), do: state
-
+  # that ran out of candidates answers with the error the whole walk would have chosen.
   defp peer_error(state, id, {:failure, _, category, _, evidence}) do
     state = hold_error(state, id, category, evidence)
 

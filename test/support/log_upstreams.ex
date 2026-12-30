@@ -119,21 +119,6 @@ defmodule Lasso.Test.LogUpstreams do
       conn
     end
 
-    # Sends the head of the reply, then never the rest.
-    defp logs(conn, request, {:cut, logs}) do
-      body = Jason.encode!(%{jsonrpc: "2.0", id: request["id"], result: logs})
-      conn = send_chunked(conn, 200)
-      {:ok, conn} = chunk(conn, binary_part(body, 0, div(byte_size(body), 2)))
-      Process.sleep(5_000)
-      conn
-    end
-
-    defp logs(conn, request, {:sequence, counter, behaviours}) do
-      :counters.add(counter, 1, 1)
-      index = min(:counters.get(counter, 1), length(behaviours)) - 1
-      logs(conn, request, Enum.at(behaviours, index))
-    end
-
     # Sends the head of the reply, then drops the connection.
     defp logs(conn, request, {:dropped, logs}) do
       body = Jason.encode!(%{jsonrpc: "2.0", id: request["id"], result: logs})
@@ -271,18 +256,14 @@ defmodule Lasso.Test.LogUpstreams do
     end
   end
 
-  # A fresh chain under `verify_logs: full` with `:lasso, :log_quorum` at `setting` (`nil` leaves
-  # it unset), and the events and baselines the assertions read.
-  def setup_quorum(setting) do
+  # A fresh chain under `verify_logs: full`, and the events and baselines the assertions read.
+  def setup_quorum do
     previous = Application.get_env(:lasso, :http_client)
-    saved = Application.get_env(:lasso, :log_quorum)
     evidence = Application.get_env(:lasso, :log_evidence)
     Application.put_env(:lasso, :http_client, Lasso.RPC.Transport.HTTP.Client.Finch)
-    restore(:log_quorum, setting)
 
     on_exit(fn ->
       Application.put_env(:lasso, :http_client, previous)
-      restore(:log_quorum, saved)
       restore(:log_evidence, evidence)
       Providers.Catalog.build_from_config()
     end)
@@ -290,24 +271,6 @@ defmodule Lasso.Test.LogUpstreams do
     chain = new_chain()
     test = self()
     handler = "log-quorum-#{chain}"
-
-    :telemetry.attach(
-      handler,
-      [:lasso, :rpc, :attempt, :terminal],
-      fn _event, _measurements, metadata, _ ->
-        if metadata.chain_id == chain, do: send(test, {:attempt, metadata.provider_id})
-      end,
-      nil
-    )
-
-    :telemetry.attach(
-      "#{handler}-report",
-      [:lasso, :rpc, :log_quorum],
-      fn _event, measurements, metadata, _ ->
-        if metadata.chain_id == chain, do: send(test, {:quorum, measurements, metadata})
-      end,
-      nil
-    )
 
     :telemetry.attach(
       "#{handler}-send",
@@ -335,20 +298,16 @@ defmodule Lasso.Test.LogUpstreams do
     )
 
     on_exit(fn ->
-      :telemetry.detach(handler)
       :telemetry.detach("#{handler}-outcome")
-      :telemetry.detach("#{handler}-report")
       :telemetry.detach("#{handler}-send")
       :telemetry.detach("#{handler}-ledger")
     end)
 
-    # A watcher left from an earlier test would release bytes into this test's baseline.
+    # A peer left from an earlier test would release bytes into this test's baseline.
     await(fn -> helpers() == [] end, 150)
     admission = UpstreamAdmission.stats()
     %{chain: chain, bytes: admission.response_bytes, reclaimed: admission.reclaimed}
   end
-
-  def sequence(behaviours), do: {:sequence, :counters.new(1, []), Enum.map(behaviours, &logs/1)}
 
   def put_heights(chain, heights) do
     for {name, height} <- heights,
@@ -370,8 +329,6 @@ defmodule Lasso.Test.LogUpstreams do
   def port(chain, name), do: :ranch.get_port({__MODULE__, chain, name})
 
   def helpers, do: labeled(&match?({Lasso.RPC.LogQuorum, _role}, &1))
-
-  def watchers, do: labeled(&(&1 == {Lasso.RPC.LogQuorum, :watcher}))
 
   def peers, do: labeled(&(&1 == {Lasso.RPC.LogQuorum, :peer}))
 
@@ -618,12 +575,6 @@ defmodule Lasso.Test.LogUpstreams do
   def restore(key, value), do: Application.put_env(:lasso, key, value)
 
   def hex(n), do: "0x" <> String.downcase(Integer.to_string(n, 16))
-
-  # The next comparison's event, with the peer sends counted since the last one.
-  def report do
-    assert_receive {:quorum, measurements, metadata}, 2_000
-    {Map.put(measurements, :sends, sends(0)), metadata}
-  end
 
   def sends(count) do
     receive do

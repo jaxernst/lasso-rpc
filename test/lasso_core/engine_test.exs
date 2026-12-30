@@ -87,8 +87,7 @@ defmodule LassoCore.EngineTest do
         wait_us: pick([50_000, 200_000, 2_000_000, 2_000_000]),
         proof_us: pick([100_000, 300_000]),
         prove_max: pick([1, 2, 8]),
-        on_dispute: pick([:error, :serve_marked]),
-        observe: pick([false, false, true])
+        on_dispute: pick([:error, :serve_marked])
       }
 
       policy = %{
@@ -119,7 +118,6 @@ defmodule LassoCore.EngineTest do
 
       context = "seed #{seed} #{inspect(policy)}\n#{inspect(run.log, limit: :infinity)}"
       check_quorum_laws(run, policy, context)
-      if settings.observe, do: check_observed_walk(run, policy, fleet, abort_at, context)
     end
   end
 
@@ -137,7 +135,7 @@ defmodule LassoCore.EngineTest do
       Engine.step(Engine.new(policy, deadline), signed, 0, 0)
     end
 
-    settings = %{wait_us: 1, proof_us: 1, prove_max: 1, on_dispute: :error, observe: false}
+    settings = %{wait_us: 1, proof_us: 1, prove_max: 1, on_dispute: :error}
     quorum = %{policy | settle: {:log_quorum, settings}}
 
     for outside <- [%{settings | prove_max: 0}, %{settings | on_dispute: :serve}] do
@@ -320,66 +318,6 @@ defmodule LassoCore.EngineTest do
     check_no_dispatch_after_abort(before, context)
   end
 
-  # Under observation the reply and its time are the lane's walk alone, but for the wait after an
-  # accepted answer, or the caller leaving during that wait.
-  defp check_observed_walk(run, policy, fleet, abort_at, context) do
-    {:log_quorum, %{wait_us: wait, proof_us: proof}} = policy.settle
-    plain_policy = %{settle: :first_accepted, max_sends: policy.max_sends, hedge_after_us: :none}
-    lane_fleet = Enum.map(fleet, &Map.delete(&1, :facts))
-    plain = EngineSimulation.run(plain_policy, @quorum_deadline, lane_fleet, abort_at: abort_at)
-    {observed_at, observed, answered?} = lane_finish(run.log)
-    {plain_at, plain_reply, plain_answered?} = lane_finish(plain.log)
-    context = context <> "\nplain #{inspect(plain.log, limit: :infinity)}"
-
-    case {observed, plain_reply} do
-      {same, same} when answered? ->
-        assert observed_at >= plain_at and observed_at <= plain_at + wait + proof, context
-
-      {same, same} ->
-        assert observed_at == plain_at, context
-
-      {{:stopped, :caller_gone}, {:attempt, _}} ->
-        assert plain_answered?, context
-        assert observed_at == abort_at and abort_at >= plain_at, context
-
-      _different ->
-        flunk(context)
-    end
-  end
-
-  # The finish time and reply, with attempt IDs counted among the lane's dispatches only, and
-  # whether the reply is an attempt that answered.
-  defp lane_finish(log) do
-    lane =
-      for {_, {:dispatch, id, role, _, :request, _}} <- log,
-          role not in [:quorum, :evidence],
-          do: id
-
-    index = lane |> Enum.with_index() |> Map.new()
-    [{at, %{reply: reply}}] = for {at, {:finish, outcome}} <- log, do: {at, outcome}
-
-    answered? = match?({:attempt, _}, reply) and answered_in?(log, reply)
-
-    reply =
-      case reply do
-        {:attempt, id} -> {:attempt, index[id]}
-        {:held, id, kind} -> {:held, index[id], kind}
-        other -> other
-      end
-
-    {at, reply, answered?}
-  end
-
-  defp answered_in?(log, {:attempt, id}) do
-    Enum.any?(log, fn
-      {_, {:event, {:result, ^id, result}}} when is_tuple(result) ->
-        elem(result, 0) in [:ok, :missing_block]
-
-      _entry ->
-        false
-    end)
-  end
-
   defp check_quorum_sends(run, policy, roles, cancels, outcome, context) do
     # The proof spends no send; the peer's reservation is the one send beyond the lane's cap.
     # A reservation still counts when cancellation wins the race with its report.
@@ -402,21 +340,18 @@ defmodule LassoCore.EngineTest do
       _ -> :ok
     end
 
-    # A held answer is served unless a known disagreement refuses it. Observation serves only
-    # the lane's.
-    servable = if settings.observe, do: accepted -- [peer], else: accepted
-
     # A terminal lane error is returned as it would be without a peer.
     terminal =
       Enum.any?(reports, fn {id, result} ->
         roles[id] != :quorum and match?({:failure, _, _, :terminal, _}, result)
       end)
 
-    if servable != [] and not aborted and not terminal do
+    # A held answer is served unless a known disagreement refuses it.
+    if accepted != [] and not aborted and not terminal do
       disputed = match?({:disputed, _}, verdict)
 
       assert match?({:attempt, _}, outcome.reply) or
-               (outcome.reply == {:local, :log_disputed} and disputed and not settings.observe and
+               (outcome.reply == {:local, :log_disputed} and disputed and
                   (settings.on_dispute == :error or verdict == {:disputed, :both_disproven})),
              context
     end
@@ -424,8 +359,6 @@ defmodule LassoCore.EngineTest do
     if verdict == {:unavailable, :peer_late} do
       refute Enum.any?(reports, fn {id, _} -> id == peer end), context
     end
-
-    if settings.observe, do: refute(outcome.reply == {:attempt, peer}, context)
   end
 
   defp check_quorum_evidence(settings, roles, reports, %{log_quorum: verdict} = outcome, context) do
@@ -445,10 +378,10 @@ defmodule LassoCore.EngineTest do
              context
     end
 
-    # An answer proven wrong is served only under observation.
+    # An answer proven wrong is never served.
     proofs = for {_, {:log_proof, %{lane: lane, peer: peer}}} <- reports, do: {lane, peer}
 
-    with {:attempt, id} <- outcome.reply, [{lane, peer}] <- proofs, false <- settings.observe do
+    with {:attempt, id} <- outcome.reply, [{lane, peer}] <- proofs do
       refute :contradicted in if(roles[id] == :quorum, do: peer, else: lane), context
     end
 

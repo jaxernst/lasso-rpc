@@ -81,7 +81,6 @@ defmodule Lasso.RPC.RequestRunner do
       walk: %{walk | ctx: ctx},
       engine: engine,
       quorum: if(range, do: %{peer: :none, lane: nil, timer: :none}),
-      watcher: if(LogQuorum.observed?(ctx), do: :pending),
       attempts: %{},
       capacity_adapter: ProviderCapacity.configured(),
       fallback: nil,
@@ -194,12 +193,8 @@ defmodule Lasso.RPC.RequestRunner do
 
     result = finish(reply, ending, state)
     :ok = release_replaced(state, reply, result)
-    :ok = LogQuorum.served(state.watcher, served(reply, result, state.attempts))
     result
   end
-
-  defp served({:attempt, id}, {:ok, _answer, _ctx}, attempts), do: Map.get(attempts, id)
-  defp served(_reply, _result, _attempts), do: nil
 
   defp action(%{walk: walk} = state, {:next, :demote}),
     do: %{state | walk: Shell.effect(:demote, walk)}
@@ -368,7 +363,7 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp send_attempt(state, id, binding, lease) do
-    %{walk: walk} = state = state |> watch() |> start_evidence()
+    %{walk: walk} = state = start_evidence(state)
     head = state.quorum && LogQuorum.sent_head(walk.ctx.chain_id, walk.channel)
     {observed, report, walk} = dispatch(walk, lease)
     report = Map.put(report, :sent_head, head)
@@ -1399,10 +1394,4 @@ defmodule Lasso.RPC.RequestRunner do
 
     LogEvidence.prove(walk.ctx, sides, hd(walk.ctx.params), blocks, until)
   end
-
-  # The comparison's watcher starts beside the lane's first send and is never waited for.
-  defp watch(%{watcher: :pending, walk: walk} = state),
-    do: %{state | watcher: LogQuorum.watch(walk, state.capacity_adapter)}
-
-  defp watch(state), do: state
 end

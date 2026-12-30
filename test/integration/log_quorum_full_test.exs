@@ -1,9 +1,9 @@
 defmodule Lasso.Integration.LogQuorumFullTest do
   @moduledoc """
-  Wide `eth_getLogs` ranges on a chain under `verify_logs: full`, with `:lasso, :log_quorum`
-  unset, served by local fake upstreams that count every logs call. Each range is compared with
-  one provider of another operator, a difference is settled by proof, and the client metadata
-  says how the served answer was compared.
+  Wide `eth_getLogs` ranges on a chain under `verify_logs: full`, served by local fake upstreams
+  that count every logs call. Each range is compared with one provider of another operator, a
+  difference is settled by proof, and the client metadata says how the served answer was
+  compared.
   """
   use ExUnit.Case, async: false
 
@@ -19,7 +19,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
   @from 0x1000
   @to 0x1009
 
-  setup do: setup_quorum(nil)
+  setup do: setup_quorum()
 
   describe "two operators" do
     test "that agree serve the lane's answer, compared and still unverified",
@@ -2135,6 +2135,54 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert %{"reason" => "node_busy"} = meta["log_check"]["comparison"]
       assert_released(context)
     end
+
+    test "while over half the node's attempt slots are in flight", %{chain: chain} = context do
+      add_upstreams(chain, [{"a", rows()}, {"b", rows()}])
+      %{node_limit: limit} = UpstreamAdmission.stats()
+
+      leases =
+        for index <- 0..div(limit, 2) do
+          {:ok, lease} = UpstreamAdmission.acquire({__MODULE__, index}, "held-#{index}")
+          lease
+        end
+
+      reply = meta(chain)
+      Enum.each(leases, &UpstreamAdmission.release/1)
+
+      assert %{"result" => result, "lasso_meta" => meta} = reply
+      assert result == rows()
+      assert calls() == %{"a" => 1}
+      assert %{"reason" => "node_busy"} = meta["log_check"]["comparison"]
+      assert_released(context)
+    end
+
+    test "to a provider learned to refuse the method", %{chain: chain} = context do
+      refusal = {:error, -32_601, "the method eth_getLogs does not exist/is not available"}
+      add_upstreams(chain, [{"a", rows()}, {"b", refusal}])
+
+      # Only a request at the head shows a refusal of the method as a whole.
+      at_head = %{filter() | "fromBlock" => "latest", "toBlock" => "latest"}
+      for _request <- 1..3, do: request(chain, at_head, 5_000, "/rpc/provider/b/#{chain}")
+      calls()
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain)
+      assert result == rows()
+      assert calls() == %{"a" => 1}
+      assert %{"reason" => "no_peer"} = meta["log_check"]["comparison"]
+      assert_released(context)
+    end
+  end
+
+  test "a candidate whose head is below the range's end is asked only when no other is ready",
+       %{chain: chain} = context do
+    quiet = %{background_observations: false}
+    add_upstreams(chain, [{"a", rows(), quiet}, {"b", rows(), quiet}, {"c", rows(), quiet}])
+    put_heights(chain, [{"a", @to + 5}, {"b", @to - 1}, {"c", @to + 5}])
+
+    assert %{"lasso_meta" => meta} = meta(chain)
+    assert calls() == %{"a" => 1, "c" => 1}
+    assert %{"status" => "compared", "peer" => "c"} = meta["log_check"]["comparison"]
+    assert_released(context)
   end
 
   for {name, config} <- [
@@ -2160,7 +2208,8 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     end
   end
 
-  test "an answer over the observation size limit is still compared", %{chain: chain} = context do
+  test "an answer over the size limit for a second read is still compared",
+       %{chain: chain} = context do
     max = Application.get_env(:lasso, :log_quorum_max_bytes)
     on_exit(fn -> restore(:log_quorum_max_bytes, max) end)
     Application.put_env(:lasso, :log_quorum_max_bytes, 64)
@@ -2510,20 +2559,14 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     test "a chain without verify_logs full calls the lane alone", %{chain: chain} = context do
       :ok = put_chain(chain, "off")
       add_upstreams(chain, [{"a", rows()}, {"b", tl(rows())}])
+      tracer = trace_spawns()
 
       assert %{"result" => result} = meta(chain)
       assert result == rows()
       assert calls() == %{"a" => 1}
-      assert_released(context)
-    end
-
-    test "the node setting at observe serves the lane alone", %{chain: chain} = context do
-      Application.put_env(:lasso, :log_quorum, :observe)
-      add_upstreams(chain, [{"a", rows()}, {"b", tl(rows())}])
-
-      assert %{"result" => result, "lasso_meta" => meta} = meta(chain)
-      assert result == rows()
-      refute Map.has_key?(meta["log_check"], "comparison")
+      assert sends(0) == 0
+      refute_received {:outcome, _}
+      assert spawned(tracer) == []
       assert_released(context)
     end
   end

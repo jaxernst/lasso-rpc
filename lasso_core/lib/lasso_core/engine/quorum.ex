@@ -27,12 +27,9 @@ defmodule LassoCore.Engine.Quorum do
   served with the comparison unavailable. When the proof is late or inconclusive and every
   difference is a block only the lane holds rows in, the lane's answer holds everything the
   peer's does and is served as `{:unavailable, :proof_late}` or `{:unavailable, :unsettled}`.
-  An answer proven wrong is never served outside
-  observation, so two contradicted answers end in an error. Whether an unresolved disagreement
-  returns an error or serves the lane's answer marked is `on_dispute`: `:error` or
-  `:serve_marked`. With `observe: true` the lane's own reply is always served and the verdict
-  is still computed; the reply and its time differ from the lane alone only by the wait after
-  an accepted answer, so a lane error ends the request at once with `{:unavailable, :lane_failed}`.
+  An answer proven wrong is never served, so two contradicted answers end in an error. Whether an
+  unresolved disagreement returns an error or serves the lane's answer marked is `on_dispute`:
+  `:error` or `:serve_marked`.
   Waits and proofs end 50 ms before the request deadline. A lane error the lane alone would
   return at once ends the request at once with that error and cancels the peer; after any other
   lane failure the peer's answer is awaited until its deadline and served.
@@ -56,7 +53,7 @@ defmodule LassoCore.Engine.Quorum do
   the peer.
 
   A contradicted answer is ruled out before lag is considered: two contradicted answers end in an
-  error, and one is never served outside observation, whichever side is short. The side left is
+  error, and one is never served, whichever side is short. The side left is
   served over a contradicted one only when no instance of a third operator, by its header by
   number, named a block at a differing height that the side's rows are not of: rows bound to or
   naming another hash, or rows its evidence contradicts. With evidence against both sides the
@@ -99,8 +96,7 @@ defmodule LassoCore.Engine.Quorum do
           wait_us: pos_integer(),
           proof_us: pos_integer(),
           prove_max: pos_integer(),
-          on_dispute: :error | :serve_marked,
-          observe: boolean()
+          on_dispute: :error | :serve_marked
         }
   @type answer ::
           {:answer, pos_integer(), LogCompare.blocks() | :too_large, term(), integer() | :unknown}
@@ -115,13 +111,9 @@ defmodule LassoCore.Engine.Quorum do
           | {:finish, term(), atom(), term(), term()}
 
   @spec new(settings()) :: map()
-  def new(
-        %{wait_us: wait, proof_us: proof, prove_max: most, on_dispute: dispute, observe: observe} =
-          settings
-      )
+  def new(%{wait_us: wait, proof_us: proof, prove_max: most, on_dispute: dispute} = settings)
       when is_integer(wait) and wait > 0 and is_integer(proof) and proof > 0 and
-             is_integer(most) and most > 0 and dispute in [:error, :serve_marked] and
-             observe in [true, false] do
+             is_integer(most) and most > 0 and dispute in [:error, :serve_marked] do
     %{
       settings: settings,
       range: :none,
@@ -290,9 +282,6 @@ defmodule LassoCore.Engine.Quorum do
   @spec decide(map(), integer(), integer()) :: {map(), action()}
   def decide(%{lane: :open} = quorum, _now_us, _deadline_us), do: {quorum, :hold}
 
-  def decide(%{lane: {:failed, %{cancel: cancel}}, settings: %{observe: true}} = quorum, _, _),
-    do: {quorum, own(quorum, cancel, {:unavailable, :lane_failed})}
-
   def decide(%{lane: {:failed, %{terminal: true, cancel: cancel}}} = quorum, _now_us, _dl),
     do: {quorum, own(quorum, cancel, {:unavailable, :lane_failed})}
 
@@ -301,10 +290,10 @@ defmodule LassoCore.Engine.Quorum do
 
     case peer do
       {:answer, id, _, _, _} when ending == :deadline ->
-        {quorum, reply(quorum, {:attempt, id}, cancel, :deadline, {:unavailable, :deadline})}
+        {quorum, {:finish, {:attempt, id}, cancel, :deadline, {:unavailable, :deadline}}}
 
       {:answer, id, _, _, _} ->
-        {quorum, reply(quorum, {:attempt, id}, cancel, :winner, {:unavailable, :lane_failed})}
+        {quorum, {:finish, {:attempt, id}, cancel, :winner, {:unavailable, :lane_failed}}}
 
       :pending when ending != :deadline and now_us < deadline_us ->
         {quorum, :hold}
@@ -313,7 +302,7 @@ defmodule LassoCore.Engine.Quorum do
         {quorum, own(quorum, :deadline, :none)}
 
       {:failed, id} when not sent ->
-        {quorum, reply(quorum, {:held, id, :as_is}, cancel, :winner, :none)}
+        {quorum, {:finish, {:held, id, :as_is}, cancel, :winner, :none}}
 
       _unavailable ->
         {quorum, own(quorum, cancel, :none)}
@@ -411,15 +400,15 @@ defmodule LassoCore.Engine.Quorum do
     end
   end
 
-  # One contradicted block disproves its side, and an answer proven wrong is served only under
-  # observation. Disproven answers are ruled out first, whichever side lags; lag only chooses
+  # One contradicted block disproves its side, and an answer proven wrong is never served.
+  # Disproven answers are ruled out first, whichever side lags; lag only chooses
   # between the answers left. The side left is served over a disproven one only when no third
   # instance's header named, at a differing height, a block its rows are not of: with evidence
   # against both sides, the dispute stays.
   defp settle(%{peer: {:answer, peer_id, _, _, _}} = quorum, blocks, chosen, lane, peer) do
     case {:lists.member(:contradicted, lane), :lists.member(:contradicted, peer), behind(quorum)} do
       {true, true, _} ->
-        refuse(quorum, :both_disproven)
+        refuse(:both_disproven)
 
       {false, true, {:a, from}} ->
         own(quorum, :winner, {:unavailable, {:behind, from}})
@@ -430,12 +419,12 @@ defmodule LassoCore.Engine.Quorum do
           else: own(quorum, :winner, disproven(quorum, lag))
 
       {true, false, {:b, _from}} ->
-        refuse(quorum, undecided_reason(quorum))
+        refuse(undecided_reason(quorum))
 
       {true, false, lag} ->
         if refuted?(quorum, :b),
-          do: refuse(quorum, :third_named_other),
-          else: reply(quorum, {:attempt, peer_id}, :winner, :winner, disproven(quorum, lag))
+          do: refuse(:third_named_other),
+          else: {:finish, {:attempt, peer_id}, :winner, :winner, disproven(quorum, lag)}
 
       {false, false, {short, from}} ->
         lag(quorum, short, from, if(short == :a, do: peer, else: lane), chosen)
@@ -615,8 +604,8 @@ defmodule LassoCore.Engine.Quorum do
     end
   end
 
-  defp served_peer(%{peer: {:answer, id, _, _, _}} = quorum, verdict),
-    do: reply(quorum, {:attempt, id}, :winner, :winner, verdict)
+  defp served_peer(%{peer: {:answer, id, _, _, _}}, verdict),
+    do: {:finish, {:attempt, id}, :winner, :winner, verdict}
 
   defp index(chosen, number), do: index(chosen, number, 1)
   defp index([{number, _} | _], number, at), do: at
@@ -674,19 +663,11 @@ defmodule LassoCore.Engine.Quorum do
   defp lane_holds_all?(blocks),
     do: :lists.all(fn {_number, kind} -> kind == {:only, :a} end, blocks)
 
-  defp unsettled(%{settings: %{on_dispute: :error}} = quorum, reason), do: refuse(quorum, reason)
+  defp unsettled(%{settings: %{on_dispute: :error}}, reason), do: refuse(reason)
   defp unsettled(quorum, reason), do: own(quorum, :winner, {:disputed, reason})
 
-  defp refuse(%{settings: %{observe: false}}, reason),
+  defp refuse(reason),
     do: {:finish, {:local, :log_disputed}, :winner, :log_disputed, {:disputed, reason}}
-
-  defp refuse(quorum, reason), do: own(quorum, :winner, {:disputed, reason})
-
-  defp reply(%{settings: %{observe: true}} = quorum, _reply, cancel, _ending, verdict),
-    do: own(quorum, cancel, verdict)
-
-  defp reply(_quorum, reply, cancel, ending, verdict),
-    do: {:finish, reply, cancel, ending, verdict}
 
   # The lane's own reply: its accepted answer, or the error its walk chose.
   defp own(%{lane: {:answer, id, _, _, _}, ending: ending}, cancel, verdict),
