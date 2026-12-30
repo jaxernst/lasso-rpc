@@ -413,6 +413,12 @@ defmodule LassoCore.LogEvidenceTest do
       assert judge.(Enum.map(logs, unplaced) ++ other_logs) == held
       assert judge.(List.update_at(logs, 0, unplaced) ++ other_logs) == held
 
+      # A row past the last receipt, which the receipts do not judge, changes nothing.
+      past =
+        Map.merge(List.last(logs), %{"transactionIndex" => hex(9_999), "logIndex" => hex(9_999)})
+
+      assert judge.(List.update_at(logs, 0, unplaced) ++ [past] ++ other_logs) == held
+
       # A row that reads and is wrong still refuses the answer.
       altered = &Map.put(&1, "data", "0x" <> String.duplicate("ff", 32))
       rows = logs |> List.update_at(0, unplaced) |> List.update_at(-1, altered)
@@ -430,6 +436,70 @@ defmodule LassoCore.LogEvidenceTest do
       assert {:unverified, :malformed_answer} =
                LogEvidence.judge(selectors, evidence, filter, Enum.map(logs, unplaced))
     end
+  end
+
+  # Spellings of a row's block number that the proof does not read, or does not take for a row's
+  # only one: a block judged alone says no more about such a row than the whole answer does.
+  for {label, change} <- [
+        {"no number", quote(do: &Map.delete(&1, "blockNumber"))},
+        {"an integer number", quote(do: &Map.put(&1, "blockNumber", 1))},
+        {"a number that is not hex", quote(do: &Map.put(&1, "blockNumber", "0xzz"))},
+        {"a number with no digits", quote(do: &Map.put(&1, "blockNumber", "0x"))},
+        {"an uppercase prefix",
+         quote(do: &Map.update!(&1, "blockNumber", fn "0x" <> n -> "0X" <> n end))},
+        {"a miscased key",
+         quote(
+           do: &(&1 |> Map.put("blocknumber", &1["blockNumber"]) |> Map.delete("blockNumber"))
+         )},
+        {"a second, miscased key", quote(do: &Map.put(&1, "blocknumber", &1["blockNumber"]))}
+      ],
+      hash <- [:named, :unreadable, :other],
+      at <- [0, 1] do
+    test "a range's block #{at} rows with #{label}, hash #{hash}, are judged as in the whole answer" do
+      blocks = [{low, _}, {high, _}] = pair_blocks()
+      selectors = [{:number, low.number}, {:number, high.number}]
+      filter = %{"fromBlock" => hex(low.number), "toBlock" => hex(high.number)}
+
+      evidence =
+        Map.new(blocks, fn {block, _} -> {{:number, block.number}, {:verified, block}} end)
+
+      hashed =
+        case unquote(hash) do
+          :named -> & &1
+          :unreadable -> &Map.put(&1, "blockHash", nil)
+          :other -> &Map.put(&1, "blockHash", @fork)
+        end
+
+      change = unquote(change)
+
+      rows =
+        blocks
+        |> Enum.with_index()
+        |> Enum.flat_map(fn {{_block, logs}, i} ->
+          if i == unquote(at), do: Enum.map(logs, &(&1 |> change.() |> hashed.())), else: logs
+        end)
+
+      # Another hash names another block only beside a number that reads.
+      expected =
+        if unquote(hash) == :other and unquote(label) == "a second, miscased key",
+          do: :different_block,
+          else: :malformed_answer
+
+      verdict = LogEvidence.judge(selectors, evidence, filter, rows)
+      assert verdict == {:unverified, expected}
+      assert LogEvidence.to_confirm(verdict, selectors, evidence, filter, rows) == []
+    end
+  end
+
+  test "block numbers padded with any number of zeros match in a range as in one block" do
+    blocks = [{low, _}, {high, _}] = pair_blocks()
+    selectors = [{:number, low.number}, {:number, high.number}]
+    filter = %{"fromBlock" => hex(low.number), "toBlock" => hex(high.number)}
+    evidence = Map.new(blocks, fn {block, _} -> {{:number, block.number}, {:verified, block}} end)
+    pad = fn "0x" <> n -> "0x" <> String.duplicate("0", 70) <> n end
+    rows = for {_block, logs} <- blocks, row <- logs, do: Map.update!(row, "blockNumber", pad)
+
+    assert LogEvidence.judge(selectors, evidence, filter, rows) == :matched
   end
 
   test "a repeated key at one block of a range hides no transaction hash mismatch at the other" do
