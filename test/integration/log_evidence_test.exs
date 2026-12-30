@@ -1169,6 +1169,80 @@ defmodule Lasso.Integration.LogEvidenceTest do
     end
   end
 
+  # The answer's rows name a fork at the first block. At the second, one row names the first
+  # block's hash and, under a miscased key, the second's, so it names no single block and only
+  # the fork needs backing. The answer itself is never served.
+  for {backing, outcome} <- [rows: :backer, header: :dispute, none: :dispute] do
+    test "a fork beside a row naming no single block, the fork backed by #{backing}",
+         %{chain: chain} do
+      [first, second] = pair()
+      {rows, forks} = forked_beside_unclear(first, second)
+      no_logs = %{capabilities: %{unsupported_methods: ["eth_getLogs"]}}
+      backed = lies(honest_pair(), forks)
+
+      others =
+        case unquote(backing) do
+          :rows -> [{"c", backed, {:blocks, forks}}]
+          :header -> [{"c", [], {:blocks, forks}, no_logs}]
+          :none -> []
+        end
+
+      add_upstreams(
+        chain,
+        [{"a", rows, {:blocks, forks}}, {"b", [], {:blocks, pair_blocks()}, no_logs}] ++ others,
+        pair_head()
+      )
+
+      response = get_logs(chain, pair_filter(), meta_path(chain), false)
+
+      case unquote(outcome) do
+        :backer ->
+          assert response["result"] == backed
+          assert response["lasso_meta"]["selected_provider"]["id"] == "c"
+          assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+
+        :dispute ->
+          assert_dispute(response)
+      end
+
+      assert_verdict({:unverified, :sources_disagree}, :independent)
+      refute_received {:verdict, _, %{verdict: :matched}}
+    end
+  end
+
+  for alternative? <- [true, false] do
+    test "a log left out of a fork beside a row naming no single block is refused, honest alternative #{alternative?}",
+         %{chain: chain} do
+      [first, second] = pair()
+      {rows, forks} = forked_beside_unclear(first, second)
+      no_logs = %{capabilities: %{unsupported_methods: ["eth_getLogs"]}}
+      right = {:blocks, pair_blocks()}
+
+      honest =
+        if unquote(alternative?),
+          do: {"b", honest_pair(), right},
+          else: {"b", [], right, no_logs}
+
+      add_upstreams(
+        chain,
+        [{"a", tl(rows), {:blocks, forks}}, honest, {"c", [], {:blocks, forks}, no_logs}],
+        pair_head()
+      )
+
+      response = get_logs(chain, pair_filter(), meta_path(chain), false)
+
+      if unquote(alternative?) do
+        assert response["result"] == honest_pair()
+        assert response["lasso_meta"]["selected_provider"]["id"] == "b"
+      else
+        refute Map.has_key?(response, "result")
+        assert response["error"]["message"] == "Upstream logs contradict block evidence"
+      end
+
+      assert_verdict({:contradicted, :missing}, :independent)
+    end
+  end
+
   test "a backing read that is no longer needed leaves its request no message", %{chain: chain} do
     [_first, second] = pair()
     forks = Map.new(pair(), &{&1["header"]["number"], moved(&1)})
@@ -4085,6 +4159,21 @@ defmodule Lasso.Integration.LogEvidenceTest do
   # The rows named under the hash `forks` holds at each row's height.
   defp lies(rows, forks),
     do: Enum.map(rows, &Map.put(&1, "blockHash", forks[&1["blockNumber"]]["header"]["hash"]))
+
+  # Rows naming a fork at `first`, whose hash one row of `second` names beside its own under a
+  # miscased key, with the blocks their provider holds.
+  defp forked_beside_unclear(first, second) do
+    forks = Map.put(pair_blocks(), first["header"]["number"], moved(first))
+    [log | rest] = second["logs"]
+
+    unclear =
+      Map.merge(log, %{
+        "blockHash" => first["header"]["hash"],
+        "blockhash" => second["header"]["hash"]
+      })
+
+    {lies(first["logs"], forks) ++ [unclear | rest], forks}
+  end
 
   # A block at `base`'s height whose bloom claims no logs.
   defp fork_of(base),

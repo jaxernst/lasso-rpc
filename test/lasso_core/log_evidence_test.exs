@@ -661,6 +661,25 @@ defmodule LassoCore.LogEvidenceTest do
     assert [] = LogEvidence.named_blocks([{:hash, ctx.block.hash}], evidence, forked)
   end
 
+  test "named_blocks/3 leaves out a row that names no single block and has the other's hash" do
+    [{first, [log | _]}, {second, [next | _]}] = pair_blocks()
+    [n, m] = selectors = [{:number, first.number}, {:number, second.number}]
+    evidence = %{n => {:verified, first}, m => {:verified, second}}
+    fork = @fork |> String.trim_leading("0x") |> Base.decode16!(case: :mixed)
+
+    forked = Map.put(log, "blockHash", @fork)
+
+    unclear =
+      Map.merge(next, %{"blockHash" => log["blockHash"], "blockhash" => next["blockHash"]})
+
+    assert LogEvidence.named_blocks(selectors, evidence, [forked, unclear]) == [{n, fork}]
+
+    # An earlier answer's fork, still among the evidence, is not the range's other block.
+    earlier = Map.put(evidence, {:hash, fork}, {:verified, %{first | hash: fork}})
+    unclear_fork = Map.put(forked, "blockhash", log["blockHash"])
+    assert LogEvidence.named_blocks(selectors, earlier, [unclear_fork]) == [{n, fork}]
+  end
+
   test "unbacked/2 lists the blocks the rows leave out, unless a row names another hash", ctx do
     hash = ctx.block.hash
     n = ctx.number
