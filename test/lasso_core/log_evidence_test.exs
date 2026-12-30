@@ -296,7 +296,8 @@ defmodule LassoCore.LogEvidenceTest do
       number = {:number, ctx.number}
       next = {:hash, <<1::256>>}
       missing = {:contradicted, :missing}
-      omission = &LogEvidence.omission(missing, &1, &2, ctx.filter, &3)
+      filter = %{ctx.filter | "toBlock" => hex(ctx.number + 1)}
+      omission = &LogEvidence.omission(missing, &1, &2, filter, &3)
 
       assert omission.([number], %{number => evidence}, stray) == missing
 
@@ -310,6 +311,11 @@ defmodule LassoCore.LogEvidenceTest do
       asked = [Map.put(hd(stray), "blockNumber", hex(ctx.number + 1))]
       assert omission.([number, next], late, stray) == missing
       assert omission.([number, next], late, asked) == {:unverified, :omitted}
+
+      # A requested height counts as asked for while its evidence is still on the way.
+      selectors = [number, {:number, ctx.number + 1}]
+      assert omission.(selectors, %{number => evidence}, asked) == {:unverified, :omitted}
+      assert omission.(selectors, %{number => evidence}, stray) == missing
 
       # A row whose number does not read shows no such row.
       unclear = [

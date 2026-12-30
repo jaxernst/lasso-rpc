@@ -380,7 +380,7 @@ defmodule LassoCore.LogEvidence do
 
     refused? =
       refused_height?(selectors, evidence, filter, rows) or
-        (match?({:contradicted, _reason}, verdict) and stray?(evidence, rows))
+        (match?({:contradicted, _reason}, verdict) and stray?(filter, rows))
 
     if omitted? and not refused?,
       do: {:unverified, :omitted},
@@ -389,16 +389,14 @@ defmodule LassoCore.LogEvidence do
 
   def omission(verdict, _selectors, _evidence, _filter, _rows), do: verdict
 
-  # Whether a row names one block, at a height nobody asked for. Every requested height keeps its
-  # entry in the evidence, also while a selector names its block by hash.
-  defp stray?(evidence, rows) do
-    :lists.any(
-      fn row -> not ambiguous?(row) and not asked?(evidence, row_number(row)) end,
-      rows
-    )
+  # Whether a row names one block, at a height outside the filter's range.
+  defp stray?(filter, rows) do
+    span = LogProof.span(filter)
+    :lists.any(fn row -> not ambiguous?(row) and not asked?(span, row_number(row)) end, rows)
   end
 
-  defp asked?(evidence, {:ok, number}), do: Map.has_key?(evidence, {:number, number})
+  defp asked?({:ok, {:range, from, to}}, {:ok, number}), do: number >= from and number <= to
+  defp asked?(_span, _number), do: true
 
   defp omitted?({:number, number}, {:verified, %{hash: hash} = block}, {filter, rows, evidence}),
     do:
