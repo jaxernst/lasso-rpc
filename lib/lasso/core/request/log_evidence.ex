@@ -1048,21 +1048,24 @@ defmodule Lasso.RPC.LogEvidence do
     end
   end
 
-  defp settle(_verdict, %{disputed: disputed} = plan, rows, channel, until_us) do
+  defp settle(verdict, %{disputed: disputed} = plan, rows, channel, until_us) do
     if independent?(SiblingLast.operator(channel), [disputed.operator]) and
          names_held?(disputed, plan, rows, channel, until_us) do
       backed = %{plan | selectors: disputed.selectors}
 
-      verdict = LogEvidence.judge(backed.selectors, backed.results, backed.filter, rows)
+      judged = LogEvidence.judge(backed.selectors, backed.results, backed.filter, rows)
 
-      case omission(verdict, backed, rows) do
+      case omission(judged, backed, rows) do
         {:contradicted, _reason} = refused -> {refused, plan}
         {:unverified, :omitted} = omitted -> {omitted, plan}
         {:unverified, :different_block} -> {{:unverified, :sources_disagree}, plan}
         _unrefuted -> {{:unverified, :sources_disagree}, %{backed | backed: true}}
       end
     else
-      {{:unverified, :sources_disagree}, plan}
+      case omission(verdict, plan, rows) do
+        {:contradicted, _reason} = refused -> {refused, plan}
+        _unrefuted -> {{:unverified, :sources_disagree}, plan}
+      end
     end
   end
 

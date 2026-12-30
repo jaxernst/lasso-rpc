@@ -92,7 +92,8 @@ Wider ranges and Lasso's own reads are never checked.
 
 A first answer with no logs for a numbered block whose receipts hold a matching one gives the client a
 retryable error, since Lasso can't tell whether the answer left them out or the block was replaced.
-A retry can give the same error.
+The same error ends a request when a later provider has logs for a block where the answer being held has
+none, and the two can't be settled. A retry can give the same error.
 
 Evidence reads count against your provider plans, and an answer can wait up to 500 ms for them.
 [Log verification](LOG_VERIFICATION.md) says what each verdict means, how Lasso tells operators

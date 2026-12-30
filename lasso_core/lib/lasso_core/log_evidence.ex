@@ -380,7 +380,7 @@ defmodule LassoCore.LogEvidence do
 
     refused? =
       refused_height?(selectors, evidence, filter, rows) or
-        (match?({:contradicted, _reason}, verdict) and stray?(selectors, evidence, rows))
+        (match?({:contradicted, _reason}, verdict) and stray?(evidence, rows))
 
     if omitted? and not refused?,
       do: {:unverified, :omitted},
@@ -389,23 +389,16 @@ defmodule LassoCore.LogEvidence do
 
   def omission(verdict, _selectors, _evidence, _filter, _rows), do: verdict
 
-  # Whether a row names one block, at a height that is none of the selected blocks'.
-  defp stray?(selectors, evidence, rows) do
-    heights =
-      :lists.map(
-        fn
-          {:number, number} -> {:ok, number}
-          selector -> evidence_number(Map.get(evidence, selector))
-        end,
-        selectors
-      )
-
-    not :lists.member(:error, heights) and
-      :lists.any(
-        fn row -> not ambiguous?(row) and not :lists.member(row_number(row), heights) end,
-        rows
-      )
+  # Whether a row names one block, at a height nobody asked for. Every requested height keeps its
+  # entry in the evidence, also while a selector names its block by hash.
+  defp stray?(evidence, rows) do
+    :lists.any(
+      fn row -> not ambiguous?(row) and not asked?(evidence, row_number(row)) end,
+      rows
+    )
   end
+
+  defp asked?(evidence, {:ok, number}), do: Map.has_key?(evidence, {:number, number})
 
   defp omitted?({:number, number}, {:verified, %{hash: hash} = block}, {filter, rows, evidence}),
     do:
@@ -614,10 +607,6 @@ defmodule LassoCore.LogEvidence do
   defp evidence_hash({:verified, %{hash: hash}}), do: hash
   defp evidence_hash({:ruled_out, %{hash: hash}}), do: hash
   defp evidence_hash(_evidence), do: nil
-
-  defp evidence_number({:verified, %{number: number}}), do: {:ok, number}
-  defp evidence_number({:ruled_out, %{number: number}}), do: {:ok, number}
-  defp evidence_number(_evidence), do: :error
 
   defp blocks([], _evidence, acc), do: {:ok, :lists.reverse(acc, [])}
 
