@@ -158,6 +158,7 @@ defmodule Lasso.RPC.RequestRunner do
 
       {:refused, refusal, walk} ->
         :ok = LogEvidence.close(state.evidence)
+        _state = drop_quorum(state)
         walk = Shell.effect({:release_answer, :held, :profile_not_found}, walk)
         Shell.finish({:capture_refused, refusal}, walk)
 
@@ -251,6 +252,7 @@ defmodule Lasso.RPC.RequestRunner do
         case Shell.caller_and_deadline(ctx, walk.guard) do
           :ok ->
             :ok = LogEvidence.close(state.evidence)
+            state = drop_quorum(state)
             {walk, _attempts} = retire_runner_error(%{walk | ctx: ctx}, state.attempts)
             Shell.finish({:capture_refused, refusal}, walk)
 
@@ -1227,6 +1229,13 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp cancel(_cancel, state), do: state
+
+  # A refusal that ends the request without the Engine's finish leaves its comparison to be let
+  # go here.
+  defp drop_quorum(%{quorum: %{peer: peer}} = state),
+    do: {:cancel, peer_id(peer), :capture_refused} |> cancel(state) |> release_unserved(nil)
+
+  defp drop_quorum(state), do: state
 
   # Every accepted answer the reply does not name is let go once, and so are the error bytes of
   # every attempt, lane or peer, whose error is not the reply.

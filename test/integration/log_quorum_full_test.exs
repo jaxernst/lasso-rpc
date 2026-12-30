@@ -106,6 +106,49 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert_released(context, :killed)
     end
 
+    test "a profile removed before the failed lane's retry ends the peer and releases its capacity",
+         %{chain: chain} = context do
+      capacity = Application.get_env(:lasso, :provider_capacity)
+      on_exit(fn -> restore(:provider_capacity, capacity) end)
+      :persistent_term.put(Lasso.Test.LogUpstreams.Lease, self())
+      on_exit(fn -> :persistent_term.erase(Lasso.Test.LogUpstreams.Lease) end)
+      quiet = %{background_observations: false}
+
+      add_upstreams(chain, [
+        {"a", {:slow, 500, logs(:server_error)}, quiet},
+        {"b", {:slow, 3_000, rows()}, quiet},
+        {"c", rows(), quiet}
+      ])
+
+      profile = "log-quorum-#{chain}"
+      on_exit(fn -> Lasso.Config.ConfigStore.remove_profile(profile) end)
+
+      :ok =
+        Lasso.Testing.ChainHelper.put_chain(profile, chain, %{
+          display_name: "Log quorum",
+          verify_logs: "full",
+          providers:
+            for {name, priority} <- [{"a", 1}, {"b", 2}, {"c", 3}] do
+              url = "http://#{name}.localhost:#{port(chain, name)}"
+              Map.merge(quiet, %{id: name, name: name, url: url, priority: priority})
+            end
+        })
+
+      peer = Lasso.Providers.Catalog.lookup_instance_id(profile, chain, "b")
+      Application.put_env(:lasso, :provider_capacity, Lasso.Test.LogUpstreams.Lease)
+
+      path = "/rpc/profile/#{profile}/priority/#{chain}"
+      task = Task.async(fn -> request(chain, filter(), 5_000, path) end)
+      assert_receive {:upstream, "b", _handler}, 1_000
+      :ok = Lasso.Config.ConfigStore.remove_profile(profile)
+
+      assert {:ok, response} = Task.await(task)
+      assert %{"error" => %{"message" => message}} = Jason.decode!(response.body)
+      assert message =~ "not found"
+      assert_receive {:lease_released, ^peer}, 1_000
+      assert_released(context, :any)
+    end
+
     test "that differ with nothing to prove it end in a retryable error",
          %{chain: chain} = context do
       add_upstreams(chain, [{"a", tl(rows())}, {"b", rows()}])

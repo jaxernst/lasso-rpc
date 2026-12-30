@@ -548,8 +548,8 @@ defmodule LassoCore.Engine.Quorum do
   end
 
   # Neither answer is disproven: the longer is served when the proof matched it where the short
-  # side stops and no third instance's header named another block there, and the lane's
-  # otherwise. Either way the tail from `from` on went uncompared.
+  # side stops, no third instance's header named another block there and none refuted the longer
+  # at any height, and the lane's otherwise. Either way the tail from `from` on went uncompared.
   defp lag(
          %{proof: {:done, _, _, _, %{a: %{contested: contested}}}} = quorum,
          short,
@@ -560,7 +560,7 @@ defmodule LassoCore.Engine.Quorum do
     verdict = {:unavailable, {:behind, from}}
 
     if short == :a and :lists.nth(index(chosen, from), long) == :matched and
-         not :lists.member(from, contested),
+         not :lists.member(from, contested) and not refuted?(quorum, :b),
        do: served_peer(quorum, verdict),
        else: own(quorum, :winner, verdict)
   end
