@@ -491,54 +491,76 @@ defmodule LassoCore.LogEvidenceTest do
     end
   end
 
-  # The exact key names one block and a miscased one the other, so the row may be in either.
-  for {label, change} <- [
-        {"numbers, no hash",
-         quote(
-           do:
-             &Map.merge(&1, %{
-               "blockNumber" => &2["blockNumber"],
-               "blocknumber" => &1["blockNumber"],
-               "blockHash" => nil
-             })
-         )},
-        {"hashes, no number",
-         quote(
-           do:
-             &Map.merge(&1, %{
-               "blockNumber" => nil,
-               "blockHash" => &2["blockHash"],
-               "blockhash" => &1["blockHash"]
-             })
-         )},
-        {"numbers and hashes",
-         quote(
-           do:
-             &Map.merge(&1, %{
-               "blockNumber" => &2["blockNumber"],
-               "blocknumber" => &1["blockNumber"],
-               "blockHash" => &2["blockHash"],
-               "blockhash" => &1["blockHash"]
-             })
-         )}
-      ],
-      at <- [0, 1] do
-    test "a range's block #{at} logs under two keys' conflicting #{label}, are not missing" do
-      blocks = [{low, _}, {high, _}] = pair_blocks()
+  # Every way the exact and the miscased keys can place the logs of one block of a range at that
+  # block, at the other, at a fork or nowhere, beside the other block's own logs. A block judged
+  # alone calls them missing only when the row can be at the other block alone.
+  for at <- [0, 1] do
+    test "a range's block #{at} logs that name no single block are judged as in the whole answer" do
+      pair = pair_blocks()
+      [{low, _}, {high, _}] = pair
+      {here, logs} = Enum.at(pair, unquote(at))
+      {there, other_logs} = Enum.at(pair, 1 - unquote(at))
       selectors = [{:number, low.number}, {:number, high.number}]
       filter = %{"fromBlock" => hex(low.number), "toBlock" => hex(high.number)}
+      evidence = Map.new(pair, fn {block, _} -> {{:number, block.number}, {:verified, block}} end)
+      late = Map.put(evidence, {:number, there.number}, {:unverified, :evidence_late})
 
-      evidence =
-        Map.new(blocks, fn {block, _} -> {{:number, block.number}, {:verified, block}} end)
+      field = fn name, place ->
+        case {name, place} do
+          {_name, :none} -> nil
+          {"blockHash", :fork} -> @fork
+          {_name, :here} -> hd(logs)[name]
+          {_name, :there} -> hd(other_logs)[name]
+        end
+      end
 
-      {_block, logs} = Enum.at(blocks, unquote(at))
-      {_other, other_logs} = Enum.at(blocks, 1 - unquote(at))
-      change = unquote(change)
-      rows = Enum.map(logs, &change.(&1, hd(other_logs))) ++ other_logs
+      cases =
+        for number <- [:here, :there, :none],
+            hash <- [:here, :there, :fork, :none],
+            number_alias <- [:absent, :here, :there, :none],
+            hash_alias <- [:absent, :here, :there, :fork, :none],
+            number == :none or number_alias != :absent or hash_alias != :absent,
+            do: {number, hash, number_alias, hash_alias}
 
-      verdict = LogEvidence.judge(selectors, evidence, filter, rows)
-      assert verdict == {:unverified, :malformed_answer}
-      assert LogEvidence.to_confirm(verdict, selectors, evidence, filter, rows) == []
+      wrong =
+        Enum.reject(cases, fn {number, hash, number_alias, hash_alias} ->
+          numbers = Enum.reject([number, number_alias], &(&1 == :absent))
+          hashes = Enum.reject([hash, hash_alias], &(&1 == :absent))
+          by_number? = Enum.all?(numbers, &(&1 == :there)) and :here not in hashes
+          by_hash? = Enum.all?(hashes, &(&1 == :there)) and :here not in numbers
+
+          named =
+            [
+              {"blockNumber", number, "blockNumber"},
+              {"blockHash", hash, "blockHash"},
+              {"blocknumber", number_alias, "blockNumber"},
+              {"blockhash", hash_alias, "blockHash"}
+            ]
+            |> Enum.reject(fn {_key, place, _name} -> place == :absent end)
+            |> Map.new(fn {key, place, name} -> {key, field.(name, place)} end)
+
+          rows = Enum.map(logs, &Map.merge(&1, named)) ++ other_logs
+
+          expected =
+            cond do
+              hash == :fork and number != :none ->
+                {{:unverified, :different_block}, []}
+
+              by_number? or by_hash? ->
+                {{:contradicted, :missing}, [{{:number, here.number}, here.hash}]}
+
+              true ->
+                {{:unverified, :malformed_answer}, []}
+            end
+
+          verdict = LogEvidence.judge(selectors, evidence, filter, rows)
+          to_confirm = LogEvidence.to_confirm(verdict, selectors, evidence, filter, rows)
+          alone = LogEvidence.judge(selectors, late, filter, rows)
+
+          {verdict, to_confirm} == expected and match?({:contradicted, _}, alone) == by_number?
+        end)
+
+      assert wrong == []
     end
   end
 
