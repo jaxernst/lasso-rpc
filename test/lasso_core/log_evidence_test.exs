@@ -387,6 +387,28 @@ defmodule LassoCore.LogEvidenceTest do
     end
   end
 
+  test "a repeated key at one block of a range hides no transaction hash mismatch at the other" do
+    [{low, low_logs}, {high, high_logs}] = pair_blocks()
+    selectors = [{:number, low.number}, {:number, high.number}]
+
+    evidence = %{
+      {:number, low.number} => {:verified, low},
+      {:number, high.number} => {:verified, high}
+    }
+
+    filter = %{"fromBlock" => hex(low.number), "toBlock" => hex(high.number)}
+    repeated = &Enum.map(&1, fn row -> Map.put(row, :repeated, true) end)
+    renamed = &Enum.map(&1, fn row -> Map.put(row, "transactionHash", @some_hash) end)
+
+    for rows <- [
+          repeated.(low_logs) ++ renamed.(high_logs),
+          renamed.(low_logs) ++ repeated.(high_logs)
+        ] do
+      assert {:unverified, :transaction_hash_mismatch} =
+               LogEvidence.judge(selectors, evidence, filter, rows)
+    end
+  end
+
   test "a two-block answer with the second block's logs first is refused, though each block matches" do
     [{low, low_logs}, {high, high_logs}] = pair_blocks()
     selectors = [{:number, low.number}, {:number, high.number}]

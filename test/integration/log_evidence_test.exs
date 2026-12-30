@@ -2330,7 +2330,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
       assert response["result"] == honest_pair()
       assert response["lasso_meta"]["selected_provider"]["id"] == "b"
       assert_verdict({:contradicted, :missing}, :independent)
-      assert calls()[{"a", "eth_getBlockByNumber"}] == 1
+      # The helper took the message for the first block's header; a gets no other header read.
+      refute Map.has_key?(calls(), {"a", "eth_getBlockByNumber"})
     end
   end
 

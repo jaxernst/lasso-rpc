@@ -151,15 +151,21 @@ defmodule LassoCore.LogEvidence do
           :request | :proven
         ) :: verdict()
   def judge(selectors, evidence, filter, rows, scope \\ :request) do
-    whole =
+    {missing?, whole} =
       case blocks(selectors, evidence, []) do
-        {:ok, blocks} -> compared(blocks, evidence, filter, rows, scope)
-        {:unverified, _reason} = unverified -> unverified
+        {:ok, blocks} -> {false, compared(blocks, evidence, filter, rows, scope)}
+        {:unverified, _reason} = unverified -> {true, unverified}
       end
 
     case selectors do
       [_, _ | _] when is_list(rows) ->
-        first_ranked([ranked(whole, []) | heights(selectors, evidence, filter, rows)])
+        heights = heights(selectors, evidence, filter, rows)
+        malformed = ranked({:unverified, :malformed_answer}, [])
+
+        # Missing evidence says nothing about the answer, so a row that does not read comes first.
+        if missing? and :lists.member(malformed, heights),
+          do: first_ranked([malformed | heights]),
+          else: first_ranked([ranked(whole, []) | heights])
 
       _one ->
         whole
@@ -179,8 +185,9 @@ defmodule LassoCore.LogEvidence do
   # Each requested block is judged on its own evidence and its own rows, whatever the other
   # block's evidence, and the range takes the first verdict in this order: a contradiction, a row
   # naming another block, a log missing where the answer has no row (which its own upstream's
-  # header must confirm), missing evidence, a match. The whole answer is judged too when every
-  # block's evidence is in hand, for rows outside the blocks and their order across them.
+  # header must confirm), a row that does not read, missing evidence, a match. The whole answer is
+  # judged too when every block's evidence is in hand, for rows outside the blocks and their order
+  # across them.
   defp heights(selectors, evidence, filter, rows) do
     :lists.map(
       fn selector ->

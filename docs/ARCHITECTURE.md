@@ -891,10 +891,12 @@ outside their receipts, and leave the answer unverified (`beyond_receipts`) unle
 the answer contradicts the evidence. Otherwise `LogProof.compare` judges the answer. In a range
 of two blocks each block gets its own verdict, from its own evidence and the rows at its number,
 and the range takes the first in this order: a contradiction, rows naming another block, a log
-missing where the answer has no row, missing evidence, a match. When both blocks' evidence is in
-hand the whole answer is judged too, for its order across the blocks and for rows outside them.
-So a conflict at one block opens a dispute, and a contradiction there refuses the answer, while
-the other block's evidence is missing. A match on another operator's evidence still needs the answering
+missing where the answer has no row, a row Lasso can't read, missing evidence, a match. When both
+blocks' evidence is in hand the whole answer is judged too, for its order across the blocks and
+for rows outside them. So while the other block's evidence is missing, a conflict at one block
+opens a dispute, a contradiction there refuses the answer, and a row Lasso can't read there holds
+it. Rows there past the last receipt, or whose transaction hashes the receipts disagree with, do
+not: the answer is served unverified. A match on another operator's evidence still needs the answering
 upstream to name each numbered block its rows leave out, since an empty answer names no block:
 its own header, read within the remaining wait, must report the evidence's hash. Another hash, a
 null block, a late or failed read, or a route that cannot serve headers leaves the match served

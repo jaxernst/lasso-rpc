@@ -23,7 +23,8 @@ defmodule Lasso.RPC.LogEvidence do
   request that starts it chooses its routes, and others in the profile may join it.
 
   An answer waits for evidence at most `wait_ms/0` per request, and never within 50 ms of the
-  deadline. Missing or unreadable evidence leaves it unchanged and unverified. A node runs at most
+  deadline. Missing or unreadable evidence alone leaves it unchanged and unverified; an answer
+  already held or disputed can still be replaced, or end in the dispute error. A node runs at most
   32 fetches, and each header read for one answer counts as one: with none free it is not made,
   which leaves that header missing and says nothing about its provider.
   Within that wait, rows in a block proven only by its bloom get its receipts from a further
