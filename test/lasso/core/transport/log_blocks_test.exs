@@ -397,7 +397,11 @@ defmodule Lasso.Core.Transport.LogBlocksTest do
 
   defp honest(rows, :no_removed), do: Enum.map(rows, &List.delete(&1, {"removed", false}))
 
-  defp honest(rows, :null_removed), do: Enum.map(rows, &put(&1, "removed", nil))
+  defp honest(rows, :null_removed) do
+    Enum.map(rows, fn row ->
+      if {"removed", true} in row, do: row, else: put(row, "removed", nil)
+    end)
+  end
 
   defp honest(rows, :whitespace), do: Enum.map(rows, &[:spaced | &1])
 
