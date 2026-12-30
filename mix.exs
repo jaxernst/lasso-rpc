@@ -1,4 +1,4 @@
-Code.require_file("tools/core_purity.ex", __DIR__)
+Code.require_file("lasso_core/tools/core_purity.ex", __DIR__)
 
 defmodule Lasso.MixProject do
   use Mix.Project
@@ -6,7 +6,7 @@ defmodule Lasso.MixProject do
   def project do
     [
       app: :lasso,
-      version: "0.16.0",
+      version: "0.16.2",
       elixir: "~> 1.17",
       start_permanent: Mix.env() == :prod,
       listeners: [Phoenix.CodeReloader],
@@ -78,6 +78,7 @@ defmodule Lasso.MixProject do
   # Run "mix help deps" to learn about dependencies.
   defp deps do
     [
+      {:lasso_core, path: "lasso_core"},
       {:ex_keccak, "~> 0.7"},
       {:rustler, "~> 0.36.2", runtime: false},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
@@ -99,7 +100,7 @@ defmodule Lasso.MixProject do
       {:castore, "~> 1.0"},
       {:phoenix_live_dashboard, "~> 0.8", only: :dev},
       {:esbuild, "~> 0.8", runtime: Mix.env() == :dev},
-      {:tailwind, "~> 0.2.0", runtime: Mix.env() == :dev},
+      {:tailwind, "~> 0.5.3", runtime: Mix.env() == :dev},
       {:tailwind_formatter, "~> 0.4.2", only: :dev},
       {:telemetry_metrics, "~> 1.0"},
       {:telemetry_poller, "~> 1.0"},
@@ -119,9 +120,14 @@ defmodule Lasso.MixProject do
   end
 
   defp dialyzer do
+    build_path = Mix.Project.build_path(build_per_environment: true)
+
     [
       plt_core_path: "priv/plts/core.plt",
       plt_local_path: "priv/plts/local.plt",
+      # The core builds as a path dependency; analyze it with the shell instead of the PLT.
+      plt_ignore_apps: [:lasso_core],
+      paths: for(app <- ["lasso", "lasso_core"], do: Path.join([build_path, "lib", app, "ebin"])),
       ignore_warnings: ".dialyzer_ignore.exs",
       list_unused_filters: true
     ]

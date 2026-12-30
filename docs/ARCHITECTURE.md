@@ -603,7 +603,7 @@ application or revert error, finishes the request at once with its own error. A
 fallback-eligible failure is held and the next candidate is tried. When the request runs out
 of candidates, sends or time, `choose_error` in the Engine picks, in order:
 
-1. a held `eth_getLogs` range-limit error, keeping the one with the tightest range cap;
+1. a held `eth_getLogs` range-limit error, keeping the one with the widest stated range cap;
 2. for candidate or send exhaustion, a held typed head-policy rejection;
 3. the latest held error in a definitive client or revert category (`:execution_revert`,
    `:invalid_params`, `:invalid_request`, `:parse_error`, `:client_error` or `:user_error`);
@@ -1697,8 +1697,8 @@ connection uses it, so a refusal takes effect for a hostname as its connections
 are replaced, and for a literal origin on its next send. Identity probes and
 head polls count a refusal as local, so it leaves provider health and readiness
 unchanged; a failed connect or TLS handshake still counts against the upstream.
-A WebSocket connection treats the same result as a failed connection and follows
-its reconnect handling.
+When the resolver refuses a WebSocket connection, no circuit records a failure
+either, and the connection retries on its reconnect schedule.
 
 ### Shared provider capacity
 
@@ -1930,17 +1930,19 @@ WebSocket batches run one item at a time in a socket-owned batch worker using th
 
 ### Purity
 
-The request core lives in `lib/lasso_core/`, under the `LassoCore.` namespace, in the same
-application as the OTP shell. `LassoCore.Purity` (`tools/core_purity.ex`) is a compiler
-tracer, enabled in `mix.exs`, that lets a core module call only other core modules and a
-fixed list of functions. Clocks, processes, ETS, persistent terms, configuration, logging,
-telemetry, randomness, atom creation, term-order sorting and open protocol conversion are not
-on the list, so a clock reaches the core only as an integer argument. A core module may not
+The request core lives in `lasso_core/lib/lasso_core/`, under the `LassoCore.` namespace, in
+the `lasso_core` Mix project that the OTP shell takes as a path dependency.
+`LassoCore.Purity` (`lasso_core/tools/core_purity.ex`) is a compiler tracer, enabled in
+`lasso_core/mix.exs` and the root `mix.exs`, that lets a core module call only other core
+modules and a fixed list of functions. Clocks, processes, ETS, persistent terms,
+configuration, logging, telemetry, randomness, atom creation, term-order sorting and open
+protocol conversion are not on the list, so a clock reaches the core only as an integer
+argument. A core module may not
 call a function value, call a module known only at runtime, or dispatch on a protocol, so it
 can neither call nor dispatch on its inputs. `Mix.Tasks.Compile.CorePurity` checks the compiled
-modules as well, and requires each file in `lib/lasso_core/` to hold one module. A violation
-fails the build; `test/lasso_core/purity_test.exs` plants each kind and checks the build
-refuses it.
+modules as well, and requires each file in `lasso_core/lib/lasso_core/` to hold one module. A
+violation fails the build; `test/lasso_core/purity_test.exs` plants each kind and checks the
+build refuses it.
 
 ### Engine evidence
 
@@ -1960,7 +1962,7 @@ refuses it.
 
 `scripts/check` is the local and CI gate. It runs the
 format check, the test compile with warnings as errors, a check that no compile-connected
-cycle runs through `lib/lasso_core/`, Credo, the `test/lasso_core` suite and
+cycle runs through `lasso_core/`, Credo, the `test/lasso_core` suite and
 `scripts/request-cost --check`. `--full` adds the dev compile, Dialyzer, the full and tagged
 suites, the harness and the distribution tests. CI runs each part of `--full`
 (`--part static|suite|tagged|harness`) as its own job and splits the tagged suites and the

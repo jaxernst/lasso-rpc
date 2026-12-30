@@ -4,9 +4,11 @@ defmodule RequestCost.CertifyTest do
   use ExUnit.Case
   alias RequestCost.Workload
 
+  @apps [:lasso, :lasso_core]
+
   @tag timeout: :timer.minutes(90)
   test "alternating builds meet the CPU bars" do
-    candidate = Path.expand(Mix.Project.compile_path())
+    candidate = Path.join(Mix.Project.build_path(), "lib")
     baseline = System.fetch_env!("LASSO_CERT_BASE")
     samples = String.to_integer(System.get_env("LASSO_CERT_BLOCK_SAMPLES", "6250"))
 
@@ -85,14 +87,15 @@ defmodule RequestCost.CertifyTest do
   end
 
   defp switch_build!(path) do
-    fixtures = Enum.filter(Application.spec(:lasso, :modules), &support_module?/1)
-    previous = Application.spec(:lasso, :modules) -- fixtures
+    loaded = Enum.filter(@apps, &Application.spec/1)
+    modules = Enum.flat_map(loaded, &Application.spec(&1, :modules))
+    {fixtures, previous} = Enum.split_with(modules, &support_module?/1)
     env = Application.get_all_env(:lasso)
-    :ok = Application.stop(:lasso)
-    :ok = Application.unload(:lasso)
-    {:ok, [spec]} = :file.consult(String.to_charlist(Path.join(path, "lasso.app")))
-    {:application, :lasso, properties} = spec
-    current = Keyword.fetch!(properties, :modules) |> Enum.reject(&support_module?/1)
+
+    for app <- loaded do
+      :ok = Application.stop(app)
+      :ok = Application.unload(app)
+    end
 
     for module <- previous, :code.is_loaded(module) != false do
       true = :code.soft_purge(module)
@@ -100,18 +103,30 @@ defmodule RequestCost.CertifyTest do
       true = :code.soft_purge(module)
     end
 
-    for module <- current do
-      beam = Path.join(path, Atom.to_string(module))
-      {:module, ^module} = :code.load_abs(String.to_charlist(beam))
-    end
+    # A baseline from before the core had its own project keeps the core's modules in :lasso.
+    dependencies = Keyword.fetch!(app_properties!(path, :lasso), :applications)
 
-    :ok =
-      :application.load(
-        {:application, :lasso, Keyword.put(properties, :modules, current ++ fixtures)}
-      )
+    for app <- @apps, app == :lasso or app in dependencies do
+      properties = app_properties!(path, app)
+      current = Keyword.fetch!(properties, :modules) |> Enum.reject(&support_module?/1)
+
+      for module <- current do
+        beam = Path.join([path, "#{app}", "ebin", Atom.to_string(module)])
+        {:module, ^module} = :code.load_abs(String.to_charlist(beam))
+      end
+
+      listed = if app == :lasso, do: current ++ fixtures, else: current
+      :ok = :application.load({:application, app, Keyword.put(properties, :modules, listed)})
+    end
 
     Application.put_all_env(lasso: env)
     {:ok, _} = Application.ensure_all_started(:lasso)
+  end
+
+  defp app_properties!(path, app) do
+    file = Path.join([path, "#{app}", "ebin", "#{app}.app"])
+    {:ok, [{:application, ^app, properties}]} = :file.consult(String.to_charlist(file))
+    properties
   end
 
   defp support_module?(module),
