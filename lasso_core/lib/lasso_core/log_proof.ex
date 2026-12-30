@@ -228,6 +228,11 @@ defmodule LassoCore.LogProof do
     end
   end
 
+  @doc "The block number an answer row names, as `compare/4` reads it."
+  @spec row_number(term()) :: {:ok, non_neg_integer()} | :error
+  def row_number(%{"blockNumber" => value}), do: number(value)
+  def row_number(_row), do: :error
+
   @doc """
   The blocks the filter selects, by hash or as a numeric range, once its criteria read
   unambiguously.

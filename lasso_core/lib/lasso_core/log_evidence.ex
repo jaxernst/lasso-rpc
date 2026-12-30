@@ -197,7 +197,8 @@ defmodule LassoCore.LogEvidence do
             verdict = at_height(selector, found, filter, in_block)
 
             if verdict == {:contradicted, :missing} and
-                 unplaced?(rows, evidence_hash(found)) and only_missing?(found, filter, in_block),
+                 unplaced?(rows, evidence_hash(found), evidence) and
+                 only_missing?(found, filter, in_block),
                do: ranked({:unverified, :malformed_answer}, in_block),
                else: ranked(verdict, in_block)
 
@@ -210,9 +211,11 @@ defmodule LassoCore.LogEvidence do
   end
 
   # A log is not shown to be missing while an unreadable row may be it, unless the rows that do
-  # read are wrong by themselves.
-  defp only_missing?({:verified, block}, filter, in_block) do
-    case LogProof.compare([block], filter, in_block, :proven) do
+  # read, and that the receipts judge, are wrong by themselves.
+  defp only_missing?({:verified, block} = found, filter, in_block) do
+    {committed, _reason} = committed(in_block, %{found: found})
+
+    case LogProof.compare([block], filter, committed, :proven) do
       {:contradicted, :missing, %{altered: 0, extra: 0}} -> true
       _wrong -> false
     end
@@ -361,7 +364,7 @@ defmodule LassoCore.LogEvidence do
     :lists.flatmap(
       fn
         {:number, number} = selector ->
-          case dispute(verdict, Map.get(evidence, selector), number, {filter, rows}) do
+          case dispute(verdict, Map.get(evidence, selector), number, {filter, rows, evidence}) do
             nil -> []
             hash -> [{selector, hash}]
           end
@@ -374,10 +377,10 @@ defmodule LassoCore.LogEvidence do
   end
 
   defp dispute({:contradicted, :missing}, {:verified, %{hash: hash} = block}, number, answer) do
-    {filter, rows} = answer
+    {filter, rows, evidence} = answer
 
     if LogProof.selects?(block, filter) and not row_at?(rows, number) and
-         not unplaced?(rows, hash),
+         not unplaced?(rows, hash, evidence),
        do: hash
   end
 
@@ -632,16 +635,20 @@ defmodule LassoCore.LogEvidence do
 
   defp row_at?(rows, number), do: :lists.any(fn row -> row_number(row) == {:ok, number} end, rows)
 
-  # Whether a row whose block number does not read may be in the block with this hash.
-  defp unplaced?(rows, hash) do
+  # Whether a row whose block number does not read may be in the block with this hash: any but one
+  # naming another block whose evidence is in hand.
+  defp unplaced?(rows, hash, evidence) do
+    known = :lists.map(fn found -> {:ok, evidence_hash(found)} end, Map.values(evidence))
+    others = :lists.delete({:ok, hash}, known)
+
     :lists.any(
-      fn row -> row_number(row) == :error and row_hash(row) in [{:ok, hash}, :error] end,
+      fn row -> row_number(row) == :error and not :lists.member(row_hash(row), others) end,
       rows
     )
   end
 
-  defp row_number(%{"blockNumber" => number}), do: quantity(number)
-  defp row_number(_row), do: :error
+  # Read as the proof reads it, so a row never names a block to one and not to the other.
+  defp row_number(row), do: LogProof.row_number(row)
 
   # Every reader of a row takes either case of the `0x` prefix, so no spelling hides its hash.
   defp row_hash(%{"blockHash" => <<?0, x, hex::binary-size(64)>>}) when x in [?x, ?X] do

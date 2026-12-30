@@ -895,9 +895,9 @@ missing where the answer has no row, a row Lasso can't read, missing evidence, a
 blocks' evidence is in hand the whole answer is judged too, for its order across the blocks and
 for rows outside them. So while the other block's evidence is missing, a conflict at one block
 opens a dispute, a contradiction there refuses the answer, and a row Lasso can't read there holds
-it. A row whose block number does not read counts at the block its hash names, or at each when that
-does not read either: a log is not called missing there while such a row may be it, unless the rows
-that do read are altered or extra. While the other block's evidence is missing, rows past the last
+it. A row whose block number `LogProof` does not read may be in either block, unless its hash is
+the other block's evidence: a log is not called missing while such a row may be it, unless the
+rows there that do read, up to the last receipt, are altered or extra. While the other block's evidence is missing, rows past the last
 receipt, or whose transaction hashes the receipts disagree with, do not hold the answer: it is
 served unverified. A match on another operator's evidence still needs the answering
 upstream to name each numbered block its rows leave out, since an empty answer names no block:
