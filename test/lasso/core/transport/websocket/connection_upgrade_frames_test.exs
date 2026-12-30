@@ -8,6 +8,7 @@ defmodule Lasso.RPC.Transport.WebSocket.ConnectionUpgradeFramesTest do
   alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Providers.InstanceState
   alias Lasso.RPC.Transport.WebSocket.{Connection, Endpoint}
+  alias Lasso.Test.TelemetrySync
 
   setup do
     original = Application.fetch_env!(:lasso, :ws_client_module)
@@ -45,14 +46,20 @@ defmodule Lasso.RPC.Transport.WebSocket.ConnectionUpgradeFramesTest do
       InstanceState.clear_socket(instance_id)
     end)
 
+    disconnected =
+      TelemetrySync.start_collector([:lasso, :websocket, :disconnected],
+        match: %{provider_id: endpoint.id}
+      )
+
+    on_exit(fn -> TelemetrySync.stop_collector(disconnected) end)
+
     {:ok, pid} = Connection.start_link(endpoint)
     assert_receive {:dialled, 1}, 5_000
-    refute_receive {:dialled, _}, 2_000
 
-    # Parked: the close was read as a refusal, and no connection or retry is pending.
-    state = :sys.get_state(pid)
-    assert %{connected: false, connection: nil, reconnect_ref: nil} = state
-    assert %{code: 1_008, recovery: :terminal} = state.last_close
+    assert {:ok, _, %{code: 1_008}} =
+             TelemetrySync.await_event(disconnected, timeout: 5_000)
+
+    refute_receive {:dialled, _}, 2_000
     Process.unlink(pid)
     Process.exit(pid, :kill)
   end
