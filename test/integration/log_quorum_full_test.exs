@@ -331,11 +331,20 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert_released(context, :any)
     end
 
-    # What does not read in a block leaves its other differences known, with and without evidence.
-    for {name, change, mark} <- [
-          {"a missing log beside timestamps that disagree", :missing, :disagree},
-          {"an altered log beside timestamps that disagree", :altered, :disagree},
-          {"a missing log beside a field in another spelling", :missing, :respell}
+    # A timestamp that doesn't read, or that a row gives oddly, leaves its block's other differences
+    # known, with and without evidence. A key given twice survives only as JSON text.
+    for {name, change, stamps} <- [
+          {"a missing log beside a false timestamp", :missing, [exact: :false_time]},
+          {"an altered log beside a false timestamp", :altered, [exact: :false_time]},
+          {"a missing log beside a BlockTimestamp", :missing, [alias: :true_time]},
+          {"an altered log beside a BlockTimestamp", :altered, [alias: :true_time]},
+          {"an altered log beside an unreadable timestamp", :altered, [exact: :odd_time]},
+          {"an altered log beside a true, then false timestamp", :altered,
+           [exact: :true_time, exact: :false_time]},
+          {"an altered log beside a false, then true timestamp", :altered,
+           [exact: :false_time, exact: :true_time]},
+          {"an altered log beside a true timestamp given twice", :altered,
+           [exact: :true_time, exact: :true_time]}
         ],
         side <- ["a", "b"],
         evidence? <- [true, false] do
@@ -343,19 +352,14 @@ defmodule Lasso.Integration.LogQuorumFullTest do
         block = block()
         [first | rest] = rows_of(block)
 
-        wrong =
+        [row | others] =
           if unquote(change) == :missing,
             do: rest,
             else: [Map.put(first, "data", "0x" <> String.duplicate("ab", 32)) | rest]
 
-        [row | others] = wrong
-
-        marked =
-          if unquote(mark) == :disagree,
-            do: Map.put(row, "blockTimestamp", "0x1"),
-            else: Map.put(row, "BlockTimestamp", block["header"]["timestamp"])
-
-        rows = &if(&1 == unquote(side), do: [marked | others], else: rows_of(block))
+        marked = [stamped(row, unquote(stamps), block) | Enum.map(others, &Jason.encode!/1)]
+        wrong = {:raw, "[" <> Enum.join(marked, ",") <> "]"}
+        rows = &if(&1 == unquote(side), do: wrong, else: rows_of(block))
 
         served =
           if unquote(evidence?), do: fixture(block), else: %{fixture(block) | block: :absent}
@@ -372,6 +376,25 @@ defmodule Lasso.Integration.LogQuorumFullTest do
           assert %{dispute: :unsettled} = reply
         end
 
+        assert_released(context, :any)
+      end
+    end
+
+    # Such a field may hide a difference, so without evidence neither answer is served.
+    for {name, key, value} <- [
+          {"topics that don't read", "topics", nil},
+          {"a block hash that doesn't read", "blockHash", "0xzz"}
+        ],
+        side <- ["a", "b"] do
+      test "counts #{name} from #{side} as a difference", %{chain: chain} = context do
+        block = block()
+        [first | rest] = rows_of(block)
+        odd = [Map.put(first, unquote(key), unquote(value)) | rest]
+        rows = &if(&1 == unquote(side), do: odd, else: rows_of(block))
+        served = %{fixture(block) | block: :absent}
+        add_upstreams(chain, for(id <- ["a", "b"], do: {id, rows.(id), served}))
+
+        assert %{dispute: :unsettled} = meta(chain, block_filter())
         assert_released(context, :any)
       end
     end
@@ -393,7 +416,9 @@ defmodule Lasso.Integration.LogQuorumFullTest do
           {"absent, with no blockTimestamp on the lane", [], [exact: :true_time],
            {"a", "compared", nil}},
           {"false on the lane, with no evidence to read", [alias: :false_time],
-           [exact: :true_time], {"a", "not_compared", "unread"}}
+           [exact: :true_time], :unsettled},
+          {"alone and true, with no evidence to read", [alias: :true_time], [exact: :true_time],
+           {"a", "not_compared", "unread"}}
         ] do
       test "holds a BlockTimestamp to the header, #{name}", %{chain: chain} = context do
         block = block()
@@ -407,7 +432,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
         end
 
         served =
-          if match?({_, _, "unread"}, expected),
+          if unquote(name =~ "no evidence"),
             do: %{fixture(block) | block: :absent},
             else: fixture(block)
 
@@ -447,18 +472,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       test "holds every blockTimestamp of a row to the header, #{name} from #{side}",
            %{chain: chain} = context do
         block = block()
-        times = %{true_time: block["header"]["timestamp"], false_time: "0x1"}
-        keys = %{exact: "blockTimestamp", alias: "BlockTimestamp"}
-
-        given =
-          for {key, time} <- unquote(stamps), do: ~s(,"#{keys[key]}":"#{times[time]}")
-
-        repeated =
-          for row <- rows_of(block) do
-            json = row |> Map.delete("blockTimestamp") |> Jason.encode!()
-            String.trim_trailing(json, "}") <> Enum.join(given) <> "}"
-          end
-
+        repeated = for row <- rows_of(block), do: stamped(row, unquote(stamps), block)
         raw = {:raw, "[" <> Enum.join(repeated, ",") <> "]"}
         rows = &if(&1 == unquote(side), do: raw, else: rows_of(block))
         add_upstreams(chain, for(id <- ["a", "b"], do: {id, rows.(id), fixture(block)}))
@@ -510,7 +524,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     test "that runs out of time ends in a retryable error", %{chain: chain} = context do
       block = block()
       slow = Map.put(fixture(block), :evidence_ms, 800)
-      add_upstreams(chain, [{"a", [], slow}, {"b", block["logs"], slow}])
+      add_upstreams(chain, [{"a", tl(rows_of(block)), slow}, {"b", rows_of(block), slow}])
 
       {elapsed_us, reply} = :timer.tc(fn -> meta(chain, block_filter()) end)
       assert %{dispute: :proof_late} = reply
@@ -571,11 +585,21 @@ defmodule Lasso.Integration.LogQuorumFullTest do
 
   test "wide proofs holding every evidence and header slot leave one-block checks their evidence",
        %{chain: chain} do
-    hang = &(&1 |> Map.put(:evidence_ms, 3_000) |> Map.put(:by_number, {:slow, 3_000}))
-    hangs = for _ <- 1..4, do: new_chain()
-    for c <- hangs, do: differing_heights(c, 2, hang)
-    narrow = [chain | for(_ <- 1..23, do: new_chain())]
     block = block()
+    heights = [at(block, block_number() - 1), block]
+
+    # Each reads evidence for two blocks and both providers' own headers of them.
+    hang =
+      Map.merge(fixture(blocks(heights)), %{
+        background_observations: false,
+        evidence_ms: 3_000,
+        by_number: {:slow, 3_000}
+      })
+
+    hangs = for _ <- 1..4, do: new_chain()
+    rows = Enum.flat_map(heights, &rows_of/1)
+    for c <- hangs, do: add_upstreams(c, [{"a", rows, hang}, {"b", [], hang}])
+    narrow = [chain | for(_ <- 1..23, do: new_chain())]
 
     slow = Map.put(fixture(block), :evidence_ms, 200)
     for c <- narrow, do: add_upstreams(c, [{"a", block["logs"], slow}, {"b", [], slow}])
@@ -1208,9 +1232,9 @@ defmodule Lasso.Integration.LogQuorumFullTest do
   # that the block is canonical. A check that did not finish clears no conflict, whichever side
   # has the rows.
   describe "a proof whose other side's header is late" do
-    for {name, lane, peer} <- [
-          {"never serves the lane's rows", :logs, :empty},
-          {"never serves the peer's rows", :empty, :logs}
+    for {name, lane, peer, reason} <- [
+          {"never serves the lane's rows", :logs, :empty, :proof_late},
+          {"never serves the peer's rows, for which nothing is read", :empty, :logs, :unsettled}
         ] do
       test name, %{chain: chain} = context do
         block = block()
@@ -1229,7 +1253,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
           {"c", block["logs"], fixture(block)}
         ])
 
-        assert %{dispute: :proof_late} = meta(chain, block_filter())
+        assert %{dispute: unquote(reason)} = meta(chain, block_filter())
         assert_released(context, :any)
       end
     end
@@ -1468,7 +1492,59 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     assert_released(context, :any)
   end
 
+  test "a first provider's unreadable answer beside a readable one is an error",
+       %{chain: chain} = context do
+    [first, second, third] = rows()
+    "0x" <> number = second["blockNumber"]
+    unreadable = [first, Map.put(second, "blockNumber", "0x0" <> number), third]
+    add_upstreams(chain, [{"a", unreadable}, {"b", rows()}])
+
+    assert %{dispute: :unsettled} = meta(chain)
+    assert calls() == %{"a" => 1, "b" => 1}
+    assert_released(context, :any)
+  end
+
   describe "a side that is only behind" do
+    # The ninth missing block is past the proof's cap, so only its own rows can show that no
+    # conflict hides there.
+    for {name, ninth, behind?} <- [
+          {"a readable block", :as_is, true},
+          {"rows that name two blocks", :two_hashes, false},
+          {"rows that name no block", :no_hash, false},
+          {"a row that doesn't read", :null_topics, false}
+        ] do
+      test "is behind by nine heights only when each reads, the ninth with #{name}",
+           %{chain: chain} = context do
+        quiet = %{background_observations: false}
+        {kept, [last]} = Enum.split(rows(Enum.to_list(@from..(@from + 8))), 8)
+        other = "0x" <> String.duplicate("ee", 32)
+
+        ninth =
+          case unquote(ninth) do
+            :as_is -> [last]
+            :two_hashes -> [last, Map.merge(last, %{"logIndex" => "0x1", "blockHash" => other})]
+            :no_hash -> [Map.delete(last, "blockHash")]
+            :null_topics -> [Map.put(last, "topics", nil)]
+          end
+
+        lane = kept ++ ninth
+        add_upstreams(chain, [{"a", lane, quiet}, {"b", [], Map.put(quiet, :block, :absent)}])
+        put_heights(chain, [{"a", @to + 5}, {"b", @from - 1}])
+        reply = meta(chain)
+
+        if unquote(behind?) do
+          assert %{"result" => ^lane, "lasso_meta" => meta} = reply
+
+          assert %{"status" => "not_compared", "reason" => "behind", "not_compared_from" => @from} =
+                   meta["log_check"]["comparison"]
+        else
+          assert %{dispute: :unsettled} = reply
+        end
+
+        assert_released(context, :any)
+      end
+    end
+
     test "is not an error when the short side's head is below the missing tail",
          %{chain: chain} = context do
       quiet = %{background_observations: false}
@@ -2503,6 +2579,15 @@ defmodule Lasso.Integration.LogQuorumFullTest do
     assert_receive {:socket, ^name}, 5_000
     socket = Lasso.Providers.Catalog.lookup_instance_id("public", chain, name)
     await(fn -> Lasso.RPC.Transport.WebSocket.Connection.status(socket).connected end)
+  end
+
+  # A row as JSON text, whose keys can repeat, giving only the timestamps in `stamps`.
+  defp stamped(row, stamps, block) do
+    times = %{true_time: block["header"]["timestamp"], false_time: "0x1", odd_time: "0xzz"}
+    keys = %{exact: "blockTimestamp", alias: "BlockTimestamp"}
+    given = for {key, time} <- stamps, do: ~s(,"#{keys[key]}":"#{times[time]}")
+    json = row |> Map.delete("blockTimestamp") |> Jason.encode!()
+    String.trim_trailing(json, "}") <> Enum.join(given) <> "}"
   end
 
   # Two answers over the newest `width` heights that name the same blocks, the second without the

@@ -28,6 +28,12 @@ defmodule LassoCore.EngineTest do
     ],
     [{100, "0xaa", 1_700_000_100, 1, :unreadable}],
     [{100, "0xaa", 1_700_000_100, 1, "d1"}, {150, "0xbb", 1_700_000_150, 2, :unreadable}],
+    [{100, "0xaa", 1_700_000_100, 1, "d1"}, {150, "0xbb", :unreadable, 2, "d2"}],
+    [
+      {100, "0xaa", 1_700_000_100, 1, "d1"},
+      {150, "0xbb", 1_700_000_150, 2, "d2"},
+      {190, :unreadable, 1_700_000_190, 1, "d4"}
+    ],
     [],
     :unreadable
   ]
@@ -381,7 +387,8 @@ defmodule LassoCore.EngineTest do
     with :other_disproven <- verdict, {:attempt, id} <- outcome.reply, [{lane, peer}] <- proofs do
       {winner, loser} = if roles[id] == :quorum, do: {peer, lane}, else: {lane, peer}
       {unread, known} = Enum.split_with(differences(answers), &(elem(&1, 1) == :unread))
-      assert known != [] and Enum.all?(known, &(elem(&1, 1) == :content)), context
+      assert Enum.all?(known, &(elem(&1, 1) == :content)), context
+      assert :contradicted in loser, context
       assert length(winner) == length(known ++ unread), context
       assert Enum.all?(winner, &(&1 == :matched)), context
       assert Enum.all?(Enum.take(loser, length(known)), &(&1 == :contradicted)), context
