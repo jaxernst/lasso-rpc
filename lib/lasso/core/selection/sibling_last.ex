@@ -48,16 +48,20 @@ defmodule Lasso.RPC.Selection.SiblingLast do
     |> Rank.sibling_last(groups)
   end
 
-  @doc "The known vendor whose host serves the channel's URL, or nil."
-  @spec vendor_group(map()) :: atom() | nil
-  def vendor_group(channel), do: channel |> url() |> url_vendor()
+  defp vendor_group(%{template_provider_config: config, transport: transport})
+       when is_map(config) do
+    url =
+      if transport == :ws,
+        do: Map.get(config, :ws_url),
+        else: Map.get(config, :url) || Map.get(config, :http_url)
 
-  defp url_vendor(url) when is_binary(url) and byte_size(url) <= 2_048 do
-    host = URI.parse(url).host
-    if is_binary(host), do: known_vendor(host |> String.downcase() |> String.trim_trailing("."))
+    if is_binary(url) and byte_size(url) <= 2_048 do
+      host = URI.parse(url).host
+      if is_binary(host), do: known_vendor(String.downcase(host))
+    end
   end
 
-  defp url_vendor(_url), do: nil
+  defp vendor_group(_channel), do: nil
 
   @url_names [:url, :http_url, :ws_url, "url", "http_url", "ws_url"]
 
@@ -98,15 +102,6 @@ defmodule Lasso.RPC.Selection.SiblingLast do
         ip_or_nil
     end
   end
-
-  defp url(%{template_provider_config: config, transport: transport})
-       when is_map(config) do
-    if transport == :ws,
-      do: Map.get(config, :ws_url),
-      else: Map.get(config, :url) || Map.get(config, :http_url)
-  end
-
-  defp url(_channel), do: nil
 
   # A `%` in the host and port, after any user info, as in an IPv6 zone.
   @zoned ~r{^[^:/?#]*://[^/?#]*%[^/?#@]*(?:[/?#]|\z)}
