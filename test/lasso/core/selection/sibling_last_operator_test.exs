@@ -69,19 +69,29 @@ defmodule Lasso.RPC.Selection.SiblingLastOperatorTest do
     end
   end
 
-  test "only a trailing dot changes which vendor a host belongs to" do
-    for {url, vendor} <- [
-          {"https://eth.g.alchemy.com./v2/k", :alchemy},
-          {"https://ETH.G.ALCHEMY.COM:8443", :alchemy},
-          {"https://bü.alchemy.com", :alchemy},
-          {"https://alchemy.io", nil}
+  test "a vendor's host with a trailing dot keeps its place after that vendor refuses" do
+    other = upstream("other", "https://ethereum-rpc.publicnode.com")
+
+    for {url, order} <- [
+          {"https://eth.g.alchemy.com/v2/k", ["other", "head"]},
+          {"https://eth.g.alchemy.com./v2/k", ["head", "other"]}
         ] do
-      channel = %{template_provider_config: %{url: url}, transport: :http}
-      assert SiblingLast.vendor_group(channel) == vendor, url
+      channels = [upstream("head", url), other]
+      ordered = SiblingLast.order(channels, [:alchemy], & &1, fn _channel -> 0 end)
+      assert Enum.map(ordered, & &1.provider_id) == order, url
     end
   end
 
   test "a channel without a provider config has no operator" do
     assert SiblingLast.operator(%{transport: :http}) == nil
+  end
+
+  defp upstream(id, url) do
+    %{
+      provider_id: id,
+      instance_id: id,
+      transport: :http,
+      template_provider_config: %{url: url}
+    }
   end
 end

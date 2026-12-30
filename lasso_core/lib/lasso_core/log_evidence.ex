@@ -20,7 +20,7 @@ defmodule LassoCore.LogEvidence do
   wrong; only receipts do. Only a contradiction rejects the answer.
   """
 
-  alias LassoCore.{LogCompare, LogProof}
+  alias LassoCore.{LogCompare, LogFilter, LogProof}
 
   @max_span 2
   @failed_ttl_us 10_000_000
@@ -151,15 +151,21 @@ defmodule LassoCore.LogEvidence do
           :request | :proven
         ) :: verdict()
   def judge(selectors, evidence, filter, rows, scope \\ :request) do
-    whole =
+    {missing?, whole} =
       case blocks(selectors, evidence, []) do
-        {:ok, blocks} -> compared(blocks, evidence, filter, rows, scope)
-        {:unverified, _reason} = unverified -> unverified
+        {:ok, blocks} -> {false, compared(blocks, evidence, filter, rows, scope)}
+        {:unverified, _reason} = unverified -> {true, unverified}
       end
 
     case selectors do
       [_, _ | _] when is_list(rows) ->
-        first_ranked([ranked(whole, []) | heights(selectors, evidence, filter, rows)])
+        heights = heights(selectors, evidence, filter, rows)
+        malformed = ranked({:unverified, :malformed_answer}, [])
+
+        # Missing evidence says nothing about the answer, so a row that does not read comes first.
+        if missing? and :lists.member(malformed, heights),
+          do: first_ranked([malformed | heights]),
+          else: first_ranked([ranked(whole, []) | heights])
 
       _one ->
         whole
@@ -179,15 +185,23 @@ defmodule LassoCore.LogEvidence do
   # Each requested block is judged on its own evidence and its own rows, whatever the other
   # block's evidence, and the range takes the first verdict in this order: a contradiction, a row
   # naming another block, a log missing where the answer has no row (which its own upstream's
-  # header must confirm), missing evidence, a match. The whole answer is judged too when every
-  # block's evidence is in hand, for rows outside the blocks and their order across them.
+  # header must confirm), a row that does not read, missing evidence, a match. The whole answer is
+  # judged too when every block's evidence is in hand, for rows outside the blocks and their order
+  # across them.
   defp heights(selectors, evidence, filter, rows) do
     :lists.map(
       fn selector ->
         case Map.get(evidence, selector) do
           {kind, %{number: number}} = found when kind in [:verified, :ruled_out] ->
-            in_block = :lists.filter(fn row -> row_number(row) == {:ok, number} end, rows)
-            ranked(at_height(selector, found, filter, in_block), in_block)
+            hash = evidence_hash(found)
+            in_block = in_block(rows, number, others(Map.values(evidence), hash))
+            verdict = at_height(selector, found, filter, in_block)
+
+            if verdict == {:contradicted, :missing} and
+                 unplaced?(rows, number, hash, evidence) and
+                 only_missing?(found, filter, in_block),
+               do: ranked({:unverified, :malformed_answer}, in_block),
+               else: ranked(verdict, in_block)
 
           found ->
             ranked(judge([selector], %{selector => found}, filter, [], :proven), [])
@@ -197,15 +211,40 @@ defmodule LassoCore.LogEvidence do
     )
   end
 
-  # Rows at the block that do not all name its evidence's hash name another block there.
-  defp at_height(selector, found, filter, [_ | _] = in_block) do
-    if named_hash(in_block) == evidence_hash(found),
-      do: judge([selector], %{selector => found}, filter, in_block, :proven),
-      else: {:unverified, :different_block}
+  # The rows at the number, without any that names no single block and has the other's hash: that
+  # hash is no fork here.
+  defp in_block(rows, number, others) do
+    :lists.filter(
+      fn row ->
+        row_number(row) == {:ok, number} and
+          not (:lists.member(row_hash(row), others) and ambiguous?(row))
+      end,
+      rows
+    )
   end
 
-  defp at_height(selector, found, filter, []),
-    do: judge([selector], %{selector => found}, filter, [], :proven)
+  # A log is not shown to be missing while an unreadable row may be it, unless the rows that do
+  # read, and that the receipts judge, are wrong by themselves.
+  defp only_missing?({:verified, block} = found, filter, in_block) do
+    {committed, _reason} = committed(in_block, %{found: found})
+
+    case LogProof.compare([block], filter, committed, :proven) do
+      {:contradicted, :missing, %{altered: 0, extra: 0}} -> true
+      _wrong -> false
+    end
+  end
+
+  defp only_missing?(_found, _filter, _in_block), do: false
+
+  # A row at the block names another one there only by a hash that reads; one that does not is
+  # judged as a malformed row.
+  defp at_height(selector, found, filter, in_block) do
+    hash = evidence_hash(found)
+
+    if :lists.any(fn row -> row_hash(row) not in [{:ok, hash}, :error] end, in_block),
+      do: {:unverified, :different_block},
+      else: judge([selector], %{selector => found}, filter, in_block, :proven)
+  end
 
   defp ranked({:contradicted, :missing} = verdict, []), do: {2, verdict}
   defp ranked({:contradicted, _reason} = verdict, _rows), do: {0, verdict}
@@ -325,9 +364,10 @@ defmodule LassoCore.LogEvidence do
 
   @doc """
   The numbered blocks, with their evidence's hash, whose hash the answering upstream's own
-  header must report before missing logs refuse the answer: the blocks the answer has no row in
-  while their evidence holds a log the filter selects, since such an answer names no block
-  there. Any other verdict needs none, nor does one where any block's rows contradict its evidence.
+  header must report before missing logs refuse the answer: the blocks the answer has no row in,
+  nor an unreadable row that may be in them, while their evidence holds a log the filter
+  selects, since such an answer names no block there. Any other verdict needs none, nor does one
+  where any block's rows contradict its evidence.
   """
   @spec to_confirm(
           verdict(),
@@ -348,7 +388,7 @@ defmodule LassoCore.LogEvidence do
     :lists.flatmap(
       fn
         {:number, number} = selector ->
-          case dispute(verdict, Map.get(evidence, selector), number, {filter, rows}) do
+          case dispute(verdict, Map.get(evidence, selector), number, {filter, rows, evidence}) do
             nil -> []
             hash -> [{selector, hash}]
           end
@@ -361,25 +401,31 @@ defmodule LassoCore.LogEvidence do
   end
 
   defp dispute({:contradicted, :missing}, {:verified, %{hash: hash} = block}, number, answer) do
-    {filter, rows} = answer
-    if LogProof.selects?(block, filter) and not row_at?(rows, number), do: hash
+    {filter, rows, evidence} = answer
+
+    if LogProof.selects?(block, filter) and not row_at?(rows, number) and
+         not unplaced?(rows, number, hash, evidence),
+       do: hash
   end
 
   defp dispute(_verdict, _evidence, _number, _answer), do: nil
 
   @doc """
   The numbered blocks where a row names another hash than the evidence's, each with the first
-  such hash: the block whose receipts judge the answer there.
+  such hash: the block whose receipts judge the answer there. A row that names no single block
+  and has the hash of another selected block's evidence is left out, as `judge/5` leaves it out.
   """
   @spec named_blocks([selector()], %{optional(selector()) => evidence()}, [map()]) ::
           [{selector(), <<_::256>>}]
   def named_blocks(selectors, evidence, rows) do
+    selected = :lists.map(fn selector -> Map.get(evidence, selector) end, selectors)
+
     :lists.flatmap(
       fn
         {:number, number} = selector ->
           case evidence_hash(Map.get(evidence, selector)) do
             nil -> []
-            hash -> other_named(selector, number, hash, rows)
+            hash -> other_named(selector, hash, in_block(rows, number, others(selected, hash)))
           end
 
         {:hash, _hash} ->
@@ -389,14 +435,12 @@ defmodule LassoCore.LogEvidence do
     )
   end
 
-  defp other_named(_selector, _number, _hash, []), do: []
+  defp other_named(_selector, _hash, []), do: []
 
-  defp other_named(selector, number, hash, [row | rest]) do
-    with {:ok, ^number} <- row_number(row),
-         {:ok, named} when named != hash <- row_hash(row) do
-      [{selector, named}]
-    else
-      _same -> other_named(selector, number, hash, rest)
+  defp other_named(selector, hash, [row | rest]) do
+    case row_hash(row) do
+      {:ok, named} when named != hash -> [{selector, named}]
+      _same -> other_named(selector, hash, rest)
     end
   end
 
@@ -447,13 +491,14 @@ defmodule LassoCore.LogEvidence do
 
   @doc """
   The verdict once the answering upstream's own header was read for each block `to_confirm/5`
-  named, none of which named another block: `:same` when the header names the evidence's hash,
-  `:absent` when the upstream has no such block, and `:none` without a header in time. Any block
-  agreeing refuses the answer, since that block's receipts hold the log it left out; otherwise it
-  is unverified and held while other upstreams are tried, as `:unconfirmed` when a header did not
+  named: `:same` when the header names the evidence's hash, the hash it names when that is
+  another, `:absent` when the upstream has no such block, and `:none` without a header in time.
+  Another hash comes only beside a `:same`, since alone it is a dispute. Any block agreeing
+  refuses the answer, since that block's receipts hold the log it left out; otherwise it is
+  unverified and held while other upstreams are tried, as `:unconfirmed` when a header did not
   come, and as `:unreached` when the upstream has not reached the blocks.
   """
-  @spec confirmed(verdict(), [:same | :absent | :none]) :: verdict()
+  @spec confirmed(verdict(), [:same | :absent | :none | <<_::256>>]) :: verdict()
   def confirmed(verdict, outcomes) do
     cond do
       :lists.member(:same, outcomes) -> verdict
@@ -615,8 +660,62 @@ defmodule LassoCore.LogEvidence do
 
   defp row_at?(rows, number), do: :lists.any(fn row -> row_number(row) == {:ok, number} end, rows)
 
-  defp row_number(%{"blockNumber" => number}), do: quantity(number)
-  defp row_number(_row), do: :error
+  # A row that names no single block, since its number does not read or a miscased key gives a
+  # second number or hash, may be in the block at `number` with this hash unless its numbers, or
+  # its hashes, all name the other block and nothing in it names this one.
+  defp unplaced?(rows, number, hash, evidence) do
+    others = others(Map.values(evidence), hash)
+
+    :lists.any(
+      fn row ->
+        ambiguous?(row) and
+          not elsewhere?(numbers(row), hashes(row), {:ok, number}, {:ok, hash}, others)
+      end,
+      rows
+    )
+  end
+
+  defp elsewhere?(numbers, hashes, number, hash, others) do
+    (:lists.all(fn read -> read not in [number, :error] end, numbers) and
+       not :lists.member(hash, hashes)) or
+      (:lists.all(fn read -> :lists.member(read, others) end, hashes) and
+         not :lists.member(number, numbers))
+  end
+
+  # The hashes of the other blocks whose evidence is in hand, as `row_hash/1` reads them.
+  defp others(evidence, hash) do
+    known = :lists.map(fn found -> {:ok, evidence_hash(found)} end, evidence)
+    :lists.filter(fn other -> other not in [{:ok, hash}, {:ok, nil}] end, known)
+  end
+
+  defp ambiguous?(row) do
+    row_number(row) == :error or
+      :lists.any(
+        fn key -> LogFilter.alias_of(key) in ["blockNumber", "blockHash"] end,
+        Map.keys(row)
+      )
+  end
+
+  defp numbers(row),
+    do:
+      :lists.map(
+        fn value -> row_number(%{"blockNumber" => value}) end,
+        spelled(row, "blockNumber")
+      )
+
+  defp hashes(row),
+    do: :lists.map(fn value -> row_hash(%{"blockHash" => value}) end, spelled(row, "blockHash"))
+
+  # The field's value under its own key, nil without one, and under each miscased key.
+  defp spelled(row, _field) when not is_map(row), do: [nil]
+
+  defp spelled(row, field) do
+    keys = :lists.filter(fn key -> LogFilter.alias_of(key) == field end, Map.keys(row))
+    :lists.map(fn key -> Map.get(row, key) end, [field | keys])
+  end
+
+  # Read as the proof reads it, so a row never names a block to one and not to the other.
+  defp row_number(row), do: LogProof.row_number(row)
 
   # Every reader of a row takes either case of the `0x` prefix, so no spelling hides its hash.
   defp row_hash(%{"blockHash" => <<?0, x, hex::binary-size(64)>>}) when x in [?x, ?X] do

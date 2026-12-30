@@ -9,6 +9,7 @@ config :lasso, LassoWeb.Endpoint,
   ],
   check_origin: false,
   code_reloader: true,
+  reloadable_apps: [:lasso, :lasso_core],
   debug_errors: false,
   secret_key_base: "FvHQmKTwY0gU9P0aH8gi9M5rO4+q2qIIhpKjLlMcOqfeN4YubVHibH/rbN3e7OMH",
   watchers: [

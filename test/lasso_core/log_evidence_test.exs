@@ -306,11 +306,27 @@ defmodule LassoCore.LogEvidenceTest do
     assert {:unverified, :unreached} = LogEvidence.confirmed(missing, [:absent, :absent])
   end
 
-  # Each block of a two-block range in one of six states, in both orders; what the shell then does
+  # Each block of a two-block range in one of seven states, in both orders; what the shell then does
   # with the verdict: opens a dispute when rows name another block, and reads the answering
   # upstream's own header for each block `to_confirm/5` names.
-  @states [:matched, :contradicted, :other_block, :omission_named, :omission_unread, :no_evidence]
-  @ranked [:contradicted, :other_block, :omission_named, :omission_unread, :no_evidence, :matched]
+  @states [
+    :matched,
+    :contradicted,
+    :other_block,
+    :omission_named,
+    :omission_unread,
+    :malformed,
+    :no_evidence
+  ]
+  @ranked [
+    :contradicted,
+    :other_block,
+    :omission_named,
+    :omission_unread,
+    :malformed,
+    :no_evidence,
+    :matched
+  ]
 
   for first <- @states, second <- @states do
     test "a two-block range with the first block #{first} and the second #{second}" do
@@ -364,9 +380,233 @@ defmodule LassoCore.LogEvidenceTest do
                  other_block: :dispute,
                  omission_named: {:contradicted, :missing},
                  omission_unread: {:unverified, :unconfirmed},
+                 malformed: {:unverified, :malformed_answer},
                  no_evidence: {:unverified, :evidence_unavailable},
                  matched: :matched
                }[worst]
+    end
+  end
+
+  for {height, at} <- [{"first", 0}, {"second", 1}], hash <- [:named, nil] do
+    test "a log whose block number does not read is not missing from a range's #{height} block, hash #{hash || "unreadable"}" do
+      blocks = [{low, _}, {high, _}] = pair_blocks()
+      selectors = [{:number, low.number}, {:number, high.number}]
+      filter = %{"fromBlock" => hex(low.number), "toBlock" => hex(high.number)}
+
+      evidence =
+        Map.new(blocks, fn {block, _} -> {{:number, block.number}, {:verified, block}} end)
+
+      {_block, logs} = Enum.at(blocks, unquote(at))
+      {other, other_logs} = Enum.at(blocks, 1 - unquote(at))
+
+      unplaced = fn row ->
+        row = Map.put(row, "blockNumber", nil)
+        if unquote(hash), do: row, else: Map.put(row, "blockHash", nil)
+      end
+
+      judge = fn rows ->
+        verdict = LogEvidence.judge(selectors, evidence, filter, rows)
+        {verdict, LogEvidence.to_confirm(verdict, selectors, evidence, filter, rows)}
+      end
+
+      held = {{:unverified, :malformed_answer}, []}
+      assert judge.(Enum.map(logs, unplaced) ++ other_logs) == held
+      assert judge.(List.update_at(logs, 0, unplaced) ++ other_logs) == held
+
+      # A row past the last receipt, which the receipts do not judge, changes nothing.
+      past =
+        Map.merge(List.last(logs), %{"transactionIndex" => hex(9_999), "logIndex" => hex(9_999)})
+
+      assert judge.(List.update_at(logs, 0, unplaced) ++ [past] ++ other_logs) == held
+
+      # A row that reads and is wrong still refuses the answer.
+      altered = &Map.put(&1, "data", "0x" <> String.duplicate("ff", 32))
+      rows = logs |> List.update_at(0, unplaced) |> List.update_at(-1, altered)
+      assert {{:contradicted, _}, []} = judge.(rows ++ other_logs)
+
+      # A row that names one block does not stand for the other's missing logs.
+      if unquote(hash) do
+        assert judge.(Enum.map(logs, unplaced)) ==
+                 {{:contradicted, :missing}, [{{:number, other.number}, other.hash}]}
+      end
+
+      # The same holds while the other block's evidence is missing.
+      evidence = Map.put(evidence, {:number, other.number}, {:unverified, :evidence_late})
+
+      assert {:unverified, :malformed_answer} =
+               LogEvidence.judge(selectors, evidence, filter, Enum.map(logs, unplaced))
+    end
+  end
+
+  # Spellings of a row's block number that the proof does not read, or does not take for a row's
+  # only one: a block judged alone says no more about such a row than the whole answer does.
+  for {label, change} <- [
+        {"no number", quote(do: &Map.delete(&1, "blockNumber"))},
+        {"an integer number", quote(do: &Map.put(&1, "blockNumber", 1))},
+        {"a number that is not hex", quote(do: &Map.put(&1, "blockNumber", "0xzz"))},
+        {"a number with no digits", quote(do: &Map.put(&1, "blockNumber", "0x"))},
+        {"an uppercase prefix",
+         quote(do: &Map.update!(&1, "blockNumber", fn "0x" <> n -> "0X" <> n end))},
+        {"a miscased key",
+         quote(
+           do: &(&1 |> Map.put("blocknumber", &1["blockNumber"]) |> Map.delete("blockNumber"))
+         )},
+        {"a second, miscased key", quote(do: &Map.put(&1, "blocknumber", &1["blockNumber"]))}
+      ],
+      hash <- [:named, :unreadable, :other],
+      at <- [0, 1] do
+    test "a range's block #{at} rows with #{label}, hash #{hash}, are judged as in the whole answer" do
+      blocks = [{low, _}, {high, _}] = pair_blocks()
+      selectors = [{:number, low.number}, {:number, high.number}]
+      filter = %{"fromBlock" => hex(low.number), "toBlock" => hex(high.number)}
+
+      evidence =
+        Map.new(blocks, fn {block, _} -> {{:number, block.number}, {:verified, block}} end)
+
+      hashed =
+        case unquote(hash) do
+          :named -> & &1
+          :unreadable -> &Map.put(&1, "blockHash", nil)
+          :other -> &Map.put(&1, "blockHash", @fork)
+        end
+
+      change = unquote(change)
+
+      rows =
+        blocks
+        |> Enum.with_index()
+        |> Enum.flat_map(fn {{_block, logs}, i} ->
+          if i == unquote(at), do: Enum.map(logs, &(&1 |> change.() |> hashed.())), else: logs
+        end)
+
+      # Another hash names another block only beside a number that reads.
+      expected =
+        if unquote(hash) == :other and unquote(label) == "a second, miscased key",
+          do: :different_block,
+          else: :malformed_answer
+
+      verdict = LogEvidence.judge(selectors, evidence, filter, rows)
+      assert verdict == {:unverified, expected}
+      assert LogEvidence.to_confirm(verdict, selectors, evidence, filter, rows) == []
+    end
+  end
+
+  # Every way the exact and the miscased keys can place the logs of one block of a range at that
+  # block, at the other, at a fork or nowhere, beside the other block's own logs. A block judged
+  # alone calls them missing only when the row can be at the other block alone.
+  for at <- [0, 1] do
+    test "a range's block #{at} logs that name no single block are judged as in the whole answer" do
+      pair = pair_blocks()
+      [{low, _}, {high, _}] = pair
+      {here, logs} = Enum.at(pair, unquote(at))
+      {there, other_logs} = Enum.at(pair, 1 - unquote(at))
+      selectors = [{:number, low.number}, {:number, high.number}]
+      filter = %{"fromBlock" => hex(low.number), "toBlock" => hex(high.number)}
+      evidence = Map.new(pair, fn {block, _} -> {{:number, block.number}, {:verified, block}} end)
+      late = Map.put(evidence, {:number, there.number}, {:unverified, :evidence_late})
+
+      field = fn name, place ->
+        case {name, place} do
+          {_name, :none} -> nil
+          {"blockHash", :fork} -> @fork
+          {_name, :here} -> hd(logs)[name]
+          {_name, :there} -> hd(other_logs)[name]
+        end
+      end
+
+      cases =
+        for number <- [:here, :there, :none],
+            hash <- [:here, :there, :fork, :none],
+            number_alias <- [:absent, :here, :there, :none],
+            hash_alias <- [:absent, :here, :there, :fork, :none],
+            number == :none or number_alias != :absent or hash_alias != :absent,
+            do: {number, hash, number_alias, hash_alias}
+
+      wrong =
+        Enum.reject(cases, fn {number, hash, number_alias, hash_alias} ->
+          numbers = Enum.reject([number, number_alias], &(&1 == :absent))
+          hashes = Enum.reject([hash, hash_alias], &(&1 == :absent))
+          by_number? = Enum.all?(numbers, &(&1 == :there)) and :here not in hashes
+          by_hash? = Enum.all?(hashes, &(&1 == :there)) and :here not in numbers
+
+          named =
+            [
+              {"blockNumber", number, "blockNumber"},
+              {"blockHash", hash, "blockHash"},
+              {"blocknumber", number_alias, "blockNumber"},
+              {"blockhash", hash_alias, "blockHash"}
+            ]
+            |> Enum.reject(fn {_key, place, _name} -> place == :absent end)
+            |> Map.new(fn {key, place, name} -> {key, field.(name, place)} end)
+
+          rows = Enum.map(logs, &Map.merge(&1, named)) ++ other_logs
+
+          expected =
+            cond do
+              hash == :fork and number != :none ->
+                {{:unverified, :different_block}, []}
+
+              by_number? or by_hash? ->
+                {{:contradicted, :missing}, [{{:number, here.number}, here.hash}]}
+
+              true ->
+                {{:unverified, :malformed_answer}, []}
+            end
+
+          verdict = LogEvidence.judge(selectors, evidence, filter, rows)
+          to_confirm = LogEvidence.to_confirm(verdict, selectors, evidence, filter, rows)
+          alone = LogEvidence.judge(selectors, late, filter, rows)
+
+          {verdict, to_confirm} == expected and match?({:contradicted, _}, alone) == by_number?
+        end)
+
+      assert wrong == []
+    end
+  end
+
+  test "a row that is not an object may be a range's missing log" do
+    blocks = [{low, logs}, {high, high_logs}] = pair_blocks()
+    selectors = [{:number, low.number}, {:number, high.number}]
+    filter = %{"fromBlock" => hex(low.number), "toBlock" => hex(high.number)}
+    evidence = Map.new(blocks, fn {block, _} -> {{:number, block.number}, {:verified, block}} end)
+
+    for row <- [nil, 1, "0x1", []], rows <- [[row | high_logs], [row | tl(logs)] ++ high_logs] do
+      verdict = LogEvidence.judge(selectors, evidence, filter, rows)
+      assert verdict == {:unverified, :malformed_answer}
+      assert LogEvidence.to_confirm(verdict, selectors, evidence, filter, rows) == []
+    end
+  end
+
+  test "block numbers padded with any number of zeros match in a range as in one block" do
+    blocks = [{low, _}, {high, _}] = pair_blocks()
+    selectors = [{:number, low.number}, {:number, high.number}]
+    filter = %{"fromBlock" => hex(low.number), "toBlock" => hex(high.number)}
+    evidence = Map.new(blocks, fn {block, _} -> {{:number, block.number}, {:verified, block}} end)
+    pad = fn "0x" <> n -> "0x" <> String.duplicate("0", 70) <> n end
+    rows = for {_block, logs} <- blocks, row <- logs, do: Map.update!(row, "blockNumber", pad)
+
+    assert LogEvidence.judge(selectors, evidence, filter, rows) == :matched
+  end
+
+  test "a repeated key at one block of a range hides no transaction hash mismatch at the other" do
+    [{low, low_logs}, {high, high_logs}] = pair_blocks()
+    selectors = [{:number, low.number}, {:number, high.number}]
+
+    evidence = %{
+      {:number, low.number} => {:verified, low},
+      {:number, high.number} => {:verified, high}
+    }
+
+    filter = %{"fromBlock" => hex(low.number), "toBlock" => hex(high.number)}
+    repeated = &Enum.map(&1, fn row -> Map.put(row, :repeated, true) end)
+    renamed = &Enum.map(&1, fn row -> Map.put(row, "transactionHash", @some_hash) end)
+
+    for rows <- [
+          repeated.(low_logs) ++ renamed.(high_logs),
+          renamed.(low_logs) ++ repeated.(high_logs)
+        ] do
+      assert {:unverified, :transaction_hash_mismatch} =
+               LogEvidence.judge(selectors, evidence, filter, rows)
     end
   end
 
@@ -419,6 +659,25 @@ defmodule LassoCore.LogEvidenceTest do
     assert [] = LogEvidence.named_blocks([selector], evidence, ctx.logs)
     assert [] = LogEvidence.named_blocks([selector], %{}, forked)
     assert [] = LogEvidence.named_blocks([{:hash, ctx.block.hash}], evidence, forked)
+  end
+
+  test "named_blocks/3 leaves out a row that names no single block and has the other's hash" do
+    [{first, [log | _]}, {second, [next | _]}] = pair_blocks()
+    [n, m] = selectors = [{:number, first.number}, {:number, second.number}]
+    evidence = %{n => {:verified, first}, m => {:verified, second}}
+    fork = @fork |> String.trim_leading("0x") |> Base.decode16!(case: :mixed)
+
+    forked = Map.put(log, "blockHash", @fork)
+
+    unclear =
+      Map.merge(next, %{"blockHash" => log["blockHash"], "blockhash" => next["blockHash"]})
+
+    assert LogEvidence.named_blocks(selectors, evidence, [forked, unclear]) == [{n, fork}]
+
+    # An earlier answer's fork, still among the evidence, is not the range's other block.
+    earlier = Map.put(evidence, {:hash, fork}, {:verified, %{first | hash: fork}})
+    unclear_fork = Map.put(forked, "blockhash", log["blockHash"])
+    assert LogEvidence.named_blocks(selectors, earlier, [unclear_fork]) == [{n, fork}]
   end
 
   test "unbacked/2 lists the blocks the rows leave out, unless a row names another hash", ctx do
@@ -583,6 +842,7 @@ defmodule LassoCore.LogEvidenceTest do
 
   defp rows_in(state, _logs) when state in [:omission_named, :omission_unread], do: []
   defp rows_in(:other_block, logs), do: Enum.map(logs, &Map.put(&1, "blockHash", @fork))
+  defp rows_in(:malformed, logs), do: Enum.map(logs, &Map.put(&1, "blockHash", nil))
 
   defp rows_in(:contradicted, logs),
     do: List.update_at(logs, -1, &Map.put(&1, "data", "0x" <> String.duplicate("ff", 32)))

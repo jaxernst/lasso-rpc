@@ -191,7 +191,7 @@ chains:
         priority: 2
         url: "https://base-rpc.publicnode.com"
         ws_url: "wss://base-rpc.publicnode.com"
-        subscribe_new_heads: false
+        subscribe_new_heads: true
         capabilities:
           unsupported_categories: [debug, trace, txpool]
           unsupported_methods: ["eth_protocolVersion"]

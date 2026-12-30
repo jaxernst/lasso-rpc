@@ -7,6 +7,14 @@ defmodule Lasso.PrometheusEndpointIntegrationTest do
 
   alias Lasso.Observability.Prometheus
 
+  # The exporter keeps rows for every chain earlier files used. These tests measure the
+  # exporter itself, so the file starts it again with empty tables.
+  setup_all do
+    :ok = Supervisor.terminate_child(Prometheus.Observer, Prometheus)
+    {:ok, _pid} = Supervisor.restart_child(Prometheus.Observer, Prometheus)
+    :ok
+  end
+
   test "a real HTTP scrape exposes bounded request and current route evidence", %{chain: chain} do
     setup_providers([%{id: "metrics_probe", profile: "public", behavior: :healthy}])
 

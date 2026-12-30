@@ -207,6 +207,7 @@ defmodule LassoCore.Classify do
   @result_size_violation_patterns [
     # Provider-specific result size limits (retriable on premium providers)
     "query returned more than",
+    "query exceeds max results",
     "result set too large",
     "result limit exceeded",
     "too many results",
@@ -305,13 +306,17 @@ defmodule LassoCore.Classify do
     # PublicNode
     "this range of parameters is not supported",
     {"exceeds maximum block range", :block_span},
-    # geth with --rpc.rangelimit: "exceed maximum block range: 10000"
-    {:exceed_maximum_block_range, :block_span},
+    # "exceed maximum block range: 10000" (geth with --rpc.rangelimit), "maximum block range: 10,000 blocks"
+    {:maximum_block_range, :block_span},
     # "eth_getLogs is limited to 5,000 block range" (BlockPI),
     # or "eth_getLogs is limited to a 5,000 range"
     {:getlogs_limited_block_range, :block_span},
     # "block range greater than 1000 max"
     {:block_range_greater_than_max, :block_span},
+    # "query spans 65537 blocks, but only 10000 are allowed for this request"
+    {:block_span_allowance, :block_span},
+    # It also accompanies result-size refusals, so it claims no dimension.
+    :requested_blocks_allowance,
     "invalid block range",
     {"max is 1k blocks", :block_span},
     {"eth_getlogs requests with up to", :block_span},
@@ -988,8 +993,8 @@ defmodule LassoCore.Classify do
   defp pattern_matches?(message, :ranges_over),
     do: Regex.match?(~r/\branges over [0-9]+ blocks are not supported\b/, message)
 
-  defp pattern_matches?(message, :exceed_maximum_block_range),
-    do: Regex.match?(~r/\bexceed maximum block range[: =]+\d[\d,]*\b/, message)
+  defp pattern_matches?(message, :maximum_block_range),
+    do: Regex.match?(~r/\bmaximum block range[: =]+\d[\d,]*\b/, message)
 
   defp pattern_matches?(message, :getlogs_limited_block_range),
     do:
@@ -1000,6 +1005,20 @@ defmodule LassoCore.Classify do
 
   defp pattern_matches?(message, :block_range_greater_than_max),
     do: Regex.match?(~r/\bblock range greater than\s+\d[\d,]*\s+max\b/, message)
+
+  defp pattern_matches?(message, :block_span_allowance) do
+    Regex.match?(
+      ~r/\bquery spans\s+\d[\d,]*\s+blocks(?:\s+\([^()\r\n]*\))?,\s*but only\s+\d[\d,]*\s+are allowed for this request\b/,
+      message
+    ) or
+      Regex.match?(
+        ~r/\bblock range\b[^\r\n]*?\bmaximum allowed is\s+\d[\d,]*\s+blocks\b/,
+        message
+      )
+  end
+
+  defp pattern_matches?(message, :requested_blocks_allowance),
+    do: Regex.match?(~r/\bmaximum allowed number of requested blocks is\s+\d[\d,]*\b/, message)
 
   defp pattern_matches?(message, :method_not_allowed),
     do: Regex.match?(~r/\bmethod [a-z][a-z0-9]*_\w+ not allowed\b/, message)

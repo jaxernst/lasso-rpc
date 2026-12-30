@@ -1,4 +1,4 @@
-# Mutants of lib/lasso_core/classify/retry_after.ex that survive the core tests and vectors, by id, status and reason.
+# Mutants of lasso_core/lib/lasso_core/classify/retry_after.ex that survive the core tests and vectors, by id, status and reason.
 # Every other mutant must be killed. Ids hash the edit's place in the source, so a change to the
 # module can retire or rename them, and the check fails until this list is reviewed.
 831738ca47be	survived	equivalent: the swapped clauses' patterns cannot overlap

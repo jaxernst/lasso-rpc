@@ -603,7 +603,7 @@ application or revert error, finishes the request at once with its own error. A
 fallback-eligible failure is held and the next candidate is tried. When the request runs out
 of candidates, sends or time, `choose_error` in the Engine picks, in order:
 
-1. a held `eth_getLogs` range-limit error, keeping the one with the tightest range cap;
+1. a held `eth_getLogs` range-limit error, keeping the one with the widest stated range cap;
 2. for candidate or send exhaustion, a held typed head-policy rejection;
 3. the latest held error in a definitive client or revert category (`:execution_revert`,
    `:invalid_params`, `:invalid_request`, `:parse_error`, `:client_error` or `:user_error`);
@@ -982,8 +982,9 @@ The fetch skips a route that refuses `eth_getBlockByNumber`, `eth_getBlockByHash
 learned for system reads, and any provider with a declared `request_budget` in every role, the
 answering one included, whether its spec spells the key as an atom or a string. With no route left the answer is served unverified with `no_evidence_route`. It
 reads from the first route, and from the second only when the first lacks the block, fails,
-runs out of time or returns evidence that does not verify. A numbered block above the chain's
-consensus height gets no second route, so polling for a block that does not exist yet costs one
+runs out of time or returns evidence that does not verify, and a request it serves is still
+running. Once they have all ended, the first route's reads finish for the cache and no other route
+is read. A numbered block above the chain's consensus height gets no second route, so polling for a block that does not exist yet costs one
 header read. One route's reads get at most 2 s together, so a fetch holds its slot for about
 4 s at worst, and reads still out on the first route are stopped when the fetch moves on. The
 fetch reads the header first, as a system request pinned to its route, outside the request's
@@ -996,7 +997,9 @@ that they are that block's even if the upstream moves to another at its height, 
 shows that any waiting filter's bloom admits the block, unless the node already holds a verified block
 under the header's hash, which is then used and credited to the route that named the hash.
 Evidence is credited to the route that supplied it when it arrives. A node runs at most 32
-fetches. Verified headers and blocks are cached by hash, shared by the chain's profiles, and
+fetches, and each header read made for one answer, to name, cross-check or back its block, counts
+as one until it ends. With none free the read is not made: the header is missing, as if it had
+not come in time, but its provider is not marked as failed. Verified headers and blocks are cached by hash, shared by the chain's profiles, and
 evicted oldest first past 64 MB for the node. A header is kept only when nothing is cached
 under its hash, so polls of one block neither rewrite nor recount it. An entry is found only by hash, since a header
 proves only its own hash: a numbered block always reads its header from a route, and a verified
@@ -1033,10 +1036,17 @@ outside their receipts, and leave the answer unverified (`beyond_receipts`) unle
 the answer contradicts the evidence. Otherwise `LogProof.compare` judges the answer. In a range
 of two blocks each block gets its own verdict, from its own evidence and the rows at its number,
 and the range takes the first in this order: a contradiction, rows naming another block, a log
-missing where the answer has no row, missing evidence, a match. When both blocks' evidence is in
-hand the whole answer is judged too, for its order across the blocks and for rows outside them.
-So a conflict at one block opens a dispute, and a contradiction there refuses the answer, while
-the other block's evidence is missing. A match on another operator's evidence still needs the answering
+missing where the answer has no row, a row Lasso can't read, missing evidence, a match. When both
+blocks' evidence is in hand the whole answer is judged too, for its order across the blocks and
+for rows outside them. So while the other block's evidence is missing, a conflict at one block
+opens a dispute, a contradiction there refuses the answer, and a row Lasso can't read there holds
+it. A row whose block number `LogProof` does not read, or that has a miscased `blockNumber` or
+`blockHash` key, may be in either block, unless its numbers, or its hashes, all name the other block
+and nothing in it names this one: a log is not called missing while such a row may be it, unless the
+rows there that do read, up to the last receipt, are altered or extra. While the other block's
+evidence is missing, rows past the last receipt, or whose transaction hashes the receipts disagree
+with, do not hold the answer: it is served unverified. A match on another operator's evidence still
+needs the answering
 upstream to name each numbered block its rows leave out, since an empty answer names no block:
 its own header, read within the remaining wait, must report the evidence's hash. Another hash, a
 null block, a late or failed read, or a route that cannot serve headers leaves the match served
@@ -1842,8 +1852,8 @@ connection uses it, so a refusal takes effect for a hostname as its connections
 are replaced, and for a literal origin on its next send. Identity probes and
 head polls count a refusal as local, so it leaves provider health and readiness
 unchanged; a failed connect or TLS handshake still counts against the upstream.
-A WebSocket connection treats the same result as a failed connection and follows
-its reconnect handling.
+When the resolver refuses a WebSocket connection, no circuit records a failure
+either, and the connection retries on its reconnect schedule.
 
 ### Shared provider capacity
 
@@ -2075,17 +2085,19 @@ WebSocket batches run one item at a time in a socket-owned batch worker using th
 
 ### Purity
 
-The request core lives in `lib/lasso_core/`, under the `LassoCore.` namespace, in the same
-application as the OTP shell. `LassoCore.Purity` (`tools/core_purity.ex`) is a compiler
-tracer, enabled in `mix.exs`, that lets a core module call only other core modules and a
-fixed list of functions. Clocks, processes, ETS, persistent terms, configuration, logging,
-telemetry, randomness, atom creation, term-order sorting and open protocol conversion are not
-on the list, so a clock reaches the core only as an integer argument. A core module may not
+The request core lives in `lasso_core/lib/lasso_core/`, under the `LassoCore.` namespace, in
+the `lasso_core` Mix project that the OTP shell takes as a path dependency.
+`LassoCore.Purity` (`lasso_core/tools/core_purity.ex`) is a compiler tracer, enabled in
+`lasso_core/mix.exs` and the root `mix.exs`, that lets a core module call only other core
+modules and a fixed list of functions. Clocks, processes, ETS, persistent terms,
+configuration, logging, telemetry, randomness, atom creation, term-order sorting and open
+protocol conversion are not on the list, so a clock reaches the core only as an integer
+argument. A core module may not
 call a function value, call a module known only at runtime, or dispatch on a protocol, so it
 can neither call nor dispatch on its inputs. `Mix.Tasks.Compile.CorePurity` checks the compiled
-modules as well, and requires each file in `lib/lasso_core/` to hold one module. A violation
-fails the build; `test/lasso_core/purity_test.exs` plants each kind and checks the build
-refuses it.
+modules as well, and requires each file in `lasso_core/lib/lasso_core/` to hold one module. A
+violation fails the build; `test/lasso_core/purity_test.exs` plants each kind and checks the
+build refuses it.
 
 ### Engine evidence
 
@@ -2105,7 +2117,7 @@ refuses it.
 
 `scripts/check` is the local and CI gate. It runs the
 format check, the test compile with warnings as errors, a check that no compile-connected
-cycle runs through `lib/lasso_core/`, Credo, the `test/lasso_core` suite and
+cycle runs through `lasso_core/`, Credo, the `test/lasso_core` suite and
 `scripts/request-cost --check`. `--full` adds the dev compile, Dialyzer, the full and tagged
 suites, the harness and the distribution tests. CI runs each part of `--full`
 (`--part static|suite|tagged|harness`) as its own job and splits the tagged suites and the

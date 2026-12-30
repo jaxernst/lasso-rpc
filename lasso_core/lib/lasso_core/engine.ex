@@ -472,7 +472,7 @@ defmodule LassoCore.Engine do
   defp settle(state, {:local, reason}),
     do: finish(state, choose_error(state, reason), {:settled, reason})
 
-  # Range refusals rank first; between two, the narrower cap wins, and on equal caps the earlier
+  # Range refusals rank first; between two, the wider cap wins, and on equal caps the earlier
   # send, so a compared request's two concurrent first sends hold the same error whichever
   # arrives first.
   defp hold_error(state, id, category, evidence \\ %{}) do
@@ -486,7 +486,7 @@ defmodule LassoCore.Engine do
           preferred
 
         {@range_priority, held, old_cap} when priority == @range_priority ->
-          if narrower?(cap, old_cap) or (cap == old_cap and id < held),
+          if wider?(cap, old_cap) or (cap == old_cap and id < held),
             do: {priority, id, cap},
             else: preferred
 
@@ -511,7 +511,7 @@ defmodule LassoCore.Engine do
   defp later({held, _} = last, {id, _}) when held > id, do: last
   defp later(_last, failure), do: failure
 
-  defp narrower?(cap, old_cap), do: is_integer(cap) and (old_cap == nil or cap < old_cap)
+  defp wider?(cap, old_cap), do: is_integer(cap) and (old_cap == nil or cap > old_cap)
 
   # In a compared request, a refusal of the range's width or of its result's size ranks with range
   # advice, so the comparison's extra send never puts another provider's error in its place.

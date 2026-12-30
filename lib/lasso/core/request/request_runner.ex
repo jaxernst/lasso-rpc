@@ -157,6 +157,7 @@ defmodule Lasso.RPC.RequestRunner do
         candidate(skipped(%{state | walk: walk}), id, binding)
 
       {:refused, refusal, walk} ->
+        :ok = LogEvidence.close(state.evidence)
         walk = Shell.effect({:release_answer, :held, :profile_not_found}, walk)
         Shell.finish({:capture_refused, refusal}, walk)
 
@@ -248,6 +249,7 @@ defmodule Lasso.RPC.RequestRunner do
       {nil, {:capture_refused, refusal}, ctx, _held} ->
         case Shell.caller_and_deadline(ctx, walk.guard) do
           :ok ->
+            :ok = LogEvidence.close(state.evidence)
             {walk, _attempts} = retire_runner_error(%{walk | ctx: ctx}, state.attempts)
             Shell.finish({:capture_refused, refusal}, walk)
 
