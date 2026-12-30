@@ -563,6 +563,25 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert_released(context, :any)
     end
 
+    test "never serve a peer's rows of another block over a lane whose rows name two",
+         %{chain: chain, canonical: canonical, side: side} = context do
+      mixed = [canonical |> rows_of() |> hd(), side |> rows_of() |> List.last()]
+      either = {:blocks, %{side: side, canonical: canonical}}
+
+      add_upstreams(chain, [
+        {"a", mixed, fixture(canonical)},
+        {"b", rows_of(side), fixture(side)},
+        {"c", rows_of(canonical), Map.put(fixture(either), :by_number, blocks([canonical]))}
+      ])
+
+      assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}, dispute: dispute} =
+               meta(chain, block_filter())
+
+      assert dispute == :third_named_other
+
+      assert_released(context, :any)
+    end
+
     # The lane is rightly empty, though its own header and one other instance's lag on a block with
     # rows. A header read to judge the peer's false row names the lane's empty block.
     test "never disprove a lane without rows whose own header one of two other instances disputes",

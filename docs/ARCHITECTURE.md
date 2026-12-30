@@ -856,9 +856,9 @@ heights at once; the first two steps run together, and each later step waits for
 - for rows their own header disowns, the receipts of the block they name, by hash, with the
   other side's provider asked last. An answer without rows there is judged against the same
   receipts;
-- when the sides name different blocks somewhere and at least one side is not disproven,
-  headers by number for every differing height from one instance of a known operator that
-  answered neither side, within the request's routing scope, so that with one side disproven a
+- when the sides name different blocks somewhere, or one side's rows name two at one height,
+  and at least one side is not disproven, headers by number for every differing height from
+  one instance of a known operator that answered neither side, within the request's routing scope, so that with one side disproven a
   third header can still refute the other; an instance that does not return them all in time
   gives way to the next, which is asked for all of them again, though the headers it did return
   can still refute a side, and a block one answer has no evidence of yet is fetched by hash;

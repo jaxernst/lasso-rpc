@@ -296,7 +296,9 @@ defmodule LassoCore.LogEvidence do
       else: proven_block(selector, evidence, filter, rows)
   end
 
-  defp two_blocks?(rows) do
+  @doc "Whether these rows of one height name two blocks; an unreadable hash names none."
+  @spec two_blocks?([map()]) :: boolean()
+  def two_blocks?(rows) do
     hashes = :lists.filter(fn hash -> hash != :error end, :lists.map(&row_hash/1, rows))
     length(:lists.uniq(hashes)) > 1
   end

@@ -752,7 +752,8 @@ defmodule Lasso.RPC.LogEvidence do
         do: {n, hash}
   end
 
-  # Sides naming different blocks are told apart by one instance of an operator that answered
+  # Sides naming different blocks, or one side naming two at a height, which leaves the other
+  # side to be checked, are told apart by one instance of an operator that answered
   # neither: its headers by number for every differing block, read at once, each holding one of
   # the node's header slots. An instance that does not return all of them in time gives way to the
   # next, which is asked for all of them again, while the proof's deadline allows; the headers it
@@ -779,7 +780,9 @@ defmodule Lasso.RPC.LogEvidence do
         Enum.any?(numbers, fn n ->
           lane = named_in(rows.lane, n)
           peer = named_in(rows.peer, n)
-          lane != nil and peer != nil and lane != peer
+
+          (lane != nil and peer != nil and lane != peer) or
+            Enum.any?([:lane, :peer], &two_blocks?(rows[&1], n))
         end)
 
     candidate? =
@@ -833,6 +836,9 @@ defmodule Lasso.RPC.LogEvidence do
     confirmed = disprove(confirmed, verdicts, rows, own_heads, pairs ++ third_heads, numbers)
     {confirmed, bound, third, refuted, named}
   end
+
+  defp two_blocks?(%{} = by_block, n), do: LogEvidence.two_blocks?(Map.get(by_block, n, []))
+  defp two_blocks?(_unreadable, _n), do: false
 
   # The blocks a side's rows name that only the other side's own header names too.
   defp named_by_other(own_heads, rows, numbers) do
