@@ -526,20 +526,29 @@ dispatch, cancel, timer and finish, and its events are start, result, timeout an
   against the new catalog and skips attempts already in the request ledger. Its deadline
   and remaining dispatch budget still apply.
 - `{:cancel, id, reason}` gives `:winner`, `:deadline`, `:caller` or `:revoked`.
-- `{:timer, at_us}` stays in the vocabulary; the Engine never emits it.
+- `{:timer, at_us}` sets the next wait under the log quorum policy. The serial policy never
+  emits it.
 - `{:finish, %{v: 1, reply: reply, sends: sends, ending: ending}}` names the answer (an
   attempt to serve, a held error, a stop or a local error), the number of sends and why the
   request ended.
 - The events are `{:start, %{}, scope, beliefs}`, `{:result, id, result}`, `:timeout` and
   `{:abort, :caller_gone | {:revoked, binding}}`.
 
-`start` accepts only the policy the runner sends: `settle: :first_accepted`, a positive
-`max_sends` (the request's dispatch limit), `hedge_after_us: :none` and an optional
-`dispatched_error` (`:replay_safe`, `:broadcast` or `:captured_broadcast`), with an empty
-request map in the start event. A request therefore runs one attempt at a time, every dispatch
-is a plain request, and the runner delivers the deadline as `:timeout`; the Engine emits no
-timer. Any other policy or start fails its function clause. A later budgeted hedge design
-widens the policy again with its own transcripts.
+The runner sends one of two policies, and any other policy or start fails its function clause.
+Both carry a positive `max_sends` (the request's dispatch limit), `hedge_after_us: :none` and an
+optional `dispatched_error` (`:replay_safe`, `:broadcast` or `:captured_broadcast`). A later
+budgeted hedge design widens the policy again with its own transcripts.
+
+- `settle: :first_accepted` is the default, with an empty request map in the start event. The
+  request runs one attempt at a time, every dispatch is a plain request, and the runner delivers
+  the deadline as `:timeout`.
+- `settle: {:log_quorum, settings}` serves only wide `eth_getLogs` ranges under
+  `verify_logs: full`, with `%{log_range: {from, to}}` in the start event. The serial walk above
+  is its lane. Beside the lane's first send the Engine dispatches one `:quorum` attempt with
+  binding `:peer`, on a send beyond `max_sends`. A difference sends one `:evidence` dispatch
+  whose request is `{:log_proof, blocks}`, which spends no send. The runner delivers `:timeout`
+  at the earlier of the timer and the deadline, and the finish adds `log_quorum: verdict`.
+  [Wide log answer settlement](#wide-log-answer-settlement) describes the rest.
 
 A plain read takes two steps: `:start` dispatches the first attempt as `:primary`, or
 finishes at once when the deadline has already passed, and its `{:ok, route}` result finishes
