@@ -90,6 +90,11 @@ Wider ranges and Lasso's own reads are never checked.
 
 `verified` means the logs match the block's receipts and two providers run by different operators, as far as their addresses show, named that block, or the caller named it by hash. It doesn't mean every provider was asked, or that the block is final: near the tip, two providers can both be on a block that is later replaced.
 
+A first answer with no logs for a numbered block whose receipts hold a matching one gives the client a
+retryable error, since Lasso can't tell whether the answer left them out or the block was replaced.
+The same error ends a request when a later provider has logs for a block where the answer being held has
+none, and the two can't be settled. A retry can give the same error.
+
 Evidence reads count against your provider plans, and an answer can wait up to 500 ms for them.
 [Log verification](LOG_VERIFICATION.md) says what each verdict means, how Lasso tells operators
 apart, and the limits; [Log evidence check](ARCHITECTURE.md#log-evidence-check) says how evidence
