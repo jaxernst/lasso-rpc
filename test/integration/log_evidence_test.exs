@@ -290,6 +290,32 @@ defmodule Lasso.Integration.LogEvidenceTest do
            }
   end
 
+  # The chain's block has none of the wanted logs, and `a` says so. Its header call reaches a node
+  # still on the abandoned block that `b` holds, whose receipts do have some.
+  for order <- [~w(b c), ~w(c b)] do
+    test "logs of an abandoned block never replace a right empty answer whose header read is stale, then #{Enum.join(order, ", ")}",
+         %{chain: chain} do
+      others = %{"b" => {"b", expected(), block()}, "c" => {"c", [], without_wanted()}}
+      add_upstreams(chain, [{"a", [], block()} | Enum.map(unquote(order), &others[&1])])
+
+      response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
+
+      assert response["result"] in [[], nil],
+             "served #{response["lasso_meta"]["selected_provider"]["id"]}'s logs after " <>
+               inspect({Enum.map(verdicts(), &{&1.verdict, &1.reason, &1.basis}), calls()})
+    end
+
+    test "a false empty answer is replaced beside two providers on its block, then #{Enum.join(order, ", ")}",
+         %{chain: chain} do
+      others = for name <- unquote(order), do: {name, expected(), block()}
+      add_upstreams(chain, [{"a", [], block()} | others])
+
+      assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+      assert result == expected()
+      assert_verdict({:contradicted, :missing}, :independent)
+    end
+  end
+
   test "logs short of the filter's trailing null positions are served returned or left out", %{
     chain: chain
   } do
