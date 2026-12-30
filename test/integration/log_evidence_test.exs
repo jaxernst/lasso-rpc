@@ -1956,7 +1956,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     # b's reads go on after the answer until its route time runs out, 500 ms after its header.
     # Nobody waits for the block by then, so a is never read for it.
     assert_receive {:upstream, "b", "eth_getBlockReceipts"}, 5_000
-    Process.sleep(1_000)
+    await_no_fetch()
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
@@ -2026,7 +2026,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert get_block_logs(chain, first)["result"] == first["logs"]
     assert_verdict({:unverified, :evidence_late}, :none)
     assert_receive {:upstream, "b", "eth_getBlockReceipts"}, 5_000
-    Process.sleep(1_000)
+    await_no_fetch()
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
@@ -3540,6 +3540,18 @@ defmodule Lasso.Integration.LogEvidenceTest do
       {:upstream, name, method} -> drain(Map.update(acc, {name, method}, 1, &(&1 + 1)))
     after
       0 -> acc
+    end
+  end
+
+  # A fetch gives its slot back when it ends, after it has decided whether to read a second route.
+  defp await_no_fetch(attempts \\ 100) do
+    case :ets.lookup(:lasso_log_evidence, :fetches) do
+      [{:fetches, 0}] ->
+        :ok
+
+      _running when attempts > 0 ->
+        Process.sleep(20)
+        await_no_fetch(attempts - 1)
     end
   end
 

@@ -699,17 +699,34 @@ defmodule Lasso.RPC.LogEvidence do
   # the spare, if the fetch has one and a request still waits for the block.
   defp next_route(%{spare: [route]} = fetch, {:unverified, _reason} = evidence) do
     note_route(fetch, evidence)
-    fetch = %{fetch | spare: [], subscribers: queued_joins(fetch.subscribers)}
+    fetch = take_joins(%{fetch | spare: []})
 
-    if Enum.any?(fetch.subscribers, &waiting?/1),
-      do: collect(use_route(fetch, route)),
-      else: finish(fetch, evidence)
+    if awaited?(fetch) do
+      collect(use_route(fetch, route))
+    else
+      fetch = unclaim(fetch)
+
+      if awaited?(fetch),
+        do: collect(use_route(fetch, route)),
+        else: finish(fetch, evidence)
+    end
   end
 
   defp next_route(fetch, evidence) do
     note_route(fetch, evidence)
     finish(fetch, evidence)
   end
+
+  # The claim goes before the last look for joins, so a request that joined while the fetch was
+  # giving up still gets the spare.
+  defp unclaim(fetch) do
+    :ets.delete_object(@table, fetch.claim)
+    take_joins(fetch)
+  end
+
+  defp take_joins(fetch), do: %{fetch | subscribers: queued_joins(fetch.subscribers)}
+
+  defp awaited?(fetch), do: Enum.any?(fetch.subscribers, &waiting?/1)
 
   # A request that ended without closing its plan has a dead process.
   defp waiting?({_alias, _filter, {pid, closed}}),
