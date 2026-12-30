@@ -15,7 +15,7 @@ defmodule Lasso.Core.Transport.LogBlocks do
   the comparison counts as a difference.
 
   The block's `blockTimestamp` is kept apart from the digest, so one that doesn't read hides no
-  other difference. It is an integer, `:missing` when no row carries one, `:unreadable` when
+  other difference. It is in whole seconds, `:missing` when no row carries one, `:unreadable` when
   none reads, and `{:partial, n}` when `n` is the one value that reads but a row leaves it out,
   gives it twice, under a case variant of the key or in a way that doesn't read. Two values that
   read and differ make the digest `:unreadable`. A row without a readable `blockNumber`, or an
@@ -99,7 +99,7 @@ defmodule Lasso.Core.Transport.LogBlocks do
   defp time(value) do
     case quantity(value) do
       :error -> :unreadable
-      n -> n
+      n -> LassoCore.LogCompare.seconds(n)
     end
   end
 

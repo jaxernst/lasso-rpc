@@ -238,6 +238,18 @@ defmodule Lasso.Core.Transport.LogBlocksTest do
       end
     end
 
+    test "a blockTimestamp one row gives in milliseconds is no difference", %{
+      rows: rows,
+      range: range
+    } do
+      {spelled, n} = at(rows, 7, &put(&1, "blockTimestamp", milliseconds(&1)))
+      assert compare(rows, spelled, range) == :agree
+      assert compare(spelled, spelled, range) == :agree
+
+      {beside, ^n} = at(rows, 7, &(&1 ++ [{"blockTimestamp", milliseconds(&1)}]))
+      assert compare(rows, beside, range) == {:differ, [{n, :unread}], :none}
+    end
+
     test "a false BlockTimestamp counts as a difference", %{rows: rows, range: range} do
       spell = &rename(put(&1, "blockTimestamp", "0x1"), "blockTimestamp", "BlockTimestamp")
       {spelled, n} = at(rows, 7, spell)
@@ -362,6 +374,9 @@ defmodule Lasso.Core.Transport.LogBlocksTest do
   def null_timestamp(row), do: put(row, "blockTimestamp", nil)
   def no_timestamp(row), do: List.keydelete(row, "blockTimestamp", 0)
   def short_hash(row), do: put(row, "blockHash", "0x" <> String.duplicate("ab", 31))
+
+  defp milliseconds(row),
+    do: "0x" <> Integer.to_string(quantity(get(row, "blockTimestamp")) * 1_000, 16)
 
   def json_number(row),
     do: put(row, "logIndex", {:raw, Integer.to_string(quantity(get(row, "logIndex")))})
