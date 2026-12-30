@@ -314,7 +314,7 @@ defmodule LassoCore.EngineTest do
 
     check_quorum_sends(run, policy, roles, cancels, outcome, context)
     check_quorum_reply(settings, roles, reports, outcome, context)
-    check_quorum_evidence(settings, roles, reports, outcome, context)
+    check_quorum_evidence(roles, reports, outcome, context)
     check_no_dispatch_after_abort(before, context)
   end
 
@@ -362,7 +362,7 @@ defmodule LassoCore.EngineTest do
     end
   end
 
-  defp check_quorum_evidence(settings, roles, reports, %{log_quorum: verdict} = outcome, context) do
+  defp check_quorum_evidence(roles, reports, %{log_quorum: verdict} = outcome, context) do
     answers = answers(roles, reports)
     operators = Enum.map(Map.values(answers), &Map.get(&1, :operator))
 

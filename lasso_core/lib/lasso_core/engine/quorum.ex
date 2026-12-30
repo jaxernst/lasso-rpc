@@ -24,9 +24,9 @@ defmodule LassoCore.Engine.Quorum do
   large to read is served as `{:unavailable, :too_large}`.
   An `:unread` block is no disagreement, since the digest cannot tell whether its rows differ:
   when the proof is late or inconclusive and every difference is `:unread`, the answer is
-  served with the comparison unavailable. When the proof is late or inconclusive and every
-  difference is a block only the lane holds rows in, the lane's answer holds everything the
-  peer's does and is served as `{:unavailable, :proof_late}` or `{:unavailable, :unsettled}`.
+  served with the comparison unavailable. When the proof is late, every difference is a block
+  only the lane holds rows in and no header it read speaks to them, the lane's answer is served
+  as `{:unavailable, :proof_late}`: a check that did not finish takes no answer away.
   An answer proven wrong is never served, so two contradicted answers end in an error. Whether an
   unresolved disagreement returns an error or serves the lane's answer marked is `on_dispute`:
   `:error` or `:serve_marked`.
@@ -35,32 +35,39 @@ defmodule LassoCore.Engine.Quorum do
   lane failure the peer's answer is awaited until its deadline and served.
 
   Verdicts: `:agreed`; `:settled` when every difference is `:unread` and the proof matched both
-  sides on all of them; `:other_disproven`, or `{:other_disproven, from}` when the shorter
-  side's tail from `from` went uncompared, when the proof contradicted only the other side, and
-  `{:other_disproven, from | nil, :proof_late}` when that proof was cut at its deadline;
+  sides on all of them; `:other_disproven` when the proof contradicted only the other side, and
+  `{:other_disproven, :proof_late}` when that proof was cut at its deadline;
   `{:disputed, :both_disproven | :unsettled | :proof_late | :third_named_other | :header_gap}`;
   `{:unavailable, reason}`; and `:none` when there is no answer to settle.
 
+  A block where only one answer has rows names no block for the empty side: that side may have
+  left the logs out, or stand on another branch of a reorg, and no header read beside it tells
+  the two apart, since the provider's header, the peer and a third instance can all still name
+  the abandoned block. Such a height is decided only by receipts that hold no matching log
+  there, the empty side's `:matched`. Without them that side is never served over the rows and
+  the rows are never served over it, and the request ends in the dispute error; a short lane is
+  never served marked either. `:omitted` says the empty side's own header named the block whose
+  receipts hold logs: evidence of a dispute, not a contradiction. Two exceptions keep the
+  lane's rows: a late proof, above, and a peer that is behind, below.
+
   The lane's answer is given up only when receipts disprove it, which the shell's proof reports
-  as a contradiction, or when its own provider shows it lacks the block (behind).
+  as a contradiction.
   A third instance naming the peer's block is no proof against the lane, since in a reorg every
   lagging provider holds the same abandoned block. The lane is served as
   `{:unavailable, :unsettled}` when another operator backs it: one instance of a third operator,
   by its header by number, named the lane's block, and not the peer's, at every differing
   height, the lane's rows matching evidence of that block at each, or a header of another
   operator, the peer's own included, named the block the lane's rows name at every difference
-  but those where only the lane has rows (`backed`). That is agreement, not proof. Nothing backs
-  the peer.
+  (`backed`). That is agreement, not proof. Nothing backs the peer.
 
-  A contradicted answer is ruled out before lag is considered: two contradicted answers end in an
-  error, and one is never served, whichever side is short. The side left is
+  Two contradicted answers end in an error, and one is never served. The side left is
   served over a contradicted one only when no instance of a third operator, by its header by
   number, named a block at a differing height that the side's rows are not of: rows bound to or
   naming another hash, or rows its evidence contradicts. With evidence against both sides the
   verdict is `{:disputed, :third_named_other}`. A third header that is late or absent is evidence
   against no one.
 
-  When neither side is contradicted and neither is behind, the peer is never served. The lane is
+  When neither side is contradicted, the peer is never served. The lane is
   served as `{:unavailable, :unsettled}` when the proof covered every observed difference,
   matched the lane on each differing block with evidence the proof attributes to an instance
   that answered neither side, and matched the peer nowhere, unless the peer's rows or own header
@@ -71,21 +78,14 @@ defmodule LassoCore.Engine.Quorum do
   block, the lane's answer is served as `{:unavailable, :beyond_receipts}`, and otherwise the
   dispute stays.
 
-  A side whose only difference is a missing tail, from block `from` on, is behind rather than in
-  dispute when its own provider lacks `from`: its own header read in the proof found no such
-  block, or its tracked head, fresh when its attempt was sent, is below it. Two calls to one
-  provider can land on machines a block apart, so a null header shows lag only when nothing
-  known contradicts it: a fresh head at or above `from`, or a header that provider returned at
-  or above `from`, rules lag out, and a dispute that lag would otherwise have settled is
-  reported as `{:disputed, :header_gap}`. The tail from `from` on
-  was never compared, so between two answers the proof contradicted nowhere the verdict is
-  `{:unavailable, {:behind, from}}`: the longer is served when the proof matched it on `from`
-  and no third instance's header named another block at `from`, and the lane's answer
-  otherwise. That match chooses the answer; it does not extend the comparison. When the shorter answer is contradicted, the longer is served as
-  `{:other_disproven, from}`. When the longer answer is contradicted and the lane is short, the
-  lane's answer is served as `{:unavailable, {:behind, from}}`; when the lane is the longer,
-  contradicted side, the peer's short answer is known incomplete and the request ends in the
-  dispute error.
+  A peer whose only difference is a missing tail, from block `from` on, is behind rather than in
+  dispute when its tracked head, fresh when its attempt was sent, is below `from` and nothing the
+  proof read says otherwise: no header its provider returned at or above `from`, and none that
+  names another block than the lane's rows do. The lane's answer is then served as
+  `{:unavailable, {:behind, from}}`: the tail was never compared, and a peer that has not
+  reached it cannot show that the lane's blocks are canonical. A null header or an unknown head
+  shows no lag, since a block can also be missing from a branch. A dispute over a missing tail
+  whose short side's own header at `from` was null is reported as `{:disputed, :header_gap}`.
   """
 
   alias LassoCore.LogCompare
@@ -173,11 +173,11 @@ defmodule LassoCore.Engine.Quorum do
   def peer(quorum, peer), do: %{quorum | peer: peer}
 
   @doc """
-  Per proven block and side, `:matched`, `:contradicted` or `:unproven`, and per side the blocks
-  whose own header read found no block (`facts.missing`) or a header (`facts.reached`); a
-  failed read proves neither. `facts.cut` is true when the proof ran to its deadline with a read
-  not back in time; a disagreement it leaves unsettled is then `:proof_late`, and an answer served
-  over a disproven one says so.
+  Per proven block and side, `:matched`, `:contradicted`, `:omitted` or `:unproven`, and per
+  side the blocks whose own header read found no block (`facts.missing`) or a header
+  (`facts.reached`); a failed read proves neither. `facts.cut` is true when the proof ran to its
+  deadline with a read not back in time; a disagreement it leaves unsettled is then `:proof_late`,
+  and an answer served over a disproven one says so.
   """
   @spec proven(map(), term()) :: map()
   def proven(
@@ -208,8 +208,7 @@ defmodule LassoCore.Engine.Quorum do
   end
 
   # Per side, the blocks its own provider answered with no header (`missing`), with a header
-  # (`reached`) or with a header naming another block (`forked`), those where a third instance's
-  # header named a block other than the evidence's (`contested`), those whose rows matched
+  # (`reached`) or with a header naming another block (`forked`), those whose rows matched
   # evidence of the block they name (`bound`), those where the header by number of the one third
   # instance that returned them all named that same block (`corroborated`), those where any third
   # instance's named a block the side's rows are not of (`refuted`), those where a header of
@@ -221,7 +220,6 @@ defmodule LassoCore.Engine.Quorum do
       missing: numbers(facts, :missing, side),
       reached: numbers(facts, :reached, side),
       forked: numbers(facts, :forked, side),
-      contested: numbers(facts, :contested, side),
       bound: numbers(facts, :bound, side),
       corroborated: numbers(facts, :corroborated, side),
       backed: numbers(facts, :backed, side),
@@ -238,7 +236,6 @@ defmodule LassoCore.Engine.Quorum do
       missing: [],
       reached: [],
       forked: [],
-      contested: [],
       bound: [],
       corroborated: [],
       backed: [],
@@ -373,7 +370,7 @@ defmodule LassoCore.Engine.Quorum do
     until = min(now_us + proof, deadline_us - @margin_us)
 
     if until <= now_us do
-      {quorum, late(quorum, blocks)}
+      {quorum, unresolved(quorum, blocks, :proof_late)}
     else
       chosen = choose(blocks, cut, most)
       {%{quorum | proof: {:pending, chosen, until}}, {:prove, chosen, until}}
@@ -382,7 +379,7 @@ defmodule LassoCore.Engine.Quorum do
 
   def decide(%{compared: {:differ, blocks, _}, proof: {:pending, _, until}} = quorum, now, _) do
     if now >= until,
-      do: {quorum, late(quorum, blocks)},
+      do: {quorum, unresolved(quorum, blocks, :proof_late)},
       else: {quorum, {:hold, until}}
   end
 
@@ -393,68 +390,65 @@ defmodule LassoCore.Engine.Quorum do
       ),
       do: {quorum, settle(quorum, blocks, chosen, lane, peer)}
 
-  defp late(quorum, blocks) do
-    case behind(quorum) do
-      {_short, from} -> own(quorum, :winner, {:unavailable, {:behind, from}})
-      :none -> dispute(quorum, blocks, :proof_late)
-    end
-  end
-
-  # One contradicted block disproves its side, and an answer proven wrong is never served.
-  # Disproven answers are ruled out first, whichever side lags; lag only chooses
-  # between the answers left. The side left is served over a disproven one only when no third
-  # instance's header named, at a differing height, a block its rows are not of: with evidence
-  # against both sides, the dispute stays.
+  # One contradicted block disproves its side, and an answer proven wrong is never served. The side
+  # left is served only when receipts show it left nothing out at a height where it has no rows and
+  # the other does, and no third instance's header named, at a differing height, a block its rows
+  # are not of: with evidence against both sides, the dispute stays.
   defp settle(%{peer: {:answer, peer_id, _, _, _}} = quorum, blocks, chosen, lane, peer) do
-    case {:lists.member(:contradicted, lane), :lists.member(:contradicted, peer), behind(quorum)} do
-      {true, true, _} ->
+    case {:lists.member(:contradicted, lane), :lists.member(:contradicted, peer)} do
+      {true, true} ->
         refuse(:both_disproven)
 
-      {false, true, {:a, from}} ->
-        own(quorum, :winner, {:unavailable, {:behind, from}})
+      {false, true} ->
+        cond do
+          lacks?(quorum, blocks, :a) -> refuse(undecided_reason(quorum))
+          refuted?(quorum, :a) -> unsettled(quorum, :third_named_other)
+          true -> own(quorum, :winner, disproven(quorum))
+        end
 
-      {false, true, lag} ->
-        if refuted?(quorum, :a),
-          do: unsettled(quorum, :third_named_other),
-          else: own(quorum, :winner, disproven(quorum, lag))
+      {true, false} ->
+        cond do
+          lacks?(quorum, blocks, :b) -> refuse(undecided_reason(quorum))
+          refuted?(quorum, :b) -> refuse(:third_named_other)
+          true -> {:finish, {:attempt, peer_id}, :winner, :winner, disproven(quorum)}
+        end
 
-      {true, false, {:b, _from}} ->
-        refuse(undecided_reason(quorum))
-
-      {true, false, lag} ->
-        if refuted?(quorum, :b),
-          do: refuse(:third_named_other),
-          else: {:finish, {:attempt, peer_id}, :winner, :winner, disproven(quorum, lag)}
-
-      {false, false, {short, from}} ->
-        lag(quorum, short, from, if(short == :a, do: peer, else: lane), chosen)
-
-      {false, false, :none} ->
+      {false, false} ->
         undecided(quorum, blocks, length(chosen) == length(blocks), lane, peer)
     end
   end
 
   # A proof cut at its deadline may have left out the third header that refutes the side left,
   # so the answer says the proof was late.
-  defp disproven(%{proof: {:done, _, _, _, %{cut: true}}}, lag),
-    do: {:other_disproven, from(lag), :proof_late}
+  defp disproven(%{proof: {:done, _, _, _, %{cut: true}}}), do: {:other_disproven, :proof_late}
+  defp disproven(_quorum), do: :other_disproven
 
-  defp disproven(_quorum, {_short, from}), do: {:other_disproven, from}
-  defp disproven(_quorum, :none), do: :other_disproven
+  # Whether `side` has no rows at a height where the other does, without receipts that hold no
+  # matching log there.
+  defp lacks?(%{proof: proof}, blocks, side) do
+    proven = by_block(proof, %{})
+    only = {:only, other(side)}
 
-  defp from({_short, from}), do: from
-  defp from(:none), do: nil
+    :lists.any(
+      fn {number, kind} ->
+        {lane, peer} = Map.get(proven, number, {:unasked, :unasked})
+        kind == only and if(side == :a, do: lane, else: peer) != :matched
+      end,
+      blocks
+    )
+  end
 
   defp refuted?(%{proof: {:done, _, _, _, sides}}, side) do
     %{refuted: refuted} = Map.fetch!(sides, side)
     refuted != []
   end
 
-  # Neither answer is disproven nor behind: only the lane is served, settled when the proof
-  # matched both sides on every unread difference, and otherwise marked unsettled where a third
-  # instance's evidence or another operator's header backs it. A block where either side has rows
-  # its receipts cannot judge settles for neither side: when every difference is one, the lane is
-  # served uncompared, and otherwise the dispute stays.
+  # Neither answer is disproven: only the lane is served, settled when the proof matched both
+  # sides on every unread difference, and otherwise marked unsettled where a third instance's
+  # evidence or another operator's header backs it. No backing settles a block where only one
+  # answer has rows. A block where either side has rows its receipts cannot judge settles for
+  # neither side: when every difference is one, the lane is served uncompared, and otherwise the
+  # dispute stays.
   defp undecided(%{proof: proof} = quorum, blocks, whole, lane, peer) do
     {:done, chosen, _lane, _peer, %{a: %{beyond: beyond_a}, b: %{beyond: beyond_b}}} = proof
 
@@ -462,11 +456,14 @@ defmodule LassoCore.Engine.Quorum do
       :lists.filter(fn {number, _kind} -> :lists.member(number, beyond_a ++ beyond_b) end, chosen)
 
     cond do
+      lacks?(quorum, blocks, :a) or lacks?(quorum, blocks, :b) ->
+        unresolved(quorum, blocks, undecided_reason(quorum))
+
       whole and beyond != [] and length(beyond) == length(chosen) ->
         own(quorum, :winner, {:unavailable, :beyond_receipts})
 
       beyond != [] ->
-        dispute(quorum, blocks, undecided_reason(quorum))
+        unresolved(quorum, blocks, undecided_reason(quorum))
 
       whole and matched?(lane) and matched?(peer) and unread?(blocks) ->
         own(quorum, :winner, :settled)
@@ -475,7 +472,7 @@ defmodule LassoCore.Engine.Quorum do
         own(quorum, :winner, {:unavailable, :unsettled})
 
       true ->
-        dispute(quorum, blocks, undecided_reason(quorum))
+        unresolved(quorum, blocks, undecided_reason(quorum))
     end
   end
 
@@ -501,13 +498,9 @@ defmodule LassoCore.Engine.Quorum do
   end
 
   # The lane is backed where another operator's header named the block its rows name at every
-  # difference but those where only the lane has rows. Nothing backs the peer.
+  # difference. Nothing backs the peer.
   defp backed?(%{proof: {:done, chosen, _lane, _peer, %{a: %{backed: backed}}}}) do
-    backed != [] and
-      :lists.all(
-        fn {number, kind} -> kind == {:only, :a} or :lists.member(number, backed) end,
-        chosen
-      )
+    :lists.all(fn {number, _kind} -> :lists.member(number, backed) end, chosen)
   end
 
   # Sides that name different blocks are told apart by one third instance: a side whose rows
@@ -536,88 +529,33 @@ defmodule LassoCore.Engine.Quorum do
       )
   end
 
-  # Neither answer is disproven: the longer is served when the proof matched it where the short
-  # side stops, no third instance's header named another block there and none refuted the longer
-  # at any height, and the lane's otherwise. Either way the tail from `from` on went uncompared.
-  defp lag(
-         %{proof: {:done, _, _, _, %{a: %{contested: contested}}}} = quorum,
-         short,
-         from,
-         long,
-         chosen
-       ) do
-    verdict = {:unavailable, {:behind, from}}
+  # The first block of the lane's tail when the peer is known not to have reached it: every
+  # difference is a block after the peer's last where only the lane has rows, the peer's head,
+  # fresh when its attempt was sent, is below the first, and no header the proof read says
+  # otherwise.
+  defp behind(%{compared: {:differ, [{from, _} | _] = blocks, :b}, peer: peer} = quorum) do
+    {:answer, _, _, _, head} = peer
+    %{a: %{forked: forked, refuted: refuted}, b: %{reached: reached}} = read(quorum)
 
-    if short == :a and :lists.nth(index(chosen, from), long) == :matched and
-         not :lists.member(from, contested) and not refuted?(quorum, :b),
-       do: served_peer(quorum, verdict),
-       else: own(quorum, :winner, verdict)
+    if lane_holds_all?(blocks) and is_integer(head) and head < from and forked == [] and
+         refuted == [] and not :lists.any(fn number -> number >= from end, reached),
+       do: from,
+       else: :none
   end
 
-  # The side cut short and the first block it lacks, when every difference is a block only the
-  # other side holds and the short side's own provider is known not to have the first of them.
-  defp behind(quorum) do
-    case lag_of(quorum) do
-      {:behind, short, from} -> {short, from}
-      _other -> :none
-    end
-  end
+  defp behind(_quorum), do: :none
 
-  # The short side of a missing tail, as `{:behind, side, from}` when its own provider lacks
-  # `from`, or `{:gap, side, from}` when its own header read found no block at `from` but its
-  # fresh head or a header it returned at or above `from` shows the provider has it there.
-  defp lag_of(%{compared: {:differ, [{from, _} | _] = blocks, short}} = quorum)
-       when short in [:a, :b] do
-    long = other(short)
-
-    if :lists.all(fn {_number, kind} -> kind == {:only, long} end, blocks),
-      do: {lacks(quorum, short, from), short, from},
-      else: :none
-  end
-
-  defp lag_of(_quorum), do: :none
-
-  # A null own header at `from` shows lag unless something already known says the provider has
-  # the block: a tracked head at or above it, fresh when the attempt was sent, or a header its
-  # provider returned at or above it. Without a null header, only a fresh head below `from` does.
-  defp lacks(%{proof: proof} = quorum, side, from) do
-    head =
-      case Map.fetch!(quorum, if(side == :a, do: :lane, else: :peer)) do
-        {:answer, _, _, _, head} -> head
-        _none -> :unknown
-      end
-
-    %{missing: absent, reached: reached} =
-      case proof do
-        {:done, _, _, _, sides} -> Map.fetch!(sides, side)
-        _not_done -> no_facts()
-      end
-
-    has? =
-      (is_integer(head) and head >= from) or :lists.any(fn number -> number >= from end, reached)
-
-    cond do
-      has? and :lists.member(from, absent) -> :gap
-      has? -> :reached
-      :lists.member(from, absent) or is_integer(head) -> :behind
-      true -> :unknown
-    end
-  end
-
-  defp served_peer(%{peer: {:answer, id, _, _, _}}, verdict),
-    do: {:finish, {:attempt, id}, :winner, :winner, verdict}
-
-  defp index(chosen, number), do: index(chosen, number, 1)
-  defp index([{number, _} | _], number, at), do: at
-  defp index([_ | rest], number, at), do: index(rest, number, at + 1)
+  # What the proof's headers said about each side, nothing while it is still out.
+  defp read(%{proof: {:done, _, _, _, sides}}), do: sides
+  defp read(_quorum), do: %{a: no_facts(), b: no_facts()}
 
   defp other(:a), do: :b
   defp other(:b), do: :a
 
   defp matched?(values), do: :lists.all(fn value -> value == :matched end, values)
 
-  # The first block of a cut-short side's missing tail goes first: one proven block there
-  # disproves the short side. Observed differences go before unread blocks.
+  # The first block of a cut-short side's missing tail goes first: the short side's own header
+  # there can show it isn't behind. Observed differences go before unread blocks.
   defp choose(blocks, cut, most) do
     first = tail_start(blocks, cut)
     rest = :lists.filter(fn block -> not :lists.member(block, first) end, blocks)
@@ -639,26 +577,52 @@ defmodule LassoCore.Engine.Quorum do
 
   defp unread?(blocks), do: :lists.all(fn {_number, kind} -> kind == :unread end, blocks)
 
-  # Unread blocks are no disagreement: the digest could not tell whether their rows differ. A
-  # check that did not finish takes no answer away: when every difference is a block only the
-  # lane holds rows in, the lane's answer holds everything the peer's does and is served with the
-  # comparison unavailable.
-  defp dispute(quorum, blocks, reason) do
+  # What a disagreement no receipts decided ends in. A lane without rows where the peer has some
+  # may have left them out, so it is never returned. Unread blocks are no disagreement: the
+  # digest could not tell whether their rows differ. A check that did not finish takes no answer
+  # away: when every difference is a block only the lane holds rows in and nothing it read speaks
+  # to them, the lane's answer is served with the comparison unavailable.
+  defp unresolved(quorum, blocks, reason) do
+    from = behind(quorum)
+
     cond do
-      unread?(blocks) -> own(quorum, :winner, {:unavailable, :unread})
-      lane_holds_all?(blocks) -> own(quorum, :winner, {:unavailable, reason})
-      true -> unsettled(quorum, gap(quorum, reason))
+      lacks?(quorum, blocks, :a) ->
+        refuse(gap(quorum, reason))
+
+      from != :none ->
+        own(quorum, :winner, {:unavailable, {:behind, from}})
+
+      unread?(blocks) ->
+        own(quorum, :winner, {:unavailable, :unread})
+
+      reason == :proof_late and lane_holds_all?(blocks) and silent?(quorum) ->
+        own(quorum, :winner, {:unavailable, :proof_late})
+
+      true ->
+        unsettled(quorum, gap(quorum, reason))
     end
   end
 
-  # A dispute that a null own header would have made lag, had nothing shown its provider has the
-  # block, is reported as `:header_gap`.
-  defp gap(quorum, reason) do
-    case lag_of(quorum) do
-      {:gap, _side, _from} -> :header_gap
-      _other -> reason
-    end
+  # Whether an unfinished proof read nothing that bears on blocks only the lane has rows in.
+  defp silent?(%{proof: {:done, _, _, peer, sides}}) do
+    %{a: %{forked: forked, refuted: refuted}, b: %{missing: missing, reached: reached}} = sides
+
+    forked == [] and refuted == [] and missing == [] and reached == [] and
+      :lists.all(fn verdict -> verdict == :unproven end, peer)
   end
+
+  defp silent?(_quorum), do: true
+
+  # A dispute over a missing tail whose short side's own provider returned no header where the
+  # tail starts is reported as `:header_gap`.
+  defp gap(%{compared: {:differ, [{from, _} | _] = blocks, short}} = quorum, reason)
+       when short in [:a, :b] do
+    %{missing: missing} = Map.fetch!(read(quorum), short)
+    tail? = :lists.all(fn {_number, kind} -> kind == {:only, other(short)} end, blocks)
+    if tail? and :lists.member(from, missing), do: :header_gap, else: reason
+  end
+
+  defp gap(_quorum, reason), do: reason
 
   defp lane_holds_all?(blocks),
     do: :lists.all(fn {_number, kind} -> kind == {:only, :a} end, blocks)

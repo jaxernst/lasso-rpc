@@ -337,7 +337,7 @@ defmodule Lasso.RPC.LogQuorum do
 
     proven =
       Enum.count(differences, fn {_n, _kind, sides} ->
-        Enum.any?(Tuple.to_list(sides), &(&1 in [:matched, :contradicted]))
+        Enum.any?(Tuple.to_list(sides), &(&1 in [:matched, :contradicted, :omitted]))
       end)
 
     {status, reason, from} = status(verdict)
@@ -369,8 +369,7 @@ defmodule Lasso.RPC.LogQuorum do
   defp status(:settled), do: {:settled, nil, nil}
   defp status({:settled, reason}), do: {:settled, reason, nil}
   defp status(:other_disproven), do: {:other_disproven, nil, nil}
-  defp status({:other_disproven, from}), do: {:other_disproven, nil, from}
-  defp status({:other_disproven, from, reason}), do: {:other_disproven, reason, from}
+  defp status({:other_disproven, reason}), do: {:other_disproven, reason, nil}
   defp status({:unavailable, {:behind, from}}), do: {:not_compared, :behind, from}
   defp status({:unavailable, {:peer_refused, reason}}), do: {:not_compared, flat(reason), nil}
   defp status({:unavailable, reason}), do: {:not_compared, flat(reason), nil}

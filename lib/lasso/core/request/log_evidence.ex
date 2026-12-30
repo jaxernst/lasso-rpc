@@ -278,22 +278,21 @@ defmodule Lasso.RPC.LogEvidence do
   @doc """
   Each side's verdict on the named blocks of two wide `eth_getLogs` answers to `criteria`, in
   the blocks' order, read by `deadline_us` (monotonic microseconds). A block is fetched by the
-  hash a side's rows all name, or by number for a fork or when no side names one hash, through
-  the same fetch, cache and route order as a covered answer; a fetch this starts reads every
-  upstream of either side's operator last. Independence is by operator: an upstream counts as
-  a third only when its operator is known and is neither side's. A side the evidence's block
-  leaves out is `:contradicted` only on its own upstream's header, unless a header from a third
-  upstream names another hash in time. `facts.own_source` names, per side, the blocks whose
-  evidence came from an upstream of that side's operator, `facts.third_source` the blocks whose
-  evidence came from a third upstream, `facts.missing` the blocks that side's own upstream
-  answered with no block, so has not reached, and `facts.reached` those it answered with a
-  header, `facts.forked` among them those whose header named another block, `facts.contested`
-  the blocks where the third upstream's header read beside it named a block other than the
-  evidence's, and `facts.beyond` the blocks where that side has rows the evidence's receipts
-  cannot judge. A failed read is in none, and evidence from an upstream whose operator is unknown
-  is in neither source list. `facts.cut` is true when the proof ran to `deadline_us`, so a read
-  it made did not come back in time.
-  Without `verify_logs: full` every block is `:unproven` and nothing is read.
+  hash a side's rows all name, or by number for a fork or when no side names one hash, through the
+  same fetch, cache and route order as a covered answer; a fetch this starts reads every upstream
+  of either side's operator last. Independence is by operator: an upstream counts as a third only
+  when its operator is known and is neither side's. A side without rows in a block whose receipts
+  hold logs is `:omitted`, never `:contradicted`, and only when its own upstream's header names
+  that block and no header from a third upstream names another hash in time: it returned nothing
+  that names a block, so it may stand on another branch. `facts.own_source` names, per side, the
+  blocks whose evidence came from an upstream of that side's operator, `facts.third_source` the
+  blocks whose evidence came from a third upstream, `facts.missing` the blocks that side's own
+  upstream answered with no block, so has not reached, and `facts.reached` those it answered with
+  a header, `facts.forked` among them those whose header named another block, and `facts.beyond`
+  the blocks where that side has rows the evidence's receipts cannot judge. A failed read is in
+  none, and evidence from an upstream whose operator is unknown is in neither source list.
+  `facts.cut` is true when the proof ran to `deadline_us`, so a read it made did not come back in
+  time. Without `verify_logs: full` every block is `:unproven` and nothing is read.
   """
   @spec prove(
           RequestContext.t(),
@@ -432,7 +431,6 @@ defmodule Lasso.RPC.LogEvidence do
       missing: none,
       reached: none,
       forked: none,
-      contested: none,
       beyond: none,
       bound: none,
       corroborated: none,
@@ -647,17 +645,11 @@ defmodule Lasso.RPC.LogEvidence do
          )}
       end)
 
-    contested =
-      Map.new(verdicts, fn {side, _by} ->
-        {side, Enum.sort(for {{^side, n, :third}, :other} <- outcomes, do: n)}
-      end)
-
     {confirmed, {judged, third_heads},
      %{
        missing: missing,
        reached: reached,
        forked: forked,
-       contested: contested,
        refuted: refuted(plan, rows, verdicts, selectors, own_heads, outcomes)
      }}
   end
@@ -780,7 +772,7 @@ defmodule Lasso.RPC.LogEvidence do
   # own header names the lane's block, another operator backs the lane, and that instance's header
   # refutes nothing there. A header backs rows only by the block they name, so a block the other
   # side's own header names is fetched too. A side fails against the block its rows name, or its
-  # own header where it has none, once that block's receipts contradict it (`disprove/7`).
+  # own header where it has none, once that block's receipts say otherwise (`disprove/7`).
   defp corroborate(
          plan,
          {sides, rows},
@@ -801,7 +793,9 @@ defmodule Lasso.RPC.LogEvidence do
 
     candidate? =
       fork? and
-        Enum.any?([:lane, :peer], &(:contradicted not in confirmed[&1]))
+        Enum.any?([:lane, :peer], fn side ->
+          not Enum.any?(confirmed[side], &(&1 in [:contradicted, :omitted]))
+        end)
 
     {lane, _raw} = sides.lane
     {peer, _raw} = sides.peer
@@ -868,20 +862,21 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   # A side without rows at a height is held to the block its own header names, unless a third
-  # header names another block there, as in `after_header/4`. Rows are dated once more, now that
-  # every header the proof reads is in.
+  # header names another block there, as in `after_header/4`, and left logs out at most: a header
+  # read beside an empty answer doesn't show which block it was read from. Rows are dated once
+  # more, now that every header the proof reads is in.
   defp disprove(plan, confirmed, verdicts, rows, own_heads, thirds, numbers) do
     Map.new(confirmed, fn {side, by} ->
       {side,
        for {n, verdict} <- Enum.zip(numbers, by) do
-         hash =
+         {hash, against} =
            if in_block(rows[side], n) == [],
-             do: own_block(own_heads[{side, n}], n, thirds),
-             else: named_in(rows[side], n)
+             do: {own_block(own_heads[{side, n}], n, thirds), :omitted},
+             else: {named_in(rows[side], n), :contradicted}
 
          if verdicts[{side, n, hash}] in [:contradicted, :confirm] or
               misdated?(plan, in_block(rows[side], n)),
-            do: :contradicted,
+            do: against,
             else: verdict
        end}
     end)
@@ -994,7 +989,7 @@ defmodule Lasso.RPC.LogEvidence do
     end
   end
 
-  defp after_header(:confirm, :same, third, _moved?) when third != :other, do: :contradicted
+  defp after_header(:confirm, :same, third, _moved?) when third != :other, do: :omitted
   defp after_header(:confirm, _own, _third, _moved?), do: :unproven
   defp after_header(:matched, _own, _third, true), do: :unproven
   defp after_header(verdict, _own, _third, _moved?), do: verdict

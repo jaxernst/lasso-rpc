@@ -276,7 +276,8 @@ defmodule LassoCore.LogEvidence do
   chain holds both. Otherwise a contradiction stands on the receipts alone only when the side's
   rows name the evidence's hash. Then a row's `blockTimestamp` contradicts too unless
   `LassoCore.LogCompare.seconds/1` reads it as the header's timestamp, and one that cannot be
-  read leaves the block `:unproven` when nothing else is wrong. Where no row
+  read leaves the block `:unproven` when nothing else is wrong; a row that spells the key in
+  another case too is held to every value it gives. Where no row
   names another hash, a row with a field the proof cannot read contradicts verified receipts,
   unless its hash and transaction index read and put it past them: no log there has such a
   field, and a row passed over could hide one altered or missing. A side with
@@ -375,14 +376,18 @@ defmodule LassoCore.LogEvidence do
 
   defp row_timestamp(row, acc, timestamp) do
     case Map.get(row, "blockTimestamp") do
-      nil ->
-        acc
+      {:spelled, values} -> :lists.foldl(&held_time(&1, &2, timestamp), acc, values)
+      value -> held_time(value, acc, timestamp)
+    end
+  end
 
-      value ->
-        case quantity(value) do
-          {:ok, value} -> if same_time?(value, timestamp), do: acc, else: :other
-          :error -> :unreadable
-        end
+  defp held_time(_value, :other, _timestamp), do: :other
+  defp held_time(nil, acc, _timestamp), do: acc
+
+  defp held_time(value, acc, timestamp) do
+    case quantity(value) do
+      {:ok, value} -> if same_time?(value, timestamp), do: acc, else: :other
+      :error -> :unreadable
     end
   end
 

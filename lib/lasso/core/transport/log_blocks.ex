@@ -9,13 +9,13 @@ defmodule Lasso.Core.Transport.LogBlocks do
   `transactionHash` as hex, lower-cased when it holds an upper-case letter and is valid hex;
   and `removed` only when true. Every other key is left out, and so is the order of keys. The
   block keeps its hash as its 32 bytes and its `blockTimestamp` as an integer, `:missing` when
-  its rows carry none and `:unreadable` when they disagree. A row whose spelling the digest
-  does not read (a case variant of a known key, a key given twice, a value of the wrong type,
-  odd hex in upper case, a quantity that is not hex or has leading zeros, a block hash that is
-  not 32 bytes of hex, more than four topics, a `removed` that is not a boolean) makes its
-  block's digest `:unreadable`, so the comparison sends it to a proof instead of calling it
-  equal. A row without a readable `blockNumber`, or an element of the result that is no
-  object, makes the whole fold `:unreadable`. Nothing kept refers to the reply's bytes.
+  its rows carry none and `:unreadable` when they disagree. A row whose spelling the digest does
+  not read (a case variant of a known key or of `blockTimestamp`, a key given twice, a value of
+  the wrong type, odd hex in upper case, a quantity that is not hex or has leading zeros, a
+  block hash that is not 32 bytes of hex, more than four topics, a `removed` that is not a
+  boolean) makes its block's digest `:unreadable`, so the comparison sends it to a proof instead
+  of calling it equal. A row without a readable `blockNumber`, or an element of the result that
+  is no object, makes the whole fold `:unreadable`. Nothing kept refers to the reply's bytes.
   """
 
   # The row array accumulator in `UpstreamResponse` keeps this many values.
@@ -67,8 +67,19 @@ defmodule Lasso.Core.Transport.LogBlocks do
   def field(row, "removed", value), do: put(row, :removed, removed(value))
 
   def field(row, key, _value) do
-    if LassoCore.LogFilter.alias_of(key) == nil, do: row, else: %{row | readable: false}
+    if LassoCore.LogFilter.alias_of(key) == nil and not timestamp_alias?(key),
+      do: row,
+      else: %{row | readable: false}
   end
+
+  # The filter check and the one-block proof don't read a row's timestamp, so `alias_of/1` doesn't
+  # name it.
+  defp timestamp_alias?("blockTimestamp"), do: false
+
+  defp timestamp_alias?(<<first, _::binary>> = key) when first in [?b, ?B],
+    do: byte_size(key) in 14..17 and :string.casefold(key) == "blocktimestamp"
+
+  defp timestamp_alias?(_key), do: false
 
   defp put(row, key, value) do
     case {Map.fetch!(row, key), value} do
@@ -104,7 +115,9 @@ defmodule Lasso.Core.Transport.LogBlocks do
   arrival order. One pass reads the reply and drops every other row as soon as it is read, so
   only rows in those blocks are ever kept. A row whose `blockNumber` cannot be read makes the
   whole reply `:unreadable`. A log field a row repeats or spells in another case, `blockNumber`
-  among them, has the value `:unreadable`, since clients differ on what it holds.
+  among them, has the value `:unreadable`, since clients differ on what it holds. A
+  `blockTimestamp` spelled in another case has the value `{:spelled, values}`, every value the
+  row gives under any spelling, so that a false one is seen beside a true one.
   """
   @spec rows(iodata(), [non_neg_integer()]) ::
           %{optional(non_neg_integer()) => [map()]} | :unreadable
@@ -127,9 +140,18 @@ defmodule Lasso.Core.Transport.LogBlocks do
     spelled? = :lists.all(&(LassoCore.LogFilter.alias_of(&1) == nil), :maps.keys(object))
     kept = :maps.with(@kept, object)
 
-    if spelled? and map_size(object) == length(pairs),
-      do: {kept, outer},
-      else: {ambiguous(kept, pairs), outer}
+    kept =
+      if spelled? and map_size(object) == length(pairs), do: kept, else: ambiguous(kept, pairs)
+
+    case for {key, value} <- pairs, timestamp_alias?(key), do: value do
+      [] -> {kept, outer}
+      values -> {spelled(kept, values), outer}
+    end
+  end
+
+  defp spelled(kept, values) do
+    exact = Map.get(kept, "blockTimestamp")
+    Map.put(kept, "blockTimestamp", {:spelled, [exact | values]})
   end
 
   defp ambiguous(kept, pairs) do

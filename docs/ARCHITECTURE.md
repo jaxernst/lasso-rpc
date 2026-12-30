@@ -873,17 +873,28 @@ heights at once; the first two steps run together, and each later step waits for
   can still refute a side, and a block one answer has no evidence of yet is fetched by hash;
 - with that fetch, a block an answer's rows name that the other side's own header names too.
   A header backs an answer only by the block it names, so when that block could be read, an
-  answer its receipts contradict is disproven, whoever's header names the block. So is one with
+  answer whose rows its receipts contradict is disproven, whoever's header names the block. So is one with
   a row at that height that `LogProof` cannot read, a repeated or re-cased field it reads included, when
   no row there names another block and `LogProof` can read the request's filter.
   Only a row whose `blockHash` and `transactionIndex` read and put it past the receipts is excused. Held as unverified, as the narrow check holds it, such an
   answer could be served over a disproven peer. An answer
   without rows at a height is held to the block its own provider's header names, unless a third
-  operator's header names another block there.
+  operator's header names another block there, and when that block holds logs it is reported as
+  `omitted`, never as disproven.
+
+An answer without rows in a block names no block there. The provider's header is a separate read
+that can come from another node, so the answer may have left logs out or be right on another
+branch, and the reads look the same. `LassoCore.Engine.Quorum` therefore lets neither answer
+replace the other over such a block unless its receipts hold no matching log, and otherwise ends
+in the dispute error, a third operator's backing notwithstanding. The lane that has the rows is
+still served, not compared, beside a peer known to be behind or after a proof that ran out of
+time before it read anything about those blocks.
 
 Two findings need no receipts: rows naming two blocks at one height disprove their own answer,
 since no chain holds both, and a checked header disproves a false `blockTimestamp` on rows that
-name its block, whichever read brought it and whether or not the receipts came.
+name its block, whichever read brought it and whether or not the receipts came. A
+`blockTimestamp` spelled in another case is held to the header as well. The transport's digest
+leaves its block unread, so two answers that share one go to the proof instead of agreeing.
 
 Each answer keeps the tracked head snapshot of the instance that answered, recorded with its
 observation time when the attempt was sent, across failover and missing-block recovery. The proof
