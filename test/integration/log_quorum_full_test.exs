@@ -502,6 +502,55 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert_released(context, :any)
     end
 
+    # The lane's own header names a block that holds rows, but the first two instances asked for it
+    # fail, so its receipts are read only to judge the peer's row, whose own header disowns it.
+    test "never serve a lane without the rows of a block read to judge the peer",
+         %{chain: chain, canonical: canonical, side: side} = context do
+      false_row = canonical |> rows_of() |> hd() |> Map.put("blockTimestamp", "0x1")
+      failing = Map.merge(fixture(canonical), %{by_number: :absent, by_hash: :error})
+      peer = Map.merge(fixture(side), %{by_hash: :absent})
+
+      add_upstreams(chain, [
+        {"a", [], Map.put(fixture(canonical), :by_hash, :absent)},
+        {"b", [false_row], peer},
+        {"c", rows_of(canonical), failing},
+        {"d", rows_of(canonical), failing},
+        {"e", rows_of(canonical), Map.put(fixture(canonical), :by_number, :absent)}
+      ])
+
+      assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}, dispute: dispute} =
+               meta(chain, block_filter())
+
+      assert dispute == :both_disproven
+
+      assert_released(context, :any)
+    end
+
+    # The lane is rightly empty at the top, though its own header and the third instance's still
+    # name the block the peer's rows are of. A fourth names the lane's block at both heights.
+    test "serve a lane without rows whose own header lags, where another instance names its block",
+         %{chain: chain, canonical: canonical} = context do
+      below = at(canonical, block_number() - 1)
+      below_side = moved(below, %{"extraData" => "0x01"})
+      empty = emptied(canonical)
+
+      add_upstreams(chain, [
+        {"a", rows_of(below), fixture(blocks([below, canonical]))},
+        {"b", rows_of(below_side) ++ rows_of(canonical),
+         fixture(blocks([below_side, canonical]))},
+        {"c", rows_of(canonical), fixture(blocks([canonical]))},
+        {"d", rows_of(below), fixture(blocks([below, empty]))}
+      ])
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain, block_filter())
+      assert result == rows_of(below)
+
+      assert %{"status" => "not_compared", "reason" => "unsettled"} =
+               meta["log_check"]["comparison"]
+
+      assert_released(context, :any)
+    end
+
     test "stay disputed when a third instance names the peer's block",
          %{chain: chain, canonical: canonical, side: side} = context do
       add_upstreams(chain, [

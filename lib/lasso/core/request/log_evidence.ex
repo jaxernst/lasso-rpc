@@ -360,13 +360,20 @@ defmodule Lasso.RPC.LogEvidence do
          )}
       end)
 
-    {confirmed, reads} =
+    {confirmed, judged, reads} =
       confirm_sides(plan, {sides, rows}, verdicts, selectors, own_heads, deadline_us)
 
     bound = Map.new(verdicts, fn {side, by} -> {side, bound(plan, selectors, rows[side], by)} end)
 
     {confirmed, bound, third, refuted, named_by_third} =
-      corroborate(plan, {sides, rows}, bound, {confirmed, reads, own_heads}, numbers, deadline_us)
+      corroborate(
+        plan,
+        {sides, rows},
+        bound,
+        {confirmed, judged, reads, own_heads},
+        numbers,
+        deadline_us
+      )
 
     facts =
       Map.merge(reads, %{
@@ -586,7 +593,7 @@ defmodule Lasso.RPC.LogEvidence do
       end)
 
     moved = for {{_side, n, :own}, :other} <- outcomes, do: n
-    vouched = vouch(plan, {sides, rows}, disowned, selectors, until_us)
+    {vouched, judged} = vouch(plan, {sides, rows}, disowned, selectors, until_us)
 
     confirmed =
       Map.new(verdicts, fn {side, by} ->
@@ -637,7 +644,7 @@ defmodule Lasso.RPC.LogEvidence do
         {side, Enum.sort(for {{^side, n, :third}, :other} <- outcomes, do: n)}
       end)
 
-    {confirmed,
+    {confirmed, judged,
      %{
        missing: missing,
        reached: reached,
@@ -668,7 +675,8 @@ defmodule Lasso.RPC.LogEvidence do
   # unproven where they match the receipts of the block they name, fetched by hash, and are
   # contradicted only where those receipts disagree. A block no instance produces, or a failed,
   # late or unstarted fetch, leaves them unproven: a null from a third operator may only mean it
-  # is on the other branch.
+  # is on the other branch. A side without rows there is judged against the same receipts, by
+  # side, height and hash, for `disprove/7`.
   defp vouch(plan, {sides, rows}, disowned, selectors, until_us) do
     wanted =
       for {side, numbers} <- disowned,
@@ -707,15 +715,29 @@ defmodule Lasso.RPC.LogEvidence do
         end
       end
 
-    Map.new(held, fn {side, n, _hash} ->
-      {{side, n}, vouched_verdict(plan, selectors[n], rows[side], n)}
-    end)
-    |> Map.merge(
-      Map.new(missing, fn {side, n, hash} ->
-        {{side, n},
-         if(fetched, do: vouched_verdict(fetched, {:hash, hash}, rows[side], n), else: :unproven)}
+    vouched =
+      Map.new(held, fn {side, n, _hash} ->
+        {{side, n}, vouched_verdict(plan, selectors[n], rows[side], n)}
       end)
-    )
+      |> Map.merge(
+        Map.new(missing, fn {side, n, hash} ->
+          {{side, n},
+           if(fetched,
+             do: vouched_verdict(fetched, {:hash, hash}, rows[side], n),
+             else: :unproven
+           )}
+        end)
+      )
+
+    judged =
+      for {side, n, hash} <- missing,
+          fetched != nil,
+          other <- [other_side(side)],
+          in_block(rows[other], n) == [],
+          into: %{},
+          do: {{other, n, hash}, block_verdict(fetched, {:hash, hash}, rows[other], n)}
+
+    {vouched, judged}
   end
 
   defp vouched_verdict(plan, selector, by_block, n) do
@@ -749,8 +771,15 @@ defmodule Lasso.RPC.LogEvidence do
   # own header names the lane's block, another operator backs the lane, and that instance's header
   # refutes nothing there. A header backs rows only by the block they name, so a block the other
   # side's own header names is fetched too. A side fails against the block its rows name, or its
-  # own header where it has none, once that block's receipts contradict it.
-  defp corroborate(plan, {sides, rows}, bound, {confirmed, reads, own_heads}, numbers, until_us) do
+  # own header where it has none, once that block's receipts contradict it (`disprove/7`).
+  defp corroborate(
+         plan,
+         {sides, rows},
+         bound,
+         {confirmed, judged, reads, own_heads},
+         numbers,
+         until_us
+       ) do
     fork? =
       reads.forked.lane != [] or reads.forked.peer != [] or
         Enum.any?(numbers, fn n ->
@@ -776,7 +805,13 @@ defmodule Lasso.RPC.LogEvidence do
 
     pairs = Enum.uniq(Enum.sort(named) ++ partial)
     vouched = named_by_other(own_heads, rows, numbers)
-    verdicts = judged(plan, rows, bound, {Enum.uniq(pairs ++ vouched), [lane, peer]}, until_us)
+    named_blocks = {Enum.uniq(pairs ++ vouched), [lane, peer]}
+
+    verdicts =
+      Map.merge(judged, judged(plan, rows, bound, named_blocks, until_us), fn
+        _key, earlier, :unproven -> earlier
+        _key, _earlier, verdict -> verdict
+      end)
 
     bound =
       for {{side, n, hash}, :matched} <- verdicts,
@@ -801,7 +836,8 @@ defmodule Lasso.RPC.LogEvidence do
         {side, Enum.uniq(reads.refuted[side] ++ refuted)}
       end)
 
-    {disprove(confirmed, verdicts, rows, own_heads, numbers), bound, third, refuted, named}
+    confirmed = disprove(confirmed, verdicts, rows, own_heads, reads, pairs, numbers)
+    {confirmed, bound, third, refuted, named}
   end
 
   # The blocks a side's rows name that only the other side's own header names too.
@@ -814,17 +850,31 @@ defmodule Lasso.RPC.LogEvidence do
         do: {n, hash}
   end
 
-  defp disprove(confirmed, verdicts, rows, own_heads, numbers) do
+  # A side without rows at a height is held to the block its own header names, unless a third
+  # header names another block there, as in `after_header/4`.
+  defp disprove(confirmed, verdicts, rows, own_heads, reads, pairs, numbers) do
     Map.new(confirmed, fn {side, by} ->
       {side,
        for {n, verdict} <- Enum.zip(numbers, by) do
-         hash = named_in(rows[side], n) || own_heads[{side, n}]
+         hash =
+           if in_block(rows[side], n) == [],
+             do: own_block(side, n, own_heads, reads, pairs),
+             else: named_in(rows[side], n)
 
          if verdicts[{side, n, hash}] in [:contradicted, :confirm],
            do: :contradicted,
            else: verdict
        end}
     end)
+  end
+
+  defp own_block(side, n, own_heads, reads, pairs) do
+    hash = own_heads[{side, n}]
+    contested? = n in reads.contested[side] and n not in reads.forked[side]
+
+    if contested? or Enum.any?(pairs, fn {at, named} -> at == n and named != hash end),
+      do: nil,
+      else: hash
   end
 
   # A named block refutes rows that fail against its evidence, and rows of another block unless

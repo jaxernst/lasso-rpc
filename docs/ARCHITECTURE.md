@@ -854,7 +854,8 @@ heights at once; the first two steps run together, and each later step waits for
   one node and headers from another;
 - one third operator's header by number at each height where the sides name different blocks;
 - for rows their own header disowns, the receipts of the block they name, by hash, with the
-  other side's provider asked last;
+  other side's provider asked last. An answer without rows there is judged against the same
+  receipts;
 - when the sides name different blocks somewhere and at least one side is not disproven,
   headers by number for every differing height from one instance of a known operator that
   answered neither side, within the request's routing scope, so that with one side disproven a
@@ -863,7 +864,9 @@ heights at once; the first two steps run together, and each later step waits for
   can still refute a side, and a block one answer has no evidence of yet is fetched by hash;
 - with that fetch, a block an answer's rows name that the other side's own header names too.
   A header backs an answer only by the block it names, so when that block could be read, an
-  answer its receipts contradict is disproven, whoever's header names the block.
+  answer its receipts contradict is disproven, whoever's header names the block. An answer
+  without rows at a height is held to the block its own provider's header names, unless a third
+  operator's header names another block there.
 
 Each answer keeps the tracked head snapshot of the instance that answered, recorded with its
 observation time when the attempt was sent, across failover and missing-block recovery. The proof
