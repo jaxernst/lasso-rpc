@@ -118,15 +118,41 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       task = Task.async(fn -> request(chain, filter(), 5_000) end)
       assert_receive {:upstream, "a", gated}, 1_000
       assert_receive {:upstream, "b", _handler}, 1_000
-      delivering = {:current_function, {Lasso.RPC.Response.Capacity, :deliver, 4}}
-      await(fn -> Enum.any?(peers(), &(Process.info(&1, :current_function) == delivering)) end)
+      await_report()
       Enum.each(peers(), &Process.exit(&1, :kill))
       await(fn -> UpstreamAdmission.stats().reclaimed > reclaimed end)
       send(gated, :release)
 
       assert {:ok, %{status: 200} = response} = Task.await(task)
-      assert %{"error" => %{"code" => -32_603}} = Jason.decode!(response.body)
+      assert %{"error" => %{"message" => "lane failed"}} = Jason.decode!(response.body)
       assert_released(context, :killed)
+    end
+
+    test "a peer that reports before the lane leaves no helper while the caller lives",
+         %{chain: chain} = context do
+      quiet = %{background_observations: false}
+      add_upstreams(chain, [{"a", {:gated, rows()}, quiet}, {"b", rows(), quiet}])
+      opts = %Lasso.RPC.RequestOptions{profile: "public", strategy: :priority, timeout_ms: 5_000}
+      test = self()
+
+      caller =
+        spawn(fn ->
+          {:ok, _, ctx} =
+            Lasso.RPC.RequestPipeline.execute_via_channels(chain, "eth_getLogs", [filter()], opts)
+
+          send(test, {:comparison, ctx.log_quorum.status})
+          Process.sleep(:infinity)
+        end)
+
+      assert_receive {:upstream, "a", gated}, 1_000
+      await_report()
+      send(gated, :release)
+
+      assert_receive {:comparison, :compared}, 2_000
+      await(fn -> peers() == [] end)
+      assert Process.alive?(caller)
+      Process.exit(caller, :kill)
+      assert_released(context, :any)
     end
 
     test "a profile removed before the failed lane's retry ends the peer and releases its capacity",
@@ -2449,6 +2475,12 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       refute Map.has_key?(meta["log_check"], "comparison")
       assert_released(context)
     end
+  end
+
+  # The peer's helper has sent its report and waits for the request to take it.
+  defp await_report do
+    delivering = {:current_function, {Lasso.RPC.Response.Capacity, :deliver, 4}}
+    await(fn -> Enum.any?(peers(), &(Process.info(&1, :current_function) == delivering)) end)
   end
 
   defp assert_beyond(chain, filter, lane_rows) do

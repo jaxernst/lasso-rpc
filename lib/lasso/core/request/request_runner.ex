@@ -117,14 +117,13 @@ defmodule Lasso.RPC.RequestRunner do
   defp read_peer(
          %{
            engine: %{quorum: %{lane: :open}},
-           quorum: %{peer: {:running, id, %{ref: ref, monitor: monitor} = peer}}
+           quorum: %{peer: {:running, id, %{ref: ref} = peer}}
          } = state,
          {:result, lane, _result}
        )
        when lane != id do
     receive do
       {^ref, outcome} ->
-        Process.demonitor(monitor, [:flush])
         {state, peer_event} = peer_report(state, id, peer, outcome)
         {state, [peer_event]}
     after
@@ -1303,15 +1302,12 @@ defmodule Lasso.RPC.RequestRunner do
   defp await(%{quorum: %{peer: {:running, id, %{ref: ref, monitor: monitor} = peer}}} = state) do
     receive do
       {^ref, outcome} ->
-        Process.demonitor(monitor, [:flush])
-
-        case LogQuorum.take_peer(outcome, peer) do
-          :ok -> peer_answered(state, id, peer, outcome)
-          {:error, _released} -> peer_lost(state, id, peer)
-        end
+        {state, event} = peer_report(state, id, peer, outcome)
+        step(state, event)
 
       {:DOWN, ^monitor, :process, _pid, _reason} ->
-        peer_lost(state, id, peer)
+        {state, event} = peer_lost(state, id, peer)
+        step(state, event)
     after
       wait_ms(state) -> timeout(state)
     end
@@ -1337,16 +1333,19 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp peer_lost(state, id, peer) do
     :ok = LogQuorum.lose_peer(peer)
-    state = put_in(state.quorum.peer, {:lost, id, peer.walk.channel})
-    step(state, {:result, id, :lost})
+    {put_in(state.quorum.peer, {:lost, id, peer.walk.channel}), {:result, id, :lost}}
   end
 
-  defp peer_answered(state, id, peer, outcome) do
-    {state, event} = peer_report(state, id, peer, outcome)
-    step(state, event)
+  defp peer_report(state, id, peer, outcome) do
+    Process.demonitor(peer.monitor, [:flush])
+
+    case LogQuorum.take_peer(outcome, peer) do
+      :ok -> peer_settled(state, id, peer, outcome)
+      {:error, _released} -> peer_lost(state, id, peer)
+    end
   end
 
-  defp peer_report(%{walk: walk} = state, id, peer, outcome) do
+  defp peer_settled(%{walk: walk} = state, id, peer, outcome) do
     {observed, report, peer_walk} = LogQuorum.settle_peer(outcome, peer, walk.ctx)
     state = %{state | walk: %{walk | ctx: peer_walk.ctx}}
     state = put_in(state.quorum.peer, {:settled, id, peer_walk.channel})
