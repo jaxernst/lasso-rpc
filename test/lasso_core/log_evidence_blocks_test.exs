@@ -113,10 +113,35 @@ defmodule LassoCore.LogEvidenceBlocksTest do
           assert verdict(ctx, [unread, extra | rest]) == :contradicted
           assert verdict(ctx, [unread | rest]) == :unproven
         end
+      end
 
-        undated = &Map.put(&1, "blockTimestamp", "0xzz")
-        assert verdict(ctx, [undated.(altered) | rest]) == :contradicted
-        assert verdict(ctx, [undated.(first) | rest]) == :unproven
+      test "a field that does not read hides nothing the others show", ctx do
+        [first, second | rest] = ctx.logs
+        altered = Map.put(first, "data", "0x" <> String.duplicate("ab", 32))
+
+        for {field, value} <- [
+              {"blockTimestamp", "0xzz"},
+              {"logIndex", nil},
+              {"address", "0x"},
+              {"topics", ["0x" | tl(first["topics"])]},
+              {"topics", nil},
+              {"removed", "no"}
+            ] do
+          unread = &Map.put(&1, field, value)
+
+          assert verdict(ctx, [unread.(first), second | rest]) == :unproven
+          assert verdict(ctx, [unread.(altered), second | rest]) == :contradicted
+          assert verdict(ctx, [unread.(first) | rest]) == :contradicted
+          assert verdict(ctx, [unread.(first), first, second | rest]) == :contradicted
+        end
+      end
+
+      test "a row whose transaction index does not read may be a log outside the receipts", ctx do
+        [first | _rest] = ctx.logs
+        outside = Map.merge(first, %{"transactionIndex" => nil, "logIndex" => hex(9_999)})
+
+        assert verdict(ctx, ctx.logs ++ [outside]) == :unproven
+        assert verdict(ctx, [outside | tl(ctx.logs)]) == :contradicted
       end
 
       test "a header that counts milliseconds dates rows that do too", ctx do

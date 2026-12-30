@@ -228,9 +228,31 @@ defmodule LassoCore.LogProof do
     end
   end
 
-  @doc "The answer rows `compare/4` can read."
-  @spec readable([term()]) :: [map()]
-  def readable(rows), do: :lists.filter(fn row -> read_row(row) != :error end, rows)
+  @doc """
+  Whether rows of a bound block, some with fields that do not read, fail its receipts whatever
+  those fields hold: a row fits no log the filter selects, two rows give one log index, there are
+  more rows than logs, or a log every answer must return fits no row. A row whose transaction
+  index does not read or is past the last receipt may be a log some chains add outside the
+  receipts, so it never counts as wrong itself. Transaction hashes and the order are not judged.
+  """
+  @spec unfit?(block(), term(), [map()]) :: boolean()
+  def unfit?(%{receipts: count} = block, criteria, rows) do
+    with {:ok, filter} <- read_filter(criteria),
+         {:ok, addresses, topics} <- selection(filter) do
+      logs = expected([block], addresses, topics)
+      read = :lists.map(&read_fields/1, rows)
+
+      judged =
+        :lists.filter(&match?({_index, {_, {:ok, at}, _, _, _, _}} when at < count, &1), read)
+
+      indexes = :lists.flatmap(&read_index/1, judged)
+
+      length(judged) > length(logs) or length(:lists.uniq(indexes)) < length(indexes) or
+        fits_no_log?(judged, logs) or fits_no_row?(logs, read)
+    else
+      _unread -> false
+    end
+  end
 
   @doc "The block number an answer row names, as `compare/4` reads it."
   @spec row_number(term()) :: {:ok, non_neg_integer()} | :error
@@ -730,6 +752,86 @@ defmodule LassoCore.LogProof do
   end
 
   defp read_row(_row), do: :error
+
+  # Each field `read_row/1` reads, by itself.
+  defp read_fields(row) do
+    {number(Map.get(row, "logIndex")),
+     {number(Map.get(row, "blockNumber")), number(Map.get(row, "transactionIndex")),
+      sized(Map.get(row, "address"), 20), read_topics(Map.get(row, "topics")),
+      data(Map.get(row, "data")), removed(Map.get(row, "removed", false))}}
+  end
+
+  defp read_topics(topics) when is_list(topics),
+    do: :lists.map(fn topic -> sized(topic, 32) end, topics)
+
+  defp read_topics(_topics), do: :error
+
+  defp read_index({{:ok, index}, _fields}), do: [index]
+  defp read_index(_row), do: []
+
+  defp fits_no_log?(rows, logs) do
+    by_index =
+      :lists.foldl(
+        fn {{_hash, index}, _, _, _} = log, acc -> Map.put(acc, index, [log]) end,
+        %{},
+        logs
+      )
+
+    :lists.any(
+      fn row ->
+        candidates =
+          case row do
+            {{:ok, index}, _fields} -> Map.get(by_index, index, [])
+            _unread -> logs
+          end
+
+        not :lists.any(fn log -> fits?(row, log) end, candidates)
+      end,
+      rows
+    )
+  end
+
+  defp fits_no_row?(logs, rows) do
+    by_index =
+      :lists.foldl(
+        fn {index, _fields} = row, acc ->
+          Map.put(acc, index, [row | Map.get(acc, index, [])])
+        end,
+        %{},
+        rows
+      )
+
+    loose = Map.get(by_index, :error, [])
+
+    :lists.any(
+      fn {{_hash, index}, _, _, need} = log ->
+        need == :required and
+          not :lists.any(fn row -> fits?(row, log) end, Map.get(by_index, {:ok, index}, [])) and
+          not :lists.any(fn row -> fits?(row, log) end, loose)
+      end,
+      logs
+    )
+  end
+
+  defp fits?({index, fields}, {{_hash, at}, content, _label, _need}) do
+    {number, position, address, topics, data, removed} = fields
+    {its_number, its_position, its_address, its_topics, its_data, its_removed} = content
+
+    may_be?(index, at) and may_be?(number, its_number) and may_be?(position, its_position) and
+      may_be?(address, its_address) and may_be?(data, its_data) and
+      may_be?(removed, its_removed) and topics_may_be?(topics, its_topics)
+  end
+
+  defp may_be?(:error, _value), do: true
+  defp may_be?({:ok, read}, value), do: read == value
+
+  defp topics_may_be?(:error, _topics), do: true
+  defp topics_may_be?([], []), do: true
+
+  defp topics_may_be?([read | rest], [topic | topics]),
+    do: may_be?(read, topic) and topics_may_be?(rest, topics)
+
+  defp topics_may_be?(_read, _topics), do: false
 
   # A key a case-insensitive client takes for a field the proof reads, beside or instead of its
   # exact spelling, leaves the row unreadable.

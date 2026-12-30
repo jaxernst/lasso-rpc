@@ -580,22 +580,24 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert_released(context, :any)
     end
 
-    test "never serve a lane whose altered row also gives a timestamp that does not read",
-         %{chain: chain, canonical: canonical} = context do
-      [first | rest] = rows_of(canonical)
-      wrong = %{"data" => "0x" <> String.duplicate("ab", 32), "blockTimestamp" => "0xzz"}
+    for {field, value} <- [{"blockTimestamp", "0xzz"}, {"topics", nil}] do
+      test "never serve a lane whose altered row also gives #{field} that does not read",
+           %{chain: chain, canonical: canonical} = context do
+        [first | rest] = rows_of(canonical)
+        altered = Map.put(first, "data", "0x" <> String.duplicate("ab", 32))
 
-      add_upstreams(chain, [
-        {"a", [Map.merge(first, wrong) | rest], fixture(canonical)},
-        {"b", rest, fixture(canonical)}
-      ])
+        add_upstreams(chain, [
+          {"a", [Map.put(altered, unquote(field), unquote(value)) | rest], fixture(canonical)},
+          {"b", rest, fixture(canonical)}
+        ])
 
-      assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}, dispute: dispute} =
-               meta(chain, block_filter())
+        assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}, dispute: dispute} =
+                 meta(chain, block_filter())
 
-      assert dispute == :both_disproven
+        assert dispute == :both_disproven
 
-      assert_released(context, :any)
+        assert_released(context, :any)
+      end
     end
 
     test "never serve a peer's rows of another block over a lane whose rows name two",

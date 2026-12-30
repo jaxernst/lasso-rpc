@@ -276,11 +276,12 @@ defmodule LassoCore.LogEvidence do
   chain holds both. Otherwise a contradiction stands on the receipts alone only when the side's
   rows name the evidence's hash. Then a row's `blockTimestamp` contradicts too unless
   `LassoCore.LogCompare.seconds/1` reads it as the header's timestamp, and one that cannot be
-  read leaves the block `:unproven` when nothing else is wrong. A row that cannot be read
-  hides no altered or added row beside it that names the evidence's hash. A side with no rows there, or rows
-  naming another hash, is `:confirm`: contradicted only once its own upstream's header read now by number names
-  that hash. Late, missing or unreadable evidence, rows past the receipts or proven only by a
-  bloom, and transaction hashes the receipts disagree with are `:unproven`.
+  read leaves the block `:unproven` when nothing else is wrong. Rows with a field that cannot
+  be read contradict when the rest shows them wrong, as `LassoCore.LogProof.unfit?/3` decides.
+  A side with no rows there, or rows naming another hash, is `:confirm`: contradicted only once
+  its own upstream's header read now by number names that hash. Late, missing or unreadable
+  evidence, rows past the receipts or proven only by a bloom, and transaction hashes the
+  receipts disagree with are `:unproven`.
   """
   @spec proven(selector(), evidence() | nil, map(), [map()] | :unreadable) ::
           :matched | :contradicted | :confirm | :unproven
@@ -310,33 +311,32 @@ defmodule LassoCore.LogEvidence do
     timestamps(naming(rows, hash), timestamp) == :other
   end
 
-  defp naming(rows, hash), do: :lists.filter(fn row -> row_hash(row) == {:ok, hash} end, rows)
+  # No chain holds two blocks at one height, so where a row names the block, one whose hash does
+  # not read is of that block too.
+  defp naming(rows, hash) do
+    if :lists.any(fn row -> row_hash(row) == {:ok, hash} end, rows),
+      do: :lists.filter(fn row -> row_hash(row) in [{:ok, hash}, :error] end, rows),
+      else: []
+  end
 
   defp proven_block(selector, evidence, filter, rows) do
     named = naming(rows, evidence_hash(evidence))
-    named? = rows != [] and length(named) == length(rows)
     dated = timestamps(named, evidence_timestamp(evidence))
 
-    case dated != :other and proven_receipts(selector, evidence, filter, rows, named?) do
+    case dated != :other and proven_receipts(selector, evidence, filter, rows, named != []) do
       false -> :contradicted
       :matched when dated == :unreadable -> :unproven
-      :matched -> :matched
-      verdict -> if wrong_rows?(evidence, filter, named), do: :contradicted, else: verdict
+      :unproven -> if unfit?(evidence, filter, named), do: :contradicted, else: :unproven
+      verdict -> verdict
     end
   end
 
-  # Rows that read and name the block are held to its receipts whatever row beside them does not
-  # read. Only a log they lack may be that row.
-  defp wrong_rows?({:verified, block} = found, filter, [_ | _] = named) do
-    {committed, _reason} = committed(LogProof.readable(named), %{found: found})
+  # A field that does not read leaves its row unproven, but hides nothing the fields that do read
+  # show against the receipts.
+  defp unfit?({:verified, block}, filter, [_ | _] = named),
+    do: LogProof.unfit?(block, filter, named)
 
-    case LogProof.compare([block], filter, committed, :proven) do
-      {:contradicted, _reason, %{altered: altered, extra: extra}} -> altered + extra > 0
-      _right -> false
-    end
-  end
-
-  defp wrong_rows?(_evidence, _filter, _named), do: false
+  defp unfit?(_evidence, _filter, _named), do: false
 
   @doc """
   Whether a side's rows in one block include one the block's receipts in `evidence` cannot
