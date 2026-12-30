@@ -260,7 +260,7 @@ defmodule LassoCore.EngineTest do
   end
 
   defp proof do
-    verdicts = [:matched, :matched, :contradicted, :omitted, :unproven]
+    verdicts = [:matched, :matched, :contradicted, :unproven]
 
     %{
       delay: pick([5_000, 100_000, 400_000]),
@@ -272,8 +272,6 @@ defmodule LassoCore.EngineTest do
   defp pick(options), do: Enum.at(options, :rand.uniform(length(options)) - 1)
 
   defp check_quorum_laws(run, policy, context) do
-    {:log_quorum, settings} = policy.settle
-
     {before, rest} =
       Enum.split_while(run.log, fn {_, entry} -> not match?({:finish, _}, entry) end)
 
@@ -313,7 +311,7 @@ defmodule LassoCore.EngineTest do
            context
 
     check_quorum_sends(run, policy, roles, cancels, outcome, context)
-    check_quorum_reply(settings, roles, reports, outcome, context)
+    check_quorum_reply(roles, reports, outcome, context)
     check_quorum_evidence(roles, reports, outcome, context)
     check_no_dispatch_after_abort(before, context)
   end
@@ -328,7 +326,7 @@ defmodule LassoCore.EngineTest do
     assert outcome.sends <= policy.max_sends + 1, context
   end
 
-  defp check_quorum_reply(settings, roles, reports, %{log_quorum: verdict} = outcome, context) do
+  defp check_quorum_reply(roles, reports, %{log_quorum: verdict} = outcome, context) do
     accepted = for {id, result} <- reports, is_tuple(result), elem(result, 0) == :ok, do: id
     cancelled = for {id, :cancelled} <- reports, do: id
     peer = Enum.find_value(roles, fn {id, role} -> if role == :quorum, do: id end)
@@ -346,15 +344,11 @@ defmodule LassoCore.EngineTest do
         roles[id] != :quorum and match?({:failure, _, _, :terminal, _}, result)
       end)
 
-    # A held answer is served unless a known disagreement refuses it.
+    # A held answer is served unless a known disagreement refuses it, and a dispute is never served.
     if accepted != [] and not aborted and not terminal do
       disputed = match?({:disputed, _}, verdict)
-
-      assert match?({:attempt, _}, outcome.reply) or
-               (outcome.reply == {:local, :log_disputed} and disputed and
-                  (settings.on_dispute == :error or one_sided?(answers(roles, reports)) or
-                     not finished_proof?(reports) or lane_contradicted?(reports))),
-             context
+      assert disputed == (outcome.reply == {:local, :log_disputed}), context
+      assert disputed or match?({:attempt, _}, outcome.reply), context
     end
 
     if verdict == {:unavailable, :peer_late} do
@@ -383,15 +377,25 @@ defmodule LassoCore.EngineTest do
       if peer?, do: assert(:contradicted in lane, context)
     end
 
-    # An answer wins only when receipts disprove the other at every block they differ on.
-    with verdict when verdict == :other_disproven <- verdict,
-         {:attempt, id} <- outcome.reply,
-         [{lane, peer}] <- proofs,
-         differences = differences(answers),
-         false <- Enum.any?(differences, &(elem(&1, 1) == :unread)) do
-      beaten = if roles[id] == :quorum, do: lane, else: peer
-      assert length(beaten) == length(differences), context
-      assert Enum.all?(beaten, &(&1 == :contradicted)), context
+    # One whole answer wins: receipts match it at every block the answers differ on, and disprove
+    # the other wherever the difference is known. A proof lists the known differences first.
+    with :other_disproven <- verdict, {:attempt, id} <- outcome.reply, [{lane, peer}] <- proofs do
+      {winner, loser} = if roles[id] == :quorum, do: {peer, lane}, else: {lane, peer}
+      {unread, known} = Enum.split_with(differences(answers), &(elem(&1, 1) == :unread))
+      assert known != [] and Enum.all?(known, &(elem(&1, 1) == :content)), context
+      assert length(winner) == length(known ++ unread), context
+      assert Enum.all?(winner, &(&1 == :matched)), context
+      assert Enum.all?(Enum.take(loser, length(known)), &(&1 == :contradicted)), context
+    end
+
+    # Evidence is read only where it can decide: differences every answer has rows of one block at,
+    # or a tail one answer lacks.
+    if :evidence in Map.values(roles) do
+      kinds = Enum.map(differences(answers), &elem(&1, 1))
+
+      assert Enum.all?(kinds, &(&1 in [:content, :unread])) or
+               match?([{:only, _}], Enum.uniq(kinds)),
+             context
     end
 
     # Unread blocks alone end in a dispute error only when a proof contradicts an answer.
@@ -411,9 +415,6 @@ defmodule LassoCore.EngineTest do
     end
   end
 
-  # Whether one answer has rows in a block where the other has none.
-  defp one_sided?(answers), do: Enum.any?(differences(answers), &match?({_, {_, _}}, &1))
-
   defp differences(%{lane: %{log_check: {_, lane}}, peer: %{log_check: {_, peer}}}) do
     case LassoCore.LogCompare.compare(lane, peer, {100, 199}) do
       {:differ, differences, _cut} -> differences
@@ -422,15 +423,6 @@ defmodule LassoCore.EngineTest do
   end
 
   defp differences(_answers), do: []
-
-  defp finished_proof?(reports), do: Enum.any?(reports, &match?({_, {:log_proof, _}}, &1))
-
-  defp lane_contradicted?(reports) do
-    Enum.any?(reports, fn
-      {_, {:log_proof, %{lane: lane}}} -> :contradicted in lane
-      _other -> false
-    end)
-  end
 
   defp check_laws(run, policy, context) do
     {before, rest} =
