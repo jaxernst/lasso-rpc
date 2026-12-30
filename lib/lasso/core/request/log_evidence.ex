@@ -628,29 +628,30 @@ defmodule Lasso.RPC.LogEvidence do
         {side, Enum.sort(for {{^side, n, :third}, :other} <- outcomes, do: n)}
       end)
 
-    # That third header also refutes the rows of whichever side names the evidence's block, unless
-    # they're the lane's and the peer's own header names it too.
-    refuted =
-      Map.new(verdicts, fn {side, _by} ->
-        {side,
-         for(
-           {{_side, n, :third}, :other} <- outcomes,
-           {_kind, %{hash: hash}} <- [plan.results[selectors[n]]],
-           named_in(rows[side], n) == hash,
-           side == :peer or
-             (own_heads[{:peer, n}] != hash and outcomes[{:peer, n, :own}] != :same),
-           do: n
-         )}
-      end)
-
     {confirmed,
      %{
        missing: missing,
        reached: reached,
        forked: forked,
        contested: contested,
-       refuted: refuted
+       refuted: refuted(plan, rows, verdicts, selectors, own_heads, outcomes)
      }}
+  end
+
+  # A third header naming another block also refutes the rows of whichever side names the
+  # evidence's block, unless they're the lane's and the peer's own header names it too.
+  defp refuted(plan, rows, verdicts, selectors, own_heads, outcomes) do
+    Map.new(verdicts, fn {side, _by} ->
+      {side,
+       for(
+         {{_side, n, :third}, :other} <- outcomes,
+         {_kind, %{hash: hash}} <- [plan.results[selectors[n]]],
+         named_in(rows[side], n) == hash,
+         side == :peer or
+           (own_heads[{:peer, n}] != hash and outcomes[{:peer, n, :own}] != :same),
+         do: n
+       )}
+    end)
   end
 
   # A provider can answer logs from one node and headers by number from another, so its own
