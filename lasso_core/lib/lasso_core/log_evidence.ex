@@ -194,7 +194,12 @@ defmodule LassoCore.LogEvidence do
         case Map.get(evidence, selector) do
           {kind, %{number: number}} = found when kind in [:verified, :ruled_out] ->
             in_block = :lists.filter(fn row -> row_number(row) == {:ok, number} end, rows)
-            ranked(at_height(selector, found, filter, in_block), in_block)
+            verdict = at_height(selector, found, filter, in_block)
+
+            if verdict == {:contradicted, :missing} and
+                 unplaced?(rows, evidence_hash(found)) and only_missing?(found, filter, in_block),
+               do: ranked({:unverified, :malformed_answer}, in_block),
+               else: ranked(verdict, in_block)
 
           found ->
             ranked(judge([selector], %{selector => found}, filter, [], :proven), [])
@@ -203,6 +208,17 @@ defmodule LassoCore.LogEvidence do
       selectors
     )
   end
+
+  # A log is not shown to be missing while an unreadable row may be it, unless the rows that do
+  # read are wrong by themselves.
+  defp only_missing?({:verified, block}, filter, in_block) do
+    case LogProof.compare([block], filter, in_block, :proven) do
+      {:contradicted, :missing, %{altered: 0, extra: 0}} -> true
+      _wrong -> false
+    end
+  end
+
+  defp only_missing?(_found, _filter, _in_block), do: false
 
   # A row at the block names another one there only by a hash that reads; one that does not is
   # judged as a malformed row.
@@ -321,9 +337,10 @@ defmodule LassoCore.LogEvidence do
 
   @doc """
   The numbered blocks, with their evidence's hash, whose hash the answering upstream's own
-  header must report before missing logs refuse the answer: the blocks the answer has no row in
-  while their evidence holds a log the filter selects, since such an answer names no block
-  there. Any other verdict needs none, nor does one where any block's rows contradict its evidence.
+  header must report before missing logs refuse the answer: the blocks the answer has no row in,
+  nor an unreadable row that may be in them, while their evidence holds a log the filter
+  selects, since such an answer names no block there. Any other verdict needs none, nor does one
+  where any block's rows contradict its evidence.
   """
   @spec to_confirm(
           verdict(),
@@ -358,7 +375,10 @@ defmodule LassoCore.LogEvidence do
 
   defp dispute({:contradicted, :missing}, {:verified, %{hash: hash} = block}, number, answer) do
     {filter, rows} = answer
-    if LogProof.selects?(block, filter) and not row_at?(rows, number), do: hash
+
+    if LogProof.selects?(block, filter) and not row_at?(rows, number) and
+         not unplaced?(rows, hash),
+       do: hash
   end
 
   defp dispute(_verdict, _evidence, _number, _answer), do: nil
@@ -611,6 +631,14 @@ defmodule LassoCore.LogEvidence do
   defp verdict({:contradicted, reason, _counts}), do: {:contradicted, reason}
 
   defp row_at?(rows, number), do: :lists.any(fn row -> row_number(row) == {:ok, number} end, rows)
+
+  # Whether a row whose block number does not read may be in the block with this hash.
+  defp unplaced?(rows, hash) do
+    :lists.any(
+      fn row -> row_number(row) == :error and row_hash(row) in [{:ok, hash}, :error] end,
+      rows
+    )
+  end
 
   defp row_number(%{"blockNumber" => number}), do: quantity(number)
   defp row_number(_row), do: :error
