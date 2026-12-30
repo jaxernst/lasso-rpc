@@ -466,9 +466,9 @@ defmodule Lasso.RPC.LogQuorum do
   Starts a request's own peer beside the lane's candidate. The peer is chosen, admitted,
   reserved in the request's budget one send past the lane's limit, and given provider capacity
   in the request process. Only its transport runs, in a monitored and never-linked helper whose
-  attempt stops when the request ends; the helper hands its answer's bytes to the request
-  before it reports `{ref, outcome}`. Returns the running peer and the request context holding
-  its reservation, or the refusal with the context as it was.
+  attempt stops when the request ends; the helper reports `{ref, outcome}` and keeps its
+  answer's bytes until `settle_peer/3` takes them. Returns the running peer and the request
+  context holding its reservation, or the refusal with the context as it was.
   """
   @spec start_peer(map(), module() | nil) ::
           {:ok, map(), RequestContext.t()} | {:refused, term(), RequestContext.t()}
@@ -551,8 +551,9 @@ defmodule Lasso.RPC.LogQuorum do
           event = %{chain_id: ctx.chain_id}
           :telemetry.execute([:lasso, :rpc, :log_quorum, :send], %{count: 1}, event)
           outcome = Shell.run_attempt(%{peer | guard: guard})
-          _handed = Capacity.transfer(outcome, owner)
-          send(owner, {ref, outcome})
+          # Its own again, but as an answer kept, so its send no longer counts as in flight.
+          _kept = Capacity.transfer(outcome, self())
+          Capacity.deliver(outcome, owner, ref, {ref, outcome})
         end)
       end)
 
@@ -564,7 +565,9 @@ defmodule Lasso.RPC.LogQuorum do
   projections, provider knowledge and the request's ledger hear it as they would any attempt.
   """
   @spec settle_peer(map(), map(), RequestContext.t()) :: {map(), map(), map()}
-  def settle_peer(outcome, %{walk: walk, lease: lease}, ctx) do
+  def settle_peer(outcome, %{pid: pid, ref: ref, walk: walk, lease: lease}, ctx) do
+    _taken = Capacity.transfer(outcome, self())
+    send(pid, {:response_capacity_received, ref})
     ProviderCapacity.release(lease)
     lane = Map.take(ctx, [:selected_provider, :circuit_breaker_state, :last_attempt_error])
     peer = Map.take(walk.ctx, [:selected_provider, :circuit_breaker_state])
@@ -580,25 +583,29 @@ defmodule Lasso.RPC.LogQuorum do
   end
 
   @doc """
-  Stops a peer still sending: its helper is ended, an answer it already handed over is let go,
-  and its provider capacity is released. A lost send is a cancelled loser, so nothing reports
-  it to the breaker.
+  Stops a peer not settled: an answer it already reported is let go, its helper is ended, and
+  its provider capacity is released. Bytes it had not reported go with the helper. A lost
+  send is a cancelled loser, so nothing reports it to the breaker.
   """
   @spec stop_peer(map()) :: :ok
   def stop_peer(%{pid: pid, monitor: monitor, ref: ref, lease: lease}) do
+    _released = drop_report(ref)
     Process.exit(pid, :kill)
 
     receive do
       {:DOWN, ^monitor, :process, _pid, _reason} -> :ok
     end
 
+    _released = drop_report(ref)
+    ProviderCapacity.release(lease)
+  end
+
+  defp drop_report(ref) do
     receive do
       {^ref, outcome} -> Capacity.release(outcome, :log_quorum_cut)
     after
       0 -> :ok
     end
-
-    ProviderCapacity.release(lease)
   end
 
   @doc "Releases the provider capacity of a peer whose helper ended without reporting."

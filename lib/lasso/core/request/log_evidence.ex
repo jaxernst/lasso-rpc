@@ -628,7 +628,29 @@ defmodule Lasso.RPC.LogEvidence do
         {side, Enum.sort(for {{^side, n, :third}, :other} <- outcomes, do: n)}
       end)
 
-    {confirmed, %{missing: missing, reached: reached, forked: forked, contested: contested}}
+    # That third header also refutes the rows of whichever side names the evidence's block, unless
+    # they're the lane's and the peer's own header names it too.
+    refuted =
+      Map.new(verdicts, fn {side, _by} ->
+        {side,
+         for(
+           {{_side, n, :third}, :other} <- outcomes,
+           {_kind, %{hash: hash}} <- [plan.results[selectors[n]]],
+           named_in(rows[side], n) == hash,
+           side == :peer or
+             (own_heads[{:peer, n}] != hash and outcomes[{:peer, n, :own}] != :same),
+           do: n
+         )}
+      end)
+
+    {confirmed,
+     %{
+       missing: missing,
+       reached: reached,
+       forked: forked,
+       contested: contested,
+       refuted: refuted
+     }}
   end
 
   # A provider can answer logs from one node and headers by number from another, so its own
@@ -713,8 +735,9 @@ defmodule Lasso.RPC.LogEvidence do
   # hash and the side's rows judged against it. Per side, the blocks bound to evidence, those where
   # the headers named the bound block, and those where they named a block the side's rows are not
   # of: rows bound to or naming another hash, or rows that failed against the named block's
-  # evidence. Where the peer's own header names the
-  # lane's block, another operator backs the lane, and that instance's header refutes nothing there.
+  # evidence, beside those the third headers read for `confirm_sides/6` refuted. Where the peer's
+  # own header names the lane's block, another operator backs the lane, and that instance's header
+  # refutes nothing there.
   defp corroborate(plan, {sides, rows}, bound, {confirmed, reads, own_heads}, numbers, until_us) do
     fork? =
       reads.forked.lane != [] or reads.forked.peer != [] or
@@ -762,7 +785,7 @@ defmodule Lasso.RPC.LogEvidence do
               refutes?(verdicts[{side, n, hash}], of, hash),
               do: n
 
-        {side, Enum.uniq(refuted)}
+        {side, Enum.uniq(reads.refuted[side] ++ refuted)}
       end)
 
     {bound, third, refuted, named}

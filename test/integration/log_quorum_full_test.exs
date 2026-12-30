@@ -115,7 +115,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       quiet = %{background_observations: false}
 
       add_upstreams(chain, [
-        {"a", {:slow, 500, logs(:server_error)}, quiet},
+        {"a", {:gated, logs(:server_error)}, quiet},
         {"b", {:slow, 3_000, rows()}, quiet},
         {"c", rows(), quiet}
       ])
@@ -139,8 +139,10 @@ defmodule Lasso.Integration.LogQuorumFullTest do
 
       path = "/rpc/profile/#{profile}/priority/#{chain}"
       task = Task.async(fn -> request(chain, filter(), 5_000, path) end)
+      assert_receive {:upstream, "a", gated}, 1_000
       assert_receive {:upstream, "b", _handler}, 1_000
       :ok = Lasso.Config.ConfigStore.remove_profile(profile)
+      send(gated, :release)
 
       assert {:ok, response} = Task.await(task)
       assert %{"error" => %{"message" => message}} = Jason.decode!(response.body)
@@ -1800,6 +1802,31 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert meta["selected_provider"]["id"] == "b"
 
       assert %{"status" => "not_compared", "reason" => "behind", "not_compared_from" => ^number} =
+               meta["log_check"]["comparison"]
+
+      assert_released(context)
+    end
+
+    test "serves the lane when another operator's header names another block above where it stops",
+         %{chain: chain} = context do
+      top = block()
+      number = block_number()
+      [first, below] = for n <- [number - 2, number - 1], do: at(top, n)
+      side = moved(top, %{"extraData" => "0x01"})
+      longer = [first, below, side]
+
+      add_upstreams(chain, [
+        {"a", rows_of(first), %{fixture(blocks([first])) | head: number - 2}},
+        {"b", Enum.flat_map(longer, &rows_of/1), fixture(blocks(longer))},
+        {"c", [], fixture(blocks([first, below, top]))}
+      ])
+
+      assert %{"result" => result, "lasso_meta" => meta} = meta(chain, block_filter())
+      assert result == rows_of(first)
+      assert meta["selected_provider"]["id"] == "a"
+      from = number - 1
+
+      assert %{"status" => "not_compared", "reason" => "behind", "not_compared_from" => ^from} =
                meta["log_check"]["comparison"]
 
       assert_released(context)
