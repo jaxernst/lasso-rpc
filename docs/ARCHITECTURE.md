@@ -748,7 +748,7 @@ a key that a case-insensitive reader could take for a field the proof reads (`ad
 a JSON number or a nested topic, leaves the answer unverified as `malformed_answer`, unless its
 rows name another block, which is then `different_block`. Extra
 keys, upper-case hex digits and leading zeros in quantities read alike everywhere and are
-judged as written. A row marked `removed: true` is altered, since an `eth_getLogs` answer never
+judged as written, and a missing or null `removed` reads as false. A row marked `removed: true` is altered, since an `eth_getLogs` answer never
 holds a log reorganized away.
 
 ### Log answer comparison
@@ -865,8 +865,10 @@ heights at once; the first two steps run together, and each later step waits for
 - with that fetch, a block an answer's rows name that the other side's own header names too.
   A header backs an answer only by the block it names, so when that block could be read, an
   answer its receipts contradict is disproven, whoever's header names the block. So is one with
-  a row there that `LogProof` cannot read, unless the row is readably past the receipts: held as
-  unverified, as the narrow check holds it, it could be served over a disproven peer. An answer
+  a row at that height that `LogProof` cannot read, a repeated or re-cased field included, when
+  no row there names another block. Only a row whose `blockHash` and `transactionIndex` read and
+  put it past the receipts is excused. Held as unverified, as the narrow check holds it, such an
+  answer could be served over a disproven peer. An answer
   without rows at a height is held to the block its own provider's header names, unless a third
   operator's header names another block there.
 

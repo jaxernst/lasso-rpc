@@ -103,8 +103,8 @@ defmodule Lasso.Core.Transport.LogBlocks do
   The rows of a raw `eth_getLogs` reply that fall in the named blocks, by block number, in
   arrival order. One pass reads the reply and drops every other row as soon as it is read, so
   only rows in those blocks are ever kept. A row whose `blockNumber` cannot be read makes the
-  whole reply `:unreadable`, and so does one that repeats a key or spells a log field in another
-  case, since clients differ on which block and values it holds.
+  whole reply `:unreadable`. A log field a row repeats or spells in another case, `blockNumber`
+  among them, has the value `:unreadable`, since clients differ on what it holds.
   """
   @spec rows(iodata(), [non_neg_integer()]) ::
           %{optional(non_neg_integer()) => [map()]} | :unreadable
@@ -125,12 +125,22 @@ defmodule Lasso.Core.Transport.LogBlocks do
   defp object(pairs, outer) do
     object = :maps.from_list(pairs)
     spelled? = :lists.all(&(LassoCore.LogFilter.alias_of(&1) == nil), :maps.keys(object))
-    readable? = map_size(object) == length(pairs) and spelled?
     kept = :maps.with(@kept, object)
-    {if(readable?, do: kept, else: Map.put(kept, :unreadable, true)), outer}
+
+    if spelled? and map_size(object) == length(pairs),
+      do: {kept, outer},
+      else: {ambiguous(kept, pairs), outer}
   end
 
-  defp named_row(%{unreadable: true}, acc, _named), do: [:unreadable | acc]
+  defp ambiguous(kept, pairs) do
+    keys = :lists.map(&elem(&1, 0), pairs)
+    respelled = for key <- keys, name = LassoCore.LogFilter.alias_of(key), do: name
+
+    for name <- respelled ++ (keys -- Enum.uniq(keys)),
+        name in @kept,
+        into: kept,
+        do: {name, :unreadable}
+  end
 
   defp named_row(%{} = row, acc, named) do
     case quantity(Map.get(row, "blockNumber")) do

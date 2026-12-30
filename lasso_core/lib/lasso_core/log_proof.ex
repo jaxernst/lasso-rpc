@@ -228,10 +228,6 @@ defmodule LassoCore.LogProof do
     end
   end
 
-  @doc "Whether `compare/4` can read every field of an answer row it judges."
-  @spec reads?(term()) :: boolean()
-  def reads?(row), do: read_row(row) != :error
-
   @doc "The block number an answer row names, as `compare/4` reads it."
   @spec row_number(term()) :: {:ok, non_neg_integer()} | :error
   def row_number(%{"blockNumber" => value}), do: number(value)
@@ -722,7 +718,7 @@ defmodule LassoCore.LogProof do
          {:ok, address} <- sized(Map.get(row, "address"), 20),
          {:ok, topics} <- row_topics(Map.get(row, "topics"), []),
          {:ok, data} <- data(Map.get(row, "data")),
-         {:ok, removed} <- removed(Map.get(row, "removed", false)) do
+         {:ok, removed} <- removed(Map.get(row, "removed")) do
       {:ok,
        {{hash, index}, number, {number, position, address, topics, data, removed},
         label(Map.get(row, "transactionHash"))}}
@@ -749,6 +745,7 @@ defmodule LassoCore.LogProof do
   defp row_topics([], acc), do: {:ok, :lists.reverse(acc, [])}
   defp row_topics(_topics, _acc), do: :error
 
+  defp removed(nil), do: {:ok, false}
   defp removed(value) when value in [true, false], do: {:ok, value}
   defp removed(_value), do: :error
 

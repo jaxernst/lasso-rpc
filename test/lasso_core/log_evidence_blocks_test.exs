@@ -104,7 +104,11 @@ defmodule LassoCore.LogEvidenceBlocksTest do
 
       test "a row with a field that does not read contradicts verified receipts", ctx do
         [first | rest] = ctx.logs
+        altered = Map.put(first, "data", "0x" <> String.duplicate("ab", 32))
         past = %{"transactionIndex" => hex(ctx.block.receipts), "logIndex" => nil}
+        beyond = Map.merge(first, past)
+        unnamed = Map.put(beyond, "blockHash", "0x")
+        unsupported = Map.put(ctx.filter, "extra", true)
 
         for {field, value} <- [
               {"blockHash", "0x"},
@@ -124,7 +128,17 @@ defmodule LassoCore.LogEvidenceBlocksTest do
           assert verdict(ctx, [unread | rest], nil) == :unproven
         end
 
-        assert verdict(ctx, ctx.logs ++ [Map.merge(first, past)]) == :unproven
+        assert verdict(ctx, ctx.logs ++ [beyond]) == :unproven
+        assert verdict(ctx, [altered | rest] ++ [beyond]) == :contradicted
+        assert verdict(ctx, [altered | rest] ++ [unnamed]) == :contradicted
+        assert verdict(ctx, rest ++ [unnamed]) == :contradicted
+        assert verdict(ctx, Enum.map(ctx.logs, &Map.put(&1, "removed", nil))) == :matched
+
+        forked = Map.merge(first, %{"blockHash" => @fork, "topics" => nil})
+        assert verdict(ctx, [forked]) == :unproven
+
+        unread = Map.put(first, "logIndex", nil)
+        assert verdict(%{ctx | filter: unsupported}, [unread | rest]) == :unproven
       end
 
       test "a header that counts milliseconds dates rows that do too", ctx do
@@ -169,7 +183,7 @@ defmodule LassoCore.LogEvidenceBlocksTest do
         assert verdict(ctx, digits) == :contradicted
       end
 
-      test "a repeated or re-cased key leaves the whole side unreadable", ctx do
+      test "a repeated or re-cased key contradicts its own block and leaves the others", ctx do
         [first | rest] = ctx.logs
 
         repeated =
@@ -177,9 +191,15 @@ defmodule LassoCore.LogEvidenceBlocksTest do
 
         recased = String.replace(encode(first), ~s("data":), ~s("Data":), global: false)
 
+        elsewhere =
+          Map.merge(first, %{"blockNumber" => hex(ctx.block.number + 1), "blockHash" => @fork})
+
         for raw_row <- [repeated, recased] do
-          raw = reply([raw_row | Enum.map(rest, &encode/1)])
-          assert LogBlocks.rows(raw, [ctx.block.number]) == :unreadable
+          raw = reply([raw_row | Enum.map(rest ++ [elsewhere], &encode/1)])
+          rows = LogBlocks.rows(raw, [ctx.block.number, ctx.block.number + 1])
+
+          assert proven(ctx, rows[ctx.block.number]) == :contradicted
+          assert rows[ctx.block.number + 1] == [elsewhere]
         end
       end
 
@@ -251,9 +271,13 @@ defmodule LassoCore.LogEvidenceBlocksTest do
   defp verdict(ctx, rows, evidence \\ :proof) do
     evidence = if evidence == :proof, do: {:verified, ctx.block}, else: evidence
     %{} = by_block = LogBlocks.rows(wide(ctx.block, rows), [ctx.block.number])
-    in_block = Map.get(by_block, ctx.block.number, [])
-    LogEvidence.proven({:hash, ctx.block.hash}, evidence, ctx.filter, in_block)
+    proven(ctx, Map.get(by_block, ctx.block.number, []), evidence)
   end
+
+  defp proven(ctx, in_block), do: proven(ctx, in_block, {:verified, ctx.block})
+
+  defp proven(ctx, in_block, evidence),
+    do: LogEvidence.proven({:hash, ctx.block.hash}, evidence, ctx.filter, in_block)
 
   # The block's rows between rows of the blocks around it, which name other hashes.
   defp wide(block, rows) do
