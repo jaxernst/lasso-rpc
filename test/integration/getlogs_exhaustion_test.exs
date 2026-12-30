@@ -69,6 +69,14 @@ defmodule Lasso.Integration.GetLogsExhaustionTest do
            {:upstream, -32_005, "maximum allowed number of requested blocks is 10000"},
            :rate_limit
          ], 9_999, @stated_cap},
+        {"a stated maximum under the limit code",
+         [
+           {:upstream, -32_005, "block range exceeds the limit; maximum allowed is 10000 blocks"},
+           :rate_limit
+         ], 9_999, @stated_cap},
+        {"a maximum block range under the limit code",
+         [{:upstream, -32_005, "maximum block range: 10,000 blocks"}, :rate_limit], 9_999,
+         @stated_cap},
         {"a result limit under the limit code",
          [{:upstream, -32_005, "query exceeds max results 20000"}, :rate_limit], nil, @results},
         {"a suggested range past toBlock",

@@ -250,12 +250,12 @@ defmodule Lasso.Core.Support.LogRangeLimit do
 
   defp max_block_range(_message), do: nil
 
-  # A number followed by a letter or a decimal fraction, such as `10K` or `1.5M`, states a
-  # unit Lasso does not read, so it gives no cap.
+  # A number that goes on in a form Lasso does not read, such as `10K`, `1.5M` or `10 000`,
+  # gives no cap.
   defp stated_span({pattern, unit}, message) do
     with [_, {start, length}] <- Regex.run(pattern, message, return: :index),
          rest = binary_part(message, start + length, byte_size(message) - start - length),
-         false <- Regex.match?(~r/^(?:[a-z]|\.\d)/i, rest),
+         false <- Regex.match?(~r/^(?:[a-z_\d]|[.,\s]\d|\s*[kmb]\b)/i, rest),
          {limit, ""} <-
            message |> binary_part(start, length) |> String.replace(",", "") |> Integer.parse(),
          span when span > 0 <- if(unit == :blocks, do: limit - 1, else: limit) do
@@ -270,7 +270,7 @@ defmodule Lasso.Core.Support.LogRangeLimit do
   # configured provider admission.
   defp single_block?(opts) do
     case Keyword.get(opts, :params) do
-      [%{"blockHash" => _hash}] ->
+      [%{"blockHash" => hash}] when is_binary(hash) ->
         true
 
       [filter] when is_map(filter) ->

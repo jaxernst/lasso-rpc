@@ -35,6 +35,10 @@ defmodule Lasso.Core.Support.LogRangeLimitTest do
           {"block range exceeds the limit; maximum allowed is 10000 blocks", 9_999},
           {"maximum allowed number of requested blocks is 1", nil},
           {"maximum block range: 10K", nil},
+          {"range 65537 exceeds limit of 10,000K", nil},
+          {"maximum block range: 10_000", nil},
+          {"maximum block range: 10 000", nil},
+          {"maximum block range: 10 K", nil},
           {"maximum block range: 10k blocks", nil},
           {"maximum block range: 1.5M", nil},
           {"block range too large: node keeps max 128 blocks of historical state", nil}

@@ -83,9 +83,9 @@ such as `only 10000 are allowed`, counts both ends, so it gives a cap one lower.
 A suggested range adds only the `Try with this block range` suffix. No cap is
 read from a message that mentions history, historical, retain or prune, from a
 result count such as `logs matched by query exceeds limit of N`, or from a
-number directly followed by a letter or a decimal fraction, such as `10K` or `1.5M`. Lasso
-names a cap only when it is narrower than the request, so following it never
-repeats the request. A cap is a span limit, not a guarantee that every filter or
+number written in another form, such as `10K`, `1.5M` or `10 000`. Lasso names a
+cap only when both request bounds are numbers and the cap is narrower than the
+request, so following it never repeats the request. A cap is a span limit, not a guarantee that every filter or
 upstream will serve that range. A successful fallback still returns its result.
 
 A read selects one block when its resolved `fromBlock` and `toBlock` are equal,
