@@ -461,14 +461,12 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp named_in(_unreadable, _n), do: nil
 
-  defp block_verdict(plan, selector, by_block, number),
-    do:
-      LogEvidence.proven(
-        selector,
-        Map.get(plan.results, selector),
-        plan.filter,
-        in_block(by_block, number)
-      )
+  defp block_verdict(plan, selector, by_block, number) do
+    found = Map.get(plan.results, selector)
+    header = plan.headers[selector]
+    evidence = if evidence_of(found) == nil and header != nil, do: {:header, header}, else: found
+    LogEvidence.proven(selector, evidence, plan.filter, in_block(by_block, number))
+  end
 
   defp in_block(%{} = by_block, number), do: Map.get(by_block, number, [])
   defp in_block(unreadable, _number), do: unreadable
@@ -514,15 +512,9 @@ defmodule Lasso.RPC.LogEvidence do
       {:DOWN, ref, :process, _pid, reason} when is_map_key(reads, ref) ->
         {{_side, n} = key, reads} = Map.pop(reads, ref)
 
-        case read_result(reason) do
-          {:error, :evidence_unavailable} ->
-            collect_own(reads, Map.put(heads, key, :absent), until_us)
-
-          read ->
-            case read_hash(read, {:number, n}) do
-              nil -> collect_own(reads, heads, until_us)
-              hash -> collect_own(reads, Map.put(heads, key, hash), until_us)
-            end
+        case named_or_absent(read_result(reason), {:number, n}) do
+          nil -> collect_own(reads, heads, until_us)
+          head -> collect_own(reads, Map.put(heads, key, head), until_us)
         end
     after
       max(div(until_us - now_us(), 1_000), 0) -> heads
@@ -561,7 +553,7 @@ defmodule Lasso.RPC.LogEvidence do
           %Channel{} <- [route],
           {_pid, ref} <- [counted_header(route, plan, {:number, n}, until_us)],
           into: %{} do
-        {ref, {{side, n, role}, hash}}
+        {ref, {side, n, role}}
       end
 
     read =
@@ -571,14 +563,16 @@ defmodule Lasso.RPC.LogEvidence do
         for ref <- Map.keys(reads), do: Process.demonitor(ref, [:flush])
       end
 
+    read = for {{side, n}, head} <- own_heads, into: read, do: {{side, n, :own}, head}
+
     outcomes =
-      Enum.reduce(confirm, read, fn {side, n, hash}, outcomes ->
-        case Map.fetch(own_heads, {side, n}) do
-          {:ok, :absent} -> Map.put(outcomes, {side, n, :own}, :absent)
-          {:ok, head} -> Map.put(outcomes, {side, n, :own}, outcome(head, hash))
-          :error -> outcomes
-        end
-      end)
+      for {side, n, hash} <- confirm,
+          role <- [:own, :third],
+          {:ok, head} <- [Map.fetch(read, {side, n, role})],
+          into: %{},
+          do: {{side, n, role}, outcome(head, hash)}
+
+    third_heads = for {{_side, n, :third}, head} <- read, is_binary(head), do: {n, head}
 
     disowned =
       Map.new(verdicts, fn {side, _by} ->
@@ -644,7 +638,7 @@ defmodule Lasso.RPC.LogEvidence do
         {side, Enum.sort(for {{^side, n, :third}, :other} <- outcomes, do: n)}
       end)
 
-    {confirmed, judged,
+    {confirmed, {judged, third_heads},
      %{
        missing: missing,
        reached: reached,
@@ -676,7 +670,7 @@ defmodule Lasso.RPC.LogEvidence do
   # contradicted only where those receipts disagree. A block no instance produces, or a failed,
   # late or unstarted fetch, leaves them unproven: a null from a third operator may only mean it
   # is on the other branch. A side without rows there is judged against the same receipts, by
-  # side, height and hash, for `disprove/7`.
+  # side, height and hash, for `disprove/6`.
   defp vouch(plan, {sides, rows}, disowned, selectors, until_us) do
     wanted =
       for {side, numbers} <- disowned,
@@ -771,12 +765,12 @@ defmodule Lasso.RPC.LogEvidence do
   # own header names the lane's block, another operator backs the lane, and that instance's header
   # refutes nothing there. A header backs rows only by the block they name, so a block the other
   # side's own header names is fetched too. A side fails against the block its rows name, or its
-  # own header where it has none, once that block's receipts contradict it (`disprove/7`).
+  # own header where it has none, once that block's receipts contradict it (`disprove/6`).
   defp corroborate(
          plan,
          {sides, rows},
          bound,
-         {confirmed, judged, reads, own_heads},
+         {confirmed, {judged, third_heads}, reads, own_heads},
          numbers,
          until_us
        ) do
@@ -836,7 +830,7 @@ defmodule Lasso.RPC.LogEvidence do
         {side, Enum.uniq(reads.refuted[side] ++ refuted)}
       end)
 
-    confirmed = disprove(confirmed, verdicts, rows, own_heads, reads, pairs, numbers)
+    confirmed = disprove(confirmed, verdicts, rows, own_heads, pairs ++ third_heads, numbers)
     {confirmed, bound, third, refuted, named}
   end
 
@@ -852,13 +846,13 @@ defmodule Lasso.RPC.LogEvidence do
 
   # A side without rows at a height is held to the block its own header names, unless a third
   # header names another block there, as in `after_header/4`.
-  defp disprove(confirmed, verdicts, rows, own_heads, reads, pairs, numbers) do
+  defp disprove(confirmed, verdicts, rows, own_heads, thirds, numbers) do
     Map.new(confirmed, fn {side, by} ->
       {side,
        for {n, verdict} <- Enum.zip(numbers, by) do
          hash =
            if in_block(rows[side], n) == [],
-             do: own_block(side, n, own_heads, reads, pairs),
+             do: own_block(own_heads[{side, n}], n, thirds),
              else: named_in(rows[side], n)
 
          if verdicts[{side, n, hash}] in [:contradicted, :confirm],
@@ -868,13 +862,9 @@ defmodule Lasso.RPC.LogEvidence do
     end)
   end
 
-  defp own_block(side, n, own_heads, reads, pairs) do
-    hash = own_heads[{side, n}]
-    contested? = n in reads.contested[side] and n not in reads.forked[side]
-
-    if contested? or Enum.any?(pairs, fn {at, named} -> at == n and named != hash end),
-      do: nil,
-      else: hash
+  defp own_block(hash, n, thirds) do
+    contested? = Enum.any?(thirds, fn {at, named} -> at == n and named != hash end)
+    if contested?, do: nil, else: hash
   end
 
   # A named block refutes rows that fail against its evidence, and rows of another block unless
@@ -1026,16 +1016,16 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   # A read still out at the deadline finishes on its own.
-  defp collect_headers(reads, outcomes, _until_us) when map_size(reads) == 0, do: outcomes
+  defp collect_headers(reads, heads, _until_us) when map_size(reads) == 0, do: heads
 
-  defp collect_headers(reads, outcomes, until_us) do
+  defp collect_headers(reads, heads, until_us) do
     receive do
       {:DOWN, ref, :process, _pid, reason} when is_map_key(reads, ref) ->
-        {{{_side, n, _role} = key, hash}, reads} = Map.pop(reads, ref)
-        outcome = own_outcome(read_result(reason), {:number, n}, hash)
-        collect_headers(reads, Map.put(outcomes, key, outcome), until_us)
+        {{_side, n, _role} = key, reads} = Map.pop(reads, ref)
+        head = named_or_absent(read_result(reason), {:number, n})
+        collect_headers(reads, Map.put(heads, key, head), until_us)
     after
-      max(div(until_us - now_us(), 1_000), 0) -> outcomes
+      max(div(until_us - now_us(), 1_000), 0) -> heads
     end
   end
 
@@ -1064,6 +1054,7 @@ defmodule Lasso.RPC.LogEvidence do
       alias: :erlang.alias(),
       closed: :atomics.new(1, signed: false),
       sources: %{},
+      headers: %{},
       proving: %{},
       waited_us: 0
     }
@@ -1074,8 +1065,11 @@ defmodule Lasso.RPC.LogEvidence do
     Enum.reduce(selectors, plan, fn selector, plan ->
       try do
         case cached(scope, selector, filter) do
-          {:settled, evidence, source} -> settle(plan, selector, evidence, source)
-          :missing -> fetch(plan, selector, filter, head, last)
+          {:settled, evidence, source} ->
+            settle(plan, selector, evidence, source)
+
+          {:missing, header} ->
+            plan |> hold(selector, header) |> fetch(selector, filter, head, last)
         end
       rescue
         error ->
@@ -1094,14 +1088,19 @@ defmodule Lasso.RPC.LogEvidence do
       {:header, header, source} ->
         if LogEvidence.names?(selector, header) and not admits?(header, filter),
           do: {:settled, {:ruled_out, header}, source},
-          else: :missing
+          else: {:missing, header}
 
       nil ->
-        :missing
+        {:missing, nil}
     end
   end
 
-  defp cached(_scope, {:number, _number}, _filter), do: :missing
+  defp cached(_scope, {:number, _number}, _filter), do: {:missing, nil}
+
+  # A verified header whose bloom admits the filter settles nothing, but still dates the rows
+  # that name its block where the receipts never come.
+  defp hold(plan, _selector, nil), do: plan
+  defp hold(plan, selector, header), do: put_in(plan.headers[selector], header)
 
   # An empty bloom excludes every log, but rows the answer returned there still need receipts.
   defp admits?(_header, :all), do: true
@@ -1570,10 +1569,17 @@ defmodule Lasso.RPC.LogEvidence do
   # A header settles its block only when it is the requested block and its bloom rules this
   # request's filter out. A failure never replaces evidence that already arrived.
   defp take(plan, {_alias, selector, {:header, header}, source}) do
-    if Map.has_key?(plan.results, selector) or Map.has_key?(plan.proving, selector) or
-         not LogEvidence.names?(selector, header) or admits?(header, plan.filter),
-       do: plan,
-       else: settle(plan, selector, {:ruled_out, header}, source)
+    cond do
+      Map.has_key?(plan.results, selector) or Map.has_key?(plan.proving, selector) or
+          not LogEvidence.names?(selector, header) ->
+        plan
+
+      admits?(header, plan.filter) ->
+        hold(plan, selector, header)
+
+      true ->
+        settle(plan, selector, {:ruled_out, header}, source)
+    end
   end
 
   defp take(plan, {_alias, selector, {:unverified, _reason} = evidence, _source}),
@@ -1708,8 +1714,11 @@ defmodule Lasso.RPC.LogEvidence do
       |> Enum.uniq()
       |> Enum.reduce(proving, fn selector, proving ->
         case cached(proving.scope, selector, proving.filter) do
-          {:settled, evidence, source} -> settle(proving, selector, evidence, source)
-          :missing -> fetch(proving, selector, proving.filter, head, others)
+          {:settled, evidence, source} ->
+            settle(proving, selector, evidence, source)
+
+          {:missing, header} ->
+            proving |> hold(selector, header) |> fetch(selector, proving.filter, head, others)
         end
       end)
       |> await(until_us)
@@ -1830,8 +1839,8 @@ defmodule Lasso.RPC.LogEvidence do
   defp header_outcome(read, selector, hash), do: outcome(read_hash(read, selector), hash)
 
   # An upstream that answers its own header read with no block has not reached that block.
-  defp own_outcome({:error, :evidence_unavailable}, _selector, _hash), do: :absent
-  defp own_outcome(read, selector, hash), do: header_outcome(read, selector, hash)
+  defp named_or_absent({:error, :evidence_unavailable}, _selector), do: :absent
+  defp named_or_absent(read, selector), do: read_hash(read, selector)
 
   # The hash of the verified header a read returned for the block `selector` names, or `nil`.
   defp read_hash(read, selector) do
@@ -1845,6 +1854,7 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   defp outcome(nil, _hash), do: :none
+  defp outcome(:absent, _hash), do: :absent
   defp outcome(hash, hash), do: :same
   defp outcome(_other, _hash), do: :other
 

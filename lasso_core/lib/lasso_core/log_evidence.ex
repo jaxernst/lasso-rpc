@@ -272,19 +272,42 @@ defmodule LassoCore.LogEvidence do
   @doc """
   One side's verdict on one block named inside a wide answer, given the block's evidence under
   `selector` and the side's rows in that block, or `:unreadable`. The answer's block bounds
-  count as met. A contradiction stands on the receipts alone only when every one of the side's
-  rows names the evidence's hash. Then a row's `blockTimestamp` contradicts too unless
+  count as met. Rows naming two blocks at one height are contradicted without any evidence: no
+  chain holds both. Otherwise a contradiction stands on the receipts alone only when the side's
+  rows name the evidence's hash. Then a row's `blockTimestamp` contradicts too unless
   `LassoCore.LogCompare.seconds/1` reads it as the header's timestamp, and one that cannot be
-  read leaves the block `:unproven`. A side with no rows there, or rows naming another
+  read leaves the block `:unproven`. A verified header whose receipts never came, `{:header, _}`,
+  judges those timestamps and nothing else. A side with no rows there, or rows naming another
   hash, is `:confirm`: contradicted only once its own upstream's header read now by number names
   that hash. Late, missing or unreadable evidence, rows past the receipts or proven only by a
   bloom, and transaction hashes the receipts disagree with are `:unproven`.
   """
-  @spec proven(selector(), evidence() | nil, map(), [map()] | :unreadable) ::
-          :matched | :contradicted | :confirm | :unproven
+  @spec proven(
+          selector(),
+          evidence() | {:header, LogProof.header()} | nil,
+          map(),
+          [map()] | :unreadable
+        ) :: :matched | :contradicted | :confirm | :unproven
   def proven(_selector, _evidence, _filter, :unreadable), do: :unproven
 
   def proven(selector, evidence, filter, rows) do
+    if two_blocks?(rows),
+      do: :contradicted,
+      else: proven_block(selector, evidence, filter, rows)
+  end
+
+  defp two_blocks?(rows) do
+    hashes = :lists.filter(fn hash -> hash != :error end, :lists.map(&row_hash/1, rows))
+    length(:lists.uniq(hashes)) > 1
+  end
+
+  defp proven_block(_selector, {:header, %{hash: hash, timestamp: timestamp}}, _filter, rows) do
+    if named_hash(rows) == hash and timestamps(rows, timestamp) == :other,
+      do: :contradicted,
+      else: :unproven
+  end
+
+  defp proven_block(selector, evidence, filter, rows) do
     hash = evidence_hash(evidence)
     named? = hash != nil and named_hash(rows) == hash
 

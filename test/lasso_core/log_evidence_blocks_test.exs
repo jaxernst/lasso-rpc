@@ -81,10 +81,32 @@ defmodule LassoCore.LogEvidenceBlocksTest do
         assert verdict(ctx, stamped.(hex(ctx.block.timestamp * 1_000 + 999))) == :matched
         assert verdict(ctx, stamped.(hex(ctx.block.timestamp * 1_000_000))) == :contradicted
         assert verdict(ctx, [wrong | rest]) == :contradicted
-        assert verdict(ctx, [wrong, Map.put(first, "blockHash", @fork)]) == :confirm
         assert verdict(ctx, Enum.map(ctx.logs, &Map.delete(&1, "blockTimestamp"))) == :matched
         assert verdict(ctx, stamped.("0xzz")) == :unproven
         assert verdict(ctx, forked) == :confirm
+      end
+
+      test "a header without its receipts judges only timestamps of rows naming its block", ctx do
+        header = {:header, ctx.block}
+        stamped = fn value -> Enum.map(ctx.logs, &Map.put(&1, "blockTimestamp", value)) end
+        wrong = stamped.(hex(ctx.block.timestamp + 1))
+
+        assert verdict(ctx, wrong, header) == :contradicted
+        assert verdict(ctx, stamped.(hex(ctx.block.timestamp)), header) == :unproven
+        assert verdict(ctx, stamped.("0xzz"), header) == :unproven
+
+        assert verdict(ctx, Enum.map(wrong, &Map.put(&1, "blockHash", @fork)), header) ==
+                 :unproven
+
+        assert verdict(ctx, [], header) == :unproven
+      end
+
+      test "rows naming two blocks at one height contradict, whatever the evidence", ctx do
+        [first | rest] = ctx.logs
+        rows = [Map.put(first, "blockHash", @fork), first | rest]
+
+        assert verdict(ctx, rows) == :contradicted
+        assert verdict(ctx, rows, nil) == :contradicted
       end
 
       test "a 0X-spelled block hash is read as its hash", ctx do

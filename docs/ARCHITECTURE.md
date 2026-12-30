@@ -868,6 +868,10 @@ heights at once; the first two steps run together, and each later step waits for
   without rows at a height is held to the block its own provider's header names, unless a third
   operator's header names another block there.
 
+Two findings need no receipts: rows naming two blocks at one height disprove their own answer,
+since no chain holds both, and a checked header disproves a false `blockTimestamp` on rows that
+name its block when that block's receipts can't be read.
+
 Each answer keeps the tracked head snapshot of the instance that answered, recorded with its
 observation time when the attempt was sent, across failover and missing-block recovery. The proof
 makes up to two own-header reads per checked height, one per answering side; third-operator

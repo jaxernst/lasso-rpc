@@ -315,6 +315,26 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert_released(context)
     end
 
+    test "that reads a header but not its receipts still disproves a false timestamp",
+         %{chain: chain} = context do
+      canonical = block()
+      below = at(canonical, block_number() - 1)
+      stamped = fn time -> Enum.map(rows_of(canonical), &Map.put(&1, "blockTimestamp", time)) end
+      served = fixture(blocks([below, Map.put(canonical, "receipts", nil)]))
+
+      add_upstreams(chain, [
+        {"a", rows_of(below) ++ stamped.("0x1"), served},
+        {"b", stamped.(canonical["header"]["timestamp"]), served}
+      ])
+
+      assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}, dispute: dispute} =
+               meta(chain, block_filter())
+
+      assert dispute == :both_disproven
+
+      assert_released(context, :any)
+    end
+
     test "that disproves both sides ends in a retryable error", %{chain: chain} = context do
       block = block()
       [_first | rest] = block["logs"]
@@ -522,6 +542,45 @@ defmodule Lasso.Integration.LogQuorumFullTest do
                meta(chain, block_filter())
 
       assert dispute == :both_disproven
+
+      assert_released(context, :any)
+    end
+
+    test "never serve a lane whose rows name two blocks at one height",
+         %{chain: chain, canonical: canonical, side: side} = context do
+      false_row = canonical |> rows_of() |> hd() |> Map.put("blockTimestamp", "0x1")
+
+      add_upstreams(chain, [
+        {"a", [false_row, side |> rows_of() |> List.last()], fixture(side)},
+        {"b", [], fixture(canonical)}
+      ])
+
+      assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}, dispute: dispute} =
+               meta(chain, block_filter())
+
+      assert dispute == :both_disproven
+
+      assert_released(context, :any)
+    end
+
+    # The lane is rightly empty, though its own header and one other instance's lag on a block with
+    # rows. A header read to judge the peer's false row names the lane's empty block.
+    test "never disprove a lane without rows whose own header one of two other instances disputes",
+         %{chain: chain, canonical: canonical, side: side} = context do
+      false_row = side |> rows_of() |> hd() |> Map.put("blockTimestamp", "0x1")
+      either = {:blocks, %{side: side, canonical: canonical}}
+
+      add_upstreams(chain, [
+        {"a", [], fixture(canonical)},
+        {"b", [false_row], fixture(side)},
+        {"c", rows_of(canonical), Map.put(fixture(either), :by_number, blocks([canonical]))},
+        {"d", [], fixture(blocks([emptied(canonical)]))}
+      ])
+
+      assert %{"error" => %{"data" => %{"reason" => "sources_disagree"}}, dispute: dispute} =
+               meta(chain, block_filter())
+
+      assert dispute == :third_named_other
 
       assert_released(context, :any)
     end
