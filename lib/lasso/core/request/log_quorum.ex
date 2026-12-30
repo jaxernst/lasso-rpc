@@ -467,7 +467,7 @@ defmodule Lasso.RPC.LogQuorum do
   reserved in the request's budget one send past the lane's limit, and given provider capacity
   in the request process. Only its transport runs, in a monitored and never-linked helper whose
   attempt stops when the request ends; the helper reports `{ref, outcome}` and keeps its
-  answer's bytes until `settle_peer/3` takes them. Returns the running peer and the request
+  answer's bytes until `take_peer/2` takes them. Returns the running peer and the request
   context holding its reservation, or the refusal with the context as it was.
   """
   @spec start_peer(map(), module() | nil) ::
@@ -561,13 +561,22 @@ defmodule Lasso.RPC.LogQuorum do
   end
 
   @doc """
+  Takes the bytes of a reported answer from the peer's helper and lets the helper go. The bytes
+  of a helper that ended after its report are already released, so its answer is not used.
+  """
+  @spec take_peer(map(), map()) :: :ok | {:error, term()}
+  def take_peer(outcome, %{pid: pid, ref: ref}) do
+    taken = Capacity.transfer(outcome, self())
+    send(pid, {:response_capacity_received, ref})
+    taken
+  end
+
+  @doc """
   Settles a peer's outcome in the request process as a client attempt: its breaker,
   projections, provider knowledge and the request's ledger hear it as they would any attempt.
   """
   @spec settle_peer(map(), map(), RequestContext.t()) :: {map(), map(), map()}
-  def settle_peer(outcome, %{pid: pid, ref: ref, walk: walk, lease: lease}, ctx) do
-    _taken = Capacity.transfer(outcome, self())
-    send(pid, {:response_capacity_received, ref})
+  def settle_peer(outcome, %{walk: walk, lease: lease}, ctx) do
     ProviderCapacity.release(lease)
     lane = Map.take(ctx, [:selected_provider, :circuit_breaker_state, :last_attempt_error])
     peer = Map.take(walk.ctx, [:selected_provider, :circuit_breaker_state])
@@ -608,7 +617,7 @@ defmodule Lasso.RPC.LogQuorum do
     end
   end
 
-  @doc "Releases the provider capacity of a peer whose helper ended without reporting."
+  @doc "Releases the provider capacity of a peer whose helper ended before its answer was taken."
   @spec lose_peer(map()) :: :ok
   def lose_peer(%{lease: lease}), do: ProviderCapacity.release(lease)
 

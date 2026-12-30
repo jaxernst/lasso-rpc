@@ -1304,12 +1304,14 @@ defmodule Lasso.RPC.RequestRunner do
     receive do
       {^ref, outcome} ->
         Process.demonitor(monitor, [:flush])
-        peer_answered(state, id, peer, outcome)
+
+        case LogQuorum.take_peer(outcome, peer) do
+          :ok -> peer_answered(state, id, peer, outcome)
+          {:error, _released} -> peer_lost(state, id, peer)
+        end
 
       {:DOWN, ^monitor, :process, _pid, _reason} ->
-        :ok = LogQuorum.lose_peer(peer)
-        state = put_in(state.quorum.peer, {:lost, id, peer.walk.channel})
-        step(state, {:result, id, :lost})
+        peer_lost(state, id, peer)
     after
       wait_ms(state) -> timeout(state)
     end
@@ -1331,6 +1333,12 @@ defmodule Lasso.RPC.RequestRunner do
     if Shell.caller_and_deadline(walk.ctx, walk.guard) == :caller_abandoned,
       do: step(state, {:abort, :caller_gone}),
       else: step(state, :timeout)
+  end
+
+  defp peer_lost(state, id, peer) do
+    :ok = LogQuorum.lose_peer(peer)
+    state = put_in(state.quorum.peer, {:lost, id, peer.walk.channel})
+    step(state, {:result, id, :lost})
   end
 
   defp peer_answered(state, id, peer, outcome) do

@@ -1042,7 +1042,7 @@ defmodule Lasso.RPC.RequestPipeline do
     io_ms = fact_latency_ms(fact)
     ReplayProbe.note({:success, ReplayProbe.route(channel), io_ms})
     log_slow_request_if_needed(io_ms, ctx.method, channel, ctx)
-    render_success(result, io_ms, channel, ctx)
+    render_success(result, fact, io_ms, channel, ctx)
   end
 
   defp complete({:ok, _, _} = result), do: result
@@ -1990,15 +1990,15 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  defp render_success(result, io_ms, channel, ctx) do
-    # Update context with success info
+  # The served attempt answers for the request, and another may have settled after it.
+  defp render_success(result, fact, io_ms, channel, ctx) do
     ctx =
       ctx
       |> RequestContext.add_upstream_latency(io_ms)
       |> RequestContext.set_executed_channel(channel)
       |> RequestContext.mark_upstream_end()
       |> RequestContext.record_success(result)
-      |> Map.put(:public_response_attempt, ctx.terminal_attempt_fact)
+      |> Map.put(:public_response_attempt, fact)
 
     {:ok, result, ctx}
   end

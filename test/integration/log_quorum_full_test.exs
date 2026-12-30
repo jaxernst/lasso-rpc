@@ -106,6 +106,29 @@ defmodule Lasso.Integration.LogQuorumFullTest do
       assert_released(context, :killed)
     end
 
+    test "a peer helper killed after its report leaves a failed lane its own error",
+         %{chain: chain, reclaimed: reclaimed} = context do
+      quiet = %{background_observations: false}
+
+      add_upstreams(chain, [
+        {"a", {:gated, {:error, -32_603, "lane failed"}}, quiet},
+        {"b", rows(), quiet}
+      ])
+
+      task = Task.async(fn -> request(chain, filter(), 5_000) end)
+      assert_receive {:upstream, "a", gated}, 1_000
+      assert_receive {:upstream, "b", _handler}, 1_000
+      delivering = {:current_function, {Lasso.RPC.Response.Capacity, :deliver, 4}}
+      await(fn -> Enum.any?(peers(), &(Process.info(&1, :current_function) == delivering)) end)
+      Enum.each(peers(), &Process.exit(&1, :kill))
+      await(fn -> UpstreamAdmission.stats().reclaimed > reclaimed end)
+      send(gated, :release)
+
+      assert {:ok, %{status: 200} = response} = Task.await(task)
+      assert %{"error" => %{"code" => -32_603}} = Jason.decode!(response.body)
+      assert_released(context, :killed)
+    end
+
     test "a profile removed before the failed lane's retry ends the peer and releases its capacity",
          %{chain: chain} = context do
       capacity = Application.get_env(:lasso, :provider_capacity)
@@ -1955,6 +1978,21 @@ defmodule Lasso.Integration.LogQuorumFullTest do
           {"rate limits", :rate_limited, "peer_failed"}
         ] do
       test "#{name} leaves the lane's answer served, not compared", %{chain: chain} = context do
+        observer = self()
+        handler = {__MODULE__, make_ref()}
+
+        :telemetry.attach(
+          handler,
+          [:lasso, :rpc, :request, :terminal],
+          fn _event, _measurements, metadata, _ ->
+            if metadata.chain_id == chain,
+              do: send(observer, {:terminal, metadata.provider_id, metadata.result})
+          end,
+          nil
+        )
+
+        on_exit(fn -> :telemetry.detach(handler) end)
+
         add_upstreams(chain, [
           {"a", rows(), %{background_observations: false}},
           {"b", logs(unquote(behaviour)), %{background_observations: false}}
@@ -1967,6 +2005,7 @@ defmodule Lasso.Integration.LogQuorumFullTest do
         assert %{"status" => "not_compared", "reason" => unquote(reason)} =
                  meta["log_check"]["comparison"]
 
+        assert_receive {:terminal, "a", :success}, 1_000
         assert_released(context)
       end
     end
