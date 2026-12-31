@@ -238,6 +238,32 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
       deferred_pending?(cursor.unsupported_deferred)
   end
 
+  @doc """
+  Whether an untried route could be sent to now: its circuit and rest allow a first-tier send and
+  nothing recorded says it refuses the method. `pending?/1` also counts routes that would be
+  passed over or kept for last.
+  """
+  @spec ready?(t()) :: boolean()
+  def ready?(%__MODULE__{returned: returned, limit: limit}) when returned >= limit, do: false
+
+  def ready?(%__MODULE__{pinned: [_ | _]}), do: true
+
+  def ready?(%__MODULE__{effect_context: %{steer_preview: [_ | _]}}), do: true
+
+  def ready?(%__MODULE__{} = cursor) do
+    not :queue.is_empty(cursor.supported_deferred[{1, :ordinary}]) or
+      Enum.any?(cursor.descriptors, &ready_route?(cursor, &1))
+  end
+
+  defp ready_route?(cursor, descriptor) do
+    case materialize(%{cursor | channel_lookup: :cached}, descriptor) do
+      {:ok, _channel, 1, nil} -> bucket(cursor, descriptor) == :ordinary
+      # Its circuit allows a send, which would open the channel.
+      {:skip, :channel_uncached} -> true
+      _unavailable -> false
+    end
+  end
+
   @doc "Explains static exclusions from the captured selection plan without probing providers."
   @spec exhaustion_reason(t()) :: atom()
   def exhaustion_reason(%__MODULE__{} = cursor) do

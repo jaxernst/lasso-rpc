@@ -100,7 +100,8 @@ Lasso applies a single method-specific deadline to each JSON-RPC item. Replay-sa
 reads may dispatch to as many as three distinct eligible channels within that
 deadline. While another dispatch and an untried channel remain, an attempt
 receives at most 60% of the time left, so two channels that never answer still
-leave time for a third. Filter creation and consumption,
+leave time for a third. After the first dispatch, a channel whose circuit is open
+or that is resting after a rate limit does not count as untried. Filter creation and consumption,
 subscriptions, and unknown methods receive one dispatch. A registered
 transaction send may send the same signed bytes up to three times, one provider
 at a time, within the deadline; a quota refusal, or a `-32601` to
