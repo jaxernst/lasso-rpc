@@ -156,6 +156,92 @@ defmodule Lasso.Config.ConfigStoreAtomicSwapTest do
     assert :counters.get(loads, 1) == 3
   end
 
+  defmodule StalledRetryBackend do
+    # Reloads run in the config store and succeed; a retry runs in its own task and waits.
+    def load_all({owner, specs}) do
+      if self() == Process.whereis(Lasso.Config.ConfigStore) do
+        {:ok, specs}
+      else
+        send(owner, {:retry_load_started, self()})
+
+        receive do
+          {:finish_retry_load, result} -> result
+        end
+      end
+    end
+  end
+
+  describe "a retry still loading when a reload succeeds" do
+    setup do
+      alias Lasso.Config.Backend.File, as: FileBackend
+
+      {:ok, backend_state} =
+        FileBackend.init(
+          profiles_dir: "test/support/profiles",
+          legacy_config_path: "test/support/chains.yml"
+        )
+
+      {:ok, specs} = FileBackend.load_all(backend_state)
+      original_state = :sys.get_state(ConfigStore)
+      owner = self()
+      retry_timer = make_ref()
+
+      on_exit(fn -> TestHelper.restore_config_store_backend(original_state) end)
+
+      :sys.replace_state(ConfigStore, fn state ->
+        %{
+          state
+          | backend_module: StalledRetryBackend,
+            backend_state: {owner, specs},
+            db_degraded: true,
+            retry_timer: retry_timer,
+            retry_task_ref: nil,
+            retry_task_snapshot: nil
+        }
+      end)
+
+      send(ConfigStore, {:timeout, retry_timer, :retry_eager_load})
+      assert_receive {:retry_load_started, retry_task}, 1_000
+
+      %{
+        retry_task: retry_task,
+        stale: {:ok, Enum.reject(specs, &(&1.profile_id == "public"))}
+      }
+    end
+
+    test "schedules no further retry when it fails", %{retry_task: retry_task} do
+      assert :ok = ConfigStore.reload()
+      finish_retry(retry_task, {:error, :unavailable})
+      assert_recovered()
+    end
+
+    test "publishes nothing when it finishes", %{retry_task: retry_task, stale: stale} do
+      assert :ok = ConfigStore.reload()
+      finish_retry(retry_task, stale)
+      assert_recovered()
+    end
+
+    test "publishes nothing when its result was already waiting", ctx do
+      store = Process.whereis(ConfigStore)
+      :ok = :sys.suspend(store)
+
+      reload =
+        try do
+          reload = Task.async(&ConfigStore.reload/0)
+          assert eventually(fn -> queued(store) == 1 end)
+          finish_retry(ctx.retry_task, ctx.stale)
+          assert eventually(fn -> queued(store) >= 2 end)
+          reload
+        after
+          :sys.resume(store)
+        end
+
+      assert :ok = Task.await(reload)
+      assert_recovered()
+      assert Process.whereis(ConfigStore) == store
+    end
+  end
+
   test "concurrent readers never observe a missing system profile across reload" do
     # The file backend serves `public` and `testnet` from
     # `test/support/profiles/`. Both should be present in every
@@ -549,6 +635,21 @@ defmodule Lasso.Config.ConfigStoreAtomicSwapTest do
       chains: %{"invalid" => build_chain("invalid", "invalid", chain_id: chain_id)}
     }
   end
+
+  defp finish_retry(retry_task, result) do
+    monitor = Process.monitor(retry_task)
+    send(retry_task, {:finish_retry_load, result})
+    assert_receive {:DOWN, ^monitor, :process, ^retry_task, :normal}, 1_000
+  end
+
+  defp assert_recovered do
+    assert %{retry_timer: nil, retry_task_ref: nil, db_degraded: false} =
+             :sys.get_state(ConfigStore)
+
+    assert {:ok, _profile} = ConfigStore.get_profile("public")
+  end
+
+  defp queued(pid), do: pid |> Process.info(:message_queue_len) |> elem(1)
 
   defp eventually(fun, attempts \\ 20)
   defp eventually(fun, 0), do: fun.()

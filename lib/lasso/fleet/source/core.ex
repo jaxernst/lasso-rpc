@@ -480,10 +480,30 @@ defmodule Lasso.Fleet.Source.Core do
     end)
   end
 
-  # A complete load leaves nothing for an armed retry to recover, so its timer goes too.
+  # A complete load leaves nothing for a retry to recover, so an armed timer is cancelled and
+  # the result of a load already running is dropped, including one waiting in the mailbox.
   defp leave_degraded_mode(state) do
     if state.retry_timer, do: Process.cancel_timer(state.retry_timer)
-    %{state | retry_timer: nil, db_degraded: false, runtime_dirty_profiles: MapSet.new()}
+    if state.retry_task_ref, do: drop_retry_result(state.retry_task_ref)
+
+    %{
+      state
+      | retry_timer: nil,
+        retry_task_ref: nil,
+        retry_task_snapshot: nil,
+        db_degraded: false,
+        runtime_dirty_profiles: MapSet.new()
+    }
+  end
+
+  defp drop_retry_result(ref) do
+    Process.demonitor(ref, [:flush])
+
+    receive do
+      {^ref, _result} -> :ok
+    after
+      0 -> :ok
+    end
   end
 
   # Schedule eager-load retry and spread retries across nodes with jitter.
