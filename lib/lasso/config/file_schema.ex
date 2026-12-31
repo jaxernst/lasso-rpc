@@ -83,6 +83,7 @@ defmodule Lasso.Config.FileSchema do
     "block_time_ms" => :positive,
     "head_policy" => {:enum, ["off", "local", "global"]},
     "verify_logs" => :log_check_level,
+    "retry_null_latest" => :boolean,
     "routes" => @routes,
     "providers" => {:list, @provider},
     "monitoring" => @monitoring,

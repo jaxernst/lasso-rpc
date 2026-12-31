@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Compressed RPC answers over HTTP.** `LASSO_HTTP_COMPRESSION=true` gzips HTTP RPC answers over 300 bytes for clients that send `Accept-Encoding: gzip`, so large answers such as logs use less bandwidth and more CPU. WebSocket frames are unchanged. Off by default. See [Compressed answers](docs/CONFIGURATION.md#compressed-answers).
 - **Browser access rules.** `LASSO_CORS_ORIGINS` names the sites whose pages may read Lasso's HTTP answers, such as `https://app.example.com` or `https://*.example.com`. Other sites get no CORS headers. Unset, or set to `*`, every site is allowed as before. WebSockets are not affected. See [Browser origins](docs/CONFIGURATION.md#browser-origins).
+- **Retry a `null` latest block.** A chain in a profile can set `retry_null_latest: true`. When `eth_getBlockByNumber`, `eth_getBlockReceipts` or `eth_getBlockTransactionCountByNumber` for `latest` answers `null`, Lasso then asks one other provider at the head, within the request's deadline and dispatch budget, and serves the original `null` if that one has no block either. It is off by default, and each such `null` can cost one more upstream request.
 
 ### Changed
 
