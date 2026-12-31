@@ -1923,6 +1923,42 @@ defmodule Lasso.Integration.LogEvidenceTest do
   end
 
   # `a`'s answer is held while `b` is asked for the logs, and served once `b` fails.
+  for {label, reply} <- [
+        {"refuses the call", {:refused, -32_000, "header not found"}},
+        {"is down", :server_error}
+      ] do
+    test "a held answer served after the next provider #{label} ends as its own provider's",
+         %{chain: chain} do
+      test = self()
+      handler = "log-evidence-terminal-#{chain}"
+
+      :telemetry.attach(
+        handler,
+        [:lasso, :rpc, :request, :terminal],
+        fn _event, _measurements, metadata, _ ->
+          if metadata.chain_id == chain and metadata.method == "eth_getLogs",
+            do: send(test, {:terminal, metadata})
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(handler) end)
+
+      add_upstreams(chain, [
+        {"a", renamed(expected()), block()},
+        {"b", unquote(Macro.escape(reply)), block()}
+      ])
+
+      response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
+      assert response["result"] == renamed(expected())
+      assert response["lasso_meta"]["selected_provider"]["id"] == "a"
+      assert_receive {:terminal, terminal}, 2_000
+
+      assert %{provider_id: "a", result: :success, diagnostic: :request_returned} = terminal
+      assert %{{"b", "eth_getLogs"} => 1} = calls()
+    end
+  end
+
   test "receipts naming another transaction never replace an honest answer", %{chain: chain} do
     add_upstreams(chain, [
       {"a", expected(), block()},

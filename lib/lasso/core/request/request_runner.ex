@@ -881,7 +881,10 @@ defmodule Lasso.RPC.RequestRunner do
         disputed(reply, walk)
 
       true ->
-        Shell.finish(:serve_success, walk)
+        # The request ends as the held answer's attempt, not its alternate's.
+        %{channel: channel, outcome: %{fact: fact}} = original
+        ctx = RequestContext.record_terminal_attempt(walk.ctx, channel, fact)
+        Shell.finish(:serve_success, %{walk | ctx: ctx})
     end
   end
 
