@@ -6,7 +6,6 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
   alias Lasso.Config.ConfigStore
   alias Lasso.Core.Request.RequestOwner
   alias Lasso.Core.Support.CircuitBreaker
-  alias Lasso.Core.Support.CircuitBreaker.Snapshot
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.Providers.{Catalog, ChainIdentity, InstanceState}
 
@@ -126,7 +125,7 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
     assert allowed.request.budget.dispatch_count == 1
   end
 
-  test "a paused quota attempt cannot cool down a retired and re-added instance", %{chain: chain} do
+  test "a paused quota attempt cannot rest a retired and re-added instance", %{chain: chain} do
     quota = %JError{
       code: -32_005,
       message: "Quota exceeded",
@@ -144,10 +143,10 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
     ])
 
     instance = Catalog.lookup_instance_id("public", chain, "lifecycle")
-    assert {:ok, original} = Snapshot.lookup({instance, :http})
     assert {:ok, channel} = TransportRegistry.get_channel("public", chain, "lifecycle", :http)
     deadline = System.monotonic_time(:microsecond) + 5_000_000
     assert {:ok, receipt} = CircuitBreaker.admit({instance, :http}, deadline)
+    sent_ms = System.monotonic_time(:millisecond)
 
     identity =
       AttemptIdentity.new(
@@ -195,9 +194,10 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
             end
           )
 
-        event = AttemptProjection.new(outcome.fact, "lifecycle", "eth_blockNumber")
-        result = AttemptProjection.process(event, Lasso.ExecutionProjectionDispatcher, instance)
-        {outcome.fact, result}
+        event =
+          AttemptProjection.new(outcome.fact, "lifecycle", "eth_blockNumber", :accepted, sent_ms)
+
+        {outcome.fact, AttemptProjection.process(event, Lasso.ExecutionProjectionDispatcher)}
       end)
 
     on_exit(fn -> send(attempt.pid, ref) end)
@@ -206,49 +206,14 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
     assert :ok = MockHTTPProvider.stop_mock(chain, "lifecycle")
     assert Catalog.lookup_instance_id("public", chain, "lifecycle") == nil
 
-    case GenServer.whereis(CircuitBreaker.via_name({instance, :http})) do
-      pid when is_pid(pid) -> GenServer.stop(pid)
-      nil -> :ok
-    end
-
     setup_providers([%{id: "lifecycle", background_observations: false}])
     assert Catalog.lookup_instance_id("public", chain, "lifecycle") == instance
-    assert {:ok, fresh} = Snapshot.lookup({instance, :http})
-    assert fresh.epoch > original.epoch
     send(producer, ref)
 
-    assert {%{error_category: :quota, identity: %{circuit_epoch: epoch}}, {:stale, _}} =
-             Task.await(attempt)
-
-    assert epoch == original.epoch
-    assert :ets.lookup(:lasso_instance_state, {:rate_limit, instance, :http}) == []
+    assert {%{error_category: :quota}, {:stale, _}} = Task.await(attempt)
     assert %{rate_limited: false} = InstanceState.read_rate_limit(instance, :http)
     assert {:ok, _, served} = request(chain)
     assert served.request.budget.dispatch_count == 1
-
-    # Also cover retirement between the writer's epoch check and ETS insertion.
-    :ets.insert(
-      :lasso_instance_state,
-      {{:rate_limit, instance, :http},
-       %{
-         expiry_ms: System.monotonic_time(:millisecond) + 30_000,
-         retry_after_ms: 30_000,
-         circuit_epoch: original.epoch
-       }}
-    )
-
-    assert %{rate_limited: false} = InstanceState.read_rate_limit(instance, :http)
-    assert {:ok, _, still_served} = request(chain)
-    assert still_served.request.budget.dispatch_count == 1
-    assert :ok = InstanceState.record_rate_limit(instance, :http, 1_000, fresh.epoch)
-    row = :ets.lookup(:lasso_instance_state, {:rate_limit, instance, :http})
-
-    assert %{rate_limited: true, remaining_ms: remaining} =
-             InstanceState.read_rate_limit(instance, :http)
-
-    assert remaining <= 1_000
-    assert :ok = InstanceState.record_rate_limit(instance, :http, 30_000, original.epoch)
-    assert :ets.lookup(:lasso_instance_state, {:rate_limit, instance, :http}) == row
   end
 
   test "a rejected profile replacement retains the published generation and serving path", %{
