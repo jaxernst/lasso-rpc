@@ -38,6 +38,54 @@ defmodule Lasso.Harness.HangingUpstreamTest do
     end)
   end
 
+  test "the default route reaches the third upstream when the two it prefers hang" do
+    journey(3, fn tenant, [hung_a, hung_b, healthy] = fleets ->
+      # Fifty milliseconds beside a loopback answer all but rules out the paced upstream going first.
+      Fleet.pace(healthy, 50)
+      default = %{rpc_url: String.replace(tenant.rpc_url, "/priority/", "/balanced-fast/")}
+
+      for fleet <- fleets, n <- 1..3 do
+        only = %{rpc_url: default.rpc_url <> "?provider_override=" <> fleet.name}
+        assert {"0x10", [fleet.name]} == sends(fleets, fn -> balance(only, n) end)
+      end
+
+      # Control: while every upstream answers, a read costs one send.
+      assert {"0x10", [_one]} = sends(fleets, fn -> balance(default, 4) end)
+
+      for fleet <- [hung_a, hung_b], do: hang(fleet, "eth_getBalance")
+      {answer, sent} = sends(fleets, fn -> balance(default, 5) end)
+      assert answer == "0x10"
+      assert Enum.sort(sent) == Enum.sort([hung_a.name, hung_b.name, healthy.name])
+    end)
+  end
+
+  test "a read refused for its rate and then left hanging reaches the third upstream" do
+    journey(3, fn tenant, [limited, hung, healthy] = fleets ->
+      credentials = Tenant.credentials(tenant)
+      assert {"0x10", [limited.name]} == sends(fleets, fn -> balance(credentials, 1) end)
+
+      refusal = %{error: %{code: -32_005, message: "Too many requests"}}
+      Fleet.script(limited, "eth_getBalance", [], {:status, 429, [], refusal})
+      hang(hung, "eth_getBalance")
+
+      assert {"0x10", [limited.name, hung.name, healthy.name]} ==
+               sends(fleets, fn -> balance(credentials, 2) end)
+    end)
+  end
+
+  test "a read that every upstream answers too late asks all three and fails" do
+    journey(3, fn tenant, fleets ->
+      credentials = Tenant.credentials(tenant)
+      assert {"0x10", [_one]} = sends(fleets, fn -> balance(credentials, 1) end)
+
+      # Longer than the 60% of a balance read's two seconds that its first send gets.
+      for fleet <- fleets, do: Fleet.pace(fleet, 1_500)
+      {answer, sent} = sends(fleets, fn -> balance(credentials, 2) end)
+      refute answer == "0x10"
+      assert sent == Enum.map(fleets, & &1.name)
+    end)
+  end
+
   test "reads that time out for one profile leave a shared provider serving its other profiles" do
     journey(2, fn owner, [slow, fast] ->
       sibling = Tenant.open!([slow])
@@ -94,6 +142,22 @@ defmodule Lasso.Harness.HangingUpstreamTest do
     response = Rpc.call(credentials, "eth_getBalance", ["0x#{n}", "latest"])
     response.body["result"] || response.body["error"]["message"]
   end
+
+  # The read's result and the upstreams it was sent to, in fleet order rather than send order.
+  defp sends(fleets, read) do
+    before = Enum.map(fleets, &balance_reads/1)
+    result = read.()
+
+    sent =
+      for {fleet, seen} <- Enum.zip(fleets, before),
+          _ <- 1..(balance_reads(fleet) - seen)//1,
+          do: fleet.name
+
+    {result, sent}
+  end
+
+  defp balance_reads(fleet),
+    do: Enum.count(Fleet.drain(fleet), &(&1.request["method"] == "eth_getBalance"))
 
   defp held_reads(fleets) do
     for fleet <- fleets,
