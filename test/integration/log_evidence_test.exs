@@ -59,6 +59,13 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     defp logs_for({:by_address, logs}, [filter]), do: Map.fetch!(logs, filter["address"])
     defp logs_for({:by_block, logs}, [filter]), do: Map.fetch!(logs, filter["fromBlock"])
+
+    defp logs_for({:then, served, first, later}, _params) do
+      first? = :counters.get(served, 1) == 0
+      :counters.add(served, 1, 1)
+      if first?, do: first, else: later
+    end
+
     defp logs_for(logs, _params), do: logs
 
     defp evidence(conn, request, {:slow, ms, block}, part) do
@@ -2161,6 +2168,69 @@ defmodule Lasso.Integration.LogEvidenceTest do
     end
   end
 
+  test "a wrong list already cached still lets two operators' wrong hashes win by hash, unverified",
+       %{chain: chain} do
+    add_upstreams(chain, [
+      {"a", expected(), block()},
+      {"x", {:then, :counters.new(1, []), renamed(expected()), :server_error}, renamed_block()},
+      {"y", renamed(expected()), renamed_block(), %{request_budget: @budget.request_budget}}
+    ])
+
+    by_hash = %{"address" => @wanted, "blockHash" => block()["header"]["hash"]}
+    get_logs(chain, by_hash, "/rpc/provider/x/#{chain}", false)
+    calls()
+    flush_verdicts()
+
+    response = get_logs(chain, by_hash, meta_path(chain), false)
+    assert response["result"] == renamed(expected())
+    assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+    assert_verdict({:unverified, :transaction_hash_mismatch}, :independent)
+    assert_verdict(:matched, :independent)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"x", "eth_getLogs"} => 1,
+             {"y", "eth_getLogs"} => 1
+           }
+  end
+
+  # `a` answers and is held, then `b` ends the request one of these ways.
+  @refused {:refused, -32_000, "header not found"}
+  @held_endings [
+    {"served", quote(do: renamed(expected())), Macro.escape(@refused), :served},
+    {"served after a final error", quote(do: renamed(expected())),
+     Macro.escape({:refused, 3, "execution reverted"}), :served},
+    {"replaced", quote(do: List.update_at(expected(), -1, &Map.put(&1, "Data", "0x"))),
+     quote(do: expected()), :replaced},
+    {"in dispute", quote(do: named(expected(), @fork)), Macro.escape(@refused), :dispute},
+    {"left by its caller", quote(do: renamed(expected())), Macro.escape(@refused), :caller_gone}
+  ]
+
+  for {label, held, next, ending} <- @held_endings do
+    test "no response bytes stay charged for a held answer #{label}", %{chain: chain} do
+      add_upstreams(chain, [{"a", unquote(held), block()}, {"b", unquote(next), block()}])
+      await_no_response_bytes()
+
+      result = end_held(chain, unquote(ending))
+      Lasso.RPC.Response.Capacity.release(result, :completed)
+      await_no_response_bytes()
+    end
+
+    test "each attempt's time counts once for a held answer #{label}", %{chain: chain} do
+      add_upstreams(chain, [
+        {"a", {:slow, 150, unquote(held)}, block()},
+        {"b", {:slow, 400, unquote(next)}, block()}
+      ])
+
+      started_us = System.monotonic_time(:microsecond)
+      {_tag, _value, ctx} = end_held(chain, unquote(ending))
+      elapsed_ms = (System.monotonic_time(:microsecond) - started_us) / 1_000
+
+      assert ctx.upstream_latency_ms >= 550
+      assert ctx.upstream_latency_ms <= elapsed_ms
+    end
+  end
+
   test "wrong hashes by hash aren't verified on their own upstream's block", %{chain: chain} do
     add_upstreams(chain, [{"x", renamed(expected()), renamed_block()}])
     by_hash = %{"address" => @wanted, "blockHash" => block()["header"]["hash"]}
@@ -3057,6 +3127,28 @@ defmodule Lasso.Integration.LogEvidenceTest do
       assert response["result"] == bad(:omitted)
       assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
       assert calls() == %{{"a", "eth_getLogs"} => 1}
+    end
+  end
+
+  # The routes let `a` serve no evidence, so only a block already held can check its answer.
+  test "a pinned request by hash is verified on a cached block its routes would not read", %{
+    chain: chain
+  } do
+    add_upstreams(chain, [{"a", expected(), block()}, {"b", expected(), block()}])
+    route(chain, %{"eth_getBlockReceipts" => %{"only" => ["b"]}})
+    by_hash = %{"address" => @wanted, "blockHash" => block()["header"]["hash"]}
+    pinned = "/rpc/provider/a/#{chain}?include_meta=body"
+
+    for {path, completeness, reads} <- [
+          {pinned, "unverified", %{}},
+          {meta_path(chain), "verified",
+           %{{"b", "eth_getBlockByHash"} => 1, {"b", "eth_getBlockReceipts"} => 1}},
+          {pinned, "verified", %{}}
+        ] do
+      response = get_logs(chain, by_hash, path, false)
+      assert response["result"] == expected()
+      assert response["lasso_meta"]["log_check"]["completeness"] == completeness
+      assert calls() == Map.put(reads, {"a", "eth_getLogs"}, 1)
     end
   end
 
@@ -4257,6 +4349,71 @@ defmodule Lasso.Integration.LogEvidenceTest do
       _running when attempts > 0 ->
         Process.sleep(20)
         await_no_check(attempts - 1)
+    end
+  end
+
+  # One request by number run in the test's own process, which outlives it, as an internal
+  # caller's does.
+  defp end_held(chain, ending) do
+    filter = %{"address" => @wanted, "fromBlock" => hex(number()), "toBlock" => hex(number())}
+    opts = %Lasso.RPC.RequestOptions{profile: "public", strategy: :priority, timeout_ms: 30_000}
+
+    scope =
+      if ending == :caller_gone,
+        do: scope_ending_at_error(chain, "b"),
+        else: Lasso.Core.Request.ExecutionScope.local(self())
+
+    result =
+      Lasso.RPC.RequestPipeline.execute_owned(scope, chain, "eth_getLogs", [filter], opts)
+
+    case ending do
+      :served -> assert {:ok, _response, %{executed_channel: %{provider_id: "a"}}} = result
+      :replaced -> assert {:ok, _response, %{executed_channel: %{provider_id: "b"}}} = result
+      :dispute -> assert {:error, %{data: %{reason: :sources_disagree}}, _ctx} = result
+      :caller_gone -> assert {:error, %{category: :cancelled}, _ctx} = result
+    end
+
+    result
+  end
+
+  # A caller that dies once `name`'s error has arrived, before the request acts on it.
+  defp scope_ending_at_error(chain, name) do
+    caller = spawn(fn -> Process.sleep(:infinity) end)
+    handler = "caller-gone-#{chain}"
+
+    :telemetry.attach(
+      handler,
+      [:lasso, :rpc, :missing_block, :missing],
+      fn _event, _measurements, metadata, _ ->
+        if metadata.chain_id == chain and metadata.provider_id == name do
+          monitor = Process.monitor(caller)
+          Process.exit(caller, :kill)
+          receive do: ({:DOWN, ^monitor, :process, ^caller, _reason} -> :ok)
+        end
+      end,
+      nil
+    )
+
+    on_exit(fn ->
+      :telemetry.detach(handler)
+      Process.exit(caller, :kill)
+    end)
+
+    Lasso.Core.Request.ExecutionScope.monitored(self(), caller)
+  end
+
+  # Evidence reads hold bytes for a moment after the request ends.
+  defp await_no_response_bytes(attempts \\ 100) do
+    case Lasso.Core.Transport.UpstreamAdmission.stats().response_bytes do
+      0 ->
+        :ok
+
+      _held when attempts > 0 ->
+        Process.sleep(20)
+        await_no_response_bytes(attempts - 1)
+
+      held ->
+        flunk("#{held} response bytes still charged")
     end
   end
 

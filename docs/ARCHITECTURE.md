@@ -825,7 +825,13 @@ chose and can only be refused, never moved to another provider. A profile whose 
 provider for all three methods gets no evidence. A request pinned to a provider takes, in place
 of the selection, those of its next three candidates that the same narrowed capture holds, so a
 strict pin reads only its provider, and not even that where an evidence method's `only` route
-leaves the provider out or it is reserved for other methods. The attempt's own route is
+leaves the provider out or it is reserved for other methods. It then sends no evidence request,
+but the cache is read before any route is chosen, so a search by block hash can still be verified
+against a block already held; a numbered block always needs a header read. A fetch takes its
+routes once, when it starts, so after a route reload one under way finishes on the old routes: a
+provider the new ones exclude can be asked up to about 2 s after the fetch began, as its second
+route, and the fetch can run until about 4 s. A request joining it has the same pin, so a strict
+one still reaches only its own provider. The attempt's own route is
 added when the narrowed capture still holds its instance, one route per upstream instance,
 opening a channel no request has used yet for at most 500 ms, and the fetch reads the other
 instances in the selection's order, then the answering route, and last, in the same order, every
