@@ -7,7 +7,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Log verification.** A chain in a profile can set `verify_logs: full`. Lasso then checks each `eth_getLogs` answer for one block hash, or a range of one or two numbered blocks, against that block's header and receipts before returning it. For a block named by hash, a match against that block's evidence can be verified with one provider. For a numbered range, each height needs matching evidence credited to a different inferred operator, and the answering provider must name that same hash in its rows or its own header. A confirming header from another operator does not upgrade a match on the answering operator's own evidence. A header bloom that rules out the filter can establish an empty result without a receipts read. A request by number on a chain with one provider, or pinned to one, is always unverified. Operators are inferred from each provider's hosts in one normal form, so a port alone never makes a second operator. It is off by default and in every bundled profile. See [Log verification](docs/LOG_VERIFICATION.md).
+  - **Evidence** comes from another upstream the profile routes `eth_getBlockByNumber`, `eth_getBlockByHash` and `eth_getBlockReceipts` to, even one it never asks for logs, and from the answering upstream only when no other can serve. It is never read from a provider with a `request_budget`. An upstream whose reads fail, don't verify or come back late is asked last for ten seconds. A request pinned to a provider, or excluding providers, reads evidence only within that scope. Requests share a fetch only when they have the same provider pin, failover setting, upstream transport and exclusions.
+  - **A wrong answer**, one shown to leave out, change, add or reorder logs, is refused, and Lasso tries another upstream. If every answer is refused, the client gets the retryable `-32000 Upstream logs contradict block evidence`.
+  - **No header proves logs wrong; only receipts do.** Rows naming another block than the evidence's are judged by that block's receipts, read by hash within the same 500 ms, and are refused only when those receipts refute the rows; a null, a failed read or a header for another block leaves them unproven. In a range of two blocks, each block is judged on its own, so while the other block's evidence is missing, rows contradicting a block's receipts are refused, rows naming another block there open a dispute, and an answer with a row Lasso can't read there is held. A log isn't called missing while a row whose block number can't be read may be it, unless the other rows there are wrong by themselves.
+  - **A first answer with no rows at a numbered block whose receipts hold a matching log is an error.** It may have left out the whole block, or be right beside logs of a replaced block, and no header can tell the two apart. The client gets the retryable `-32000 Upstreams disagree about this block, retry`, and Lasso doesn't get the logs from another upstream, so a retry that reaches the same upstream can fail again. The same error ends a request whose held answer has no rows at a height where the next upstream returns logs of another block. While an answer is held or a `null` is being recovered, a later answer that leaves a block out is only refused. A request by `blockHash` still replaces such an answer, as does one whose rows show which block they left a log out of.
+  - **A match on evidence from the answering upstream's own operator** on a numbered block is served but never verified. Lasso still reads one header from another operator when one answers in time, and a different block there means the upstreams disagree. A match on another operator's evidence also needs the answering upstream's own header to name the block at each height its answer has no row in; without it the match is served unverified.
+  - **When upstreams name different blocks at one height,** an answer that the receipts of the block it names don't contradict, including when those receipts can't be read, is served unverified once another operator backs that block, by its header at that height or by an alternate that names it, through its rows or, where neither answer has any, its own header, and that those receipts don't contradict. Until then no alternate naming another block replaces it, however many upstreams name that block, and with no backing the client gets the retryable `-32000 Upstreams disagree about this block, retry`.
+  - **Some answers are held while other upstreams are tried, then served unverified:** answers whose transaction hashes differ from the receipts', that have a row Lasso can't read (including a key spelled in another case, or repeated: a repeated key is judged on its last value, so a wrong value is refused), or that have a row past the block's last receipt.
+  - **Cost.** The check waits at most 500 ms. Missing evidence alone leaves an answer unverified. Once upstreams have named different blocks, a check that can't finish can end in the retryable dispute error above. A node makes at most 32 evidence fetches at once, counting each header read made for one answer. For a numbered block it reads one header, one more to cross-check an answer or to ask the answering upstream which block it holds, and the receipts when the block isn't cached and may hold matching logs. When upstreams name different blocks, it reads the block the answer names by hash, one header from another operator and other upstreams' answers. In the measured dispute cases, Lasso made 4 to 6 evidence calls and 2 to 3 `eth_getLogs` calls, compared with 2 evidence calls and 1 `eth_getLogs` call in the baseline. The request spends at most 500 ms waiting for evidence. Alternate logs calls use the request's remaining send budget and deadline. These reads count against your provider plans.
+  - A log with fewer topics than the filter has positions, short only of trailing nulls, may be returned or left out, since clients differ on it.
+  - Setting `:lasso, :log_evidence` to `false` stops the check on every profile. It never turns the check on.
+
+### Changed
+
+- Under `verify_logs: full`, client metadata's `log_check` reports `completeness` and `log_contents` as `verified` when the served answer matched verified block evidence, with `evidence_basis` (`independent` when that evidence is credited to upstreams of other operators, which named the block, or `same_source` when any of it is credited to the answering upstream's operator or to one Lasso can't identify, which is verified only for a block the request named by hash) and `checked_blocks`, and adds `verify_logs: "full"`, so a request the check ran for can be told apart. A served match can still be unverified. `canonicality` stays `unverified`. At `off`, `log_check` is unchanged.
+- **An oversized `eth_getLogs` now says how far to narrow, in words range splitters read.** The message reads `Block range is too large: query exceeds max block range N for this profile's providers; reduce the eth_getLogs block range`, which Ponder and subsquid narrow on, or `query exceeds max results: ...` for a result-size limit. The code stays `-32005`. `data.max_block_range` is the widest cap a refusing provider stated, or the largest declared cap when Lasso refuses without a send, and `null` when no cap is known. After a send, it used to be the smallest cap declared among the refusing providers, and was absent when none was declared. See [log range exhaustion](docs/RPC_STANDARDS.md#log-range-exhaustion).
+- **Five more `eth_getLogs` limit refusals are read as limits.** `query exceeds max results`, `maximum block range: N`, `query spans N blocks, but only M are allowed for this request`, `maximum allowed number of requested blocks is N` and `block range ... maximum allowed is N blocks` now count as capability refusals under any server error code. Before, `-32005` made them rate limits, which rest the provider, and `-32000` left them unclassified. The request still tries the remaining providers.
+
+### Fixed
+
+- When `:custom_origin_resolver` refuses a WebSocket upstream's host, the connect now fails as a local refusal (`{:local_capacity_rejection, :dial_refused}`), as an HTTP dial through `Dial` already did. It used to fail as a network error, which counted against the upstream's WebSocket circuit, so a host the resolver refuses could open that circuit.
+- A WebSocket frame that arrives in the same read as the upgrade response is no longer lost. Most often it is a close for a rejected key: the close was dropped, the TCP close after it looked like a dropped connection, and the socket dialled again with the same key. Those frames are now read as the connection's first, after it counts as connected.
+
+## [0.16.2] - 2026-12-30
+
+### Security
+
+- Mint is updated to 1.12.2, which fixes [CVE-2026-155482](https://osv.dev/vulnerability/EEF-CVE-2026-155482) (medium). A provider in your config, if hostile or compromised, could send a response with an oversized `content-length` header that made Lasso spend extra CPU reading it. Requests from your own clients don't trigger it.
+
+### Fixed
+
+- Builds that download the Tailwind compiler work again. The `tailwind` installer 0.2.4 refused github.com's current certificate chain and stopped with `max_path_length_reached`; 0.5.3 accepts it. The compiler stays at 3.4.3. The installer now trusts the operating system's certificates, so if you build behind a custom certificate authority, add it there.
+- A provider's API key or header value in your config can contain non-ASCII characters. Lasso accepted such a value, but Mint 1.12.1 refused to send the request.
+- The dependency audit in CI fails when it finds an advisory. It used to print the advisory and pass.
+
+## [0.16.1] - 2026-12-26
+
+### Security
+
+**Set `RELEASE_COOKIE` if you run the container image without one.** Until now, a container started without it opened Erlang's clustering ports, protected only by a secret that is the same in every copy of that image. So did a download started with `CLUSTER_DNS_QUERY` set and no cookie. Anyone who could reach those ports could run code in Lasso and read its provider keys.
+
+- **Not affected:** Compose installs, which set their own cookie.
+- **Who can reach the ports:** publishing only port 4000 keeps them closed outside the host, unless the container uses host networking. Other containers on the same network can reach them; in Kubernetes that's usually every pod in the cluster.
+- **What changed:** Lasso opens those ports only when `RELEASE_COOKIE` is set, in the container and in the downloads. Without it, a node runs alone, and `lasso reload`, `rpc`, `remote`, `stop` and `pid` say that they need it. Check any health check or shutdown hook that calls them.
+- **If your nodes form a cluster,** set the same private cookie on all of them before you upgrade (`openssl rand -hex 32`), or each one runs alone and the dashboard stops showing the others.
+- **If you can't upgrade,** set the cookie and restart.
+- **If someone you don't trust could reach those ports,** replace your provider keys.
+
+### Fixed
+
+- `newHeads` subscriptions work on Base with the default public profile, through `base_publicnode`. Before, they were refused with `Failed to create subscription`. `config/examples/chainstack.yml` sets the same.
+
 ## [0.16.0] - 2026-12-26
+
+Not published on its own; its changes ship in 0.16.1.
 
 ### Added
 
@@ -19,7 +75,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Base and Robinhood Chain defaults.** `base_bloxroute` and `robinhood_bloxroute` are no longer in the shipped public profile. By default, Base `eth_getLogs` ranges with more than 50,000 blocks between `fromBlock` and `toBlock` are now refused with that limit; before, it was 65,536. Nothing else stops working on either chain.
+- **Base and Robinhood Chain defaults.** `base_bloxroute` and `robinhood_bloxroute` are no longer in the shipped public profile. By default, Base `eth_getLogs` ranges with more than 50,000 blocks between `fromBlock` and `toBlock` are now refused with that limit; before, the widest was 42,496. Nothing else stops working on either chain.
 - **World Chain defaults.** `world_quicknode` is no longer in the shipped public profile. By default, World Chain `eth_getLogs` ranges with more than 98 blocks between `fromBlock` and `toBlock`, and `eth_getBlockReceipts`, no longer work. Add a provider that serves them to your own profile if you need either. Other World Chain reads go to `world_alchemy`, and recent blocks and state also to `world_blockvectra`.
 - Standalone archives attach to a release per platform. The Linux archives are attached once every Linux check passes, and the macOS archive once its own checks pass, which can be later. Each archive keeps its own `.sha256` file and SBOM, and an attached file is never replaced. See [Standalone Archives](docs/DEPLOYMENT.md#standalone-archives).
 - Lasso's own failures reach clients with fixed messages, such as `Network error: connection refused`, `WebSocket disconnected` and `Internal error` in place of `Unknown error`, and the `data.reason` of an unencodable request, `-32600` encode error or `-32600` request configuration error is the fixed `unencodable`, `encode_error` or `request_build_error`. A known payload reason such as `invalid_client_id` now reads without the leading colon.
@@ -31,7 +87,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Subscriptions on Optimism, Unichain, World Chain and Robinhood Chain.** One provider on each of these chains in the shipped public profile now has a WebSocket address: `optimism_publicnode`, `unichain_publicnode`, `world_alchemy` and `robinhood_publicnode`, so `eth_subscribe` works on every chain in it. Before, no provider on these chains had one, and every subscription failed. Lasso keeps a `newHeads` subscription open to each, as it does on other chains.
+- **Subscriptions on Optimism, Unichain, World Chain and Robinhood Chain.** One provider on each of these chains in the shipped public profile now has a WebSocket address: `optimism_publicnode`, `unichain_publicnode`, `world_alchemy` and `robinhood_publicnode`, so `eth_subscribe` now works on these four chains too. Before, no provider on these chains had one, and every subscription failed. Lasso keeps a `newHeads` subscription open to each, as it does on other chains.
 - **Where Optimism history starts.** The shipped public profile now declares it for two providers, both at block 105,235,063, the Bedrock upgrade: `optimism_sentio` for logs and `optimism_tenderly` for blocks, receipts and state, such as balances, calls and storage. Reads of older blocks go to the profile's other providers. If your own profile uses either endpoint, add the same `history_from`.
 - A node that refuses a wide `eth_getLogs` in geth's words, `exceed maximum block range: 10000`, now counts as a block range refusal, so Lasso learns the node's log span limit. Before, the refusal wasn't recognised: Lasso still moved on to another upstream, but it never learned the limit, so every wide read kept trying that node first. It learns the same from `eth_getLogs is limited to 5,000 block range`, BlockPI's wording, from `eth_getLogs is limited to a 5,000 range`, and from `block range greater than 1000 max`. Each rule needs the number after the wording.
 - **Base and Base Sepolia block time.** The shipped public profile and the Chainstack example set `block_time_ms` to 200, down from 2000, because both chains now make a block every 200 ms. Head comparison takes this value as the chain's real pace, so at 2000 it credited a tenth of the blocks an earlier answer had missed and could place a healthy upstream behind its peers. A subscription that moves to another upstream now recovers up to 150 missed blocks on Base, 30 seconds, instead of 100. With `head_policy` on, a Base floor now lasts 2.2 s instead of 4 s: one block plus the two-second agreement window. An upstream that is up to two seconds behind now counts as current, as on Arbitrum. Both files also set `lag_alert_threshold_blocks` to 20, up from 5, so the dashboard shows an upstream as lagging once it is more than 20 blocks, about four seconds, behind. If your own Base profile sets `block_time_ms: 2000`, change it to 200.
@@ -1031,8 +1087,10 @@ With no host hook configured, routing, replies and wire bytes are unchanged.
 - Credo and Dialyzer static analysis
 - Comprehensive test suite (unit + integration)
 
-[Unreleased]: https://github.com/jaxernst/lasso-rpc/compare/v0.16.0...HEAD
-[0.16.0]: https://github.com/jaxernst/lasso-rpc/compare/v0.15.1...v0.16.0
+[Unreleased]: https://github.com/jaxernst/lasso-rpc/compare/v0.16.2...HEAD
+[0.16.2]: https://github.com/jaxernst/lasso-rpc/compare/v0.16.1...v0.16.2
+[0.16.1]: https://github.com/jaxernst/lasso-rpc/compare/v0.15.1...v0.16.1
+[0.16.0]: https://github.com/jaxernst/lasso-rpc/releases/tag/v0.16.1
 [0.15.1]: https://github.com/jaxernst/lasso-rpc/compare/v0.15.0...v0.15.1
 [0.15.0]: https://github.com/jaxernst/lasso-rpc/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/jaxernst/lasso-rpc/compare/v0.13.0...v0.14.0

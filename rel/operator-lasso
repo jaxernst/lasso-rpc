@@ -16,6 +16,27 @@ case "${RELEASE_COOKIE:-}" in
     ;;
 esac
 
+# Without RELEASE_COOKIE a node would share the cookie written into the release at
+# build time with every other copy of the same download or image. Such a node runs
+# without Erlang distribution whatever else is set, and the commands that reach a
+# running node over distribution say so instead.
+if [ -z "${RELEASE_COOKIE:-}" ]; then
+  case "${1:-}" in
+    rpc | remote | stop | restart | pid | reload)
+      echo "lasso: '$1' reaches the running node over Erlang distribution, which is off because RELEASE_COOKIE is not set. Start the node with RELEASE_COOKIE set to a secret (openssl rand -hex 32) and run '$1' with the same value, or stop the node with SIGTERM." >&2
+      exit 1
+      ;;
+    start | start_iex | daemon | daemon_iex)
+      if [ -n "${CLUSTER_DNS_QUERY:-}" ] || { [ -n "${RELEASE_DISTRIBUTION:-}" ] && [ "$RELEASE_DISTRIBUTION" != none ]; }; then
+        echo "lasso: RELEASE_COOKIE is not set, so this node runs alone without Erlang distribution and ignores CLUSTER_DNS_QUERY and RELEASE_DISTRIBUTION. Set RELEASE_COOKIE to the same secret on every node to cluster." >&2
+      fi
+      ;;
+  esac
+  RELEASE_DISTRIBUTION=none
+  export RELEASE_DISTRIBUTION
+  unset CLUSTER_DNS_QUERY CLUSTER_NODE_BASENAME
+fi
+
 case "${1:-}" in
   -h | --help | help)
     # Without arguments the release script prints its usage and succeeds. Any other

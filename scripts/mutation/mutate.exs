@@ -27,8 +27,8 @@ defmodule Mutation do
   ]
 
   def main([file | args]) do
-    unless Regex.match?(~r{^lib/lasso_core/(?:[a-z0-9_]+/)*[a-z0-9_]+\.ex$}, file),
-      do: raise("expected a source file under lib/lasso_core/")
+    unless Regex.match?(~r{^lasso_core/lib/lasso_core/(?:[a-z0-9_]+/)*[a-z0-9_]+\.ex$}, file),
+      do: raise("expected a source file under lasso_core/lib/lasso_core/")
 
     {options, [], []} =
       OptionParser.parse(args,
@@ -44,7 +44,7 @@ defmodule Mutation do
     Code.put_compiler_option(:ignore_module_conflict, true)
 
     {:ok, compiled, _warnings} =
-      Kernel.ParallelCompiler.compile(Path.wildcard("lib/lasso_core/**/*.ex"))
+      Kernel.ParallelCompiler.compile(Path.wildcard("lasso_core/lib/lasso_core/**/*.ex"))
 
     original = File.read!(file)
     ast = parse(original)
@@ -75,7 +75,8 @@ defmodule Mutation do
     descend(ast, [], 1, false)
     |> Enum.uniq_by(fn {path, _line, _kind, _old, new} -> {path, strip(new)} end)
     |> Enum.map(fn {path, line, kind, old, new} ->
-      key = {file, path, kind, strip(old), strip(new)}
+      # Ids hash the path inside the core project, so they stay put wherever it sits.
+      key = {Path.relative_to(file, "lasso_core"), path, kind, strip(old), strip(new)}
 
       id =
         :crypto.hash(:sha256, :erlang.term_to_binary(key, [:deterministic]))
