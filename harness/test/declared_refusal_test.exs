@@ -265,7 +265,7 @@ defmodule Lasso.Test.Harness.DeclaredRefusalTest do
 
   test "a subscription every WebSocket provider's allow list leaves out is refused without a send" do
     world(~w(a b http), %{}, fn tenant, %{"a" => a, "b" => b} = fleets ->
-      listed = %{"supported_methods" => ["eth_blockNumber"]}
+      listed = %{"supported_methods" => ["eth_gasPrice"]}
 
       Tenant.replace!(tenant, fleets.ordered,
         providers: %{
