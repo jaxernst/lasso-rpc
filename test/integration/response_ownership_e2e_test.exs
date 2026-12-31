@@ -343,7 +343,7 @@ defmodule Lasso.BackgroundResponseOwnershipE2ETest do
 
   test "batch workers retain authoritative errors until the batch caller consumes them", c do
     baseline = UpstreamAdmission.stats().response_bytes
-    item = %{index: 0, deadline_us: System.monotonic_time(:microsecond) + 5_000_000}
+    item = %{index: 0, arrived_us: System.monotonic_time(:microsecond), timeout_ms: 5_000}
 
     result =
       LassoWeb.RPCController.BatchExecutor.run([item], fn _, scope ->

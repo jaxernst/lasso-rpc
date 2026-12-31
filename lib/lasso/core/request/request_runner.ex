@@ -626,7 +626,9 @@ defmodule Lasso.RPC.RequestRunner do
       | last_attempt_error: %{error | transport: channel.transport}
     }
 
-    ctx = %{ctx | request: %{ctx.request | retries: ctx.request.retries + 1}}
+    # A left-out block ends the request, so no retry follows.
+    retry = if match?(%{finding: %{verdict: @omitted}}, state.held_logs), do: 0, else: 1
+    ctx = %{ctx | request: %{ctx.request | retries: ctx.request.retries + retry}}
     walk = %{walk | ctx: ctx, source: walk.rest, passed_over: []}
     state = %{state | walk: walk, attempts: Map.put(state.attempts, id, attempt)}
 
