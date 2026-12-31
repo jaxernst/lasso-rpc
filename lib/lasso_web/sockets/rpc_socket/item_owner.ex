@@ -99,7 +99,10 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
     execute_item(work, socket, scope)
   end
 
-  defp deadline(work), do: work.started_at_us + MethodPolicy.timeout_for(work.method) * 1_000
+  defp deadline(work),
+    do:
+      work.started_at_us +
+        MethodPolicy.timeout_for(work.method, work.profile, work.chain_id) * 1_000
 
   defp execute_batch_item(item, socket, scope, settlement),
     do: finish_notification(item, run_batch_item(item, socket, scope), settlement)
