@@ -48,6 +48,48 @@ defmodule Lasso.BlockSync.HeldHeadersTest do
     assert HeldHeaders.at(chain, 10) == []
   end
 
+  test "a header with a field over its size is not held, though it hashes to its own hash", %{
+    chain: chain
+  } do
+    long = :binary.copy(<<1>>, 100_000)
+
+    for opts <- [
+          [receipts_root: long],
+          [receipts_root: <<>>],
+          [parent: long],
+          [bloom: long],
+          [timestamp: 0x10000000000000000]
+        ] do
+      header = header(10, opts)
+      assert {:verified, _header} = Lasso.RPC.LogProof.verify_header(header)
+      HeldHeaders.put(chain, "a", header)
+      assert HeldHeaders.at(chain, 10) == []
+    end
+
+    too_high = header(0x10000000000000000)
+    HeldHeaders.put(chain, "a", too_high)
+    assert HeldHeaders.at(chain, 0x10000000000000000) == []
+
+    HeldHeaders.put(chain, "a", header(10, timestamp: 0xFFFFFFFFFFFFFFFF))
+    assert [%{timestamp: 0xFFFFFFFFFFFFFFFF}] = HeldHeaders.at(chain, 10)
+  end
+
+  test "real Ethereum, Base and Arbitrum headers are held", %{chain: chain} do
+    paths = Path.wildcard("test/lasso_core/log_proof/*.json.gz")
+    assert length(paths) == 4
+
+    for path <- paths do
+      %{"header" => header} = path |> File.read!() |> :zlib.gunzip() |> Jason.decode!()
+      "0x" <> number = header["number"]
+      HeldHeaders.put(chain, "a", header)
+
+      assert [held] = HeldHeaders.at(chain, String.to_integer(number, 16))
+      assert held.hash == hash(header)
+      assert hex(held.bloom) == header["logsBloom"]
+      assert HeldHeaders.on_chain?(chain, held.hash)
+    end
+  end
+
   test "an instance keeps its last 64 headers, whatever heights it claims", %{chain: chain} do
     HeldHeaders.put(chain, "liar", header(0xFFFFFFFFFFFFFFFF))
     for number <- 1..80, do: HeldHeaders.put(chain, "a", header(number))
@@ -107,6 +149,23 @@ defmodule Lasso.BlockSync.HeldHeadersTest do
       assert HeldHeaders.on_chain?(chain, hash(one))
       refute HeldHeaders.on_chain?(chain, hash(two))
       refute HeldHeaders.on_chain?(chain, hash(three))
+    end
+
+    test "a head that can't be held leaves its instance without a newest block", %{chain: chain} do
+      [one, two] = chain_of(1, 2)
+      replacement = header(2, parent: hash(one), bloom: <<7::2048>>)
+      HeldHeaders.put(chain, "a", one)
+      HeldHeaders.put(chain, "a", two)
+      HeldHeaders.put(chain, "a", Map.delete(replacement, "logsBloom"))
+      refute HeldHeaders.on_chain?(chain, hash(two))
+      refute HeldHeaders.on_chain?(chain, hash(one))
+
+      HeldHeaders.put(chain, "b", two)
+      assert HeldHeaders.on_chain?(chain, hash(two))
+      assert HeldHeaders.on_chain?(chain, hash(one))
+
+      HeldHeaders.put(chain, "a", replacement)
+      assert HeldHeaders.on_chain?(chain, hash(replacement))
     end
 
     test "each block is newest when instances disagree, until one is built on", %{chain: chain} do

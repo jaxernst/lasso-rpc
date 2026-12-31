@@ -141,6 +141,13 @@ defmodule Lasso.RPC.HeadWsSourceAcceptanceTest do
     [%{hash: hash}] = HeldHeaders.at(chain, 100)
     assert HeldHeaders.on_chain?(chain, hash)
 
+    replacement = Lasso.Testing.Headers.build(100, bloom: <<9::2048>>)
+
+    assert :ok =
+             MockWSProvider.send_block(chain, provider, Map.delete(replacement, "logsBloom"))
+
+    Lasso.Test.Eventually.assert_eventually(fn -> not HeldHeaders.on_chain?(chain, hash) end)
+
     assert :ok = ChainHelper.remove_chain(profile, chain)
     assert HeldHeaders.at(chain, 100) == []
   end
