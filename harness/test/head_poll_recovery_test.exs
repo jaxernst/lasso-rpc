@@ -15,35 +15,27 @@ defmodule Lasso.Harness.HeadPollRecoveryTest do
   @interval_ms 1_000
   @chain %{"monitoring" => %{"http_heads_interval_ms" => @interval_ms}}
   @unavailable {:status, 503, [], "<html>Service Unavailable</html>"}
+  @recovered_read {:answer, "0x30"}
+  @recovered_head {:answer, "0x3e9"}
 
   test "a head poll closes a half-open circuit and the recovered provider serves the next read" do
-    world(true, fn tenant, [down, healthy] = fleets, signals ->
+    world(true, fn tenant, [down, _healthy] = fleets, signals ->
       recovered_at = recover(tenant, fleets, signals)
-      cursor = length(Fleet.drain(down))
 
       {outcome, reads} =
         read_until_closed(tenant, fleets, signals, recovered_at + 10 * @interval_ms)
 
-      since = Fleet.drain(down) |> Enum.drop(cursor)
-      half_open? = event?(signals.half_open, signals.instance)
+      received = Fleet.drain(down)
 
       report =
-        "outcome #{inspect(outcome)} half-open seen #{half_open?}; " <>
-          "reads: #{inspect(Enum.frequencies(reads))}; down received: #{inspect(wire(since))}"
+        "outcome #{inspect(outcome)}; reads: #{inspect(Enum.frequencies(reads))}; " <>
+          "down received: #{inspect(wire(received))}"
 
-      IO.puts("head poll recovery: " <> report)
-
-      assert {:closed, closed_at} = outcome, "no close within #{10 * @interval_ms} ms; #{report}"
-      IO.puts("closed #{closed_at - recovered_at} ms after the provider answered again")
-
-      assert Enum.all?(reads, &(&1 == [healthy.name])), report
-
-      refute Enum.any?(since, &(&1.request["method"] == "eth_getBalance")),
-             "a client read reached the down provider before the close; #{report}"
+      assert outcome == :closed, report
 
       assert Enum.any?(
-               since,
-               &(&1.request["method"] == "eth_blockNumber" and match?({:answer, _}, &1.action))
+               received,
+               &(&1.request["method"] == "eth_blockNumber" and &1.action == @recovered_head)
              ),
              "the circuit closed before an answered head poll reached the down provider; #{report}"
 
@@ -72,8 +64,6 @@ defmodule Lasso.Harness.HeadPollRecoveryTest do
       report =
         "outcome #{inspect(outcome)}; reads: #{inspect(Enum.frequencies(reads))}; " <>
           "down received: #{inspect(wire(since))}"
-
-      IO.puts("head polls off: " <> report)
 
       assert outcome == :open, report
       assert reads != []
@@ -105,7 +95,8 @@ defmodule Lasso.Harness.HeadPollRecoveryTest do
           half_open: Settle.listen([:lasso, :circuit_breaker, :proactive_recovery]),
           closed: Settle.listen([:lasso, :circuit_breaker, :close]),
           match: &(&1.instance_id == instance and &1.transport == :http),
-          instance: instance
+          instance: instance,
+          down: down.pid
         }
 
         fun.(tenant, fleets, signals)
@@ -135,27 +126,41 @@ defmodule Lasso.Harness.HeadPollRecoveryTest do
 
     for _ <- 1..3, do: assert({"0x20", [healthy.name]} == read(tenant, fleets))
 
-    Fleet.script(down, "eth_getBalance", [], {:answer, "0x30"})
-    Fleet.script(down, "eth_blockNumber", [], {:answer, "0x3e8"})
+    Fleet.script(down, "eth_getBalance", [], @recovered_read)
+    Fleet.script(down, "eth_blockNumber", [], @recovered_head)
     System.monotonic_time(:millisecond)
   end
 
-  # Keeps reading until the down provider's circuit closes or the deadline passes, and returns
-  # the fleets each read reached.
+  # Keeps reading until the down provider's circuit closes, a read reaches it first, or the
+  # deadline passes, and returns the fleets each read reached.
   defp read_until_closed(tenant, fleets, signals, deadline, reads \\ []) do
-    now = System.monotonic_time(:millisecond)
+    outcome = closed_or_read(signals)
 
     cond do
-      event?(signals.closed, signals.instance) ->
-        {{:closed, now}, Enum.reverse(reads)}
+      outcome != nil ->
+        {outcome, Enum.reverse(reads)}
 
-      now >= deadline ->
+      System.monotonic_time(:millisecond) >= deadline ->
         {:open, Enum.reverse(reads)}
 
       true ->
         {_result, sends} = read(tenant, fleets)
         Process.sleep(50)
         read_until_closed(tenant, fleets, signals, deadline, [sends | reads])
+    end
+  end
+
+  # A read in flight as the circuit closes may be routed to the down provider just after, so
+  # the order the two arrived in decides, not the read's result.
+  defp closed_or_read(%{closed: %{id: ref}, instance: instance, down: down}) do
+    receive do
+      {:surface, ^ref, _event, _measurements, %{instance_id: ^instance, transport: :http}} ->
+        :closed
+
+      {:fleet, ^down, %{request: %{"method" => "eth_getBalance"}, action: @recovered_read}} ->
+        :read_before_close
+    after
+      0 -> nil
     end
   end
 
