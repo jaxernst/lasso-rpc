@@ -33,7 +33,7 @@ defmodule Lasso.RPC.Transport.HTTP.Client do
   @type raw_response :: {:raw, binary()}
   @type retained_raw_response ::
           {:raw, binary(), Lasso.Core.Transport.UpstreamAdmission.Lease.t()}
-          | {:raw, binary(), Lasso.Core.Transport.UpstreamAdmission.Lease.t(), integer(),
+          | {:raw, binary(), Lasso.Core.Transport.UpstreamAdmission.Lease.t(), integer() | nil,
              non_neg_integer() | nil}
 
   @callback request(provider_config, method, params, opts) ::

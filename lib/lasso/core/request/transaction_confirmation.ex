@@ -262,10 +262,16 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
     retryable? = Confirmation.retryable?(transaction_provider_unavailable?, error.retriable?)
 
     next_action =
-      if retryable? do
-        "It is safe to resend the same signed transaction."
-      else
-        "Check this transaction's hash for a receipt before signing a new one, then address the cause in the error message before retrying."
+      cond do
+        not retryable? ->
+          "Check this transaction's hash for a receipt before signing a new one, then address the cause in the error message before retrying."
+
+        method(ctx) == :send_raw ->
+          "It is safe to resend the same signed transaction."
+
+        # A bundle or a cancellation is not one signed transaction.
+        true ->
+          "It is safe to retry the same request."
       end
 
     data =

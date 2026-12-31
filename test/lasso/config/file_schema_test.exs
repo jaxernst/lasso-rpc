@@ -108,14 +108,18 @@ defmodule Lasso.Config.FileSchemaTest do
     end
   end
 
-  test "verify_logs is off unless set, and an unknown level is refused by name", ctx do
+  test "verify_logs is off unless set, and any other level is refused by name", ctx do
     write_profile(ctx, body())
     assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
     assert spec.chains["local"].verify_logs == "off"
 
     write_profile(ctx, body("url: https://rpc.example.com", "verify_logs: full"))
-    assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
-    assert spec.chains["local"].verify_logs == "full"
+
+    assert {:error, {:invalid_profile_config, path, reason}} =
+             FileBackend.load(ctx.backend, "public")
+
+    assert path =~ "verify_logs"
+    assert reason =~ "isn't available in this release"
 
     for value <- ["true", "FULL", "partial"] do
       write_profile(ctx, body("url: https://rpc.example.com", "verify_logs: #{value}"))
@@ -126,8 +130,27 @@ defmodule Lasso.Config.FileSchemaTest do
       assert path =~ "verify_logs"
     end
 
-    published = put_in(spec.chains["local"].verify_logs, "yes")
-    assert {:error, :invalid_verify_logs} = Lasso.Fleet.validate_profile_spec(published, false)
+    for value <- ["yes", "full"] do
+      published = put_in(spec.chains["local"].verify_logs, value)
+      assert {:error, :invalid_verify_logs} = Lasso.Fleet.validate_profile_spec(published, false)
+    end
+  end
+
+  test "retry_null_latest is off unless set, and takes only a boolean", ctx do
+    write_profile(ctx, body())
+    assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
+    assert spec.chains["local"].retry_null_latest == false
+
+    write_profile(ctx, body("url: https://rpc.example.com", "retry_null_latest: true"))
+    assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
+    assert spec.chains["local"].retry_null_latest == true
+
+    write_profile(ctx, body("url: https://rpc.example.com", "retry_null_latest: latest"))
+
+    assert {:error, {:invalid_profile_config, path, _reason}} =
+             FileBackend.load(ctx.backend, "public")
+
+    assert path =~ "retry_null_latest"
   end
 
   test "shipped profiles pass strict validation", _ctx do

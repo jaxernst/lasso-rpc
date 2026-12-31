@@ -85,6 +85,7 @@ defmodule Lasso.Config.FileSchema do
     "block_time_ms" => :positive,
     "head_policy" => {:enum, ["off", "local", "global"]},
     "verify_logs" => :log_check_level,
+    "retry_null_latest" => :boolean,
     "routes" => @routes,
     "timeouts" => {:map, :method, :timeout},
     "providers" => {:list, @provider},
@@ -227,6 +228,9 @@ defmodule Lasso.Config.FileSchema do
       Enum.each(Enum.with_index(value, 1), fn {item, index} ->
         validate!(item, type, provider_path(path, item, index))
       end)
+
+  defp validate!("full", :log_check_level, path),
+    do: invalid!(path, "`full` isn't available in this release; use `off`")
 
   defp validate!(value, :log_check_level, path),
     do: validate!(value, {:enum, ChainConfig.log_check_levels()}, path)

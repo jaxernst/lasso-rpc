@@ -265,19 +265,19 @@ defmodule Lasso.RPC.Transports.HTTP do
         error.code,
         error.category,
         max(System.monotonic_time(:microsecond) - started, 0),
-        retry_after(error)
+        asked_rest(error)
       )
     )
   end
 
-  defp retry_after(%JError{} = error) do
-    case TransactionOutcome.retry_after(error) do
-      delay when is_integer(delay) and delay >= 0 -> {:some, delay}
-      _none -> :none
+  defp asked_rest(%JError{data: data, message: message} = error) do
+    stated = TransactionOutcome.retry_after(error)
+
+    case RetryAfter.asked_rest(error.category, stated, error.http_status, data, message) do
+      nil -> :none
+      rest_ms -> {:some, rest_ms}
     end
   end
-
-  defp retry_after(_error), do: :none
 
   defp report(context, {:terminal, kind, fields}),
     do: AttemptProtocol.terminal(context, kind, fields)

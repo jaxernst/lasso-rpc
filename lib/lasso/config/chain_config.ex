@@ -16,6 +16,7 @@ defmodule Lasso.Config.ChainConfig do
           block_time_ms: non_neg_integer() | nil,
           head_policy: String.t(),
           verify_logs: String.t(),
+          retry_null_latest: boolean(),
           providers: [__MODULE__.Provider.t()],
           routing: __MODULE__.Routing.t() | nil,
           timeouts: %{optional(String.t()) => pos_integer()},
@@ -36,6 +37,7 @@ defmodule Lasso.Config.ChainConfig do
     :topology,
     head_policy: "off",
     verify_logs: "off",
+    retry_null_latest: false,
     timeouts: %{},
     url_aliases: []
   ]
@@ -189,9 +191,9 @@ defmodule Lasso.Config.ChainConfig do
               size: :md
   end
 
-  @log_check_levels ["off", "full"]
+  @log_check_levels ["off"]
 
-  @doc "The `eth_getLogs` check levels a chain's `verify_logs` can name; `off` is the default."
+  @doc "The `eth_getLogs` check levels a profile can set for a chain's `verify_logs`."
   @spec log_check_levels() :: [String.t()]
   def log_check_levels, do: @log_check_levels
 
