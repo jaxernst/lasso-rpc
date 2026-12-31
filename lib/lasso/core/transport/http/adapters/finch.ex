@@ -19,14 +19,25 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
   @impl true
   def deferred_dispatch?, do: true
 
-  @doc "Executes and consumes non-routing HTTP work while its response lease remains held."
+  @doc """
+  Executes and consumes non-routing HTTP work while its response lease remains held.
+
+  With an `:attempt_dispatch` context, `AttemptProtocol.dispatch_state/1` reads
+  `:confirmed` once the request was written. An unavailable dispatch tracker
+  leaves the context unconfirmed and never stops the request.
+  """
   @spec bounded_request(Finch.Request.t(), keyword(), (term() -> term())) :: term()
   def bounded_request(%Finch.Request{} = request, opts, consumer)
       when is_list(opts) and is_function(consumer, 1) do
     timeout_ms = Keyword.get(opts, :timeout, Keyword.get(opts, :receive_timeout, 30_000))
     deadline_us = Keyword.get(opts, :deadline_us) || deadline_from_timeout(timeout_ms)
     finch_name = Keyword.get(opts, :finch_name, Lasso.Finch)
-    request = mark_literal(%{request | headers: put_identity_encoding(request.headers)})
+    {context, tracker_token} = bounded_dispatch(Keyword.get(opts, :attempt_dispatch))
+
+    request =
+      %{request | headers: put_identity_encoding(request.headers)}
+      |> Finch.Request.put_private(:lasso_attempt, context)
+      |> mark_literal()
 
     with {:ok, request_options} <- request_options(deadline_us, nil, opts),
          {:ok, lease} <- acquire_admission(request, nil, opts) do
@@ -34,7 +45,14 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
         case UpstreamAdmission.admit_budget(Keyword.get(opts, :request_budget), :http) do
           :ok ->
             request
-            |> stream_request(finch_name, request_options, deadline_us, lease, nil, nil)
+            |> stream_request(
+              finch_name,
+              request_options,
+              deadline_us,
+              lease,
+              context,
+              tracker_token
+            )
             |> consume(consumer)
 
           {:error, reason} ->
@@ -43,6 +61,15 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
       after
         UpstreamAdmission.release(lease, :bounded_request_finished)
       end
+    end
+  end
+
+  defp bounded_dispatch(nil), do: {nil, nil}
+
+  defp bounded_dispatch(context) do
+    case DispatchTracker.ready_token() do
+      {:ok, token} -> {context, token}
+      {:error, :unavailable} -> {nil, nil}
     end
   end
 

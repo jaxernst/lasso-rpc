@@ -23,6 +23,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
   - Two consecutive probe timeouts open the instance's HTTP circuit; probes never
     close a circuit or count toward its probation
   - A probe refused locally before it is sent stays due
+  - `Lasso.Providers.ProbeTelemetry` reports each probe that was sent
 
   ## ETS Write Partitioning
 
@@ -42,7 +43,8 @@ defmodule Lasso.Providers.ProbeCoordinator do
   alias Lasso.Core.Support.CircuitBreaker.Snapshot
   alias Lasso.Core.Support.ErrorClassifier, as: ClientErrorClassifier
   alias Lasso.Discovery.ErrorClassifier
-  alias Lasso.Providers.{Catalog, ChainIdentity, InstanceState, ObservationPolicy, RestartCounter}
+  alias Lasso.Providers.{Catalog, ChainIdentity, InstanceState, ObservationPolicy}
+  alias Lasso.Providers.{ProbeTelemetry, RestartCounter}
   alias Lasso.RPC.Transport.HTTP.Client.Finch, as: BoundedHTTP
   alias LassoCore.Classify
   alias LassoCore.Classify.RetryAfter
@@ -488,6 +490,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
 
     request = Finch.build(:post, url, headers, body)
     sent_ms = System.monotonic_time(:millisecond)
+    probe = ProbeTelemetry.start(instance_id, chain_id, @default_timeout_ms)
 
     result =
       run_probe_request(fn ->
@@ -495,6 +498,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
           request,
           [
             receive_timeout: @default_timeout_ms,
+            attempt_dispatch: probe.dispatch,
             upstream_instance_id: instance_id,
             request_budget:
               case Catalog.get_instance(instance_id) do
@@ -509,9 +513,16 @@ defmodule Lasso.Providers.ProbeCoordinator do
     # Only the response handler returns a tagged result; any error before it is a local refusal
     # that sent nothing, and an exit is a probe that may have reached the upstream.
     case result do
-      {^instance_id, _probed} -> result
-      {:error, {:request_exit, _} = reason} -> {instance_id, {:failure, reason}}
-      {:error, _refused} -> {instance_id, :refused}
+      {^instance_id, probed} ->
+        ProbeTelemetry.stop(probe, probed)
+        result
+
+      {:error, {:request_exit, _} = reason} ->
+        ProbeTelemetry.stop(probe, {:failure, reason})
+        {instance_id, {:failure, reason}}
+
+      {:error, _refused} ->
+        {instance_id, :refused}
     end
   end
 

@@ -23,8 +23,10 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   deadline or transport failure after a certain dispatch. A poll refused
   locally or cancelled emits nothing. Measurements carry `duration_ms`.
   Metadata carries `chain_id`, `instance_id`, `transport`, `method`, `profile`,
-  `provider_id`, `observed_at_ms`, `outcome` (`:success` or `:error`),
-  `error_category` and the decoded `height` on success. `error_category` is
+  `provider_id`, `profiles`, `observed_at_ms`, `outcome` (`:success` or
+  `:error`), `error_category` and the decoded `height` on success. `profile` is
+  the one route the poll used; `profiles` is every profile that referenced the
+  instance when the poll started. `error_category` is
   the JSON-RPC error's category, `:invalid_result` for an answer that is not a
   quantity, `:other` for any other failure and `nil` on success. The event is
   emitted after the poll's head observation is sent, so a slow handler never
@@ -61,6 +63,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
 
     @enforce_keys [
       :profile,
+      :profiles,
       :provider_id,
       :instance_id,
       :chain_id,
@@ -73,6 +76,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
 
     @type t :: %__MODULE__{
             profile: String.t(),
+            profiles: [String.t()],
             provider_id: String.t(),
             instance_id: String.t(),
             chain_id: pos_integer(),
@@ -298,6 +302,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
       {:ok,
        %PollPlan{
          profile: profile,
+         profiles: state.instance_id |> Catalog.get_instance_refs() |> Enum.sort(),
          provider_id: provider_id,
          instance_id: state.instance_id,
          chain_id: state.chain_id,
@@ -435,6 +440,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
         transport: :http,
         method: "eth_blockNumber",
         profile: plan.profile,
+        profiles: plan.profiles,
         provider_id: plan.provider_id,
         observed_at_ms: outcome.observed_at_ms,
         outcome: result,
