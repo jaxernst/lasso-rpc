@@ -94,6 +94,45 @@ defmodule Lasso.Core.Support.ConfiguredValuesTest do
              "a <redacted> b <redacted> c <redacted> d <redacted>"
   end
 
+  test "mask/2 replaces a value percent-encoded with lowercase escapes" do
+    value = "plant/lower+key0123456789=="
+
+    assert ConfiguredValues.mask("at plant%2flower%2bkey0123456789%3d%3d!", [value]) ==
+             "at <redacted>!"
+  end
+
+  test "mask/2 replaces a hex key that a hex value echoes, and leaves other hex as it is" do
+    key = "5eed5eed5eed5eed5eed5eed5eed5eed"
+    hash = "0x" <> String.duplicate("ab", 32)
+
+    assert ConfiguredValues.mask("0x" <> key, [key]) == "0x<redacted>"
+    assert ConfiguredValues.mask("0xabcd" <> key <> "ef", [key]) == "0xabcd<redacted>ef"
+    assert ConfiguredValues.mask(%{"data" => "0x" <> key}, [key]) == %{"data" => "0x<redacted>"}
+    assert ConfiguredValues.mask(hash, [key]) == hash
+    assert ConfiguredValues.mask("0x12abcdef34", ["abcdef34"]) == "0x12abcdef34"
+  end
+
+  test "mask/2 replaces a hex key echoed in upper or mixed case, and only a hex key" do
+    key = "5eed5eed5eed5eed5eed5eed5eed5eed"
+    upper = String.upcase(key)
+    mixed = "5EeD5eEd5EED5eed5EeD5eEd5EED5eed"
+    hash = "0x" <> String.duplicate("AB", 32)
+    word = "plantLowerCaseKey0123456789"
+
+    assert ConfiguredValues.mask("0x" <> upper, [key]) == "0x<redacted>"
+    assert ConfiguredValues.mask("key " <> upper, [key]) == "key <redacted>"
+    assert ConfiguredValues.mask("key " <> mixed <> "!", [key]) == "key <redacted>!"
+    assert ConfiguredValues.mask(hash, [key]) == hash
+    assert ConfiguredValues.mask(String.upcase(word), [word]) == String.upcase(word)
+  end
+
+  test "mask/2 replaces a value percent-encoded with escapes in mixed case" do
+    value = "plant/lower+key0123456789=="
+
+    assert ConfiguredValues.mask("at plant%2flower%2Bkey0123456789%3D%3d!", [value]) ==
+             "at <redacted>!"
+  end
+
   test "mask/2 replaces values in the strings of a tuple and a struct" do
     assert ConfiguredValues.mask({:k, ["k1k2k3k4k5"]}, ["k1k2k3k4k5"]) == {:k, ["<redacted>"]}
 
@@ -127,6 +166,16 @@ defmodule Lasso.Core.Support.ConfiguredValuesTest do
 
     assert ConfiguredValues.inspect_masked(["a " | "k1k2k3k4k5"], ["k1k2k3k4k5"]) ==
              ~s(["a " | "<redacted>"])
+  end
+
+  test "a configured value that can't become a pattern never crashes the caller" do
+    invalid_utf8 = <<"plantKEY", 0xFF, 0xFE, "0123456789abcdef">>
+    result = ConfiguredValues.mask("bad key " <> invalid_utf8, [invalid_utf8])
+    assert result == "<unprintable>" or not String.contains?(result, invalid_utf8)
+
+    too_long = String.duplicate("k1k2k3k4k5", 20_000)
+    assert ConfiguredValues.mask("bad key " <> too_long, [too_long]) == "<unprintable>"
+    assert ConfiguredValues.inspect_masked({:k, too_long}, [too_long]) == "<unprintable>"
   end
 
   test "replace/2 with no values returns the error as it is" do
