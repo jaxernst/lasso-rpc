@@ -210,7 +210,9 @@ defmodule Lasso.RPC.RequestRunner do
         case Shell.caller_and_deadline(ctx, walk.guard) do
           :ok ->
             :ok = LogEvidence.close(state.evidence)
-            {walk, _attempts} = retire_runner_error(%{walk | ctx: ctx}, state.attempts)
+            walk = %{walk | ctx: fallback_noted(ctx, state)}
+            {walk, _attempts} = retire_runner_error(walk, state.attempts)
+            walk = let_go(%{state | walk: walk}, :profile_not_found)
             Shell.finish({:capture_refused, refusal}, walk)
 
           closed ->
@@ -429,9 +431,13 @@ defmodule Lasso.RPC.RequestRunner do
     state = %{state | attempts: Map.put(state.attempts, id, walk.attempt)}
 
     # A head-policy or alternate answer is held until the caller is known to still be waiting.
-    if (walk.ctx.head_policy || state.recovery) &&
+    if (walk.ctx.head_policy || state.recovery || state.held_logs) &&
          Shell.caller_and_deadline(walk.ctx, walk.guard) == :caller_abandoned do
-      walk = Shell.effect({:release_answer, :qualified, :caller_abandoned}, state.walk)
+      walk =
+        if state.held_logs,
+          do: dropped(state.walk, :qualified, :caller_abandoned),
+          else: Shell.effect({:release_answer, :qualified, :caller_abandoned}, state.walk)
+
       step(%{state | walk: walk}, {:abort, :caller_gone})
     else
       result =
@@ -645,6 +651,12 @@ defmodule Lasso.RPC.RequestRunner do
     Shell.effect(:note_alternate_latency, walk)
   end
 
+  # Drops a held logs answer when the caller gets something else.
+  defp let_go(%{held_logs: %{attempt: original}, walk: walk}, reason),
+    do: %{dropped(%{walk | attempt: original}, :qualified, reason) | attempt: walk.attempt}
+
+  defp let_go(%{walk: walk}, _reason), do: walk
+
   # A stale head retries with its typed error held for exhaustion; a publication refusal stops.
   defp rejected(state, id, observed, report) do
     walk = Shell.effect({:release_answer, :attempt, :head_policy_rejected}, state.walk)
@@ -802,9 +814,15 @@ defmodule Lasso.RPC.RequestRunner do
     do: %{state | walk: %{walk | ctx: RequestContext.runner_attempt(walk.ctx, observed, attempt)}}
 
   defp moved_on(ctx, state) do
-    ctx = note_failure(ctx, Map.fetch!(state.attempts, state.fallback))
+    ctx = fallback_noted(ctx, state)
     %{ctx | request: %{ctx.request | retries: ctx.request.retries + 1}}
   end
+
+  # The last provider's failure is noted once the request moves on from it or ends.
+  defp fallback_noted(ctx, %{fallback: nil}), do: ctx
+
+  defp fallback_noted(ctx, %{fallback: id, attempts: attempts}),
+    do: note_failure(ctx, Map.fetch!(attempts, id))
 
   defp note_failure(ctx, attempt), do: Shell.note_failure(ctx, attempt)
 
@@ -864,16 +882,14 @@ defmodule Lasso.RPC.RequestRunner do
   # A held logs answer is released when an alternate that matched the evidence replaces it.
   # However else the request ends, a live caller gets it unverified, or the dispute error when
   # upstreams still disagree about its block.
-  defp finish({:attempt, id}, ending, %{held_logs: %{attempt: original}, walk: walk} = state) do
-    released = dropped(%{walk | attempt: original}, :qualified, :log_gap_replaced)
-    state = %{state | held_logs: nil, walk: %{released | attempt: walk.attempt}}
+  defp finish({:attempt, id}, ending, %{held_logs: %{}} = state) do
+    state = %{state | held_logs: nil, walk: let_go(state, :log_gap_replaced)}
     finish({:attempt, id}, ending, state)
   end
 
   defp finish(reply, _ending, %{held_logs: %{attempt: original, finding: finding}} = state) do
-    %{walk: walk, attempts: attempts, fallback: fallback} = state
-    ctx = if fallback, do: note_failure(walk.ctx, Map.fetch!(attempts, fallback)), else: walk.ctx
-    walk = %{walk | attempt: original, ctx: %{ctx | log_evidence: finding}}
+    ctx = fallback_noted(state.walk.ctx, state)
+    walk = %{state.walk | attempt: original, ctx: %{ctx | log_evidence: finding}}
     walk = Shell.effect({:retire_error, :log_alternate_discarded}, walk)
 
     cond do
@@ -930,8 +946,8 @@ defmodule Lasso.RPC.RequestRunner do
   defp finish({:stopped, :caller_gone}, _, %{walk: walk}),
     do: Shell.finish({:stop, :caller_abandoned}, walk)
 
-  defp finish({:local, reason}, _, %{walk: walk, attempts: attempts, fallback: fallback}) do
-    ctx = if fallback, do: note_failure(walk.ctx, Map.fetch!(attempts, fallback)), else: walk.ctx
+  defp finish({:local, reason}, _, %{walk: walk} = state) do
+    ctx = fallback_noted(walk.ctx, state)
     walk = %{walk | ctx: ctx}
 
     case reason do

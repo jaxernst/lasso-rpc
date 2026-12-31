@@ -2196,6 +2196,9 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
   # `a` answers and is held, then `b` ends the request one of these ways.
   @refused {:refused, -32_000, "header not found"}
+  # Both run in the request's process: once an error has arrived, and once an answer is judged.
+  @missing [:lasso, :rpc, :missing_block, :missing]
+  @checked [:lasso, :rpc, :log_evidence]
   @held_endings [
     {"served", quote(do: renamed(expected())), Macro.escape(@refused), :served},
     {"served after a final error", quote(do: renamed(expected())),
@@ -2203,7 +2206,11 @@ defmodule Lasso.Integration.LogEvidenceTest do
     {"replaced", quote(do: List.update_at(expected(), -1, &Map.put(&1, "Data", "0x"))),
      quote(do: expected()), :replaced},
     {"in dispute", quote(do: named(expected(), @fork)), Macro.escape(@refused), :dispute},
-    {"left by its caller", quote(do: renamed(expected())), Macro.escape(@refused), :caller_gone}
+    {"left by its caller", quote(do: renamed(expected())), Macro.escape(@refused),
+     {:caller_gone, @missing}},
+    {"left by its caller as the next answer is checked",
+     quote(do: List.update_at(expected(), -1, &Map.put(&1, "Data", "0x"))), quote(do: expected()),
+     {:caller_gone, @checked}}
   ]
 
   for {label, held, next, ending} <- @held_endings do
@@ -2228,6 +2235,41 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
       assert ctx.upstream_latency_ms >= 550
       assert ctx.upstream_latency_ms <= elapsed_ms
+    end
+  end
+
+  # The profile goes after the last of these providers answers, before `next` is asked.
+  for {label, level, providers, event, last, next, ms} <- [
+        {"while an answer is held", "full", quote(do: [{"a", 150, renamed(expected())}]),
+         @checked, "a", "b", 150},
+        {"after a held answer's alternate fails", "full",
+         quote(
+           do: [{"a", 150, renamed(expected())}, {"b", 400, unquote(Macro.escape(@refused))}]
+         ), @missing, "b", "c", 550},
+        {"after a provider fails with the check off", "off",
+         quote(do: [{"a", 150, unquote(Macro.escape(@refused))}]), @missing, "a", "b", 150}
+      ] do
+    test "a profile removed #{label} is refused with nothing charged and each time counted", %{
+      chain: chain
+    } do
+      profile = other_profile(chain, unquote(level))
+      asked = for {name, ms, logs} <- unquote(providers), do: {name, {:slow, ms, logs}, block()}
+      add_upstreams(chain, asked ++ [{unquote(next), expected(), block()}], nil, profile)
+      await_no_response_bytes()
+
+      on_request_event(chain, unquote(event), unquote(last), fn ->
+        :ok = Lasso.Config.ConfigStore.remove_profile(profile)
+      end)
+
+      started_us = System.monotonic_time(:microsecond)
+      result = logs_here(Lasso.Core.Request.ExecutionScope.local(self()), chain, profile)
+      elapsed_ms = (System.monotonic_time(:microsecond) - started_us) / 1_000
+
+      assert {:error, %{category: :profile_not_found}, ctx} = result
+      assert ctx.upstream_latency_ms >= unquote(ms)
+      assert ctx.upstream_latency_ms <= elapsed_ms
+      refute Map.has_key?(calls(), {unquote(next), "eth_getLogs"})
+      await_no_response_bytes()
     end
   end
 
@@ -4354,52 +4396,59 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
   # One request by number run in the test's own process, which outlives it, as an internal
   # caller's does.
-  defp end_held(chain, ending) do
+  defp logs_here(scope, chain, profile \\ "public") do
     filter = %{"address" => @wanted, "fromBlock" => hex(number()), "toBlock" => hex(number())}
-    opts = %Lasso.RPC.RequestOptions{profile: "public", strategy: :priority, timeout_ms: 30_000}
+    opts = %Lasso.RPC.RequestOptions{profile: profile, strategy: :priority, timeout_ms: 30_000}
+    Lasso.RPC.RequestPipeline.execute_owned(scope, chain, "eth_getLogs", [filter], opts)
+  end
 
+  defp end_held(chain, ending) do
     scope =
-      if ending == :caller_gone,
-        do: scope_ending_at_error(chain, "b"),
-        else: Lasso.Core.Request.ExecutionScope.local(self())
+      case ending do
+        {:caller_gone, event} -> scope_ending_at(chain, event, "b")
+        _live -> Lasso.Core.Request.ExecutionScope.local(self())
+      end
 
-    result =
-      Lasso.RPC.RequestPipeline.execute_owned(scope, chain, "eth_getLogs", [filter], opts)
+    result = logs_here(scope, chain)
 
     case ending do
       :served -> assert {:ok, _response, %{executed_channel: %{provider_id: "a"}}} = result
       :replaced -> assert {:ok, _response, %{executed_channel: %{provider_id: "b"}}} = result
       :dispute -> assert {:error, %{data: %{reason: :sources_disagree}}, _ctx} = result
-      :caller_gone -> assert {:error, %{category: :cancelled}, _ctx} = result
+      {:caller_gone, _event} -> assert {:error, %{category: :cancelled}, _ctx} = result
     end
 
     result
   end
 
-  # A caller that dies once `name`'s error has arrived, before the request acts on it.
-  defp scope_ending_at_error(chain, name) do
+  # A caller that dies at `name`'s event, before the request acts on what it answered.
+  defp scope_ending_at(chain, event, name) do
     caller = spawn(fn -> Process.sleep(:infinity) end)
-    handler = "caller-gone-#{chain}"
+    on_exit(fn -> Process.exit(caller, :kill) end)
+
+    on_request_event(chain, event, name, fn ->
+      monitor = Process.monitor(caller)
+      Process.exit(caller, :kill)
+      receive do: ({:DOWN, ^monitor, :process, ^caller, _reason} -> :ok)
+    end)
+
+    Lasso.Core.Request.ExecutionScope.monitored(self(), caller)
+  end
+
+  # Runs `act` in the request's process at `name`'s event.
+  defp on_request_event(chain, event, name, act) do
+    handler = "request-event-#{chain}"
 
     :telemetry.attach(
       handler,
-      [:lasso, :rpc, :missing_block, :missing],
+      event,
       fn _event, _measurements, metadata, _ ->
-        if metadata.chain_id == chain and metadata.provider_id == name do
-          monitor = Process.monitor(caller)
-          Process.exit(caller, :kill)
-          receive do: ({:DOWN, ^monitor, :process, ^caller, _reason} -> :ok)
-        end
+        if metadata.chain_id == chain and metadata.provider_id == name, do: act.()
       end,
       nil
     )
 
-    on_exit(fn ->
-      :telemetry.detach(handler)
-      Process.exit(caller, :kill)
-    end)
-
-    Lasso.Core.Request.ExecutionScope.monitored(self(), caller)
+    on_exit(fn -> :telemetry.detach(handler) end)
   end
 
   # Evidence reads hold bytes for a moment after the request ends.
