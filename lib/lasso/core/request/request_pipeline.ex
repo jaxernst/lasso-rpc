@@ -29,7 +29,14 @@ defmodule Lasso.RPC.RequestPipeline do
   alias Lasso.Core.Support.{ConfiguredValues, CredentialHealth, LogRangeLimit}
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.Observability.Tracing
-  alias Lasso.Providers.{CandidateListing, Catalog, ChainIdentity, ProbeCoordinator}
+
+  alias Lasso.Providers.{
+    CandidateListing,
+    Catalog,
+    ChainIdentity,
+    InstanceState,
+    ProbeCoordinator
+  }
 
   alias Lasso.RPC.{
     AttemptIdentity,
@@ -937,7 +944,7 @@ defmodule Lasso.RPC.RequestPipeline do
     |> only(routes)
     |> exclude_provider(channel)
     |> exclude_provider(second)
-    |> fallback_channel_available?(ctx)
+    |> fallback_channel_available?(ctx, second)
   end
 
   @doc "Leaves the walk its candidates on `routes`."
@@ -1035,7 +1042,7 @@ defmodule Lasso.RPC.RequestPipeline do
   def reservation(%{channel: channel, ctx: ctx, rest: rest}) do
     with :ok <- check_chain_identity(channel, ctx) do
       {:ok, {channel.instance_id, channel.transport}, RequestContext.since_start_us(ctx),
-       fallback_availability(rest, ctx)}
+       fallback_availability(rest, ctx, channel)}
     end
   end
 
@@ -1536,26 +1543,48 @@ defmodule Lasso.RPC.RequestPipeline do
   defp check_chain_identity(channel, _ctx),
     do: ChainIdentity.check(channel.instance_id, channel.transport)
 
-  defp fallback_availability(rest, ctx) do
-    if fallback_channel_available?(rest, ctx), do: :fallback_available, else: :no_fallback
+  defp fallback_availability(rest, ctx, channel) do
+    if fallback_channel_available?(rest, ctx, channel),
+      do: :fallback_available,
+      else: :no_fallback
   end
 
   # A read's first send keeps time back for any listed route. A later one does so only for a route
-  # that could be sent to now, so an open or resting route cannot cut short a slow answer.
-  defp fallback_channel_available?(%CandidateCursor{} = cursor, ctx) do
+  # that could be sent to now, so a route that would be refused cannot cut short a slow answer.
+  defp fallback_channel_available?(%CandidateCursor{} = cursor, ctx, channel) do
     if RequestContext.dispatch_count(ctx) == 0,
       do: CandidateCursor.pending?(cursor),
-      else: CandidateCursor.ready?(cursor)
+      else: CandidateCursor.ready?(cursor, &sendable?(&1, ctx, channel))
   end
-
-  defp fallback_channel_available?([], _ctx), do: false
 
   # Without an override a learned-refused channel is only a last resort, so it
   # reserves no time.
-  defp fallback_channel_available?(candidates, %{opts: %{provider_override: nil}} = ctx),
-    do: Enum.any?(candidates, &(not learned_method_refused?(ctx, &1)))
+  defp fallback_channel_available?(candidates, ctx, channel) when is_list(candidates) do
+    first_send? = RequestContext.dispatch_count(ctx) == 0
+    override? = not is_nil(ctx.opts.provider_override)
 
-  defp fallback_channel_available?(_candidates, _ctx), do: true
+    Enum.any?(candidates, fn route ->
+      (override? or not learned_method_refused?(ctx, route)) and
+        (first_send? or (available?(route) and sendable?(route, ctx, channel)))
+    end)
+  end
+
+  # A list keeps the order it was selected in, so its circuits and rests are read again here.
+  defp available?(route),
+    do:
+      InstanceState.read_candidate_gate(route.instance_id, route.transport) ==
+        {:closed, false}
+
+  # The refusals a route meets after selection that can be read without admitting it: an upstream
+  # this request already asks, its parameters and its chain identity.
+  defp sendable?(route, ctx, channel) do
+    %{"method" => method, "params" => params} = ctx.rpc_request
+
+    {route.instance_id, route.transport} != {channel.instance_id, channel.transport} and
+      not RequestContext.attempted_instance?(ctx, route.instance_id, route.transport) and
+      AdapterFilter.params_accepted?(route, method, params) and
+      check_chain_identity(route, ctx) == :ok
+  end
 
   defp send_parameters(channel, %{
          ctx: ctx,

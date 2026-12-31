@@ -110,9 +110,8 @@ defmodule Lasso.Harness.HedgeTurnTest do
   end
 
   # eth_getLogs has 5 s, so the first try is cut at 3 s. The hedge can't connect, so it costs no
-  # try and the send after it is the read's second, which keeps time back for the third provider,
-  # though that one refuses the range. The answer then needs 1.6 s and is cut at 1.2 s.
-  @tag skip: "needs a time split that ignores a route the read would refuse before sending"
+  # try and the send after it is the read's second. The third provider refuses the range, so that
+  # send keeps no time back for it: the answer needs 1.6 s and would be cut at 1.2 s.
   test "a send after a hedge that never left is not cut short for a route that refuses the read" do
     wide = %{"limits" => %{"logs_span" => 10_000}}
     providers = [wide, wide, %{"limits" => %{"logs_span" => 100}}]
