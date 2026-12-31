@@ -1,10 +1,20 @@
 defmodule Lasso.Harness.HangingUpstreamTest do
   use ExUnit.Case, async: false
-  alias Lasso.Core.Support.CircuitBreaker
-  alias Lasso.Providers.{Catalog, ChainIdentity, InstanceState}
+  alias Lasso.Providers.Catalog
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
   @moduletag :harness
   @moduletag feature: ["core-failover-5"]
+
+  # Lets a test script what the upstream's own chain-identity probe learns.
+  @probed %{"background_observations" => true, "chain_identity_interval_ms" => 1_000}
+
+  defmodule ByName do
+    @moduledoc false
+    defdelegate prepare_context(profile, chain, method, timeout), to: Lasso.RPC.Strategies.Fastest
+
+    def rank_channels(channels, _method, _ctx, _profile, _chain),
+      do: Enum.sort_by(channels, & &1.provider_id)
+  end
 
   test "upstreams that accept requests and never answer leave the priority route" do
     journey(3, fn tenant, [hung_a, hung_b, healthy] ->
@@ -82,58 +92,63 @@ defmodule Lasso.Harness.HangingUpstreamTest do
 
       Fleet.script(limited, "eth_getBalance", [], too_many_requests([]))
       hang(hung, "eth_getBalance")
-      # The third still has time kept for it although no channel to it is open yet.
-      assert_unopened(tenant, healthy)
 
       assert {"0x10", [limited.name, hung.name, healthy.name]} ==
                sends(fleets, fn -> balance(credentials, 2) end)
     end)
   end
 
-  test "a slow second upstream answers a refused read when the third's circuit is open" do
-    slow_second(fn tenant, third ->
-      instance = Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, 31_337, third.name)
-      CircuitBreaker.open({instance, :http})
+  for strategy <- ["priority", "custom"] do
+    @strategy strategy
 
-      Settle.await("third upstream's circuit open", fn ->
-        if CircuitBreaker.get_state({instance, :http}).state == :open,
-          do: {:ok, :open},
-          else: :pending
+    test "under #{strategy} a slow second upstream answers when the third's circuit is open" do
+      slow_second(@strategy, &open_circuit/2)
+    end
+
+    test "under #{strategy} a slow second upstream answers while the third rests" do
+      slow_second(@strategy, &rest_after_read/2)
+    end
+
+    test "under #{strategy} a slow second upstream answers while a third never read rests" do
+      slow_second(@strategy, fn _tenant, third -> rest_after_probe(third) end)
+    end
+
+    test "under #{strategy} a slow second upstream answers when the third serves another chain" do
+      slow_second(@strategy, &serve_another_chain/2)
+    end
+
+    test "under #{strategy} a healthy third answers when the second is slow" do
+      refused_then_slow(@strategy, fn _tenant, _third -> :ok end, fn read, fleets ->
+        Fleet.script(List.last(fleets), "eth_getBalance", [], {:answer, "0x30"})
+        assert {"0x30", Enum.map(fleets, & &1.name)} == read.()
       end)
-    end)
-  end
+    end
 
-  test "a slow second upstream answers a refused read while the third rests" do
-    slow_second(fn tenant, third ->
-      Fleet.script(third, "eth_getBalance", [], too_many_requests([{"retry-after", "30"}]))
-      only = %{rpc_url: tenant.rpc_url <> "?provider_override=" <> third.name}
-      assert {_refusal, [_ | _]} = sends([third], fn -> balance(only, 9) end)
-      instance = Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, 31_337, third.name)
+    test "under #{strategy} a slow second upstream answers when the third entry is the same upstream" do
+      unique = Lasso.Test.Harness.Unique.integer()
+      [limited, slow] = fleets = for n <- 1..2, do: Fleet.start!(self(), "same-#{n}-#{unique}")
 
-      Settle.await("third upstream rests", fn ->
-        case Lasso.Providers.InstanceState.read_rate_limit(instance, :http) do
-          %{rate_limited: true} -> {:ok, :resting}
-          other -> other
+      try do
+        tenant = Tenant.open!(fleets ++ [%{slow | name: "same-3-#{unique}"}])
+
+        try do
+          credentials = credentials(tenant, @strategy)
+          Fleet.script(limited, "eth_getBalance", [], too_many_requests([]))
+          Fleet.pace(slow, 1_500)
+
+          assert {"0x10", [limited.name, slow.name]} ==
+                   sends(fleets, fn -> balance(credentials, 1) end)
+        after
+          Tenant.close!(tenant)
         end
-      end)
-    end)
+      after
+        Enum.each(fleets, &Fleet.stop/1)
+      end
+    end
   end
 
-  test "a slow second upstream answers a refused read while a third never opened rests" do
-    slow_second(fn tenant, third -> rest_unopened(tenant, third) end)
-  end
-
-  test "a slow second upstream answers a refused read when the third serves another chain" do
-    slow_second(fn tenant, third ->
-      Fleet.script(third, "eth_chainId", [], {:answer, "0x1"})
-      instance = Catalog.lookup_instance_id(tenant.profile, 31_337, third.name)
-      ChainIdentity.record(ChainIdentity.capture(instance, Catalog.snapshot()), :rejected)
-      assert {:error, :chain_identity_rejected} = ChainIdentity.check(instance, :http)
-    end)
-  end
-
-  test "on the default route a slow second upstream answers while a third never opened rests" do
-    journey(3, fn tenant, [third | others] = fleets ->
+  test "on the default route a slow second upstream answers while a third never read rests" do
+    journey(3, [@probed], fn tenant, [third | others] = fleets ->
       default = %{rpc_url: String.replace(tenant.rpc_url, "/priority/", "/")}
 
       for fleet <- others do
@@ -141,7 +156,7 @@ defmodule Lasso.Harness.HangingUpstreamTest do
         assert balance(only, 1) == "0x10"
       end
 
-      rest_unopened(tenant, third)
+      rest_after_probe(third)
 
       # Whichever of the other two is asked first refuses, and the second is slow.
       asked = :atomics.new(1, [])
@@ -185,27 +200,6 @@ defmodule Lasso.Harness.HangingUpstreamTest do
       Settle.unlisten(rejected)
       refute_received {:surface, _, [:lasso, :capabilities, :param_reject], _, _}
     end)
-  end
-
-  test "a slow second upstream answers a refused read when the third entry is the same upstream" do
-    unique = Lasso.Test.Harness.Unique.integer()
-    [limited, slow] = fleets = for n <- 1..2, do: Fleet.start!(self(), "same-#{n}-#{unique}")
-
-    try do
-      tenant = Tenant.open!(fleets ++ [%{slow | name: "same-3-#{unique}"}])
-
-      try do
-        Fleet.script(limited, "eth_getBalance", [], too_many_requests([]))
-        Fleet.pace(slow, 1_500)
-
-        assert {"0x10", [limited.name, slow.name]} ==
-                 sends(fleets, fn -> balance(Tenant.credentials(tenant), 1) end)
-      after
-        Tenant.close!(tenant)
-      end
-    after
-      Enum.each(fleets, &Fleet.stop/1)
-    end
   end
 
   test "a read that every upstream answers too late asks all three and fails" do
@@ -252,38 +246,119 @@ defmodule Lasso.Harness.HangingUpstreamTest do
     end)
   end
 
-  # The first upstream refuses at once and the second needs longer than 60% of the read's two
-  # seconds, so it answers only if nothing is kept back for the third.
-  defp slow_second(make_unavailable) do
-    journey(3, fn tenant, [limited, slow, third] = fleets ->
-      credentials = Tenant.credentials(tenant)
-      assert {"0x10", [limited.name]} == sends(fleets, fn -> balance(credentials, 1) end)
-
-      make_unavailable.(tenant, third)
-      Fleet.script(limited, "eth_getBalance", [], too_many_requests([]))
-      Fleet.pace(slow, 1_500)
-
-      assert {"0x10", [limited.name, slow.name]} ==
-               sends(fleets, fn -> balance(credentials, 2) end)
+  # The slow second upstream answers only if nothing is kept back for the third.
+  defp slow_second(strategy, make_unavailable) do
+    refused_then_slow(strategy, make_unavailable, fn read, [limited, slow, _third] ->
+      assert {"0x10", [limited.name, slow.name]} == read.()
     end)
   end
 
-  # Rests the upstream without asking it, so no channel to it is opened.
-  defp rest_unopened(tenant, fleet) do
-    rest(tenant, fleet)
-    assert_unopened(tenant, fleet)
+  # The first upstream refuses at once and the second needs longer than 60% of the read's two
+  # seconds.
+  defp refused_then_slow(strategy, prepare_third, check) do
+    journey(3, [nil, nil, @probed], fn tenant, [limited, slow, third] = fleets ->
+      credentials = credentials(tenant, strategy)
+      assert {"0x10", [limited.name]} == sends(fleets, fn -> balance(credentials, 1) end)
+
+      prepare_third.(tenant, third)
+      Fleet.script(limited, "eth_getBalance", [], too_many_requests([]))
+      Fleet.pace(slow, 1_500)
+      check.(fn -> sends(fleets, fn -> balance(credentials, 2) end) end, fleets)
+    end)
   end
 
-  defp assert_unopened(tenant, fleet),
-    do:
-      assert(
-        [] = :ets.lookup(:transport_channel_cache, {tenant.profile, 31_337, fleet.name, :http})
-      )
+  defp credentials(tenant, "priority"), do: Tenant.credentials(tenant)
 
-  defp rest(tenant, fleet) do
+  # A strategy of the host's own ranks a whole candidate list before the first send.
+  defp credentials(tenant, "custom") do
+    previous = Application.get_env(:lasso, :strategy_registry)
+    registry = previous || Lasso.RPC.Strategies.Registry.default_registry()
+    Application.put_env(:lasso, :strategy_registry, Map.put(registry, :fastest, ByName))
+
+    on_exit(fn ->
+      if previous,
+        do: Application.put_env(:lasso, :strategy_registry, previous),
+        else: Application.delete_env(:lasso, :strategy_registry)
+    end)
+
+    %{rpc_url: String.replace(tenant.rpc_url, "/priority/", "/fastest/")}
+  end
+
+  defp pinned(tenant, fleet),
+    do: %{rpc_url: tenant.rpc_url <> "?transport=http&provider_override=" <> fleet.name}
+
+  defp open_circuit(tenant, fleet) do
     instance = Catalog.lookup_instance_id(tenant.profile, 31_337, fleet.name)
-    InstanceState.record_rate_limit(instance, :http, 30_000)
-    assert %{rate_limited: true} = InstanceState.read_rate_limit(instance, :http)
+    opened = Settle.listen([:lasso, :circuit_breaker, :open])
+    :ok = Fleet.suspend_listener(fleet)
+    for n <- 1..3, do: balance(pinned(tenant, fleet), n)
+    Settle.event(opened, &(&1.instance_id == instance and &1.transport == :http))
+    :ok = Fleet.resume_listener(fleet)
+  end
+
+  defp serve_another_chain(tenant, fleet) do
+    terminals = Settle.listen([:lasso, :rpc, :request, :terminal])
+    Fleet.script(fleet, "eth_chainId", [], {:answer, "0x1"})
+
+    Settle.await(
+      "#{fleet.name} refused for its chain",
+      fn ->
+        case sends([fleet], fn -> balance(pinned(tenant, fleet), 3) end) do
+          {_error, []} -> {:ok, :refused}
+          other -> other
+        end
+      end,
+      10_000
+    )
+
+    Settle.event(
+      terminals,
+      &(&1.profile == tenant.profile and &1.exhaustion_cause == :chain_identity_rejected)
+    )
+  end
+
+  defp rest_after_read(tenant, fleet) do
+    resting(fleet, fn ->
+      Fleet.script(fleet, "eth_getBalance", [], too_many_requests([{"retry-after", "30"}]))
+      assert {_refusal, [_ | _]} = sends([fleet], fn -> balance(pinned(tenant, fleet), 3) end)
+    end)
+  end
+
+  # Its probe's 429 rests the upstream, so the profile under test never reads from it.
+  defp rest_after_probe(fleet) do
+    resting(fleet, fn ->
+      Fleet.script(fleet, "eth_chainId", [], too_many_requests([{"retry-after", "30"}]))
+    end)
+  end
+
+  # A second profile that lists the upstream first shows when it rests, by passing it over.
+  defp resting(fleet, refuse) do
+    spare = Fleet.start!(self(), "spare-#{Lasso.Test.Harness.Unique.integer()}")
+
+    try do
+      observer = Tenant.open!([fleet, spare])
+
+      try do
+        read = fn -> balance(Tenant.credentials(observer), 1) end
+        assert {"0x10", [fleet.name]} == sends([fleet, spare], read)
+        refuse.()
+
+        Settle.await(
+          "#{fleet.name} rests",
+          fn ->
+            case sends([fleet, spare], read) do
+              {"0x10", [name]} when name == spare.name -> {:ok, :resting}
+              other -> other
+            end
+          end,
+          10_000
+        )
+      after
+        Tenant.close!(observer)
+      end
+    after
+      Fleet.stop(spare)
+    end
   end
 
   defp too_many_requests(headers),
