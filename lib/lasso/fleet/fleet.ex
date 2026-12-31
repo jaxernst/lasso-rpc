@@ -347,6 +347,7 @@ defmodule Lasso.Fleet do
       routing: chain_config.routing,
       verify_logs: Map.get(chain_config, :verify_logs, "off"),
       retry_null_latest: Map.get(chain_config, :retry_null_latest, false),
+      verify_logs_sample: Map.get(chain_config, :verify_logs_sample, 1),
       provider_priorities: Map.new(providers, &{&1.id, &1.priority}),
       head_scope: head_scope
     }
@@ -444,9 +445,7 @@ defmodule Lasso.Fleet do
       end) ->
         {:error, :invalid_head_policy}
 
-      Enum.any?(chains, fn {_, chain} ->
-        Map.get(chain, :verify_logs, "off") not in ChainConfig.log_check_levels()
-      end) ->
+      Enum.any?(chains, fn {_, chain} -> not ChainConfig.valid_log_check?(chain) end) ->
         {:error, :invalid_verify_logs}
 
       not Enum.all?(chains, fn {_, chain} ->
