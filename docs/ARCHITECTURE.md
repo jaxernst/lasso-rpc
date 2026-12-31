@@ -778,6 +778,9 @@ answer is compared only after passing it, and one that fails it is a failed atte
 
 ### Log evidence check
 
+This release refuses a profile that sets `verify_logs: full` when it loads or is published, so the
+check never runs; the rest of this section describes the code kept for it.
+
 The check is opt-in per chain of a profile: it runs only when the chain of the profile a
 request is routed under sets `verify_logs: full`, read once, by `LogEvidence.level/1`, from the
 routing plan captured when the request sends its first logs attempt, so a reload after that

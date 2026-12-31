@@ -12,6 +12,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
   alias Lasso.Testing.ChainHelper
 
   @moduletag :integration
+  @moduletag skip: "this release refuses verify_logs: full when a profile loads or is published"
 
   @fixtures Path.expand("../lasso_core/log_proof", __DIR__)
   @block_path Path.join(@fixtures, "arbitrum_535543687.json.gz")
