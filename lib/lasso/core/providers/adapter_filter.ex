@@ -60,6 +60,14 @@ defmodule Lasso.RPC.Providers.AdapterFilter do
     safe_validate_params?(channel, method, params)
   end
 
+  @doc "Whether `validate_params/3` would accept the parameters, without reporting a refusal."
+  @spec params_accepted?(Channel.t(), String.t(), term()) :: boolean()
+  def params_accepted?(%Channel{} = channel, method, params) do
+    check_params(channel, method, params) == :ok
+  rescue
+    _ in [RuntimeError, ArgumentError, FunctionClauseError, MatchError, KeyError] -> false
+  end
+
   @doc false
   @spec method_supported?(Channel.t(), String.t()) :: boolean()
   def method_supported?(%Channel{} = channel, method), do: method_refusal(channel, method) == nil
@@ -127,17 +135,9 @@ defmodule Lasso.RPC.Providers.AdapterFilter do
     end
   end
 
-  defp safe_validate_params?(
-         %Channel{provider_id: provider_id, profile: profile, chain_id: chain_id} = channel,
-         method,
-         params
-       ) do
-    ctx = %{provider_id: provider_id, profile: profile, chain_id: chain_id}
-    caps = lookup_capabilities(channel)
-    scope = ProviderKnowledge.capability_scope(channel, caps, method)
-
-    method
-    |> validate_by_source(params, scope, ctx, caps)
+  defp safe_validate_params?(%Channel{provider_id: provider_id} = channel, method, params) do
+    channel
+    |> check_params(method, params)
     |> handle_validation_result(provider_id, method)
   rescue
     e in [RuntimeError, ArgumentError, FunctionClauseError, MatchError, KeyError] ->
@@ -152,6 +152,13 @@ defmodule Lasso.RPC.Providers.AdapterFilter do
       })
 
       {:error, :adapter_crash}
+  end
+
+  defp check_params(channel, method, params) do
+    ctx = Map.take(channel, [:provider_id, :profile, :chain_id])
+    caps = lookup_capabilities(channel)
+    scope = ProviderKnowledge.capability_scope(channel, caps, method)
+    validate_by_source(method, params, scope, ctx, caps)
   end
 
   defp lookup_capabilities(%Channel{provider_capabilities: capabilities})

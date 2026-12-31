@@ -198,6 +198,32 @@ defmodule Lasso.Harness.MissingBlockSteerTest do
     end)
   end
 
+  # The passed-over route's circuit reads half-open by the second send, so no time is kept for it,
+  # though it might have admitted a trial send. This does not show a circuit refusing a send.
+  test "a passed-over route whose circuit is no longer closed takes no time from the slow supporter" do
+    timeouts = Application.get_env(:lasso, :method_timeouts, %{})
+    Application.put_env(:lasso, :method_timeouts, Map.put(timeouts, "eth_getBalance", 4_000))
+    on_exit(fn -> Application.put_env(:lasso, :method_timeouts, timeouts) end)
+
+    world("steer-held", [@reached, @lagging, @reached], fn tenant, fleets ->
+      [first, passed_over, supporter] = fleets
+      missing(first)
+      half_open!(tenant, supporter)
+      # Longer than 60% of the read's four seconds.
+      Fleet.script(supporter, "eth_getBalance", [], {:after, 2_900, {:answer, "0x42"}})
+      pause_at_decision(tenant.profile)
+
+      pending = Task.async(fn -> read(tenant, fleets, "priority") end)
+      assert_receive {:decided, request, %{reason: :proposed, steered_next: false}}, 5_000
+      half_open!(tenant, passed_over)
+      send(request, :resume)
+
+      {response, sent} = Task.await(pending, 8_000)
+      assert response.body["result"] == "0x42", inspect({response.body, sent})
+      assert sent == [first.name, supporter.name]
+    end)
+  end
+
   test "catalog replacement cannot revive a deferred route" do
     world("steer-republish", [@reached, @lagging, @reached], fn tenant, fleets ->
       [first, removed, supporter] = fleets
@@ -312,6 +338,27 @@ defmodule Lasso.Harness.MissingBlockSteerTest do
       monitoring
     )
   end
+
+  # The decision is reported inside the request, after it has set routes aside and before its
+  # next send, so holding the handler holds the read there.
+  defp pause_at_decision(profile) do
+    ref = make_ref()
+    :ok = :telemetry.attach(ref, @decision, &__MODULE__.pause/4, {self(), profile})
+    on_exit(fn -> :telemetry.detach(ref) end)
+  end
+
+  @doc false
+  def pause(_event, _measurements, %{profile: profile} = metadata, {owner, profile}) do
+    send(owner, {:decided, self(), metadata})
+
+    receive do
+      :resume -> :ok
+    after
+      3_000 -> :ok
+    end
+  end
+
+  def pause(_event, _measurements, _metadata, _config), do: :ok
 
   defp missing(fleet),
     do: Fleet.script(fleet, "eth_getBalance", [], {:error, -32_000, "header not found"})

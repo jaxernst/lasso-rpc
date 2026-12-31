@@ -61,6 +61,19 @@ defmodule Lasso.Core.Transport.UpstreamAdmissionTest do
              UpstreamAdmission.stats(@admission)
   end
 
+  test "asking whether a request budget is ready spends and counts nothing" do
+    bucket = UpstreamAdmission.new_budget(%{requests_per_second: 1 / 86_400, burst: 1}, "metered")
+
+    assert UpstreamAdmission.budget_ready?(nil)
+    assert UpstreamAdmission.budget_ready?(bucket)
+    assert UpstreamAdmission.budget_ready?(bucket)
+    assert %{admitted: 0, refused: 0} = UpstreamAdmission.budget_stats(bucket)
+
+    assert :ok = UpstreamAdmission.admit_budget(bucket, :http)
+    refute UpstreamAdmission.budget_ready?(bucket)
+    assert %{admitted: 1, refused: 0} = UpstreamAdmission.budget_stats(bucket)
+  end
+
   test "owner death reclaims request and response capacity" do
     owner = spawn(fn -> Process.sleep(:infinity) end)
     assert {:ok, lease} = acquire(:origin_a, "instance-a", owner: owner)

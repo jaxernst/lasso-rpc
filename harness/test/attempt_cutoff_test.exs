@@ -72,7 +72,7 @@ defmodule Lasso.Test.Harness.AttemptCutoffTest do
       {"a read after a failed first send", @read, @read_params, [@unavailable, {:answer, "0x1"}],
        [:share, :exact]},
       {"a second read send with a fallback left", @read, @read_params,
-       [@unavailable, {:answer, "0x1"}, {:answer, "0x1"}], [:share, :exact]},
+       [@unavailable, {:answer, "0x1"}, {:answer, "0x1"}], [:share, :share]},
       {"a lone raw transaction", @send, [@raw], [{:answer, @hash}], [:share]},
       {"a raw transaction after a failed first send", @send, [@raw],
        [{:status, 429, [], "Too Many Requests"}, {:answer, @hash}], [:share, :share]},
@@ -105,6 +105,42 @@ defmodule Lasso.Test.Harness.AttemptCutoffTest do
         end
       end)
     end
+  end
+
+  # Any time the first send takes leaves 60 ms or less of the 61, and a 60 percent share of
+  # that would leave less than the 25 ms a third send needs. The second needs 38 ms, more than its
+  # share would be. A busy machine can use up a read's time before its second send, so the read
+  # repeats until one is answered.
+  test "a second read send gets all the time left when too little would remain for a third" do
+    with_upstreams(["cutoff-1", "cutoff-2", "cutoff-3"], fn [first, second, third], tenant ->
+      Fleet.script(first, @read, [], {:error, -32_000, "header not found"})
+      Fleet.script(second, @read, [], {:after, 38, {:answer, "0x2"}})
+      Fleet.script(third, @read, [], {:respond, fn _ -> {:hold, make_ref()} end})
+
+      assert Enum.any?(1..40, fn _ ->
+               deadline_us = System.monotonic_time(:microsecond) + 61_000
+               scope = ExecutionScope.local(self(), deadline_us)
+
+               result =
+                 RequestPipeline.execute_owned(
+                   scope,
+                   31_337,
+                   @read,
+                   @read_params,
+                   options(tenant)
+                 )
+
+               for {_entered_us, cutoff_us} <- Enum.drop(sends(), 1),
+                   do: assert(cutoff_us == deadline_us)
+
+               with {:ok, %Success{} = response, _ctx} <- result do
+                 Capacity.release(response, :test_complete)
+                 true
+               else
+                 _late -> false
+               end
+             end)
+    end)
   end
 
   # A share is 60 percent of the whole milliseconds left at the send's reservation, and never

@@ -134,6 +134,14 @@ defmodule LassoCore.Budget do
   end
 
   @doc """
+  Whether the next dispatch's time depends on an untried route: a read that may be sent again
+  after it.
+  """
+  @spec fallback_counts?(t()) :: boolean()
+  def fallback_counts?(%{execution_safety: safety, dispatch_count: count, dispatch_limit: limit}),
+    do: safety == :replay_safe and count + 1 < limit
+
+  @doc """
   Whole milliseconds an attempt waits for its upstream from `now_us` until its deadline
   `deadline_us`, both counted from the request's start: the time left rounded up, and at
   least 1.
@@ -193,16 +201,24 @@ defmodule LassoCore.Budget do
   defp dispatch_limit(:raw_transaction_broadcast, :registry), do: 3
   defp dispatch_limit(_safety, _classified_by), do: 1
 
-  # Leave time for sequential alternatives and the final evidence lookup.
+  # Leave time for sequential alternatives and the final evidence lookup. A read keeps time
+  # back while it has another send and an untried route, so two hung routes cannot spend it all.
+  # After the first send it keeps nothing back unless that leaves enough for another send.
   defp attempt_timeout_ms(%{execution_safety: :raw_transaction_broadcast}, remaining_ms, _),
     do: max(@minimum_attempt_ms, share(remaining_ms, 60))
 
   defp attempt_timeout_ms(
-         %{execution_safety: :replay_safe, dispatch_count: 1},
+         %{execution_safety: :replay_safe, dispatch_count: count, dispatch_limit: limit},
          remaining_ms,
          :fallback_available
-       ),
-       do: min(remaining_ms, max(@minimum_attempt_ms, share(remaining_ms, 60)))
+       )
+       when count < limit do
+    share_ms = min(remaining_ms, max(@minimum_attempt_ms, share(remaining_ms, 60)))
+
+    if count == 1 or remaining_ms - share_ms >= @minimum_attempt_ms,
+      do: share_ms,
+      else: remaining_ms
+  end
 
   defp attempt_timeout_ms(_budget, remaining_ms, _fallback), do: remaining_ms
 

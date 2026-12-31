@@ -336,6 +336,8 @@ defmodule Lasso.RPC.RequestContext do
   def remaining_dispatches(%{request: %{budget: %{dispatch_limit: limit, dispatch_count: count}}}),
     do: limit - count
 
+  def fallback_counts?(%{request: %{budget: budget}}), do: Budget.fallback_counts?(budget)
+
   @doc "Why the request's latest selection or attempt ended, if it has said."
   @spec terminal_reason(t()) :: LassoCore.Ending.stop_reason() | nil
   def terminal_reason(%{request: %{terminal_reason: reason}}), do: reason
