@@ -319,6 +319,7 @@ defmodule Lasso.Harness.HangingUpstreamTest do
     instance = Catalog.lookup_instance_id(tenant.profile, 31_337, fleet.name)
     opened = Settle.listen([:lasso, :circuit_breaker, :open])
     :ok = Fleet.suspend_listener(fleet)
+    :ok = Fleet.close_connections(fleet)
     for n <- 1..3, do: balance(pinned(tenant, fleet), n)
     Settle.event(opened, &(&1.instance_id == instance and &1.transport == :http))
     :ok = Fleet.resume_listener(fleet)

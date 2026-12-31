@@ -79,6 +79,7 @@ defmodule Lasso.Harness.HedgeTurnTest do
         behave(world, third, "eth_getBalance", @answer)
         # Nothing listens while the hedge would connect; the second provider is back at 1 s.
         :ok = Fleet.suspend_listener(second)
+        :ok = Fleet.close_connections(second)
         resume = Task.async(fn -> Process.sleep(1_000) && Fleet.resume_listener(second) end)
         result = read(world)
         :ok = Task.await(resume)
@@ -145,6 +146,7 @@ defmodule Lasso.Harness.HedgeTurnTest do
         behave(world, first, "eth_getLogs", :hang)
         behave(world, second, "eth_getLogs", {:slow, 1_600, {:answer, []}})
         :ok = Fleet.suspend_listener(second)
+        :ok = Fleet.close_connections(second)
         resume = Task.async(fn -> Process.sleep(1_000) && Fleet.resume_listener(second) end)
         result = read(world, logs(1_000))
         :ok = Task.await(resume)
