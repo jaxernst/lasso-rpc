@@ -494,7 +494,9 @@ defmodule LassoWeb.RPCSocket do
             strategy = strategy_for(state, profile, granted)
             route = {profile, strategy, RequestOutcome.actor_scope(scope), nil}
 
+            # As granted first: a reload between two resolutions would tell equal routes apart.
             if subscription_message?(message) and
+                 {profile, granted} != {state.profile, state.strategy} and
                  {profile, strategy} !=
                    {state.profile, strategy_for(state, state.profile, state.strategy)} do
               ByteBudget.release(reservation)
