@@ -463,6 +463,15 @@ defmodule Lasso.RPC.Transport.HTTP.FinchDispatchTest do
   end
 
   test "a killed receive-timeout checkout retains its confirmed send" do
+    assert {{:error, :timeout},
+            {:ok, %{kind: :transport_failure, certainty: :dispatched, reason: :timeout}}} =
+             request_held_past_deadline(50)
+  end
+
+  # The deadline covers connecting and sending too, so on a slow machine it can end the request
+  # before the send is confirmed. That attempt proves nothing here, and the next one gets twice
+  # the time. A confirmed send must have reached the upstream.
+  defp request_held_past_deadline(timeout_ms) do
     {:ok, listener} =
       :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
 
@@ -470,33 +479,38 @@ defmodule Lasso.RPC.Transport.HTTP.FinchDispatchTest do
     test_pid = self()
     context = attempt_context()
 
-    server =
-      spawn(fn ->
-        {:ok, socket} = :gen_tcp.accept(listener, 1_000)
-        {:ok, _request, _remainder} = receive_http_request(socket, "")
-        send(test_pid, :upstream_held_response)
-        Process.sleep(200)
-        :gen_tcp.close(socket)
-      end)
+    server = fn ->
+      with {:ok, socket} <- :gen_tcp.accept(listener),
+           {:ok, _request, _remainder} <- receive_http_request(socket, "") do
+        send(test_pid, {:upstream_held_response, port})
+        Process.sleep(:infinity)
+      end
+    end
 
-    assert {:error, :timeout} =
-             FinchClient.request(
-               %{url: "http://127.0.0.1:#{port}"},
-               "eth_blockNumber",
-               [],
-               timeout: 50,
-               finch_name: @finch_name,
-               attempt_dispatch: context
-             )
+    start_supervised!({Task, server}, id: listener)
 
-    assert_receive :upstream_held_response, 1_000
-    assert %{certainty: :dispatched} = AttemptProtocol.close(context)
+    result =
+      FinchClient.request(
+        %{url: "http://127.0.0.1:#{port}"},
+        "eth_blockNumber",
+        [],
+        timeout: timeout_ms,
+        finch_name: @finch_name,
+        attempt_dispatch: context
+      )
 
-    assert {:ok, %{kind: :transport_failure, certainty: :dispatched, reason: :timeout}} =
-             AttemptProtocol.take_terminal_candidate(context)
+    %{certainty: certainty} = AttemptProtocol.close(context)
+    terminal = AttemptProtocol.take_terminal_candidate(context)
+    if certainty == :dispatched, do: assert_receive({:upstream_held_response, ^port}, 5_000)
 
+    stop_supervised(listener)
     :gen_tcp.close(listener)
-    Process.exit(server, :kill)
+
+    cond do
+      certainty == :dispatched -> {result, terminal}
+      timeout_ms < 3_200 -> request_held_past_deadline(timeout_ms * 2)
+      true -> flunk("no send was confirmed in #{timeout_ms} ms: #{inspect({result, terminal})}")
+    end
   end
 
   defp receive_http_request(socket, acc) do

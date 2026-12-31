@@ -709,7 +709,11 @@ async function main() {
         const scheduledMs = startMs + i * o.gapMs;
         const record = { round, block, workload: s.app.id, action: s.a, candidate: s.cand, scheduledMs };
         records.push(record);
-        if (!stopped) { await sleep(scheduledMs - clock()); stopped = checkStop(); }
+        if (!stopped) {
+          // A timer can wake a few milliseconds early, and latency counts from the scheduled time.
+          while (clock() < scheduledMs) await sleep(scheduledMs - clock());
+          stopped = checkStop();
+        }
         if (stopped) { record.sent = false; continue; }
         const stages = materialize(s.app.actions[s.a], block);
         for (const r of stages.flat()) requests.set(requestKey(r.method, r.params), r);

@@ -40,22 +40,22 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
 
   require Logger
 
+  alias Lasso.Config.ConfigStore
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Support.ErrorClassification
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.JSONRPC.Quantity
   alias Lasso.Observations.{HeadObservation, HeadReference, HeadSnapshot}
-  alias Lasso.Providers.{Catalog, HeadEvidence, InstanceState}
+  alias Lasso.Providers.{Catalog, HeadEvidence, InstanceState, ObservationPolicy}
   alias Lasso.RPC.AttemptTerminal
   alias Lasso.RPC.AttemptTerminal.PredispatchFailure
-  alias Lasso.RPC.{RequestOptions, RequestPipeline, Response}
+  alias Lasso.RPC.{RequestOptions, RequestPipeline, Response, Selection}
 
   @default_poll_interval_ms 15_000
   @default_timeout_ms 3_000
   @max_consecutive_failures 3
   @degraded_threshold 2
   @unhealthy_threshold 5
-  @quota_exhaustion_poll_delay_ms :timer.hours(1)
 
   defmodule PollPlan do
     @moduledoc false
@@ -233,14 +233,17 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   @doc """
   Starts a poll unless one is in flight. When `answer_to` names a round, the
   outcome is sent to it as `{:round_answer, ref, instance_id, interval_ms, result}`.
+  `started_at_us` is the monotonic microsecond the poll began, its send time for rests.
   """
-  @spec poll(t(), {pid(), reference()} | nil) :: {:polling | :busy, t()}
-  def poll(state, answer_to \\ nil)
+  @spec poll(t(), {pid(), reference()} | nil, integer()) :: {:polling | :busy, t()}
+  def poll(state, answer_to \\ nil, started_at_us \\ System.monotonic_time(:microsecond))
 
-  def poll(%__MODULE__{poll_owner_pid: owner_pid} = state, _answer_to) when is_pid(owner_pid),
-    do: {:busy, state}
+  def poll(%__MODULE__{poll_owner_pid: owner_pid} = state, _answer_to, _started_at_us)
+      when is_pid(owner_pid),
+      do: {:busy, state}
 
-  def poll(%__MODULE__{} = state, answer_to), do: {:polling, start_poll_owner(state, answer_to)}
+  def poll(%__MODULE__{} = state, answer_to, started_at_us),
+    do: {:polling, start_poll_owner(state, answer_to, started_at_us)}
 
   @spec set_poll_interval(t(), pos_integer()) :: t()
   def set_poll_interval(%__MODULE__{} = state, interval_ms)
@@ -249,10 +252,10 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
 
   ## Private Functions
 
-  defp start_poll_owner(state, answer_to) do
+  defp start_poll_owner(state, answer_to, started_at_us) do
     state = %{state | last_poll_started_ms: System.system_time(:millisecond)}
 
-    case build_poll_plan(state, state.parent, answer_to) do
+    case build_poll_plan(state, state.parent, answer_to, started_at_us) do
       {:ok, plan} ->
         parent = state.parent
         instance_id = state.instance_id
@@ -288,8 +291,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
     kind, reason -> {:error, {kind, reason}}
   end
 
-  defp build_poll_plan(state, caller_pid, answer_to) do
-    started_at_us = System.monotonic_time(:microsecond)
+  defp build_poll_plan(state, caller_pid, answer_to, started_at_us) do
     started_at_ms = System.system_time(:millisecond)
 
     with {:ok, profile, provider_id} <-
@@ -482,14 +484,6 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
     if ErrorClassification.provider_health_failure?(category) do
       apply_health_failure(state, reason)
     else
-      if category == :rate_limit do
-        InstanceState.record_rate_limit(
-          state.instance_id,
-          :http,
-          rate_limit_ttl_ms(reason)
-        )
-      end
-
       write_health_success(state.instance_id)
       maybe_signal_recovery(state)
       %{state | consecutive_failures: 0}
@@ -522,22 +516,6 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   end
 
   defp maybe_signal_recovery(_state), do: :ok
-
-  defp rate_limit_ttl_ms(%JError{data: data} = error) do
-    retry_after_ms =
-      if is_map(data),
-        do: Map.get(data, :retry_after_ms) || Map.get(data, "retry_after_ms"),
-        else: nil
-
-    ttl_ms = valid_retry_after_ms(retry_after_ms)
-
-    if ErrorClassification.quota_exhausted?(error.message),
-      do: max(ttl_ms, @quota_exhaustion_poll_delay_ms),
-      else: ttl_ms
-  end
-
-  defp valid_retry_after_ms(value) when is_integer(value) and value > 0, do: value
-  defp valid_retry_after_ms(_value), do: 30_000
 
   defp write_health_success(instance_id) do
     :ets.insert(
@@ -581,7 +559,8 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
         failover_on_override: false,
         timeout_ms: timeout_ms,
         request_origin: :system,
-        request_id: "block-sync:#{plan.instance_id}:#{plan.started_at_us}"
+        request_id: "block-sync:#{plan.instance_id}:#{plan.started_at_us}",
+        plug_start_time: plan.started_at_us
       }
 
       case RequestPipeline.execute_owned(scope, plan.chain_id, "eth_blockNumber", [], opts) do
@@ -655,16 +634,13 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   defp resolve_route(instance_id, chain_id) do
     snapshot = Catalog.snapshot()
 
-    route =
-      instance_id
-      |> Catalog.get_instance_refs()
-      |> Enum.sort()
-      |> Enum.find_value(fn profile ->
-        case Catalog.reverse_lookup_provider_id(profile, chain_id, instance_id) do
-          provider_id when is_binary(provider_id) -> {profile, provider_id}
-          _missing -> nil
-        end
-      end)
+    entries =
+      for profile <- instance_id |> Catalog.get_instance_refs() |> Enum.sort(),
+          %{instance_id: ^instance_id, provider_id: provider_id} <-
+            Catalog.get_profile_providers(profile, chain_id),
+          do: {profile, provider_id}
+
+    route = Enum.find(entries, List.first(entries), &may_poll?(&1, chain_id))
 
     case route do
       {profile, provider_id}
@@ -679,6 +655,20 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
       _stale ->
         {:error, :route_changed}
     end
+  end
+
+  # Entries that share an upstream can differ in what they ask for, allow and route, so the
+  # poll goes out under one whose configuration lets it through.
+  defp may_poll?({profile, provider_id}, chain_id) do
+    ObservationPolicy.polls_heads?(profile, chain_id, provider_id) and
+      match?({:ok, _, _, _}, poll_provider(profile, chain_id, provider_id))
+  end
+
+  defp poll_provider(profile, chain_id, provider_id) do
+    profile
+    |> Selection.capture(chain_id, ConfigStore.profile_admission(profile))
+    |> Selection.route("eth_blockNumber")
+    |> Selection.provider(provider_id)
   end
 
   defp remaining_timeout_ms(deadline_us) do

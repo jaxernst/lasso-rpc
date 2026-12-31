@@ -1,6 +1,6 @@
 # Log verification
 
-`verify_logs` is set per chain of a profile and is `off` by default; no bundled profile sets `full`.
+This release refuses a profile that sets `verify_logs: full`, when it loads or is published, so Lasso checks no answer against block evidence. This page describes the check kept in the code. `verify_logs` is set per chain of a profile and is `off` by default.
 
 With `verify_logs: full`, Lasso checks a client `eth_getLogs` answer for one block, or a numbered range of one or two blocks, against those blocks' evidence. Wider ranges are never checked. The verdict is reported in `lasso_meta.log_check`.
 
