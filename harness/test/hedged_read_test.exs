@@ -715,13 +715,7 @@ defmodule Lasso.Harness.HedgedReadTest do
           reads = Settle.listen([:lasso, :rpc, :request, :terminal])
           client = client(world, {"eth_getBlockByNumber", ["0x2710", false]})
 
-          Settle.await("the recovery is out", fn ->
-            case asked(second, "eth_getBlockByNumber") do
-              1 -> {:ok, :out}
-              other -> other
-            end
-          end)
-
+          await_asked(second)
           Rpc.close!(client)
           assert_abandoned(reads, world)
           assert_released_once(releases, world, %{first => :held, second => :sent})
@@ -749,15 +743,32 @@ defmodule Lasso.Harness.HedgedReadTest do
           do: assert(leaves_while_held(after_ms, @broken) == 1)
     end
 
-    # The read is held from its first null at 600 ms until its client is gone and its 2 s are over,
-    # so its recovery is declined. An answer dropped for the error is released as superseded.
+    # The first provider answers null once the hedge is out, or at once without hedging. The read is
+    # held from that null until its client is gone and its 2 s are over, so its recovery is
+    # declined. An answer dropped for the error is released as superseded.
     test "a client gone when the recovery is declined is a client that left, not a failed read" do
       null = [:lasso, :rpc, :missing_block, :missing]
-      held_until_gone(null, fn _null -> true end, 1_500)
-      reasons = [:superseded | @gone]
+      held_until_gone(null, fn _null -> true end, 2_000)
 
-      for after_ms <- [nil, 300],
-          do: assert(leaves_while_held(after_ms, @answer, reasons) == 0)
+      for {after_ms, hedges} <- [{nil, 0}, {300, 1}] do
+        heads([nil, 10_001], after_ms, fn world ->
+          [first, second] = world.fleets
+          token = make_ref()
+          behave(world, first, "eth_getBlockByNumber", {:hold, token})
+          behave(world, second, "eth_getBlockByNumber", :hang)
+          releases = Settle.listen([:lasso, :upstream_admission, :released])
+          reads = Settle.listen([:lasso, :rpc, :request, :terminal])
+          client = client(world, {"eth_getBlockByNumber", ["0x2710", false]})
+          await_asked(if(after_ms, do: second, else: first))
+          :ok = Fleet.release(first, token, {:answer, nil})
+          assert_receive :held, 5_000
+          Rpc.close!(client)
+          assert_abandoned(reads, world)
+          released = if after_ms, do: %{first => :held, second => :sent}, else: %{first => :held}
+          assert_released_once(releases, world, released, [:superseded | @gone])
+          assert asked(second, "eth_getBlockByNumber") == hedges
+        end)
+      end
     end
 
     test "a null is recovered from a third provider after the hedge was refused" do
@@ -1140,6 +1151,15 @@ defmodule Lasso.Harness.HedgedReadTest do
   defp asked(fleet, method),
     do: fleet |> Fleet.drain() |> Enum.count(&(&1.request["method"] == method))
 
+  defp await_asked(fleet) do
+    Settle.await("a block read reaches the provider", fn ->
+      case asked(fleet, "eth_getBlockByNumber") do
+        1 -> {:ok, :asked}
+        other -> other
+      end
+    end)
+  end
+
   # A client on a socket of its own, with one read out. `Rpc.close!/1` makes it leave.
   defp client(world, {method, params}) do
     wire =
@@ -1178,7 +1198,7 @@ defmodule Lasso.Harness.HedgedReadTest do
 
   # The client leaves while `held_until_gone/3` holds its read. Returns how often the recovery's
   # provider was asked.
-  defp leaves_while_held(after_ms, recovery, reasons \\ @gone) do
+  defp leaves_while_held(after_ms, recovery) do
     heads([nil, {10_001, %{"hedge" => false}}], after_ms, fn world ->
       [first, second] = world.fleets
       behave(world, first, "eth_getBlockByNumber", @late_null)
@@ -1189,7 +1209,7 @@ defmodule Lasso.Harness.HedgedReadTest do
       assert_receive :held, 5_000
       Rpc.close!(client)
       assert_abandoned(reads, world)
-      assert_released_once(releases, world, %{first => :held}, reasons)
+      assert_released_once(releases, world, %{first => :held})
       asked(second, "eth_getBlockByNumber")
     end)
   end
