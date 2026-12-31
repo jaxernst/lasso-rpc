@@ -5,7 +5,8 @@ defmodule Lasso.RPC.Providers.Capabilities do
   Provider capabilities are declared as plain maps (from YAML config)
   and evaluated at runtime for method filtering, parameter validation,
   and error classification. Capability list fields must contain lists; use an
-  empty list for no declarations.
+  empty list for no declarations. `supported_methods` is an allow list, so it
+  must name at least one method; leave it out to allow every method.
 
   When `capabilities` is nil on a provider, defaults to permissive behavior:
   only `:local_only` methods are blocked, no custom error rules, no limits.
@@ -78,10 +79,8 @@ defmodule Lasso.RPC.Providers.Capabilities do
     unsupported_categories =
       Map.get(capabilities, :unsupported_categories, @default_unsupported_categories) || []
 
-    unsupported_methods = Map.get(capabilities, :unsupported_methods) || []
-
     cond do
-      method in unsupported_methods ->
+      refuses_method_name?(capabilities, method) ->
         {:error, :method_unsupported}
 
       category in unsupported_categories ->
@@ -89,6 +88,29 @@ defmodule Lasso.RPC.Providers.Capabilities do
 
       true ->
         :ok
+    end
+  end
+
+  @doc """
+  Whether a declaration's method lists refuse `method`: it matches `unsupported_methods`, or
+  `supported_methods` is set and it matches none of them. A name ending in `*` matches every
+  method that starts with the text before it.
+  """
+  @spec refuses_method_name?(map(), String.t()) :: boolean()
+  def refuses_method_name?(capabilities, method) when is_map(capabilities) do
+    matches_any?(Map.get(capabilities, :unsupported_methods) || [], method) or
+      case Map.get(capabilities, :supported_methods) do
+        allowed when is_list(allowed) -> not matches_any?(allowed, method)
+        _unset -> false
+      end
+  end
+
+  defp matches_any?(patterns, method), do: Enum.any?(patterns, &method_matches?(&1, method))
+
+  defp method_matches?(pattern, method) do
+    case :binary.split(pattern, "*") do
+      [prefix, ""] -> String.starts_with?(method, prefix)
+      _exact -> pattern == method
     end
   end
 
@@ -139,6 +161,18 @@ defmodule Lasso.RPC.Providers.Capabilities do
       "unsupported_methods",
       Map.get(capabilities, :unsupported_methods, [])
     )
+
+    case Map.get(capabilities, :supported_methods) do
+      nil ->
+        :ok
+
+      [] ->
+        raise "Provider #{inspect(provider_id)}: supported_methods must name at least one " <>
+                "method. Leave it out to allow every method."
+
+      methods ->
+        validate_method_list!(provider_id, "supported_methods", methods)
+    end
 
     validate_unsupported_categories!(provider_id, capabilities)
     validate_error_rules!(provider_id, capabilities)
@@ -380,6 +414,11 @@ defmodule Lasso.RPC.Providers.Capabilities do
   defp validate_method_list!(provider_id, field, methods) do
     unless is_list(methods) and Enum.all?(methods, &is_binary/1) do
       raise "Provider #{inspect(provider_id)}: #{field} must be a list of strings."
+    end
+
+    if pattern = Enum.find(methods, &(not (&1 =~ ~r/\A[^*]+\*?\z/))) do
+      raise "Provider #{inspect(provider_id)}: #{field} entry #{inspect(pattern)} " <>
+              "must be a method name, optionally ending in one *."
     end
   end
 end

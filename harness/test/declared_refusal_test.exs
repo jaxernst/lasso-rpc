@@ -7,6 +7,7 @@ defmodule Lasso.Test.Harness.DeclaredRefusalTest do
   alias Lasso.RPC.Providers.CapabilityObservation
   alias Lasso.RPC.{RequestOptions, RequestPipeline}
   alias Lasso.RPC.Response.{Capacity, Success}
+  alias Lasso.RPC.Transport.WebSocket.Client
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
 
   @moduletag :harness
@@ -161,6 +162,134 @@ defmodule Lasso.Test.Harness.DeclaredRefusalTest do
         assert error["message"] == "Method not supported by proxy"
       end
     end)
+  end
+
+  test "a provider with an allow list gets only the methods it names" do
+    listed = %{"capabilities" => %{"supported_methods" => ["eth_getLogs", "eth_getBlock*"]}}
+
+    world(~w(listed rest), %{"listed" => listed}, fn tenant, fleets ->
+      for fleet <- fleets.ordered, do: Fleet.script(fleet, "eth_getLogs", [], {:answer, []})
+
+      assert {%{"result" => []}, ["listed"]} = call(tenant, fleets, "eth_getLogs", logs(5))
+
+      assert {%{"result" => %{}}, ["listed"]} =
+               call(tenant, fleets, "eth_getBlockByNumber", ["0x1", false])
+
+      assert {%{"result" => "0x10"}, ["rest"]} =
+               call(tenant, fleets, "eth_getBalance", balance())
+    end)
+  end
+
+  test "a method no allow list names is refused without a send, alone and in a batch" do
+    reads = %{
+      "capabilities" => %{
+        "supported_methods" => ["eth_get*"],
+        "unsupported_methods" => ["eth_getProof*"]
+      }
+    }
+
+    world(~w(a b), %{"a" => reads, "b" => reads}, fn tenant, fleets ->
+      for {method, params} <- [
+            {"eth_gasPrice", []},
+            {"eth_getProof", [@address, [], "latest"]},
+            {"foo_bar", []}
+          ] do
+        assert {%{"error" => %{"code" => -32_601}}, []} = call(tenant, fleets, method, params)
+      end
+
+      batch =
+        for {{method, params}, id} <-
+              Enum.with_index([
+                {"eth_getBalance", balance()},
+                {"eth_gasPrice", []},
+                {"eth_chainId", []}
+              ]),
+            do: %{jsonrpc: "2.0", id: id, method: method, params: params}
+
+      wire = wire!(tenant)
+
+      try do
+        for send_batch <- [&http_batch(tenant, &1), &ws_batch(wire, &1)] do
+          {replies, sends} =
+            Settle.closed(
+              fn -> send_batch.(batch) end,
+              fleets.ordered,
+              %{method: "eth_gasPrice", params: []}
+            )
+
+          assert [
+                   %{"id" => 0, "result" => "0x10"},
+                   %{"id" => 1, "error" => %{"code" => -32_601}},
+                   %{"id" => 2, "result" => "0x7A69"}
+                 ] = replies
+
+          assert sends == []
+        end
+      after
+        Rpc.close!(wire)
+      end
+    end)
+  end
+
+  test "an allow list without eth_subscribe keeps client subscriptions off its provider" do
+    world(~w(listed rest), %{}, fn tenant, %{"listed" => listed, "rest" => rest} = fleets ->
+      Tenant.replace!(tenant, fleets.ordered,
+        providers: %{
+          "listed" => %{
+            "ws_url" => listed.ws_url,
+            "capabilities" => %{"supported_methods" => ["eth_gasPrice"]}
+          },
+          "rest" => %{"ws_url" => rest.ws_url}
+        }
+      )
+
+      Enum.each(fleets.ordered, &Rpc.await_upstream_websocket(tenant, &1))
+      wire = wire!(tenant)
+
+      try do
+        Rpc.send!(wire, "eth_subscribe", ["logs", %{}], "sub")
+        assert %{"id" => "sub", "result" => _} = ws_reply(wire)
+
+        assert ["rest"] =
+                 for(
+                   fleet <- fleets.ordered,
+                   %{request: %{"method" => "eth_subscribe"}} <- Fleet.drain(fleet),
+                   do: fleet.name
+                 )
+      after
+        Rpc.close!(wire)
+      end
+    end)
+  end
+
+  defp wire!(tenant) do
+    tenant.rpc_url
+    |> String.replace("http://", "ws://")
+    |> String.replace("/rpc/", "/ws/rpc/")
+    |> Rpc.wire!()
+  end
+
+  defp http_batch(tenant, batch) do
+    {:ok, %{status: 200, body: body}} =
+      Finch.build(
+        :post,
+        tenant.rpc_url,
+        [{"content-type", "application/json"}],
+        Jason.encode!(batch)
+      )
+      |> Finch.request(Lasso.Finch)
+
+    Jason.decode!(body)
+  end
+
+  defp ws_batch(wire, batch) do
+    Client.cast(wire.pid, {:send, batch})
+    ws_reply(wire)
+  end
+
+  defp ws_reply(%{reference: ref}) do
+    assert_receive {:rpc_frame, ^ref, {:text, bytes}}, 5_000
+    Jason.decode!(bytes)
   end
 
   test "a capable provider behind an open breaker keeps a declared range cap from refusing" do

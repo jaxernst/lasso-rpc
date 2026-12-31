@@ -85,6 +85,33 @@ defmodule Lasso.Config.FileSchemaTest do
     end
   end
 
+  test "a method allow list loads from a file, and a bad one names the provider",
+       ctx do
+    list = &body("url: https://rpc.example.com\n        capabilities: {supported_methods: #{&1}}")
+
+    write_profile(ctx, list.(~s([eth_getLogs, "eth_getBlock*"])))
+    assert {:ok, profile} = FileBackend.load(ctx.backend, "public")
+    assert [provider] = profile.chains["local"].providers
+    assert provider.capabilities.supported_methods == ["eth_getLogs", "eth_getBlock*"]
+
+    for value <- ["eth_call", "[1]", "null"] do
+      write_profile(ctx, list.(value))
+
+      assert {:error, {:invalid_profile_config, path, _reason}} =
+               FileBackend.load(ctx.backend, "public")
+
+      assert path =~ "primary.capabilities.supported_methods"
+    end
+
+    for value <- ["[]", ~s(["*"]), ~s(["eth_*Block"])] do
+      write_profile(ctx, list.(value))
+
+      assert_raise RuntimeError, ~r/"primary": supported_methods/, fn ->
+        FileBackend.load(ctx.backend, "public")
+      end
+    end
+  end
+
   test "explicit history wins over legacy fields and validation names the provider", ctx do
     legacy =
       "url: https://rpc.example.com\n        archival: false\n        capabilities:\n          limits:\n            max_block_age: 64\n            block_age_methods: [eth_getBalance]\n            history_from: "

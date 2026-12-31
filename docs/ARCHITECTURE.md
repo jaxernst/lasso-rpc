@@ -1812,7 +1812,7 @@ providers:
 When `capabilities` is omitted, defaults to permissive behavior (only `:local_only` methods blocked).
 
 The capabilities engine handles:
-- **Method filtering**: `unsupported_categories` and `unsupported_methods`
+- **Method filtering**: `unsupported_categories`, `unsupported_methods` and the allow list `supported_methods`. In the two method lists, a name ending in `*` matches by prefix
 - **Parameter validation** uses `max_block_range` for `eth_getLogs`.
 - **Declared history** uses `limits.history_from` to exclude requests known to
   predate the resource's depth. Selection captures the block selector and one

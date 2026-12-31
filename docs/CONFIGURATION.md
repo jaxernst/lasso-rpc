@@ -491,12 +491,34 @@ capabilities:
 | Field | Type | Description |
 |-------|------|-------------|
 | `unsupported_categories` | list | Method categories this provider doesn't support (e.g., `debug`, `trace`) |
-| `unsupported_methods` | list | Specific methods this provider doesn't support |
+| `unsupported_methods` | list | Specific methods this provider doesn't support. A name ending in `*`, such as `debug_*`, covers every method that starts with the text before it |
+| `supported_methods` | list | The only methods this provider gets, with the same `*` ending. `unsupported_methods` and `unsupported_categories` still apply on top. Left out, every other method is allowed |
 | `limits.max_block_range` | integer | Max block range for `eth_getLogs` |
 | `limits.history_from` | depth or map | Earliest available history for each declared resource |
 | `error_rules` | list | Provider-specific error classification overrides (first match wins) |
 
 When `capabilities` is omitted, defaults to permissive (only `local_only` methods blocked, no limits).
+
+A provider that should get only some methods, such as logs and blocks, can name them:
+
+```yaml
+capabilities:
+  supported_methods: [eth_getLogs, "eth_getBlock*", eth_blockNumber]
+```
+
+- **The whole endpoint.** Give every provider on a chain the same list. Any other
+  method is refused with `-32601` and no upstream call.
+- **Batches.** Each entry is checked on its own, over HTTP and WebSocket. A
+  refused entry gets its own error and the rest are served.
+- **Subscriptions.** `eth_subscribe` must be in the list for a provider to carry
+  client subscriptions.
+- **Lasso's own reads.** Head polls, the reads behind `verify_logs` and transaction
+  lookups after a failed send follow the list too. A provider whose list leaves out
+  `eth_blockNumber` is not polled for its head. Chain identity probes ignore the list.
+- **`eth_chainId`.** Lasso answers it from its configuration unless the request is
+  pinned to a provider, so a list doesn't refuse it.
+- **Patterns.** A `*` may only end a name. A `*` elsewhere, a bare `*` or an empty
+  name fails the load, and so does an empty `supported_methods`.
 
 Unsupported methods and categories and declared limits keep a provider out of
 every request they rule out. When they rule out every candidate, Lasso refuses
