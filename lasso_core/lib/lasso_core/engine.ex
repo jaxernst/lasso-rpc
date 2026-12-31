@@ -65,7 +65,7 @@ defmodule LassoCore.Engine do
   it up as that try with `{:take, id}` instead of sending again; the runner then reports the full
   result under the same ID. A walk whose own attempt failed waits for a hedge that is still out.
   Missing-block recovery sends as it would alone, unless the runner reports `:already_sent`: the
-  hedge is out on one of the recovery's routes, and is then the recovery attempt.
+  hedge is out on the route the recovery would send to, and is then the recovery attempt.
   A `{:cancel, id, reason}` for a kept result releases it.
 
   A `settle: {:log_quorum, settings}` policy settles a numeric `eth_getLogs` range of at least
@@ -344,7 +344,7 @@ defmodule LassoCore.Engine do
     advance(state, now_us)
   end
 
-  # The hedge is already out on a route that has the block, so the null waits for it.
+  # The hedge is already out on the route the recovery would send to, so the null waits for it.
   defp record(
          %{sends: sends, deadline_us: deadline} = state,
          _id,

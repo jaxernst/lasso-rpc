@@ -57,6 +57,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
                 shadow_proposals: [],
                 deferred_routes: MapSet.new(),
                 excluded_provider_ids: MapSet.new(),
+                routes: :any,
                 returned: 0,
                 excluded_fallback: nil,
                 diversity_seen: nil,
@@ -381,18 +382,12 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
     end
   end
 
-  @doc "Keeps only these instance and transport pairs, also once the catalog changes."
+  @doc "Keeps only these instance and transport pairs. `routes` lets a rebuilt cursor do the same."
   @spec only(t(), [{String.t(), :http | :ws}]) :: t()
   def only(%__MODULE__{} = cursor, routes) do
-    others =
-      for %{id: id, instance_id: instance} <- cursor.plan.providers,
-          not List.keymember?(routes, instance, 0),
-          into: cursor.excluded_provider_ids,
-          do: id
-
     cursor
     |> reject(fn {_id, instance, transport} -> {instance, transport} not in routes end)
-    |> Map.put(:excluded_provider_ids, others)
+    |> Map.put(:routes, routes)
   end
 
   defp reject(cursor, out?) do

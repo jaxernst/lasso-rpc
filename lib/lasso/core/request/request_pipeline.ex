@@ -86,6 +86,10 @@ defmodule Lasso.RPC.RequestPipeline do
   # Configuration
   @max_channel_candidates 10
 
+  # Looking for a second attempt may open a connection, and no answer from the first is read
+  # until it returns. An open channel is found at once.
+  @peek_us 25_000
+
   # Reasons a channel was skipped before dispatch; requests ending on one report admission_unavailable.
   @admission_causes [
     :chain_identity_rejected,
@@ -748,7 +752,7 @@ defmodule Lasso.RPC.RequestPipeline do
         }
     }
 
-    cursor = cap_recovery_cursor(walk.rest, RequestContext.deadline_us(ctx))
+    cursor = cap_cursor(walk.rest, RequestContext.deadline_us(ctx))
     ctx = RequestContext.add_upstream_latency(ctx, fact_latency_ms(fact))
 
     case alternate(cursor, ctx, walk.guard, MapSet.new(routes)) do
@@ -895,6 +899,8 @@ defmodule Lasso.RPC.RequestPipeline do
 
   @doc "The next candidate a second attempt may go to now, left where it is in the walk's source."
   def peek_candidate(%{rest: rest, channel: channel, ctx: ctx}) do
+    rest = cap_cursor(rest, System.monotonic_time(:microsecond) + @peek_us)
+
     untried =
       for next <- upcoming(rest, 8),
           next.instance_id != channel.instance_id,
@@ -1286,7 +1292,7 @@ defmodule Lasso.RPC.RequestPipeline do
         case validate_capture(ctx) do
           :ok ->
             {source, ctx} = selection_source(ctx)
-            pop_refreshed(source, ctx, guard, held, previous.excluded_provider_ids)
+            pop_refreshed(source, ctx, guard, held, previous)
 
           {:capture_refused, {:scope, _} = refusal, ctx} ->
             {nil, {:capture_refused, refusal}, ctx, []}
@@ -1302,10 +1308,11 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  defp pop_refreshed(%CandidateCursor{} = cursor, ctx, guard, held, excluded) do
+  defp pop_refreshed(%CandidateCursor{} = cursor, ctx, guard, held, previous) do
     cursor =
-      excluded
+      previous.excluded_provider_ids
       |> Enum.reduce(cursor, &CandidateCursor.exclude_provider(&2, &1))
+      |> only(previous.routes)
       |> CandidateCursor.exclude_dispatched_routes(RequestContext.dispatched_provider_routes(ctx))
 
     {cursor, held} = CandidateCursor.retain_passed_over(cursor, held)
@@ -1313,13 +1320,14 @@ defmodule Lasso.RPC.RequestPipeline do
     pop_cursor(cursor, ctx, guard, held, :exhaust)
   end
 
-  defp pop_refreshed(source, ctx, guard, _held, excluded) when is_list(source) do
+  defp pop_refreshed(source, ctx, guard, _held, previous) when is_list(source) do
     dispatched = RequestContext.dispatched_provider_routes(ctx)
 
     source =
       source
+      |> only(previous.routes)
       |> Enum.reject(fn channel ->
-        MapSet.member?(excluded, channel.provider_id) or
+        MapSet.member?(previous.excluded_provider_ids, channel.provider_id) or
           MapSet.member?(
             dispatched,
             {BoundedIdentifier.encode(channel.provider_id), channel.transport}
@@ -1330,7 +1338,7 @@ defmodule Lasso.RPC.RequestPipeline do
     next_candidate(source, ctx, guard, [])
   end
 
-  defp pop_refreshed({:unavailable, _} = source, ctx, _guard, _held, _excluded),
+  defp pop_refreshed({:unavailable, _} = source, ctx, _guard, _held, _previous),
     do: {nil, source, ctx, []}
 
   # Each selection phase records the facts and head reference it used, so every
@@ -1961,14 +1969,14 @@ defmodule Lasso.RPC.RequestPipeline do
   defp fact_certainty(%AttemptTerminal.InvalidResponse{}), do: :dispatched
   defp fact_certainty(%{dispatch_certainty: certainty}), do: certainty
 
-  defp cap_recovery_cursor(%CandidateCursor{deadline_us: cap} = cursor, deadline_us)
+  defp cap_cursor(%CandidateCursor{deadline_us: cap} = cursor, deadline_us)
        when is_integer(cap),
        do: %{cursor | deadline_us: min(cap, deadline_us)}
 
-  defp cap_recovery_cursor(%CandidateCursor{} = cursor, deadline_us),
+  defp cap_cursor(%CandidateCursor{} = cursor, deadline_us),
     do: %{cursor | deadline_us: deadline_us}
 
-  defp cap_recovery_cursor(cursor, _deadline_us), do: cursor
+  defp cap_cursor(cursor, _deadline_us), do: cursor
 
   defp steer_window(source, _ctx, 0, channels), do: {Enum.reverse(channels), source}
 

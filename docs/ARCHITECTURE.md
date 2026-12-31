@@ -534,8 +534,9 @@ dispatch, cancel, take, timer and finish, and its events are start, result, time
   of the result of one that has ended.
 - `{:take, id}` makes an ended second attempt the walk's next try. The runner takes its
   candidate off the cursor and reports the full result under the same ID instead of sending.
-- A recovery dispatch is refused with `:already_sent` when the second attempt is out on one of its
-  routes. The Engine then waits for that attempt, as the recovery, until the recovery's deadline.
+- A recovery dispatch is refused with `:already_sent` when the second attempt is out on the route it
+  would send to. The Engine then waits for that attempt, as the recovery, until the recovery's
+  deadline.
 - `{:timer, at_us}` asks for a `:timeout` at that time. The Engine emits it only for a request
   that may hedge.
 - `{:finish, %{v: 1, reply: reply, sends: sends, ending: ending}}` names the answer (an

@@ -48,7 +48,8 @@ defmodule Lasso.Test.Harness.Hedged do
   Opens a world that `close!/1` closes. `after:` sets the chain's `hedge_after_ms`, `providers:`
   lists each upstream's own fields, and `prepare:` scripts the upstreams before the profile
   starts to observe them. Every upstream has reported its head once when this returns, except one
-  with `"background_observations" => false`, whose head stays unknown.
+  with `"background_observations" => false`, whose head stays unknown. The world's `settings` are
+  what `Tenant.replace!/3` needs to keep them.
   """
   def open!(count, opts \\ []) do
     unique = Unique.integer()
@@ -70,8 +71,10 @@ defmodule Lasso.Test.Harness.Hedged do
     chain = Map.merge(chain(opts[:after]), Keyword.get(opts, :chain, %{}))
 
     try do
-      tenant = Tenant.open!(fleets, chain: chain, providers: providers)
-      world = %{tenant: tenant, fleets: fleets, clock: :atomics.new(1, signed: true)}
+      settings = [chain: chain, providers: providers]
+      tenant = Tenant.open!(fleets, settings)
+      clock = :atomics.new(1, signed: true)
+      world = %{tenant: tenant, settings: settings, fleets: fleets, clock: clock}
 
       for fleet <- fleets, providers[fleet.name]["background_observations"] do
         id = instance(world, fleet)

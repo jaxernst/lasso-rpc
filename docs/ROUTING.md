@@ -552,7 +552,7 @@ If no candidate fits when the wait ends, the read carries on without a hedge and
 - A hedge that timed out, found the block missing or was refused for its rate leaves that turn in place only when no other provider is ready to be sent to. The read can then ask the same provider again.
 - Any other failed hedge was its provider's turn, and the walk moves past it. If its error is the last result the read has, that is what the client gets.
 - A null block is never returned from a hedge while another provider is known to have reached that block. If one of those providers is ready, the read asks only them next. If none is, the hedge's provider keeps its ordinary turn.
-- When the first provider answers null while the hedge is out at a provider known to have the block, the read waits for the hedge, which takes the place of the [extra attempt](#missing-block-failover) such a null gets.
+- When the first provider answers null for a block another provider is known to have, the read makes the [extra attempt](#missing-block-failover) such a null gets beside a hedge that is still out. If the hedge is already out at the provider that attempt would go to, the read waits for it instead.
 
 **The cancelled attempt** counts as neither a failure nor a success for its provider. Its circuit, latency evidence and rate-limit state do not move, and its connection and capacity are released.
 
@@ -561,7 +561,7 @@ If no candidate fits when the wait ends, the read carries on without a hedge and
 - Because a cancelled attempt is neutral, a hanging provider is not pushed down by the reads hedged away from it. While it hangs and stays first, each read waits `hedge_after_ms` and costs one extra request.
 - With hedging on, a read can fail when the first provider hangs, the extra request fails (it times out, finds the block missing or is rate limited), and the last provider looks ready but is broken, though a second try at the hedged one might have worked. The client gets an error, never an empty answer in its place.
 - A hedge that is rate limited rests its provider as any request would. A read that follows can fail when the first provider hangs and every other one is broken, though without hedging the rested provider might not have been asked until it could answer.
-- A read is not hedged over a WebSocket that is not yet connected.
+- A read is not hedged over a WebSocket that is not yet connected, nor when finding the hedge's connection takes more than about 25 ms.
 - A read of `latest`, a log search or a block-receipts read is not hedged to a provider with no known head, nor a log search to one with no known span.
 
 ## Configuration Reference

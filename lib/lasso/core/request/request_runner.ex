@@ -154,31 +154,32 @@ defmodule Lasso.RPC.RequestRunner do
   defp owners(%{running: running}),
     do: Map.new(running, fn {id, %{owner: owner}} -> {id, owner} end)
 
+  defp out?(%{running: running}, %{instance_id: instance, transport: transport}) do
+    Enum.any?(running, fn {_id, %{walk: %{channel: channel}}} ->
+      channel.instance_id == instance and channel.transport == transport
+    end)
+  end
+
   defp execute({:dispatch, id, _, {:next, {:recover, routes}} = binding, :request, cap}, state) do
     %{walk: %{ctx: %{request: request} = ctx}} = state
     budget = Budget.cap_deadline(request.budget, cap - ctx.started_at_us)
 
-    # An attempt already out on one of the routes is the alternate, so nothing else is sent.
-    out? =
-      Enum.any?(state.running, fn {_id, %{walk: %{channel: channel}}} ->
-        List.keymember?(routes, channel.instance_id, 0)
-      end)
-
-    {decision, reason} =
-      if out?,
-        do: {:alternate_failed, :already_sent},
-        else: {:alternate_unavailable, :no_candidate}
-
     %{walk: walk} =
       state = %{
         request(state, %{request | budget: budget})
-        | recovery: {id, decision},
+        | recovery: {id, :alternate_unavailable},
           recovery_evidence: ctx.log_evidence
       }
 
-    case Shell.recover_missing(routes, if(out?, do: %{walk | rest: []}, else: walk)) do
-      {:ok, walk} ->
-        candidate(skipped(%{state | walk: walk}), id, binding)
+    case Shell.recover_missing(routes, walk) do
+      {:ok, %{source: {alternate, []}} = recovering} ->
+        # An attempt already out to the alternate is the recovery, so nothing else is sent.
+        if out?(state, alternate) do
+          state = recovered(%{state | walk: %{walk | ctx: recovering.ctx}}, :alternate_failed)
+          refuse(state, id, binding, :already_sent)
+        else
+          candidate(skipped(%{state | walk: recovering}), id, binding)
+        end
 
       {:refused, refusal, walk} ->
         :ok = LogEvidence.close(state.evidence)
@@ -186,7 +187,7 @@ defmodule Lasso.RPC.RequestRunner do
         Shell.finish({:capture_refused, refusal}, walk)
 
       {:unavailable, %{ctx: ctx}} ->
-        refuse(%{state | walk: %{walk | ctx: ctx}}, id, binding, reason)
+        refuse(%{state | walk: %{walk | ctx: ctx}}, id, binding, :no_candidate)
     end
   end
 

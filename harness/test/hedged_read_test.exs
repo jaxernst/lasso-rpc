@@ -253,6 +253,32 @@ defmodule Lasso.Harness.HedgedReadTest do
       end)
     end
 
+    # The second's connection is not open in this profile, and opening it gets no reply.
+    test "is given up when its connection can't be opened at once" do
+      closed = %{"background_observations" => false}
+
+      {today, hedged} =
+        both(2, [providers: [%{}, closed]], fn world ->
+          [first, second] = world.fleets
+          behave(world, first, @balance, {:slow, 600, @answer})
+          behave(world, second, @balance, {:answer, "0x2"})
+          registry = Lasso.RPC.TransportRegistry.via_name(world.tenant.profile, 31_337)
+          pid = GenServer.whereis(registry)
+          :ok = :sys.suspend(pid)
+
+          try do
+            read(world)
+          after
+            :sys.resume(pid)
+          end
+        end)
+
+      for read <- [today, hedged] do
+        assert %{reply: {:ok, "0x20"}, calls: [1, 0]} = read
+        assert read.ms in 600..1_150, inspect(read)
+      end
+    end
+
     test "is never a provider that is resting" do
       skips_second(fn world, second ->
         assert %{"error" => _} = pinned(world, second, @balance, params(), @busy).body
@@ -597,6 +623,52 @@ defmodule Lasso.Harness.HedgedReadTest do
       assert {hedged.reply, hedged.calls} == {{:ok, block}, [1, 1]}
     end
 
+    # The second takes no hedge and is next in the walk, so the null asks it and not the third.
+    test "the first provider's null still asks the next provider known to have the block" do
+      block = fresh("eth_getBlockByNumber", "0x2710")
+      actions = [{:slow, 600, {:answer, nil}}, {:answer, block}, :hang]
+      heights = [nil, {10_001, %{"hedge" => false}}, 10_001]
+      today = heads(heights, nil, &block(&1, actions))
+      hedged = heads(heights, &block(&1, actions))
+      assert {today.reply, today.calls} == {{:ok, block}, [1, 1, 0]}
+      assert {hedged.reply, hedged.calls} == {{:ok, block}, [1, 1, 1]}
+    end
+
+    # Only the first and fourth are known to have the block. A block-receipts read has 10 s, so the
+    # new provider is in place well before the first try is cut and the last send goes.
+    test "a provider added after a null from the hedge does not take the last send" do
+      method = "eth_getBlockReceipts"
+      receipts = [%{"transactionHash" => @hash, "blockNumber" => "0x2710"}]
+
+      heads([10_001, 10_001, nil, 10_001], fn world ->
+        [first, second, third, fourth] = world.fleets
+        added = Fleet.start!(self(), "#{first.name}-added")
+
+        for {fleet, action} <- [
+              {first, :hang},
+              {second, {:answer, nil}},
+              {third, {:answer, nil}},
+              {added, {:answer, nil}},
+              {fourth, {:answer, receipts}}
+            ],
+            do: behave(world, fleet, method, action)
+
+        try do
+          reading = Task.async(fn -> read(world, {method, ["0x2710"]}) end)
+          pid = second.pid
+          assert_receive {:fleet, ^pid, %{request: %{"method" => ^method}}}, 5_000
+          Tenant.replace!(world.tenant, [first, added, second, third, fourth], world.settings)
+          assert asked(fourth, method) == 0
+
+          read = Task.await(reading, 20_000)
+          assert {read.reply, read.calls} == {{:ok, receipts}, [1, 1, 0, 1]}
+          assert asked(added, method) == 0
+        after
+          Fleet.stop(added)
+        end
+      end)
+    end
+
     # The fourth is known to have the block and is resting. The third is ready and has no known
     # head, so its null says nothing.
     test "a null block leaves the hedge's provider its turn while the one that has the block rests" do
@@ -887,12 +959,22 @@ defmodule Lasso.Harness.HedgedReadTest do
     read(world, {"eth_getBlockByNumber", ["0x2710", false]})
   end
 
-  # Each provider reports its height before the read; `nil` never reports one.
+  defp asked(fleet, method),
+    do: fleet |> Fleet.drain() |> Enum.count(&(&1.request["method"] == method))
+
+  # Each provider reports its height before the read; `nil` never reports one. A height may come
+  # with more of its provider's fields.
   defp heads(heights, after_ms \\ 300, fun) do
+    {heights, fields} =
+      Enum.unzip(for entry <- heights, do: if(is_tuple(entry), do: entry, else: {entry, %{}}))
+
     opts = [
       after: after_ms,
       chain: @latest,
-      providers: Enum.map(heights, &Map.put(@wide, "background_observations", &1 != nil)),
+      providers:
+        for {height, fields} <- Enum.zip(heights, fields) do
+          Map.merge(%{"background_observations" => height != nil}, Map.merge(@wide, fields))
+        end,
       prepare: fn fleets ->
         for {fleet, height} <- Enum.zip(fleets, heights), height do
           head = "0x" <> Integer.to_string(height, 16)
