@@ -58,8 +58,9 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   @max_consecutive_failures 3
   @degraded_threshold 2
   @unhealthy_threshold 5
-  # Lasso's own limits, which refuse an attempt before anything is sent.
+  # Refusals by the origin resolver and Lasso's own limits, before anything is sent.
   @local_refusals [
+    :dial_refused,
     :upstream_capacity,
     :node_capacity,
     :admission_unavailable,
@@ -605,12 +606,6 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
             normalize_poll_outcome(decode_poll_response(response))
             | dispatched: dispatched_to_plan?(ctx, plan)
           }
-
-        # A poll whose dial the resolver refused sent nothing and says nothing about the upstream.
-        {:error, reason,
-         %{terminal_attempt_fact: %{__struct__: PredispatchFailure, reason: :dial_refused}}} ->
-          consume_poll_error(reason)
-          {:error, :local_refusal}
 
         {:error, reason, ctx} ->
           if refused_before_send?(reason, ctx) do

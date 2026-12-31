@@ -1751,7 +1751,8 @@ candidate and no circuit records a failure. A send that finds an idle pooled
 connection uses it, so a refusal takes effect for a hostname as its connections
 are replaced, and for a literal origin on its next send. Identity probes and
 head polls count a refusal as local, so it leaves provider health and readiness
-unchanged; a failed connect or TLS handshake still counts against the upstream.
+unchanged; a failed connect or TLS handshake, or a head poll whose deadline has
+also passed, still counts against the upstream.
 When the resolver refuses a WebSocket connection, no circuit records a failure
 either, and the connection retries on its reconnect schedule.
 
