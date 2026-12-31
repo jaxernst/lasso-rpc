@@ -11,9 +11,7 @@ defmodule Lasso.Config.BatchLimitConfigTest do
     end)
   end
 
-  test "the batch limit is 100 unless a positive whole number sets it" do
-    System.delete_env(@name)
-    assert limit() == 100
+  test "the batch limit takes a positive whole number and nothing else" do
     System.put_env(@name, "250")
     assert limit() == 250
 

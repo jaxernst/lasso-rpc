@@ -278,7 +278,7 @@ curl -X POST http://localhost:4000/rpc/ethereum \
 
 Response preserves request order as a JSON array.
 
-Each item is validated and routed independently with its own execution deadline, which starts when the item starts running. At most four items run inside their deadlines at once. An item past its deadline frees its slot and still returns an answer that arrived in time. No item runs past 8 seconds after the batch arrived, or past its method's own timeout from then if that is longer. An item still waiting at that point is not sent and gets a retryable `-32005` error with `data.reason` `deadline_expired`; the finished answers are returned with it. A batch does not imply one provider or an atomic state snapshot. Valid notifications produce no response item; an all-notification batch returns HTTP 204.
+Each item is validated and routed independently with its own execution deadline, which starts when the item starts running. At most four items run inside their deadlines at once. An item past its deadline frees its slot and still returns an answer that arrived in time. No deadline is later than 8 seconds after the batch arrived, or than its method's own timeout from then if that is longer. An item still waiting at that point is not sent and gets a retryable `-32005` error with `data.reason` `deadline_expired`; the finished answers are returned with it. A batch does not imply one provider or an atomic state snapshot. Valid notifications produce no response item; an all-notification batch returns HTTP 204.
 
 ### WebSocket batches
 

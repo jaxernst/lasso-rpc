@@ -383,9 +383,10 @@ defmodule LassoWeb.RPCController do
     end
   end
 
-  # The pipeline counts its timeout from the batch's arrival.
+  # The pipeline counts its timeout from the batch's arrival. Rounded up, since the scope's
+  # deadline is the exact one.
   defp execute_batch_item(item, scope) do
-    timeout_ms = div(ExecutionScope.deadline_us(scope) - item.arrived_us, 1_000)
+    timeout_ms = div(ExecutionScope.deadline_us(scope) - item.arrived_us + 999, 1_000)
 
     RequestPipeline.execute_owned(
       scope,

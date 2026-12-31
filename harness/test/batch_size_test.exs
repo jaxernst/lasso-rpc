@@ -5,6 +5,7 @@ defmodule Lasso.Harness.BatchSizeTest do
   alias Lasso.Test.Harness.{Fleet, Rpc, Tenant}
 
   @moduletag :harness
+  @moduletag feature: ["core-batch-1"]
   @method "eth_getBalance"
 
   # Each batch of 100 takes longer than the method's 2 s deadline.
@@ -33,22 +34,19 @@ defmodule Lasso.Harness.BatchSizeTest do
 
   test "a batch over the limit is refused whole, with the limit in the error" do
     with_fleet(fn _fleet, tenant ->
-      assert %{status: 400, body: http} = post(tenant, batch(101))
+      assert_refused(tenant, 100)
 
-      wire = wire(tenant)
-      ref = wire.reference
-      Client.cast(wire.pid, {:send, batch(101)})
-      assert_receive {:rpc_frame, ^ref, {:text, ws}}, 1_000
-      Rpc.close!(wire)
+      previous = Application.fetch_env(:lasso, :max_batch_requests)
+      Application.put_env(:lasso, :max_batch_requests, 7)
 
-      for body <- [http, ws] do
-        assert %{"id" => nil, "error" => error} = Jason.decode!(body)
-        assert %{"code" => -32_600, "data" => %{"max_batch_size" => 100}} = error
+      on_exit(fn ->
+        case previous do
+          {:ok, value} -> Application.put_env(:lasso, :max_batch_requests, value)
+          :error -> Application.delete_env(:lasso, :max_batch_requests)
+        end
+      end)
 
-        assert error["message"] ==
-                 "This batch has 101 calls; the limit is 100. Send at most 100 calls per batch " <>
-                   "(ethers: batchMaxCount, viem: batchSize)."
-      end
+      assert_refused(tenant, 7)
     end)
   end
 
@@ -109,6 +107,25 @@ defmodule Lasso.Harness.BatchSizeTest do
     wire = wire(tenant)
     Client.cast(wire.pid, {:send, batch(100)})
     fn -> Rpc.close!(wire) end
+  end
+
+  defp assert_refused(tenant, limit) do
+    assert %{status: 400, body: http} = post(tenant, batch(limit + 1))
+
+    wire = wire(tenant)
+    ref = wire.reference
+    Client.cast(wire.pid, {:send, batch(limit + 1)})
+    assert_receive {:rpc_frame, ^ref, {:text, ws}}, 1_000
+    Rpc.close!(wire)
+
+    for body <- [http, ws] do
+      assert %{"id" => nil, "error" => error} = Jason.decode!(body)
+      assert %{"code" => -32_600, "data" => %{"max_batch_size" => ^limit}} = error
+
+      assert error["message"] ==
+               "This batch has #{limit + 1} calls; the limit is #{limit}. Send at most " <>
+                 "#{limit} calls per batch (ethers: batchMaxCount, viem: batchSize)."
+    end
   end
 
   defp assert_all_served(body, count) do
