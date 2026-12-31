@@ -15,8 +15,9 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   that Lasso refused before sending, because the origin resolver refused its dial,
   admission refused its only route or its own request limits were full, writes nothing and
   counts as no failure, unless its deadline had passed by then. An error that says nothing
-  about the upstream's health, such as a rate limit or config that leaves this provider
-  out of `eth_blockNumber`, writes `:healthy`. This key is exclusively owned by
+  about the upstream's health, such as a rate limit or a route that leaves this provider
+  out of `eth_blockNumber`, writes `:healthy`. Stopping deletes the key, as a provider that
+  is no longer polled has no poll health. This key is exclusively owned by
   HttpStrategy; ProbeCoordinator writes to `{:health_probe, instance_id}` separately.
 
   ## Poll Telemetry
@@ -166,9 +167,10 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   end
 
   @impl true
-  def stop(%__MODULE__{poll_owner_pid: owner_pid, poll_owner_ref: owner_ref}) do
+  def stop(%__MODULE__{poll_owner_pid: owner_pid, poll_owner_ref: owner_ref} = state) do
     if owner_ref, do: Process.demonitor(owner_ref, [:flush])
     if is_pid(owner_pid) and Process.alive?(owner_pid), do: Process.exit(owner_pid, :kill)
+    :ets.delete(:lasso_instance_state, {:health_block_sync, state.instance_id})
     :ok
   end
 
@@ -470,9 +472,8 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
 
   defp dispatched_to_plan?(_ctx, _plan), do: false
 
-  # Config that leaves this provider out of `eth_blockNumber`, by its route or the provider's
-  # `unsupported_methods`, refuses every poll, so keeping its health row would leave an
-  # unhealthy provider no way to recover.
+  # A route that leaves this provider out of `eth_blockNumber` refuses every poll, so keeping
+  # its health row would leave an unhealthy provider no way to recover.
   defp refused_before_send?(%JError{category: category}, %{terminal_attempt_fact: nil})
        when category in [:invalid_params, :method_not_found],
        do: false
