@@ -165,7 +165,7 @@ defmodule Lasso.RPC.CircuitBreakerHalfOpenAdmissionTest do
              :sys.get_state(breaker_pid)
   end
 
-  test "restart publishes a fresh conservative epoch and recovers a live lease" do
+  test "restart publishes a fresh conservative epoch and drops the previous lease" do
     {id, breaker_pid} = start_half_open_breaker()
 
     assert {:ok, %AdmissionReceipt{kind: :half_open} = old_receipt} =
@@ -181,17 +181,22 @@ defmodule Lasso.RPC.CircuitBreakerHalfOpenAdmissionTest do
             %Snapshot{
               state: :half_open,
               control_health: :degraded,
-              half_open_inflight: 1
+              half_open_inflight: 0
             } = restarted_snapshot} = Snapshot.lookup(id)
 
     assert restarted_snapshot.epoch != old_snapshot.epoch
     assert restarted_snapshot.generation > old_snapshot.generation
-    assert :sys.get_state(restarted_pid).inflight_count == 1
+
+    assert {:ok, %AdmissionReceipt{kind: :half_open} = receipt} =
+             CircuitBreaker.admit(id, deadline_us())
 
     CircuitBreaker.report_half_open(old_receipt, :ok)
     CircuitBreaker.release_half_open(old_receipt)
-    assert %{state: :half_open, inflight_count: 0} = :sys.get_state(restarted_pid)
-    assert [] = :ets.lookup(Storage.lease_table(), id)
+    assert CircuitBreaker.get_state(id).state == :half_open
+    assert {:error, :half_open_busy} = CircuitBreaker.admit(id, deadline_us())
+
+    CircuitBreaker.report_half_open(receipt, :ok)
+    assert CircuitBreaker.get_state(id).state == :closed
   end
 
   test "a live registered owner is not reclaimed by elapsed wall time" do

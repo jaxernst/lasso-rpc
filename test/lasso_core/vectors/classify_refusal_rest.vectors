@@ -1,12 +1,37 @@
 %% LassoCore.Classify.RetryAfter: the rest a capacity refusal asks for.
 {module,'Elixir.LassoCore.Classify.RetryAfter'}.
-{refusal_rest,[nil,429,<<"Too many requests">>],{ok,nil}}.
-{refusal_rest,[3000,429,<<"Too many requests">>],{ok,3000}}.
-{refusal_rest,[60000,402,<<"Payment Required">>],{ok,60000}}.
-{refusal_rest,[nil,402,<<"Payment Required">>],{ok,3600000}}.
-{refusal_rest,[nil,403,<<"Monthly request quota exceeded">>],{ok,3600000}}.
-{refusal_rest,[1000,429,<<"Rate limit exceeded: per-second request quota">>],{ok,1000}}.
-{refusal_rest,[nil,429,<<"You have exceeded your credits per second limit">>],{ok,nil}}.
+{asked_rest,[rate_limit,nil,429,nil,<<"Too many requests">>],{ok,nil}}.
+{asked_rest,[rate_limit,3000,429,nil,<<"Too many requests">>],{ok,3000}}.
+{asked_rest,[rate_limit,60000,402,nil,<<"Payment Required">>],{ok,60000}}.
+{asked_rest,[rate_limit,nil,402,nil,<<"Payment Required">>],{ok,3600000}}.
+{asked_rest,[rate_limit,nil,403,nil,<<"Monthly request quota exceeded">>],{ok,3600000}}.
+{asked_rest,[rate_limit,1000,429,nil,<<"Rate limit exceeded: per-second request quota">>],{ok,1000}}.
+{asked_rest,[rate_limit,nil,429,nil,<<"You have exceeded your credits per second limit">>],{ok,nil}}.
+{asked_rest,[rate_limit,nil,200,nil,<<"API credits limit exceeded (refills every second)">>],{ok,nil}}.
+{asked_rest,[rate_limit,nil,200,nil,<<"API credits limit exceeded (refills every 0.5 seconds)">>],{ok,nil}}.
+%% A stated wait is capped at ten minutes; a spent plan's hour is not.
+{asked_rest,[quota,3600000,200,nil,<<"Too many requests">>],{ok,600000}}.
+{asked_rest,[quota,nil,402,nil,<<"Payment Required">>],{ok,3600000}}.
+{asked_rest,[quota,60000,429,nil,<<"Daily quota exceeded. Your account reverted to the free tier.">>],{ok,60000}}.
 %% A zero wait is no stated wait.
-{refusal_rest,[0,429,<<"Too many requests">>],{ok,nil}}.
-{refusal_rest,[0,402,<<"Payment Required">>],{ok,3600000}}.
+{asked_rest,[rate_limit,0,429,nil,<<"Too many requests">>],{ok,nil}}.
+{asked_rest,[rate_limit,0,402,nil,<<"Payment Required">>],{ok,3600000}}.
+%% A signed send's refusal is a quota, and asks for the same rest as a read's.
+{asked_rest,[rate_limit,nil,200,#{<<"retry_after">> => 2},<<"Too many requests">>],{ok,2000}}.
+{asked_rest,[quota,nil,200,#{<<"retry_after">> => 2},<<"Too many requests">>],{ok,2000}}.
+{asked_rest,[quota,nil,nil,nil,<<"Monthly request quota exceeded">>],{ok,3600000}}.
+{asked_rest,[quota,nil,200,nil,<<"Too many requests">>],{ok,nil}}.
+{asked_rest,[ambiguous,nil,200,#{<<"retry_after">> => 2},<<"txpool is full">>],{ok,nil}}.
+%% A header's wait comes before the body's, unless it is zero.
+{asked_rest,[rate_limit,1000,429,#{<<"retry_after">> => 2},<<"Too many requests">>],{ok,1000}}.
+{asked_rest,[rate_limit,0,429,#{<<"retry_after">> => 2},<<"Too many requests">>],{ok,2000}}.
+{asked_rest,[rate_limit,0,503,nil,<<"Monthly request quota exceeded">>],{ok,3600000}}.
+%% The first wait that isn't zero counts, wherever the reply states it.
+{asked_rest,[rate_limit,0,200,#{<<"retry_after_ms">> => 0,<<"retry_after">> => 2},nil],{ok,2000}}.
+{asked_rest,[rate_limit,nil,200,#{<<"retry_after">> => 0},<<"Rate limit reached. Try again in 3 seconds">>],{ok,3000}}.
+{asked_rest,[rate_limit,nil,200,#{<<"retry_after_ms">> => 0},<<"Monthly quota exceeded. Try again in 3 seconds">>],{ok,3000}}.
+{asked_rest,[rate_limit,nil,200,#{<<"retry_after_ms">> => 0},<<"Monthly quota exceeded">>],{ok,3600000}}.
+{asked_rest,[rate_limit,nil,503,nil,<<"Monthly quota exceeded. Rate limit reached. Try again in 1 second">>],{ok,1000}}.
+{from_body,[#{error_data => #{<<"retry_after_ms">> => 0,<<"retry_after">> => 2},error_message => nil}],{ok,2000}}.
+{from_body,[#{error_data => #{<<"retry_after_ms">> => 0},error_message => <<"try again in 3 seconds">>}],{ok,3000}}.
+{from_body,[#{error_data => #{<<"retry_after_ms">> => 1,<<"retry_after">> => 2},error_message => nil}],{ok,1}}.

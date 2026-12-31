@@ -140,13 +140,22 @@ without the spacing that follows a due probe. Heads that client reads report
 never stand in for the provider's last polled head. Nothing else changes: the
 head counts and the provider keeps its place until the probe answers.
 
-A switch is stopped within one HTTP head poll plus the check. The next poll
-comes within `http_heads_interval_ms` (by default `max(2 × block_time_ms, 5 s)`),
-or, while the provider's `newHeads` evidence is fresh, within
-`http_backup_interval_ms` (three times the normal interval when unset, and a
-minute on chains created with current defaults). With
-`http_backup_interval_ms: 0` and fresh `newHeads` evidence there is no early
-check, only the scheduled one. The check
+The next successful HTTP head poll notices the switch, and the check then stops
+it. Polls run every `http_heads_interval_ms` (by default
+`max(2 × block_time_ms, 5 s)`). While the provider's `newHeads` evidence is fresh
+and its HTTP circuit is closed, they run every `http_backup_interval_ms` instead
+(three times the normal interval when unset, and a minute on chains created with
+current defaults).
+
+`http_backup_interval_ms: 0` turns off those backup polls, so a far head goes
+unnoticed while `newHeads` stays fresh and the HTTP circuit stays closed. It does
+not turn off identity probes: scheduled ones still run, and a routed request that
+times out still asks for one. Nor does it turn off polls while the circuit is not
+closed. An open circuit lets no poll through; once it is half-open, polls go out
+at the normal interval, and one that succeeds with a far head asks for the check.
+
+A poll can come later than its interval: none is sent during a rate-limit
+cooldown, and one that fails reports no head to compare. The check
 normally answers in under a second, up to the 5 s probe timeout, and still waits
 for the probe coordinator's 2 s floor between probes of a provider, its failure
 backoff and any rate-limit cooldown.
@@ -206,7 +215,7 @@ Controls probe frequency and the dashboard lag status threshold. Shared upstream
 | `lag_alert_threshold_blocks` | integer | 3 | Dashboard lag status threshold for qualified profile-scoped transport evidence; this setting does not emit lag warning logs. |
 | `background_observations` | boolean | true | Enable periodic head polling, chain-identity probes, and configured `newHeads` observation. Client requests remain separate, and a routed request that times out still schedules one probe of that upstream. A provider with a `request_budget` below one request per second, or with `role: reserved`, gets none of this unless its own entry asks; see [Small request budgets](#small-request-budgets). |
 | `http_heads_interval_ms` | integer | `probe_interval_ms` | Normal HTTP head-poll interval; `0` disables periodic head polling. A chain polls its upstreams together in one round at the shortest interval its upstreams request, and each upstream polls in the rounds where its own interval is due. An upstream fed by `newHeads` answers each round with its latest head instead of polling. |
-| `http_backup_interval_ms` | integer | 3 × normal interval | HTTP head-poll interval while WebSocket head evidence is fresh; `0` disables backup polling. |
+| `http_backup_interval_ms` | integer | 3 × normal interval | HTTP head-poll interval while `newHeads` evidence is fresh and the provider's HTTP circuit is closed; `0` disables these backup polls, but not identity probes. An open circuit lets no poll through. A half-open one is polled at the normal interval, even when this is `0`, because client requests rarely reach it while a healthy provider is beside it. |
 | `chain_identity_interval_ms` | integer | 1800000 (30 min) | Interval for `eth_chainId` probes; `0` disables periodic identity probes. A routed request that times out still schedules one probe of its upstream, so liveness does not wait for this interval. |
 | `evidence_freshness_ms` | integer | 30000–60000 from block time | Freshness window for retained head evidence. |
 | `subscribe_new_heads` | boolean | WebSocket setting | Override automatic `newHeads` observation for the chain. |
@@ -401,8 +410,13 @@ ordinary routing and transaction-provider boundaries. Background work skips
 that tick. Refusals do not open circuits, create learned cooldowns, or count as
 provider failures. If every eligible route is budget-refused, JSON-RPC returns
 `-32005` with `data.reason: "upstream_request_budget_exhausted"` and
-`data.retry_after_ms` for the earliest refill. Mixed failures retain the ordinary
-error rules, including log-range advice. Opt-in `lasso_meta.budget_refusals`
+`data.retry_after_ms` for the earliest refill. The exception is a transaction
+send under a [`sends` route](#routes-and-reserved-providers), raw, private or
+bundle, that was sent to no upstream: it returns `-32000` with
+`data.reason: "transaction_providers_unavailable"`, `data.retryable: true`,
+`data.upstream_attempts: 0` and the same `data.retry_after_ms`; see
+[route errors](API_REFERENCE.md#route-errors-and-metadata). Mixed failures retain
+the ordinary error rules, including log-range advice. Opt-in `lasso_meta.budget_refusals`
 identifies refused provider/transport routes separately from dispatched attempts.
 Provider details show this node's rate/burst and admitted/refused totals per
 upstream. Counts reset with a fresh bucket.
@@ -651,6 +665,7 @@ Set in `config/runtime.exs` or via environment variables. Application configurat
 | `LASSO_MAX_BATCH_REQUESTS` | Most items in one HTTP or WebSocket JSON-RPC batch. A host that embeds Core sets `config :lasso, :max_batch_requests` | `100` |
 | `LASSO_HTTP_POOL_SIZE` | Maximum HTTP/1 connections per upstream host and pool | `256` |
 | `LASSO_HTTP_POOL_COUNT` | Independent Finch pools per upstream host | `1` |
+| `LASSO_CORS_ORIGINS` | Browser sites whose pages may read Lasso's HTTP answers, comma-separated: `*`, or origins such as `https://app.example.com` and `https://*.example.com`. See [Browser origins](#browser-origins) | Any site |
 | `LASSO_UPSTREAM_ADMISSION_SHARDS` | Shards for the upstream admission ledger | `32` |
 | `LASSO_UPSTREAM_INFLIGHT_NODE_LIMIT` | Maximum concurrent upstream HTTP requests on this node | `512` |
 | `LASSO_UPSTREAM_INFLIGHT_ORIGIN_LIMIT` | Maximum concurrent requests to one physical upstream origin | `192` |
@@ -670,6 +685,35 @@ on the node.
   `vary: accept-encoding`, compressed or not.
 - WebSocket frames and requests to providers are unchanged.
 - If a proxy in front of Lasso already compresses answers, leave this off.
+
+### Browser origins
+
+`LASSO_CORS_ORIGINS` limits which sites' pages can read Lasso's HTTP answers:
+
+```bash
+LASSO_CORS_ORIGINS="https://app.example.com,https://*.example.com"
+```
+
+- **Matching.** Scheme, host and port must match: `https://app.example.com` doesn't
+  cover `http://app.example.com` or port 8443. `*.` covers every subdomain but not
+  the domain itself. An entry that isn't `*` or an origin with a valid port fails
+  startup.
+- **Listed sites** get CORS headers naming them, including
+  `access-control-allow-credentials: true`, on every HTTP path except static files
+  such as `/favicon.svg`.
+- **Other sites** get no CORS headers, so the browser won't let their pages send a
+  JSON request or read an answer.
+- **Caches.** With a list set, RPC answers carry `Vary: Origin` whether the site is
+  listed or not, so a cache keeps their answers apart. A request refused before the
+  CORS check, such as one with invalid JSON, gets neither header.
+- **CORS binds browsers only.** Clients that send no `Origin` work as before. Any
+  page can still send a form-encoded `POST` without a preflight, and a single call
+  sent that way can reach your providers, though the page can't read the answer. To
+  stop other sites from spending your provider plans, put a proxy or a key in front.
+- **WebSockets** don't follow the list. They keep the endpoint's own origin check:
+  any site in development, only `PHX_HOST` in production.
+
+Unset, blank or `*`, every site is allowed.
 
 ### Circuit Breaker Defaults
 

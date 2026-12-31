@@ -1325,9 +1325,11 @@ candidate's circuit is open, the request is refused with the shortest remaining
 cooldown; the next request after it expires makes the half-open attempt, so the
 next eligible request after the cooldown can test recovery. An open that
 interrupts a half-open attempt, such as a probe timeout, drops that attempt's
-report as stale, and its lease gives way to the next half-open attempt. The
-interrupted attempt still runs to its own deadline, so the upstream can see more
-than one attempt in flight for that long, and only the newest one's report counts.
+report as stale, and its lease gives way to the next half-open attempt. A breaker
+process that restarts during one does the same, so the route does not wait for an
+attempt whose result it would drop. The interrupted attempt still runs to its own
+deadline, so the upstream can see more than one attempt in flight for that long,
+and only the newest one's report counts.
 
 Proven pre-send HTTP connection failures, a connect timeout included, open the
 circuit after three failures. While a connection-class circuit is half-open with
@@ -1345,11 +1347,11 @@ transport rests for the wait the reply states, up to 10 minutes, else for 250 ms
 that rest ends, with no answer in between, rests for the longer of its stated wait and
 a doubling rest of 500 ms, then 1 s, 2 s and so on up to 10 minutes. A refusal to a
 request that was already out when the newest refusal arrived rests at the current step and
-does not double, so one burst counts once. The stated wait
-comes from a body field or the message whatever the HTTP status, and from a
-`Retry-After` header at 402 or 429, or at 401, 403, 502, 503 or 504 when the body is
-already a refusal. Any other server error keeps counting against the circuit, `Retry-After` or
-not. A stated wait of zero counts as none, and stated waits are capped at 10 minutes.
+does not double, so one burst counts once. A refusal's stated wait is the first above zero
+from the `Retry-After` header, a body field or the message, whatever the HTTP status, for
+reads, signed sends, head checks and probes alike. [Rests](RESTS.md) lists the gaps. A server error whose body is not a
+refusal keeps counting against the circuit, `Retry-After` or not. Stated waits are capped
+at 10 minutes.
 HTTP 402, or wording that plainly says a day's, a month's or a plan's allowance or the
 credits are spent, rests it for an hour when it states no wait, even if it also names a
 plan tier. A per-second or per-minute capacity refusal other than HTTP 402, or a quota
@@ -1389,7 +1391,9 @@ that a provider was slower than that attempt's share of one request's budget. It
 asks the probe coordinator to probe the instance instead. The coordinator runs one
 probe of an instance at a time and counts consecutive probe timeouts; at two it
 opens the HTTP circuit, so an upstream that accepts requests and never answers
-still has its circuit opened. A probe success resets only that count. Probes
+still has its circuit opened. The breaker drops that open if it has changed state
+or restarted since the coordinator read its snapshot, and the next probe timeout
+reads it again. A probe success resets only that count. Probes
 never close a circuit or count toward its recovery, and no other probe outcome
 reaches the breaker. Routed request outcomes drive circuit recovery, and those
 include head polls and the other system requests sent through the request
