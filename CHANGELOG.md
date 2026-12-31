@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A read that was sent and passed its deadline while the configuration was republished now gets the answer it would get with no provider left to try, usually `-32007 Request timeout`. It used to get `-32000 Request deadline exhausted`. A log read still gets an earlier provider's block range advice first.
+
 ## [0.17.0] - 2027-01-01
 
 ### Added
