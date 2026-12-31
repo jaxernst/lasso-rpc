@@ -782,9 +782,11 @@ defmodule Lasso.RPC.LogEvidence do
     end
   end
 
-  # A block the node already holds under the verified header's hash needs no receipts read; it
-  # stays credited to the route that named the hash. A header is kept only when nothing is cached
-  # under its hash, so repeated reads of one block neither rewrite nor recount it.
+  # A block the node already holds under the verified header's hash needs no receipts read; it is
+  # credited to the route that named the hash. Nothing proves a header's list of transactions, so
+  # the block is judged on that route's list and not the cached one, which may be the answering
+  # upstream's own. A header is kept only when nothing is cached under its hash, so repeated reads
+  # of one block neither rewrite nor recount it.
   defp read_done(fetch, :header, {:ok, json}) do
     with {:verified, header} <- LogProof.verify_header(json),
          true <- LogEvidence.names?(fetch.selector, header) do
@@ -792,7 +794,7 @@ defmodule Lasso.RPC.LogEvidence do
 
       case Cache.get(fetch.chain_id, header.hash) do
         {:verified, block, _supplier} ->
-          {:done, fetch, {:verified, block}}
+          {:done, fetch, {:verified, %{block | transactions: header.transactions}}}
 
         cached ->
           if cached == nil, do: Cache.put_header(fetch.chain_id, header, fetch.route.instance_id)

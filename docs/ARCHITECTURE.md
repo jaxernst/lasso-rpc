@@ -725,9 +725,12 @@ never contradicted. It returns `:matched`, `:contradicted` with `:missing`, `:al
 `:extra` or `:order`, `:different_block` when a row in a range names another hash at a
 covered height (possibly an honest fork), or `:unverified` with a reason. Moving bounds, a null or
 empty list of topic alternatives and missing proofs are unverified. Transaction hashes
-are not committed by the receipts root, so a disagreeing `transactionHash` is counted and
-never convicts; the answer is unverified as `transaction_hash_mismatch`. Receipts that
-name no transaction leave the rows' names unjudged. A bound header is not shown to be canonical. A header's bloom can rule a
+are not committed by the receipts root, so a row's `transactionHash` is compared with the entry
+at its `transactionIndex` in the `transactions` list that came with the header, never with the
+receipts' own names. That list is unproven too, so a disagreeing row is counted and never
+convicts; the answer is unverified as `transaction_hash_mismatch`. A missing or malformed list, or one
+of another length than the receipts, leaves an answer with rows unverified as
+`transactions_unlisted`. A bound header is not shown to be canonical. A header's bloom can rule a
 filter out for its block without receipts; a positive bloom proves nothing.
 A log that satisfies every topic position it has but has fewer topics than the filter has
 positions, short only of trailing null ones, is returned by some clients and not by others,
@@ -858,8 +861,9 @@ not come in time, but its provider is not marked as failed. Verified headers and
 evicted oldest first past 64 MB for the node. A header is kept only when nothing is cached
 under its hash, so polls of one block neither rewrite nor recount it. An entry is found only by hash, since a header
 proves only its own hash: a numbered block always reads its header from a route, and a verified
-block already held under that hash is then used and credited to the route that named it. A read
-by hash is credited to the instance whose bytes the cache holds, since the caller, not an
+block already held under that hash is then used and credited to the route that named it, with the
+list of transactions that route's header came with: a cached list may be the answering upstream's
+own. A read by hash is credited to the instance whose bytes the cache holds, since the caller, not an
 upstream, chose the hash. The cache lives in
 `Lasso.RPC.LogEvidence.Cache`, which stores each entry encoded with `term_to_binary` and counts
 its size, so the bound covers the memory held; decoded, a response's strings can be slices of
@@ -899,8 +903,8 @@ it. A row whose block number `LogProof` does not read, or that has a miscased `b
 `blockHash` key, may be in either block, unless its numbers, or its hashes, all name the other block
 and nothing in it names this one: a log is not called missing while such a row may be it, unless the
 rows there that do read, up to the last receipt, are altered or extra. While the other block's
-evidence is missing, rows past the last receipt, or whose transaction hashes the receipts disagree
-with, do not hold the answer: it is served unverified. A match on another operator's evidence still
+evidence is missing, rows past the last receipt, or whose transaction hashes the header's list
+disagrees with, do not hold the answer: it is served unverified. A match on another operator's evidence still
 needs the answering
 upstream to name each numbered block its rows leave out, since an empty answer names no block:
 its own header, read within the remaining wait, must report the evidence's hash. Another hash, a
@@ -968,8 +972,8 @@ an answer unverified. Once the providers have named conflicting blocks, an unfin
 leave that dispute unresolved. With the default policy, the caller then receives the retryable
 dispute error. The check's limits are listed in [Log verification](LOG_VERIFICATION.md#limits).
 If the caller has gone, the runner releases the answer. Outside a hold, late, failed or unreadable evidence, a crash, or a full
-node leaves the answer's bytes unchanged and unverified. `own_evidence` and `unnamed` are
-matches for serving. Both leave `completeness` and `log_contents` unverified and do not themselves
+node leaves the answer's bytes unchanged and unverified. `own_evidence`, `unnamed` and
+`transactions_unlisted` are matches for serving. All leave `completeness` and `log_contents` unverified and do not themselves
 start failover. A matched answer skips missing-block recovery, one of these included. Neither the check nor a gap in evidence reports to the answering upstream's breaker.
 Setting `:lasso, :log_evidence` to `false` also leaves a request already running unverified
 (`disabled`); its fetches finish for the cache. Each check emits `[:lasso, :rpc, :log_evidence]`

@@ -44,9 +44,14 @@ defmodule Lasso.RPC.RequestRunner do
   # Verdicts on an answer that holds every log the evidence has, so a held answer gives way to it.
   @complete [:matched, {:unverified, :beyond_receipts}, {:unverified, :bloom_only}]
 
-  # Matches that are reported unverified because no other operator named a numbered block, or the
-  # answering upstream did not name one its rows leave out, and are served as matches.
-  @unnamed [{:unverified, :own_evidence}, {:unverified, :unnamed}]
+  # Matches that are reported unverified because no other operator named a numbered block, the
+  # answering upstream did not name one its rows leave out, or the header came without a usable
+  # list of its transactions, and are served as matches.
+  @unnamed [
+    {:unverified, :own_evidence},
+    {:unverified, :unnamed},
+    {:unverified, :transactions_unlisted}
+  ]
 
   # An answer with rows past its block's last receipt, which the receipts can neither prove nor
   # convict.
