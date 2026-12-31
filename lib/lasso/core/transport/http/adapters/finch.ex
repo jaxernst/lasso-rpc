@@ -6,12 +6,12 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
   @behaviour Lasso.RPC.Transport.HTTP.Client
 
   alias Lasso.Core.Support.ErrorNormalizer
-  alias Lasso.RPC.RateLimitState
   alias Lasso.Core.Transport.{AttemptProtocol, UpstreamAdmission, UpstreamResponse}
   alias Lasso.Core.Transport.HTTP.{Dial, DispatchTracker}
   alias Lasso.Providers.ProviderHeaders
   alias Lasso.RPC.{ExecutionEnvelope, PreparedRequest}
   alias LassoCore.Attempt.{Http, Reply}
+  alias LassoCore.Classify.RetryAfter
 
   @minimum_timeout_us 1_000
 
@@ -195,7 +195,7 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
           )
 
         case result do
-          {:ok, {:raw, _body, ^lease, _status}} = retained ->
+          {:ok, {:raw, _body, ^lease, _status, _stated_ms}} = retained ->
             retained
 
           {:ok, {:raw, _body, ^lease}} = retained ->
@@ -588,9 +588,17 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
 
       {:ok, {:raw, raw_body}} ->
         case Http.retention(tracking(context), status) do
-          :plain -> {:ok, {:raw, raw_body}}
-          :leased_with_status -> {:ok, {:raw, raw_body, lease, status}}
-          :leased -> {:ok, {:raw, raw_body, lease}}
+          :plain ->
+            {:ok, {:raw, raw_body}}
+
+          :leased_with_status ->
+            {:ok, {:raw, raw_body, lease, status, ErrorNormalizer.retry_after_ms(headers, nil)}}
+
+          :leased ->
+            case ErrorNormalizer.retry_after_ms(headers, nil) do
+              nil -> {:ok, {:raw, raw_body, lease}}
+              stated_wait_ms -> {:ok, {:raw, raw_body, lease, nil, stated_wait_ms}}
+            end
         end
     end
   end
@@ -676,8 +684,10 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
   defp report(context, {:terminal, kind, fields}),
     do: AttemptProtocol.terminal(context, kind, fields)
 
-  defp failed_answer({:rate_limit, _payload} = reason) do
-    case RateLimitState.extract_retry_after(ErrorNormalizer.normalize(reason).data) do
+  defp failed_answer({:rate_limit, payload}) do
+    stated = Map.get(payload, :retry_after_ms)
+
+    case RetryAfter.asked_rest(:rate_limit, stated, payload[:status], nil, payload[:message]) do
       nil -> {:rate_limit, :none}
       retry_after_ms -> {:rate_limit, {:some, retry_after_ms}}
     end
