@@ -525,9 +525,13 @@ defmodule Lasso.BlockSync.Worker do
   defp poll_due(%{http_strategy: nil} = state, _answer_to, _round_interval_ms),
     do: {:idle, state}
 
+  # The head check's send time is taken before it checks for a rest, so its answer never
+  # ends a rest written after that check.
   defp poll_due(%{http_strategy: http} = state, answer_to, round_interval_ms) do
+    started_at_us = System.monotonic_time(:microsecond)
+
     with true <- HttpStrategy.due?(http, System.system_time(:millisecond), round_interval_ms),
-         {:polling, http} <- HttpStrategy.poll(http, answer_to) do
+         {:polling, http} <- HttpStrategy.poll(http, answer_to, started_at_us) do
       {:polling, %{state | http_strategy: http}}
     else
       _not_due_or_busy -> {:idle, state}

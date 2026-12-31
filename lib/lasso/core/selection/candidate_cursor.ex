@@ -779,14 +779,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   defp materialize(cursor, {:ranked, candidate, transport}) do
     {circuit_state, rate_limited?} =
       ReplayProbe.read {:gate, ReplayProbe.route({candidate, transport})} do
-        routing_state = ranked_routing_state(cursor, candidate, transport)
-
-        InstanceState.read_candidate_gate(
-          candidate.instance_id,
-          transport,
-          routing_state,
-          not candidate.learned_feedback_degraded?
-        )
+        InstanceState.read_candidate_gate(candidate.instance_id, transport)
       end
 
     with true <- gate_allowed?(cursor.filters, circuit_state, rate_limited?),
@@ -803,28 +796,6 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
       false -> {:skip, gate_failure(cursor.filters, circuit_state, rate_limited?)}
       {:error, error} -> {:skip, channel_failure(error)}
       _unavailable -> {:skip, :circuit_unavailable}
-    end
-  end
-
-  defp ranked_routing_state(cursor, candidate, transport) do
-    case Map.fetch!(candidate.routing_states, transport) do
-      nil ->
-        scope =
-          cursor.learned_scope ||
-            AttemptProjection.scope_state(
-              cursor.plan.profile,
-              cursor.plan.chain_id,
-              cursor.plan.generation
-            )
-
-        AttemptProjection.route_record_bounded(
-          scope,
-          candidate.routing_instance_id,
-          transport
-        )
-
-      row ->
-        row
     end
   end
 

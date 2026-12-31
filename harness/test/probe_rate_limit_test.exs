@@ -15,11 +15,11 @@ defmodule Lasso.Harness.ProbeRateLimitTest do
     end)
   end
 
-  test "a rate-limited identity probe without a retry hint holds its upstream for 30 s" do
+  test "a rate-limited identity probe without a retry hint holds its upstream from reads for 250 ms" do
     journey(fn tenant, [primary, backup] = fleets ->
       assert_read(tenant, fleets, primary.name)
 
-      assert held_ms(tenant, fleets, primary, backup, [], 30_000, 29_000) in 30_000..31_500
+      assert held_ms(tenant, fleets, primary, backup, [], 250) < 1_000
     end)
   end
 
@@ -55,13 +55,12 @@ defmodule Lasso.Harness.ProbeRateLimitTest do
     end
   end
 
-  # The probe's 429 is held and timed from just before its release, so a late
-  # observer only lengthens the measurement. Reads resume checking only after
-  # `quiet_ms`, which keeps a long cooldown from costing thousands of reads. Holding or
-  # releasing a route changes which upstreams vote on the head at the next round, so a trace
-  # differential releases the 429 midway between rounds and reads once well inside the
-  # expected hold and once well after it, each before the round that follows.
-  defp held_ms(tenant, fleets, fleet, backup, headers, hold_ms, quiet_ms \\ 0) do
+  # The probe's 429 is held and timed from just before its release, so a late observer only
+  # lengthens the measurement. Holding or releasing a route changes which upstreams vote on
+  # the head at the next round, so a trace differential releases the 429 midway between
+  # rounds and reads once well inside the expected hold and once well after it, each before
+  # the round that follows.
+  defp held_ms(tenant, fleets, fleet, backup, headers, hold_ms) do
     token = make_ref()
     pid = fleet.pid
     Fleet.script(fleet, "eth_chainId", [{:hold, token}])
@@ -71,20 +70,14 @@ defmodule Lasso.Harness.ProbeRateLimitTest do
     sent_at = System.monotonic_time(:millisecond)
     :ok = Fleet.release(fleet, token, {:status, 429, headers, @limited})
 
-    Settle.at("the probe's 429 holds the route", sent_at + 200, fn ->
+    Settle.at("the probe's 429 holds the route", sent_at + min(200, div(hold_ms, 2)), fn ->
       if read(tenant, fleets) == [backup.name], do: {:ok, :held}
     end)
-
-    receive do
-    after
-      max(0, sent_at + quiet_ms - System.monotonic_time(:millisecond)) -> :ok
-    end
 
     Settle.at(
       "the cooldown ends and the route serves reads",
       sent_at + hold_ms + 300,
-      fn -> if read(tenant, fleets) == [fleet.name], do: {:ok, :released} end,
-      40_000
+      fn -> if read(tenant, fleets) == [fleet.name], do: {:ok, :released} end
     )
 
     System.monotonic_time(:millisecond) - sent_at

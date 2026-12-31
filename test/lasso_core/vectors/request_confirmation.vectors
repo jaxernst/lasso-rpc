@@ -23,6 +23,11 @@
 {path,[{error,rate_limit},send_raw,broadcast,some,captured],{ok,confirm}}.
 {path,[{error,provider_error},other,other,some,uncaptured],{ok,pass}}.
 {path,[{error,provider_error},other,broadcast,none,captured],{ok,hint}}.
+{path,[{error,local_capacity_rejection},other,broadcast,none,captured],{ok,hint}}.
+{path,[{error,local_capacity_rejection},other,broadcast,none,uncaptured],{ok,pass}}.
+{path,[{error,local_capacity_rejection},other,broadcast,some,captured],{ok,pass}}.
+{path,[{error,local_capacity_rejection},other,other,none,captured],{ok,pass}}.
+{path,[{error,rate_limit},other,broadcast,none,captured],{ok,pass}}.
 {path,[{error,invalid_params},send_raw,broadcast,none,uncaptured],{ok,hint}}.
 {path,[{error,rate_limit},send_raw,broadcast,none,captured],{ok,hint}}.
 {lookup_routes,[[],

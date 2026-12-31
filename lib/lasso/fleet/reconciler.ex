@@ -173,6 +173,8 @@ defmodule Lasso.Fleet.Reconciler do
   defp clear_state({:ws_socket, id}), do: InstanceState.clear_socket(id)
 
   defp start(key, config) do
+    note_added(key)
+
     case start_child(@supervisor, child_spec(key, config)) do
       {:error, _} = error ->
         clear_state(key)
@@ -182,6 +184,9 @@ defmodule Lasso.Fleet.Reconciler do
         started
     end
   end
+
+  defp note_added({:instance, id}), do: InstanceState.added(id)
+  defp note_added({:ws_socket, _id}), do: false
 
   defp child_spec({:instance, id}, instance), do: {InstanceSupervisor, {id, instance}}
   defp child_spec({:ws_socket, id}, socket), do: {SocketSupervisor, {id, socket}}
