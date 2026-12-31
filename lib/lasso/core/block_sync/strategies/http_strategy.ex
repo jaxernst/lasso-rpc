@@ -54,7 +54,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.JSONRPC.Quantity
   alias Lasso.Observations.{HeadObservation, HeadReference, HeadSnapshot}
-  alias Lasso.Providers.{Catalog, HeadEvidence, InstanceState, ObservationPolicy}
+  alias Lasso.Providers.{Catalog, ChainSleep, HeadEvidence, InstanceState, ObservationPolicy}
   alias Lasso.RPC.AttemptTerminal
   alias Lasso.RPC.AttemptTerminal.PredispatchFailure
   alias Lasso.RPC.{RequestContext, RequestOptions, RequestPipeline, Response, Selection}
@@ -686,6 +686,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
 
     entries =
       for profile <- profiles,
+          ChainSleep.awake?(profile, chain_id),
           %{instance_id: ^instance_id, provider_id: provider_id} <-
             Catalog.get_profile_providers(profile, chain_id),
           do: {profile, provider_id}

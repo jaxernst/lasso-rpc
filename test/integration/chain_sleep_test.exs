@@ -10,7 +10,7 @@ defmodule Lasso.ChainSleepIntegrationTest do
   alias Lasso.Config.ConfigStore
   alias Lasso.Operator.Commands
   alias Lasso.Core.Streaming.ClientSubscriptionRegistry
-  alias Lasso.Providers.ChainSleep
+  alias Lasso.Providers.{Catalog, ChainIdentity, ChainSleep, ProbeCoordinator}
 
   @moduletag :integration
   @moduletag :tmp_dir
@@ -117,7 +117,10 @@ defmodule Lasso.ChainSleepIntegrationTest do
       {:cowboy_websocket, req, state}
     end
 
-    def websocket_init(state), do: {[{:close, state.code, "closed by the test"}], state}
+    def websocket_init(state) do
+      {[{:close, state.code, Map.get(state, :reason, "closed by the test")}], state}
+    end
+
     def websocket_handle(_frame, state), do: {:ok, state}
     def websocket_info(_message, state), do: {:ok, state}
   end
@@ -157,7 +160,13 @@ defmodule Lasso.ChainSleepIntegrationTest do
     original_store = :sys.get_state(ConfigStore)
 
     saved =
-      for key <- [:provider_table, :http_client, :ws_client_module, :ws_startup_jitter_ms],
+      for key <- [
+            :provider_table,
+            :http_client,
+            :ws_client_module,
+            :ws_startup_jitter_ms,
+            :identity_recheck_ms
+          ],
           do: {key, Application.get_env(:lasso, key)}
 
     ChainSleep.put_sleep_after(@sleep_after_ms)
@@ -224,6 +233,22 @@ defmodule Lasso.ChainSleepIntegrationTest do
 
     assert_quiet(:alpha, 1_000)
     refute_received {:chain, :woke}
+  end
+
+  test "a rejected identity is not rechecked while all its profiles sleep", %{dir: dir} do
+    Application.put_env(:lasso, :identity_recheck_ms, 100)
+    start!(dir, "alpha://#{key(:alpha)}, beta://#{key(:beta)}")
+    instance = Catalog.lookup_instance_id("public", 8453, "alpha")
+    ChainIdentity.record(ChainIdentity.capture(instance, Catalog.snapshot()), :rejected)
+    assert :ok = ProbeCoordinator.probe_identity_soon(8453, instance)
+
+    assert_quiet(:alpha, 800)
+    refute_received {:chain, :woke}
+
+    keep = keep_awake("/rpc/priority/base", 1_200)
+    assert_receive {:chain, :woke}
+    assert_receive {:hit, :alpha, "eth_chainId"}, 1_000
+    Task.await(keep)
   end
 
   test "100 requests at once wake the chain once, and the checks start with them", %{dir: dir} do
@@ -674,15 +699,31 @@ defmodule Lasso.ChainSleepIntegrationTest do
 
   test "a socket parked for a rejected key isn't redialled when another profile's chain wakes, nor when its own sleeps and wakes",
        %{dir: dir, rows: rows} do
-    ws_upstream!(rows, WSCloser, %{code: 1008})
+    ws_upstream!(rows, WSCloser, %{code: 1008, reason: "Invalid API key"})
     keyed!(dir, ["keyed1"])
     start!(dir, "alpha://#{key(:alpha)}")
     mine = "/base/" <> key(:alpha)
 
+    test_pid = self()
+    handler = {__MODULE__, make_ref()}
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:lasso, :websocket, :disconnected],
+        fn _, _, metadata, _ -> send(test_pid, {:close_match, Map.get(metadata, :matched)}) end,
+        nil
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
     keep = keep_awake("/rpc/base", 2_000)
     assert_receive {:ws_open, ^mine, _}, 2_000
+    assert_receive {:close_match, :auth}, 1_000
     refute_receive {:ws_open, ^mine, _}, 800
 
+    keyed!(dir, ["keyed1", "keyed2"])
+    assert :ok = ConfigStore.reload()
     assert %{"result" => "0x1"} = rpc("/rpc/profile/keyed1/base", "eth_getBalance", @balance)
     refute_receive {:ws_open, ^mine, _}, 1_000
     Task.await(keep, 10_000)
@@ -740,7 +781,7 @@ defmodule Lasso.ChainSleepIntegrationTest do
 
   test "a restart of the sleep process doesn't redial a socket parked for a rejected key",
        %{dir: dir, rows: rows} do
-    ws_upstream!(rows, WSCloser, %{code: 1008})
+    ws_upstream!(rows, WSCloser, %{code: 1008, reason: "Invalid API key"})
     start!(dir, "alpha://#{key(:alpha)}")
     mine = "/base/" <> key(:alpha)
     keep = keep_awake("/rpc/base", 1_500)

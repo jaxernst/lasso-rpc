@@ -125,8 +125,8 @@ defmodule Lasso.Providers.ChainSleep do
   def done(nil), do: :ok
 
   def done({key, ref}) do
-    :ets.delete(@running, {key, ref})
     :ets.update_element(@table, key, {2, now()})
+    :ets.delete(@running, {key, ref})
     :ok
   rescue
     ArgumentError -> :ok

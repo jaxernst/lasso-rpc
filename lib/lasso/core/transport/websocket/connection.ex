@@ -193,7 +193,8 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       connection_id: nil,
       # Why a socket with no connection and no retry timer isn't connecting: nil, :asleep (held
       # back until its chain wakes), :unpublished (until its first publication says who uses
-      # it), or {:spread, timer} (waiting out the startup spread). A connect clears it.
+      # it), :parked (the upstream refused permanently), or {:spread, timer} (waiting out
+      # the startup spread). A connect clears it.
       held: nil
     }
 
@@ -332,6 +333,8 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   # hasn't said who uses it. Then a live connection closes, after failing its requests in flight
   # as retriable, and restarts idle; a connect not yet started is held. A pending retry stays as
   # it is, so its wait is never shortened.
+  defp unless_asleep(%{held: :parked} = state, _fun), do: {:noreply, state}
+
   defp unless_asleep(state, fun) do
     case sleep_state(state) do
       :awake ->
@@ -1206,12 +1209,23 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     sleep = sleep_state(state)
 
     cond do
-      key != :all and not serves?(state, key) -> {:noreply, state}
-      sleep == :asleep and is_pid(state.connection) -> close_asleep(state)
-      sleep != :awake -> {:noreply, state}
-      state.held == :asleep and origin != :subscription -> start_jittered(hold(state, nil))
-      origin == :subscription and state.held != nil -> {:noreply, state, {:continue, :connect}}
-      true -> {:noreply, state}
+      key != :all and not serves?(state, key) ->
+        {:noreply, state}
+
+      sleep == :asleep and is_pid(state.connection) ->
+        close_asleep(state)
+
+      sleep != :awake ->
+        {:noreply, state}
+
+      state.held == :asleep and origin != :subscription ->
+        start_jittered(hold(state, nil))
+
+      origin == :subscription and state.held not in [nil, :parked] ->
+        {:noreply, state, {:continue, :connect}}
+
+      true ->
+        {:noreply, state}
     end
   end
 
@@ -2222,7 +2236,8 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   # Connection recovery is distinct from whether a failed RPC may be retried.
   # A too-large message, for example, must not permanently park future WS traffic.
-  defp schedule_close_recovery(state, :terminal), do: state
+  defp schedule_close_recovery(state, :terminal),
+    do: state |> cancel_pending_reconnect() |> hold(:parked)
 
   defp schedule_close_recovery(state, :rate_limited),
     do: schedule_reconnect_after(state, @default_rate_limit_delay_ms, :rate_limited)

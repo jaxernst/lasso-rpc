@@ -19,13 +19,12 @@ defmodule Lasso.Providers.ObservationPolicy do
     instance_id
     |> Catalog.get_instance_refs()
     |> Enum.flat_map(fn profile ->
-      case ConfigStore.get_chain(profile, chain_id) do
-        {:ok, chain} ->
-          policies_for_reference(profile, chain_id, instance_id, chain)
-          |> Enum.map(&{profile, chain, &1})
-
-        _ ->
-          []
+      with {:ok, chain} <- ConfigStore.get_chain(profile, chain_id),
+           true <- ChainSleep.awake?(profile, chain) do
+        policies_for_reference(profile, chain_id, instance_id, chain)
+        |> Enum.map(&{profile, chain, &1})
+      else
+        _ -> []
       end
     end)
   end
@@ -50,7 +49,7 @@ defmodule Lasso.Providers.ObservationPolicy do
   def polls_heads?(profile, chain_id, provider_id) do
     with {:ok, chain} <- ConfigStore.get_chain(profile, chain_id),
          %{} = provider <- Enum.find(chain.providers, &(&1.id == provider_id)) do
-      policy = policy(chain, provider)
+      policy = chain |> policy(provider) |> ChainSleep.gate(profile, chain)
       policy.background_observations and policy.http_heads_interval_ms > 0
     else
       _missing -> false
