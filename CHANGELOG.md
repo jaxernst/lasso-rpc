@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When `:custom_origin_resolver` refuses a WebSocket upstream's host, the connect now fails as a local refusal (`{:local_capacity_rejection, :dial_refused}`), as an HTTP dial through `Dial` already did. It used to fail as a network error, which counted against the upstream's WebSocket circuit, so a host the resolver refuses could open that circuit.
 - A WebSocket frame that arrives in the same read as the upgrade response is no longer lost. Most often it is a close for a rejected key: the close was dropped, the TCP close after it looked like a dropped connection, and the socket dialled again with the same key. Those frames are now read as the connection's first, after it counts as connected.
 - A circuit breaker process that restarts while a half-open attempt is in flight no longer refuses every other request on that circuit until the attempt ends. It used to take over the attempt's lease and then drop its result. Now it starts with the lease free. The old attempt still runs to its own deadline, so the provider can briefly see two attempts.
+- The dashboard's caption for the `fastest` strategy says that timeouts count in the latency it ranks on. It used to say only successful requests count.
 
 ## [0.16.2] - 2026-12-30
 
