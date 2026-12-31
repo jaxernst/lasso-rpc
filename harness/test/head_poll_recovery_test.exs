@@ -18,59 +18,48 @@ defmodule Lasso.Harness.HeadPollRecoveryTest do
   @recovered_read {:answer, "0x30"}
   @recovered_head {:answer, "0x3e9"}
 
-  test "a head poll closes a half-open circuit and the recovered provider serves the next read" do
-    world(true, fn tenant, [down, _healthy] = fleets, signals ->
-      recovered_at = recover(tenant, fleets, signals)
+  test "a head poll closes a half-open circuit and the recovered provider serves reads again" do
+    world(true, fn tenant, [down, healthy] = fleets, signals ->
+      # The first head poll the recovering provider receives gets no answer until the release.
+      poll = make_ref()
+      recover(tenant, fleets, signals, [{:hold, poll}])
 
-      {outcome, reads} =
-        read_until_closed(tenant, fleets, signals, recovered_at + 10 * @interval_ms)
+      {polled?, reads} = read_until(tenant, fleets, 10, fn _reads -> held?(down, poll) end)
+      assert polled?, "no head poll reached the down provider; #{report(reads, down)}"
 
-      received = Fleet.drain(down)
+      refute event?(signals.closed, signals.instance),
+             "the circuit closed before a head poll was answered; #{report(reads, down)}"
 
-      report =
-        "outcome #{inspect(outcome)}; reads: #{inspect(Enum.frequencies(reads))}; " <>
-          "down received: #{inspect(wire(received))}"
+      assert Enum.all?(reads, &(&1 == {"0x20", [healthy.name]})),
+             "a read reached the down provider before a head poll was answered; " <>
+               report(reads, down)
 
-      assert outcome == :closed, report
+      assert :ok = Fleet.release(down, poll, @recovered_head)
 
-      assert Enum.any?(
-               received,
-               &(&1.request["method"] == "eth_blockNumber" and &1.action == @recovered_head)
-             ),
-             "the circuit closed before an answered head poll reached the down provider; #{report}"
+      {served?, reads} =
+        read_until(tenant, fleets, 10, &(List.first(&1) == {"0x30", [down.name]}))
 
-      assert {"0x30", [down.name]} == read(tenant, fleets)
+      assert served?, "the down provider did not serve again; #{report(reads, down)}"
     end)
   end
 
   test "with head polls off, a half-open circuit beside a healthy peer stays half-open" do
     world(false, fn tenant, [down, healthy] = fleets, signals ->
-      recover(tenant, fleets, signals)
-      cursor = length(Fleet.drain(down))
+      recover(tenant, fleets, signals, [])
+      received = wire(down)
       Settle.event(signals.half_open, signals.match, 5_000)
 
-      window_ms = 5 * @interval_ms
+      {_done?, reads} = read_until(tenant, fleets, 5, fn _reads -> false end)
 
-      {outcome, reads} =
-        read_until_closed(
-          tenant,
-          fleets,
-          signals,
-          System.monotonic_time(:millisecond) + window_ms
-        )
-
-      since = Fleet.drain(down) |> Enum.drop(cursor)
-
-      report =
-        "outcome #{inspect(outcome)}; reads: #{inspect(Enum.frequencies(reads))}; " <>
-          "down received: #{inspect(wire(since))}"
-
-      assert outcome == :open, report
       assert reads != []
-      assert Enum.all?(reads, &(&1 == [healthy.name])), report
+      assert Enum.all?(reads, &(&1 == {"0x20", [healthy.name]})), report(reads, down)
 
-      refute Enum.any?(since, &(&1.request["method"] in ["eth_getBalance", "eth_blockNumber"])),
-             report
+      # An attempt would reach the provider, and its outcome would close or reopen the circuit.
+      assert wire(down) == received, report(reads, down)
+
+      for {name, signal} <- Map.take(signals, [:opened, :half_open, :closed]) do
+        refute event?(signal, signals.instance), "#{name} fired; #{report(reads, down)}"
+      end
     end)
   end
 
@@ -95,8 +84,7 @@ defmodule Lasso.Harness.HeadPollRecoveryTest do
           half_open: Settle.listen([:lasso, :circuit_breaker, :proactive_recovery]),
           closed: Settle.listen([:lasso, :circuit_breaker, :close]),
           match: &(&1.instance_id == instance and &1.transport == :http),
-          instance: instance,
-          down: down.pid
+          instance: instance
         }
 
         fun.(tenant, fleets, signals)
@@ -109,8 +97,8 @@ defmodule Lasso.Harness.HeadPollRecoveryTest do
   end
 
   # Opens the down provider's circuit with failing reads and head polls, then lets it answer
-  # every read and head poll again, and returns when it did.
-  defp recover(tenant, [down, healthy] = fleets, signals) do
+  # every read again and every head poll after `polls`.
+  defp recover(tenant, [down, healthy] = fleets, signals, polls) do
     Fleet.script(healthy, "eth_getBalance", [], {:answer, "0x20"})
     Fleet.script(down, "eth_getBalance", [], @unavailable)
     Fleet.script(down, "eth_blockNumber", [], @unavailable)
@@ -127,40 +115,36 @@ defmodule Lasso.Harness.HeadPollRecoveryTest do
     for _ <- 1..3, do: assert({"0x20", [healthy.name]} == read(tenant, fleets))
 
     Fleet.script(down, "eth_getBalance", [], @recovered_read)
-    Fleet.script(down, "eth_blockNumber", [], @recovered_head)
-    System.monotonic_time(:millisecond)
+    Fleet.script(down, "eth_blockNumber", polls, @recovered_head)
   end
 
-  # Keeps reading until the down provider's circuit closes, a read reaches it first, or the
-  # deadline passes, and returns the fleets each read reached.
-  defp read_until_closed(tenant, fleets, signals, deadline, reads \\ []) do
-    outcome = closed_or_read(signals)
+  # Keeps reading until `done?` accepts the reads so far, newest first, or the head intervals
+  # pass. Returns whether it did, with each read's result and the fleets it reached.
+  defp read_until(tenant, fleets, intervals, done?) do
+    deadline = System.monotonic_time(:millisecond) + intervals * @interval_ms
+    read_until(tenant, fleets, deadline, done?, [])
+  end
 
+  defp read_until(tenant, fleets, deadline, done?, reads) do
     cond do
-      outcome != nil ->
-        {outcome, Enum.reverse(reads)}
+      done?.(reads) ->
+        {true, reads}
 
       System.monotonic_time(:millisecond) >= deadline ->
-        {:open, Enum.reverse(reads)}
+        {false, reads}
 
       true ->
-        {_result, sends} = read(tenant, fleets)
+        read = read(tenant, fleets)
         Process.sleep(50)
-        read_until_closed(tenant, fleets, signals, deadline, [sends | reads])
+        read_until(tenant, fleets, deadline, done?, [read | reads])
     end
   end
 
-  # A read in flight as the circuit closes may be routed to the down provider just after, so
-  # the order the two arrived in decides, not the read's result.
-  defp closed_or_read(%{closed: %{id: ref}, instance: instance, down: down}) do
+  defp held?(%{pid: pid}, token) do
     receive do
-      {:surface, ^ref, _event, _measurements, %{instance_id: ^instance, transport: :http}} ->
-        :closed
-
-      {:fleet, ^down, %{request: %{"method" => "eth_getBalance"}, action: @recovered_read}} ->
-        :read_before_close
+      {:fleet, ^pid, %{action: {:hold, ^token}}} -> true
     after
-      0 -> nil
+      0 -> false
     end
   end
 
@@ -188,5 +172,13 @@ defmodule Lasso.Harness.HeadPollRecoveryTest do
     end
   end
 
-  defp wire(reports), do: Enum.map(reports, &{&1.request["method"], elem(&1.action, 0)})
+  # The reads and head polls the provider received; identity probes don't use the circuit.
+  defp wire(fleet) do
+    for %{request: %{"method" => method}, action: action} <- Fleet.drain(fleet),
+        method in ["eth_getBalance", "eth_blockNumber"],
+        do: {method, elem(action, 0)}
+  end
+
+  defp report(reads, down),
+    do: "reads: #{inspect(Enum.frequencies(reads))}; down received: #{inspect(wire(down))}"
 end
