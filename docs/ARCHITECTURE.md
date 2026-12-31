@@ -694,7 +694,9 @@ each holds, what it claims and how operator keys are inferred (`SiblingLast.oper
 `verify_logs` names the level
 of a request the check started for, and is absent otherwise, so a request at `off` gets the same
 `log_check` as without the check. A request at `full` can still return an unverified answer. At
-`off`, the ordinary row filter check still runs.
+`off`, the ordinary row filter check still runs. This release accepts only `off`, so
+`completeness` and `log_contents` are always `unverified`, and `checked_blocks` and
+`evidence_basis` are absent.
 `canonicality` stays `unverified`. Any other answer,
 including a held answer served after its alternates failed, keeps all three `unverified`. A
 matched empty result shows only that no returned row broke the filter, not that the range has
