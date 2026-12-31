@@ -20,8 +20,8 @@ defmodule Lasso.ReadStepBackTest do
 
     on_exit(fn ->
       File.write!(path, contents)
-      assert :ok = Commands.reload()
       Application.put_all_env(lasso: clients)
+      assert :ok = Commands.reload()
     end)
 
     {:ok, path: path}
@@ -93,10 +93,45 @@ defmodule Lasso.ReadStepBackTest do
     assert asked() == [3, 0]
   end
 
-  # The first try ends at 1,200 ms, so Lasso never sees these answers and can't tell them from none.
-  test "answers that always come after the try has ended count as hangs", ctx do
+  # The first try ends at 1,200 ms and closes its HTTP request, so Lasso never sees these answers.
+  test "over HTTP, answers that always come after the try has ended count as hangs", ctx do
     publish(ctx, [%{"eth_getBalance" => @answer}, %{"eth_getBalance" => @answer}])
     pace(1, 1_500)
+
+    for _ <- 1..3, do: assert(%{"result" => "0x10"} = read())
+    assert asked() == [2, 3]
+  end
+
+  test "over WebSocket, an answer that comes after the try has ended clears its hang", ctx do
+    publish(ctx, [%{"eth_getBalance" => @answer}, %{"eth_getBalance" => @answer}])
+    connect(ctx)
+    pace(1, 1_500)
+
+    for _ <- 1..3, do: assert(%{"result" => "0x10"} = read("eth_getBalance", "?transport=ws"))
+    assert asked() == [3, 3]
+  end
+
+  test "an answer outweighs the hangs of reads that began before it", ctx do
+    publish(ctx, [
+      %{"eth_getBalance" => {[{:hold, :hang}, {:hold, :hang}], {:answer, "0x10"}}},
+      %{"eth_getBalance" => @answer}
+    ])
+
+    older = for _ <- 1..2, do: Task.async(fn -> read() end)
+    for _ <- 1..2, do: assert_receive({:fleet, _pid, %{action: {:hold, :hang}}}, 1_000)
+    Process.sleep(300)
+    assert %{"result" => "0x10"} = read()
+    assert asked() == [3, 0]
+
+    assert [%{"result" => "0x10"}, %{"result" => "0x10"}] = Task.await_many(older)
+    assert %{"result" => "0x10"} = read()
+    assert asked() == [4, 2]
+  end
+
+  test "a route that hangs steps back even where the method's routes list it first", ctx do
+    fleets = publish(ctx, [%{"eth_getBalance" => @hang}, %{"eth_getBalance" => @answer}])
+    routes = for {fleet, n} <- Enum.with_index(fleets, 1), do: {fleet, n, %{}}
+    configure(ctx, routes, %{routes: %{"eth_getBalance" => %{"prefer" => ["p1", "p2"]}}})
 
     for _ <- 1..3, do: assert(%{"result" => "0x10"} = read())
     assert asked() == [2, 3]
@@ -224,9 +259,7 @@ defmodule Lasso.ReadStepBackTest do
 
   test "one transport of a provider steps back while its other keeps serving", ctx do
     [p1] = publish(ctx, [%{"eth_getBalance" => {[], {:respond, &hang_on_http/2}}}])
-    configure(ctx, [{p1, 1, %{ws_url: p1.ws_url}}])
-    connected? = fn -> match?(%{"result" => _}, read("eth_getCode", "?transport=ws")) end
-    assert Enum.any?(1..50, fn _ -> connected?.() or Process.sleep(100) != :ok end)
+    connect(ctx)
 
     for _ <- 1..3, do: assert(%{"result" => "0x10"} = read())
 
@@ -234,6 +267,18 @@ defmodule Lasso.ReadStepBackTest do
       for %{request: %{"method" => "eth_getBalance"}} = c <- Fleet.drain(p1), do: c.transport
 
     assert calls == [:http, :ws, :http, :ws, :ws]
+  end
+
+  # Gives every provider a WebSocket and waits until each one serves reads.
+  defp connect(ctx) do
+    fleets = Process.get(:fleets)
+    configure(ctx, for({f, n} <- Enum.with_index(fleets, 1), do: {f, n, %{ws_url: f.ws_url}}))
+
+    for %{name: name} <- fleets do
+      query = "?transport=ws&provider_override=#{name}"
+      connected? = fn -> match?(%{"result" => _}, read("eth_getCode", query)) end
+      assert Enum.any?(1..50, fn _ -> connected?.() or Process.sleep(100) != :ok end)
+    end
   end
 
   defp hang_on_http(_request, :http), do: {:hold, :hang}
@@ -303,9 +348,10 @@ defmodule Lasso.ReadStepBackTest do
     fleets
   end
 
-  defp configure(ctx, routes), do: write(ctx.path, "public", %{31_337 => routes})
+  defp configure(ctx, routes, settings \\ %{}),
+    do: write(ctx.path, "public", %{31_337 => routes}, settings)
 
-  defp write(path, slug, chains) do
+  defp write(path, slug, chains, settings \\ %{}) do
     chains =
       for {chain_id, routes} <- chains, into: %{} do
         providers =
@@ -319,7 +365,7 @@ defmodule Lasso.ReadStepBackTest do
             })
           end
 
-        {"chain-#{chain_id}", %{chain_id: chain_id, providers: providers}}
+        {"chain-#{chain_id}", Map.merge(settings, %{chain_id: chain_id, providers: providers})}
       end
 
     config = Jason.encode!(%{chains: chains})

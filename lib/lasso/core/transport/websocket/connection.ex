@@ -96,7 +96,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   alias Lasso.Core.Transport.UpstreamResponse.Validated
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.Providers.{Catalog, SocketSupervisor}
-  alias Lasso.RPC.{ProviderCapacity, Response}
+  alias Lasso.RPC.{ProviderCapacity, ReadStepBack, Response}
   alias Lasso.RPC.Transport.WebSocket.{Client, Endpoint, Handler}
   alias LassoCore.Reconnect
 
@@ -109,6 +109,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   # Configurable so tests can disable jitter; defaults to 3s in dev/prod.
   @default_startup_jitter_ms 3_000
   @default_transport_pending_limit 256
+  @late_answer_limit 256
   @default_send_cleanup_ms 100
   @max_diagnostic_count 9_223_372_036_854_775_807
 
@@ -182,6 +183,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       reconnect_attempts: 0,
       pending_requests: %{},
       transport_pending: %{},
+      late_answers: [],
       control_sends: %{},
       transport_pending_limit: transport_pending_limit(),
       transport_diagnostics: %{},
@@ -301,6 +303,11 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       {:cancel_transport, transport_id, generation, token}
     )
   end
+
+  @doc "Has an answer to a read that timed out bring its route back from a step back."
+  @spec await_late_answer(String.t(), String.t(), {String.t(), :ws}, String.t()) :: :ok
+  def await_late_answer(socket_id, transport_id, route, method),
+    do: GenServer.cast(via_socket(socket_id), {:await_late_answer, transport_id, route, method})
 
   # Stagger a socket's first connect with a random delay so it does not synchronize with
   # sibling sockets to the same CDN. When the jitter window is 0 (e.g. in tests) it
@@ -831,6 +838,12 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   @impl true
   def handle_cast({:cancel_transport, transport_id, generation, token}, state) do
     {:noreply, cancel_transport_by_key(state, transport_id, generation, token)}
+  end
+
+  # Most of these never come, so the oldest make room.
+  def handle_cast({:await_late_answer, transport_id, route, method}, state) do
+    late = Enum.take([{transport_id, route, method} | state.late_answers], @late_answer_limit)
+    {:noreply, %{state | late_answers: late}}
   end
 
   defp handle_authorized_request(
@@ -2448,10 +2461,23 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       %{generation: ^generation, connection: ^connection} = pending ->
         state
         |> remove_transport_entry(transport_id, pending)
-        |> increment_transport_diagnostic(:late_or_uncorrelated_response)
+        |> late_answer(transport_id)
 
       _missing_or_stale ->
-        increment_transport_diagnostic(state, :late_or_uncorrelated_response)
+        late_answer(state, transport_id)
+    end
+  end
+
+  defp late_answer(state, transport_id) do
+    state = increment_transport_diagnostic(state, :late_or_uncorrelated_response)
+
+    case List.keytake(state.late_answers, transport_id, 0) do
+      {{_id, route, method}, rest} ->
+        ReadStepBack.answered(route, method)
+        %{state | late_answers: rest}
+
+      nil ->
+        state
     end
   end
 

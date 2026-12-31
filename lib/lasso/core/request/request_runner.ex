@@ -21,6 +21,7 @@ defmodule Lasso.RPC.RequestRunner do
 
   alias Lasso.RPC.RequestPipeline, as: Shell
   alias Lasso.RPC.Response.Capacity
+  alias Lasso.RPC.Transport.WebSocket.Connection
   alias LassoCore.{Budget, Classify, Ending, Engine, Request}
 
   # Log evidence verdicts that hold an answer while the request's other candidates are tried. A
@@ -808,21 +809,25 @@ defmodule Lasso.RPC.RequestRunner do
     })
   end
 
-  # On `/priority`, any answer shows the route isn't hung on the method. A timeout suggests it is,
-  # unless the attempt got less than half the method's time: a slow answer needs longer than the
-  # little a late try is left.
+  # On reads routed by priority, any answer shows the route isn't hung on the method. A timeout
+  # suggests it is, unless the attempt got less than half the method's time: a slow answer needs
+  # longer than the little a late try is left.
   defp note_hang(%{walk: %{ctx: %{opts: %{strategy: :priority}} = ctx} = walk} = state, ending) do
     route = {walk.channel.instance_id, walk.channel.transport}
 
     cond do
+      RequestContext.execution_safety(ctx) != :replay_safe ->
+        state
+
       match?(Ending.response(), ending) ->
         ReadStepBack.answered(route, ctx.method)
         state
 
       match?(Ending.deadline(dispatch_certainty: :dispatched), ending) and
-        RequestContext.execution_safety(ctx) == :replay_safe and
           Ending.latency_ms(ending) * 2 >= MethodPolicy.timeout_for(ctx.method) ->
-        %{state | hung: [route | state.hung]}
+        await_late_answer(walk, route)
+        began = ReadStepBack.now() - trunc(Ending.latency_ms(ending))
+        %{state | hung: [{route, began} | state.hung]}
 
       true ->
         state
@@ -831,9 +836,16 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp note_hang(state, _ending), do: state
 
+  # Only a WebSocket outlives the attempt, so only there can a late answer still be seen.
+  defp await_late_answer(%{channel: %{raw_channel: %{socket_id: socket_id}}, ctx: ctx}, route) do
+    Connection.await_late_answer(socket_id, ctx.prepared_request.transport_id, route, ctx.method)
+  end
+
+  defp await_late_answer(_walk, _route), do: :ok
+
   # Hangs count once per read, when another route answers it.
   defp count_hangs(%{walk: %{ctx: ctx}, hung: hung} = state) do
-    Enum.each(hung, &ReadStepBack.hung(&1, ctx.method))
+    Enum.each(hung, fn {route, began} -> ReadStepBack.hung(route, ctx.method, began) end)
     %{state | hung: []}
   end
 
