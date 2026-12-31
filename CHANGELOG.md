@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Configured provider credentials echoed in hex revert data on code 3 are masked with `*` while keeping the revert decodable.
+- Configured provider credentials echoed in hex data in execution reverts are masked with `*` while keeping the revert decodable.
 - A read that was sent and passed its deadline while the configuration was republished now gets the answer it would get with no provider left to try, usually `-32007 Request timeout`. It used to get `-32000 Request deadline exhausted`. A log read still gets an earlier provider's block range advice first.
 - `BenchmarkStore.get_recent_calls/3` keeps its 30-second window and newest-first order when the system clock steps. It also reads only the newest rows, where it used to scan a chain's whole table, up to 86,400 rows, in the process that records every call.
 - A successful configuration reload now ends the background retry left by an earlier failed one. The retry used to read the whole configuration again up to about 30 seconds later, and one already running could put back the older configuration it had read.

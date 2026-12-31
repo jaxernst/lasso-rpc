@@ -348,6 +348,17 @@ defmodule Lasso.ConfiguredValuesReplyTest do
     end
   end
 
+  test "a revert under another error code stays decodable without the configured value", ctx do
+    register(ctx, [{:first, "/v3/#{ctx.first.key}", 1}])
+    header = ctx.first.header
+    sent = revert("bad credential " <> header)
+    returned = revert("bad credential " <> :binary.copy("*", byte_size(header)))
+    answer(ctx, :first, {-32_000, "upstream error", sent})
+
+    reply = http(ctx.chain, "eth_call", @call)
+    assert %{"code" => -32_000, "data" => ^returned} = reply["error"]
+  end
+
   test "a revert that echoes a plain word auth header is covered", ctx do
     ctx = put_in(ctx.first.header, "dummy-auth-word")
     register(ctx, [{:first, "/v3", 1}])

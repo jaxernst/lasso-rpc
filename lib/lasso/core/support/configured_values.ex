@@ -6,6 +6,7 @@ defmodule Lasso.Core.Support.ConfiguredValues do
   """
 
   alias Lasso.Providers.ProviderHeaders
+  alias LassoCore.Classify
 
   # Process state keeps its values wrapped, so a stacktrace or crash report that inspects the
   # state shows none of them.
@@ -19,6 +20,8 @@ defmodule Lasso.Core.Support.ConfiguredValues do
   @plain_word ~r/^[A-Za-z]{1,15}(?:[-_.][A-Za-z]{1,15})*$/
   @hex ~r/^0x[0-9a-fA-F]*$/
   @address ~r/^0x[0-9a-fA-F]{40}$/
+  @hex_digits ~r/^[0-9a-fA-F]+$/
+  @percent_escape ~r/%[0-9a-fA-F]{2}/
 
   @doc """
   Lists `provider`'s values: key, URL user and password, the Basic credential made from them,
@@ -103,21 +106,37 @@ defmodule Lasso.Core.Support.ConfiguredValues do
   def hide(values) when is_list(values), do: %__MODULE__{values: values}
 
   @doc """
-  Replaces `values` in a JSON-RPC error's message and data. Hex revert data, on code 3, stays
-  decodable: each byte of a value it echoes becomes `*` (`2a`), so its length and every other
-  byte stay. The value is found as text of 8 or more characters, or as 16 or more hex digits. A
-  plain word is covered only when it is one of `credentials`.
+  Replaces `values` in a JSON-RPC error's message and data. Hex data on an execution
+  revert stays decodable: each byte of a value it echoes becomes `*` (`2a`), so its
+  length and every other byte stay. The value is found as text of 8 or more
+  characters, or as 16 or more hex digits. A plain word is covered only when it is
+  one of `credentials`.
   """
   @spec replace(map(), [String.t()] | t(), [String.t()]) :: map()
   def replace(error, values, credentials \\ [])
 
-  def replace(%{code: 3} = error, values, credentials) do
-    data = mask_revert(error.data, values, credentials)
-    %{error | message: mask(error.message, values), data: data}
+  def replace(error, %__MODULE__{values: values}, credentials),
+    do: replace(error, values, credentials)
+
+  def replace(error, [], _credentials), do: error
+
+  def replace(error, values, credentials) do
+    redact = redactor(values)
+    message = redact_term(error.message, redact)
+
+    data =
+      if execution_revert?(error),
+        do: mask_revert(error.data, values, credentials, redact),
+        else: redact_term(error.data, redact)
+
+    %{error | message: message, data: data}
   end
 
-  def replace(error, values, _credentials),
-    do: %{error | message: mask(error.message, values), data: mask(error.data, values)}
+  defp execution_revert?(%{code: 3}), do: true
+  defp execution_revert?(%{category: :execution_revert}), do: true
+
+  defp execution_revert?(%{code: code, message: message, data: data}),
+    do: Classify.categorize(code, message, data) == :execution_revert
 
   @doc """
   Replaces `values`, as given, percent-encoded (with escapes in any case) and with `/`
@@ -135,25 +154,23 @@ defmodule Lasso.Core.Support.ConfiguredValues do
     _kind, _reason -> @unprintable
   end
 
-  defp mask_revert(value, %__MODULE__{values: values}, credentials),
-    do: mask_revert(value, values, credentials)
-
-  defp mask_revert(value, [], _credentials), do: value
-
-  defp mask_revert(value, values, credentials) do
-    redact = redactor(values)
+  defp mask_revert(value, values, credentials, redact) do
     digits = values |> Enum.filter(&hex_key?/1) |> Enum.map(&String.replace_prefix(&1, "0x", ""))
-    digits = pattern(digits)
+    digits = matcher(digits)
     # A plain word that isn't a credential, such as a network name in a query, can be a
     # contract's own text.
     encoded = Enum.reject(values, &(&1 =~ @plain_word and &1 not in credentials))
-    encoded = encoded |> forms() |> pattern()
+    encoded = encoded |> forms() |> matcher()
 
-    text(value, fn string ->
+    redact_term(value, fn string ->
       if string =~ @hex,
         do: string |> star_digits(digits) |> star_text(encoded),
         else: redact.(string)
     end)
+  end
+
+  defp redact_term(value, redact) do
+    text(value, redact)
   catch
     _kind, _reason -> @unprintable
   end
@@ -177,20 +194,17 @@ defmodule Lasso.Core.Support.ConfiguredValues do
       digits |> String.graphemes() |> Enum.uniq() |> length() < 4
   end
 
-  defp star_digits(hex, nil), do: hex
-
   defp star_digits(hex, pattern) do
-    Regex.replace(pattern, hex, fn digits ->
-      "2a" |> String.duplicate(byte_size(digits)) |> binary_part(0, byte_size(digits))
+    replace_matches(hex, pattern, fn length ->
+      "2a" |> :binary.copy(div(length + 1, 2)) |> binary_part(0, length)
     end)
   end
 
-  defp star_text(hex, nil), do: hex
+  defp star_text(hex, {nil, nil}), do: hex
 
   defp star_text("0x" <> digits = hex, pattern) do
     with {:ok, bytes} <- Base.decode16(digits, case: :mixed),
-         starred when starred != bytes <-
-           Regex.replace(pattern, bytes, &String.duplicate("*", byte_size(&1))) do
+         starred when starred != bytes <- replace_matches(bytes, pattern, &:binary.copy("*", &1)) do
       "0x" <> Base.encode16(starred, case: :lower)
     else
       _ -> hex
@@ -214,36 +228,64 @@ defmodule Lasso.Core.Support.ConfiguredValues do
     _kind, _reason -> @unprintable
   end
 
-  # One pattern of every form, longest first, whose percent escapes match in any case. A
-  # hex form matches in any case too, since an upstream may echo a hex key in upper case.
-  defp pattern([]), do: nil
-
-  defp pattern(forms) do
-    forms
-    |> Enum.sort_by(&byte_size/1, :desc)
-    |> Enum.map_join("|", fn form ->
-      escaped =
-        Regex.replace(~r/%([0-9A-Fa-f])([0-9A-Fa-f])/, Regex.escape(form), fn _, a, b ->
-          "%[#{String.upcase(a)}#{String.downcase(a)}][#{String.upcase(b)}#{String.downcase(b)}]"
-        end)
-
-      if form =~ ~r/^[0-9a-fA-F]+$/, do: "(?i:#{escaped})", else: escaped
-    end)
-    |> Regex.compile!()
+  # Match literals, so long headers don't depend on a regex engine's pattern-size limit.
+  # Normalize a search copy only. The byte offsets still refer to the original string.
+  defp matcher(forms) do
+    {hex, other} = Enum.split_with(forms, &(&1 =~ @hex_digits))
+    {compile_literals(hex, &fold_hex/1), compile_literals(other, &fold_escapes/1)}
   end
+
+  defp compile_literals([], _normalize), do: nil
+
+  defp compile_literals(forms, normalize),
+    do: forms |> Enum.map(normalize) |> Enum.uniq() |> :binary.compile_pattern()
+
+  defp fold_hex(string), do: Regex.replace(~r/[A-F]/, string, &String.downcase/1)
+
+  defp fold_escapes(string) do
+    if :binary.match(string, "%") == :nomatch,
+      do: string,
+      else: Regex.replace(@percent_escape, string, &String.downcase/1)
+  end
+
+  defp matches(_string, nil, _normalize), do: []
+  defp matches(string, pattern, normalize), do: :binary.matches(normalize.(string), pattern)
+
+  defp replace_matches(string, {hex, other}, replacement) do
+    case matches(string, hex, &fold_hex/1) ++ matches(string, other, &fold_escapes/1) do
+      [] ->
+        string
+
+      spans ->
+        {parts, offset} =
+          spans
+          |> Enum.sort()
+          |> Enum.reduce([], &join_overlaps/2)
+          |> Enum.reverse()
+          |> Enum.reduce({[], 0}, fn {start, length}, {parts, offset} ->
+            {[parts, binary_part(string, offset, start - offset), replacement.(length)],
+             start + length}
+          end)
+
+        IO.iodata_to_binary([parts, binary_part(string, offset, byte_size(string) - offset)])
+    end
+  end
+
+  defp join_overlaps({start, length}, [{prev, size} | rest]) when start < prev + size,
+    do: [{prev, max(size, start + length - prev)} | rest]
+
+  defp join_overlaps(span, spans), do: [span | spans]
 
   # A hex value, such as a hash or balance, has only values of 16 or more characters
   # replaced, such as a hex key it echoes; a shorter one could match by chance.
   defp redactor(values) do
     forms = forms(values)
-    all = pattern(forms)
-    long = forms |> Enum.filter(&(byte_size(&1) >= 16)) |> pattern()
+    all = matcher(forms)
+    long = forms |> Enum.filter(&(byte_size(&1) >= 16)) |> matcher()
 
     fn string ->
-      case if(string =~ @hex, do: long, else: all) do
-        nil -> string
-        pattern -> Regex.replace(pattern, string, @placeholder)
-      end
+      pattern = if string =~ @hex, do: long, else: all
+      replace_matches(string, pattern, fn _ -> @placeholder end)
     end
   end
 

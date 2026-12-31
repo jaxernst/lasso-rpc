@@ -97,6 +97,31 @@ defmodule Lasso.Core.Support.ConfiguredValuesTest do
     end
   end
 
+  test "replace/3 keeps errors readable with a 6000-character authorization value" do
+    key = Base.encode64(:binary.copy("synthetic", 500))
+    assert byte_size(key) == 6_000
+    provider = %{auth_headers: %{"authorization" => "Bearer " <> key}}
+    values = ConfiguredValues.of(provider)
+    credentials = ConfiguredValues.credentials(provider)
+    ordinary = JError.new(3, "execution reverted", data: "0xCAFE0001")
+    assert ConfiguredValues.replace(ordinary, values, credentials) == ordinary
+
+    echoed = JError.new(3, "echo: " <> key, data: revert("echo: " <> key))
+    masked = ConfiguredValues.replace(echoed, values, credentials)
+    assert masked.message == "echo: <redacted>"
+    assert masked.data == revert("echo: " <> :binary.copy("*", 6_000))
+  end
+
+  test "replace/3 keeps a non-code-3 revert decodable when it echoes a key" do
+    key = "dummy-auth-word"
+    data = revert("bad key " <> key) <> @hex_key
+    error = JError.new(-32_000, "upstream error", data: %{"data" => data})
+    masked = ConfiguredValues.replace(error, [key, @hex_key], [key])
+
+    assert masked.code == -32_000
+    assert masked.data == %{"data" => revert("bad key ***************") <> :binary.copy("2a", 16)}
+  end
+
   test "replace/2 covers a hex key's digits in revert data at the same length" do
     covered = String.duplicate("2a", 16)
 
