@@ -32,9 +32,7 @@ defmodule Lasso.Core.Support.LogRangeLimit do
     "block range exceeded",
     "range too large",
     "range is too large",
-    "ranges over",
-    "getlogs request exceeded max allowed range",
-    "eth_getlogs requests with up to"
+    "ranges over"
   ]
   @result_patterns [
     "query returned more than",
@@ -48,10 +46,12 @@ defmodule Lasso.Core.Support.LogRangeLimit do
     "response size exceeded"
   ]
   @patterns @span_patterns ++ @result_patterns
-  # Range wordings that name a plan under codes other than -32600.
-  @plan_wordings [
+  @plan_span_patterns [
     "getlogs request exceeded max allowed range",
-    "eth_getlogs requests with up to",
+    "eth_getlogs requests with up to"
+  ]
+  # Range wordings that name a plan under codes other than -32600.
+  @plan_wordings @plan_span_patterns ++ [
     "eth_getlogs is limited to a",
     "free plan",
     "free tier"
@@ -80,7 +80,7 @@ defmodule Lasso.Core.Support.LogRangeLimit do
     error = JError.from(reason, opts)
     params = Keyword.get(opts, :params)
     local? = local_response_too_large?(error)
-    wording = if not local?, do: provider_range_wording(error)
+    wording = if not local?, do: provider_range_wording(error, opts[:request_origin])
     single_block? = (local? or wording != nil) and single_block?(opts)
 
     cond do
@@ -219,26 +219,32 @@ defmodule Lasso.Core.Support.LogRangeLimit do
   defp within_cap(hint, _cap), do: hint
 
   # Refusal wordings that state a cap, in precedence order. Each captures the number. A number
-  # of blocks counts both ends, so it allows a span one lower. "Limited to a N range" does not
-  # say how it counts, so it takes that lower reading. "Ranges over N blocks are not supported
-  # on free plan" refuses only spans above N; other endings give no cap.
+  # of blocks counts both ends, so it allows a span one lower.
   defp stated_cap_patterns,
     do: [
       {~r/\brange \d[\d,]* exceeds limit of\s+(\d[\d,]*)\b/i, :blocks},
       {~r/\bblock range greater than\s+(\d[\d,]*)\s+max\b/i, :span},
       {~r/\beth_getlogs is limited to\s+(\d[\d,]*)\s+block range\b/i, :span},
-      {~r/\beth_getlogs is limited to\s+an?\s+(\d[\d,]*)\s+range\b/i, :blocks},
-      {~r/\beth_getlogs requests with up to\s+(?:an?\s+)?(\d[\d,]*)\s+block range\b/i, :blocks},
-      {~r/\branges over\s+(\d[\d,]*)\s+blocks are not supported on free plan\b/i, :span},
       {~r/\bquery spans\s+\d[\d,]*\s+blocks(?:\s+\([^()\r\n]*\))?,\s*but only\s+(\d[\d,]*)\s+are allowed for this request\b/i,
        :blocks},
       {~r/\bmaximum allowed number of requested blocks is\s+(\d[\d,]*)\b/i, :blocks},
       {~r/\bblock range\b[^\r\n]*?\bmaximum allowed is\s+(\d[\d,]*)\s+blocks\b/i, :blocks}
     ]
 
+  # Caps of a plan. "Limited to a N range" does not say how it counts, so it takes the lower
+  # reading. "Ranges over N blocks are not supported on free plan" refuses only spans above N;
+  # other endings give no cap.
+  defp plan_cap_patterns,
+    do: [
+      {~r/\beth_getlogs is limited to\s+an?\s+(\d[\d,]*)\s+range\b/i, :blocks},
+      {~r/\beth_getlogs requests with up to\s+(?:an?\s+)?(\d[\d,]*)\s+block range\b/i, :blocks},
+      {~r/\branges over\s+(\d[\d,]*)\s+blocks are not supported on free plan\b/i, :span}
+    ]
+
   defp cap_patterns,
     do:
       stated_cap_patterns() ++
+        plan_cap_patterns() ++
         [
           {~r/max(?:imum)?(?: block range)?(?: is\s+|[:=\s]+)(\d[\d,]*)\s*blocks?\b(?! range)/i,
            :blocks},
@@ -333,20 +339,21 @@ defmodule Lasso.Core.Support.LogRangeLimit do
   end
 
   @doc """
-  Whether an upstream plan restriction refuses an eth_getLogs block range.
+  Whether an upstream plan restriction refuses an eth_getLogs block range that a gap fill
+  splits.
 
-  A caller that can narrow the range recognizes here a refusal the pipeline did
-  not translate. A plan restriction without range wording, such as a method the
-  plan excludes, does not qualify.
+  The pipeline returns such a refusal to a system read as the upstream's own error. A plan
+  restriction without range wording, such as a method the plan excludes, does not qualify.
+  Neither does `eth_getLogs is limited to`: its range can be so small that splitting would
+  spend the recovery deadline another source needs.
   """
   @spec plan_range_refusal?(term()) :: boolean()
   def plan_range_refusal?(%JError{message: message} = error)
       when is_binary(message) do
-    plan_restriction?(error) and
-      message
-      |> String.slice(0, 4_096)
-      |> String.downcase()
-      |> String.contains?(["block range" | @patterns])
+    text = String.downcase(message)
+
+    text |> String.slice(0, 4_096) |> String.contains?(["block range" | @patterns]) and
+      plan_restriction?(%{error | message: String.replace(text, "eth_getlogs is limited to", "")})
   end
 
   def plan_range_refusal?(_reason), do: false
@@ -365,20 +372,31 @@ defmodule Lasso.Core.Support.LogRangeLimit do
 
   defp local_response_too_large?(_error), do: false
 
-  defp provider_range_wording(%JError{category: category, message: message})
+  defp provider_range_wording(%JError{category: category, message: message} = error, origin)
        when category in @provider_categories and is_binary(message) do
     text = String.slice(message, 0, 4_096)
 
-    if not invalid_argument?(text) and range_wording?(text), do: text
+    if not invalid_argument?(text) and range_refusal?(error, text, origin), do: text
   end
 
-  defp provider_range_wording(_error), do: nil
+  defp provider_range_wording(_error, _origin), do: nil
 
-  defp range_wording?(text) do
-    lower = String.downcase(text)
+  # A gap fill splits a translated refusal, so a system read keeps a plan's refusal as the
+  # upstream's own error, and `plan_range_refusal?/1` decides whether to split it.
+  defp range_refusal?(error, text, :system),
+    do: not plan_restriction?(error) and range_wording?(text, @patterns, stated_cap_patterns())
 
-    String.contains?(lower, @patterns) or
-      Enum.any?(stated_cap_patterns(), fn {pattern, _unit} -> Regex.match?(pattern, text) end)
+  defp range_refusal?(_error, text, _origin) do
+    range_wording?(
+      text,
+      @patterns ++ @plan_span_patterns,
+      stated_cap_patterns() ++ plan_cap_patterns()
+    )
+  end
+
+  defp range_wording?(text, wordings, caps) do
+    String.contains?(String.downcase(text), wordings) or
+      Enum.any?(caps, fn {pattern, _unit} -> Regex.match?(pattern, text) end)
   end
 
   defp result_wording?(text), do: String.contains?(String.downcase(text), @result_patterns)

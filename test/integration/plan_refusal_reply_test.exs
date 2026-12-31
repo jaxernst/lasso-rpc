@@ -10,6 +10,39 @@ defmodule Lasso.PlanRefusalReplyTest do
   @one_block [%{"fromBlock" => "0x100", "toBlock" => "0x100"}]
   @wide [%{"fromBlock" => "0x100", "toBlock" => "0x1ff"}]
 
+  # These codes name no plan, so the wording alone keeps them from reading as missing history.
+  for {code, message} <- [
+        {-32_000, "Free tier max block range is 10. Upgrade your plan."},
+        {35, "ranges over 100 blocks are not supported on free plan"}
+      ] do
+    test "a one-block plan refusal under #{code} moves on to a peer that serves it", %{
+      chain: chain
+    } do
+      error = %{"code" => unquote(code), "message" => unquote(message), "data" => nil}
+      setup_providers([refusing("plan", 1, error), serving("peer", 2)])
+
+      assert ask(:http, chain, @one_block)["result"] == []
+      assert calls() == ["plan", "peer"]
+    end
+
+    test "a one-block plan refusal under #{code} from every provider stays a provider's own", %{
+      chain: chain
+    } do
+      [first, second] =
+        for plan <- ["first", "second"],
+            do: %{
+              "code" => unquote(code),
+              "message" => unquote(message),
+              "data" => %{"plan" => plan}
+            }
+
+      setup_providers([refusing("first", 1, first), refusing("second", 2, second)])
+
+      assert ask(:http, chain, @one_block)["error"] == second
+      assert calls() == ["first", "second"]
+    end
+  end
+
   for surface <- [:http, :batch, :websocket] do
     for {label, params, message} <- [
           {"a one-block plan refusal", @one_block, @five_block_plan},
@@ -62,7 +95,12 @@ defmodule Lasso.PlanRefusalReplyTest do
     end
   end
 
-  defp refusing(id, priority, %{"code" => code, "message" => message, "data" => data}) do
+  defp refusing(id, priority, %{"code" => code, "message" => message, "data" => data}),
+    do: provider(id, priority, {:error, JError.new(code, message, data: data)})
+
+  defp serving(id, priority), do: provider(id, priority, {:ok, []})
+
+  defp provider(id, priority, answer) do
     observer = self()
 
     %{
@@ -73,7 +111,7 @@ defmodule Lasso.PlanRefusalReplyTest do
         {:conditional,
          fn "eth_getLogs", _, _ ->
            send(observer, {:called, id})
-           {:error, JError.new(code, message, data: data)}
+           answer
          end}
     }
   end

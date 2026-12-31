@@ -1808,7 +1808,8 @@ defmodule Lasso.RPC.RequestPipeline do
              params: ctx.params,
              context: %{profile: channel.profile, chain_id: ctx.chain_id},
              provider_id: channel.provider_id,
-             transport: channel.transport
+             transport: channel.transport,
+             request_origin: ctx.opts.request_origin
            ) do
       translation
     else
