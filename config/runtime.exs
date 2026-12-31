@@ -168,6 +168,10 @@ positive_integer_env = fn name, default ->
   end
 end
 
+if System.get_env("LASSO_MAX_BATCH_REQUESTS") do
+  config :lasso, :max_batch_requests, positive_integer_env.("LASSO_MAX_BATCH_REQUESTS", nil)
+end
+
 config :lasso, :http_pool,
   size: positive_integer_env.("LASSO_HTTP_POOL_SIZE", 256),
   count: positive_integer_env.("LASSO_HTTP_POOL_COUNT", 1)
@@ -194,10 +198,44 @@ if value = System.get_env("BALANCED_FAST_BETA") do
   end
 end
 
+# Browser sites allowed to read HTTP answers: `*`, or origins such as
+# https://app.example.com and https://*.example.com. Unset or blank allows any site.
+cors_origins = String.trim(System.get_env("LASSO_CORS_ORIGINS", ""))
+
+if cors_origins != "" do
+  parsed =
+    for entry <- String.split(cors_origins, ","), entry = String.trim(entry) do
+      with false <- entry == "*",
+           {:ok, %URI{path: nil, query: nil, fragment: nil, userinfo: nil} = uri} <-
+             URI.new(String.downcase(entry)),
+           true <- is_binary(uri.scheme) and is_binary(uri.host),
+           true <- uri.host =~ ~r/\A(\*\.)?[^*]+\z/,
+           true <- is_nil(uri.port) or uri.port in 1..65_535 do
+        {uri.scheme, uri.host, uri.port}
+      else
+        true ->
+          :any
+
+        _invalid ->
+          raise "LASSO_CORS_ORIGINS entry #{inspect(entry)} must be * or an origin with a " <>
+                  "valid port and no path, such as https://app.example.com or https://*.example.com"
+      end
+    end
+
+  if :any not in parsed, do: config(:lasso, :cors_origins, parsed)
+end
+
 # Port configuration (runtime override for all environments)
 # Allows running multiple instances locally: PORT=4001 iex -S mix phx.server
 if port = System.get_env("PORT") do
   config :lasso, LassoWeb.Endpoint, http: [port: String.to_integer(port)]
+end
+
+# Gzip HTTP RPC answers for clients that ask with Accept-Encoding
+case System.get_env("LASSO_HTTP_COMPRESSION", "false") do
+  value when value in ["true", "1"] -> config :lasso, LassoWeb.Endpoint, http: [compress: true]
+  value when value in ["false", "0"] -> :ok
+  _ -> raise "LASSO_HTTP_COMPRESSION must be true, false, 1, or 0"
 end
 
 # Node identity label
