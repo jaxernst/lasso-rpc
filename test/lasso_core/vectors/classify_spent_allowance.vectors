@@ -16,13 +16,17 @@
 {baseline,[-32000,<<"execution reverted: daily quota exceeded">>,
            <<"execution reverted: daily quota exceeded">>,nil,200],
           {ok,{execution_revert,message_pattern,unknown}}}.
-%% A limit on one request's range or age is not a spent plan. A spent plan is one under -32602 too.
+%% A limit on one request's range or age is not a spent plan. Used-up wording alone
+%% does not override -32602; wording that is a rate limit under any code still does.
 {baseline,[-32602,<<"time range exceeds 30 day limit">>,
            <<"time range exceeds 30 day limit">>,nil,200],
           {ok,{invalid_params,code_based,unknown}}}.
 {baseline,[-32602,<<"daily request limit exceeded">>,
            <<"daily request limit exceeded">>,nil,200],
-          {ok,{rate_limit,message_pattern,unknown}}}.
+          {ok,{invalid_params,code_based,unknown}}}.
+{baseline,[-32602,<<"credit cost exceeds the fixed maximum for this transaction. Credits refill every second.">>,
+           <<"credit cost exceeds the fixed maximum for this transaction. Credits refill every second.">>,nil,200],
+          {ok,{invalid_params,code_based,unknown}}}.
 {baseline,[-32602,<<"Daily quota exceeded">>,
            <<"Daily quota exceeded">>,nil,200],
           {ok,{rate_limit,definitive_capacity_message,unknown}}}.

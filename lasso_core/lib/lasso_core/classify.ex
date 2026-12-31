@@ -542,9 +542,9 @@ defmodule LassoCore.Classify do
   defp do_categorize(code, message) when is_binary(message) do
     {message, complete?} = claim_message(message)
 
-    # A used-up allowance, even one that refills each second, is a rest under any code that
-    # reaches here, even when its wording also names a plan tier.
-    used_up? = allowance_used_up?(message)
+    # A used-up allowance, even one that refills each second, is a rest even when its wording
+    # also names a plan tier. Under -32602 the same wording can describe the request's own cost.
+    used_up? = code != @invalid_params and allowance_used_up?(message)
 
     case classify_message(message) do
       {category, _claim} when used_up? and category in [nil, :capability_violation] ->
@@ -587,7 +587,7 @@ defmodule LassoCore.Classify do
   end
 
   @per_second_or_minute Regex.compile!(
-                          "\\b(?:per|every|each)[\\s-]+(?:\\d+[\\s-]*)?(?:second|minute|sec|min)s?\\b|" <>
+                          "\\b(?:per|every|each)[\\s-]+(?:\\d+(?:\\.\\d+)?[\\s-]*)?(?:second|minute|sec|min)s?\\b|" <>
                             "\\/\\s*(?:second|minute|sec|min)\\b|\\b(?:rps|rpm)\\b",
                           ""
                         )
@@ -673,7 +673,9 @@ defmodule LassoCore.Classify do
       message |> bounded_message() |> String.downcase() |> revert_wording?()
   end
 
-  defp revert_wording?(message), do: contains_any?(message, ["revert"])
+  # How nodes word a revert. The bare word also describes an account changing plan.
+  defp revert_wording?(message),
+    do: contains_any?(message, ["execution reverted", "reverted with", "vm exception"])
 
   @doc "Identifies provider billing vocabulary rather than sender-balance wording."
   @spec provider_billing?(binary()) :: boolean()
