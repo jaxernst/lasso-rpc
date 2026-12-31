@@ -149,6 +149,8 @@ defmodule Lasso.LogsPrunedRefusalTest do
   test "a historical proof refusal falls back without penalizing the first provider", %{
     chain: chain
   } do
+    # Reth v1.3.12 returns invalid params when a proof exceeds its configured window.
+    # https://github.com/paradigmxyz/reth/blob/v1.3.12/crates/rpc/rpc-eth-types/src/error/mod.rs#L178-L185
     refusal =
       {200, %{code: -32_602, message: "distance to target block exceeds maximum proof window"}}
 

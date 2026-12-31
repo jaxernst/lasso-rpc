@@ -147,6 +147,7 @@ defmodule Lasso.Integration.GetLogsRetainedHistoryTest do
     error = request(chain, %{fromBlock: "0x1", toBlock: "0x100"})["error"]
     assert error["code"] == -32_005
     assert error["data"]["action"] == "reduce_block_range"
+    assert error["data"]["max_block_range"] == nil
   end
 
   defp refusing_provider(id, priority, capabilities, observer, refusal \\ retention_error()) do

@@ -187,9 +187,9 @@ defmodule Lasso.Config.ChainConfig do
               size: :md
   end
 
-  @log_check_levels ["off"]
+  @log_check_levels ["off", "full"]
 
-  @doc "The `eth_getLogs` check levels a profile can set for a chain's `verify_logs`."
+  @doc "The `eth_getLogs` check levels a chain's `verify_logs` can name; `off` is the default."
   @spec log_check_levels() :: [String.t()]
   def log_check_levels, do: @log_check_levels
 
