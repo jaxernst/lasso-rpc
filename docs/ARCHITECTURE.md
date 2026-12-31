@@ -1808,7 +1808,10 @@ in order. The hostname stays the pool key, the upstream admission key, the
 `Host` header, TLS SNI and certificate name, so hostnames sharing an address
 share none of these. A resolver's decision applies when a connection opens;
 pooled connections are reused without re-checking. A pooled connection keeps its
-validated address until it closes. Finch's `pool_max_idle_time` stops a pool,
+validated address until it closes. When a request takes a connection from the
+pool, Lasso doesn't pick one that has been idle for more than 2 seconds: it
+closes it and uses another, opening a new one if none is fresh. The resolver is
+asked again only when a new one opens. Finch's `pool_max_idle_time` stops a pool,
 closing its connections, after 60 seconds without a checkout; otherwise the
 upstream or an error closes it. Lasso keeps no answer between calls.
 
