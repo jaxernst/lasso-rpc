@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A request to an HTTP upstream no longer goes out on a connection that has been idle for more than 2 seconds; Lasso opens a new one. Many servers close an idle connection after about 5 seconds, and a request sent as that close arrived failed with `Connection closed`. Head polls, 5 seconds apart by default, hit this most. An upstream that gets a request less often than every 2 seconds now costs a new TCP and TLS handshake each time.
 - When `:custom_origin_resolver` refuses a WebSocket upstream's host, the connect now fails as a local refusal (`{:local_capacity_rejection, :dial_refused}`), as an HTTP dial through `Dial` already did. It used to fail as a network error, which counted against the upstream's WebSocket circuit, so a host the resolver refuses could open that circuit.
 - A WebSocket frame that arrives in the same read as the upgrade response is no longer lost. Most often it is a close for a rejected key: the close was dropped, the TCP close after it looked like a dropped connection, and the socket dialled again with the same key. Those frames are now read as the connection's first, after it counts as connected.
 
