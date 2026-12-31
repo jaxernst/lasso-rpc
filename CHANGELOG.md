@@ -54,6 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The dashboard's caption for the `fastest` strategy says that timeouts count in the latency it ranks on. It used to say only successful requests count.
 - Under a `sends` route, a private transaction or bundle that no provider could take because of a spent `request_budget` or another local limit now gets the documented error: `-32000` with `reason: "transaction_providers_unavailable"`, `retryable: true` and `upstream_attempts: 0`. A spent budget keeps its `retry_after_ms`. It used to return `-32005` with `reason: "upstream_request_budget_exhausted"`; `eth_sendRawTransaction` already returned the documented error.
 - When no provider could take a private transaction, bundle or cancellation under a `sends` route, `next_action` now says it is safe to retry the same request. It used to say to resend the same signed transaction, which a cancellation doesn't contain.
+- Lasso keeps the history limit it learned for a provider when that provider answers for a block newer than Lasso's reference head. One such answer used to hide the limit, so old state reads could go back to a provider that had pruned them.
 
 ## [0.16.2] - 2026-12-30
 
