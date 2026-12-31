@@ -44,7 +44,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategyTest do
       HttpStrategy.start(1, instance_id,
         parent: self(),
         poll_interval_ms: 10_000,
-        route_resolver: fn ^instance_id, 1 -> {:ok, "profile-b", "provider-b"} end,
+        route_resolver: fn ^instance_id, 1 -> {:ok, "profile-b", "provider-b", ["profile-b"]} end,
         poll_runner: runner
       )
 
@@ -154,7 +154,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategyTest do
       HttpStrategy.start(1, instance_id,
         parent: self(),
         poll_interval_ms: 10_000,
-        route_resolver: fn ^instance_id, 1 -> {:ok, "profile-a", "provider-a"} end,
+        route_resolver: fn ^instance_id, 1 -> {:ok, "profile-a", "provider-a", ["profile-a"]} end,
         poll_runner: runner
       )
 
@@ -216,7 +216,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategyTest do
       HttpStrategy.start(1, instance_id,
         parent: self(),
         poll_interval_ms: 10_000,
-        route_resolver: fn ^instance_id, 1 -> {:ok, "profile-a", "provider-a"} end,
+        route_resolver: fn ^instance_id, 1 -> {:ok, "profile-a", "provider-a", ["profile-a"]} end,
         poll_runner: runner
       )
 
@@ -249,7 +249,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategyTest do
       HttpStrategy.start(1, instance_id,
         parent: self(),
         poll_interval_ms: 10_000,
-        route_resolver: fn ^instance_id, 1 -> {:ok, "profile-a", "provider-a"} end,
+        route_resolver: fn ^instance_id, 1 -> {:ok, "profile-a", "provider-a", ["profile-a"]} end,
         poll_runner: fn _plan ->
           send(test_pid, {:poll_blocked, self()})
           receive do: (:never -> {:ok, 0})
@@ -283,7 +283,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategyTest do
     {:ok, state} =
       HttpStrategy.start(1, instance_id,
         parent: self(),
-        route_resolver: fn ^instance_id, 1 -> {:ok, "profile-a", "provider-a"} end,
+        route_resolver: fn ^instance_id, 1 -> {:ok, "profile-a", "provider-a", ["profile-a"]} end,
         poll_runner: fn _plan ->
           send(test_pid, {:poll_blocked, self()})
           receive do: (:never -> {:ok, 0})
@@ -306,7 +306,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategyTest do
     {:ok, strategy} =
       HttpStrategy.start(1, instance_id,
         parent: self(),
-        route_resolver: fn ^instance_id, 1 -> {:ok, "profile", "provider"} end,
+        route_resolver: fn ^instance_id, 1 -> {:ok, "profile", "provider", ["profile"]} end,
         poll_runner: fn _plan ->
           send(test_pid, {:poll_blocked, self()})
           receive do: (:release -> {:ok, 1})
@@ -355,7 +355,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategyTest do
     resolver = fn ^instance_id, 1 ->
       version = Process.get(:route_version, 0) + 1
       Process.put(:route_version, version)
-      {:ok, "profile-#{version}", "provider-#{version}"}
+      {:ok, "profile-#{version}", "provider-#{version}", ["profile-#{version}"]}
     end
 
     runner = fn plan ->

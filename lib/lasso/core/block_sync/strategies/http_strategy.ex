@@ -23,8 +23,10 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   deadline or transport failure after a certain dispatch. A poll refused
   locally or cancelled emits nothing. Measurements carry `duration_ms`.
   Metadata carries `chain_id`, `instance_id`, `transport`, `method`, `profile`,
-  `provider_id`, `observed_at_ms`, `outcome` (`:success` or `:error`),
-  `error_category` and the decoded `height` on success. `error_category` is
+  `provider_id`, `profiles`, `observed_at_ms`, `outcome` (`:success` or
+  `:error`), `error_category` and the decoded `height` on success. `profile` is
+  the one route the poll used; `profiles` is every profile that referenced the
+  instance when the poll started. `error_category` is
   the JSON-RPC error's category, `:invalid_result` for an answer that is not a
   quantity, `:other` for any other failure and `nil` on success. The event is
   emitted after the poll's head observation is sent, so a slow handler never
@@ -62,6 +64,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
 
     @enforce_keys [
       :profile,
+      :profiles,
       :provider_id,
       :instance_id,
       :chain_id,
@@ -74,6 +77,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
 
     @type t :: %__MODULE__{
             profile: String.t(),
+            profiles: [String.t()],
             provider_id: String.t(),
             instance_id: String.t(),
             chain_id: pos_integer(),
@@ -128,7 +132,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
           poll_plan: PollPlan.t() | nil,
           poll_runner: (PollPlan.t() -> {:ok, non_neg_integer()} | {:error, term()}),
           route_resolver: (String.t(), pos_integer() ->
-                             {:ok, String.t(), String.t()} | {:error, term()}),
+                             {:ok, String.t(), String.t(), [String.t()]} | {:error, term()}),
           head_reference_resolver: (String.t(), pos_integer(), integer() ->
                                       [HeadReference.t()]),
           consecutive_failures: non_neg_integer(),
@@ -294,11 +298,12 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   defp build_poll_plan(state, caller_pid, answer_to, started_at_us) do
     started_at_ms = System.system_time(:millisecond)
 
-    with {:ok, profile, provider_id} <-
+    with {:ok, profile, provider_id, profiles} <-
            state.route_resolver.(state.instance_id, state.chain_id) do
       {:ok,
        %PollPlan{
          profile: profile,
+         profiles: profiles,
          provider_id: provider_id,
          instance_id: state.instance_id,
          chain_id: state.chain_id,
@@ -436,6 +441,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
         transport: :http,
         method: "eth_blockNumber",
         profile: plan.profile,
+        profiles: plan.profiles,
         provider_id: plan.provider_id,
         observed_at_ms: outcome.observed_at_ms,
         outcome: result,
@@ -633,9 +639,10 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
 
   defp resolve_route(instance_id, chain_id) do
     snapshot = Catalog.snapshot()
+    profiles = instance_id |> Catalog.get_instance_refs() |> Enum.sort()
 
     entries =
-      for profile <- instance_id |> Catalog.get_instance_refs() |> Enum.sort(),
+      for profile <- profiles,
           %{instance_id: ^instance_id, provider_id: provider_id} <-
             Catalog.get_profile_providers(profile, chain_id),
           do: {profile, provider_id}
@@ -646,7 +653,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
       {profile, provider_id}
       when not is_nil(snapshot) ->
         if Catalog.snapshot() == snapshot,
-          do: {:ok, profile, provider_id},
+          do: {:ok, profile, provider_id, profiles},
           else: {:error, :route_changed}
 
       nil ->
