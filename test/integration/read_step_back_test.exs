@@ -138,6 +138,16 @@ defmodule Lasso.ReadStepBackTest do
     assert asked() == [2, 3]
   end
 
+  test "a hang is judged by the timeout the profile sets for the method", ctx do
+    fleets = publish(ctx, [%{"eth_getBalance" => @hang}, %{"eth_getBalance" => @answer}])
+    # The first try gets 900 ms of these, less than half the default 2,000 ms.
+    routes = for {fleet, n} <- Enum.with_index(fleets, 1), do: {fleet, n, %{}}
+    configure(ctx, routes, %{timeouts: %{"eth_getBalance" => 1_500}})
+
+    for _ <- 1..3, do: assert(%{"result" => "0x10"} = read())
+    assert asked() == [2, 3]
+  end
+
   test "a slow second route cut short after a hung first one keeps its place", ctx do
     publish(ctx, List.duplicate(%{"eth_getBalance" => @answer}, 3))
     script(1, "eth_getBalance", [], {:hold, :hang})

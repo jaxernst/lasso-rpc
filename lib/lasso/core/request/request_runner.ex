@@ -824,7 +824,8 @@ defmodule Lasso.RPC.RequestRunner do
         state
 
       match?(Ending.deadline(dispatch_certainty: :dispatched), ending) and
-          Ending.latency_ms(ending) * 2 >= MethodPolicy.timeout_for(ctx.method) ->
+          Ending.latency_ms(ending) * 2 >=
+            MethodPolicy.timeout_for(ctx.method, ctx.opts.profile, ctx.chain_id) ->
         await_late_answer(walk, route)
         began = ReadStepBack.now() - trunc(Ending.latency_ms(ending))
         %{state | hung: [{route, began} | state.hung]}
