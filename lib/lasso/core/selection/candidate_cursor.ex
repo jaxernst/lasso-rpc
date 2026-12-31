@@ -239,27 +239,28 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   end
 
   @doc """
-  Whether an untried route could be sent to now: its circuit and rest allow a first-tier send and
-  nothing recorded says it refuses the method. `pending?/1` also counts routes that would be
-  passed over or kept for last.
+  Whether an untried route could be sent to now: its circuit and rest allow a first-tier send,
+  nothing recorded says it refuses the method, and `accepts?` takes its channel. `pending?/1` also
+  counts routes that would be passed over or kept for last. This only reads: a route with no open
+  channel is judged from the plan, so `accepts?` must not send on the channel it is given.
   """
-  @spec ready?(t()) :: boolean()
-  def ready?(%__MODULE__{returned: returned, limit: limit}) when returned >= limit, do: false
+  @spec ready?(t(), (Channel.t() -> boolean())) :: boolean()
+  def ready?(%__MODULE__{returned: returned, limit: limit}, _accepts?) when returned >= limit,
+    do: false
 
-  def ready?(%__MODULE__{pinned: [_ | _]}), do: true
+  def ready?(%__MODULE__{} = cursor, accepts?) do
+    listed =
+      cursor.pinned ++
+        Map.get(cursor.effect_context, :steer_preview, []) ++
+        :queue.to_list(cursor.supported_deferred[{1, :ordinary}])
 
-  def ready?(%__MODULE__{effect_context: %{steer_preview: [_ | _]}}), do: true
-
-  def ready?(%__MODULE__{} = cursor) do
-    not :queue.is_empty(cursor.supported_deferred[{1, :ordinary}]) or
-      Enum.any?(cursor.descriptors, &ready_route?(cursor, &1))
+    Enum.any?(listed, accepts?) or
+      Enum.any?(cursor.descriptors, &ready_route?(cursor, &1, accepts?))
   end
 
-  defp ready_route?(cursor, descriptor) do
-    case materialize(%{cursor | channel_lookup: :cached}, descriptor) do
-      {:ok, _channel, 1, nil} -> bucket(cursor, descriptor) == :ordinary
-      # Its circuit allows a send, which would open the channel.
-      {:skip, :channel_uncached} -> true
+  defp ready_route?(cursor, descriptor, accepts?) do
+    case materialize(%{cursor | channel_lookup: :describe}, descriptor) do
+      {:ok, channel, 1, nil} -> bucket(cursor, descriptor) == :ordinary and accepts?.(channel)
       _unavailable -> false
     end
   end
@@ -884,6 +885,13 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
         cursor.method
       )
     end
+  end
+
+  defp channel(%{channel_lookup: :describe} = cursor, candidate, transport) do
+    with {:error, :channel_uncached} <-
+           channel(%{cursor | channel_lookup: :cached}, candidate, transport),
+         do:
+           {:ok, TransportRegistry.describe_channel_from_plan(cursor.plan, candidate, transport)}
   end
 
   defp channel(cursor, candidate, transport) do

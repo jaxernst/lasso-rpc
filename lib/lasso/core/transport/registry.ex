@@ -206,6 +206,22 @@ defmodule Lasso.RPC.TransportRegistry do
     )
   end
 
+  @doc """
+  Describes a route's channel as `get_channel_from_plan/5` would bind it, without opening one, for
+  checks that read only its identity and declarations. It cannot send.
+  """
+  @spec describe_channel_from_plan(RoutingPlan.t(), map(), transport()) :: Channel.t()
+  def describe_channel_from_plan(%RoutingPlan{} = plan, candidate, transport) do
+    Channel.new(plan.profile, plan.chain_id, candidate.id, transport, nil, nil,
+      instance_id: candidate.instance_id,
+      route_generation: plan.generation,
+      learning_subject:
+        learning_subject_for(plan.profile, plan.chain_id, transport, candidate.config),
+      template_provider_config: template_provider_config(candidate.config),
+      provider_capabilities: Map.get(candidate.config, :capabilities)
+    )
+  end
+
   defp cached_channel(profile, chain_id, provider_id, transport, opts) do
     cache_key = {profile, chain_id, provider_id, transport}
 
