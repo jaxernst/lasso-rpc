@@ -98,53 +98,52 @@ defmodule Lasso.Harness.HangingUpstreamTest do
     end)
   end
 
-  for strategy <- ["priority", "custom"] do
-    @strategy strategy
+  test "under priority a slow second upstream answers when the third's circuit is open" do
+    slow_second("priority", &open_circuit/2)
+  end
 
-    test "under #{strategy} a slow second upstream answers when the third's circuit is open" do
-      slow_second(@strategy, &open_circuit/2)
-    end
+  test "under priority a slow second upstream answers while the third rests" do
+    slow_second("priority", &rest_after_read/2)
+  end
 
-    test "under #{strategy} a slow second upstream answers while the third rests" do
-      slow_second(@strategy, &rest_after_read/2)
-    end
+  test "under priority a slow second upstream answers while a third never read rests" do
+    slow_second("priority", fn _tenant, third -> rest_after_probe(third) end)
+  end
 
-    test "under #{strategy} a slow second upstream answers while a third never read rests" do
-      slow_second(@strategy, fn _tenant, third -> rest_after_probe(third) end)
-    end
+  test "under priority a slow second upstream answers when the third serves another chain" do
+    slow_second("priority", &serve_another_chain/2)
+  end
 
-    test "under #{strategy} a slow second upstream answers when the third serves another chain" do
-      slow_second(@strategy, &serve_another_chain/2)
-    end
+  test "under priority a healthy third answers when the second is slow" do
+    healthy_third("priority")
+  end
 
-    test "under #{strategy} a healthy third answers when the second is slow" do
-      refused_then_slow(@strategy, fn _tenant, _third -> :ok end, fn read, fleets ->
-        Fleet.script(List.last(fleets), "eth_getBalance", [], {:answer, "0x30"})
-        assert {"0x30", Enum.map(fleets, & &1.name)} == read.()
-      end)
-    end
+  test "under priority a slow second upstream answers when the third entry is the same upstream" do
+    same_upstream_third("priority")
+  end
 
-    test "under #{strategy} a slow second upstream answers when the third entry is the same upstream" do
-      unique = Lasso.Test.Harness.Unique.integer()
-      [limited, slow] = fleets = for n <- 1..2, do: Fleet.start!(self(), "same-#{n}-#{unique}")
+  test "under custom a slow second upstream answers when the third's circuit is open" do
+    slow_second("custom", &open_circuit/2)
+  end
 
-      try do
-        tenant = Tenant.open!(fleets ++ [%{slow | name: "same-3-#{unique}"}])
+  test "under custom a slow second upstream answers while the third rests" do
+    slow_second("custom", &rest_after_read/2)
+  end
 
-        try do
-          credentials = credentials(tenant, @strategy)
-          Fleet.script(limited, "eth_getBalance", [], too_many_requests([]))
-          Fleet.pace(slow, 1_500)
+  test "under custom a slow second upstream answers while a third never read rests" do
+    slow_second("custom", fn _tenant, third -> rest_after_probe(third) end)
+  end
 
-          assert {"0x10", [limited.name, slow.name]} ==
-                   sends(fleets, fn -> balance(credentials, 1) end)
-        after
-          Tenant.close!(tenant)
-        end
-      after
-        Enum.each(fleets, &Fleet.stop/1)
-      end
-    end
+  test "under custom a slow second upstream answers when the third serves another chain" do
+    slow_second("custom", &serve_another_chain/2)
+  end
+
+  test "under custom a healthy third answers when the second is slow" do
+    healthy_third("custom")
+  end
+
+  test "under custom a slow second upstream answers when the third entry is the same upstream" do
+    same_upstream_third("custom")
   end
 
   test "on the default route a slow second upstream answers while a third never read rests" do
@@ -251,6 +250,35 @@ defmodule Lasso.Harness.HangingUpstreamTest do
     refused_then_slow(strategy, make_unavailable, fn read, [limited, slow, _third] ->
       assert {"0x10", [limited.name, slow.name]} == read.()
     end)
+  end
+
+  defp healthy_third(strategy) do
+    refused_then_slow(strategy, fn _tenant, _third -> :ok end, fn read, fleets ->
+      Fleet.script(List.last(fleets), "eth_getBalance", [], {:answer, "0x30"})
+      assert {"0x30", Enum.map(fleets, & &1.name)} == read.()
+    end)
+  end
+
+  defp same_upstream_third(strategy) do
+    unique = Lasso.Test.Harness.Unique.integer()
+    [limited, slow] = fleets = for n <- 1..2, do: Fleet.start!(self(), "same-#{n}-#{unique}")
+
+    try do
+      tenant = Tenant.open!(fleets ++ [%{slow | name: "same-3-#{unique}"}])
+
+      try do
+        credentials = credentials(tenant, strategy)
+        Fleet.script(limited, "eth_getBalance", [], too_many_requests([]))
+        Fleet.pace(slow, 1_500)
+
+        assert {"0x10", [limited.name, slow.name]} ==
+                 sends(fleets, fn -> balance(credentials, 1) end)
+      after
+        Tenant.close!(tenant)
+      end
+    after
+      Enum.each(fleets, &Fleet.stop/1)
+    end
   end
 
   # The first upstream refuses at once and the second needs longer than 60% of the read's two
