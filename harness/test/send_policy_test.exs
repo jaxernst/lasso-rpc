@@ -6,6 +6,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
   @moduletag feature: ["core-routing-1"]
   @send "eth_sendRawTransaction"
   @lookup "eth_getTransactionByHash"
+  @retry_request "It is safe to retry the same request."
   @raw "0x02f86c0180843b9aca0082520894111111111111111111111111111111111180c0"
   @balance ["0x0000000000000000000000000000000000000001", "latest"]
 
@@ -568,6 +569,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
       native = Rpc.call(tenant, "eth_sendPrivateRawTransaction", [@raw])
       assert native.body["error"]["data"]["reason"] == "transaction_providers_unavailable"
       assert native.body["error"]["data"]["error_type"] == "transaction_provider_unavailable"
+      assert native.body["error"]["data"]["next_action"] == @retry_request
       assert ledger(fleets, before, "eth_sendPrivateRawTransaction") == []
       assert ledger(fleets, before, @lookup) == []
 
@@ -670,6 +672,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
       assert data["retryable"] == true
       assert data["upstream_attempts"] == 0
       assert data["retry_after_ms"] > 0
+      assert data["next_action"] == "It is safe to resend the same signed transaction."
       assert data["route"] == metadata(relay, false)
       assert ledger(fleets, before, @send) == []
     end)
@@ -697,6 +700,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
             assert data["retryable"] == true
             assert data["upstream_attempts"] == 0
             assert data["retry_after_ms"] > 0
+            assert data["next_action"] == @retry_request
             assert data["route"] == metadata(relay, false)
           end
 
