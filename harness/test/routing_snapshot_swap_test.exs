@@ -300,6 +300,52 @@ defmodule Lasso.Harness.RoutingSnapshotSwapTest do
     end)
   end
 
+  test "a sent read that times out after a swap answers with its own timeout" do
+    for swap? <- [false, true] do
+      assert timed_out_read(["silent"], swap?) == {-32_007, "Request timeout", [1]}
+    end
+  end
+
+  # A current route finds the untried provider before it sees that the deadline has passed.
+  test "a read that times out on two of three providers answers with its timeout only after a swap" do
+    providers = ["first", "second", "untried"]
+
+    assert timed_out_read(providers, false) ==
+             {-32_000, "Request deadline exhausted", [1, 1, 0]}
+
+    assert timed_out_read(providers, true) == {-32_007, "Request timeout", [1, 1, 0]}
+  end
+
+  # Swaps, if asked, while the last provider the deadline allows holds the read.
+  defp timed_out_read(names, swap?) do
+    timeouts = Application.get_env(:lasso, :method_timeouts, %{})
+    Application.put_env(:lasso, :method_timeouts, Map.put(timeouts, @method, 1_500))
+    on_exit(fn -> Application.put_env(:lasso, :method_timeouts, timeouts) end)
+
+    with_tenant(names, fn tenant, providers ->
+      token = make_ref()
+      hung = Enum.take(providers, 2)
+      Enum.each(hung, &Fleet.script(&1, @method, [{:hold, token}], {:answer, "0x1"}))
+      request = Task.async(fn -> Rpc.call(tenant, @method) end)
+
+      try do
+        for %{pid: pid} <- hung,
+            do: assert_receive({:fleet, ^pid, %{action: {:hold, ^token}}}, 5_000)
+
+        if swap?, do: Tenant.replace!(tenant, providers)
+        assert Task.yield(request, 0) == nil
+
+        assert %{body: %{"error" => %{"code" => code, "message" => message}}} =
+                 Task.await(request)
+
+        {code, message, Enum.map(providers, &wire_calls(&1, @method))}
+      after
+        Enum.each(hung, &Fleet.release(&1, token, {:answer, "0x1"}))
+        Task.shutdown(request, :brutal_kill)
+      end
+    end)
+  end
+
   defp assert_second_publication_stops(tenant, [former, peer] = providers, update) do
     initial = [chain: %{"routes" => %{@method => %{"only" => [former.name]}}}]
     Tenant.replace!(tenant, providers, initial)

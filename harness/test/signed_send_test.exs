@@ -62,6 +62,30 @@ defmodule Lasso.Test.Harness.SignedSendTest do
   test "a sync send held past its attempt deadline is sent once and ends indeterminate over a client WebSocket",
     do: sync_held(:ws)
 
+  # The republished answer matches the one without a republish, is never an unsent request's,
+  # and never invites a newly signed transaction.
+  test "a signed send that times out after a republish is sent once and answers as without one" do
+    timeouts = Application.fetch_env!(:lasso, :method_timeouts)
+
+    Application.put_env(
+      :lasso,
+      :method_timeouts,
+      Map.merge(timeouts, %{@send => 3_000, @sync => 3_000})
+    )
+
+    for {method, code, message, advice} <- [
+          {@send, -32_007, "Request timeout",
+           "It is safe to resend the same signed transaction."},
+          {@sync, -32_000, @indeterminate, nil}
+        ] do
+      [control, republished] = for republish? <- [false, true], do: timed_out(method, republish?)
+
+      assert %{"code" => ^code, "message" => ^message} = control
+      assert control["data"]["next_action"] == advice
+      assert republished == control
+    end
+  end
+
   test "a signed send whose connection closes is sent once and ends indeterminate over HTTP",
     do: connection_closed(:http)
 
@@ -291,6 +315,29 @@ defmodule Lasso.Test.Harness.SignedSendTest do
       {body, sends} = send_through(tenant, fleets, @sync, ingress)
       assert body["error"]["message"] == @indeterminate, inspect(body)
       assert sends == [{first.name, @sync}]
+    end)
+  end
+
+  defp timed_out(method, republish?) do
+    journey(1, fn tenant, [upstream] ->
+      token = make_ref()
+      cursors = cursors([upstream])
+      Fleet.script(upstream, method, [{:hold, token}], {:answer, hash()})
+      request = Task.async(fn -> Rpc.call(tenant, method, [@raw], receive_timeout: 10_000) end)
+
+      try do
+        assert_receive {:fleet, _, %{action: {:hold, ^token}}}, 5_000
+        if republish?, do: Tenant.replace!(tenant, [upstream])
+        assert Task.yield(request, 0) == nil
+
+        error = Task.await(request, 10_000).body["error"]
+        assert arrivals([upstream], cursors) == [{upstream.name, method}]
+        refute get_in(error, ["data", "upstream_attempts"]) == 0
+        if error["data"], do: update_in(error["data"], &Map.delete(&1, "request_id")), else: error
+      after
+        Fleet.release(upstream, token, {:answer, hash()})
+        Task.shutdown(request, :brutal_kill)
+      end
     end)
   end
 

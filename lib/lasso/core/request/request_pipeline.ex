@@ -1224,8 +1224,13 @@ defmodule Lasso.RPC.RequestPipeline do
               else: {nil, [], ctx, []}
         end
 
+      # A read that was sent answers with its attempt's own error. A current route does so only
+      # with no provider left to try; this one is too late to look for one.
       closed ->
-        {nil, {:capture_closed, closed}, ctx, []}
+        if closed == :deadline_exhausted and RequestContext.dispatch_count(ctx) > 0 and
+             RequestContext.execution_safety(ctx) == :replay_safe,
+           do: {nil, [], ctx, []},
+           else: {nil, {:capture_closed, closed}, ctx, []}
     end
   end
 
