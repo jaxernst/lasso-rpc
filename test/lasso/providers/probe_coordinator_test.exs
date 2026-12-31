@@ -2,7 +2,10 @@ defmodule Lasso.Providers.ProbeCoordinatorTest do
   use ExUnit.Case, async: false
 
   alias Lasso.Testing.ChainHelper
+  alias Lasso.Core.Support.CircuitBreaker
+  alias Lasso.Core.Support.CircuitBreaker.{Snapshot, Storage}
   alias Lasso.Core.Transport.UpstreamAdmission
+  alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.Providers.{Catalog, ProbeCoordinator}
 
   @profile "pc_test"
@@ -306,6 +309,146 @@ defmodule Lasso.Providers.ProbeCoordinatorTest do
     end
   end
 
+  describe "opening the circuit on probe timeouts" do
+    setup do
+      chain = 95
+      profile = "pc_open"
+
+      # The coordinator sends a mock provider no probes, so the test alone orders the outcomes.
+      register_chain(profile, chain, [
+        %{id: "pc_hung", name: "Hung", url: "http://127.0.0.1:1", priority: 1, __mock__: true}
+      ])
+
+      Catalog.build_from_config()
+      [instance_id] = Catalog.list_instances_for_chain(chain)
+      breaker = {instance_id, :http}
+      test_pid = self()
+      handler = {__MODULE__, make_ref()}
+
+      :ok =
+        :telemetry.attach_many(
+          handler,
+          for(
+            event <- [:open, :close, :proactive_recovery],
+            do: [:lasso, :circuit_breaker, event]
+          ),
+          fn [_, _, event], _measurements, metadata, _config ->
+            if metadata.instance_id == instance_id,
+              do: send(test_pid, {event, metadata.reason, recovery_deadline(breaker)})
+          end,
+          nil
+        )
+
+      on_exit(fn ->
+        :telemetry.detach(handler)
+        ChainHelper.remove_chain(profile, chain)
+        Catalog.build_from_config()
+        forget_breaker(breaker)
+      end)
+
+      {:ok, coordinator} = start_coordinator(chain)
+      {:ok, breaker: breaker, coordinator: coordinator}
+    end
+
+    test "two in a row open an unchanged circuit, and a third keeps its deadline", %{
+      breaker: breaker,
+      coordinator: coordinator
+    } do
+      start_breaker(breaker)
+
+      probe_timeout(coordinator, breaker)
+      assert %{state: :closed} = CircuitBreaker.get_state(breaker)
+
+      probe_timeout(coordinator, breaker)
+      assert %{state: :open} = CircuitBreaker.get_state(breaker)
+      assert_received {:open, :manual_open, deadline}
+
+      probe_timeout(coordinator, breaker)
+      assert %{state: :open} = CircuitBreaker.get_state(breaker)
+      refute_received {:open, _reason, _deadline}
+      assert recovery_deadline(breaker) == deadline
+    end
+
+    test "leave a circuit that has since recovered closed until the next timeout",
+         %{breaker: breaker, coordinator: coordinator} do
+      pid = start_breaker(breaker, recovery_timeout: 1)
+      :ok = CircuitBreaker.record_failure(breaker, server_error())
+      assert_receive {:proactive_recovery, _reason, _deadline}
+      assert_received {:open, :failure_threshold_exceeded, _deadline}
+
+      deadline_us = System.monotonic_time(:microsecond) + 60_000_000
+      {:ok, %{kind: :half_open} = receipt} = CircuitBreaker.admit(breaker, deadline_us)
+      :ok = CircuitBreaker.activate_attempt(receipt, self())
+
+      :ok = :sys.suspend(pid)
+      :ok = CircuitBreaker.report_half_open(receipt, {:ok, "0x1"})
+      probe_timeout(coordinator, breaker)
+      probe_timeout(coordinator, breaker)
+      :ok = :sys.resume(pid)
+
+      assert %{state: :closed} = CircuitBreaker.get_state(breaker)
+      assert_received {:close, :recovered, _deadline}
+      refute_received {:open, _reason, _deadline}
+
+      probe_timeout(coordinator, breaker)
+      assert_receive {:open, :manual_open, _deadline}
+    end
+
+    test "leave the recovery deadline of a circuit a request has since opened",
+         %{breaker: breaker, coordinator: coordinator} do
+      pid = start_breaker(breaker)
+
+      :ok = :sys.suspend(pid)
+      :ok = CircuitBreaker.record_failure(breaker, server_error())
+      probe_timeout(coordinator, breaker)
+      probe_timeout(coordinator, breaker)
+      :ok = :sys.resume(pid)
+
+      assert %{state: :open} = CircuitBreaker.get_state(breaker)
+      assert_received {:open, :failure_threshold_exceeded, deadline}
+      refute_received {:open, _reason, _deadline}
+      assert recovery_deadline(breaker) == deadline
+    end
+
+    test "leave a restarted breaker alone until the next timeout",
+         %{breaker: breaker, coordinator: coordinator} do
+      start_breaker(breaker)
+      :ok = stop_supervised(CircuitBreaker)
+
+      # The test process stands in for the starting breaker to hold what it is sent.
+      hold_name(breaker)
+      probe_timeout(coordinator, breaker)
+      probe_timeout(coordinator, breaker)
+      assert_received {:"$gen_cast", _open} = held
+      release_name(breaker)
+
+      # Without its stored state the breaker counts generations from the start again, so only the
+      # epoch tells the two processes apart.
+      forget_breaker(breaker)
+      pid = start_breaker(breaker)
+      send(pid, held)
+
+      assert %{state: :closed} = CircuitBreaker.get_state(breaker)
+      refute_received {:open, _reason, _deadline}
+
+      probe_timeout(coordinator, breaker)
+      assert %{state: :open} = CircuitBreaker.get_state(breaker)
+    end
+
+    test "ask nothing of a breaker with no published state until the next timeout",
+         %{breaker: breaker, coordinator: coordinator} do
+      hold_name(breaker)
+      probe_timeout(coordinator, breaker)
+      probe_timeout(coordinator, breaker)
+      refute_received {:"$gen_cast", _open}
+      release_name(breaker)
+
+      start_breaker(breaker)
+      probe_timeout(coordinator, breaker)
+      assert %{state: :open} = CircuitBreaker.get_state(breaker)
+    end
+  end
+
   describe "minimum probe interval" do
     test "enforces 10s floor between probes regardless of backoff" do
       {:ok, pid} = start_coordinator(@chain)
@@ -473,7 +616,6 @@ defmodule Lasso.Providers.ProbeCoordinatorTest do
   end
 
   defp assert_probe_identity(result, expected_status, expected_identity, endpoint_opts \\ []) do
-    alias Lasso.Core.Support.CircuitBreaker.{Snapshot, Storage}
     alias Lasso.Providers.CandidateListing
 
     ref = {:chain_id_probe, make_ref()}
@@ -604,6 +746,56 @@ defmodule Lasso.Providers.ProbeCoordinatorTest do
     send(pid, :load_instances)
     assert_wait_until(fn -> map_size(:sys.get_state(pid).instances) > 0 end)
     {:ok, pid}
+  end
+
+  defp start_breaker(breaker, opts \\ []) do
+    config =
+      Map.merge(
+        %{recovery_timeout: 60_000, category_thresholds: %{server_error: 1}},
+        Map.new(opts)
+      )
+
+    start_supervised!({CircuitBreaker, {breaker, config}}, restart: :temporary)
+  end
+
+  # Returns once the coordinator has acted on the outcome.
+  defp probe_timeout(coordinator, {instance_id, :http}) do
+    failure = {:failure, %Finch.TransportError{reason: :timeout}}
+    send(coordinator, {make_ref(), {instance_id, failure}})
+    :sys.get_state(coordinator)
+    :ok
+  end
+
+  defp server_error do
+    JError.new(-32_000, "Upstream failed",
+      category: :server_error,
+      retriable?: true,
+      breaker_penalty?: true
+    )
+  end
+
+  defp recovery_deadline(breaker) do
+    {:ok, snapshot} = Snapshot.lookup(breaker)
+    snapshot.recovery_deadline_us
+  end
+
+  defp hold_name(breaker) do
+    {:via, Registry, {registry, key}} = CircuitBreaker.via_name(breaker)
+    {:ok, _owner} = Registry.register(registry, key, nil)
+  end
+
+  defp release_name(breaker) do
+    {:via, Registry, {registry, key}} = CircuitBreaker.via_name(breaker)
+    :ok = Registry.unregister(registry, key)
+  end
+
+  defp forget_breaker(breaker) do
+    for table <- [
+          Storage.snapshot_table(),
+          Storage.lease_table(),
+          Storage.control_meta_table()
+        ],
+        do: :ets.delete(table, breaker)
   end
 
   defp fill_upstream_capacity(capacity_key, leases \\ []) do

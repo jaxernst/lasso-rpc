@@ -1347,7 +1347,9 @@ that a provider was slower than that attempt's share of one request's budget. It
 asks the probe coordinator to probe the instance instead. The coordinator runs one
 probe of an instance at a time and counts consecutive probe timeouts; at two it
 opens the HTTP circuit, so an upstream that accepts requests and never answers
-still has its circuit opened. A probe success resets only that count. Probes
+still has its circuit opened. The breaker drops that open if it has changed state
+or restarted since the coordinator read its snapshot, and the next probe timeout
+reads it again. A probe success resets only that count. Probes
 never close a circuit or count toward its recovery, and no other probe outcome
 reaches the breaker. Routed request outcomes drive circuit recovery, and those
 include head polls and the other system requests sent through the request

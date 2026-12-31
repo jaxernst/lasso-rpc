@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Two consecutive probe timeouts no longer overwrite a change the HTTP circuit made at the same moment. A circuit that had just closed on a successful request could be reopened, and one that a failed request had just opened could have its recovery pushed back. The open is now dropped if the circuit has changed or restarted since the probe coordinator read it, and the next probe timeout reads it again.
 - When `:custom_origin_resolver` refuses a WebSocket upstream's host, the connect now fails as a local refusal (`{:local_capacity_rejection, :dial_refused}`), as an HTTP dial through `Dial` already did. It used to fail as a network error, which counted against the upstream's WebSocket circuit, so a host the resolver refuses could open that circuit.
 - A WebSocket frame that arrives in the same read as the upgrade response is no longer lost. Most often it is a close for a rejected key: the close was dropped, the TCP close after it looked like a dropped connection, and the socket dialled again with the same key. Those frames are now read as the connection's first, after it counts as connected.
 - The dashboard's caption for the `fastest` strategy says that timeouts count in the latency it ranks on. It used to say only successful requests count.
