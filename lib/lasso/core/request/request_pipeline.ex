@@ -789,8 +789,9 @@ defmodule Lasso.RPC.RequestPipeline do
 
   @doc """
   Whether missing-block recovery's own pick from `routes` can't be sent the request now: its circuit
-  isn't closed, it is rate limited, or it doesn't take the request. True too when none of `routes`
-  is left. False when that can't be told without opening a channel.
+  isn't closed, it is rate limited, or it doesn't take the request. An instance the request already
+  tried is passed over, as recovery passes over it. True too when none of `routes` is left. False
+  when that can't be told without opening a channel.
   """
   @spec recovery_blocked?([{String.t(), :http | :ws}], map()) :: boolean()
   def recovery_blocked?(routes, %{rest: %CandidateCursor{} = cursor, ctx: ctx}) do
@@ -806,9 +807,12 @@ defmodule Lasso.RPC.RequestPipeline do
   defp blocked?(source, routes, ctx) do
     case peek(source) do
       {:ok, channel, rest} ->
-        if {channel.instance_id, channel.transport} in routes,
-          do: not ready?(channel, ctx),
-          else: blocked?(rest, routes, ctx)
+        %{instance_id: instance_id, transport: transport} = channel
+
+        if {instance_id, transport} in routes and
+             not RequestContext.attempted_instance?(ctx, instance_id, transport),
+           do: not ready?(channel, ctx),
+           else: blocked?(rest, routes, ctx)
 
       none ->
         none == :done

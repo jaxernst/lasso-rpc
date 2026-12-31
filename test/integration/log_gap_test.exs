@@ -9,9 +9,19 @@ defmodule Lasso.Integration.LogGapTest do
 
   alias Lasso.BlockSync.HeldHeaders
   alias Lasso.BlockSync.Registry, as: BlockSyncRegistry
+  alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Providers
-  alias Lasso.RPC.{AttemptProjection, LogEvidence, TransportRegistry}
+
+  alias Lasso.RPC.{
+    AttemptProjection,
+    LogEvidence,
+    RequestOptions,
+    RequestPipeline,
+    Response,
+    TransportRegistry
+  }
+
   alias Lasso.Test.{CircuitBreakerHelper, Eventually}
   alias Lasso.Testing.{ChainHelper, Headers}
 
@@ -268,7 +278,7 @@ defmodule Lasso.Integration.LogGapTest do
 
       assert_kept(chain, tip, {:error, "header not found"}, :no_answer)
       instance = Providers.Catalog.lookup_instance_id("public", chain, "b")
-      assert_receive {:released, ^instance, :log_gap_discarded}
+      assert_receive {:released, ^instance, :log_alternate_discarded}
     end
 
     # The short wait is Lasso's own, so ending there is no failure of the provider's route.
@@ -389,6 +399,57 @@ defmodule Lasso.Integration.LogGapTest do
       assert get_logs(chain, 1)["result"] == []
       assert_looked("a", :gap, :no_candidate, false)
       assert asked() == %{"a" => 1}
+    end
+  end
+
+  # The reply says how long its providers took. Each takes long enough to show if it is left out or
+  # counted twice.
+  describe "each provider's time is counted once when" do
+    for {label, second, served} <- [
+          {"the second provider fails", {:error, "header not found"}, :first},
+          {"the second provider's error is final", {:error, "execution reverted"}, :first},
+          {"the second answer is passed over", [], :first},
+          {"the second answer is served", :whole, :second}
+        ] do
+      test label, %{chain: chain, tip: tip} do
+        whole = [row(tip, log())]
+        slow_pair(chain, tip, answer(unquote(Macro.escape(second)), whole))
+
+        %{"result" => result, "lasso_meta" => meta} = get_logs(chain, 1)
+        assert result == answer(unquote(served), whole)
+        assert_in_delta meta["upstream_latency_ms"], 600, 99
+      end
+    end
+
+    test "nobody else is asked", %{chain: chain, tip: tip} do
+      slow_pair(chain, tip, [row(tip, log())])
+      slow_look(600)
+
+      %{"result" => [], "lasso_meta" => meta} = get_logs(chain, 1)
+      assert_in_delta meta["upstream_latency_ms"], 400, 99
+      assert asked() == %{"a" => 1}
+    end
+
+    test "the caller leaves while the second answer is compared", %{chain: chain, tip: tip} do
+      test = self()
+
+      # Admission may see the caller leave before the request does. Head polls end for other reasons.
+      observe([:lasso, :upstream_admission, :released], fn _measurements, metadata ->
+        if metadata.reason in [:caller_abandoned, :owner_down],
+          do: send(test, {:released, metadata.upstream_instance_id})
+      end)
+
+      slow_pair(chain, tip, [row(tip, log())])
+      scope = leaves_at_look(chain, 590_000)
+      assert {:error, %{category: :cancelled}, ctx} = search_in(scope, chain)
+      assert_in_delta ctx.upstream_latency_ms, 600, 99
+
+      # Each answer is let go of once.
+      for name <- ["a", "b"] do
+        instance = instance(chain, name)
+        assert_receive {:released, ^instance}
+        refute_receive {:released, ^instance}, 50
+      end
     end
   end
 
@@ -559,6 +620,12 @@ defmodule Lasso.Integration.LogGapTest do
           assert response["result"] == []
           assert asked() == %{"a" => 1}
         end
+
+        # Recovery asks "b" for a range it takes.
+        response = get_logs(chain, 1)
+        assert response["result"] == whole
+        assert response["lasso_meta"]["selected_provider"]["id"] == "b"
+        if unquote(level) == "light", do: assert_looked("a", :gap, :recovery, false)
       end
 
       # "d" can't be recovery's. Ahead of "b", recovery itself waits for it to open. After "b", nothing
@@ -642,6 +709,78 @@ defmodule Lasso.Integration.LogGapTest do
       assert asked() == %{"a" => 1, "b" => 1}
     end
 
+    # "c" takes its place in line and is refused by its own budget before the send.
+    test "and a question refused before it is sent leaves nothing behind", %{
+      chain: chain,
+      tip: tip
+    } do
+      whole = [row(tip, log())]
+      spent = %{request_budget: %{requests_per_second: 1, burst: 1}}
+      :ok = put_chain(chain, "light", %{background_observations: false})
+      add_upstreams(chain, [{"a", []}, {"b", rests_once(whole)}, {"c", whole, spent}], ["b"])
+      behind(chain, tip)
+      for name <- ["b", "c"], do: get_logs(chain, 1, "/rpc/provider/#{name}/#{chain}")
+      flush()
+
+      test = self()
+      leases = :counters.new(2, [])
+      names = for name <- ["a", "b", "c"], do: instance(chain, name)
+
+      for {event, index} <- [accepted: 1, released: 2] do
+        observe([:lasso, :upstream_admission, event], fn _measurements, metadata ->
+          if metadata.upstream_instance_id in names and
+               metadata[:reason] != :upstream_request_budget,
+             do: :counters.add(leases, index, 1)
+        end)
+      end
+
+      observe([:lasso, :rpc, :runner_send_mismatch], fn _measurements, metadata ->
+        send(test, {:mismatch, metadata})
+      end)
+
+      monitors = Process.info(test, :monitors)
+      assert {:ok, response, ctx} = search_in(ExecutionScope.local(), chain)
+      assert Response.Success.decode_result(response) == {:ok, whole}
+      :ok = Response.Success.release_capacity(response, :served)
+      assert Process.info(test, :monitors) == monitors
+      assert_looked("a", :gap, :no_candidate, false)
+      assert asked() == %{"a" => 1, "b" => 1}
+      assert {:counters.get(leases, 1), :counters.get(leases, 2)} == {3, 3}
+      # The refused attempt was reported, so it counts and none after it has its id.
+      assert ctx.request.budget.candidate_admission_count == 3
+
+      # By now "c" may be asked again, and a timer left from its refusal would have fired.
+      Process.sleep(1_100)
+      assert get_logs(chain, 1, "/rpc/provider/c/#{chain}")["result"] == whole
+      flush()
+      {:messages, left} = Process.info(test, :messages)
+      assert Enum.reject(left, &match?({:ended, _}, &1)) == []
+    end
+
+    for {label, recovers?} <- [{"with recovery to follow", true}, {"with none", false}] do
+      test "and nobody is asked for a caller who leaves before light's question, #{label}", %{
+        chain: chain,
+        tip: tip
+      } do
+        test = self()
+        whole = [row(tip, log())]
+        add_upstreams(chain, [{"a", []}, {"b", rests_once(whole)}, {"c", whole}], ["b"])
+        if unquote(recovers?), do: behind(chain, tip), else: hold(chain, "a", tip)
+        get_logs(chain, 1, "/rpc/provider/b/#{chain}")
+        flush()
+
+        observe([:lasso, :rpc, :null_recovery, :decision], fn _measurements, metadata ->
+          send(test, {:recovery, metadata})
+        end)
+
+        scope = leaves_at_look(chain, 0)
+        assert {:error, %{category: :cancelled}, _ctx} = search_in(scope, chain)
+        assert_looked("a", :gap, :no_candidate, false)
+        assert asked() == %{"a" => 1}
+        refute_received {:recovery, _}
+      end
+    end
+
     # A half-open circuit lets one trial through at a time, and "b" may be sent one request.
     test "and looking at the one recovery picks takes neither its trial nor its budget", %{
       chain: chain,
@@ -663,6 +802,41 @@ defmodule Lasso.Integration.LogGapTest do
       assert half_open.()
       assert get_logs(chain, 1, "/rpc/provider/b/#{chain}")["result"] == whole
       assert asked() == %{"a" => 1, "b" => 1, "c" => 1}
+
+      flush()
+
+      # Once its circuit closes, "b" is recovery's to ask.
+      Eventually.assert_eventually(fn -> CircuitBreaker.get_state(breaker).state == :closed end)
+      get_logs(chain, 1)
+      assert_looked("a", :gap, :recovery, false)
+    end
+
+    # "x" and "x2" are one upstream under two names. Recovery skips the second once the first failed.
+    test "and one the request already tried comes before the one recovery picks", %{
+      chain: chain,
+      tip: tip
+    } do
+      whole = [row(tip, log())]
+
+      add_upstreams(
+        chain,
+        [
+          {"x", :unavailable},
+          {"a", []},
+          {"x2", nil, %{same_as: "x"}},
+          {"b", whole},
+          {"c", whole}
+        ],
+        ["x", "b"]
+      )
+
+      behind(chain, tip, ["x", "b"])
+
+      response = get_logs(chain, 1)
+      assert response["result"] == whole
+      assert response["lasso_meta"]["selected_provider"]["id"] == "b"
+      assert_looked("a", :gap, :recovery, false)
+      assert asked() == %{"x" => 1, "a" => 1, "b" => 1}
     end
 
     test "and recovery does not start after light's question fails", %{chain: chain, tip: tip} do
@@ -821,6 +995,52 @@ defmodule Lasso.Integration.LogGapTest do
     response["lasso_meta"]
   end
 
+  defp answer(:whole, whole), do: whole
+  defp answer(:second, whole), do: whole
+  defp answer(:first, _whole), do: []
+  defp answer(second, _whole), do: second
+
+  # "a" takes 400 ms to leave out the tip's logs, and "b" 200 ms to answer.
+  defp slow_pair(chain, tip, second) do
+    slow = fn ms, reply ->
+      fn _filter ->
+        Process.sleep(ms)
+        reply
+      end
+    end
+
+    add_upstreams(chain, [{"a", slow.(400, [])}, {"b", slow.(200, second)}])
+    hold(chain, "a", tip)
+  end
+
+  defp instance(chain, name), do: Providers.Catalog.lookup_instance_id("public", chain, name)
+
+  defp search_in(scope, chain) do
+    opts = %RequestOptions{profile: "public", strategy: :priority, timeout_ms: 30_000}
+    RequestPipeline.execute_owned(scope, chain, "eth_getLogs", [filter(1)], opts)
+  end
+
+  # The scope of a caller who leaves at the first reading of held headers after this long.
+  defp leaves_at_look(chain, after_us) do
+    caller = spawn(fn -> Process.sleep(:infinity) end)
+    on_exit(fn -> Process.exit(caller, :kill) end)
+    :ok = :meck.new(HeldHeaders, [:passthrough, :no_link])
+    on_exit(fn -> :meck.unload(HeldHeaders) end)
+    started = now_us()
+
+    :meck.expect(HeldHeaders, :at, fn chain_id, number ->
+      if chain_id == chain and now_us() - started >= after_us do
+        monitor = Process.monitor(caller)
+        Process.exit(caller, :kill)
+        receive do: ({:DOWN, ^monitor, :process, ^caller, _reason} -> :ok)
+      end
+
+      :meck.passthrough([chain_id, number])
+    end)
+
+    ExecutionScope.monitored(self(), caller)
+  end
+
   defp assert_looked(provider, result, reason, asked?, wait_ms \\ 1_500) do
     assert_receive {:looked, %{count: 1, wait_us: wait_us}, metadata}, 2_000
 
@@ -944,6 +1164,7 @@ defmodule Lasso.Integration.LogGapTest do
   # Each upstream is its own operator, on a host of its own name, unless its config names a host.
   # `light` asks only over an open channel, so each is opened.
   # With `reached`, head polls find only those at the block, so none undoes what `behind` says.
+  # One that is the `same_as` another shares its URL, and so its instance.
   defp add_upstreams(chain, upstreams, reached \\ nil) do
     for {upstream, priority} <- Enum.with_index(upstreams, 1) do
       {name, logs, config} =
@@ -952,13 +1173,17 @@ defmodule Lasso.Integration.LogGapTest do
           upstream -> upstream
         end
 
-      {host, config} = Map.pop(config, :host, "#{name}.localhost")
+      {same_as, config} = Map.pop(config, :same_as)
+      {host, config} = Map.pop(config, :host, "#{same_as || name}.localhost")
       logs = if is_function(logs), do: logs, else: from_binary(:erlang.term_to_binary(logs))
-      ref = {__MODULE__, chain, name}
+      ref = {__MODULE__, chain, same_as || name}
       head = if reached, do: if(name in reached, do: @tip, else: @tip - 1), else: @tip + 1
       opts = [chain: chain, name: name, logs: logs, head: head, observer: self()]
-      {:ok, _} = Plug.Cowboy.http(Upstream, opts, ref: ref, port: 0)
-      on_exit(fn -> Plug.Cowboy.shutdown(ref) end)
+
+      if is_nil(same_as) do
+        {:ok, _} = Plug.Cowboy.http(Upstream, opts, ref: ref, port: 0)
+        on_exit(fn -> Plug.Cowboy.shutdown(ref) end)
+      end
 
       provider =
         Map.merge(config, %{
@@ -992,6 +1217,9 @@ defmodule Lasso.Integration.LogGapTest do
       instance = Providers.Catalog.lookup_instance_id("public", chain, provider)
       :ok = BlockSyncRegistry.put_height(chain, instance, height, :http)
     end
+
+    # In the same millisecond "a" would be known not to have the block, and be asked last.
+    Process.sleep(2)
   end
 
   defp hold(chain, provider, header) do

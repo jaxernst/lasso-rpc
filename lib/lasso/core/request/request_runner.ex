@@ -182,8 +182,8 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp action(state, _binding), do: state
 
-  # A second question goes only to a provider of the current configuration, so a reload since the
-  # providers for it were found ends the search and the first answer is served.
+  # A second question goes only to a provider of the current configuration, so after a reload since
+  # the providers for it were found nobody is asked. Missing-block recovery may still run.
   defp candidate(%{held_logs: %{gap: _}, walk: %{source: [_ | _]} = walk} = state, id, binding) do
     if Shell.capture_current?(walk.ctx),
       do: take(state, id, binding),
@@ -449,9 +449,13 @@ defmodule Lasso.RPC.RequestRunner do
     state = %{state | attempts: Map.put(state.attempts, id, walk.attempt)}
 
     # A head-policy or alternate answer is held until the caller is known to still be waiting.
-    if (walk.ctx.head_policy || state.recovery) &&
+    if (walk.ctx.head_policy || state.recovery || state.held_logs) &&
          Shell.caller_and_deadline(walk.ctx, walk.guard) == :caller_abandoned do
-      walk = Shell.effect({:release_answer, :qualified, :caller_abandoned}, state.walk)
+      walk =
+        if state.held_logs,
+          do: dropped(state.walk, :qualified, :caller_abandoned),
+          else: Shell.effect({:release_answer, :qualified, :caller_abandoned}, state.walk)
+
       step(%{state | walk: walk}, {:abort, :caller_gone})
     else
       result =
@@ -671,8 +675,7 @@ defmodule Lasso.RPC.RequestRunner do
   defp unproven(state, id, route, observed) do
     state = record(state, observed, %{outcome: :success, category: nil, code: nil})
     state = %{state | attempts: Map.put(state.attempts, id, state.walk.attempt)}
-    walk = Shell.effect({:release_answer, :qualified, :log_recovery_unproven}, state.walk)
-    walk = Shell.effect(:note_alternate_latency, walk)
+    walk = dropped(state.walk, :qualified, :log_recovery_unproven)
     state = recovered(%{state | walk: walk}, :alternate_unproven)
     step(state, {:result, id, {:missing_block, route, {:success, :null}, :none}})
   end
@@ -687,18 +690,12 @@ defmodule Lasso.RPC.RequestRunner do
     walk =
       if held?,
         do: state.walk,
-        else: Shell.effect({:release_answer, :attempt, :log_evidence_contradicted}, state.walk)
+        else: dropped(state.walk, :attempt, :log_evidence_contradicted)
 
     error = LogEvidence.contradiction_error(walk.channel, reason)
     attempt = %{walk.attempt | outcome: %{walk.attempt.outcome | result: nil}}
     attempt = Map.merge(attempt, %{error: error, kind: :head_rejected})
-    %{outcome: %{fact: fact}, channel: channel} = walk.attempt
-    latency_ms = fact |> ExecutionEnding.from_fact() |> Ending.latency_ms()
-
-    ctx = %{
-      RequestContext.add_upstream_latency(walk.ctx, latency_ms)
-      | last_attempt_error: %{error | transport: channel.transport}
-    }
+    ctx = %{walk.ctx | last_attempt_error: %{error | transport: walk.attempt.channel.transport}}
 
     # A left-out block and a passed over second answer end the request, so no retry follows.
     passed_over? = state.evidence == :light and not held?
@@ -722,6 +719,12 @@ defmodule Lasso.RPC.RequestRunner do
       record(state, observed, summary),
       {:result, id, {:rejected_stale, observed.route, {:typed, :retry}}}
     )
+  end
+
+  # An answer the caller doesn't get is released and its time counted. Serving one counts its own.
+  defp dropped(walk, kind, reason) do
+    walk = Shell.effect({:release_answer, kind, reason}, walk)
+    Shell.effect(:note_alternate_latency, walk)
   end
 
   # A stale head retries with its typed error held for exhaustion; a publication refusal stops.
@@ -921,8 +924,8 @@ defmodule Lasso.RPC.RequestRunner do
   defp recovered(state, _decision), do: state
 
   defp alternate_null(%{recovery: {_, _}, walk: walk} = state, {:success, :null}) do
-    walk = Shell.effect({:release_answer, :qualified, :null_recovery_alternate_null}, walk)
-    recovered(%{state | walk: Shell.effect(:note_alternate_latency, walk)}, :alternate_null)
+    walk = dropped(walk, :qualified, :null_recovery_alternate_null)
+    recovered(%{state | walk: walk}, :alternate_null)
   end
 
   defp alternate_null(state, _answer), do: state
@@ -934,15 +937,17 @@ defmodule Lasso.RPC.RequestRunner do
         :alternate_failed
       )
 
+  # A final error ends the request with the held logs answer, so nothing later notes it.
+  defp alternate_failed(%{held_logs: %{}, walk: walk} = state, %{kind: :terminal} = attempt),
+    do: %{state | walk: %{walk | ctx: note_failure(walk.ctx, attempt)}}
+
   defp alternate_failed(state, _attempt), do: state
 
   # A held logs answer is released when an alternate that matched the evidence, or that `light`
   # chose, replaces it. However else the request ends, a live caller gets it unverified, or, under
   # `full`, the dispute error when upstreams still disagree about its block.
   defp finish({:attempt, id}, ending, %{held_logs: %{attempt: original}, walk: walk} = state) do
-    released =
-      Shell.effect({:release_answer, :qualified, :log_gap_replaced}, %{walk | attempt: original})
-
+    released = dropped(%{walk | attempt: original}, :qualified, :log_gap_replaced)
     :ok = report_question(state, walk.ctx.log_evidence)
     state = %{state | held_logs: nil, walk: %{released | attempt: walk.attempt}}
     finish({:attempt, id}, ending, state)
@@ -957,11 +962,7 @@ defmodule Lasso.RPC.RequestRunner do
     finding = if asked?, do: finding, else: %{finding | reason: :no_candidate}
     :ok = LogGap.report(finding, first.walk, if(asked?, do: gap.asked_us))
 
-    if asked? or reply == {:stopped, :caller_gone} do
-      for {other, attempt} <- state.attempts,
-          other != id,
-          do: Capacity.release(attempt.outcome, :log_gap_discarded)
-
+    if asked? or reply == {:stopped, :caller_gone} or caller_gone?(walk) do
       # The request ends as the first answer's, whatever became of the question.
       ctx =
         RequestContext.record_terminal_attempt(walk.ctx, original.channel, original.outcome.fact)
@@ -970,8 +971,10 @@ defmodule Lasso.RPC.RequestRunner do
       finish(reply, ending, %{state | held_logs: held, walk: %{walk | ctx: ctx}})
     else
       # Nobody was sent the question, so the first answer goes on as if none could be asked, and
-      # missing-block recovery may still run.
+      # missing-block recovery may still run. A refused attempt keeps the id it was reported under.
       first = put_in(first.walk.ctx.log_evidence, finding)
+      admitted = RequestContext.candidate_admission_count(walk.ctx)
+      first = put_in(first.walk.ctx.request.budget.candidate_admission_count, admitted)
       accepted(first, id, observed.route, observed, report)
     end
   end
@@ -979,13 +982,16 @@ defmodule Lasso.RPC.RequestRunner do
   defp finish(
          reply,
          _ending,
-         %{held_logs: %{attempt: original, finding: finding}, walk: walk} = state
+         %{held_logs: %{attempt: original, finding: finding}} = state
        ) do
-    walk = %{walk | attempt: original, ctx: %{walk.ctx | log_evidence: finding}}
+    %{walk: walk, attempts: attempts, fallback: fallback} = state
+    ctx = if fallback, do: note_failure(walk.ctx, Map.fetch!(attempts, fallback)), else: walk.ctx
+    walk = %{walk | attempt: original, ctx: %{ctx | log_evidence: finding}}
+    walk = Shell.effect({:retire_error, :log_alternate_discarded}, walk)
 
     cond do
       reply == {:stopped, :caller_gone} or caller_gone?(walk) ->
-        walk = Shell.effect({:release_answer, :qualified, :caller_abandoned}, walk)
+        walk = dropped(walk, :qualified, :caller_abandoned)
         Shell.finish({:stop, :caller_abandoned}, walk)
 
       state.evidence == :light ->
@@ -1141,7 +1147,7 @@ defmodule Lasso.RPC.RequestRunner do
   defp report_question(_state, _finding), do: :ok
 
   defp disputed(reply, walk) do
-    walk = Shell.effect({:release_answer, :qualified, :log_dispute}, walk)
+    walk = dropped(walk, :qualified, :log_dispute)
     %{ctx: ctx} = Shell.effect(:log_exhaustion, walk)
     cause = RequestContext.terminal_reason(ctx) || :providers_exhausted
     ctx = RequestContext.put_terminal_reason(ctx, cause)
