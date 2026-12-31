@@ -22,7 +22,6 @@ chains:
       color: "#0052FF"
       size: lg
 
-    # both qualification passes; false marks endpoints with pruned history.
     providers:
       - id: "base_publicnode"
         name: "PublicNode Base"
@@ -59,12 +58,10 @@ chains:
         priority: 5
         url: "https://base.rpc.sentio.xyz"
         capabilities:
-          # Raw transaction submissions did not return a valid response.
           unsupported_methods: ["eth_sendRawTransaction"]
           limits:
             max_block_range: 256
 
-      # Served every log span we measured, so no range limit is declared.
       - id: "base_pocket"
         name: "Pocket Base"
         priority: 6

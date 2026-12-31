@@ -1,9 +1,9 @@
 defmodule Lasso.Config.DefaultProfileCoverageTest do
   @moduledoc """
-  Every kind of read a shipped profile's chain offers reaches at least one provider by the
-  providers' own declarations: at the newest block, 128 and 750 blocks back and genesis, and for
-  `eth_getLogs` at every range a provider on the chain declares. A cell no provider serves is a
-  read Lasso refuses before any send.
+  On every chain of a shipped profile, at least one provider declares that it serves each kind of
+  read: at the newest block, 128 and 750 blocks back and genesis, and for `eth_getLogs` at every
+  range a provider on the chain declares. Lasso refuses any other read before it sends anything.
+  These tests check declarations and send no request.
   """
   use ExUnit.Case, async: true
 
@@ -30,30 +30,31 @@ defmodule Lasso.Config.DefaultProfileCoverageTest do
   @arbitrum_wide "only Pocket takes Arbitrum log ranges over 1,000; it keeps 100,000,000 blocks of logs"
   @bsc_history "no free BSC provider keeps history past 10,000 blocks"
 
-  # {profile, chain, kind, depth, range or :any, reason}
-  @accepted_gaps [
-    {"public", "base", :logs, :genesis, 50_000, @base_wide},
-    {"public", "arbitrum", :logs, :genesis, 2_999, @arbitrum_wide},
-    {"public", "bsc", :blocks, :genesis, :any, @bsc_history},
-    {"public", "bsc", :state, :genesis, :any, @bsc_history},
-    {"public", "bsc", :logs, :genesis, :any, @bsc_history},
-    {"public", "bsc", :trace, :genesis, :any, @bsc_history},
-    {"public", "bsc", :debug, :genesis, :any, @bsc_history}
-  ]
+  # {profile, chain, kind, depth, log range} => reason
+  @accepted_gaps %{
+    {"public", "base", :logs, :genesis, 50_000} => @base_wide,
+    {"public", "arbitrum", :logs, :genesis, 2_999} => @arbitrum_wide,
+    {"public", "bsc", :blocks, :genesis, nil} => @bsc_history,
+    {"public", "bsc", :state, :genesis, nil} => @bsc_history,
+    {"public", "bsc", :logs, :genesis, 1} => @bsc_history,
+    {"public", "bsc", :logs, :genesis, 496} => @bsc_history,
+    {"public", "bsc", :trace, :genesis, nil} => @bsc_history,
+    {"public", "bsc", :debug, :genesis, nil} => @bsc_history
+  }
 
-  test "every shipped profile leaves no kind of read without a provider" do
+  test "every shipped profile declares a provider for each kind of read" do
     gaps = @profiles_dir |> load!() |> Enum.flat_map(&uncovered/1)
-    unaccepted = Enum.reject(gaps, &accepted?/1)
+    unaccepted = Enum.reject(gaps, &is_map_key(@accepted_gaps, &1))
 
     assert unaccepted == [],
            "No provider is declared to serve these reads:\n" <>
              Enum.map_join(unaccepted, "\n", &describe/1)
 
-    stale = Enum.reject(@accepted_gaps, fn gap -> Enum.any?(gaps, &matches?(&1, gap)) end)
+    stale = Map.keys(@accepted_gaps) -- gaps
 
     assert stale == [],
-           "These accepted gaps now have a provider; remove them:\n" <>
-             Enum.map_join(stale, "\n", &inspect/1)
+           "These accepted gaps are no longer gaps; remove them:\n" <>
+             Enum.map_join(stale, "\n", &describe/1)
   end
 
   test "a Base section with no provider for wide log ranges fails the check" do
@@ -74,7 +75,6 @@ defmodule Lasso.Config.DefaultProfileCoverageTest do
     for {chain, config} <- Enum.sort(profile.chains),
         providers <- [Enum.map(config.providers, &listed/1)],
         {kind, method} <- @kinds,
-        offered?(providers, method),
         {depth, back} <- @depths,
         range <- ranges(kind, providers, method),
         not serves?(providers, method, params(method, back, range), profile.slug, config),
@@ -88,14 +88,11 @@ defmodule Lasso.Config.DefaultProfileCoverageTest do
       history_from: HistoryFrom.of_capabilities(provider.capabilities)
     }
 
-  defp offered?(providers, method),
-    do: Enum.any?(providers, &(Capabilities.supports_method?(method, &1.capabilities) == :ok))
-
   defp ranges(:logs, providers, method) do
     caps =
-      for %{capabilities: %{limits: %{max_block_range: cap}}} = provider <- providers,
+      for %{capabilities: %{limits: %{max_block_range: cap}} = capabilities} <- providers,
           is_integer(cap),
-          offered?([provider], method),
+          Capabilities.supports_method?(method, capabilities) == :ok,
           do: cap
 
     Enum.sort(Enum.uniq([1 | caps]))
@@ -126,13 +123,6 @@ defmodule Lasso.Config.DefaultProfileCoverageTest do
 
     RequestPipeline.declared_refusal(providers, method, params, history, ctx) == :serves
   end
-
-  defp accepted?(gap), do: Enum.any?(@accepted_gaps, &matches?(gap, &1))
-
-  defp matches?({slug, chain, kind, depth, range}, {slug, chain, kind, depth, accepted, _reason}),
-    do: accepted in [:any, range]
-
-  defp matches?(_gap, _accepted), do: false
 
   defp describe({slug, chain, kind, depth, nil}),
     do: "  #{slug} #{chain}: #{kind} at #{depth}"
