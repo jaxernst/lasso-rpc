@@ -229,14 +229,15 @@ and `eth_getFilterLogs`; 10 s for `eth_getProof` and any other method; 30 s for
 
 - A read can make up to three tries inside its deadline, each on a different channel.
   A channel is one provider over one transport, so a provider with both HTTP and
-  WebSocket can be two. When another eligible channel is left, the first try waits at
-  most 60% of the deadline, then Lasso gives up on it and tries the next channel with
-  the time left. With no other channel, the first try gets the whole deadline.
+  WebSocket can be two. While another try and an untried channel remain, a try waits
+  at most 60% of the time left, then Lasso gives up on it and tries the next channel.
+  Otherwise it gets all the time left. After the first try, a channel whose circuit is
+  open or that is resting after a rate limit doesn't count as untried.
 - So when a read has more than one eligible channel, even on one provider, set the
   limit to at least 1.7 times what the read takes. Under a 60 s limit, a read that
-  takes 40 s on every channel fails, because the first try gets 36 s and the second
-  24 s; under 70 s the first try has 42 s and answers. With only one eligible channel,
-  the limit only has to exceed what the read takes.
+  takes 40 s on every channel fails, because the first try gets 36 s and later tries
+  share the other 24 s; under 70 s the first try has 42 s and answers. With only one
+  eligible channel, the limit only has to exceed what the read takes.
 - A longer timeout also lets a provider that hangs hold a read for longer: 36 s of a
   60 s limit. The given-up try doesn't count against its circuit breaker.
 - Each try of an `eth_sendRawTransaction` waits at most 60% of the time left, even
