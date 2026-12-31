@@ -151,21 +151,54 @@ defmodule Lasso.BlockSync.HeldHeadersTest do
       refute HeldHeaders.on_chain?(chain, hash(three))
     end
 
-    test "a head that can't be held leaves its instance without a newest block", %{chain: chain} do
+    test "a head that can't be held doesn't let another instance's old block be newest", %{
+      chain: chain
+    } do
+      [x100, x101] = chain_of(100, 101)
+      y102 = header(102, parent: <<7::256>>)
+      HeldHeaders.put(chain, "a", x100)
+      HeldHeaders.put(chain, "a", x101)
+      HeldHeaders.put(chain, "b", x100)
+      assert HeldHeaders.on_chain?(chain, hash(x100))
+
+      HeldHeaders.put(chain, "a", Map.delete(y102, "logsBloom"))
+      refute HeldHeaders.on_chain?(chain, hash(x101))
+      refute HeldHeaders.on_chain?(chain, hash(x100))
+      refute HeldHeaders.on_chain?(chain, hash(y102))
+
+      HeldHeaders.put(chain, "b", y102)
+      assert HeldHeaders.on_chain?(chain, hash(y102))
+      refute HeldHeaders.on_chain?(chain, hash(x100))
+    end
+
+    test "an instance that never sends blooms doesn't stop another's blocks from counting", %{
+      chain: chain
+    } do
+      headers = chain_of(1, 3)
+
+      for header <- headers do
+        HeldHeaders.put(chain, "bare", Map.delete(header, "logsBloom"))
+        refute HeldHeaders.on_chain?(chain, hash(header))
+        HeldHeaders.put(chain, "a", header)
+        assert HeldHeaders.on_chain?(chain, hash(header))
+      end
+
+      assert HeldHeaders.on_chain?(chain, hash(hd(headers)))
+    end
+
+    test "a head without a readable height leaves its instance without a newest block", %{
+      chain: chain
+    } do
       [one, two] = chain_of(1, 2)
-      replacement = header(2, parent: hash(one), bloom: <<7::2048>>)
-      HeldHeaders.put(chain, "a", one)
-      HeldHeaders.put(chain, "a", two)
-      HeldHeaders.put(chain, "a", Map.delete(replacement, "logsBloom"))
-      refute HeldHeaders.on_chain?(chain, hash(two))
-      refute HeldHeaders.on_chain?(chain, hash(one))
+      HeldHeaders.put(chain, "b", one)
 
-      HeldHeaders.put(chain, "b", two)
-      assert HeldHeaders.on_chain?(chain, hash(two))
-      assert HeldHeaders.on_chain?(chain, hash(one))
-
-      HeldHeaders.put(chain, "a", replacement)
-      assert HeldHeaders.on_chain?(chain, hash(replacement))
+      for number <- [nil, "0x", "2", "0x10000000000000000"] do
+        HeldHeaders.put(chain, "a", two)
+        assert HeldHeaders.on_chain?(chain, hash(two))
+        HeldHeaders.put(chain, "a", %{two | "number" => number})
+        refute HeldHeaders.on_chain?(chain, hash(two))
+        assert HeldHeaders.on_chain?(chain, hash(one))
+      end
     end
 
     test "each block is newest when instances disagree, until one is built on", %{chain: chain} do

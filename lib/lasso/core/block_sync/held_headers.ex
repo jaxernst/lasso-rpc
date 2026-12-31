@@ -14,15 +14,17 @@ defmodule Lasso.BlockSync.HeldHeaders do
   rather than heights means one absurd height can't push the others out. An instance whose chain
   identity is rejected has none.
 
-  A head that can't be held still says its instance moved on, so that instance has no newest
-  header until it sends one that can.
+  A head that can't be held still says its instance moved on. Its height counts towards the newest,
+  with no hash to walk back from, so an older block another instance sent last can't pass for the
+  newest. If the height can't be read either, the instance has no newest header.
 
   Rows are `{{chain_id, number, instance_id, hash}, order, parent_hash, header}` in an ordered
   table owned by the engine supervisor, plus `{{chain_id, instance_id}, number, hash}` for the
-  header an instance sent last and `{{chain_id}}` for a chain someone asked about. Only the
-  instance's own Worker writes its rows.
+  head an instance sent last, its hash `nil` if it couldn't be held, and `{{chain_id}}` for a chain
+  someone asked about. Only the instance's own Worker writes its rows.
   """
 
+  alias Lasso.JSONRPC.Quantity
   alias Lasso.Providers.ChainIdentity
   alias Lasso.RPC.LogProof
 
@@ -59,8 +61,8 @@ defmodule Lasso.BlockSync.HeldHeaders do
   end
 
   @doc """
-  Every header held at a height, one for each block and the instance that sent it. The first call
-  for a chain starts holding its headers.
+  Every header held at a height, one for each block and the instance that sent it, including blocks
+  since replaced. The first call for a chain starts holding its headers.
   """
   @spec at(pos_integer(), non_neg_integer()) :: [header()]
   def at(chain_id, number) do
@@ -73,13 +75,17 @@ defmodule Lasso.BlockSync.HeldHeaders do
   end
 
   @doc """
-  Whether a block is still on the held chain: it is the newest held block, or parent links lead
+  Whether a block is on the newest chain Lasso holds: it is the newest block, or parent links lead
   back to it from there through held headers.
 
-  The newest is the highest of the headers each instance sent last, so an instance that replaced
-  its blocks no longer speaks for the old ones. When instances name different blocks at that
-  height, each is newest. A gap in the held headers ends the walk, so `false` can also mean that
-  Lasso doesn't know.
+  The newest is the highest of the heads each instance sent last, so an instance that replaced its
+  blocks no longer speaks for the old ones. When instances name different blocks at that height,
+  each is newest. If no head at that height could be held, no block is on the chain until some
+  instance sends one that can, at that height or above. A gap in the held headers ends the walk,
+  so `false` can also mean that Lasso doesn't know.
+
+  An instance that disconnects or lags keeps its last head, so `true` doesn't mean the block is on
+  the chain's current head.
   """
   @spec on_chain?(pos_integer(), <<_::256>>) :: boolean()
   def on_chain?(chain_id, hash) do
@@ -100,14 +106,15 @@ defmodule Lasso.BlockSync.HeldHeaders do
 
   @doc """
   Holds a `newHeads` payload that hashes to its own hash, once someone has asked for the chain. Any
-  other payload clears the instance's newest header.
+  other payload leaves the instance's newest head as a height alone, or clears it if the height can't
+  be read.
   """
   @spec put(pos_integer(), String.t(), map()) :: :ok
   def put(chain_id, instance_id, payload) do
     if asked?(chain_id) do
       case LogProof.verify_header(payload) do
         {:verified, header} when holdable(header) -> hold(chain_id, instance_id, header)
-        _other -> :ets.delete(@table, {chain_id, instance_id})
+        _other -> move_on(chain_id, instance_id, payload)
       end
     end
 
@@ -134,14 +141,26 @@ defmodule Lasso.BlockSync.HeldHeaders do
     drop_oldest(chain_id, instance_id)
   end
 
+  defp move_on(chain_id, instance_id, payload) do
+    case Quantity.decode(payload["number"]) do
+      {:ok, number} when number <= @max_uint64 ->
+        :ets.insert(@table, {{chain_id, instance_id}, number, nil})
+
+      _unreadable ->
+        :ets.delete(@table, {chain_id, instance_id})
+    end
+  end
+
   defp asked?(chain_id), do: :ets.member(@table, {chain_id})
 
   defp admitted?(instance_id), do: ChainIdentity.check(instance_id, :ws) == :ok
 
   defp leads_to?(_chain_id, _number, hash, hash), do: true
 
+  # No header has a `nil` hash, so a head that couldn't be held leads nowhere.
+  #
   # A held header hashes to its own hash, so any instance's copy names the same parent. The walk
-  # starts from an accepted instance's newest header, and the hash each header names proves the one
+  # starts from an accepted instance's newest head, and the hash each header names proves the one
   # below it, so a header from an instance rejected since is as good as any other.
   defp leads_to?(chain_id, number, from, hash) do
     held = {{{chain_id, number, :_, from}, :_, :"$1", :_}, [], [:"$1"]}
