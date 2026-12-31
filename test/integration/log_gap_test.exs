@@ -460,22 +460,74 @@ defmodule Lasso.Integration.LogGapTest do
     assert_receive {:DOWN, ^ref, :process, ^reader, :killed}
   end
 
-  test "missing-block recovery asks about a provider known to be behind, and light only reports",
-       %{chain: chain, tip: tip} do
-    add_upstreams(chain, [{"a", []}, {"b", [row(tip, log())]}, {"c", [row(tip, log())]}])
-    hold(chain, "b", tip)
+  # "a" is known to be behind and only "b" to have reached the block, so missing-block recovery may
+  # ask "b" and nobody else. "c" has the logs too.
+  describe "the first provider is behind the block" do
+    for level <- ["light", "off"] do
+      test "and recovery at #{level} asks the one that has it, however late it answers", %{
+        chain: chain,
+        tip: tip
+      } do
+        late = fn _filter ->
+          Process.sleep(700)
+          [row(tip, log())]
+        end
 
-    for {provider, height} <- [{"a", @tip - 1}, {"b", @tip}] do
-      instance = Providers.Catalog.lookup_instance_id("public", chain, provider)
-      :ok = BlockSyncRegistry.put_height(chain, instance, height, :http)
+        :ok = put_chain(chain, unquote(level))
+        add_upstreams(chain, [{"a", []}, {"c", [row(tip, log())]}, {"b", late}])
+        behind(chain, tip)
+
+        response = get_logs(chain, 1)
+        assert response["result"] == [row(tip, log())]
+        assert response["lasso_meta"]["selected_provider"]["id"] == "b"
+        assert asked() == %{"a" => 1, "b" => 1}
+
+        if unquote(level) == "light" do
+          assert response["lasso_meta"]["log_check"]["bloom_check"] == "not_needed"
+          assert_looked("a", :gap, :recovery, false)
+          assert_looked("b", :not_needed, :none, false)
+        end
+      end
+
+      for {label, config} <- [
+            {"does not serve logs", %{capabilities: %{unsupported_methods: ["eth_getLogs"]}}},
+            {"is rate limited", %{}}
+          ] do
+        test "and the one that has it #{label}, at #{level}", %{chain: chain, tip: tip} do
+          refusal = {:error, "rate limit exceeded, try again in 30 seconds"}
+          config = unquote(Macro.escape(config))
+          :ok = put_chain(chain, unquote(level))
+          add_upstreams(chain, [{"a", []}, {"b", refusal, config}, {"c", [row(tip, log())]}])
+          behind(chain, tip)
+          # Its refusal, where it serves logs, leaves it to rest.
+          get_logs(chain, 1, "/rpc/provider/b/#{chain}")
+          flush()
+
+          response = get_logs(chain, 1)
+
+          if unquote(level) == "light" do
+            assert response["result"] == [row(tip, log())]
+            assert response["lasso_meta"]["selected_provider"]["id"] == "c"
+            assert_looked("a", :replaced, :none, true)
+            assert asked() == %{"a" => 1, "c" => 1}
+          else
+            assert response["result"] == []
+            refute Map.has_key?(asked(), "c")
+          end
+        end
+      end
     end
 
-    response = get_logs(chain, 1)
-    assert response["result"] == [row(tip, log())]
-    assert response["lasso_meta"]["log_check"]["bloom_check"] == "not_needed"
-    assert_looked("a", :gap, :recovery, false)
-    assert_looked("b", :not_needed, :none, false)
-    assert asked() == %{"a" => 1, "b" => 1}
+    test "and recovery does not start after light's question fails", %{chain: chain, tip: tip} do
+      no_logs = %{capabilities: %{unsupported_methods: ["eth_getLogs"]}}
+      whole = [row(tip, log())]
+      add_upstreams(chain, [{"a", []}, {"b", whole, no_logs}, {"c", :unavailable}, {"d", whole}])
+      behind(chain, tip)
+
+      assert get_logs(chain, 1)["result"] == []
+      assert_looked("a", :gap, :no_answer, true)
+      assert asked() == %{"a" => 1, "c" => 1}
+    end
   end
 
   # The chain's block at the height has none of the wanted logs, and the first provider says so.
@@ -725,6 +777,16 @@ defmodule Lasso.Integration.LogGapTest do
     instance = Providers.Catalog.lookup_instance_id("public", chain, provider)
     route = AttemptProjection.route_state(scope, instance, :http, "client_logs")
     if route, do: route.total_failures, else: 0
+  end
+
+  # Only "b" has reached the block, and sent its header.
+  defp behind(chain, tip) do
+    hold(chain, "b", tip)
+
+    for {provider, height} <- [{"a", @tip - 1}, {"b", @tip}] do
+      instance = Providers.Catalog.lookup_instance_id("public", chain, provider)
+      :ok = BlockSyncRegistry.put_height(chain, instance, height, :http)
+    end
   end
 
   defp hold(chain, provider, header) do

@@ -464,7 +464,7 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   # At `light`, an answer that looks short beside the headers Lasso holds is held while one other
-  # provider is asked for the same logs, unless missing-block recovery asks about the gap already.
+  # provider is asked for the same logs, unless missing-block recovery can ask about the gap already.
   defp verify_logs(%{evidence: :light, held_logs: nil, walk: walk} = state, report) do
     with {:ask, gap} <- LogGap.first(walk),
          [_ | _] = others <- others(state, report, gap) do
@@ -572,13 +572,24 @@ defmodule Lasso.RPC.RequestRunner do
 
   # The providers that may be asked about a gap, or the first answer's finding when none will be.
   defp others(%{walk: walk} = state, report, %{finding: finding} = gap) do
-    recovery = Request.Recovery.assess_answer(report.answer, report.recovery)
-
-    if state.recovery || match?({:recover, _, _}, recovery) do
+    if state.recovery || recovery_ready?(walk, report, gap) do
       {:serve, %{finding | reason: :recovery}}
     else
       with [] <- Shell.ready_candidates(walk, gap.until_us, &LogGap.may_answer?(gap, &1)),
            do: {:serve, %{finding | reason: :no_candidate}}
+    end
+  end
+
+  # Whether missing-block recovery would ask about this answer, and has a provider it could ask now.
+  # Its routes come from block heights alone, so one may not serve logs.
+  defp recovery_ready?(walk, report, gap) do
+    case Request.Recovery.assess_answer(report.answer, report.recovery) do
+      {:recover, _height, routes} ->
+        ready? = &({&1.instance_id, &1.transport} in routes)
+        Shell.ready_candidates(walk, gap.until_us, ready?) != []
+
+      _stands ->
+        false
     end
   end
 

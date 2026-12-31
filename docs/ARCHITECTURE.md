@@ -804,8 +804,13 @@ the request's routing capture ends the search, with no recapture, so the questio
 provider the current configuration may not allow. The question uses the `:log_evidence` observation
 activity, so it needs a closed circuit and its outcome is neutral to it. An attempt its deadline
 ends also leaves the route's record alone, since the short wait is Lasso's own; an error or a rate
-limit counts as usual. The headers are looked up again for the second answer. When the missing-block
-rule would ask about the same answer, it does, and `light` only reports.
+limit counts as usual. The headers are looked up again for the second answer.
+
+When the missing-block rule would ask about the same answer and one of its providers could be sent
+the request now, it asks, under its own deadline, and `light` only reports. That rule picks
+providers by block height alone, so those it names may not serve logs or may be rate limited. `light`
+then asks its own candidate, and the missing-block rule doesn't run after it. With no candidate for
+`light` either, the rule runs as it does at `off`.
 
 Each answer looked at emits `[:lasso, :rpc, :log_gap]` once, with its result, reason, chain, the
 provider that gave it, whether a second provider was asked, and the wait. A served second answer
