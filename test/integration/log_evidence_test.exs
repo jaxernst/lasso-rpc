@@ -3864,9 +3864,10 @@ defmodule Lasso.Integration.LogEvidenceTest do
   end
 
   # A fetch gives its slot back when it ends, after it has decided whether to read a second route.
+  # The first fetch creates the count.
   defp await_no_fetch(attempts \\ 100) do
     case :ets.lookup(:lasso_log_evidence, :fetches) do
-      [{:fetches, 0}] ->
+      idle when idle in [[], [{:fetches, 0}]] ->
         :ok
 
       _running when attempts > 0 ->
