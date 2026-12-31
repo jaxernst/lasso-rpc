@@ -40,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `lasso stop` run without `RELEASE_COOKIE` now says first how to stop the node: press Ctrl-C twice in its terminal, or send it SIGTERM. The message used to open with Erlang distribution and leave SIGTERM to the end. It also no longer says that distribution is off, which it can't know, and it names all three settings a distributed node needs: `RELEASE_COOKIE`, `LASSO_NODE_ID` and `SECRET_KEY_BASE`. It still exits with status 1.
 - When `:custom_origin_resolver` refuses a WebSocket upstream's host, the connect now fails as a local refusal (`{:local_capacity_rejection, :dial_refused}`), as an HTTP dial through `Dial` already did. It used to fail as a network error, which counted against the upstream's WebSocket circuit, so a host the resolver refuses could open that circuit.
 - A WebSocket frame that arrives in the same read as the upgrade response is no longer lost. Most often it is a close for a rejected key: the close was dropped, the TCP close after it looked like a dropped connection, and the socket dialled again with the same key. Those frames are now read as the connection's first, after it counts as connected.
 - The dashboard's caption for the `fastest` strategy says that timeouts count in the latency it ranks on. It used to say only successful requests count.
