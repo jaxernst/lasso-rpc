@@ -1006,8 +1006,10 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   # Every upstream answer the request serves ends here, whichever attempt it came from.
-  defp complete({:served, result, channel, ctx}),
-    do: {:ok, result, LogEvidence.check_after(ctx, result, channel)}
+  defp complete({:served, result, channel, ctx}) do
+    :ok = LogEvidence.check_after(ctx, result, channel)
+    {:ok, result, ctx}
+  end
 
   defp complete({:ok, _, _} = result), do: result
   defp complete({:error, _, _} = result), do: result

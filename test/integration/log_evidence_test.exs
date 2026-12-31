@@ -3252,7 +3252,14 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert stored(chain) == []
   end
 
-  for {from, to, completeness} <- [{"off", "full", "unverified"}, {"full", "off", "unverified"}] do
+  for {from, to, completeness} <- [
+        {"off", "full", "unverified"},
+        {"full", "off", "unverified"},
+        {"off", "after", "unverified"},
+        {"full", "after", "unverified"},
+        {"after", "off", "unverified"},
+        {"after", "full", "unverified"}
+      ] do
     test "a request sent under #{from} keeps it when a reload sets #{to}", %{chain: chain} do
       :ok = put_chain("public", chain, unquote(from))
 
@@ -3272,10 +3279,29 @@ defmodule Lasso.Integration.LogEvidenceTest do
       check = response["lasso_meta"]["log_check"]
       assert check["completeness"] == unquote(completeness)
       assert Map.get(check, "verify_logs", "off") == unquote(from)
+      assert verdict_levels() == unquote(if from == "off", do: [], else: [from])
 
       next = get_logs(chain, %{"address" => @wanted}, path)["lasso_meta"]["log_check"]
       assert Map.get(next, "verify_logs", "off") == unquote(to)
+      await_no_check()
     end
+  end
+
+  test "a request drawn for a check keeps it when a reload changes the share", %{chain: chain} do
+    :ok = put_chain("public", chain, "after")
+
+    add_upstreams(chain, [
+      {"a", {:slow, 400, :server_error}, block()},
+      {"b", expected(), block()}
+    ])
+
+    request = Task.async(fn -> get_logs(chain, %{"address" => @wanted}) end)
+    assert_receive {:upstream, "a", "eth_getLogs"}, 2_000
+    reload(chain, %{verify_logs_sample: 1_000_000_000})
+
+    assert Task.await(request)["result"] == expected()
+    assert verdict_levels() == ["after"]
+    await_no_check()
   end
 
   test "two profiles on one chain each follow their own verify_logs", %{chain: chain} do
@@ -3785,6 +3811,15 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert basis in List.wrap(bases)
   end
 
+  # The level of every verdict until none has come for a while.
+  defp verdict_levels do
+    receive do
+      {:verdict, _measurements, %{level: level}} -> [level | verdict_levels()]
+    after
+      500 -> []
+    end
+  end
+
   defp evidence_reason(:error), do: :evidence_error
 
   defp evidence_reason(:garbage) do
@@ -4064,6 +4099,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     ctx = %{
       Lasso.RPC.RequestContext.new(chain, "eth_getLogs", [criteria], opts)
       | opts: opts,
+        verify_logs: "full",
         routing_capture: Lasso.RPC.Selection.capture("public", chain, admission)
     }
 

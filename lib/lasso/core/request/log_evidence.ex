@@ -90,32 +90,40 @@ defmodule Lasso.RPC.LogEvidence do
   def enabled?, do: Application.get_env(:lasso, :log_evidence, true) != false
 
   @doc """
-  Starts the evidence for a client's logs request as it sends its first attempt, when the
-  captured routing plan's `verify_logs` level is the given one and the operator has not stopped
-  the check. Otherwise the check is `:off` for the whole request, so a profile reloaded between two
-  attempts changes nothing. Any other request, a system read among them, has no plan.
+  Settles the check of a client's logs request as it sends its first attempt: the level the
+  captured routing plan's `verify_logs` names, unless the operator has stopped the check, and under
+  `after` whether this answer is one to check. One answer in `verify_logs_sample` is, and none of a
+  request pinned to a provider. The rest of the request reads both from its context, so a profile
+  reloaded between two attempts changes nothing. Any other request, a system read among them, has
+  no level.
   """
-  @spec start(nil, map(), String.t()) :: plan()
-  def start(plan, walk, level \\ "full")
+  @spec decide(RequestContext.t()) :: RequestContext.t()
+  def decide(%{method: "eth_getLogs", opts: %{request_origin: :client}} = ctx) do
+    case enabled?() && level(ctx) do
+      "full" -> %{ctx | verify_logs: "full"}
+      "after" -> %{ctx | verify_logs: "after", check_after: drawn?(ctx)}
+      _off -> ctx
+    end
+  end
 
-  def start(
-        nil,
-        %{
-          ctx: %{method: "eth_getLogs", opts: %{request_origin: :client}} = ctx,
-          channel: %Channel{} = channel
-        } = walk,
-        level
-      ) do
-    case enabled?() && level(ctx) == level && LogEvidence.coverage(ctx.params) do
+  def decide(ctx), do: ctx
+
+  defp drawn?(%{opts: opts, routing_capture: {:ok, _snapshot, routing}}),
+    do: opts.provider_override == nil and :rand.uniform(routing.verify_logs_sample) == 1
+
+  @doc "Starts the evidence for a request `decide/1` settled at `full`, or has none: `:off`."
+  @spec start(nil, map()) :: plan()
+  def start(nil, %{ctx: %{verify_logs: "full"}} = walk), do: gather(walk)
+  def start(nil, _walk), do: :off
+
+  defp gather(%{ctx: ctx, channel: %Channel{} = channel} = walk) do
+    case LogEvidence.coverage(ctx.params) do
       {:covered, selectors, filter} ->
         candidates = {channel, evidence_routes(ctx, walk.rest)}
         begin({ctx.chain_id, channel.profile}, selectors, filter, candidates, share(ctx))
 
       {:uncovered, _reason} = uncovered ->
         uncovered
-
-      false ->
-        :off
     end
   rescue
     error ->
@@ -123,40 +131,27 @@ defmodule Lasso.RPC.LogEvidence do
       {:uncovered, :evidence_failed}
   end
 
-  def start(nil, _walk, _level), do: nil
-
   @doc """
-  Checks a client's logs answer behind it, under `verify_logs: after`: returns the request's
-  context at once, naming the level, while a task makes the check `full` makes, with the request's
-  own time limit counted from now. One answer in `verify_logs_sample` is checked, and none of a
-  request pinned to a provider. `Lasso.LogCheckSupervisor` runs at most 8 of these checks, each
-  holding a reply of at most 2 MB; any other answer is dropped from checking, never queued, and
-  counted as `[:lasso, :rpc, :log_evidence, :dropped]`. Only a contradiction is logged; every
-  other verdict says nothing about its provider.
+  Checks a client's logs answer behind it, when `decide/1` settled that: returns at once, while a
+  task makes the check `full` makes, with the request's own time limit counted from now.
+  `Lasso.LogCheckSupervisor` runs at most 8 of these checks, each holding a reply of at most 2 MB;
+  any other answer is dropped from checking, never queued, and counted as
+  `[:lasso, :rpc, :log_evidence, :dropped]`. Only a contradiction is logged; every other verdict
+  says nothing about its provider.
   """
-  @spec check_after(RequestContext.t(), Success.t(), Channel.t()) :: RequestContext.t()
-  def check_after(
-        %{method: "eth_getLogs", opts: %{request_origin: :client}} = ctx,
-        %Success{} = answer,
-        channel
-      ) do
-    if level(ctx) == "after" and enabled?() do
-      {:ok, _snapshot, routing} = ctx.routing_capture
-
-      if ctx.opts.provider_override == nil and :rand.uniform(routing.verify_logs_sample) == 1 do
-        case LogEvidence.coverage(ctx.params) do
-          {:covered, _selectors, _filter} -> spawn_check(ctx, answer, channel)
-          {:uncovered, _reason} = plan -> check(plan, %{ctx: ctx, channel: channel})
-        end
+  @spec check_after(RequestContext.t(), Success.t(), Channel.t()) :: :ok
+  def check_after(%{check_after: true} = ctx, %Success{} = answer, channel) do
+    if enabled?() do
+      case LogEvidence.coverage(ctx.params) do
+        {:covered, _selectors, _filter} -> spawn_check(ctx, answer, channel)
+        {:uncovered, _reason} = plan -> check(plan, %{ctx: ctx, channel: channel})
       end
-
-      %{ctx | verify_logs: "after"}
-    else
-      ctx
     end
+
+    :ok
   end
 
-  def check_after(ctx, _answer, _channel), do: ctx
+  def check_after(_ctx, _answer, _channel), do: :ok
 
   defp spawn_check(ctx, answer, channel) do
     case start_check(ctx, answer, channel) do
@@ -190,15 +185,9 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   defp run_check(walk) do
-    case start(nil, walk, "after") do
-      :off ->
-        :ok
-
-      plan ->
-        {finding, plan} = check(plan, walk)
-        close(plan)
-        proven(finding, walk)
-    end
+    {finding, plan} = walk |> gather() |> check(walk)
+    close(plan)
+    proven(finding, walk)
   end
 
   defp proven(%{verdict: {:contradicted, reason}} = finding, %{ctx: ctx, channel: channel}) do
@@ -269,11 +258,11 @@ defmodule Lasso.RPC.LogEvidence do
         {:ok, rows} ->
           until_us = wait_until(plan, ctx, started_us)
           plan = await(plan, until_us)
-          verdict = LogEvidence.judge(plan.selectors, plan.results, plan.filter, rows)
+          {verdict, plan} = judge(plan, rows)
           {verdict, plan} = prove_rows(verdict, plan, rows, until_us)
-          plan = %{plan | backed: false, judged: plan.selectors, silent: silent(plan, rows)}
+          plan = %{plan | backed: false, silent: silent(plan, rows)}
           {verdict, plan} = settle(verdict, plan, rows, walk.channel, until_us)
-          {verdict, rests_on(verdict, plan, rows), plan}
+          {verdict, rests_on(verdict, plan), plan}
 
         _unreadable ->
           {{:unverified, :unreadable_answer}, plan.selectors, %{plan | backed: false}}
@@ -291,12 +280,18 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp verify(plan, _walk), do: {unverified(:unreadable_answer), plan}
 
+  # The verdict on the rows, with the blocks that prove a contradiction kept in the plan.
+  defp judge(plan, rows) do
+    {verdict, refuting} =
+      LogEvidence.judge_naming(plan.selectors, plan.results, plan.filter, rows)
+
+    {verdict, %{plan | refuting: refuting}}
+  end
+
   # A contradiction rests on the blocks it was proven in, which a dispute reads by the hash the
   # answer names, so on their evidence and whoever supplied that.
-  defp rests_on({:contradicted, _reason}, plan, rows),
-    do: LogEvidence.refuting(plan.judged, plan.results, plan.filter, rows)
-
-  defp rests_on(_verdict, plan, _rows), do: plan.selectors
+  defp rests_on({:contradicted, _reason}, plan), do: plan.refuting
+  defp rests_on(_verdict, plan), do: plan.selectors
 
   # The numbered blocks the checked answer has no row in, each with its evidence's hash or `nil`.
   defp silent(plan, rows) when is_list(rows),
@@ -600,7 +595,7 @@ defmodule Lasso.RPC.LogEvidence do
     plan = %{
       scope: scope,
       share: share,
-      judged: selectors,
+      refuting: [],
       disagreed: false,
       disputed: nil,
       backed: false,
@@ -1155,12 +1150,10 @@ defmodule Lasso.RPC.LogEvidence do
   defp settle(verdict, %{disputed: disputed} = plan, rows, channel, until_us) do
     if independent?(SiblingLast.operator(channel), [disputed.operator]) and
          names_held?(disputed, plan, rows, channel, until_us) do
-      backed = %{plan | selectors: disputed.selectors}
-
-      judged = LogEvidence.judge(backed.selectors, backed.results, backed.filter, rows)
+      {judged, backed} = judge(%{plan | selectors: disputed.selectors}, rows)
 
       case omission(judged, backed, rows) do
-        {:contradicted, _reason} = refused -> {refused, %{plan | judged: backed.selectors}}
+        {:contradicted, _reason} = refused -> {refused, %{plan | refuting: backed.refuting}}
         {:unverified, :omitted} = omitted -> {omitted, plan}
         {:unverified, :different_block} -> {{:unverified, :sources_disagree}, plan}
         _unrefuted -> {{:unverified, :sources_disagree}, %{backed | backed: true}}
@@ -1226,10 +1219,8 @@ defmodule Lasso.RPC.LogEvidence do
       end)
       |> await(until_us)
 
-    {verdict, proving} =
-      proving.selectors
-      |> LogEvidence.judge(proving.results, proving.filter, rows)
-      |> prove_rows(proving, rows, until_us)
+    {verdict, proving} = judge(proving, rows)
+    {verdict, proving} = prove_rows(verdict, proving, rows, until_us)
 
     held = %{proving | selectors: plan.selectors}
 
@@ -1237,7 +1228,7 @@ defmodule Lasso.RPC.LogEvidence do
 
     case omission(verdict, proving, rows) do
       {:contradicted, _reason} = refused ->
-        {refused, %{held | judged: proving.selectors}}
+        {refused, held}
 
       {:unverified, :omitted} = omitted ->
         {omitted, held}
@@ -1302,8 +1293,7 @@ defmodule Lasso.RPC.LogEvidence do
           if match?({:verified, _block}, found), do: found, else: bloom
         end)
 
-      plan = %{plan | results: results, proving: %{}}
-      {LogEvidence.judge(plan.selectors, results, plan.filter, rows), plan}
+      judge(%{plan | results: results, proving: %{}}, rows)
     else
       {verdict, plan}
     end
@@ -1622,7 +1612,7 @@ defmodule Lasso.RPC.LogEvidence do
       verdict: tag,
       reason: reason,
       basis: basis,
-      level: level(walk.ctx)
+      level: walk.ctx.verify_logs
     })
   end
 

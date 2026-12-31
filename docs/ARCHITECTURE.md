@@ -787,7 +787,7 @@ This release refuses a profile that sets `verify_logs: full` when it loads or is
 check never runs; the rest of this section describes the code kept for it.
 
 The check is opt-in per chain of a profile: it runs only when the chain of the profile a
-request is routed under sets `verify_logs` to `full` or `after`, read once, by `LogEvidence.level/1`, from the
+request is routed under sets `verify_logs` to `full` or `after`, read once, by `LogEvidence.decide/1`, from the
 routing plan captured when the request sends its first logs attempt, so a reload after that
 changes neither the check nor the level its metadata names.
 `off` is the default, and no bundled profile sets another level. With it off, a logs request
@@ -989,9 +989,9 @@ operators, and `:none` without evidence. `:independent` does not mean the block 
 block vouch for each other.
 The request keeps the verdict, basis and verified block hashes for client log metadata.
 
-At `verify_logs: after` the runner makes no check. Where the pipeline ends a request with an upstream's
-answer, restored or not, `LogEvidence.check_after/3` draws one answer in `verify_logs_sample`, hands it
-to a task and returns, so the answer waits for no evidence. The task runs the check `full` runs, from its
+At `verify_logs: after` the runner makes no check. `LogEvidence.decide/1` also draws one request in
+`verify_logs_sample`. Where the pipeline ends a drawn request with an upstream's answer, restored or not,
+`LogEvidence.check_after/3` hands it to a task and returns, so the answer waits for no evidence. The task runs the check `full` runs, from its
 first evidence read to its verdict, with the request's own time limit counted from then and the same
 fetches, cache and 32 fetch slots. `Lasso.LogCheckSupervisor` runs at most 8 of them, and a reply over
 2 MB gets none, so they hold at most 16 MB of replies. An answer past either limit is dropped from

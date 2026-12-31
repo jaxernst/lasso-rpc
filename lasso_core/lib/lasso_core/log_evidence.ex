@@ -150,6 +150,23 @@ defmodule LassoCore.LogEvidence do
           :request | :proven
         ) :: verdict()
   def judge(selectors, evidence, filter, rows, scope \\ :request) do
+    {verdict, _refuting} = judge_naming(selectors, evidence, filter, rows, scope)
+    verdict
+  end
+
+  @doc """
+  The verdict `judge/5` gives, with the selectors whose blocks prove a contradicted answer wrong:
+  those that contradict it on their own evidence and rows, or all of them when only the whole
+  answer is contradicted.
+  """
+  @spec judge_naming(
+          [selector()],
+          %{optional(selector()) => evidence()},
+          map(),
+          term(),
+          :request | :proven
+        ) :: {verdict(), [selector()]}
+  def judge_naming(selectors, evidence, filter, rows, scope \\ :request) do
     {missing?, whole} =
       case blocks(selectors, evidence, []) do
         {:ok, blocks} -> {false, compared(blocks, evidence, filter, rows, scope)}
@@ -162,13 +179,29 @@ defmodule LassoCore.LogEvidence do
         malformed = ranked({:unverified, :malformed_answer}, [])
 
         # Missing evidence says nothing about the answer, so a row that does not read comes first.
-        if missing? and :lists.member(malformed, heights),
-          do: first_ranked([malformed | heights]),
-          else: first_ranked([ranked(whole, []) | heights])
+        verdict =
+          if missing? and :lists.member(malformed, heights),
+            do: first_ranked([malformed | heights]),
+            else: first_ranked([ranked(whole, []) | heights])
+
+        {verdict, refuting(selectors, heights)}
 
       _one ->
-        whole
+        {whole, selectors}
     end
+  end
+
+  defp refuting(selectors, heights) do
+    proven =
+      :lists.flatmap(
+        fn
+          {selector, {0, _verdict}} -> [selector]
+          _unrefuted -> []
+        end,
+        :lists.zip(selectors, heights)
+      )
+
+    if proven == [], do: selectors, else: proven
   end
 
   defp compared(blocks, evidence, filter, rows, scope) do
@@ -262,30 +295,11 @@ defmodule LassoCore.LogEvidence do
     verdict
   end
 
-  @doc """
-  The selectors whose blocks prove a contradicted answer wrong: those that contradict it on their
-  own evidence and rows, or all of them when only the whole answer is contradicted.
-  """
-  @spec refuting([selector()], %{optional(selector()) => evidence()}, map(), term()) ::
-          [selector()]
-  def refuting(selectors, evidence, filter, rows) do
-    case refused_heights(selectors, evidence, filter, rows) do
-      [] -> selectors
-      refused -> refused
-    end
-  end
+  defp refused_height?([_, _ | _] = selectors, evidence, filter, rows),
+    do:
+      :lists.any(fn {rank, _verdict} -> rank == 0 end, heights(selectors, evidence, filter, rows))
 
-  defp refused_heights([_, _ | _] = selectors, evidence, filter, rows) when is_list(rows) do
-    :lists.flatmap(
-      fn
-        {selector, {0, _verdict}} -> [selector]
-        _unrefuted -> []
-      end,
-      :lists.zip(selectors, heights(selectors, evidence, filter, rows))
-    )
-  end
-
-  defp refused_heights(_selectors, _evidence, _filter, _rows), do: []
+  defp refused_height?(_selectors, _evidence, _filter, _rows), do: false
 
   @doc """
   One side's verdict on one block named inside a wide answer, given the block's evidence under
@@ -398,7 +412,7 @@ defmodule LassoCore.LogEvidence do
       )
 
     refused? =
-      refused_heights(selectors, evidence, filter, rows) != [] or
+      refused_height?(selectors, evidence, filter, rows) or
         (match?({:contradicted, _reason}, verdict) and stray?(filter, rows))
 
     if omitted? and not refused?,
