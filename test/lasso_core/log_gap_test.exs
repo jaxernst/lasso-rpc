@@ -276,7 +276,7 @@ defmodule LassoCore.LogGapTest do
     {"rows only at another held height", request(@wide), gap([100]), [header(100), header(99)],
      [], answer([row(99)]), {:first, gap([100], :not_at_gap)}},
 
-    # 4. The block is still on the held chain.
+    # 4. The block is still on the newest chain heard of.
     {"the block was replaced while the second provider answered", request(@one), gap([100]),
      [header(100, on_chain: false), header(100, fork: 1)], [], answer([row(100)]),
      {:first, gap([100], :contested)}},

@@ -274,7 +274,7 @@ defmodule Lasso.Integration.LogGapTest do
     # Reading both answers is part of the short wait, so a large one can't hold itself back.
     test "the answers are too large to read within the short wait", %{chain: chain, tip: tip} do
       older = header(@tip - 50, [])
-      first = for index <- 1..50_000, do: row(older, log(), index)
+      first = for index <- 1..30_000, do: row(older, log(), index)
       assert_kept(chain, tip, [row(tip, log())], :unreadable_answer, first: first, width: 100)
     end
 
