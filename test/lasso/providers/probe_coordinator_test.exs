@@ -314,10 +314,11 @@ defmodule Lasso.Providers.ProbeCoordinatorTest do
       chain = 95
       profile = "pc_open"
 
-      # The coordinator sends a mock provider no probes, so the test alone orders the outcomes.
-      register_chain(profile, chain, [
-        %{id: "pc_hung", name: "Hung", url: "http://127.0.0.1:1", priority: 1, __mock__: true}
-      ])
+      # Without an HTTP URL the app starts no HTTP breaker for the instance and sends it no
+      # probes, so each test owns the breaker and orders the outcomes.
+      ws_url = "ws://127.0.0.1:1/#{System.unique_integer([:positive])}"
+
+      register_chain(profile, chain, [%{id: "pc_hung", name: "Hung", ws_url: ws_url, priority: 1}])
 
       Catalog.build_from_config()
       [instance_id] = Catalog.list_instances_for_chain(chain)
@@ -333,7 +334,7 @@ defmodule Lasso.Providers.ProbeCoordinatorTest do
             do: [:lasso, :circuit_breaker, event]
           ),
           fn [_, _, event], _measurements, metadata, _config ->
-            if metadata.instance_id == instance_id,
+            if {metadata.instance_id, metadata.transport} == breaker,
               do: send(test_pid, {event, metadata.reason, recovery_deadline(breaker)})
           end,
           nil
