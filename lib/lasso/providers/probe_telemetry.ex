@@ -22,12 +22,13 @@ defmodule Lasso.Providers.ProbeTelemetry do
   @doc "Starts tracking a probe. Its `dispatch` holds the probe's deadline and proof of sending."
   @spec start(String.t(), pos_integer(), [String.t()], pos_integer()) :: map()
   def start(instance_id, chain_id, profiles, timeout_ms) do
+    profiles = Enum.sort(profiles)
     deadline_us = System.monotonic_time(:microsecond) + timeout_ms * 1_000
 
     %{
       instance_id: instance_id,
       chain_id: chain_id,
-      profiles: Enum.sort(profiles),
+      profiles: profiles,
       dispatch: AttemptProtocol.new_context(self(), make_ref(), deadline_us),
       started_at: System.monotonic_time()
     }

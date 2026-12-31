@@ -473,8 +473,12 @@ defmodule Lasso.Providers.ProbeCoordinator do
         # The result is sent before its event, so a slow telemetry handler can't hold it up.
         {:ok, pid} =
           Task.Supervisor.start_child(Lasso.TaskSupervisor, fn ->
+            request = probe_request(url, headers)
+            budget = request_budget(instance_id)
+
+            # The deadline starts here, once the request is ready to send.
             probe = ProbeTelemetry.start(instance_id, chain_id, profiles, @default_timeout_ms)
-            result = do_http_probe(probe, url, headers, observation)
+            result = do_http_probe(probe, request, budget, observation)
             send(coordinator, {:probe_result, instance_id, result})
             ProbeTelemetry.stop(probe, result)
           end)
@@ -499,13 +503,22 @@ defmodule Lasso.Providers.ProbeCoordinator do
     %{state | instances: Map.put(state.instances, instance_id, updated_inst)}
   end
 
-  defp do_http_probe(probe, url, headers, observation) do
-    %{instance_id: instance_id, chain_id: chain_id, dispatch: dispatch} = probe
-
+  defp probe_request(url, headers) do
     body =
       Jason.encode!(%{"jsonrpc" => "2.0", "method" => "eth_chainId", "params" => [], "id" => 1})
 
-    request = Finch.build(:post, url, headers, body)
+    Finch.build(:post, url, headers, body)
+  end
+
+  defp request_budget(instance_id) do
+    case Catalog.get_instance(instance_id) do
+      {:ok, config} -> Map.get(config, :request_budget_handle)
+      _ -> nil
+    end
+  end
+
+  defp do_http_probe(probe, request, budget, observation) do
+    %{instance_id: instance_id, chain_id: chain_id, dispatch: dispatch} = probe
     sent_ms = System.monotonic_time(:millisecond)
 
     result =
@@ -516,11 +529,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
             deadline_us: dispatch.deadline_us,
             attempt_dispatch: dispatch,
             upstream_instance_id: instance_id,
-            request_budget:
-              case Catalog.get_instance(instance_id) do
-                {:ok, config} -> Map.get(config, :request_budget_handle)
-                _ -> nil
-              end
+            request_budget: budget
           ],
           &handle_probe_response_with_cooldown(&1, instance_id, chain_id, observation, sent_ms)
         )
@@ -648,8 +657,11 @@ defmodule Lasso.Providers.ProbeCoordinator do
 
   defp classify_response_body(_, _status, _chain_id), do: {:error, "empty response body"}
 
-  defp error_reason(%{"code" => code, "message" => msg}), do: "#{code}: #{msg}"
-  defp error_reason(%{"message" => msg}), do: msg
+  # An upstream can put any JSON value in these fields.
+  defp error_reason(%{"code" => code, "message" => msg}) when is_integer(code) and is_binary(msg),
+    do: "#{code}: #{msg}"
+
+  defp error_reason(%{"message" => msg}) when is_binary(msg), do: msg
   defp error_reason(_error), do: "JSON-RPC error"
 
   # A probe's reply is a refusal by the same classifier as a client read's.

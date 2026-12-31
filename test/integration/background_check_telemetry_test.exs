@@ -10,7 +10,7 @@ defmodule Lasso.BackgroundCheckTelemetryTest do
 
   alias Lasso.Core.Transport.HTTP.DispatchTracker
   alias Lasso.Providers
-  alias Lasso.Providers.Catalog
+  alias Lasso.Providers.{Catalog, InstanceState}
   alias Lasso.Testing.ChainHelper
 
   @other_profile "background-check-telemetry"
@@ -32,6 +32,9 @@ defmodule Lasso.BackgroundCheckTelemetryTest do
 
     defp reply(conn, id, "failing", _method, opts),
       do: json(conn, %{id: id, error: %{code: -32_000, message: opts[:text]}})
+
+    defp reply(conn, id, "malformed", "eth_chainId", _opts),
+      do: json(conn, %{id: id, error: %{code: -32_000, message: %{}}})
 
     defp reply(conn, _id, "limited", _method, opts), do: send_resp(conn, 429, opts[:text])
 
@@ -172,6 +175,24 @@ defmodule Lasso.BackgroundCheckTelemetryTest do
     refute text =~ @provider_text
     refute text =~ @url_key
     refute text =~ "http://"
+  end
+
+  test "a probe answered with a malformed error has its result and one event", ctx do
+    malformed = add_upstream(ctx, "malformed", ["public"])
+    names = %{malformed => "malformed"}
+
+    assert eventually(fn ->
+             received = received(ctx)
+
+             Map.get(received, {"malformed", "eth_chainId"}, 0) >= 1 and
+               counted(ctx, names) == received
+           end),
+           "events: #{inspect(counted(ctx, names))}, received: #{inspect(received(ctx))}"
+
+    assert %{last_error: {:json_rpc_error, _reason}} = InstanceState.read_probe_health(malformed)
+
+    for {_measurements, meta} <- events(ctx, @probe, malformed),
+        do: assert(%{outcome: :failure, error_category: :invalid_result} = meta)
   end
 
   test "an answered probe has its event while the dispatch tracker is down", ctx do
