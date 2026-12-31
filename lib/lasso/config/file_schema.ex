@@ -218,6 +218,9 @@ defmodule Lasso.Config.FileSchema do
         validate!(item, type, provider_path(path, item, index))
       end)
 
+  defp validate!("full", :log_check_level, path),
+    do: invalid!(path, "`full` isn't available in this release; use `off`")
+
   defp validate!(value, :log_check_level, path),
     do: validate!(value, {:enum, ChainConfig.log_check_levels()}, path)
 

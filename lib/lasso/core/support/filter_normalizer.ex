@@ -3,7 +3,9 @@ defmodule Lasso.Core.Support.FilterNormalizer do
   Deterministic canonicalization for log filters used as pooling keys.
   - Lowercase hex and ensure 0x prefix where appropriate
   - Sort addresses and topics
-  - Remove nil/empty values
+  - Remove nil fields
+  - Reduce a topic list containing nil, which matches any topic, to nil when its other topics are
+    well formed as given, and otherwise leave them unrepaired
   """
 
   @spec normalize(map()) :: map()
@@ -49,12 +51,23 @@ defmodule Lasso.Core.Support.FilterNormalizer do
 
   defp normalize_topic(topic) when is_binary(topic), do: normalize_hex(topic)
 
+  # Reducing past a malformed topic, or adding its missing 0x, would widen a filter the upstream
+  # refuses. go-ethereum stops reading a list at a null, so the nulls go last.
   defp normalize_topic(list) when is_list(list) do
-    list
-    |> Enum.map(&normalize_topic/1)
-    |> Enum.reject(&is_nil/1)
-    |> Enum.sort()
+    case Enum.split_with(list, &is_nil/1) do
+      {[], topics} ->
+        topics |> Enum.map(&normalize_listed_topic/1) |> Enum.sort()
+
+      {nulls, topics} ->
+        if Enum.all?(topics, &well_formed_topic?/1), do: nil, else: Enum.sort(topics) ++ nulls
+    end
   end
+
+  defp normalize_listed_topic(topic) when is_binary(topic), do: normalize_hex(topic)
+  defp normalize_listed_topic(other), do: other
+
+  defp well_formed_topic?(topic),
+    do: is_binary(topic) and String.match?(topic, ~r/\A0x[0-9a-fA-F]{64}\z/)
 
   defp normalize_hex_fields(map, fields) do
     Enum.reduce(fields, map, fn field, acc ->
