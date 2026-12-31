@@ -29,7 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A provider whose HTTP recovers while its `newHeads` feed is live returns to use after a normal head-check interval. Before, the live feed kept its HTTP head checks at `http_backup_interval_ms`, three times the normal interval by default. With a healthy provider beside it, a half-open HTTP circuit takes no client reads, so the recovered provider waited for that slower check.
+- A provider whose HTTP circuit is half-open while its `newHeads` feed is live has its HTTP head checked at the normal interval, so it can return to use sooner. Before, the live feed kept its HTTP head checks at `http_backup_interval_ms`, three times the normal interval by default. With a healthy provider beside it, a half-open HTTP circuit rarely takes client reads, so a recovered provider usually waited for that slower check.
 - When `:custom_origin_resolver` refuses a WebSocket upstream's host, the connect now fails as a local refusal (`{:local_capacity_rejection, :dial_refused}`), as an HTTP dial through `Dial` already did. It used to fail as a network error, which counted against the upstream's WebSocket circuit, so a host the resolver refuses could open that circuit.
 - A WebSocket frame that arrives in the same read as the upgrade response is no longer lost. Most often it is a close for a rejected key: the close was dropped, the TCP close after it looked like a dropped connection, and the socket dialled again with the same key. Those frames are now read as the connection's first, after it counts as connected.
 

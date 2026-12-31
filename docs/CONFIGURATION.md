@@ -140,13 +140,22 @@ without the spacing that follows a due probe. Heads that client reads report
 never stand in for the provider's last polled head. Nothing else changes: the
 head counts and the provider keeps its place until the probe answers.
 
-A switch is stopped within one HTTP head poll plus the check. The next poll
-comes within `http_heads_interval_ms` (by default `max(2 × block_time_ms, 5 s)`),
-or, while the provider's `newHeads` evidence is fresh, within
-`http_backup_interval_ms` (three times the normal interval when unset, and a
-minute on chains created with current defaults). With
-`http_backup_interval_ms: 0` and fresh `newHeads` evidence there is no early
-check, only the scheduled one. The check
+The next successful HTTP head poll notices the switch, and the check then stops
+it. Polls run every `http_heads_interval_ms` (by default
+`max(2 × block_time_ms, 5 s)`). While the provider's `newHeads` evidence is fresh
+and its HTTP circuit is closed, they run every `http_backup_interval_ms` instead
+(three times the normal interval when unset, and a minute on chains created with
+current defaults).
+
+`http_backup_interval_ms: 0` turns off those backup polls, so a far head goes
+unnoticed while `newHeads` stays fresh and the HTTP circuit stays closed. It does
+not turn off identity probes: scheduled ones still run, and a routed request that
+times out still asks for one. Nor does it turn off polls while the circuit is not
+closed. An open circuit lets no poll through; once it is half-open, polls go out
+at the normal interval, and one that succeeds with a far head asks for the check.
+
+A poll can come later than its interval: none is sent during a rate-limit
+cooldown, and one that fails reports no head to compare. The check
 normally answers in under a second, up to the 5 s probe timeout, and still waits
 for the probe coordinator's 2 s floor between probes of a provider, its failure
 backoff and any rate-limit cooldown.
@@ -206,7 +215,7 @@ Controls probe frequency and the dashboard lag status threshold. Shared upstream
 | `lag_alert_threshold_blocks` | integer | 3 | Dashboard lag status threshold for qualified profile-scoped transport evidence; this setting does not emit lag warning logs. |
 | `background_observations` | boolean | true | Enable periodic head polling, chain-identity probes, and configured `newHeads` observation. Client requests remain separate, and a routed request that times out still schedules one probe of that upstream. A provider with a `request_budget` below one request per second, or with `role: reserved`, gets none of this unless its own entry asks; see [Small request budgets](#small-request-budgets). |
 | `http_heads_interval_ms` | integer | `probe_interval_ms` | Normal HTTP head-poll interval; `0` disables periodic head polling. A chain polls its upstreams together in one round at the shortest interval its upstreams request, and each upstream polls in the rounds where its own interval is due. An upstream fed by `newHeads` answers each round with its latest head instead of polling. |
-| `http_backup_interval_ms` | integer | 3 × normal interval | HTTP head-poll interval while WebSocket head evidence is fresh and the provider's HTTP circuit is closed; `0` disables backup polling. While the HTTP circuit is open or half-open, polls keep the normal interval: with a healthy provider beside it, only a head check can close it. A poll is still skipped while the circuit is open. |
+| `http_backup_interval_ms` | integer | 3 × normal interval | HTTP head-poll interval while `newHeads` evidence is fresh and the provider's HTTP circuit is closed; `0` disables these backup polls, but not identity probes. An open circuit lets no poll through. A half-open one is polled at the normal interval, even when this is `0`, because client requests rarely reach it while a healthy provider is beside it. |
 | `chain_identity_interval_ms` | integer | 1800000 (30 min) | Interval for `eth_chainId` probes; `0` disables periodic identity probes. A routed request that times out still schedules one probe of its upstream, so liveness does not wait for this interval. |
 | `evidence_freshness_ms` | integer | 30000–60000 from block time | Freshness window for retained head evidence. |
 | `subscribe_new_heads` | boolean | WebSocket setting | Override automatic `newHeads` observation for the chain. |
