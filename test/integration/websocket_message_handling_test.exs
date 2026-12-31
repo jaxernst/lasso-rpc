@@ -174,7 +174,7 @@ defmodule Lasso.Integration.WebSocketMessageHandlingTest do
     :ok = :sys.suspend(manager)
     on_exit(fn -> if Process.alive?(manager), do: :sys.resume(manager) end)
     %{owner_bytes: limit, rejected: refused} = Ingress.stats()
-    {:ok, held} = Ingress.reserve(:lasso_stream_ingress, manager, limit)
+    {:ok, held} = Ingress.reserve(manager, limit)
 
     TestSupport.MockWSClient.emit_subscription_notification(socket, upstream_id, %{
       "number" => "0x1",

@@ -69,10 +69,7 @@ defmodule Lasso.Integration.WebSocketIngressTest do
         end
       end)
 
-    on_exit(fn ->
-      stop_owner(owner)
-      Ingress.audit()
-    end)
+    on_exit(fn -> stop_owner(owner) end)
 
     monitor = Process.monitor(owner)
     state = %{parent: owner, connection_generation: make_ref()}
@@ -103,8 +100,7 @@ defmodule Lasso.Integration.WebSocketIngressTest do
     Task.shutdown(reader, :brutal_kill)
     Process.exit(owner, :kill)
     assert_receive {:DOWN, ^monitor, :process, ^owner, :killed}
-    assert :ok = Ingress.audit()
-    assert ingress_messages(owner) == 0
+    Lasso.Test.Eventually.assert_eventually(fn -> ingress_messages(owner) == 0 end)
   end
 
   test "instance fanout reports overload instead of filling a stalled consumer mailbox" do
@@ -119,10 +115,7 @@ defmodule Lasso.Integration.WebSocketIngressTest do
         receive do: (:stop -> :ok)
       end)
 
-    on_exit(fn ->
-      stop_owner(consumer)
-      Ingress.audit()
-    end)
+    on_exit(fn -> stop_owner(consumer) end)
 
     unrelated = spawn(fn -> receive do: (:stop -> :ok) end)
     on_exit(fn -> stop_owner(unrelated) end)
@@ -143,8 +136,7 @@ defmodule Lasso.Integration.WebSocketIngressTest do
     monitor = Process.monitor(consumer)
     Process.exit(consumer, :kill)
     assert_receive {:DOWN, ^monitor, :process, ^consumer, :killed}
-    assert :ok = Ingress.audit()
-    assert ingress_messages(consumer) == 0
+    Lasso.Test.Eventually.assert_eventually(fn -> ingress_messages(consumer) == 0 end)
   end
 
   test "the public coordinator entrypoint bounds a paused coordinator mailbox" do
@@ -212,10 +204,9 @@ defmodule Lasso.Integration.WebSocketIngressTest do
   end
 
   defp ingress_messages(owner) do
-    case :ets.lookup(:lasso_stream_ingress, {:owner, owner}) do
-      [{_owner, _bytes, messages}] -> messages
-      [] -> 0
-    end
+    # Releases sent before this call are counted when it returns.
+    %{} = Ingress.stats()
+    :ets.select_count(:lasso_stream_ingress, [{{{owner, :_}, :_, :_}, [], [true]}])
   end
 
   defp stop_owner(owner) do

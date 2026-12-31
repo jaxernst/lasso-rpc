@@ -38,12 +38,16 @@ defmodule Lasso.SubscriptionBurstTest do
       for {_wire, {_id, source}, topic} <- feeds,
           do: Fleet.notify(source, log(topic, block, 0, 32))
 
-      for {%{reference: ref}, {id, _source}, _topic} <- feeds do
-        assert_receive {:rpc_frame, ^ref, {:text, raw}} when is_binary(raw), 5_000
-        assert %{"params" => %{"result" => %{"blockNumber" => number}}} = Jason.decode!(raw)
-        assert number == hex(block)
-        assert is_binary(id)
-      end
+      got =
+        for {%{reference: ref}, _subscription, _topic} <- feeds do
+          assert_receive {:rpc_frame, ^ref, {:text, raw}} when is_binary(raw), 5_000
+          assert %{"params" => %{"subscription" => id, "result" => log}} = Jason.decode!(raw)
+          assert log["blockNumber"] == hex(block)
+          {ref, id, log["topics"]}
+        end
+
+      expected = for {wire, {id, _source}, topic} <- feeds, do: {wire.reference, id, [topic]}
+      assert Enum.sort(got) == Enum.sort(expected)
     end
 
     for wire <- wires, do: Rpc.close!(wire)

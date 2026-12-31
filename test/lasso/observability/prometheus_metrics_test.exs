@@ -487,7 +487,7 @@ defmodule Lasso.Observability.PrometheusMetricsTest do
       )
 
     full = Ingress.stats().owner_bytes
-    {:ok, token} = Ingress.reserve(:lasso_stream_ingress, registry, full)
+    {:ok, token} = Ingress.reserve(registry, full)
 
     try do
       GenServer.cast(

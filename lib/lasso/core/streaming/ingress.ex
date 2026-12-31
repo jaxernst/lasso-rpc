@@ -6,19 +6,16 @@ defmodule Lasso.Core.Streaming.Ingress do
   charge is the message's external term size, at least 4 KiB. It bounds admission and isn't a
   measurement of memory.
 
-  Each recipient has one row with the bytes and messages it holds, updated atomically, so senders
-  that meet at one recipient never have to try again. The node has one more row: what the last audit
-  found in all recipients' rows, and what was admitted since. A message is admitted when both plus
-  its own charge fit the node limit, in one conditional update. A refusal takes back only the
-  recipient's charge.
+  One process decides every reservation, so the recipient limit and the node limit are both exact:
+  senders can't race, a refusal charges nothing, and a sender's death can't leave half a charge.
+  Released bytes are free for the next reservation. A recipient that ends gives back what it still
+  holds.
 
-  Every 100 ms the audit drops the rows of dead recipients, adds up the rest and takes away what had
-  been admitted when it began. A message admitted meanwhile is already in its recipient's row, so it
-  is counted once or twice until the next audit, never missed. Released bytes free the node's room at
-  that audit, and a restarted auditor starts with one. The application owns the table, so a restart
-  keeps what is queued.
+  The table has one row for each charged message, and the application owns it. A restarted process
+  adds up the rows, so it keeps what is queued. Releasing marks the row before telling the process,
+  so a release made while no process runs still counts.
 
-  A sender killed between its charge and its send leaves that charge on the recipient until the
+  A sender killed after its charge and before its send leaves that charge on the recipient until the
   recipient ends.
 
   This budget is separate from retained replay history and downstream delivery in
@@ -32,59 +29,11 @@ defmodule Lasso.Core.Streaming.Ingress do
   @owner_bytes 32 * 1_024 * 1_024
   @least_charge 4_096
 
-  @type token :: {:ets.tid(), pid(), pos_integer(), reference()}
-  @type error ::
-          {:error,
-           :budget_unavailable
-           | :recipient_down
-           | :owner_bytes
-           | :node_capacity}
+  @type token :: {GenServer.server(), atom(), {pid(), reference()}}
+  @type error :: {:error, :budget_unavailable | :recipient_down | :owner_bytes | :node_capacity}
 
-  @spec create_tables!(keyword()) :: atom()
-  def create_tables!(opts \\ []) do
-    table = Keyword.get(opts, :table, @table)
-
-    node_bytes =
-      Keyword.get(
-        opts,
-        :node_bytes,
-        Application.get_env(:lasso, :websocket_ingress_node_byte_limit, @node_bytes)
-      )
-
-    owner_bytes =
-      Keyword.get(
-        opts,
-        :owner_bytes,
-        Application.get_env(:lasso, :websocket_ingress_owner_byte_limit, @owner_bytes)
-      )
-
-    unless Enum.all?(
-             [node_bytes, owner_bytes],
-             &(is_integer(&1) and &1 > 0)
-           ) and
-             owner_bytes >= @least_charge and owner_bytes <= node_bytes do
-      raise ArgumentError, "invalid WebSocket ingress limits"
-    end
-
-    table =
-      :ets.new(table, [
-        :named_table,
-        :public,
-        :set,
-        read_concurrency: true,
-        write_concurrency: true
-      ])
-
-    config = %{
-      node_bytes: node_bytes,
-      owner_bytes: owner_bytes
-    }
-
-    :ets.insert(table, {:config, config})
-    :ets.insert(table, {:node, 0, 0, 0, 0})
-    :ets.insert(table, {:stats, 0, 0, 0})
-    table
-  end
+  @spec create_table!(atom()) :: atom()
+  def create_table!(table \\ @table), do: :ets.new(table, [:named_table, :public, :ordered_set, write_concurrency: true])
 
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ []) do
@@ -92,11 +41,12 @@ defmodule Lasso.Core.Streaming.Ingress do
   end
 
   @doc "Reserves memory before sending; overload must be handled by the stream owner."
-  @spec send(GenServer.server(), term(), :info | :cast, atom()) :: :ok | error()
-  def send(destination, message, kind \\ :info, table \\ @table) when kind in [:info, :cast] do
+  @spec send(GenServer.server(), term(), :info | :cast, GenServer.server()) :: :ok | error()
+  def send(destination, message, kind \\ :info, ingress \\ __MODULE__)
+      when kind in [:info, :cast] do
     with pid when is_pid(pid) <- GenServer.whereis(destination),
          true <- Process.alive?(pid),
-         {:ok, token} <- reserve(table, pid, :erlang.external_size(message)) do
+         {:ok, token} <- reserve(ingress, pid, :erlang.external_size(message)) do
       envelope = {:stream_ingress, token, message}
 
       case kind do
@@ -119,162 +69,125 @@ defmodule Lasso.Core.Streaming.Ingress do
     release(token)
   end
 
-  @spec reserve(atom(), pid(), non_neg_integer()) :: {:ok, token()} | error()
-  def reserve(table, owner, bytes) when is_pid(owner) and is_integer(bytes) and bytes >= 0 do
-    table = :ets.whereis(table)
-    [{:config, config}] = :ets.lookup(table, :config)
-    charge = max(bytes, @least_charge)
-
-    cond do
-      charge > config.owner_bytes ->
-        reject(table, :owner_bytes)
-
-      not Process.alive?(owner) ->
-        reject(table, :recipient_down)
-
-      owner_bytes(table, owner) + charge > config.owner_bytes ->
-        reject(table, :owner_bytes)
-
-      true ->
-        reserve_owner(table, owner, charge, config)
+  @spec reserve(GenServer.server(), pid(), non_neg_integer()) :: {:ok, token()} | error()
+  def reserve(ingress \\ __MODULE__, owner, bytes)
+      when is_pid(owner) and is_integer(bytes) and bytes >= 0 do
+    with {:ok, table, key} <- call(ingress, {:reserve, owner, max(bytes, @least_charge)}) do
+      {:ok, {ingress, table, key}}
     end
-  rescue
-    ArgumentError -> {:error, :budget_unavailable}
-  end
-
-  defp owner_bytes(table, owner) do
-    case :ets.lookup(table, {:owner, owner}) do
-      [{_, bytes, _}] -> bytes
-      [] -> 0
-    end
-  end
-
-  defp admit_node(table, charge, limit) do
-    :ets.select_replace(table, [
-      {{:node, :"$1", :"$2", :"$3", :"$4"}, [{:"=<", {:+, {:+, :"$1", :"$2"}, charge}, limit}],
-       [{{:node, :"$1", {:+, :"$2", charge}, :"$3", {:+, :"$4", 1}}}]}
-    ])
-  end
-
-  defp reserve_owner(table, owner, charge, config) do
-    released = :atomics.new(1, signed: false)
-
-    [bytes, _count] =
-      :ets.update_counter(table, {:owner, owner}, [{2, charge}, {3, 1}], {{:owner, owner}, 0, 0})
-
-    cond do
-      not Process.alive?(owner) ->
-        debit_owner(table, owner, charge)
-        reject(table, :recipient_down)
-
-      bytes > config.owner_bytes ->
-        debit_owner(table, owner, charge)
-        reject(table, :owner_bytes)
-
-      true ->
-        if admit_node(table, charge, config.node_bytes) == 0 do
-          debit_owner(table, owner, charge)
-          reject(table, :node_capacity)
-        else
-          {:ok, {table, owner, charge, released}}
-        end
-    end
-  end
-
-  defp reject(table, reason) do
-    :ets.update_counter(table, :stats, {2, 1})
-    {:error, reason}
   end
 
   @spec release(token() | nil) :: :ok
   def release(nil), do: :ok
 
-  def release({table, owner, bytes, released}) do
-    if :atomics.compare_exchange(released, 1, 0, 1) == :ok do
-      debit_owner(table, owner, bytes)
-      :ets.update_counter(table, :stats, {3, 1})
-    end
-
+  def release({ingress, table, key}) do
+    if :ets.update_element(table, key, {3, true}), do: GenServer.cast(ingress, {:release, key})
     :ok
   rescue
+    # The application has stopped, and the table with it.
     ArgumentError -> :ok
   end
 
-  @spec stats(atom()) :: map()
-  def stats(table \\ @table) do
-    [{:config, config}] = :ets.lookup(table, :config)
+  @spec stats(GenServer.server()) :: map() | error()
+  def stats(ingress \\ __MODULE__), do: call(ingress, :stats)
 
-    [{:node, cached_bytes, since_bytes, cached_msgs, since_msgs}] = :ets.lookup(table, :node)
-
-    [{:stats, rejected, released, reclaimed}] = :ets.lookup(table, :stats)
-
-    Map.merge(config, %{
-      used_bytes: cached_bytes,
-      admission_bytes: cached_bytes + since_bytes,
-      cached_bytes: cached_bytes,
-      since_bytes: since_bytes,
-      cached_messages: cached_msgs,
-      since_messages: since_msgs,
-      owner_count: :ets.select_count(table, [{{{:owner, :_}, :_, :_}, [], [true]}]),
-      messages: cached_msgs,
-      admission_messages: cached_msgs + since_msgs,
-      rejected: rejected,
-      released: released,
-      reclaimed: reclaimed
-    })
+  # A late reply would lose a charge, so the caller waits for as long as the process lives.
+  defp call(ingress, request) do
+    GenServer.call(ingress, request, :infinity)
+  catch
+    :exit, _reason -> {:error, :budget_unavailable}
   end
 
   @impl true
   def init(opts) do
-    table = Keyword.get(opts, :table, @table)
-    audit(table)
-    Process.send_after(self(), :audit, 100)
-    {:ok, table}
+    state = %{
+      table: Keyword.get(opts, :table, @table),
+      node_bytes: limit(opts, :node_bytes, :websocket_ingress_node_byte_limit, @node_bytes),
+      owner_bytes: limit(opts, :owner_bytes, :websocket_ingress_owner_byte_limit, @owner_bytes),
+      used_bytes: 0,
+      owners: %{},
+      rejected: 0,
+      released: 0,
+      reclaimed: 0
+    }
+
+    unless state.owner_bytes in @least_charge..state.node_bytes//1 do
+      raise ArgumentError, "invalid WebSocket ingress limits"
+    end
+
+    {:ok, Enum.reduce(:ets.tab2list(state.table), state, &restore/2)}
+  end
+
+  defp limit(opts, option, setting, default) do
+    limit = Keyword.get(opts, option, Application.get_env(:lasso, setting, default))
+    if is_integer(limit), do: limit, else: raise(ArgumentError, "invalid WebSocket ingress limits")
+  end
+
+  defp restore({key, _bytes, true}, state) do
+    :ets.delete(state.table, key)
+    state
+  end
+
+  defp restore({{owner, _ref}, bytes, false}, state), do: charge(state, owner, bytes)
+
+  @impl true
+  def handle_call({:reserve, owner, bytes}, {sender, _tag}, state) do
+    cond do
+      # Nobody would send the message or release it.
+      not Process.alive?(sender) ->
+        {:noreply, state}
+
+      Map.get(state.owners, owner, 0) + bytes > state.owner_bytes ->
+        {:reply, {:error, :owner_bytes}, %{state | rejected: state.rejected + 1}}
+
+      state.used_bytes + bytes > state.node_bytes ->
+        {:reply, {:error, :node_capacity}, %{state | rejected: state.rejected + 1}}
+
+      true ->
+        key = {owner, make_ref()}
+        :ets.insert(state.table, {key, bytes, false})
+        {:reply, {:ok, state.table, key}, charge(state, owner, bytes)}
+    end
+  end
+
+  def handle_call(:stats, _from, state) do
+    stats = Map.drop(state, [:table, :owners])
+    {:reply, Map.put(stats, :messages, :ets.info(state.table, :size)), state}
   end
 
   @impl true
-  def handle_info(:audit, table) do
-    audit(table)
-    Process.send_after(self(), :audit, 100)
-    {:noreply, table}
+  def handle_cast({:release, {owner, _ref} = key}, state) do
+    case :ets.take(state.table, key) do
+      [{_key, bytes, _released?}] ->
+        {:noreply, charge(%{state | released: state.released + 1}, owner, -bytes)}
+
+      [] ->
+        {:noreply, state}
+    end
   end
 
-  @spec audit(atom()) :: :ok
-  def audit(table \\ @table) do
-    [{:node, cached, since, cached_msgs, since_msgs}] = :ets.lookup(table, :node)
-    {bytes, messages} = live_usage(table)
+  @impl true
+  def handle_info({:DOWN, _monitor, :process, owner, _reason}, state) do
+    {bytes, owners} = Map.pop(state.owners, owner, 0)
+    messages = :ets.select_delete(state.table, [{{{owner, :_}, :_, :_}, [], [true]}])
 
-    :ets.update_counter(table, :node, [
-      {2, bytes - cached},
-      {3, -since},
-      {4, messages - cached_msgs},
-      {5, -since_msgs}
-    ])
-
-    :ok
+    {:noreply,
+     %{
+       state
+       | owners: owners,
+         used_bytes: state.used_bytes - bytes,
+         reclaimed: state.reclaimed + messages
+     }}
   end
 
-  defp live_usage(table) do
-    Enum.reduce(:ets.match_object(table, {{:owner, :_}, :_, :_}), {0, 0}, fn
-      {{:owner, owner} = key, used, count}, {bytes, messages} ->
-        if Process.alive?(owner) do
-          {bytes + used, messages + count}
-        else
-          case :ets.take(table, key) do
-            [{^key, _, reclaimed}] -> :ets.update_counter(table, :stats, {4, reclaimed})
-            [] -> :ok
-          end
+  # A recipient is watched from its first charge until it ends.
+  defp charge(state, owner, bytes) do
+    unless is_map_key(state.owners, owner), do: Process.monitor(owner)
 
-          {bytes, messages}
-        end
-    end)
-  end
-
-  defp debit_owner(table, owner, bytes) do
-    :ets.update_counter(table, {:owner, owner}, [{2, -bytes}, {3, -1}])
-    :ok
-  rescue
-    # The audit has dropped this dead recipient's row.
-    ArgumentError -> :ok
+    %{
+      state
+      | owners: Map.update(state.owners, owner, bytes, &(&1 + bytes)),
+        used_bytes: state.used_bytes + bytes
+    }
   end
 end

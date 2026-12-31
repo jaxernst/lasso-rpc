@@ -1,66 +1,58 @@
 defmodule Lasso.Core.Streaming.IngressTest do
   use ExUnit.Case, async: false
 
+  import Lasso.Test.Eventually
+
   alias Lasso.Core.Streaming.{ClientSubscriptionRegistry, Ingress}
 
+  @mib 1_024 * 1_024
+
   setup do
-    table = :"stream-ingress-test-#{System.unique_integer([:positive])}"
-
-    Ingress.create_tables!(
-      table: table,
-      node_bytes: 65_536,
-      owner_bytes: 16_384
-    )
-
-    %{table: table}
+    %{ingress: start_ingress(node_bytes: 65_536, owner_bytes: 16_384)}
   end
 
   test "the owner budget must cover at least one floor charge" do
-    table = :"stream-ingress-floor-#{System.unique_integer([:positive])}"
+    table = Ingress.create_table!(:"stream-ingress-floor-#{System.unique_integer([:positive])}")
+    opts = [name: table, table: table, node_bytes: 4_096]
 
-    assert_raise ArgumentError, "invalid WebSocket ingress limits", fn ->
-      Ingress.create_tables!(table: table, node_bytes: 4_096, owner_bytes: 4_095)
-    end
+    assert {:error, {{%ArgumentError{message: "invalid WebSocket ingress limits"}, _}, _}} =
+             start_supervised({Ingress, [owner_bytes: 4_095] ++ opts})
 
-    assert ^table = Ingress.create_tables!(table: table, node_bytes: 4_096, owner_bytes: 4_096)
+    start_supervised!({Ingress, [owner_bytes: 4_096] ++ opts}, id: table)
     assert {:ok, token} = Ingress.reserve(table, self(), 1)
-    assert %{used_bytes: 4_096} = snapshot(table)
+    assert %{used_bytes: 4_096} = Ingress.stats(table)
     Ingress.release(token)
   end
 
-  test "concurrent producers cannot enqueue beyond recipient or node limits", %{table: table} do
-    recipient = spawn(fn -> Process.sleep(:infinity) end)
-    on_exit(fn -> Process.exit(recipient, :kill) end)
+  test "concurrent producers cannot enqueue beyond recipient or node limits", %{ingress: ingress} do
+    recipient = idle()
 
     results =
       1..16
       |> Task.async_stream(
         fn _ ->
-          Enum.map(1..100, fn _ -> Ingress.send(recipient, {:payload, "x"}, :info, table) end)
+          Enum.map(1..100, fn _ -> Ingress.send(recipient, {:payload, "x"}, :info, ingress) end)
         end,
         max_concurrency: 16
       )
       |> Enum.flat_map(fn {:ok, results} -> results end)
 
-    assert Enum.all?(results, &(&1 in [:ok, {:error, :owner_bytes}]))
-    assert Enum.count(results, &(&1 == :ok)) == 4
+    assert Enum.frequencies(results) == %{:ok => 4, {:error, :owner_bytes} => 1_596}
     assert {:message_queue_len, 4} = Process.info(recipient, :message_queue_len)
-    assert %{messages: 4, used_bytes: 16_384, rejected: 1_596} = snapshot(table)
+    assert %{messages: 4, used_bytes: 16_384, rejected: 1_596} = Ingress.stats(ingress)
   end
 
   test "senders that meet at one recipient are never refused while it has room" do
-    table = :"stream-ingress-meeting-#{System.unique_integer([:positive])}"
-    Ingress.create_tables!(table: table)
-    recipient = spawn(fn -> Process.sleep(:infinity) end)
-    on_exit(fn -> Process.exit(recipient, :kill) end)
+    ingress = start_ingress([])
+    recipient = idle()
 
-    # Without an audit nothing is freed, and the node has room for 32,768 of the least charge.
     results =
       1..64
       |> Task.async_stream(
         fn _ ->
           for _ <- 1..500 do
-            with {:ok, token} <- Ingress.reserve(table, recipient, 1), do: Ingress.release(token)
+            with {:ok, token} <- Ingress.reserve(ingress, recipient, 1),
+                 do: Ingress.release(token)
           end
         end,
         max_concurrency: 64
@@ -69,334 +61,167 @@ defmodule Lasso.Core.Streaming.IngressTest do
       |> Enum.frequencies()
 
     assert results == %{ok: 32_000}
+    assert %{used_bytes: 0, messages: 0} = Ingress.stats(ingress)
   end
 
-  test "processing failure and duplicate release free a reservation once", %{table: table} do
-    assert :ok = Ingress.send(self(), :payload, :info, table)
+  test "processing failure and duplicate release free a reservation once", %{ingress: ingress} do
+    assert :ok = Ingress.send(self(), :payload, :info, ingress)
+    assert :ok = Ingress.send(self(), :held, :info, ingress)
     assert_receive {:stream_ingress, token, :payload}
     assert_raise RuntimeError, fn -> Ingress.consume(token, fn -> raise "consumer failed" end) end
-    assert %{messages: 0, used_bytes: 0, released: 1} = snapshot(table)
+    assert %{messages: 1, used_bytes: 4_096, released: 1} = Ingress.stats(ingress)
     Ingress.release(token)
-    assert %{messages: 0, used_bytes: 0, released: 1} = snapshot(table)
+    assert %{messages: 1, used_bytes: 4_096, released: 1} = Ingress.stats(ingress)
   end
 
-  test "many recipients cannot bypass the aggregate node envelope", %{table: table} do
-    assert {:error, :owner_bytes} = Ingress.reserve(table, self(), 1_000_000)
-    assert %{used_bytes: 0, messages: 0, owner_count: 0} = snapshot(table)
-
-    recipients = for _ <- 1..32, do: spawn(fn -> Process.sleep(:infinity) end)
-    on_exit(fn -> Enum.each(recipients, &Process.exit(&1, :kill)) end)
-
+  test "many recipients cannot bypass the aggregate node envelope", %{ingress: ingress} do
     results =
-      for recipient <- recipients, _ <- 1..10 do
-        Ingress.audit(table)
-        Ingress.send(recipient, :payload, :info, table)
-      end
+      for recipient <- idle(32), _ <- 1..10, do: Ingress.send(recipient, :payload, :info, ingress)
 
-    accepted = Enum.count(results, &(&1 == :ok))
-    stats = snapshot(table)
-    assert stats.messages == accepted
-    assert stats.used_bytes == accepted * 4_096
-    assert stats.used_bytes <= stats.node_bytes
-    assert accepted < length(results)
+    assert Enum.count(results, &(&1 == :ok)) == 16
+    assert %{used_bytes: 65_536, messages: 16} = Ingress.stats(ingress)
   end
 
-  test "auditing a drained owner's exit preserves a live owner's reservation", %{table: table} do
-    live =
-      spawn(fn ->
-        receive do
-          :stop -> :ok
-        end
-      end)
-
-    on_exit(fn -> Process.exit(live, :kill) end)
-    assert {:ok, held} = Ingress.reserve(table, live, 4_096)
-
-    {drained, monitor} =
-      spawn_monitor(fn ->
-        receive do
-          {:stream_ingress, token, :payload} -> Ingress.consume(token, fn -> :ok end)
-        end
-      end)
-
-    assert :ok = Ingress.send(drained, :payload, :info, table)
-    assert_receive {:DOWN, ^monitor, :process, ^drained, :normal}
-    Ingress.audit(table)
-    assert %{used_bytes: 4_096, messages: 1, owner_count: 1} = snapshot(table)
-    Ingress.release(held)
-    assert %{used_bytes: 0, messages: 0} = snapshot(table)
-  end
-
-  test "owner-over-limit floods cannot refuse a fitting owner at the node boundary", %{
-    table: table
-  } do
-    parent = self()
-
-    [flooded | others] =
-      recipients =
-      for _ <- 1..4,
-          do:
-            spawn(fn ->
-              receive do
-                :stop -> :ok
-              end
-            end)
-
-    on_exit(fn -> Enum.each(recipients, &Process.exit(&1, :kill)) end)
+  test "refused charges never take the room of one that fits", %{ingress: ingress} do
+    [full | _] = owners = idle(4)
 
     held =
-      for {owner, count} <- Enum.zip([flooded | others], [4, 4, 4, 3]), _ <- 1..count do
-        assert {:ok, token} = Ingress.reserve(table, owner, 4_096)
+      for {owner, count} <- Enum.zip(owners, [4, 4, 4, 3]), _ <- 1..count do
+        assert {:ok, token} = Ingress.reserve(ingress, owner, 4_096)
         token
       end
 
-    assert %{used_bytes: 61_440} = snapshot(table)
-
-    producers =
-      for _ <- 1..8 do
-        Task.async(fn ->
-          send(parent, {:flood_ready, self()})
-
-          receive do
-            :continue -> :ok
-          end
-
-          for _ <- 1..5_000 do
-            assert {:error, reason} = Ingress.reserve(table, flooded, 16_384)
-            assert reason in [:owner_bytes, :node_capacity]
-          end
+    # Each needs four times the room that is left, half of them at a recipient that is full too.
+    floods =
+      for n <- 1..8 do
+        loop(fn ->
+          owner = if rem(n, 2) == 0, do: full, else: self()
+          assert {:error, _} = Ingress.reserve(ingress, owner, 16_384)
         end)
       end
-
-    for _ <- producers, do: assert_receive({:flood_ready, _})
-    Enum.each(producers, &send(&1.pid, :continue))
 
     for _ <- 1..20_000 do
-      assert {:ok, token} = Ingress.reserve(table, self(), 4_096)
+      assert {:ok, token} = Ingress.reserve(ingress, self(), 4_096)
       Ingress.release(token)
-      Ingress.audit(table)
     end
 
-    Enum.each(producers, &Task.await/1)
-    assert %{used_bytes: 61_440, messages: 15} = snapshot(table)
+    Enum.each(floods, &stop/1)
+    assert %{used_bytes: 61_440, messages: 15} = Ingress.stats(ingress)
     Enum.each(held, &Ingress.release/1)
-    assert %{used_bytes: 0, messages: 0} = snapshot(table)
+    assert %{used_bytes: 0, messages: 0} = Ingress.stats(ingress)
   end
 
-  test "node-oversized floods cannot consume a fitting reservation within one interval", %{
-    table: table
-  } do
-    parent = self()
+  test "a processed message frees its room on the node at once" do
+    ingress = start_ingress([])
+    payload = :binary.copy("x", @mib - 512)
+    test = self()
 
-    recipients =
-      for _ <- 1..4,
-          do:
-            spawn(fn ->
-              receive do
-                :stop -> :ok
-              end
-            end)
-
-    on_exit(fn -> Enum.each(recipients, &Process.exit(&1, :kill)) end)
-
-    held =
-      for {owner, count} <- Enum.zip(recipients, [4, 4, 4, 3]), _ <- 1..count do
-        assert {:ok, token} = Ingress.reserve(table, owner, 4_096)
-        token
-      end
-
-    assert %{used_bytes: 61_440} = snapshot(table)
-
-    producers =
-      for _ <- 1..8 do
-        Task.async(fn ->
-          send(parent, {:node_flood_ready, self()})
+    [first | _] =
+      recipients =
+      for _ <- 1..128 do
+        spawn_link(fn ->
+          receive do: (:continue -> :ok)
 
           receive do
-            :continue -> :ok
+            {:stream_ingress, token, ^payload} -> Ingress.consume(token, fn -> :ok end)
           end
 
-          for _ <- 1..5_000 do
-            # Each sender owns an otherwise empty row: this fits its owner limit,
-            # but cannot fit in the node's remaining single-message headroom.
-            assert {:error, :node_capacity} = Ingress.reserve(table, self(), 16_384)
-          end
+          send(test, :processed)
+          Process.sleep(:infinity)
         end)
       end
 
-    for _ <- producers, do: assert_receive({:node_flood_ready, _})
-    Enum.each(producers, &send(&1.pid, :continue))
+    for recipient <- recipients, do: assert(:ok = Ingress.send(recipient, payload, :info, ingress))
+    late = idle()
+    assert {:error, :node_capacity} = Ingress.send(late, payload, :info, ingress)
 
-    # Audit is idle for this interval: failed proposals must not charge since.
-    assert {:ok, fitting} = Ingress.reserve(table, self(), 4_096)
-    Enum.each(producers, &Task.await/1)
-    assert %{admission_bytes: 65_536} = Ingress.stats(table)
-    Ingress.release(fitting)
-    assert %{used_bytes: 61_440, messages: 15} = snapshot(table)
-    Enum.each(held, &Ingress.release/1)
-    assert %{used_bytes: 0, messages: 0} = snapshot(table)
-  end
-
-  test "owner deaths during concurrent sends and audits delete all rows and refresh the cache", %{
-    table: table
-  } do
-    parent = self()
-
-    recipients =
-      for _ <- 1..8,
-          do:
-            spawn(fn ->
-              receive do
-                :stop -> :ok
-              end
-            end)
-
-    monitors = Enum.map(recipients, &Process.monitor/1)
-    on_exit(fn -> Enum.each(recipients, &Process.exit(&1, :kill)) end)
-
-    producers =
-      for recipient <- recipients do
-        Task.async(fn ->
-          assert :ok = Ingress.send(recipient, :payload, :info, table)
-          send(parent, {:producer_ready, self()})
-
-          receive do
-            :continue -> :ok
-          end
-
-          for _ <- 1..1_000, do: Ingress.send(recipient, :payload, :info, table)
-        end)
-      end
-
-    for _ <- producers, do: assert_receive({:producer_ready, _})
-    killer = Task.async(fn -> Enum.each(recipients, &Process.exit(&1, :kill)) end)
-    Enum.each(producers, &send(&1.pid, :continue))
-    for _ <- 1..1_000, do: Ingress.audit(table)
-    Task.await(killer)
-    Enum.each(producers, &Task.await/1)
-    for monitor <- monitors, do: assert_receive({:DOWN, ^monitor, :process, _, :killed})
-    Ingress.audit(table)
-
-    assert %{
-             messages: 0,
-             used_bytes: 0,
-             owner_count: 0,
-             cached_bytes: 0,
-             since_bytes: 0,
-             cached_messages: 0,
-             since_messages: 0
-           } = snapshot(table)
+    send(first, :continue)
+    assert_receive :processed
+    assert :ok = Ingress.send(late, payload, :info, ingress)
+    assert {:error, :node_capacity} = Ingress.send(late, payload, :info, ingress)
   end
 
   test "hostile concurrent owners cannot admit beyond 128 MiB from 120 MiB" do
-    table = :"stream-ingress-hostile-#{System.unique_integer([:positive])}"
-    Ingress.create_tables!(table: table)
+    ingress = start_ingress([])
+    for owner <- idle(4), do: assert({:ok, _} = Ingress.reserve(ingress, owner, 30 * @mib))
 
-    owners =
-      for _ <- 1..4,
-          do:
-            spawn(fn ->
-              receive do
-                :stop -> :ok
-              end
-            end)
-
-    on_exit(fn -> Enum.each(owners, &Process.exit(&1, :kill)) end)
-    mib = 1_024 * 1_024
-
-    held =
-      for owner <- owners do
-        assert {:ok, token} = Ingress.reserve(table, owner, 30 * mib)
-        token
-      end
-
-    assert %{used_bytes: used} = snapshot(table)
-    assert used == 120 * mib
-
-    # No auditor runs during this interval. All 128 owners race for 8 MiB.
     results =
-      1..128
-      |> Task.async_stream(
-        fn _ ->
-          case Ingress.reserve(table, self(), mib) do
-            {:ok, token} -> {:accepted, token, Ingress.stats(table).admission_bytes}
-            {:error, :node_capacity} -> :refused
-          end
-        end,
-        max_concurrency: 128
-      )
+      idle(128)
+      |> Task.async_stream(&Ingress.reserve(ingress, &1, @mib), max_concurrency: 128)
       |> Enum.map(fn {:ok, result} -> result end)
 
-    accepted =
-      for {:accepted, token, used} <- results do
-        assert used <= 128 * mib
-        token
-      end
-
-    assert length(accepted) == 8
-    assert Enum.count(results, &(&1 == :refused)) == 120
-    assert Ingress.stats(table).admission_bytes == 128 * mib
-    # Occupancy remains the last audit's live-owner sample, not this tick's budget.
-    assert Ingress.stats(table).used_bytes == 120 * mib
-    Enum.each(held ++ accepted, &Ingress.release/1)
-    assert %{used_bytes: 0, cached_bytes: 0, since_bytes: 0} = snapshot(table)
+    assert Enum.count(results, &match?({:ok, _}, &1)) == 8
+    assert Enum.count(results, &(&1 == {:error, :node_capacity})) == 120
+    assert %{used_bytes: used} = Ingress.stats(ingress)
+    assert used == 128 * @mib
   end
 
-  test "supervised auditor restart refreshes stale over-limit usage after drain", %{table: table} do
-    name = :"stream-ingress-audit-#{System.unique_integer([:positive])}"
-    auditor = start_supervised!({Ingress, name: name, table: table})
-    owners = for _ <- 1..4, do: spawn(fn -> Process.sleep(:infinity) end)
-    on_exit(fn -> Enum.each(owners, &Process.exit(&1, :kill)) end)
+  test "processes killed at any point give back exactly what they held, under constant traffic" do
+    ingress = start_ingress([])
+    held = idle()
+    assert {:ok, _} = Ingress.reserve(ingress, held, 10 * @mib)
 
-    tokens =
-      for owner <- owners do
-        assert {:ok, token} = Ingress.reserve(table, owner, 16_384)
-        token
-      end
-
-    Ingress.audit(table)
-    assert %{admission_bytes: 65_536} = Ingress.stats(table)
-    assert {:error, :node_capacity} = Ingress.reserve(table, self(), 1)
-    :ok = :sys.suspend(auditor)
-    Enum.each(tokens, &Ingress.release/1)
-    # Suspension prevents the old worker's periodic audit from refreshing drain.
-    # Release changes only owner rows. The old pressure sample still refuses.
-    assert {:error, :node_capacity} = Ingress.reserve(table, self(), 1)
-
-    Process.exit(auditor, :kill)
-
-    # Observe automatic recovery without a manual audit. This does not distinguish
-    # the replacement's init audit from its first periodic tick.
-    await_recovered(name, auditor, table)
-    assert {:ok, token} = Ingress.reserve(table, self(), 1)
-    Ingress.release(token)
-    assert %{used_bytes: 0} = snapshot(table)
-  end
-
-  defp await_recovered(name, old, table, remaining \\ 1_000)
-  defp await_recovered(_name, _old, _table, 0), do: flunk("auditor did not recover")
-
-  defp await_recovered(name, old, table, remaining) do
-    case Process.whereis(name) do
-      pid when is_pid(pid) and pid != old ->
-        if Ingress.stats(table).admission_bytes >= 65_536 do
-          receive do
-          after
-            1 -> await_recovered(name, old, table, remaining - 1)
-          end
-        end
-
-      _ ->
-        receive do
-        after
-          1 -> await_recovered(name, old, table, remaining - 1)
-        end
+    churn = fn owner ->
+      with {:ok, token} <- Ingress.reserve(ingress, owner, @mib), do: Ingress.release(token)
     end
+
+    # These never pause while the others die.
+    steady = for _ <- 1..4, do: loop(fn -> churn.(self()) end)
+
+    for _ <- 1..50 do
+      # Each is killed while it reserves and releases for itself, and two others do so for it.
+      victims = for _ <- 1..4, do: spawn(fn -> forever(fn -> churn.(self()) end) end)
+      others = for victim <- victims, _ <- 1..2, do: loop(fn -> churn.(victim) end)
+      Process.sleep(2)
+      Enum.each(victims, &Process.exit(&1, :kill))
+      Enum.each(others, &stop/1)
+    end
+
+    # The held charge, and at most one for each steady process.
+    assert_eventually(fn -> Ingress.stats(ingress).used_bytes in (10 * @mib)..(14 * @mib) end,
+      timeout: 1_000
+    )
+
+    Enum.each(steady, &stop/1)
+    assert %{used_bytes: used, messages: 1, reclaimed: reclaimed} = Ingress.stats(ingress)
+    assert used == 10 * @mib
+    assert reclaimed > 0
   end
 
-  defp snapshot(table) do
-    Ingress.audit(table)
-    Ingress.stats(table)
+  test "a sender killed while it waits for an answer is not charged", %{ingress: ingress} do
+    pid = Process.whereis(ingress)
+    :ok = :sys.suspend(pid)
+    test = self()
+    sender = spawn(fn -> Ingress.send(test, :payload, :info, ingress) end)
+    monitor = Process.monitor(sender)
+    assert_eventually(fn -> Process.info(pid, :message_queue_len) == {:message_queue_len, 1} end)
+    Process.exit(sender, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^sender, :killed}
+    :ok = :sys.resume(pid)
+    assert %{used_bytes: 0, messages: 0} = Ingress.stats(ingress)
+  end
+
+  test "a restart keeps what is queued and counts what was released meanwhile", %{
+    ingress: ingress
+  } do
+    tokens =
+      for owner <- idle(4) do
+        assert {:ok, token} = Ingress.reserve(ingress, owner, 16_384)
+        token
+      end
+
+    old = Process.whereis(ingress)
+    :ok = :sys.suspend(old)
+    # The old process never reads this release.
+    Ingress.release(hd(tokens))
+    Process.exit(old, :kill)
+    assert_eventually(fn -> Process.whereis(ingress) not in [nil, old] end)
+
+    assert %{used_bytes: 49_152, messages: 3} = Ingress.stats(ingress)
+    assert {:ok, _} = Ingress.reserve(ingress, self(), 16_384)
+    assert {:error, :node_capacity} = Ingress.reserve(ingress, idle(), 1)
+    Enum.each(tokens, &Ingress.release/1)
+    assert %{used_bytes: 16_384, messages: 1} = Ingress.stats(ingress)
   end
 
   test "the public fanout entrypoint admits before its GenServer mailbox" do
@@ -422,5 +247,44 @@ defmodule Lasso.Core.Streaming.IngressTest do
     after
       :sys.resume(pid)
     end
+  end
+
+  defp start_ingress(opts) do
+    name = Ingress.create_table!(:"stream-ingress-test-#{System.unique_integer([:positive])}")
+    start_supervised!({Ingress, [name: name, table: name] ++ opts}, id: name)
+    name
+  end
+
+  defp idle, do: hd(idle(1))
+
+  defp idle(count) do
+    pids = for _ <- 1..count, do: spawn(fn -> Process.sleep(:infinity) end)
+    on_exit(fn -> Enum.each(pids, &Process.exit(&1, :kill)) end)
+    pids
+  end
+
+  # Repeats `fun` until stopped, always at the end of a turn.
+  defp loop(fun) do
+    Task.async(fn -> until_stopped(fun) end)
+  end
+
+  defp until_stopped(fun) do
+    fun.()
+
+    receive do
+      :stop -> :ok
+    after
+      0 -> until_stopped(fun)
+    end
+  end
+
+  defp stop(task) do
+    send(task.pid, :stop)
+    Task.await(task)
+  end
+
+  defp forever(fun) do
+    fun.()
+    forever(fun)
   end
 end

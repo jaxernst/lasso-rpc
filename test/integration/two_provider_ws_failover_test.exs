@@ -481,7 +481,7 @@ defmodule Lasso.TwoProviderWsFailoverTest do
     manager = GenServer.whereis(InstanceSubscriptionManager.via(instance))
 
     full = Ingress.stats().owner_bytes
-    {:ok, token} = Ingress.reserve(:lasso_stream_ingress, manager, full)
+    {:ok, token} = Ingress.reserve(manager, full)
 
     try do
       Fleet.notify(replacement, header(103))
