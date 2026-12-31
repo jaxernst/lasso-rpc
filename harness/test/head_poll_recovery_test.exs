@@ -21,8 +21,9 @@ defmodule Lasso.Harness.HeadPollRecoveryTest do
   test "a head poll closes a half-open circuit and the recovered provider serves reads again" do
     world(true, fn tenant, [down, healthy] = fleets, signals ->
       # The first head poll the recovering provider receives gets no answer until the release.
+      # Every later one fails, so only the first can close the circuit.
       poll = make_ref()
-      recover(tenant, fleets, signals, [{:hold, poll}])
+      recover(tenant, fleets, signals, [{:hold, poll}], @unavailable)
 
       {polled?, reads} = read_until(tenant, fleets, 10, fn _reads -> held?(down, poll) end)
       assert polled?, "no head poll reached the down provider; #{report(reads, down)}"
@@ -45,7 +46,7 @@ defmodule Lasso.Harness.HeadPollRecoveryTest do
 
   test "with head polls off, a half-open circuit beside a healthy peer stays half-open" do
     world(false, fn tenant, [down, healthy] = fleets, signals ->
-      recover(tenant, fleets, signals, [])
+      recover(tenant, fleets, signals, [], @recovered_head)
       received = wire(down)
       Settle.event(signals.half_open, signals.match, 5_000)
 
@@ -97,8 +98,8 @@ defmodule Lasso.Harness.HeadPollRecoveryTest do
   end
 
   # Opens the down provider's circuit with failing reads and head polls, then lets it answer
-  # every read again and every head poll after `polls`.
-  defp recover(tenant, [down, healthy] = fleets, signals, polls) do
+  # every read again. Its head polls get `polls` in order, then `later_polls` every time.
+  defp recover(tenant, [down, healthy] = fleets, signals, polls, later_polls) do
     Fleet.script(healthy, "eth_getBalance", [], {:answer, "0x20"})
     Fleet.script(down, "eth_getBalance", [], @unavailable)
     Fleet.script(down, "eth_blockNumber", [], @unavailable)
@@ -115,7 +116,7 @@ defmodule Lasso.Harness.HeadPollRecoveryTest do
     for _ <- 1..3, do: assert({"0x20", [healthy.name]} == read(tenant, fleets))
 
     Fleet.script(down, "eth_getBalance", [], @recovered_read)
-    Fleet.script(down, "eth_blockNumber", polls, @recovered_head)
+    Fleet.script(down, "eth_blockNumber", polls, later_polls)
   end
 
   # Keeps reading until `done?` accepts the reads so far, newest first, or the head intervals
