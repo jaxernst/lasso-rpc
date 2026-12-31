@@ -250,7 +250,10 @@ defmodule Lasso.Integration.LogGapTest do
 
   describe "the first answer is served after the one question when" do
     test "the bloom matched by chance", %{chain: chain, tip: tip} do
-      assert_kept(chain, tip, [], :same_answer)
+      kept = assert_kept(chain, tip, [], :same_answer)
+
+      # Nothing shows the answer passed over is wrong, so it isn't recorded as a failure.
+      assert ["success", "success"] = for(%{"outcome" => o} <- kept["attempted_channels"], do: o)
     end
 
     test "the second provider fails", %{chain: chain, tip: tip} do
@@ -266,6 +269,13 @@ defmodule Lasso.Integration.LogGapTest do
       started = System.monotonic_time(:millisecond)
       assert_kept(chain, tip, slow, :no_answer)
       assert System.monotonic_time(:millisecond) - started < 1_500
+    end
+
+    # Reading both answers is part of the short wait, so a large one can't hold itself back.
+    test "the answers are too large to read within the short wait", %{chain: chain, tip: tip} do
+      older = header(@tip - 50, [])
+      first = for index <- 1..50_000, do: row(older, log(), index)
+      assert_kept(chain, tip, [row(tip, log())], :unreadable_answer, first: first, width: 100)
     end
 
     test "the second provider names another block at the height", %{chain: chain, tip: tip} do
@@ -454,6 +464,7 @@ defmodule Lasso.Integration.LogGapTest do
     assert named == Atom.to_string(reason)
     assert_looked("a", :gap, reason, true)
     assert asked() == %{"a" => 1, "b" => 1}
+    response["lasso_meta"]
   end
 
   defp assert_looked(provider, result, reason, asked?) do
@@ -461,6 +472,7 @@ defmodule Lasso.Integration.LogGapTest do
 
     assert %{provider_id: ^provider, result: ^result, reason: ^reason, asked: ^asked?} = metadata
     assert wait_us > 0 == asked?
+    assert wait_us < 1_500_000
   end
 
   defp asked do

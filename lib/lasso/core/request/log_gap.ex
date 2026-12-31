@@ -47,7 +47,7 @@ defmodule Lasso.RPC.LogGap do
          {:ok, present} <- silence(span, ctx.chain_id, answer),
          {:ok, compiled} <- LogProof.compile_bloom(criteria) do
       numbers = for {number, false} <- present, do: number
-      held = ctx.chain_id |> at(numbers) |> headers(compiled, ctx)
+      held = ctx.chain_id |> at(numbers) |> headers(compiled, ctx.chain_id, provider_names(ctx))
 
       request = %{
         criteria: criteria,
@@ -95,25 +95,20 @@ defmodule Lasso.RPC.LogGap do
 
   @doc """
   Which answer to serve once the walk holds the second one. The headers are looked up again, since
-  the block may have been replaced while the second provider answered.
+  the block may have been replaced while the second provider answered. Reading both answers is part
+  of the wait: when it isn't done by the gap's `until_us`, the first is served.
   """
   @spec second(gap(), map()) :: {:first | :second, LogGap.finding()}
   def second(gap, %{ctx: ctx, channel: channel, attempt: %{decision: {:ok, %Success{} = answer}}}) do
-    first = rows(gap.answer)
-    second = rows(answer)
-    held = at(ctx.chain_id, added_heights(first, second))
+    operator = SiblingLast.operator(channel)
+    names = provider_names(ctx)
+    chain_id = ctx.chain_id
+    judge = fn -> judge(gap, answer, operator, chain_id, names) end
 
-    answer = %{
-      operator: SiblingLast.operator(channel),
-      rows: second,
-      carried: carried(second, held)
-    }
-
-    LogGap.second(gap.request, gap.finding, headers(held, gap.compiled, ctx), first, answer)
-  rescue
-    error ->
-      Logger.warning("Log gap check failed: #{Exception.message(error)}")
-      {:first, %{gap.finding | reason: :check_failed}}
+    case LogEvidence.capped(%{judge: judge}, gap.until_us) do
+      %{judge: :unreadable} -> {:first, %{gap.finding | reason: :unreadable_answer}}
+      %{judge: judged} -> judged
+    end
   end
 
   def second(gap, _walk), do: {:first, %{gap.finding | reason: :unreadable_answer}}
@@ -134,6 +129,15 @@ defmodule Lasso.RPC.LogGap do
       reason: reason || :none,
       asked: asked_us != nil
     })
+  end
+
+  defp judge(gap, answer, operator, chain_id, names) do
+    first = rows(gap.answer)
+    second = rows(answer)
+    held = at(chain_id, added_heights(first, second))
+    answer = %{operator: operator, rows: second, carried: carried(second, held)}
+    held = headers(held, gap.compiled, chain_id, names)
+    LogGap.second(gap.request, gap.finding, held, first, answer)
   end
 
   defp unchecked(reason), do: %{result: :unchecked, reason: reason, blocks: []}
@@ -165,9 +169,7 @@ defmodule Lasso.RPC.LogGap do
 
   # Held headers as the core reads them. A header from an upstream outside the request's profile
   # counts, but its provider isn't named, and one that can be named comes first.
-  defp headers(held, compiled, %{chain_id: chain_id} = ctx) do
-    names = provider_names(ctx)
-
+  defp headers(held, compiled, chain_id, names) do
     blocks =
       for {hash, header} <- Map.new(held, &{&1.hash, &1}), into: %{} do
         {hash,

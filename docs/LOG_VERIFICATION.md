@@ -41,7 +41,7 @@ A provider can answer for a block before it has indexed that block's logs, and l
 1. An answer with rows at those heights is served at once.
 2. Where it has none, Lasso looks at the bloom of the header it holds for that block, from the `newHeads` feeds it already reads. With no header held, the answer is served at once.
 3. If the bloom rules the filter out, answer and header agree, and the answer is served at once. A bloom too full to tell is skipped: when chance alone would match the filter more than 1 time in 40, judged by the bits set and the number of values in the filter's shortest list.
-4. If the bloom leaves room for a match, Lasso asks one provider of another operator for the same logs, once per request. The first answer waits at most 500 ms for it.
+4. If the bloom leaves room for a match, Lasso asks one provider of another operator for the same logs, once per request. The first answer waits at most 500 ms, reading both answers included, so a very large answer is served without the comparison.
 
 The second answer is served only when all of this holds. Otherwise, or when it's late or fails, the first is.
 

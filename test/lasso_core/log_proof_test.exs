@@ -572,7 +572,9 @@ defmodule LassoCore.LogProofTest do
       test label do
         root = if unquote(root) == :empty, do: @empty_root, else: <<7::256>>
         header = %{bloom: <<0::2048>>, receipts_root: root}
-        assert LogProof.bloom(header, LogBloom.compile(unquote(filter_groups))) == unquote(expected)
+
+        assert LogProof.bloom(header, LogBloom.compile(unquote(filter_groups))) ==
+                 unquote(expected)
       end
     end
   end

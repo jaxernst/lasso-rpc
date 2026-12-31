@@ -340,26 +340,34 @@ defmodule Lasso.RPC.LogEvidence do
       unproven(blocks)
   end
 
-  # Each side's rows are read in a process of its own whose heap is capped, so a hostile reply
-  # cannot grow the node; a side whose read outgrows it, or is not done by the deadline, is
-  # unreadable.
   defp block_rows(sides, numbers, until_us) do
+    sides
+    |> Map.new(fn {side, {_channel, raw}} -> {side, fn -> LogBlocks.rows(raw, numbers) end} end)
+    |> capped(until_us)
+  end
+
+  @doc """
+  Runs each read of an upstream's reply in a process of its own whose heap is capped, so a hostile
+  reply cannot grow the node. A read that outgrows it, fails, or is not done by `until_us` is
+  `:unreadable`.
+  """
+  @spec capped(%{key => (-> term())}, integer()) :: %{key => term()} when key: term()
+  def capped(reads, until_us) do
     heap = %{size: @rows_heap_words, kill: true, error_logger: false}
 
-    sides
-    |> Enum.map(fn {side, {_channel, raw}} ->
-      read = fn -> exit({:rows, LogBlocks.rows(raw, numbers)}) end
-      {side, :erlang.spawn_opt(read, [:monitor, max_heap_size: heap])}
+    reads
+    |> Enum.map(fn {key, read} ->
+      {key, :erlang.spawn_opt(fn -> exit({:read, read.()}) end, [:monitor, max_heap_size: heap])}
     end)
-    |> Map.new(fn {side, {pid, ref}} ->
+    |> Map.new(fn {key, {pid, ref}} ->
       receive do
-        {:DOWN, ^ref, :process, ^pid, {:rows, rows}} -> {side, rows}
-        {:DOWN, ^ref, :process, ^pid, _killed} -> {side, :unreadable}
+        {:DOWN, ^ref, :process, ^pid, {:read, result}} -> {key, result}
+        {:DOWN, ^ref, :process, ^pid, _killed} -> {key, :unreadable}
       after
         max(div(until_us - now_us(), 1_000), 0) ->
           Process.exit(pid, :kill)
           Process.demonitor(ref, [:flush])
-          {side, :unreadable}
+          {key, :unreadable}
       end
     end)
   end
