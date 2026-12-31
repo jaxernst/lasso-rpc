@@ -168,6 +168,10 @@ positive_integer_env = fn name, default ->
   end
 end
 
+if System.get_env("LASSO_MAX_BATCH_REQUESTS") do
+  config :lasso, :max_batch_requests, positive_integer_env.("LASSO_MAX_BATCH_REQUESTS", nil)
+end
+
 config :lasso, :http_pool,
   size: positive_integer_env.("LASSO_HTTP_POOL_SIZE", 256),
   count: positive_integer_env.("LASSO_HTTP_POOL_COUNT", 1)
