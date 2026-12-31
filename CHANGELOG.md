@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - When `:custom_origin_resolver` refuses a WebSocket upstream's host, the connect now fails as a local refusal (`{:local_capacity_rejection, :dial_refused}`), as an HTTP dial through `Dial` already did. It used to fail as a network error, which counted against the upstream's WebSocket circuit, so a host the resolver refuses could open that circuit.
 - A WebSocket frame that arrives in the same read as the upgrade response is no longer lost. Most often it is a close for a rejected key: the close was dropped, the TCP close after it looked like a dropped connection, and the socket dialled again with the same key. Those frames are now read as the connection's first, after it counts as connected.
+- A stall of over a second in the processes that end an HTTP request at its deadline can no longer return a connection that still owes a reply to the pool. The next request sent on that connection waited behind the old reply and could spend its whole time there. Finch's own timeout, one second after the deadline, put the connection back; now only Lasso's deadline ends a request, and it always drops the connection.
 
 ## [0.16.2] - 2026-12-30
 
