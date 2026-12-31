@@ -780,6 +780,29 @@ comparison never says which side is right; proving the differing blocks
 ([Log proofs](#log-proofs)) does. Rows outside the range are the filter check's to catch: an
 answer is compared only after passing it, and one that fails it is a failed attempt.
 
+### Log gap check
+
+`verify_logs: light` looks at a client's `eth_getLogs` answer beside held headers
+([HeldHeaders](#blocksync-components)), before the runner accepts it. `LassoCore.LogGap` decides: `first/3`
+serves the answer or asks about it, `may_answer?/4` says which operators could settle it, and
+`second/5` picks the answer to serve. `Lasso.RPC.LogGap` looks up the headers and hashes. It
+finds the heights without a row by scanning the answer's bytes for the block number, so an answer
+with rows at the newest two heights costs that scan and no lookup or decoding.
+
+To ask, the runner holds the answer as it holds a `full` one, and the Engine sends the second
+question as a retry, under the request's send limit and a deadline capped at the 500 ms wait. The
+runner first narrows the walk to candidates of other operators that could be sent it now
+(`RequestPipeline.ready_candidates/3`); with none, the answer is served at once. A candidate
+refused before its send gives way to the next, and none follows a send. The question uses the
+`:log_evidence` observation activity, so it needs a closed circuit and its outcome is neutral to
+it. The headers are looked up again for the second answer. When the missing-block rule would ask
+about the same answer, it does, and `light` only reports.
+
+Each answer looked at emits `[:lasso, :rpc, :log_gap]` once, with its result, reason, chain, the
+provider that gave it, whether a second provider was asked, and the wait. A served second answer
+is `replaced`; a question that changed nothing is `gap` with the reason.
+[Log verification](LOG_VERIFICATION.md#the-light-level) says what the level claims and misses.
+
 ### Log evidence check
 
 The check is opt-in per chain of a profile: it runs only when the chain of the profile a
@@ -787,7 +810,7 @@ request is routed under sets `verify_logs: full`, read once, by `LogEvidence.lev
 routing plan captured when the request sends its first logs attempt, so a reload after that
 changes neither the check nor the level its metadata names.
 `off` is the default, and no bundled profile sets another level. With it off, a logs request
-makes no evidence read, starts no fetch, writes no cache or ETS entry, waits for nothing and
+looks at no held header, makes no evidence read, starts no fetch, writes no cache or ETS entry, waits for nothing and
 emits no evidence telemetry; it is served as before, and its Outcome and client metadata omit
 `verify_logs`. The ordinary row filter check still runs, and `log_check` keeps its usual fields.
 
@@ -1138,7 +1161,7 @@ when blocks are replaced, so a caller can read a recent block's logs bloom witho
 time. Holding a header means hashing it, so a chain's headers are held only from the first time
 someone asks for them, and a header that doesn't hash to its own `hash` is never held. `at/2`
 returns every header held at a height with the upstream that sent it, since upstreams can name
-different blocks there. `on_chain?/2` says whether held parent links still lead from the newest
+different blocks there, and `named/2` those of one block. `on_chain?/2` says whether held parent links still lead from the newest
 block back to a given one. Neither shows that a block is canonical.
 
 **Profile-scoped reference** (`Lasso.Providers.HeadEvidence` and

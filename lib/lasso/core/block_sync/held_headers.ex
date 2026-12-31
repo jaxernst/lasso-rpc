@@ -2,10 +2,11 @@ defmodule Lasso.BlockSync.HeldHeaders do
   @moduledoc """
   The latest `newHeads` headers each upstream sent, kept whole enough to read their logs blooms.
 
-  Lasso holds a chain's headers from the first time `at/2` asks for them, so a chain nobody asks
-  about costs one table lookup per header. From then on the process that receives a header hashes
-  it and holds it only when it hashes to its own `hash`, which binds the bloom, the parent and the
-  height. That doesn't show the block is on the chain, nor that the bloom holds the block's logs.
+  Lasso holds a chain's headers from the first time `at/2` or `named/2` asks for them, so a chain
+  nobody asks about costs one table lookup per header. From then on the process that receives a
+  header hashes it and holds it only when it hashes to its own `hash`, which binds the bloom, the
+  parent and the height. That doesn't show the block is on the chain, nor that the bloom holds the
+  block's logs.
 
   Upstreams may name different blocks at one height, and one upstream may replace its own, so a
   height can hold several headers, each credited to the instance that sent it. An instance keeps
@@ -53,10 +54,16 @@ defmodule Lasso.BlockSync.HeldHeaders do
   for a chain starts holding its headers.
   """
   @spec at(pos_integer(), non_neg_integer()) :: [header()]
-  def at(chain_id, number) do
+  def at(chain_id, number), do: held(chain_id, {chain_id, number, :_, :_})
+
+  @doc "Every header held for a block, by its hash. The first call starts holding, as for `at/2`."
+  @spec named(pos_integer(), <<_::256>>) :: [header()]
+  def named(chain_id, hash), do: held(chain_id, {chain_id, :_, :_, hash})
+
+  defp held(chain_id, key) do
     if not asked?(chain_id), do: :ets.insert(@table, {{chain_id}})
 
-    for header <- :ets.select(@table, [{{{chain_id, number, :_, :_}, :_, :_, :"$1"}, [], [:"$1"]}]),
+    for header <- :ets.select(@table, [{{key, :_, :_, :"$1"}, [], [:"$1"]}]),
         admitted?(header.instance_id),
         do: header
   end

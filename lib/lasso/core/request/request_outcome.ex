@@ -52,12 +52,13 @@ defmodule Lasso.RPC.RequestOutcome do
   @doc """
   Records the `verify_logs` level a served `eth_getLogs` answer was checked at and what block
   evidence established for it, from the request's finding, with the checked block hashes as hex.
+  At `light` the finding says what the held headers' blooms showed.
   A request no check started has no level and no finding, so its Outcome is as without the check.
   """
   @spec put_log_evidence(
           Outcome.t(),
           :ok | :error,
-          LassoCore.LogEvidence.finding() | nil,
+          LassoCore.LogEvidence.finding() | LassoCore.LogGap.finding() | nil,
           String.t() | nil
         ) :: Outcome.t()
   def put_log_evidence(%{method: "eth_getLogs"} = outcome, status, finding, verify_logs)
@@ -67,8 +68,12 @@ defmodule Lasso.RPC.RequestOutcome do
     case {status, finding} do
       {:ok, %{verdict: _}} ->
         facts = LassoCore.LogEvidence.facts(finding)
-        blocks = Enum.map(facts.blocks, &("0x" <> Base.encode16(&1, case: :lower)))
+        blocks = Enum.map(facts.blocks, &hex/1)
         Map.put(outcome, :log_evidence, %{facts | blocks: blocks})
+
+      {:ok, %{result: _, blocks: blocks}} ->
+        blocks = for block <- blocks, do: %{block | hash: hex(block.hash)}
+        Map.put(outcome, :log_evidence, %{finding | blocks: blocks})
 
       {:error, %{dispute: true}} ->
         Map.put(outcome, :log_dispute, true)
@@ -79,6 +84,8 @@ defmodule Lasso.RPC.RequestOutcome do
   end
 
   def put_log_evidence(outcome, _status, _finding, _verify_logs), do: outcome
+
+  defp hex(hash), do: "0x" <> Base.encode16(hash, case: :lower)
 
   @doc """
   The Outcome client metadata describes once the reply callback has run. A rewritten

@@ -64,7 +64,7 @@ defmodule Lasso.RPC.LogEvidence do
   @rows_heap_words 8_388_608
   @event [:lasso, :rpc, :log_evidence]
   @methods ["eth_getBlockByNumber", "eth_getBlockByHash", "eth_getBlockReceipts"]
-  @type plan :: map() | {:uncovered, atom()} | :off | nil
+  @type plan :: map() | {:uncovered, atom()} | :light | :off | nil
 
   @spec create_table!() :: atom()
   def create_table! do
@@ -88,8 +88,9 @@ defmodule Lasso.RPC.LogEvidence do
   @doc """
   Starts the evidence for a client's logs request as it sends its first attempt, when the
   captured routing plan's `verify_logs` level is `full` and the operator has not stopped the
-  check. Otherwise the check is `:off` for the whole request, so a profile reloaded between two
-  attempts changes nothing. Any other request, a system read among them, has no plan.
+  check. At `light`, which reads no evidence, the plan is `:light` and `Lasso.RPC.LogGap` looks at
+  the answer. Otherwise the check is `:off` for the whole request, so a profile reloaded between
+  two attempts changes nothing. Any other request, a system read among them, has no plan.
   """
   @spec start(nil, map()) :: plan()
   def start(
@@ -99,16 +100,13 @@ defmodule Lasso.RPC.LogEvidence do
           channel: %Channel{} = channel
         } = walk
       ) do
-    case enabled?() && level(ctx) == "full" && LogEvidence.coverage(ctx.params) do
+    case coverage(if(enabled?(), do: level(ctx), else: "off"), ctx.params) do
       {:covered, selectors, filter} ->
         candidates = {channel, evidence_routes(ctx, walk.rest)}
         begin({ctx.chain_id, channel.profile}, selectors, filter, candidates, share(ctx))
 
-      {:uncovered, _reason} = uncovered ->
-        uncovered
-
-      false ->
-        :off
+      unread ->
+        unread
     end
   rescue
     error ->
@@ -117,6 +115,10 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   def start(nil, _walk), do: nil
+
+  defp coverage("full", params), do: LogEvidence.coverage(params)
+  defp coverage("light", _params), do: :light
+  defp coverage(_off, _params), do: :off
 
   @doc """
   The `verify_logs` level of the chain in the profile the request is routed under, from the
@@ -172,7 +174,7 @@ defmodule Lasso.RPC.LogEvidence do
     {verdict, plan} =
       case rows(answer) do
         {:ok, rows} ->
-          until_us = wait_until(plan, ctx, started_us)
+          until_us = wait_until(ctx, started_us, plan.waited_us)
           plan = await(plan, until_us)
           verdict = LogEvidence.judge(plan.selectors, plan.results, plan.filter, rows)
           {verdict, plan} = prove_rows(verdict, plan, rows, until_us)
@@ -938,7 +940,9 @@ defmodule Lasso.RPC.LogEvidence do
   # Decoders differ on which value of a repeated key they keep, so an object with one keeps its
   # last value, as JavaScript, Go and Python read it, and is marked by a key no JSON text can
   # spell.
-  defp rows(%Success{raw_bytes: bytes}) do
+  @doc "The decoded result of a response, or `:error`."
+  @spec rows(Success.t()) :: {:ok, term()} | :error
+  def rows(%Success{raw_bytes: bytes}) do
     case :json.decode(bytes, :ok, @decoders) do
       {%{"result" => result}, :ok, _rest} -> {:ok, result}
       _other -> :error
@@ -1029,8 +1033,13 @@ defmodule Lasso.RPC.LogEvidence do
     end
   end
 
-  defp wait_until(plan, ctx, started_us) do
-    budget_us = max(@wait_ms * 1_000 - plan.waited_us, 0)
+  @doc """
+  How long an answer in hand since `started_us` may wait for a check, in monotonic microseconds,
+  given what the request has waited already.
+  """
+  @spec wait_until(RequestContext.t(), integer(), non_neg_integer()) :: integer()
+  def wait_until(ctx, started_us, waited_us) do
+    budget_us = max(@wait_ms * 1_000 - waited_us, 0)
     min(started_us + budget_us, RequestContext.deadline_us(ctx) - @delivery_reserve_us)
   end
 
@@ -1320,7 +1329,9 @@ defmodule Lasso.RPC.LogEvidence do
     |> Enum.find(&independent?(SiblingLast.operator(&1), answered))
   end
 
-  defp instance_operator(instance) do
+  @doc "Who runs an instance's upstream, or nil when that isn't known."
+  @spec instance_operator(String.t()) :: term() | nil
+  def instance_operator(instance) do
     case Catalog.get_instance(instance) do
       {:ok, config} ->
         SiblingLast.operator(%{template_provider_config: config})

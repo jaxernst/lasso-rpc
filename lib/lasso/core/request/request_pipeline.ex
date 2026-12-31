@@ -28,7 +28,14 @@ defmodule Lasso.RPC.RequestPipeline do
   alias Lasso.Core.Support.CircuitBreaker.AdmissionReceipt
   alias Lasso.Core.Support.{ConfiguredValues, CredentialHealth, LogRangeLimit}
   alias Lasso.JSONRPC.Error, as: JError
-  alias Lasso.Providers.{CandidateListing, Catalog, ChainIdentity, ProbeCoordinator}
+
+  alias Lasso.Providers.{
+    CandidateListing,
+    Catalog,
+    ChainIdentity,
+    InstanceState,
+    ProbeCoordinator
+  }
 
   alias Lasso.RPC.{
     AttemptIdentity,
@@ -761,6 +768,50 @@ defmodule Lasso.RPC.RequestPipeline do
         {:unavailable, %{walk | ctx: ctx}}
     end
   end
+
+  # The most candidates `ready_candidates/3` looks at.
+  @lookahead 8
+
+  @doc """
+  The next candidates `keep?` admits that could be sent the request now, found by `until_us`
+  (monotonic microseconds). A route whose circuit isn't closed, or that is rate limited, is left
+  out.
+  """
+  @spec ready_candidates(map(), integer(), (Channel.t() -> boolean())) :: [Channel.t()]
+  def ready_candidates(%{rest: rest, ctx: ctx, guard: guard}, until_us, keep?) do
+    rest
+    |> cap_recovery_cursor(until_us)
+    |> upcoming(ctx, guard, @lookahead)
+    |> Enum.filter(&(keep?.(&1) and ready?(&1, ctx)))
+  end
+
+  defp upcoming(_rest, _ctx, _guard, 0), do: []
+
+  defp upcoming(rest, ctx, guard, count) do
+    case next_candidate(rest, ctx, guard, []) do
+      {%Channel{} = channel, rest, ctx, _held} ->
+        [channel | upcoming(rest, ctx, guard, count - 1)]
+
+      {nil, _rest, _ctx, _held} ->
+        []
+    end
+  end
+
+  defp ready?(
+         %{instance_id: instance_id, transport: transport} = channel,
+         %{routing_capture: {:ok, _snapshot, plan}} = ctx
+       ) do
+    %{"method" => method, "params" => params} = ctx.rpc_request
+    scope = AttemptProjection.scope_state(plan.profile, plan.chain_id, plan.generation)
+    route = AttemptProjection.route_record(scope, instance_id, transport)
+
+    not RequestContext.attempted_instance?(ctx, instance_id, transport) and
+      not learned_method_refused?(ctx, channel) and
+      AdapterFilter.validate_params(channel, method, params) == :ok and
+      InstanceState.read_candidate_gate(instance_id, transport, route, true) == {:closed, false}
+  end
+
+  defp ready?(_channel, _ctx), do: false
 
   @compile {:inline, finish: 2}
   @doc false

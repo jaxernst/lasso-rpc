@@ -47,6 +47,12 @@ defmodule Lasso.RPC.LogProof do
     end
   end
 
+  @doc "Whether a block's bloom leaves room for a log with this address and these topics."
+  @spec carried?(<<_::2048>>, [binary()]) :: boolean()
+  def carried?(bloom, values) do
+    LogBloom.match(LogBloom.compile(Enum.map(values, &[ExKeccak.hash_256(&1)])), bloom) == :maybe
+  end
+
   defp hashes(group), do: group |> Map.keys() |> Enum.map(&ExKeccak.hash_256/1)
 
   defp root(plan) do

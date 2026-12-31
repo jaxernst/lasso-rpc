@@ -1,0 +1,577 @@
+defmodule Lasso.Integration.LogGapTest do
+  @moduledoc """
+  `verify_logs: light` over HTTP: `eth_getLogs` answers looked at beside held block headers, served
+  by local fake upstreams that count every call.
+  """
+  use ExUnit.Case, async: false
+
+  import Bitwise
+
+  alias Lasso.BlockSync.HeldHeaders
+  alias Lasso.Providers
+  alias Lasso.Testing.{ChainHelper, Headers}
+
+  @moduletag :integration
+
+  @address "0x" <> String.duplicate("aa", 20)
+  @topic "0x" <> String.duplicate("11", 32)
+  @other "0x" <> String.duplicate("dd", 32)
+  @tip 0x1234567
+
+  defmodule Upstream do
+    import Plug.Conn
+    def init(opts), do: opts
+
+    def call(conn, opts) do
+      {:ok, body, conn} = read_body(conn)
+      %{"id" => id, "method" => method, "params" => params} = Jason.decode!(body)
+
+      reply =
+        case method do
+          "eth_chainId" ->
+            "0x" <> Integer.to_string(opts[:chain], 16)
+
+          "eth_getLogs" ->
+            send(opts[:observer], {:asked, opts[:name]})
+            opts[:logs].(hd(params))
+
+          method when method in ["eth_blockNumber", "eth_syncing"] ->
+            "0x" <> Integer.to_string(opts[:head], 16)
+
+          method ->
+            send(opts[:observer], {:asked, opts[:name], method})
+            nil
+        end
+
+      body =
+        case reply do
+          {:error, message} -> %{error: %{code: -32_000, message: message}}
+          result -> %{result: result}
+        end
+
+      send_resp(conn, 200, Jason.encode!(Map.merge(%{jsonrpc: "2.0", id: id}, body)))
+    end
+  end
+
+  setup do
+    chain = 750_000_000 + rem(System.unique_integer([:positive]), 100_000_000)
+    previous = Application.get_env(:lasso, :http_client)
+    Application.put_env(:lasso, :http_client, Lasso.RPC.Transport.HTTP.Client.Finch)
+    test = self()
+    handler = "log-gap-#{chain}"
+
+    :telemetry.attach(
+      handler,
+      [:lasso, :rpc, :log_gap],
+      fn _event, measurements, metadata, _ ->
+        if metadata.chain_id == chain, do: send(test, {:looked, measurements, metadata})
+      end,
+      nil
+    )
+
+    on_exit(fn ->
+      :telemetry.detach(handler)
+      Application.put_env(:lasso, :http_client, previous)
+      Lasso.ProfileChainSupervisor.stop_profile_chain("public", chain)
+      ChainHelper.remove_chain("public", chain)
+      Providers.Catalog.build_from_config()
+    end)
+
+    :ok = put_chain(chain, "light")
+    HeldHeaders.at(chain, 0)
+    %{chain: chain, tip: header(@tip, [log()])}
+  end
+
+  describe "the first provider left out the newest block's logs" do
+    for {label, width} <- [{"a one-block", 1}, {"a 100-block", 100}] do
+      test "#{label} search is answered by the one other operator asked", %{
+        chain: chain,
+        tip: tip
+      } do
+        older = if unquote(width) > 1, do: [row(header(@tip - 50, []), log())], else: []
+        whole = older ++ [row(tip, log())]
+        add_upstreams(chain, [{"a", older}, {"b", whole}, {"c", whole}])
+        hold(chain, "a", tip)
+
+        response = get_logs(chain, unquote(width))
+        assert response["result"] == whole
+        assert response["lasso_meta"]["selected_provider"]["id"] == "b"
+
+        # The reply names the block that was added and whose header showed it, and claims no proof.
+        assert %{
+                 "completeness" => "unverified",
+                 "bloom_check" => "replaced",
+                 "bloom_reason" => nil,
+                 "bloom_blocks" => [
+                   %{"number" => @tip, "hash" => hash, "header_provider" => "a"}
+                 ]
+               } = response["lasso_meta"]["log_check"]
+
+        assert hash == tip["hash"]
+        assert_looked("a", :replaced, :none, true)
+        assert asked() == %{"a" => 1, "b" => 1}
+      end
+    end
+
+    test "a gap one block below the end of the search is found too", %{chain: chain} do
+      below = header(@tip - 1, [log()])
+      tip = header(@tip, [], parent: below)
+      add_upstreams(chain, [{"a", []}, {"b", [row(below, log())]}])
+      hold(chain, "a", below)
+      hold(chain, "a", tip)
+
+      assert get_logs(chain, 10)["result"] == [row(below, log())]
+      assert_looked("a", :replaced, :none, true)
+    end
+
+    test "a search by the held block's hash is repaired, another hash is not asked about", %{
+      chain: chain,
+      tip: tip
+    } do
+      add_upstreams(chain, [{"a", []}, {"b", [row(tip, log())]}])
+      hold(chain, "a", tip)
+
+      assert get_logs(chain, tip["hash"])["result"] == [row(tip, log())]
+      assert_looked("a", :replaced, :none, true)
+      assert asked() == %{"a" => 1, "b" => 1}
+
+      assert get_logs(chain, @other)["result"] == []
+      assert_looked("a", :unchecked, :no_header, false)
+      assert asked() == %{"a" => 1}
+    end
+
+    test "a provider without budget for the question gives way to the next", %{
+      chain: chain,
+      tip: tip
+    } do
+      spent = %{request_budget: %{requests_per_second: 1, burst: 1}}
+      add_upstreams(chain, [{"a", []}, {"b", [], spent}, {"c", [row(tip, log())]}])
+      get_logs(chain, 1, "/rpc/provider/b/#{chain}")
+      hold(chain, "a", tip)
+      flush()
+
+      assert get_logs(chain, 1)["result"] == [row(tip, log())]
+      assert asked() == %{"a" => 1, "c" => 1}
+    end
+  end
+
+  describe "served at once, with no second question" do
+    test "a row at every height looked at", %{chain: chain} do
+      below = header(@tip - 1, [log()])
+      tip = header(@tip, [log()], parent: below)
+      rows = [row(below, log()), row(tip, log())]
+      add_upstreams(chain, [{"a", rows}, {"b", []}])
+      for header <- [below, tip], do: hold(chain, "a", header)
+
+      response = get_logs(chain, 100)
+      assert response["result"] == rows
+      assert response["lasso_meta"]["log_check"]["bloom_check"] == "not_needed"
+      assert_looked("a", :not_needed, :none, false)
+      assert asked() == %{"a" => 1}
+    end
+
+    test "no header held, named and counted for the chain", %{chain: chain, tip: tip} do
+      add_upstreams(chain, [{"a", []}, {"b", [row(tip, log())]}])
+
+      response = get_logs(chain, 1)
+      assert response["result"] == []
+
+      assert %{"bloom_check" => "unchecked", "bloom_reason" => "no_header"} =
+               response["lasso_meta"]["log_check"]
+
+      assert_looked("a", :unchecked, :no_header, false)
+      assert asked() == %{"a" => 1}
+    end
+
+    test "a bloom that rules the filter out, credited to its header's provider", %{chain: chain} do
+      tip = header(@tip, [log(topics: [@other])])
+      add_upstreams(chain, [{"a", []}, {"b", []}])
+      hold(chain, "b", tip)
+
+      check = get_logs(chain, 1)["lasso_meta"]["log_check"]
+      assert %{"bloom_check" => "agreed", "completeness" => "unverified"} = check
+
+      assert check["bloom_blocks"] == [
+               %{"number" => @tip, "hash" => tip["hash"], "header_provider" => "b"}
+             ]
+
+      assert_looked("a", :agreed, :none, false)
+      assert asked() == %{"a" => 1}
+    end
+
+    test "a bloom too full to tell", %{chain: chain} do
+      tip = Headers.build(@tip, bloom: <<-1::2048>>)
+      add_upstreams(chain, [{"a", []}, {"b", [row(tip, log())]}])
+      hold(chain, "a", tip)
+
+      assert get_logs(chain, 1)["result"] == []
+      assert_looked("a", :unchecked, :bloom_full, false)
+      assert asked() == %{"a" => 1}
+    end
+
+    test "a pinned provider, or only another name of the same operator", %{
+      chain: chain,
+      tip: tip
+    } do
+      same = %{host: "a.localhost"}
+      add_upstreams(chain, [{"a", []}, {"b", [row(tip, log())], same}])
+      hold(chain, "a", tip)
+
+      assert get_logs(chain, 1)["result"] == []
+      assert_looked("a", :gap, :no_candidate, false)
+      assert get_logs(chain, 1, "/rpc/provider/a/#{chain}")["result"] == []
+      assert_looked("a", :gap, :no_candidate, false)
+      assert asked() == %{"a" => 2}
+    end
+
+    test "a provider the request excludes is never asked", %{chain: chain, tip: tip} do
+      add_upstreams(chain, [{"a", []}, {"b", [row(tip, log())]}])
+      hold(chain, "a", tip)
+
+      opts = %Lasso.RPC.RequestOptions{
+        timeout_ms: 5_000,
+        strategy: :priority,
+        exclude_providers: ["b"]
+      }
+
+      assert {:ok, _response, _ctx} =
+               Lasso.RPC.RequestPipeline.execute_via_channels(
+                 chain,
+                 "eth_getLogs",
+                 [filter(1)],
+                 opts
+               )
+
+      assert_looked("a", :gap, :no_candidate, false)
+      assert asked() == %{"a" => 1}
+    end
+  end
+
+  describe "the first answer is served after the one question when" do
+    test "the bloom matched by chance", %{chain: chain, tip: tip} do
+      assert_kept(chain, tip, [], :same_answer)
+    end
+
+    test "the second provider fails", %{chain: chain, tip: tip} do
+      assert_kept(chain, tip, {:error, "header not found"}, :no_answer)
+    end
+
+    test "the second provider is slow, within the short wait", %{chain: chain, tip: tip} do
+      slow = fn _filter ->
+        Process.sleep(3_000)
+        [row(tip, log())]
+      end
+
+      started = System.monotonic_time(:millisecond)
+      assert_kept(chain, tip, slow, :no_answer)
+      assert System.monotonic_time(:millisecond) - started < 1_500
+    end
+
+    test "the second provider names another block at the height", %{chain: chain, tip: tip} do
+      assert_kept(chain, tip, [%{row(tip, log()) | "blockHash" => @other}], :different_block)
+    end
+
+    test "the held bloom rules out the log the second provider adds", %{chain: chain, tip: tip} do
+      invented = log(topics: [@topic, @other])
+      assert_kept(chain, tip, [row(tip, invented)], :bloom_disagrees)
+    end
+
+    test "the second provider adds a log the filter does not match", %{chain: chain} do
+      topicless = log(topics: [@topic], address: "0x" <> String.duplicate("bb", 20))
+      tip = header(@tip, [log(), topicless])
+      assert_kept(chain, tip, [row(tip, topicless)], :filter)
+    end
+
+    test "the second provider lacks a row of the first", %{chain: chain, tip: tip} do
+      kept = row(header(@tip - 50, []), log())
+      assert_kept(chain, tip, [row(tip, log())], :rows_missing, first: [kept], width: 100)
+    end
+
+    test "the second provider alters a row of the first", %{chain: chain, tip: tip} do
+      kept = row(header(@tip - 50, []), log())
+      second = [%{kept | "data" => "0xff"}, row(tip, log())]
+      assert_kept(chain, tip, second, :rows_differ, first: [kept], width: 100)
+    end
+
+    test "the second provider also adds a row where no header is held", %{chain: chain, tip: tip} do
+      unsupported = row(header(@tip - 50, []), log())
+      assert_kept(chain, tip, [unsupported, row(tip, log())], :no_header, width: 100)
+    end
+
+    test "the second provider also adds to a block the first had rows in", %{
+      chain: chain,
+      tip: tip
+    } do
+      partial = header(@tip - 50, [])
+      first = [row(partial, log())]
+      second = [row(partial, log()), row(partial, log(), 1), row(tip, log())]
+      assert_kept(chain, tip, second, :partial_block, first: first, width: 100)
+    end
+
+    test "only the second provider's own header supports its logs", %{chain: chain, tip: tip} do
+      add_upstreams(chain, [{"a", []}, {"b", [row(tip, log())]}])
+      hold(chain, "b", tip)
+
+      # Asking it could settle nothing, so nobody is asked.
+      assert get_logs(chain, 1)["result"] == []
+      assert_looked("a", :gap, :no_candidate, false)
+      assert asked() == %{"a" => 1}
+    end
+  end
+
+  # The chain's block at the height has none of the wanted logs, and the first provider says so.
+  describe "a replaced block that had logs" do
+    test "is not asked about once a newer header shows it left the chain", %{
+      chain: chain,
+      tip: replaced
+    } do
+      tip = header(@tip, [], extra: 1)
+      next = header(@tip + 1, [], parent: tip)
+      add_upstreams(chain, [{"a", []}, {"b", [row(replaced, log())]}])
+      for header <- [replaced, tip, next], do: hold(chain, "a", header)
+
+      check = get_logs(chain, 1)["lasso_meta"]["log_check"]
+      assert %{"bloom_check" => "agreed", "bloom_blocks" => [%{"hash" => hash}]} = check
+      assert hash == tip["hash"]
+      assert asked() == %{"a" => 1}
+    end
+
+    test "is not asked about while providers name two blocks at the height", %{
+      chain: chain,
+      tip: replaced
+    } do
+      add_upstreams(chain, [{"a", []}, {"b", [row(replaced, log())]}])
+      hold(chain, "a", replaced)
+      hold(chain, "b", header(@tip, [], extra: 1))
+
+      assert get_logs(chain, 1)["result"] == []
+      assert_looked("a", :unchecked, :contested, false)
+      assert asked() == %{"a" => 1}
+    end
+
+    test "is not served when it leaves the chain while the second provider answers", %{
+      chain: chain,
+      tip: replaced
+    } do
+      tip = header(@tip, [], extra: 1)
+      next = header(@tip + 1, [], parent: tip)
+
+      reorganized = fn _filter ->
+        for header <- [tip, next], do: hold(chain, "a", header)
+        [row(replaced, log())]
+      end
+
+      assert_kept(chain, replaced, reorganized, :different_block)
+    end
+
+    # The worst case: nothing Lasso holds says the block was replaced. The reply is unverified and
+    # names the block's hash, which a client can compare with a node it trusts.
+    test "is served, named and unverified, while every held header and the second provider are on it",
+         %{chain: chain, tip: replaced} do
+      add_upstreams(chain, [{"a", []}, {"b", [row(replaced, log())]}])
+      hold(chain, "a", replaced)
+
+      response = get_logs(chain, 1)
+      assert response["result"] == [row(replaced, log())]
+
+      assert %{
+               "completeness" => "unverified",
+               "bloom_check" => "replaced",
+               "bloom_blocks" => [%{"hash" => hash}]
+             } = response["lasso_meta"]["log_check"]
+
+      assert hash == replaced["hash"]
+    end
+  end
+
+  # Not a guarantee: a bloom shows neither that a log exists nor its data. `full` reads receipts.
+  test "KNOWN MISS: an invented log the held bloom leaves room for is served", %{
+    chain: chain,
+    tip: tip
+  } do
+    invented = row(tip, log(data: "0x" <> String.duplicate("99", 32)))
+    add_upstreams(chain, [{"a", []}, {"b", [invented]}])
+    hold(chain, "a", tip)
+
+    response = get_logs(chain, 1)
+    assert response["result"] == [invented]
+    assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+  end
+
+  test "with the level off nothing is looked at and the reply is as before", %{
+    chain: chain,
+    tip: tip
+  } do
+    :ok = put_chain(chain, "off")
+    add_upstreams(chain, [{"a", []}, {"b", [row(tip, log())]}])
+    hold(chain, "a", tip)
+
+    response = get_logs(chain, 1)
+    assert response["result"] == []
+
+    assert response["lasso_meta"]["log_check"] |> Map.keys() |> Enum.sort() ==
+             ["canonicality", "completeness", "filter_match", "log_contents"]
+
+    assert asked() == %{"a" => 1}
+    refute_received {:looked, _, _}
+  end
+
+  # One gap at `tip`, and a second answer that must not be served in place of the first. A third
+  # provider has the logs and is never asked.
+  defp assert_kept(chain, tip, second, reason, opts \\ []) do
+    first = Keyword.get(opts, :first, [])
+    width = Keyword.get(opts, :width, 1)
+    add_upstreams(chain, [{"a", first}, {"b", second}, {"c", first ++ [row(tip, log())]}])
+    hold(chain, "a", tip)
+
+    response = get_logs(chain, width)
+    assert response["result"] == first
+    assert response["lasso_meta"]["selected_provider"]["id"] == "a"
+
+    assert %{"completeness" => "unverified", "bloom_check" => "gap", "bloom_reason" => named} =
+             response["lasso_meta"]["log_check"]
+
+    assert named == Atom.to_string(reason)
+    assert_looked("a", :gap, reason, true)
+    assert asked() == %{"a" => 1, "b" => 1}
+  end
+
+  defp assert_looked(provider, result, reason, asked?) do
+    assert_receive {:looked, %{count: 1, wait_us: wait_us}, metadata}, 2_000
+
+    assert %{provider_id: ^provider, result: ^result, reason: ^reason, asked: ^asked?} = metadata
+    assert wait_us > 0 == asked?
+  end
+
+  defp asked do
+    Process.sleep(100)
+    drain(%{})
+  end
+
+  defp flush do
+    asked()
+
+    receive do
+      {:looked, _, _} -> flush()
+    after
+      0 -> :ok
+    end
+  end
+
+  defp drain(acc) do
+    receive do
+      {:asked, name} -> drain(Map.update(acc, name, 1, &(&1 + 1)))
+      {:asked, name, method} -> drain(Map.update(acc, {name, method}, 1, &(&1 + 1)))
+    after
+      0 -> acc
+    end
+  end
+
+  defp put_chain(chain, level) do
+    ChainHelper.put_chain("public", chain, %{
+      display_name: "Log gap",
+      providers: [],
+      verify_logs: level
+    })
+  end
+
+  # Each upstream is its own operator, on a host of its own name, unless its config names a host.
+  defp add_upstreams(chain, upstreams) do
+    for {upstream, priority} <- Enum.with_index(upstreams, 1) do
+      {name, logs, config} =
+        case upstream do
+          {name, logs} -> {name, logs, %{}}
+          upstream -> upstream
+        end
+
+      {host, config} = Map.pop(config, :host, "#{name}.localhost")
+      logs = if is_function(logs), do: logs, else: fn _filter -> logs end
+      ref = {__MODULE__, chain, name}
+      opts = [chain: chain, name: name, logs: logs, head: @tip + 1, observer: self()]
+      {:ok, _} = Plug.Cowboy.http(Upstream, opts, ref: ref, port: 0)
+      on_exit(fn -> Plug.Cowboy.shutdown(ref) end)
+
+      provider =
+        Map.merge(config, %{
+          id: name,
+          name: name,
+          priority: priority,
+          url: "http://#{host}:#{:ranch.get_port(ref)}"
+        })
+
+      assert {:ok, ^name} = Providers.add_provider("public", chain, provider, validate: false)
+    end
+  end
+
+  defp hold(chain, provider, header) do
+    instance = Providers.Catalog.lookup_instance_id("public", chain, provider)
+    HeldHeaders.put(chain, instance, header)
+  end
+
+  # A header whose bloom holds these logs. `extra` tells two blocks with one bloom apart.
+  defp header(number, logs, opts \\ []) do
+    values = for log <- logs, value <- [log["address"] | log["topics"]], do: value
+    extra = Keyword.get(opts, :extra, 0)
+    parent = if parent = opts[:parent], do: bytes(parent["hash"]), else: <<extra::256>>
+    bloom = bloom([<<number::256>> | Enum.map(values, &bytes/1)])
+    Headers.build(number, parent: parent, bloom: bloom)
+  end
+
+  defp bloom(values) do
+    bits =
+      for value <- values,
+          <<_::5, bit::11 <- binary_part(ExKeccak.hash_256(value), 0, 6)>>,
+          reduce: 0,
+          do: (acc -> acc ||| 1 <<< bit)
+
+    <<bits::2048>>
+  end
+
+  defp log(opts \\ []) do
+    %{
+      "address" => Keyword.get(opts, :address, @address),
+      "topics" => Keyword.get(opts, :topics, [@topic]),
+      "data" => Keyword.get(opts, :data, "0x")
+    }
+  end
+
+  defp row(header, log, index \\ 0) do
+    Map.merge(log, %{
+      "blockNumber" => String.downcase(header["number"]),
+      "blockHash" => header["hash"],
+      "transactionHash" => "0x" <> String.duplicate("77", 32),
+      "transactionIndex" => "0x0",
+      "logIndex" => "0x" <> Integer.to_string(index, 16),
+      "removed" => false
+    })
+  end
+
+  defp hex(number), do: "0x" <> String.downcase(Integer.to_string(number, 16))
+  defp bytes("0x" <> hex), do: Base.decode16!(hex, case: :mixed)
+
+  # A search of the newest `width` blocks, or of the block a hash names.
+  defp filter(width) when is_integer(width) do
+    from = hex(@tip - width + 1)
+    %{"address" => @address, "topics" => [@topic], "fromBlock" => from, "toBlock" => hex(@tip)}
+  end
+
+  defp filter(hash), do: %{"address" => @address, "topics" => [@topic], "blockHash" => hash}
+
+  defp get_logs(chain, search, path \\ nil) do
+    port = LassoWeb.Endpoint.config(:http)[:port]
+    path = path || "/rpc/priority/#{chain}"
+    request = %{jsonrpc: "2.0", id: 1, method: "eth_getLogs", params: [filter(search)]}
+
+    {:ok, response} =
+      Finch.build(
+        :post,
+        "http://127.0.0.1:#{port}#{path}?include_meta=body",
+        [{"content-type", "application/json"}],
+        Jason.encode!(request)
+      )
+      |> Finch.request(Lasso.Finch)
+
+    assert response.status == 200
+    Jason.decode!(response.body)
+  end
+end

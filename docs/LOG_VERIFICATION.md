@@ -1,6 +1,8 @@
 # Log verification
 
-`verify_logs` is set per chain of a profile and is `off` by default; no bundled profile sets `full`.
+`verify_logs` is set per chain of a profile: `off`, the default, `light` or `full`. No bundled profile turns it on.
+
+`light` looks for a newest block whose logs the provider left out, using only headers Lasso already has, and verifies nothing. See [The light level](#the-light-level). The rest of this page is about `full`.
 
 With `verify_logs: full`, Lasso checks a client `eth_getLogs` answer for one block, or a numbered range of one or two blocks, against those blocks' evidence. Wider ranges are never checked. The verdict is reported in `lasso_meta.log_check`.
 
@@ -31,6 +33,49 @@ Only receipts prove logs wrong; a header never does. When an answer names a diff
 - **No rows where the evidence has logs.** An answer with no rows at a numbered height names no block there. If that height's receipts hold a matching log, either the answer left out the whole block, or it's right and the receipts belong to a block that was replaced. No header can tell the two apart, because it's read apart from the logs and may come from a node on another block. So when the first answer does this, Lasso serves neither side, asks no other provider for the logs, and ends the request in the retryable dispute error, even when other providers agree with either side. A later answer that does it, tried while another is held or in place of a `null`, is only refused, and the first is kept. In a range of two blocks this applies to each height by itself. An empty answer without such a conflict isn't an error. It doesn't apply to a request by block hash, where a missing log refuses the answer and another provider is tried, nor to a log missing from a block the answer has other rows in. It also applies to an answer held for another reason: if a later answer has rows at a height where the held one has none, and the two stay in dispute, the request ends in the same error. Rows the receipts prove wrong start no such conflict: that answer is refused and the next provider is tried. If the later answer's rows name two blocks at that height, though, it isn't refused, and the request ends in the error. One case is outside this rule. When the first provider isn't known to have reached the requested block and another provider has, an empty answer whose evidence is late or missing is asked again under the missing-block rule, as it is with the check off, and that provider's logs can then be served.
 - **Backing by header.** For each disputed height, Lasso can seek a matching header by number from an eligible operator outside the answering and conflicting sources. Different heights can use different witnesses. A provider whose reads failed in the last ten seconds isn't asked.
 - **Backing by another answer.** If the answer is held, a later logs answer from a known operator different from the held answer's can back it by naming every disputed hash, through its rows or, at a height where neither answer has any, its own header, unless the receipts in hand contradict it. Lasso serves that alternate unverified.
+
+## The light level
+
+A provider can answer for a block before it has indexed that block's logs, and leave them out without an error. With `verify_logs: light`, Lasso looks for that at the newest two heights of every `eth_getLogs` search, whatever its width, and at the block of a search by hash. It never fetches a header or receipts.
+
+1. An answer with rows at those heights is served at once.
+2. Where it has none, Lasso looks at the bloom of the header it holds for that block, from the `newHeads` feeds it already reads. With no header held, the answer is served at once.
+3. If the bloom rules the filter out, answer and header agree, and the answer is served at once. A bloom too full to tell is skipped: when chance alone would match the filter more than 1 time in 40, judged by the bits set and the number of values in the filter's shortest list.
+4. If the bloom leaves room for a match, Lasso asks one provider of another operator for the same logs, once per request. The first answer waits at most 500 ms for it.
+
+The second answer is served only when all of this holds. Otherwise, or when it's late or fails, the first is.
+
+- It has every row of the first, unchanged.
+- Each row it adds is at a height where the first had none, matches the filter, names the hash of the header held there, and has its address and topics in that header's bloom.
+- It adds a row at a height Lasso asked about.
+- When it arrives, the held headers still show each of those blocks on the chain, and no other block at that height.
+- Both providers and the header's have known operators. The second provider's is neither the first's nor the header's.
+
+`light` never turns an answer into an error. The second question uses the request's own send limit, deadline, exclusions, pins and provider budgets, and goes only to a provider whose circuit is closed and that isn't rate limited. A request pinned to a provider is never asked about elsewhere.
+
+### What the reply says
+
+`completeness` and `log_contents` stay `unverified`. A bloom can't show that a log exists, how many there are or what they hold. `log_check` adds:
+
+| Field | Meaning |
+|---|---|
+| `verify_logs` | `light` |
+| `bloom_check` | `not_needed`: rows at each height looked at. `agreed`: a bloom rules the filter out where there were none. `unchecked`: nothing could be said. `gap`: a bloom leaves room for logs the served answer doesn't have. `replaced`: the second answer is the one served. |
+| `bloom_reason` | For `unchecked`, and for `agreed` when another height went unchecked, why. For `gap`, why the first answer stands, such as `same_answer`, `no_answer` or `no_candidate`. |
+| `bloom_blocks` | Up to 4 of the blocks this is about, each with its `number`, `hash` and `header_provider`. The provider is null when the header came from one outside the request's profile. |
+
+A `gap` isn't proof of a missing log: the bloom may have matched by chance.
+
+### What it doesn't catch
+
+- **Some of a block's logs missing.** A block the answer has any row in isn't looked at.
+- **A gap with no header held.** Headers come only from `newHeads`, so a chain without a WebSocket provider has none. Lasso starts to keep them at the first answer it looks at, and keeps the last 64 of each provider.
+- **A block whose bloom is too full,** as busy chains' often are.
+- **A gap further back than the newest two heights,** or in a search with a tag such as `latest` as a bound.
+- **A second provider that lies.** One that copies the held block's hash and invents a log the bloom leaves room for has its answer served.
+- **A replaced block nobody has reported.** If every header Lasso holds at the height and the second provider are on a block that was replaced, that block's logs replace a right empty answer. Compare the hash in `bloom_blocks` with a node you trust if that matters.
+
+Use `full` where a wrong log costs more than extra reads.
 
 ## Operator keys
 

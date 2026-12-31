@@ -29,7 +29,8 @@ defmodule LassoCore.LogGap do
   @typedoc """
   A header held from a provider's `newHeads`, bound to its hash, with what its bloom says of the
   filter and whether its block is on the held chain. Several providers may have sent one block's.
-  `operator` is nil when it isn't known who runs the provider.
+  `from` names the provider, or is nil when the request may not learn its name, and `operator` is
+  nil when it isn't known who runs it.
   """
   @type header :: %{
           number: non_neg_integer(),
@@ -37,7 +38,7 @@ defmodule LassoCore.LogGap do
           on_chain: boolean(),
           bloom: :maybe | :no | :unknown,
           fill: 0..2048 | :unknown,
-          from: String.t(),
+          from: String.t() | nil,
           operator: term() | nil
         }
   @typedoc """
@@ -61,7 +62,9 @@ defmodule LassoCore.LogGap do
         }
   @typedoc """
   Why a height went unchecked, or why the second answer was refused. `:no_answer` stands until a
-  second answer is judged. The shell sets `:no_other_operator` when nobody may be asked.
+  second answer is judged. The shell sets the last three: no provider `may_answer?/4` allows can
+  be asked now, missing-block recovery asks about the gap instead, or the check itself failed. A
+  filter the proof can't read has that reason.
   """
   @type reason ::
           :no_header
@@ -80,6 +83,10 @@ defmodule LassoCore.LogGap do
           | :partial_block
           | :different_block
           | :not_at_gap
+          | :no_candidate
+          | :recovery
+          | :check_failed
+          | LogProof.filter_reason()
   @typedoc """
   `:agreed` lists the blocks whose bloom rules the filter out, and carries the reason of the newest
   height looked at that went unchecked, if any. `:gap` lists the suspect blocks and why the first answer
@@ -88,7 +95,7 @@ defmodule LassoCore.LogGap do
   @type finding :: %{
           result: :not_needed | :agreed | :unchecked | :gap | :replaced,
           reason: reason() | nil,
-          blocks: [%{number: non_neg_integer(), hash: <<_::256>>, from: String.t()}]
+          blocks: [%{number: non_neg_integer(), hash: <<_::256>>, from: String.t() | nil}]
         }
 
   @doc """
@@ -121,12 +128,13 @@ defmodule LassoCore.LogGap do
   provider's operator, and a header from a third party or the first provider shows the gap.
   """
   @spec may_answer?(request(), finding(), [header()], term() | nil) :: boolean()
-  def may_answer?(request, %{blocks: blocks}, held, operator) do
-    other?(request.operator, operator) and
+  def may_answer?(%{operator: first}, %{blocks: blocks}, held, operator) do
+    suspects = hashes(blocks)
+
+    other?(first, operator) and
       :lists.any(
-        fn header ->
-          other?(header.operator, operator) and
-            :lists.any(fn block -> block.hash == header.hash end, blocks)
+        fn %{hash: hash, operator: from} ->
+          other?(from, operator) and :lists.member(hash, suspects)
         end,
         held
       )
@@ -138,14 +146,20 @@ defmodule LassoCore.LogGap do
   """
   @spec second(request(), finding(), [header()], [LogProof.row()] | :unreadable, answer()) ::
           {:first | :second, finding()}
-  def second(request, gap, held, first, answer) do
-    with :ok <- known(request, answer),
-         :ok <- readable(first, answer.rows),
-         :ok <- ordered(answer.rows),
-         {:ok, added} <- added(first, answer.rows),
-         {:ok, blocks} <- supported(added, request.span, held, numbers(first), answer),
-         :ok <- fills(blocks, gap.blocks),
-         :ok <- selected(added, request.criteria) do
+  def second(
+        %{criteria: criteria, span: span, operator: operator},
+        %{blocks: gaps} = gap,
+        held,
+        first,
+        %{operator: other, rows: rows} = answer
+      ) do
+    with :ok <- known(operator, other),
+         :ok <- readable(first, rows),
+         :ok <- ordered(rows),
+         {:ok, added} <- added(first, rows),
+         {:ok, blocks} <- supported(added, span, held, numbers(first), answer),
+         :ok <- fills(blocks, gaps),
+         :ok <- selected(added, criteria) do
       {:second, finding(:replaced, nil, blocks)}
     else
       reason -> {:first, %{gap | reason: reason}}
@@ -154,10 +168,10 @@ defmodule LassoCore.LogGap do
 
   # The headers of the one block that stands for a height, if the request covers that block.
   defp at(held, span, number) do
-    at_height = :lists.filter(fn header -> header.number == number end, held)
-    on_chain = :lists.filter(fn header -> header.on_chain end, at_height)
+    at_height = :lists.filter(fn %{number: height} -> height == number end, held)
+    on_chain = :lists.filter(fn %{on_chain: on_chain?} -> on_chain? end, at_height)
 
-    case :lists.uniq(:lists.map(fn header -> header.hash end, on_chain)) do
+    case :lists.uniq(hashes(on_chain)) do
       [hash] -> if covers?(span, number, hash), do: {:ok, on_chain}, else: :different_block
       _none_or_two -> if at_height == [], do: :no_header, else: :contested
     end
@@ -173,8 +187,8 @@ defmodule LassoCore.LogGap do
   def looked({:range, _from, to}, _held), do: [to, to - 1]
 
   def looked({:hash, hash}, held) do
-    named = :lists.filter(fn header -> header.hash == hash end, held)
-    :lists.uniq(:lists.map(fn header -> header.number end, named))
+    named = :lists.filter(fn %{hash: held_hash} -> held_hash == hash end, held)
+    :lists.uniq(:lists.map(fn %{number: number} -> number end, named))
   end
 
   defp covers?({:hash, wanted}, _number, hash), do: hash == wanted
@@ -185,8 +199,8 @@ defmodule LassoCore.LogGap do
 
   defp height(_at, _values, true), do: :present
 
-  defp height({:ok, [%{bloom: :maybe} = header | _]}, values, false) do
-    if telling?(header.fill, values),
+  defp height({:ok, [%{bloom: :maybe, fill: fill} = header | _]}, values, false) do
+    if telling?(fill, values),
       do: {:suspect, block(header)},
       else: {:unchecked, :bloom_full}
   end
@@ -201,8 +215,8 @@ defmodule LassoCore.LogGap do
   defp telling?(_fill, nil), do: true
   defp telling?(fill, values), do: values * fill * fill * fill * 40 <= 2048 * 2048 * 2048
 
-  defp known(request, answer),
-    do: if(other?(request.operator, answer.operator), do: :ok, else: :no_other_operator)
+  defp known(first, second),
+    do: if(other?(first, second), do: :ok, else: :no_other_operator)
 
   defp other?(a, b), do: a != nil and b != nil and a != b
 
@@ -249,7 +263,7 @@ defmodule LassoCore.LogGap do
       fn
         {_, number, _, _} = row, {:ok, blocks} ->
           with {:ok, header} <- support(row, span, held, present, answer) do
-            if :lists.any(fn block -> block.number == number end, blocks),
+            if :lists.any(fn %{number: height} -> height == number end, blocks),
               do: {:ok, blocks},
               else: {:ok, [block(header) | blocks]}
           end
@@ -263,6 +277,8 @@ defmodule LassoCore.LogGap do
   end
 
   defp support({{hash, _} = key, number, _, _}, span, held, present, answer) do
+    %{operator: operator, carried: carried} = answer
+
     cond do
       not covers?(span, number, hash) ->
         :filter
@@ -271,30 +287,32 @@ defmodule LassoCore.LogGap do
         :partial_block
 
       true ->
-        with {:ok, [header | _] = headers} <- at(held, span, number) do
+        with {:ok, [%{hash: on_chain} | _] = headers} <- at(held, span, number) do
           cond do
-            header.hash != hash -> :different_block
-            not Map.has_key?(answer.carried, key) -> :bloom_disagrees
-            true -> independent(headers, answer.operator)
+            on_chain != hash -> :different_block
+            not Map.has_key?(carried, key) -> :bloom_disagrees
+            true -> independent(headers, operator)
           end
         end
     end
   end
 
   defp independent(headers, operator) do
-    case :lists.search(fn header -> other?(header.operator, operator) end, headers) do
+    case :lists.search(fn %{operator: from} -> other?(from, operator) end, headers) do
       {:value, header} -> {:ok, header}
       false -> :no_other_operator
     end
   end
 
   defp fills(blocks, gaps) do
-    hashes = :lists.map(fn gap -> gap.hash end, gaps)
+    suspects = hashes(gaps)
 
-    if :lists.any(fn block -> :lists.member(block.hash, hashes) end, blocks),
+    if :lists.any(fn hash -> :lists.member(hash, suspects) end, hashes(blocks)),
       do: :ok,
       else: :not_at_gap
   end
+
+  defp hashes(blocks), do: :lists.map(fn %{hash: hash} -> hash end, blocks)
 
   defp selected(rows, criteria),
     do: if(LogProof.selects_rows?(rows, criteria), do: :ok, else: :filter)
