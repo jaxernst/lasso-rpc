@@ -154,12 +154,6 @@ defmodule Lasso.RPC.RequestRunner do
   defp owners(%{running: running}),
     do: Map.new(running, fn {id, %{owner: owner}} -> {id, owner} end)
 
-  defp out?(%{running: running}, %{instance_id: instance, transport: transport}) do
-    Enum.any?(running, fn {_id, %{walk: %{channel: channel}}} ->
-      channel.instance_id == instance and channel.transport == transport
-    end)
-  end
-
   defp execute({:dispatch, id, _, {:next, {:recover, routes}} = binding, :request, cap}, state) do
     %{walk: %{ctx: %{request: request} = ctx}} = state
     budget = Budget.cap_deadline(request.budget, cap - ctx.started_at_us)
@@ -172,14 +166,8 @@ defmodule Lasso.RPC.RequestRunner do
       }
 
     case Shell.recover_missing(routes, walk) do
-      {:ok, %{source: {alternate, []}} = recovering} ->
-        # An attempt already out to the alternate is the recovery, so nothing else is sent.
-        if out?(state, alternate) do
-          state = recovered(%{state | walk: %{walk | ctx: recovering.ctx}}, :alternate_failed)
-          refuse(state, id, binding, :already_sent)
-        else
-          candidate(skipped(%{state | walk: recovering}), id, binding)
-        end
+      {:ok, walk} ->
+        candidate(skipped(%{state | walk: walk}), id, binding)
 
       {:refused, refusal, walk} ->
         :ok = LogEvidence.close(state.evidence)
@@ -210,6 +198,13 @@ defmodule Lasso.RPC.RequestRunner do
     state = superseded(%{state | peeked: peeked})
     walk = focus(state.walk, walk)
     sent(%{state | walk: %{walk | rest: walk.source}}, id, :next, observed, report)
+  end
+
+  # A stopped attempt keeps the outcome it already had, and is reported like any other.
+  defp execute({:recall, id}, state) do
+    {attempt, running} = Map.pop!(state.running, id)
+    outcome = RequestOwner.stop(owners(state), id, :superseded)
+    ended(%{state | running: running}, id, attempt, outcome)
   end
 
   defp execute({:dispatch, id, _, binding, :request, _}, %{walk: walk} = state) do
@@ -480,8 +475,7 @@ defmodule Lasso.RPC.RequestRunner do
     {judged, full} = committed(%{state | walk: walk}, observed, report)
 
     case judge(judged, full) do
-      {:serve, %{recovery: recovery} = judged, full} ->
-        judged = %{judged | recovery: recovery && {id, elem(recovery, 1)}}
+      {:serve, judged, full} ->
         accepted(superseded(judged), id, observed.route, observed, full)
 
       {:hold, judged} ->
@@ -538,8 +532,7 @@ defmodule Lasso.RPC.RequestRunner do
     end
   end
 
-  # An attempt that has already been reported has nothing left to cancel.
-  defp cancel(%{running: running, peeked: peeked} = state, id, reason) do
+  defp cancel(%{running: running, peeked: peeked, attempts: attempts} = state, id, reason) do
     case {running, peeked} do
       {%{^id => attempt}, _} ->
         stopped = if reason == :winner, do: :superseded, else: :caller_abandoned
@@ -560,6 +553,13 @@ defmodule Lasso.RPC.RequestRunner do
         unsent? = Ending.authoritative_not_dispatched?(observed.ending)
         if unsent?, do: discard(state, walk), else: dropped(state, observed, walk)
 
+      # The walk's own answer, which a second attempt's replaced.
+      _ when reason == :winner and is_map_key(attempts, id) ->
+        walk = %{state.walk | attempt: Map.fetch!(attempts, id)}
+        walk = Shell.effect({:release_answer, :qualified, :superseded}, walk)
+        %{state | walk: Shell.effect(:note_alternate_latency, walk)}
+
+      # An attempt that has already been reported has nothing left to cancel.
       _ ->
         state
     end

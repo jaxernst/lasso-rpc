@@ -614,13 +614,44 @@ defmodule Lasso.Harness.HedgedReadTest do
       assert {hedged.reply, hedged.calls} == {{:ok, block}, [1, 1, 1, 0]}
     end
 
-    test "the first provider's null waits for a hedge to the only provider known to have the block" do
+    # The hedge goes at 300 ms and is cut near 1.3 s, before its answer at 1.4 s. The recovery sent
+    # at 600 ms has until 1.975 s, so its answer at 1.7 s is in time.
+    test "the first provider's null is recovered in full time from the provider a hedge is out at" do
       block = fresh("eth_getBlockByNumber", "0x2710")
-      actions = [{:slow, 600, {:answer, nil}}, {:slow, 500, {:answer, block}}]
+      actions = [{:slow, 600, {:answer, nil}}, {:slow, 1_100, {:answer, block}}]
       today = heads([nil, 10_001], nil, &block(&1, actions))
       hedged = heads([nil, 10_001], &block(&1, actions))
       assert {today.reply, today.calls} == {{:ok, block}, [1, 1]}
+      assert {hedged.reply, hedged.calls} == {{:ok, block}, [1, 2]}
+    end
+
+    # The request is held from the null at 600 ms until 1.1 s, and the hedge answers at 800 ms.
+    test "the first provider's null gives way to an answer the hedge already has" do
+      block = fresh("eth_getBlockByNumber", "0x2710")
+      actions = [{:slow, 600, {:answer, nil}}, {:slow, 500, {:answer, block}}]
+      hedged = held_at_null(fn -> heads([nil, 10_001], &block(&1, actions)) end)
       assert {hedged.reply, hedged.calls} == {{:ok, block}, [1, 1]}
+    end
+
+    test "a refusal the hedge already has rests its provider before the null is recovered" do
+      block = fresh("eth_getBlockByNumber", "0x2710")
+      null = {:slow, 600, {:answer, nil}}
+
+      today =
+        heads([nil, 10_001], nil, fn world ->
+          params = ["0x2710", false]
+          resting = List.last(world.fleets)
+
+          assert %{"error" => _} =
+                   pinned(world, resting, "eth_getBlockByNumber", params, @busy).body
+
+          block(world, [null, {:answer, block}])
+        end)
+
+      late = [{1_000, {:slow, 500, @busy}}, {:infinity, {:answer, block}}]
+      hedged = held_at_null(fn -> heads([nil, 10_001], &block(&1, [null, late])) end)
+      [1, recovered] = today.calls
+      assert {hedged.reply, hedged.calls} == {today.reply, [1, 1 + recovered]}
     end
 
     # The second takes no hedge and is next in the walk, so the null asks it and not the third.
@@ -654,9 +685,7 @@ defmodule Lasso.Harness.HedgedReadTest do
             do: behave(world, fleet, method, action)
 
         try do
-          reading = Task.async(fn -> read(world, {method, ["0x2710"]}) end)
-          pid = second.pid
-          assert_receive {:fleet, ^pid, %{request: %{"method" => ^method}}}, 5_000
+          reading = at_missing(fn -> Task.async(fn -> read(world, {method, ["0x2710"]}) end) end)
           Tenant.replace!(world.tenant, [first, added, second, third, fourth], world.settings)
           assert asked(fourth, method) == 0
 
@@ -957,6 +986,39 @@ defmodule Lasso.Harness.HedgedReadTest do
         do: behave(world, fleet, "eth_getBlockByNumber", action)
 
     read(world, {"eth_getBlockByNumber", ["0x2710", false]})
+  end
+
+  # Runs `fun` with every read held for half a second as its first answer to a numbered block is
+  # judged, so that whatever arrives meanwhile is waiting for it.
+  defp held_at_null(fun) do
+    on_missing_block(:original, fn -> Process.sleep(500) end)
+    fun.()
+  end
+
+  # Starts a read with `fun`, and returns once the read has dealt with its first contradicted null
+  # and waits for its providers again.
+  defp at_missing(fun) do
+    test = self()
+    on_missing_block(:missing, fn -> send(test, {:missing, self()}) end)
+    started = fun.()
+    assert_receive {:missing, reader}, 5_000
+
+    Settle.await("the read waits again", fn ->
+      case Process.info(reader, :current_function) do
+        {:current_function, {Lasso.RPC.RequestOwner, :await, 2}} -> {:ok, :waiting}
+        other -> other
+      end
+    end)
+
+    started
+  end
+
+  # The event is emitted in the process that runs the read.
+  defp on_missing_block(event, fun) do
+    ref = make_ref()
+    handler = fn _event, _measurements, _metadata, _config -> fun.() end
+    :ok = :telemetry.attach(ref, [:lasso, :rpc, :missing_block, event], handler, nil)
+    on_exit(fn -> :telemetry.detach(ref) end)
   end
 
   defp asked(fleet, method),

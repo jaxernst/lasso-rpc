@@ -64,9 +64,10 @@ defmodule LassoCore.Engine do
   go next. Any other result is kept, and when the walk next needs a candidate the Engine takes
   it up as that try with `{:take, id}` instead of sending again; the runner then reports the full
   result under the same ID. A walk whose own attempt failed waits for a hedge that is still out.
-  Missing-block recovery sends as it would alone, unless the runner reports `:already_sent`: the
-  hedge is out on the route the recovery would send to, and is then the recovery attempt.
-  A `{:cancel, id, reason}` for a kept result releases it.
+  Missing-block recovery sends as it would alone, so a hedge that is still out is first called
+  back with `{:recall, id}`: the runner stops it and reports how it ended. An answer it already
+  had finishes the request; anything else is dropped with `:ask_again` before the recovery goes.
+  A `{:cancel, id, reason}` for a kept result, or for an answer another replaced, releases it.
 
   A `settle: {:log_quorum, settings}` policy settles a numeric `eth_getLogs` range of at least
   three blocks, named by `{:start, %{log_range: {from, to}}, scope, beliefs}`, through two
@@ -344,15 +345,6 @@ defmodule LassoCore.Engine do
     advance(state, now_us)
   end
 
-  # The hedge is already out on the route the recovery would send to, so the null waits for it.
-  defp record(
-         %{sends: sends, deadline_us: deadline} = state,
-         _id,
-         {:predispatch, binding, :already_sent, _},
-         _now_us
-       ),
-       do: {%{state | sends: sends - 1, binding: binding}, [{:timer, deadline}]}
-
   defp record(%{sends: sends} = state, _id, {:predispatch, _, reason, retry_ms}, now_us) do
     state = blocked(%{state | sends: sends - 1}, reason, retry_ms, now_us)
     advance(state, now_us)
@@ -431,8 +423,12 @@ defmodule LassoCore.Engine do
     end
   end
 
-  defp advance(%{pending: [], side: [{_id, :hedge}], original: :none} = state, _now_us),
-    do: {state, []}
+  # A hedge has less time left than the recovery is given, so the recovery never waits for it.
+  defp advance(%{pending: [], side: [{id, :hedge}], original: original} = state, _now_us)
+       when original != :none,
+       do: {state, [{:recall, id}]}
+
+  defp advance(%{pending: [], side: [{_id, :hedge}]} = state, _now_us), do: {state, []}
 
   defp advance(%{pending: [], kept: [id]} = state, _now_us),
     do: {%{state | pending: [id], kept: [], binding: :next}, [{:take, id}]}
@@ -535,24 +531,18 @@ defmodule LassoCore.Engine do
 
   defp hedge(state), do: {state, []}
 
+  # A recalled hedge that had answered replaces the null that was to be recovered.
+  defp hedged(%{original: {:attempt, null}} = state, id, {:ok, _route}, _now_us),
+    do: finish(%{state | kept: [null]}, {:attempt, id}, :winner)
+
   defp hedged(state, id, {:ok, _route}, _now_us), do: finish(state, {:attempt, id}, :winner)
 
-  # A null waited for this hedge, which was the read's try at a route that has the block, unless
-  # it never left Lasso.
-  defp hedged(%{pending: [], original: original} = state, id, result, now_us)
-       when original != :none do
-    if released?(result),
-      do: dropped(state, id, result, now_us),
-      else: finish(%{state | kept: [id]}, original, :winner)
-  end
-
-  defp hedged(state, id, result, now_us), do: dropped(state, id, result, now_us)
-
-  defp dropped(%{pending: pending, sends: sends} = state, id, result, now_us) do
+  defp hedged(%{pending: pending, sends: sends, original: original} = state, id, result, now_us) do
     state = if released?(result), do: %{state | sends: sends - 1}, else: state
+    ended = if original == :none, do: Hedge.ended(result), else: :ask_again
 
     {state, cancels} =
-      case Hedge.ended(result) do
+      case ended do
         :keep -> {%{state | kept: [id]}, []}
         {:spent, _} = reason -> {unsteered(state), [{:cancel, id, reason}]}
         reason -> {state, [{:cancel, id, reason}]}

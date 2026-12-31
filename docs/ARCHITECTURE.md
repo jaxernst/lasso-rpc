@@ -516,7 +516,8 @@ Response; each attempt records metrics per provider, transport and method
 `Lasso.RPC.RequestRunner` runs every request through the pure `LassoCore.Engine`
 (`step(state, event, now_us, now_ms)`, described in
 [the pure request core](verification/core/pure-request/README.md)). The Engine's commands are
-dispatch, cancel, take, timer and finish, and its events are start, result, timeout and abort.
+dispatch, cancel, take, recall, timer and finish, and its events are start, result, timeout and
+abort.
 
 - `{:dispatch, id, role, binding, :request, deadline_us}` sends attempt `id` as `:primary`
   or `:retry`. The binding is `:next` or `{:next, action}`; the runner applies the action
@@ -534,9 +535,10 @@ dispatch, cancel, take, timer and finish, and its events are start, result, time
   of the result of one that has ended.
 - `{:take, id}` makes an ended second attempt the walk's next try. The runner takes its
   candidate off the cursor and reports the full result under the same ID instead of sending.
-- A recovery dispatch is refused with `:already_sent` when the second attempt is out on the route it
-  would send to. The Engine then waits for that attempt, as the recovery, until the recovery's
-  deadline.
+- `{:recall, id}` stops a second attempt that is still out and has the runner report how it ended.
+  The Engine asks for it before a missing-block recovery, which then gets all the time it would have
+  alone. An answer that had already arrived finishes the request. Anything else is dropped with
+  `:ask_again`, and the recovery is sent.
 - `{:timer, at_us}` asks for a `:timeout` at that time. The Engine emits it only for a request
   that may hedge.
 - `{:finish, %{v: 1, reply: reply, sends: sends, ending: ending}}` names the answer (an
