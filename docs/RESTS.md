@@ -4,10 +4,10 @@ A rest keeps normal reads away from a provider that refused for capacity. It bel
 
 ## Words
 
-- **Refusal**: a reply the classifier calls a capacity refusal (`rate_limit`), from any source: a client read, a head check, a chain identity probe or a block read that `verify_logs: full` makes, over HTTP or WebSocket.
+- **Refusal**: a reply the classifier calls a capacity refusal (`rate_limit`), from any source: any request sent through the request pipeline, or a chain identity probe, over HTTP or WebSocket.
 - **Answer**: a success, meaning a reply with a `result` (including `null`). Nothing else is an answer: no JSON-RPC error of any class, an execution revert included, no HTTP 5xx, timeout, connection failure or reply that doesn't parse. A reply that is neither a refusal nor an answer leaves the rest as it is.
-- **Asked wait**: the wait a refusal states, from a `Retry-After` header or `retry_after` / `retry_after_ms` in the body. It is capped at 10 minutes, and zero means none. When none is stated and the wording says the plan is used up, the asked wait is an hour. A stated wait is never raised to an hour.
-- **Send time**: the time, in whole milliseconds rounded down, at which the request started, before any check of whether its provider rests. For a client read it is when Lasso received the request; for a head check, just before its schedule checks for a rest; for a probe, just before the probe is sent. Every attempt of one request shares it.
+- **Asked wait**: the wait a refusal states, from a `Retry-After` header or `retry_after` / `retry_after_ms` in the body. It is capped at 10 minutes, and zero means none. When none is stated and the wording says the plan is used up, the asked wait is an hour. A stated wait is never raised to an hour. One gap: a signed send refused by a JSON-RPC error in an HTTP 200 reply or over WebSocket has no asked wait, whatever the reply states.
+- **Send time**: the time, in whole milliseconds rounded down, at which the request started, before any check of whether its provider rests. For a client read it is when Lasso received the request; for a head check, just before its schedule checks for a rest; for another of Lasso's own reads, when that read starts; for a probe, just before the probe is sent. Every attempt of one request shares it.
 
 ## State
 
@@ -23,7 +23,7 @@ A refusal is **stale** when its request's send time is at or before `from`. The 
 
 1. **Start.** A refusal that arrives while no rest is running starts one, and `from = now`. A fresh refusal rests at step `k`, then `k` goes up by one. A stale refusal rests at step `max(k - 1, 0)` and leaves `k` alone. This is what keeps one burst of refusals from counting as several: when 20 reads are in flight and the first refusal's 250 ms rest runs out before the others arrive, the late refusals rest 250 ms again and do not double. Doubling means Lasso tried again after a rest and was refused again.
 2. **A refusal during a rest.** It sets `from = now`, and `until` becomes the later of `until` and `now` plus its asked wait. It never shortens the rest and never raises `k`.
-3. **End.** A rest ends when it runs out, and `k` stays, so the next fresh refusal doubles. It also ends when the same instance and transport answers a client read, a head check or a `verify_logs: full` block read whose send time is strictly later than `from`. That sets `k = 0`. A probe's answer ends nothing. Taking the send time before the rest check can only keep a rest that might have ended; it can never end one too soon.
+3. **End.** A rest ends when it runs out, and `k` stays, so the next fresh refusal doubles. It also ends when the same instance and transport answers any request sent through the request pipeline (a client request, a head check, a backfill or another of Lasso's own reads) whose send time is strictly later than `from`. That sets `k = 0`. A probe's answer ends nothing. Taking the send time before the rest check can only keep a rest that might have ended; it can never end one too soon.
 4. **Older replies.** A reply to a request sent at or before `from` never ends a rest, shortens it or resets `k`. A stale refusal still rests the provider by rules 1 and 2, however late it arrives. No refusal or older reply shortens a running rest.
 5. **Restarts.** A rest describes the provider's capacity, not a circuit breaker's lifetime, so it carries no breaker epoch. A breaker that restarts, a breaker not yet started and a socket that reconnects all leave the rest exactly as it was. Removing the instance from the configuration deletes it. A reply to a request sent before the instance was added, or added again, changes nothing, and neither does a reply that arrives after it was removed.
 6. **Transports and probes.** WebSocket, HTTP, head checks and probes share the same classifier, the same decision and the same kind of stored rest. HTTP and WebSocket rest separately, so a provider's other transport keeps serving. Probes and head checks are HTTP and use the HTTP rest. A probe also counts any HTTP 403 as a refusal. That other transport is still subject to its circuit: a WebSocket circuit that went half-open stays half-open until a WebSocket read succeeds, because no head check or probe runs over WebSocket.
@@ -31,9 +31,9 @@ A refusal is **stale** when its request's send time is at or before `from`. The 
 
 ## While a rest runs
 
-The resting provider ranks after every provider that isn't resting, and it still serves when nothing else can. That is how a topped-up plan is found before its hour ends. Scheduled HTTP head checks skip a resting HTTP route, and so does the probe a read's timeout asks for. Scheduled identity probes keep their own schedule and back off for 30 s after a capacity refusal.
+The resting provider ranks after every provider that isn't resting, and it still serves when nothing else can. That is how a topped-up plan is found before its hour ends. Scheduled HTTP head checks skip a resting HTTP route, and so does the probe a read's timeout asks for. Scheduled identity probes keep their own schedule and back off for at least 30 s after a capacity refusal.
 
-Even spreading is a separate rule. For 10 s after a capacity refusal to a client read or head check on a profile's chain, `balanced_fast` spreads reads evenly over the quick providers that aren't resting. "Quick" is measured from the quickest provider that isn't resting on that transport, or from the quickest of all when every one rests. A probe's refusal starts no spreading.
+Even spreading is a separate rule. For 10 s after a capacity refusal to a request sent through the request pipeline on a profile's chain, `balanced_fast` spreads reads evenly over the quick providers that aren't resting. "Quick" is measured from the quickest provider that isn't resting on that transport, or from the quickest of all when every one rests. A probe's refusal starts no spreading.
 
 ## Faults these rules rule out
 

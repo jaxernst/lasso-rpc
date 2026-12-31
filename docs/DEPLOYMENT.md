@@ -565,9 +565,13 @@ curl --fail-with-body 'http://localhost:4000/api/ready?profile=my-app&chain=ethe
 
 The scoped check reads recent local routing state and makes no upstream request
 of its own. It can remain unavailable during startup until head monitoring
-observes a block. On a chain with a single provider it can stay HTTP 503 for up
-to 10 minutes after repeated refusals, or for an hour after an HTTP 402 or a
-reply that says the plan's allowance is used up, when it names no wait. Protect both endpoints at the deployment boundary, and keep a
+observes a block. On a chain with a single provider it can stay HTTP 503
+for up to 10 minutes after the latest of repeated refusals, or for an hour after
+the latest HTTP 402 or reply that says the plan's allowance is used up, when it
+names no wait. Each new refusal can extend it. Don't
+take a node out of rotation on this check alone when its chain has one provider:
+without reads, the node can't notice that the provider is answering again until
+the rest runs out. Protect both endpoints at the deployment boundary, and keep a
 separate upstream-backed application probe for the exact method and workload
 you serve.
 
