@@ -88,7 +88,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
   # Looking for a second attempt may open a connection, and no answer from the first is read
   # until it returns. An open channel is found at once. The Engine sets no hedge timer that would
-  # leave a recovery too little time after this.
+  # leave a recovery too little time to start after this.
   @peek_us 25_000
 
   # Reasons a channel was skipped before dispatch; requests ending on one report admission_unavailable.

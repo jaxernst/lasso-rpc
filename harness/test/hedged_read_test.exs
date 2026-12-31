@@ -655,6 +655,20 @@ defmodule Lasso.Harness.HedgedReadTest do
       assert retryable?(hedged.reply), inspect(hedged)
     end
 
+    # The second takes no hedge, so the read looks at 300 ms and finds nobody. The null at 600 ms
+    # then asks the second.
+    test "a null is an answer after looking for a hedge only when the recovery says null too" do
+      heights = [nil, {10_001, %{"hedge" => false}}]
+
+      for {second, confirmed?} <- [{{:answer, nil}, true}, {@broken, false}] do
+        today = heads(heights, nil, &block(&1, [@late_null, second]))
+        hedged = heads(heights, &block(&1, [@late_null, second]))
+        assert {today.reply, today.calls} == {{:ok, nil}, [1, 1]}
+        assert hedged.calls == [1, 1], inspect(hedged)
+        assert if(confirmed?, do: hedged.reply == {:ok, nil}, else: retryable?(hedged.reply))
+      end
+    end
+
     test "a null is recovered from a third provider after the hedge was refused" do
       block = fresh("eth_getBlockByNumber", "0x2710")
 

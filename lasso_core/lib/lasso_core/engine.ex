@@ -68,7 +68,9 @@ defmodule LassoCore.Engine do
   Missing-block recovery sends as it would alone, so a hedge that is still out is first called
   back with `{:recall, id}`: the runner stops it and reports how it ended. An answer it already
   had finishes the request; anything else is dropped with `:ask_again` before the recovery goes.
-  After a hedge's rate limit, a recovery that fails ends in a retryable error, not the original.
+  Once a request has looked for a hedge, a recovery that gives no answer ends in a retryable
+  error, not the original. A recovery that finds null too confirms the original, unless the hedge
+  was rate limited.
   A `{:cancel, id, reason}` for a kept result, or for an answer another replaced, releases it.
 
   A `settle: {:log_quorum, settings}` policy settles a numeric `eth_getLogs` range of at least
@@ -98,9 +100,9 @@ defmodule LassoCore.Engine do
 
   @recovery_margin_us 25_000
 
-  # What a hedge's timer leaves: 25 ms for the runner to find a provider, during which it handles
-  # no answer, the least time in which a missing-block recovery can still be sent, and 25 ms for a
-  # timer that fires late or a search that runs over.
+  # What a hedge's timer leaves, so that a missing-block recovery can still start: 25 ms for the
+  # runner to find a provider, during which it handles no answer, the least time in which a recovery
+  # is sent, and 25 ms for a late timer or a search that runs over. The recovery may not finish.
   @hedge_room_us 25_000 + @recovery_margin_us + Budget.minimum_attempt_ms() * 1_000 + 25_000
 
   @range_priority 3
@@ -145,7 +147,7 @@ defmodule LassoCore.Engine do
       max_sends: max_sends,
       hedge_after_us: wait,
       kept: [],
-      limited: false,
+      hedge: :none,
       pending: [],
       next_id: 1,
       sends: 0,
@@ -266,7 +268,7 @@ defmodule LassoCore.Engine do
          _now_us
        )
        when original != :none,
-       do: finish(state, original, :winner)
+       do: finish(confirmed(state), original, :winner)
 
   defp record(%{original: original} = state, id, {:missing_block, _, _, _}, _now_us)
        when original != :none,
@@ -410,7 +412,7 @@ defmodule LassoCore.Engine do
     do: advance(%{state | binding: {:next, {:fallback, order}}}, now_us)
 
   defp recover(
-         %{deadline_us: cutoff, sends: sends, max_sends: cap, kept: kept} = state,
+         %{deadline_us: cutoff, sends: sends, max_sends: cap, kept: kept, hedge: hedge} = state,
          id,
          routes,
          now_us
@@ -420,6 +422,8 @@ defmodule LassoCore.Engine do
 
     cond do
       sends >= cap ->
+        # After a spent hedge the last send went to a route known to have the block.
+        state = if hedge == :spent, do: confirmed(state), else: state
         finish(state, {:attempt, id}, {:recovery_declined, :dispatch_budget_denied})
 
       deadline - now_us < Budget.minimum_attempt_ms() * 1_000 ->
@@ -432,6 +436,10 @@ defmodule LassoCore.Engine do
         {state, cancels ++ commands}
     end
   end
+
+  # Two routes gave the null. A rate-limited hedge's route may still have the block.
+  defp confirmed(%{hedge: :limited} = state), do: state
+  defp confirmed(state), do: %{state | hedge: :none}
 
   # A hedge has less time left than the recovery is given, so the recovery never waits for it.
   defp advance(%{pending: [], side: [{id, :hedge}], original: original} = state, _now_us)
@@ -534,7 +542,7 @@ defmodule LassoCore.Engine do
   defp hedge(%{original: :none, pending: [_], sends: sends, max_sends: max} = state)
        when sends + 1 < max do
     %{deadline_us: deadline} = state
-    state = %{state | hedge_after_us: :none, sends: sends + 1}
+    state = %{state | hedge_after_us: :none, hedge: :looked, sends: sends + 1}
     {state, command} = dispatch_side(state, :hedge, :peek, :request, deadline)
     {state, [command]}
   end
@@ -549,13 +557,14 @@ defmodule LassoCore.Engine do
 
   defp hedged(%{pending: pending, sends: sends, original: original} = state, id, result, now_us) do
     state = if released?(result), do: %{state | sends: sends - 1}, else: state
-    state = %{state | limited: match?({:failure, _, :rate_limit, _, _}, result)}
+    limited? = match?({:failure, _, :rate_limit, _, _}, result)
+    state = if limited?, do: %{state | hedge: :limited}, else: state
     ended = if original == :none, do: Hedge.ended(result), else: :ask_again
 
     {state, cancels} =
       case ended do
         :keep -> {%{state | kept: [id]}, []}
-        {:spent, _} = reason -> {unsteered(state), [{:cancel, id, reason}]}
+        {:spent, _} = reason -> {unsteered(%{state | hedge: :spent}), [{:cancel, id, reason}]}
         reason -> {state, [{:cancel, id, reason}]}
       end
 
@@ -691,8 +700,9 @@ defmodule LassoCore.Engine do
        when reason not in [:caller, :revoked],
        do: unanswered(state, reply, reason)
 
-  # The hedge's rate limit may have kept the recovery from a provider that has the block.
-  defp finish(%{limited: true, original: {:attempt, id} = reply} = state, reply, reason) do
+  # Looking for a hedge, or its rate limit, may have cost the recovery the block.
+  defp finish(%{hedge: hedge, original: {:attempt, id} = reply} = state, reply, reason)
+       when hedge != :none do
     {cancel, ending} = ending(state, reply, reason)
 
     {state, commands} =

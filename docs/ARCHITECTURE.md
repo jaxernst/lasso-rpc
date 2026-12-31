@@ -539,14 +539,15 @@ abort.
   The Engine asks for it before a missing-block recovery, which then gets all the time it would have
   alone. An answer that had already arrived finishes the request. Anything else is dropped with
   `:ask_again`, and the recovery is sent.
-  If the hedge was rate limited, before the null or as it was recalled, a recovery that is declined
-  for lack of sends or time, or finds nothing, ends in `:upstream_attempts_exhausted` and the null
-  is released.
+  Once the timer has made the request look for a hedge, a recovery that gives no answer, or is
+  declined for lack of sends or time, ends in `:upstream_attempts_exhausted` and the null is
+  released. A recovery that is null too confirms the null, unless the hedge was rate limited, before
+  the null or as it was recalled.
 - `{:timer, at_us}` asks for a `:timeout` at that time. The Engine emits it only for a request
   that may hedge, and only when 100 ms would be left after it: 25 ms for the runner to find a
   provider, the 50 ms a missing-block recovery needs to be sent, and 25 ms for a late timer or a
-  search that runs over. The runner handles no answer while it looks, so a later timer could cost
-  the recovery its chance.
+  search that runs over. The runner handles no answer while it looks, so a later timer could keep
+  the recovery from starting. The recovery may still run out of time.
 - `{:finish, %{v: 1, reply: reply, sends: sends, ending: ending}}` names the answer (an
   attempt to serve, a held error, a stop or a local error), the number of sends and why the
   request ended.
@@ -643,7 +644,7 @@ of candidates, sends or time, `choose_error` in the Engine picks, in order:
    `:upstream_attempts_exhausted` when candidates ran out after a send, the deadline, or an
    upstream request budget exhaustion with the earliest retry time.
 
-A read whose hedge was rate limited and whose missing-block recovery failed also ends in
+A read that looked for a hedge and whose missing-block recovery didn't confirm the null also ends in
 `:upstream_attempts_exhausted`, without this choice.
 
 The `dispatched_error` policy changes this for transaction sends: `:broadcast` keeps the

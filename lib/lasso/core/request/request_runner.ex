@@ -1155,13 +1155,17 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp alternate_failed(state, _attempt), do: state
 
-  # After a hedge's rate limit. The alternate's failure has been noted, so it is no fallback here.
+  # Once the read has looked for a hedge. The alternate's failure has been noted, so it is no
+  # fallback here.
   defp finish({:local, :upstream_attempts_exhausted} = reply, _, %{recovery: {_, why}} = state)
        when why != :caller_gone do
     :ok = NullRecovery.decision(state.walk.ctx, why)
     walk = Shell.effect({:release_answer, :held, :null_recovery_discarded}, state.walk)
     finish(reply, :winner, %{state | recovery: nil, fallback: nil, walk: walk})
   end
+
+  defp finish({:local, :upstream_attempts_exhausted}, _, %{recovery: {_, _}, walk: walk}),
+    do: restore(:caller_gone, walk)
 
   # A held logs answer is released when an alternate that matched the evidence replaces it.
   # However else the request ends, a live caller gets it unverified, or the dispute error when

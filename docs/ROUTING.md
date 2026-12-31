@@ -544,7 +544,7 @@ A log search or block-receipts read that doesn't name its blocks by number is ne
 
 If no candidate fits when the wait ends, the read carries on without a hedge and does not look again.
 
-A read is not hedged when too little time would be left for it to matter, which is less than 100 ms between the end of the wait and the read's deadline. That time covers finding a provider and still making the [extra attempt](#missing-block-failover) a null can need, with 25 ms to spare. A read with a short timeout, or one that reaches its next provider late, may therefore go without a hedge.
+A read is not hedged when too little time would be left for it to matter, which is less than 100 ms between the end of the wait and the read's deadline. That leaves time to find a provider and still start the [extra attempt](#missing-block-failover) a null can need, with 25 ms to spare. It doesn't promise that the attempt finishes. A read with a short timeout, or one that reaches its next provider late, may therefore go without a hedge.
 
 **It counts as one of the read's sends.** A hedge never raises the limit a read has without it, normally three, and goes out only while one send would be left after it. It passes the same admission, circuit and capacity checks as any attempt, and appears in telemetry and the read's attempts with its own outcome.
 
@@ -555,7 +555,8 @@ A read is not hedged when too little time would be left for it to matter, which 
 - Any other failed hedge was its provider's turn, and the walk moves past it. If its error is the last result the read has, that is what the client gets.
 - A null block is never returned from a hedge while another provider is known to have reached that block. If one of those providers is ready, the read asks only them next. If none is, the hedge's provider keeps its ordinary turn.
 - When the first provider answers null for a block another provider is known to have, the read makes the [extra attempt](#missing-block-failover) such a null gets, with all the time it would have without hedging. A hedge that is still out is cancelled first, unless its answer has already arrived, which the read then returns. So the same provider can be asked twice, and the time the hedge had already spent is lost.
-- If the hedge was refused for its rate, its provider rests and that extra attempt goes to another one. When the attempt finds no block, the read ends in an error the client can retry, not in the first null, because the resting provider might have had the block.
+- Once the read has looked for a hedge, whether or not it found a provider, that first null is returned only if the extra attempt answers null too. If the attempt fails, times out, finds no provider or can't be made for lack of time or sends, the read ends in an error the client can retry, because looking may have cost the attempt the block.
+- If the hedge was refused for its rate, its provider rests and that extra attempt goes to another one. The read then ends in the same error even when the attempt answers null, because the resting provider might have had the block.
 
 **The cancelled attempt** counts as neither a failure nor a success for its provider. Its circuit, latency evidence and rate-limit state do not move, and its connection and capacity are released.
 
@@ -563,6 +564,9 @@ A read is not hedged when too little time would be left for it to matter, which 
 
 - Because a cancelled attempt is neutral, a hanging provider is not pushed down by the reads hedged away from it. While it hangs and stays first, each read waits `hedge_after_ms` and costs one extra request.
 - With hedging on, a read can fail when the first provider hangs, the extra request fails (it times out, finds the block missing or is rate limited), and the last provider looks ready but is broken, though a second try at the hedged one might have worked. The client gets an error, never an empty answer in its place.
+- Some reads that end in a null without hedging end in a retryable error with it: those that looked for a hedge, got a null from the first provider for a block another one is known to have, and got no answer from the extra attempt.
+- Lasso handles no other answer while it looks for a provider. If the first provider fails in that time, the next try starts up to about 25 ms late, and a read close to its deadline can end in an error it would have avoided.
+- If the circuit breaker's process is slow when a hedge asks to be admitted, the first provider's answer waits for it. The read can then be answered late or end in an error. The breaker is asked only when its circuit changes just after the provider was chosen.
 - A hedge that is rate limited rests its provider as any request would. The same read can then end in a retryable error where it would have ended in a null or found the block without hedging. A read that follows can fail when the first provider hangs and every other one is broken, though without hedging the rested provider might not have been asked until it could answer.
 - A read is not hedged over a WebSocket that is not yet connected. Lasso spends no more than about 25 ms opening a connection for a hedge, and after that sends it only over one that is already open. The first provider's answer is not handled during that time, so it can be returned up to about 25 ms late.
 - A read of `latest`, a log search or a block-receipts read is not hedged to a provider with no known head, nor a log search to one with no known span.
