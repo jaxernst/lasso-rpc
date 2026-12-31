@@ -89,8 +89,9 @@ turns it on.
 With `light`, Lasso compares an answer that has no logs at its newest heights with the block headers it
 already holds from `newHeads`. When a header leaves room for a match, it asks one provider of another
 operator for the same logs, and serves that answer only if the header supports what it adds. That costs
-at most one more call to your providers and 500 ms, never an error, and verifies nothing. It needs
-providers with a WebSocket URL. See [The light level](LOG_VERIFICATION.md#the-light-level).
+at most one more call to your providers, never an error, and verifies nothing. Lasso stops waiting for
+the second answer 500 ms after it began to look at the first; the first look itself has no time limit.
+It needs providers with a WebSocket URL. See [The light level](LOG_VERIFICATION.md#the-light-level).
 
 With `full`, Lasso checks client `eth_getLogs` requests whose filter names one block hash,
 or an inclusive numeric range of one or two blocks, against those blocks' headers and receipts.
