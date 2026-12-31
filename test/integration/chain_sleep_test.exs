@@ -807,8 +807,21 @@ defmodule Lasso.ChainSleepIntegrationTest do
     keyed!(dir, ["keyed1"])
     start!(dir, "alpha://#{key(:alpha)}")
     open = "/base/" <> key(:alpha)
+    test_pid = self()
+    handler = {__MODULE__, make_ref()}
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:lasso, :websocket, :connected],
+        fn _, _, metadata, _ -> send(test_pid, {:socket_connected, metadata.chain_id}) end,
+        nil
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
     assert %{"result" => "0x1"} = rpc("/rpc/base", "eth_getBalance", @balance)
     assert_receive {:ws_open, ^open, _}, 2_000
+    assert_receive {:socket_connected, 8453}, 2_000
 
     pid = GenServer.whereis(ChainSleep)
     [supervisor | _] = Process.info(pid, :dictionary) |> elem(1) |> Keyword.fetch!(:"$ancestors")
