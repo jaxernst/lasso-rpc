@@ -5,6 +5,10 @@ defmodule LassoWeb.RPCController.BatchExecutor do
   alias Lasso.RPC.Response.Capacity
 
   @default_max_active 4
+
+  # Answers go out together once the batch ends, so a batch must end before its client or its
+  # connection gives up: viem waits 10 s, and Cowboy closes a connection after 60 s without data.
+  @batch_cap_us 8_000_000
   @retained_item_keys [
     :index,
     :request_id,
@@ -29,9 +33,15 @@ defmodule LassoWeb.RPCController.BatchExecutor do
           }
   end
 
-  @type item :: %{required(:index) => non_neg_integer(), required(:deadline_us) => integer()}
+  @type item :: %{
+          required(:index) => non_neg_integer(),
+          required(:arrived_us) => integer(),
+          required(:timeout_ms) => non_neg_integer()
+        }
   @type executor :: (item(), ExecutionScope.t() -> term())
 
+  # An item's deadline starts when the item does. No deadline passes the batch's cap, except that
+  # an item always has at least its own timeout from the batch's arrival.
   @spec run([item()], executor(), keyword()) :: Result.t()
   def run(items, executor, opts \\ []) when is_list(items) and is_function(executor, 2) do
     max_active = Keyword.get(opts, :max_active, @default_max_active)
@@ -81,7 +91,7 @@ defmodule LassoWeb.RPCController.BatchExecutor do
         state
 
       true ->
-        start_item(state, item, rest)
+        start_item(state, with_deadline(item, now_us), rest)
     end
   end
 
@@ -195,7 +205,7 @@ defmodule LassoWeb.RPCController.BatchExecutor do
     else
       deadline_us =
         Enum.reduce(state.pending, Enum.min(horizons), fn item, acc ->
-          min(item.deadline_us, acc)
+          min(expires_us(item), acc)
         end)
 
       max(div(deadline_us - now_us + 999, 1_000), 0)
@@ -208,7 +218,13 @@ defmodule LassoWeb.RPCController.BatchExecutor do
         do: deadline_us
   end
 
-  defp expired?(item, now_us), do: item.deadline_us <= now_us
+  defp with_deadline(item, now_us) do
+    Map.put(item, :deadline_us, min(now_us + item.timeout_ms * 1_000, expires_us(item)))
+  end
+
+  defp expires_us(item), do: item.arrived_us + max(item.timeout_ms * 1_000, @batch_cap_us)
+
+  defp expired?(item, now_us), do: expires_us(item) <= now_us
 
   defp expire_pending(state) do
     now_us = System.monotonic_time(:microsecond)

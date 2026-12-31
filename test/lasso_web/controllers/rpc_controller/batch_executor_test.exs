@@ -1,13 +1,19 @@
 defmodule LassoWeb.RPCController.BatchExecutorTest do
   use ExUnit.Case, async: false
 
+  alias Lasso.Config.MethodPolicy
   alias Lasso.Core.Request.ExecutionScope
   alias LassoWeb.RPCController.BatchExecutor
 
   test "admits at most four in-horizon owners and restores input order" do
     test_pid = self()
-    deadline_us = System.monotonic_time(:microsecond) + 5_000_000
-    items = Enum.map(0..7, &%{index: &1, request_id: "duplicate", deadline_us: deadline_us})
+    arrived_us = System.monotonic_time(:microsecond)
+
+    items =
+      Enum.map(
+        0..7,
+        &%{index: &1, request_id: "duplicate", arrived_us: arrived_us, timeout_ms: 5_000}
+      )
 
     run =
       Task.async(fn ->
@@ -41,8 +47,8 @@ defmodule LassoWeb.RPCController.BatchExecutorTest do
   end
 
   test "an owner DOWN produces one bounded result and frees its slot" do
-    deadline_us = System.monotonic_time(:microsecond) + 5_000_000
-    items = Enum.map(0..1, &%{index: &1, deadline_us: deadline_us})
+    arrived_us = System.monotonic_time(:microsecond)
+    items = Enum.map(0..1, &%{index: &1, arrived_us: arrived_us, timeout_ms: 5_000})
 
     result =
       BatchExecutor.run(items, fn
@@ -64,8 +70,8 @@ defmodule LassoWeb.RPCController.BatchExecutorTest do
 
   test "expired queued work is not started" do
     test_pid = self()
-    expired_us = System.monotonic_time(:microsecond) - 1
-    items = Enum.map(0..7, &%{index: &1, deadline_us: expired_us})
+    arrived_us = System.monotonic_time(:microsecond) - 8_000_000
+    items = Enum.map(0..7, &%{index: &1, arrived_us: arrived_us, timeout_ms: 2_000})
 
     result =
       BatchExecutor.run(items, fn item, _scope ->
@@ -82,13 +88,32 @@ defmodule LassoWeb.RPCController.BatchExecutorTest do
     assert started == []
   end
 
+  test "an item's deadline starts with the item, up to the batch's cap or its own timeout" do
+    now_us = System.monotonic_time(:microsecond)
+    trace_ms = MethodPolicy.timeout_for("debug_traceBlock")
+    assert trace_ms > 10_000
+
+    items = [
+      %{index: 0, arrived_us: now_us - 3_000_000, timeout_ms: 2_000},
+      %{index: 1, arrived_us: now_us - 7_000_000, timeout_ms: 2_000},
+      %{index: 2, arrived_us: now_us - 9_000_000, timeout_ms: trace_ms}
+    ]
+
+    result =
+      BatchExecutor.run(items, fn _item, scope -> ExecutionScope.deadline_us(scope) - now_us end)
+
+    assert [{_, from_start}, {_, 1_000_000}, {_, trace_left}] = result.items
+    assert trace_left == trace_ms * 1_000 - 9_000_000
+    assert from_start in 2_000_000..2_500_000
+  end
+
   test "the admission high-water mark excludes owners past their horizons" do
     test_pid = self()
     now_us = System.monotonic_time(:microsecond)
 
     items = [
-      %{index: 0, deadline_us: now_us + 250_000},
-      %{index: 1, deadline_us: now_us + 2_000_000}
+      %{index: 0, arrived_us: now_us, timeout_ms: 250},
+      %{index: 1, arrived_us: now_us, timeout_ms: 2_000}
     ]
 
     run =
@@ -127,11 +152,11 @@ defmodule LassoWeb.RPCController.BatchExecutorTest do
   end
 
   test "the batch takes an owner result that arrives after the item deadline" do
-    deadline_us = System.monotonic_time(:microsecond) + 100_000
+    item = %{index: 0, arrived_us: System.monotonic_time(:microsecond), timeout_ms: 100}
 
     result =
-      BatchExecutor.run([%{index: 0, deadline_us: deadline_us}], fn _item, _scope ->
-        wait_until(deadline_us + 200_000)
+      BatchExecutor.run([item], fn _item, scope ->
+        wait_until(ExecutionScope.deadline_us(scope) + 200_000)
         :committed_result
       end)
 
@@ -142,8 +167,8 @@ defmodule LassoWeb.RPCController.BatchExecutorTest do
   end
 
   test "supervisor failure produces bounded results without running item code" do
-    deadline_us = System.monotonic_time(:microsecond) + 5_000_000
-    items = Enum.map(0..2, &%{index: &1, deadline_us: deadline_us})
+    arrived_us = System.monotonic_time(:microsecond)
+    items = Enum.map(0..2, &%{index: &1, arrived_us: arrived_us, timeout_ms: 5_000})
 
     result =
       BatchExecutor.run(items, fn _item, _scope -> flunk("item code must not run") end,
@@ -161,8 +186,8 @@ defmodule LassoWeb.RPCController.BatchExecutorTest do
 
   test "batch-parent death is visible to an active item owner" do
     test_pid = self()
-    deadline_us = System.monotonic_time(:microsecond) + 5_000_000
-    items = Enum.map(0..4, &%{index: &1, deadline_us: deadline_us})
+    arrived_us = System.monotonic_time(:microsecond)
+    items = Enum.map(0..4, &%{index: &1, arrived_us: arrived_us, timeout_ms: 5_000})
 
     parent =
       spawn(fn ->
@@ -201,11 +226,12 @@ defmodule LassoWeb.RPCController.BatchExecutorTest do
 
   test "stale results and monitor messages cannot complete an active item" do
     test_pid = self()
-    deadline_us = System.monotonic_time(:microsecond) + 5_000_000
+    arrived_us = System.monotonic_time(:microsecond)
 
     run =
       Task.async(fn ->
-        BatchExecutor.run([%{index: 0, deadline_us: deadline_us}], fn _item, _scope ->
+        BatchExecutor.run([%{index: 0, arrived_us: arrived_us, timeout_ms: 5_000}], fn _item,
+                                                                                       _scope ->
           send(test_pid, {:stale_test_owner, self()})
 
           receive do
@@ -227,13 +253,14 @@ defmodule LassoWeb.RPCController.BatchExecutorTest do
 
   test "completed results retain only bounded response identity" do
     marker = :binary.copy(<<7>>, 1_000_000)
-    deadline_us = System.monotonic_time(:microsecond) + 5_000_000
+    arrived_us = System.monotonic_time(:microsecond)
 
     item = %{
       index: 0,
       request_id: "client",
       respond?: true,
-      deadline_us: deadline_us,
+      arrived_us: arrived_us,
+      timeout_ms: 5_000,
       params: [marker],
       opts: %{request_context: marker}
     }
