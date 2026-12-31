@@ -490,11 +490,13 @@ defmodule LassoWeb.RPCSocket do
               do: rpc["method"]
 
         case Admission.invoke(adapter, {:message, methods, length(requests), state.actor_scope}) do
-          {:ok, %{profile: profile, strategy: strategy}, scope} ->
+          {:ok, %{profile: profile, strategy: granted}, scope} ->
+            strategy = strategy_for(state, profile, granted)
             route = {profile, strategy, RequestOutcome.actor_scope(scope), nil}
 
             if subscription_message?(message) and
-                 {profile, strategy} != {state.profile, connection_strategy(state)} do
+                 {profile, strategy} !=
+                   {state.profile, strategy_for(state, state.profile, state.strategy)} do
               ByteBudget.release(reservation)
               error = JError.new(-32_002, "Subscription route requires reconnecting")
               refusal(message, state, started, error, route)
@@ -530,14 +532,14 @@ defmodule LassoWeb.RPCSocket do
     end
   end
 
-  defp connection_route(state),
-    do: {state.profile, connection_strategy(state), state.actor_scope, nil}
-
-  # Read per message, so a config reload reaches open connections.
-  defp connection_strategy(state) do
-    state.strategy ||
-      StrategyRegistry.default_strategy(state.profile, state.chain_id, state.provider_id)
+  defp connection_route(state) do
+    strategy = strategy_for(state, state.profile, state.strategy)
+    {state.profile, strategy, state.actor_scope, nil}
   end
+
+  # Resolved per message, so a config reload reaches open connections.
+  defp strategy_for(state, profile, named),
+    do: named || StrategyRegistry.default_strategy(profile, state.chain_id, state.provider_id)
 
   defp subscription_message?(%{"method" => method}),
     do: method in ["eth_subscribe", "eth_unsubscribe"]
@@ -1179,8 +1181,8 @@ defmodule LassoWeb.RPCSocket do
       |> String.split("/", trim: true)
 
     case path_segments do
-      ["ws", "rpc", "profile", _profile, "priority", _chain] ->
-        {:priority, nil}
+      ["ws", "rpc", "profile", _profile, segment, _chain] ->
+        {Map.get(ChainConfig.strategies(), segment), nil}
 
       # Pattern: ["ws", "rpc", "provider", provider_id, _chain_id]
       ["ws", "rpc", "provider", provider_id | _] ->

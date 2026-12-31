@@ -3,12 +3,17 @@ defmodule Lasso.Harness.DefaultStrategyTest do
 
   alias Lasso.RPC.Strategies.Registry
   alias Lasso.RPC.Transport.WebSocket.Client
-  alias Lasso.Test.Harness.{Fleet, Rpc, Tenant}
+  alias Lasso.Test.Harness.{Fleet, Rpc, Tenant, Unique}
 
   @moduletag :harness
   @moduletag feature: ["core-routing-19"]
   @method "eth_getBalance"
   @surfaces [:http, :http_batch, :ws, :ws_batch, :subscription]
+
+  defmodule Adapter do
+    @behaviour LassoWeb.RPC.Admission
+    def admit(event), do: Application.fetch_env!(:lasso, :admission_fixture).(event)
+  end
 
   setup do
     owner = self()
@@ -45,6 +50,79 @@ defmodule Lasso.Harness.DefaultStrategyTest do
       assert strategies(tenant, "fastest/") == everywhere(:fastest)
       assert strategies(tenant, "provider/backup/") == everywhere(Registry.default_strategy())
       assert served_by(tenant, "provider/backup/") == "backup"
+    end)
+  end
+
+  test "a profile's WebSocket URL reads every strategy it can name" do
+    world(fn tenant, _fleets ->
+      for {slug, strategy} <- [
+            {"fastest", :fastest},
+            {"load-balanced", :load_balanced},
+            {"round-robin", :load_balanced},
+            {"balanced-fast", :balanced_fast},
+            {"latency-weighted", :balanced_fast},
+            {"priority", :priority}
+          ] do
+        wire = wire!(tenant, slug <> "/")
+
+        try do
+          assert {slug, ws(wire)} == {slug, strategy}
+        after
+          Rpc.close!(wire)
+        end
+      end
+    end)
+  end
+
+  test "a reload changes which upstreams an open WebSocket's reads and batch items reach" do
+    world(fn tenant, fleets ->
+      configure!(tenant, fleets, "load-balanced")
+      wire = wire!(tenant, "")
+
+      try do
+        assert reached(wire, fleets) == %{reads: ["backup", "own"], batch: ["backup", "own"]}
+
+        configure!(tenant, fleets, "priority")
+        assert reached(wire, fleets) == %{reads: ["own"], batch: ["own"]}
+      after
+        Rpc.close!(wire)
+      end
+    end)
+  end
+
+  test "a host grant that names no strategy uses the one its profile and chain set" do
+    on_exit(fn ->
+      for key <- [:admission, :admission_fixture], do: Application.delete_env(:lasso, key)
+    end)
+
+    world(fn tenant, fleets ->
+      configure!(tenant, fleets, "priority")
+      other = Tenant.open!(fleets, options(fleets, "fastest"))
+
+      grant = fn profile ->
+        Application.put_env(:lasso, :admission_fixture, fn
+          {:delivery, _subscription, _scope} -> :ok
+          _connect_or_message -> {:ok, %{profile: profile, strategy: nil}, :host}
+        end)
+      end
+
+      grant.(tenant.profile)
+      Application.put_env(:lasso, :admission, Adapter)
+      wire = wire!(tenant, "")
+
+      try do
+        assert ws(wire) == :priority
+        assert ws_batch(wire) == :priority
+        assert subscription(wire) == :priority
+        assert reached(wire, fleets) == %{reads: ["own"], batch: ["own"]}
+
+        grant.(other.profile)
+        assert ws(wire) == :fastest
+      after
+        Rpc.close!(wire)
+        Application.delete_env(:lasso, :admission)
+        Tenant.close!(other)
+      end
     end)
   end
 
@@ -93,7 +171,8 @@ defmodule Lasso.Harness.DefaultStrategyTest do
 
   defp options(fleets, strategy \\ nil) do
     [
-      providers: Map.new(fleets, &{&1.name, %{"ws_url" => &1.ws_url}}),
+      providers:
+        Map.new(fleets, &{&1.name, %{"ws_url" => &1.ws_url, "subscribe_new_heads" => true}}),
       chain: if(strategy, do: %{"strategy" => strategy}, else: %{})
     ]
   end
@@ -162,6 +241,45 @@ defmodule Lasso.Harness.DefaultStrategyTest do
     Rpc.send!(wire, "eth_subscribe", ["newHeads"])
     assert %{"result" => "0x" <> _} = frame(wire)
     reported("eth_subscribe", 1)
+  end
+
+  # The upstreams that received 20 single reads, and those that received a batch of 20. Each read
+  # asks for its own address, so its arrival is told from every other's.
+  defp reached(wire, fleets) do
+    reads = for _ <- 1..20, do: address()
+
+    for address <- reads do
+      Rpc.send!(wire, @method, [address, "latest"])
+      assert %{"result" => _} = frame(wire)
+    end
+
+    batch = for _ <- 1..20, do: address()
+
+    items =
+      for {address, id} <- Enum.with_index(batch),
+          do: %{jsonrpc: "2.0", id: id, method: @method, params: [address, "latest"]}
+
+    Client.cast(wire.pid, {:send, items})
+    replies = frame(wire)
+    assert length(replies) == 20 and Enum.all?(replies, &Map.has_key?(&1, "result"))
+    flush()
+    %{reads: receivers(fleets, reads), batch: receivers(fleets, batch)}
+  end
+
+  defp receivers(fleets, addresses) do
+    received =
+      for fleet <- fleets,
+          %{request: %{"method" => @method, "params" => [address, _]}} <- Fleet.drain(fleet),
+          address in addresses,
+          do: {address, fleet.name}
+
+    assert Enum.sort(Enum.map(received, &elem(&1, 0))) == Enum.sort(addresses)
+    received |> Enum.map(&elem(&1, 1)) |> Enum.uniq() |> Enum.sort()
+  end
+
+  defp address do
+    hex = Unique.integer() |> Integer.to_string(16) |> String.downcase()
+    "0x" <> String.pad_leading(hex, 40, "0")
   end
 
   defp served_by(tenant, path) do

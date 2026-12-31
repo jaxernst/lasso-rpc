@@ -551,6 +551,8 @@ chains:
 
 A chain can set `strategy` too. A strategy in the URL wins, then the chain's, then the profile's, then the [node-wide default](#default-strategy). A URL pinned to a provider ignores the setting.
 
+In a legacy `config/chains.yml`, which holds only `chains`, set `strategy` under each chain.
+
 The values are the URL slugs: `priority`, `fastest`, `load-balanced` (or `round-robin`) and `balanced-fast` (or `latency-weighted`). Any other value fails validation. A reload applies to requests that arrive after it, including those on open WebSocket connections.
 
 Subscriptions always choose their upstream by `priority`, whatever the strategy. For an `eth_subscribe`, `strategy` changes only what metadata and metrics report.

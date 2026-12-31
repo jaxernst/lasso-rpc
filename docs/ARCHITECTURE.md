@@ -1746,7 +1746,8 @@ it to the terminal Outcome without exposing it in client metadata or telemetry.
 
 Set `:lasso, :admission` to a module implementing `LassoWeb.RPC.Admission` to
 authorize WebSocket upgrades, validated inbound messages, and subscription
-delivery. Upgrades and messages both grant `{:ok, route, actor_scope}`. A
+delivery. Upgrades and messages both grant `{:ok, route, actor_scope}`. A route
+with `strategy: nil` uses the one its profile and chain set, else the node's default. A
 message grant applies to the whole batch and leaves the connection scope and
 route intact. Subscribe and unsubscribe require the connection route.
 Core selects the admission module at upgrade. Configuration changes apply
