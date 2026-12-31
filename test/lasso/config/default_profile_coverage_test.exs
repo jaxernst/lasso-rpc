@@ -2,8 +2,9 @@ defmodule Lasso.Config.DefaultProfileCoverageTest do
   @moduledoc """
   On every chain of a shipped profile, at least one provider declares that it serves each kind of
   read: at the newest block, 128 and 750 blocks back and genesis, and for `eth_getLogs` at every
-  range a provider on the chain declares. Lasso refuses any other read before it sends anything.
-  These tests check declarations and send no request.
+  range a provider on the chain declares. The grid flags each of these sampled reads that every
+  provider's declarations rule out; it says nothing about reads between the samples. These tests
+  check declarations and send no request.
   """
   use ExUnit.Case, async: true
 
