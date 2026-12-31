@@ -192,12 +192,13 @@ A client that won't wait as long as Lasso does can say so with the `timeout_ms` 
 POST /rpc/ethereum?timeout_ms=800
 ```
 
-- **It only shortens.** Each method has its own timeout, and the smaller of the two applies. It covers the whole request, failover included, and when it runs out the client gets a `-32007` timeout error.
+- **It only shortens.** Each method has its own timeout, and the smaller of the two applies. It covers the whole request, failover included, and when it runs out the client gets a `-32007` timeout error. If a provider has already refused an `eth_getLogs` range by then, the client gets that `-32005` [range error](#error-codes) instead, because its advice is more useful.
 - **In a batch**, it applies to each item, counted from when the batch arrives, not from when the item starts. An item that waited 700 ms under an 800 ms timeout has 100 ms left. One still waiting when the time runs out is not sent and gets the same timeout error. The items already answered keep their answers.
-- **On a WebSocket**, put `timeout_ms` in the connection URL. It covers every request on that connection, including `eth_subscribe` and `eth_unsubscribe`, but not how long a subscription lasts. The header isn't read there.
+- **On a WebSocket**, put `timeout_ms` in the connection URL. It covers the requests on that connection, in batches too. The header isn't read there. `eth_subscribe` and `eth_unsubscribe` keep their normal timeouts, because clients asking for the same subscription share one upstream request, and one client's short timeout would end it for the others.
+- **It shortens each provider's share too.** When another provider can take over, the first one gets only part of the request's time. Under a shorter timeout that part is shorter as well, so Lasso can leave a provider that would have answered in time, and the request can then fail later than that answer would have come. Leave room for a second attempt.
 - **If both are sent**, the query parameter is used. A value that isn't a positive whole number is ignored.
 - **Browsers** should use the query parameter on cross-origin requests, because the header isn't in the default [CORS](#cors) list.
-- **It doesn't lower a provider's ranking.** When the client's timeout is the shorter one, a provider that runs out of time isn't counted as failing or slow, and nothing is learned about it from that timeout. Its other errors still count. The same goes for a [batch](#batch-requests) item that waited so long that the batch's 8-second limit left it less than 90% of its method's timeout.
+- **It doesn't lower a provider's ranking.** When the client's timeout is the shorter one, a provider that runs out of time isn't counted as failing or slow, nothing is learned about it from that timeout, and its circuit doesn't change. Its other errors still count. The same goes for a [batch](#batch-requests) item that waited so long that the batch's 8-second limit left it less than 90% of its method's timeout.
 
 ---
 
@@ -329,7 +330,7 @@ curl -X POST http://localhost:4000/rpc/ethereum \
 
 Response preserves request order as a JSON array.
 
-Each item is validated and routed independently with its own execution deadline, which starts when the item starts running. At most four items run inside their deadlines at once. An item past its deadline frees its slot and still returns an answer that arrived in time. No deadline is later than 8 seconds after the batch arrived, or than its method's own timeout from then if that is longer, and none passes a [client timeout](#client-timeout). An item still waiting at that point is not sent and gets a retryable `-32005` error with `data.reason` `deadline_expired`; the finished answers are returned with it. A batch does not imply one provider or an atomic state snapshot. Valid notifications produce no response item; an all-notification batch returns HTTP 204.
+Each item is validated and routed independently with its own execution deadline, which starts when the item starts running. At most four items run inside their deadlines at once. An item past its deadline frees its slot and still returns an answer that arrived in time. No deadline is later than 8 seconds after the batch arrived, or than its method's own timeout from then if that is longer, and none passes a [client timeout](#client-timeout). An item still waiting at the batch's limit is not sent and gets a retryable `-32005` error with `data.reason` `deadline_expired`; one still waiting when a shorter client timeout runs out gets `-32007`. The finished answers are returned with it. A batch does not imply one provider or an atomic state snapshot. Valid notifications produce no response item; an all-notification batch returns HTTP 204.
 
 ### WebSocket batches
 

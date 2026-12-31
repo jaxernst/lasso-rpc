@@ -131,7 +131,7 @@ defmodule LassoWeb.RPCController.BatchExecutorTest do
     assert capped == {1_000_000, false}
   end
 
-  test "a deadline is short when the client set it or the cap left under 90% of the timeout" do
+  test "a deadline is short when the client asked for less or under 90% of the timeout is left" do
     now_us = 100_000_000
 
     # {timeout_ms, time since the batch arrived, client_timeout_ms, short?, client's?}
@@ -147,8 +147,12 @@ defmodule LassoWeb.RPCController.BatchExecutorTest do
           {2_000, 6_200_001, nil, true, false},
           {10_000, 1_000_000, nil, false, false},
           {10_000, 1_000_001, nil, true, false},
-          # The client's own deadline is short however much it leaves.
-          {2_000, 0, 1_999, true, true}
+          # A client's timeout below the method's is short however much it leaves.
+          {2_000, 0, 1_999, true, true},
+          # One no shorter than the method's follows the same 90% as the cap.
+          {2_000, 5, 2_000, false, true},
+          {2_000, 200_000, 2_000, false, true},
+          {2_000, 200_001, 2_000, true, true}
         ] do
       item = %{
         index: 0,

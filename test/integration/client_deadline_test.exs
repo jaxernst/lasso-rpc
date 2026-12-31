@@ -187,6 +187,26 @@ defmodule Lasso.ClientDeadlineTest do
     assert outcome == :success
   end
 
+  test "a batch item that had the method's whole timeout counts when the client asked for the same",
+       %{chain: chain} do
+    watch_knowledge()
+    provider = add_upstream(chain, 4_000)
+    query = "?timeout_ms=2000"
+
+    assert [%{"error" => %{"code" => -32_007}}] = post(chain, [balance(1)], query)
+
+    wire = wire(chain, query)
+    Client.cast(wire.pid, {:send, [balance(1)]})
+    assert [%{"error" => %{"code" => -32_007}}] = reply(wire)
+
+    for _ <- 1..2 do
+      assert_receive {:evidence, "eth_getBalance", outcome}, 2_000
+      assert outcome != :success
+    end
+
+    assert failures(chain, provider) == 2
+  end
+
   test "a timeout the batch's cap cut short isn't held against the upstream, and a full one is",
        %{chain: chain} do
     :ok =
@@ -247,7 +267,7 @@ defmodule Lasso.ClientDeadlineTest do
     assert row(chain, provider).total_failures == before.total_failures + 2
   end
 
-  test "a WebSocket URL's timeout covers every request on the connection", %{chain: chain} do
+  test "a WebSocket URL's timeout covers each read on the connection", %{chain: chain} do
     add_upstream(chain, 1_200)
 
     plain = wire(chain, "")

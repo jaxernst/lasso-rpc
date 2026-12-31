@@ -695,7 +695,6 @@ defmodule LassoWeb.RPCSocket do
         method: method,
         respond?: respond?,
         subscription_add?: method == "eth_subscribe",
-        client_deadline?: ItemOwner.client_deadline?(work),
         lasso_meta_mode: lasso_meta_mode
       }
 
@@ -771,13 +770,20 @@ defmodule LassoWeb.RPCSocket do
       profile_admission: profile_admission,
       strategy: strategy,
       provider_id: state.provider_id,
-      client_timeout_ms: state.client_timeout_ms,
+      client_timeout_ms: client_timeout_ms(state, method),
       jsonrpc_id: id,
       jsonrpc_id_present?: respond?,
       subscription_known?: subscription_known?(state, method, params),
       started_at_us: started_at_us
     }
   end
+
+  # Clients that ask for the same subscription share one upstream attempt, which ends at the
+  # shortest deadline among them, so one client's timeout must not set it.
+  defp client_timeout_ms(_state, method) when method in ["eth_subscribe", "eth_unsubscribe"],
+    do: nil
+
+  defp client_timeout_ms(state, _method), do: state.client_timeout_ms
 
   defp start_forwarded_item(state, work, item, reservation) do
     item_ref = make_ref()
@@ -950,9 +956,6 @@ defmodule LassoWeb.RPCSocket do
 
     as_reply(item_error(item, state, :local_error, error, 0))
   end
-
-  defp owner_down_response(%{client_deadline?: true} = item, state, :deadline_expired),
-    do: item_error(item, state, :deadline, Helpers.client_timeout_error(), nil)
 
   defp owner_down_response(item, state, reason) do
     ending = if reason == :deadline_expired, do: :deadline, else: :local_error

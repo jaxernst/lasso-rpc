@@ -99,22 +99,14 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
   end
 
   defp execute_item(work, socket) do
-    {timeout_ms, client_deadline?} = request_timeout(work)
+    {timeout_ms, client_deadline?} =
+      work.method
+      |> MethodPolicy.timeout_for(work.profile, work.chain_id)
+      |> Helpers.request_timeout(work.client_timeout_ms)
+
     scope = ExecutionScope.monitored(self(), socket, work.started_at_us + timeout_ms * 1_000)
     flags = %{client_deadline?: client_deadline?, short_deadline?: client_deadline?}
     execute_item(struct!(work, flags), socket, scope)
-  end
-
-  @doc "Whether the client's timeout is what sets the request's deadline."
-  def client_deadline?(work) do
-    {_ms, client_deadline?} = request_timeout(work)
-    client_deadline?
-  end
-
-  defp request_timeout(work) do
-    work.method
-    |> MethodPolicy.timeout_for(work.profile, work.chain_id)
-    |> Helpers.request_timeout(work.client_timeout_ms)
   end
 
   defp execute_batch_item(item, socket, scope, settlement),
@@ -238,7 +230,7 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
   defp execute(%Work{method: "eth_subscribe"} = work, scope, socket_pid, context, _opts) do
     deadline_us = ExecutionScope.deadline_us(scope)
 
-    with_subscription_scope(work, scope, context, fn guard ->
+    with_subscription_scope(scope, context, fn guard ->
       with {:ok, key} <- SubscriptionParams.subscribe_key(work.params),
            request_id <-
              SubscriptionRouter.subscribe_request(work.profile, work.chain_id, key,
@@ -275,7 +267,7 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
        when is_binary(subscription_id) do
     deadline_us = ExecutionScope.deadline_us(scope)
 
-    with_subscription_scope(work, scope, context, fn guard ->
+    with_subscription_scope(scope, context, fn guard ->
       request_id =
         SubscriptionRouter.unsubscribe_checked_request(
           work.profile,
@@ -299,21 +291,21 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
   end
 
   defp execute(
-         %Work{method: "eth_unsubscribe", params: [subscription_id]} = work,
+         %Work{method: "eth_unsubscribe", params: [subscription_id]},
          scope,
          _socket_pid,
          context,
          _opts
        )
        when is_binary(subscription_id) do
-    with_subscription_scope(work, scope, context, fn _guard ->
+    with_subscription_scope(scope, context, fn _guard ->
       {:ok, {:subscription_missing, false}, RequestContext.record_success(context, false)}
     end)
   end
 
-  defp execute(%Work{method: method} = work, scope, _socket_pid, context, _opts)
+  defp execute(%Work{method: method}, scope, _socket_pid, context, _opts)
        when method in ["eth_subscribe", "eth_unsubscribe"] do
-    with_subscription_scope(work, scope, context, fn _guard ->
+    with_subscription_scope(scope, context, fn _guard ->
       error = JError.new(-32_602, "Invalid subscription parameters", category: :invalid_params)
       {:error, error, RequestContext.record_error(context, error)}
     end)
@@ -341,7 +333,7 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
   defp bounded_reason(reason) when reason in [:not_found, :timeout, :unavailable], do: reason
   defp bounded_reason(_reason), do: :subscription_failed
 
-  defp with_subscription_scope(work, scope, context, operation) do
+  defp with_subscription_scope(scope, context, operation) do
     guard = ExecutionScope.open(scope)
 
     try do
@@ -349,19 +341,12 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
            System.monotonic_time(:microsecond) < ExecutionScope.deadline_us(scope) do
         operation.(guard)
       else
-        error = unauthorized_error(work)
+        error = subscription_error("Subscription request is no longer authorized", :unavailable)
         {:error, error, RequestContext.record_error(context, error)}
       end
     after
       ExecutionScope.close(guard)
     end
-  end
-
-  # A caller that is gone reads no reply, so what a client's deadline leaves here is a timeout.
-  defp unauthorized_error(work) do
-    if client_deadline?(work),
-      do: Helpers.client_timeout_error(),
-      else: subscription_error("Subscription request is no longer authorized", :unavailable)
   end
 
   defp await_subscription_response(request_id, guard, deadline_us) do

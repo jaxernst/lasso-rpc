@@ -971,8 +971,12 @@ defmodule Lasso.RPC.LogEvidence do
   # capacity or byte budget, or a read that never left the node, does not.
   defp error_reason(%{category: :local_capacity_rejection}, _ctx), do: :evidence_busy
 
-  defp error_reason(_error, %{terminal_attempt_fact: fact}) when not is_nil(fact) do
-    if Evidence.dispatched?(fact), do: :evidence_error, else: :evidence_busy
+  defp error_reason(_error, %{terminal_attempt_fact: fact} = ctx) when not is_nil(fact) do
+    cond do
+      not Evidence.dispatched?(fact) -> :evidence_busy
+      RequestPipeline.cut_short?(fact, ctx) -> :evidence_late
+      true -> :evidence_error
+    end
   end
 
   defp error_reason(_error, _ctx), do: :evidence_busy
@@ -1371,7 +1375,7 @@ defmodule Lasso.RPC.LogEvidence do
         read -> await_header(read, until_us)
       end
 
-    cut_short? = plan.short_deadline? and until_us - now_us() < 1_000
+    cut_short? = plan.short_deadline? and result == {:error, :evidence_late}
     if not cut_short?, do: note_header({plan.scope, :failed, route.instance_id}, result)
     result
   end

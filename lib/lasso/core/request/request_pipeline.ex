@@ -820,7 +820,7 @@ defmodule Lasso.RPC.RequestPipeline do
       ) do
     outcome = run_owned_attempt(channel, ctx, walk, timeout_ms)
     {:attempted, observed} = observe_attempt(outcome, channel, ctx)
-    observed = breaker_neutral(observed, ctx)
+    observed = breaker_neutral(observed, outcome.fact, ctx)
     attempt = new_attempt(outcome, channel, knowledge_dispatch)
 
     probe =
@@ -833,7 +833,9 @@ defmodule Lasso.RPC.RequestPipeline do
     qualification = Request.qualification(elem(decision, 0))
 
     projection =
-      breaker_neutral(ExecutionProjector.qualify(outcome.projection, qualification), ctx)
+      outcome.projection
+      |> ExecutionProjector.qualify(qualification)
+      |> breaker_neutral(outcome.fact, ctx)
 
     origin = ctx.opts.request_origin
     _ = CircuitBreaker.report_canonical(walk.receipt, outcome.fact, projection, origin)
@@ -886,25 +888,26 @@ defmodule Lasso.RPC.RequestPipeline do
   defp routing_qualification(:accepted, %{opts: %{short_deadline?: true}}), do: :short_deadline
   defp routing_qualification(qualification, _ctx), do: qualification
 
-  # A timeout under a shortened deadline says nothing about the upstream.
-  defp cut_short?(%AttemptTerminal.Deadline{}, %{opts: %{short_deadline?: true}}), do: true
+  @doc "Whether an attempt timed out under a shortened deadline, which says nothing about the upstream."
+  def cut_short?(%AttemptTerminal.Deadline{}, %{opts: %{short_deadline?: true}}), do: true
 
-  defp cut_short?(
-         %AttemptTerminal.TransportFailure{reason: :timeout},
-         %{opts: %{short_deadline?: true}}
-       ),
-       do: true
+  def cut_short?(
+        %AttemptTerminal.TransportFailure{reason: :timeout},
+        %{opts: %{short_deadline?: true}}
+      ),
+      do: true
 
-  defp cut_short?(_fact, _ctx), do: false
+  def cut_short?(_fact, _ctx), do: false
 
   # A log evidence read checks another request's answer. Its outcome says nothing the breaker
-  # should act on, so it neither opens nor closes the route's breaker and asks for no probe.
-  defp breaker_neutral(%{breaker_effect: _} = effect, %{
-         opts: %{observation_activity: :log_evidence}
-       }),
-       do: %{effect | breaker_effect: :none}
-
-  defp breaker_neutral(effect, _ctx), do: effect
+  # should act on, so it neither opens nor closes the route's breaker and asks for no probe. Nor
+  # does a timeout that a shortened deadline caused: a half-open trial it held is freed for the
+  # next request, with the circuit's reason and rank as they were.
+  defp breaker_neutral(%{breaker_effect: _} = effect, fact, ctx) do
+    if ctx.opts.observation_activity == :log_evidence or cut_short?(fact, ctx),
+      do: %{effect | breaker_effect: :none},
+      else: effect
+  end
 
   @doc "Admits the walk's channel: its parameters, then its breaker."
   def admit(%{ctx: ctx, channel: channel} = walk, bypass?) do

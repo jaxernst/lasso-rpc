@@ -3,6 +3,7 @@ defmodule LassoWeb.RPCController.BatchExecutor do
 
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.RPC.Response.Capacity
+  alias LassoWeb.RPC.Helpers
 
   @default_max_active 4
 
@@ -220,20 +221,22 @@ defmodule LassoWeb.RPCController.BatchExecutor do
         do: deadline_us
   end
 
-  # A capped item with at least 90% of its method's timeout still tests the upstream, so its
-  # timeout counts as evidence. The tolerance is a share because a fixed one that is small beside
-  # a 10 s timeout is all of a 100 ms one.
+  # A client's timeout below the method's always shortens the item. Otherwise an item left at least
+  # 90% of its method's timeout still tests the upstream, so its timeout counts as evidence. The
+  # tolerance is a share because a fixed one that is small beside a 10 s timeout is all of a
+  # 100 ms one.
   @doc false
   @spec with_deadline(item(), integer()) :: map()
   def with_deadline(item, now_us) do
     lasso_us = min(now_us + item.timeout_ms * 1_000, batch_cutoff_us(item))
     client_us = client_cutoff_us(item)
-    client_deadline? = client_us < lasso_us
+    deadline_us = min(lasso_us, client_us)
+    {_ms, shortened?} = Helpers.request_timeout(item.timeout_ms, item[:client_timeout_ms])
 
     Map.merge(item, %{
-      deadline_us: min(lasso_us, client_us),
-      client_deadline?: client_deadline?,
-      short_deadline?: client_deadline? or (lasso_us - now_us) * 10 < item.timeout_ms * 9_000
+      deadline_us: deadline_us,
+      client_deadline?: client_us < lasso_us,
+      short_deadline?: shortened? or (deadline_us - now_us) * 10 < item.timeout_ms * 9_000
     })
   end
 
