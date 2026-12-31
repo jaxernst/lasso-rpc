@@ -51,21 +51,35 @@ defmodule Lasso.Config.FileSchemaTest do
     assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
     assert spec.chains["local"].timeouts == %{"eth_getLogs" => 60_000}
 
-    for value <- ["0", "300001", "\"60000\"", "1.5", "null"] do
+    write_profile(
+      ctx,
+      body("url: https://rpc.example.com", "timeouts: {\"*\": 300000, default: 1}")
+    )
+
+    assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
+    assert spec.chains["local"].timeouts == %{"*" => 300_000, "default" => 1}
+
+    for key <- ["eth_getLogs", "*"], value <- ["0", "300001", "\"60000\"", "1.5", "null"] do
       write_profile(
         ctx,
-        body("url: https://rpc.example.com", "timeouts: {eth_getLogs: #{value}}")
+        body("url: https://rpc.example.com", "timeouts: {\"#{key}\": #{value}}")
       )
 
-      assert {:error,
-              {:invalid_profile_config, "profile.public.chains.local.timeouts.eth_getLogs",
-               reason}} =
+      path = "profile.public.chains.local.timeouts." <> key
+
+      assert {:error, {:invalid_profile_config, ^path, reason}} =
                FileBackend.load(ctx.backend, "public")
 
       assert reason =~ "1 to 300000"
     end
 
-    for timeouts <- ["{\"eth getLogs\": 1000}", "[eth_getLogs]", "60000"] do
+    for timeouts <- [
+          "{\"eth getLogs\": 1000}",
+          "{\"eth_*\": 1000}",
+          "{\"**\": 1000}",
+          "[eth_getLogs]",
+          "60000"
+        ] do
       write_profile(ctx, body("url: https://rpc.example.com", "timeouts: #{timeouts}"))
 
       assert {:error, {:invalid_profile_config, "profile.public.chains.local.timeouts" <> _, _}} =

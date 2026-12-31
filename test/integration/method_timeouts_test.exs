@@ -26,6 +26,7 @@ defmodule Lasso.MethodTimeoutsTest do
             "0x" <> Integer.to_string(opts[:chain], 16)
 
           "eth_blockNumber" ->
+            Process.sleep(opts[:head_delay_ms])
             "0x100"
 
           "eth_getBalance" when delay_ms == :error ->
@@ -77,12 +78,58 @@ defmodule Lasso.MethodTimeoutsTest do
     expected = "0x" <> Base.encode16(slow, case: :lower)
     assert %{"result" => ^expected} = rpc(chain, "eth_getBalance", [@address, "0x1"])
 
-    port = LassoWeb.Endpoint.config(:http)[:port]
-    wire = Rpc.wire!("ws://127.0.0.1:#{port}/ws/rpc/priority/#{chain}")
-    on_exit(fn -> if Process.alive?(wire.pid), do: Rpc.close!(wire) end)
-    Rpc.send!(wire, "eth_getBalance", [@address, "0x1"], 7)
-    assert_receive {:rpc_frame, _, {:text, raw}}, 6_000
-    assert %{"id" => 7, "result" => ^expected} = Jason.decode!(raw)
+    assert %{"result" => ^expected} = ws_rpc(chain, "eth_getBalance", [@address, "0x1"])
+  end
+
+  test "a chain's \"*\" timeout covers each method without its own, and a reload sets it", %{
+    chain: chain
+  } do
+    put_chain(chain, %{"default" => 4_000})
+    slow = add_upstream(chain, "slow", 1, 2_500)
+    expected = "0x" <> Base.encode16(slow, case: :lower)
+    timed_out = &match?(%{"error" => %{"code" => -32_007}}, &1)
+
+    # `default` names a method, so it sets no other method's timeout.
+    assert timed_out.(rpc(chain, "eth_getBalance", [@address, "0x1"]))
+
+    put_chain(chain, %{"*" => 4_000})
+    assert %{"result" => ^expected} = rpc(chain, "eth_getBalance", [@address, "0x1"])
+    assert %{"result" => ^expected} = ws_rpc(chain, "eth_getBalance", [@address, "0x1"])
+
+    put_chain(chain, %{"*" => 500, "eth_getBalance" => 4_000})
+    assert %{"result" => ^expected} = rpc(chain, "eth_getBalance", [@address, "0x1"])
+
+    put_chain(chain, %{"*" => 4_000, "eth_getBalance" => 500})
+    assert timed_out.(rpc(chain, "eth_getBalance", [@address, "0x1"]))
+    assert timed_out.(ws_rpc(chain, "eth_getBalance", [@address, "0x1"]))
+
+    put_chain(chain, %{})
+    assert timed_out.(rpc(chain, "eth_getBalance", [@address, "0x1"]))
+  end
+
+  test "head polls outlast a \"*\" timeout that cuts a client's read of the head", %{
+    chain: chain
+  } do
+    test_pid = self()
+    handler = {__MODULE__, chain}
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:lasso, :block_sync, :poll, :completed],
+        fn _event, _measurements, meta, _config ->
+          if meta.chain_id == chain, do: send(test_pid, {:polled, meta.outcome, meta[:height]})
+        end,
+        nil
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    put_chain(chain, %{"*" => 100}, %{monitoring: %{http_heads_interval_ms: 1_000}})
+    add_upstream(chain, "slow-head", 1, 0, 400)
+
+    assert %{"error" => %{"code" => -32_007}} = rpc(chain, "eth_blockNumber", [])
+    assert_receive {:polled, :success, 0x100}, 5_000
   end
 
   @tag timeout: 90_000
@@ -185,7 +232,7 @@ defmodule Lasso.MethodTimeoutsTest do
     end
   end
 
-  defp put_chain(chain, timeouts) do
+  defp put_chain(chain, timeouts, attrs \\ %{}) do
     providers =
       case Lasso.Config.ConfigStore.get_chain("public", chain) do
         {:ok, config} -> config.providers
@@ -193,21 +240,27 @@ defmodule Lasso.MethodTimeoutsTest do
       end
 
     :ok =
-      ChainHelper.put_chain("public", chain, %{
-        display_name: "Timeouts",
-        providers: providers,
-        timeouts: timeouts
-      })
+      ChainHelper.put_chain(
+        "public",
+        chain,
+        Map.merge(attrs, %{display_name: "Timeouts", providers: providers, timeouts: timeouts})
+      )
   end
 
-  defp add_upstream(chain, name, priority, delay_ms) do
+  defp add_upstream(chain, name, priority, delay_ms, head_delay_ms \\ 0) do
     id = "#{name}-#{chain}"
     ref = {__MODULE__, chain, name}
 
     {:ok, _} =
       Plug.Cowboy.http(
         Upstream,
-        [chain: chain, name: id, delay_ms: delay_ms, observer: self()],
+        [
+          chain: chain,
+          name: id,
+          delay_ms: delay_ms,
+          head_delay_ms: head_delay_ms,
+          observer: self()
+        ],
         ref: ref,
         port: 0,
         protocol_options: [idle_timeout: 300_000]
@@ -232,6 +285,16 @@ defmodule Lasso.MethodTimeoutsTest do
 
   defp rpc(chain, method, params, receive_timeout \\ 15_000),
     do: post(%{jsonrpc: "2.0", id: 1, method: method, params: params}, chain, receive_timeout)
+
+  defp ws_rpc(chain, method, params) do
+    port = LassoWeb.Endpoint.config(:http)[:port]
+    wire = Rpc.wire!("ws://127.0.0.1:#{port}/ws/rpc/priority/#{chain}")
+    on_exit(fn -> if Process.alive?(wire.pid), do: Rpc.close!(wire) end)
+    Rpc.send!(wire, method, params, 7)
+    assert_receive {:rpc_frame, _, {:text, raw}}, 6_000
+    assert %{"id" => 7} = reply = Jason.decode!(raw)
+    reply
+  end
 
   defp post(request, chain, receive_timeout) do
     port = LassoWeb.Endpoint.config(:http)[:port]

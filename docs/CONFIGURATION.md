@@ -80,7 +80,7 @@ chains:
 | `head_policy` | string | No | `off` (default), `local` (one running instance), or `global` ([durable fleet setup](BLOCK_CONTINUITY_OPERATIONS.md)). Covers block choice, not automatic pinning of state reads. |
 | `verify_logs` | string | No | `off` (default) or `full`, which checks `eth_getLogs` answers against block evidence. See [Log verification](#log-verification). |
 | `block_time_ms` | integer | No | Average block time in milliseconds. Head comparison uses it to credit observations and size the head band and reference window, and with `head_policy` on it sets the floor lifetime (2 s plus one block time). Without it, all of these use the value for the chain ID in the copy of `config/profiles/public.yml` that Lasso was built with (a `public.yml` edited or mounted later does not change it), or 12000 for a chain Lasso does not ship. In that last case a chain with at least two upstreams gets a warning, logged when the node first publishes the chain and again after its configuration changes or the node restarts. An explicit value always wins. Head-poll intervals and observation freshness read only this field, never the shipped value. See [Head freshness](ROUTING.md#head-freshness). |
-| `timeouts` | mapping | No | Milliseconds a method's request may take on this chain, by method name, from 1 to 300000. See [Timeouts](#timeouts). |
+| `timeouts` | mapping | No | Milliseconds a method's request may take on this chain, by method name, or `"*"` for every other method, from 1 to 300000. See [Timeouts](#timeouts). |
 
 ### Log verification
 
@@ -210,7 +210,26 @@ chains:
       debug_traceBlockByNumber: 120000
 ```
 
-Without a value, a method keeps its default: 1 s for `eth_blockNumber`,
+To set every other method at once, use `"*"`, in quotes because YAML reads a bare
+`*` as an alias:
+
+```yaml
+    timeouts:
+      "*": 20000
+      eth_getLogs: 60000
+```
+
+A method's own value wins, then `"*"`, then its default. `"*"` replaces every
+default, shorter or longer: here `debug_traceBlock` drops from 45 s to 20 s and
+`eth_blockNumber` rises from 1 s, so a provider that hangs can hold a head read for
+12 s instead of 0.6 s before Lasso asks the next one. It covers transaction sends
+and WebSocket subscribes too. `default` is not a fallback: it's read as a method
+name.
+
+A timeout is the deadline for the whole request, not for each try. Lasso limits
+single tries itself, inside that deadline, as described below.
+
+Without a value or a `"*"`, a method keeps its default: 1 s for `eth_blockNumber`,
 `eth_chainId`, `net_version` and `web3_clientVersion`; 2 s for balances, nonces,
 code, gas price, blocks, transactions by hash and `eth_newFilter`; 3 s for
 `eth_getTransactionReceipt`; 5 s for `eth_call`, `eth_estimateGas`, `eth_getLogs`
@@ -239,10 +258,10 @@ request past its deadline gets `-32007`.
   the request to its deadline plus 5 s, or a batch's longest, and the connection
   goes back to 60 s when the request ends, with an answer, an error or a timeout.
   A client that stalls while sending its body is still cut at 60 s.
-- A value applies to client requests on this chain. Lasso's own head polls,
-  subscription backfill and latency hedges keep the defaults.
-- A load or reload fails, naming the field, on a key that isn't a method name or a
-  value outside 1 to 300000.
+- A value, `"*"` included, applies to client requests on this chain.
+  Lasso's own head polls, subscription backfill and latency hedges keep the defaults.
+- A load or reload fails, naming the field, on a key that is neither a method name nor
+  `"*"`, or a value outside 1 to 300000.
 
 ### Monitoring
 

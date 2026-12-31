@@ -247,8 +247,8 @@ defmodule Lasso.Config.FileSchema do
   end
 
   defp validate!(value, :method, path) do
-    unless is_binary(value) and value =~ ~r/^[A-Za-z][A-Za-z0-9_]*$/,
-      do: invalid!(path, "expected a JSON-RPC method name")
+    unless is_binary(value) and value =~ ~r/^(\*|[A-Za-z][A-Za-z0-9_]*)$/,
+      do: invalid!(path, ~s(expected a JSON-RPC method name, or "*" for every other method))
   end
 
   defp validate!(value, :timeout, path) do
