@@ -229,19 +229,27 @@ and `eth_getFilterLogs`; 10 s for `eth_getProof` and any other method; 30 s for
 
 - A read can make up to three tries inside its deadline, each on a different channel.
   A channel is one provider over one transport, so a provider with both HTTP and
-  WebSocket can be two. While another try and an untried channel remain, a try waits
-  at most 60% of the time left, then Lasso gives up on it and tries the next channel.
-  Otherwise it gets all the time left.
+  WebSocket can be two. While another try and an untried channel remain, a try usually
+  waits at most 60% of the time left, then Lasso gives up on it and tries the next
+  channel. Otherwise it gets all the time left. The rules below say which channels
+  count. Keeping time back gives the next channel a chance, not a guarantee, to answer.
 - For the first try, any other listed channel counts as untried, even one that couldn't
   answer: its circuit is open, it's resting, its request budget is spent, or the read's
   block range is wider than its `max_block_range`. So a second provider that is down
   still limits the first try to 60%.
-- After the first try, only a channel that could be sent to now counts. These don't: a
-  circuit that isn't closed, a rest after a rate limit, a spent request budget, a failed
-  chain check, parameters the channel refuses, an upstream this read already asked, and a
-  channel kept for last because its head is behind. One past the ten channels a read may
-  consider doesn't count either. A channel whose circuit is half-open, or whose head is
+- After the first try, only a channel that could be sent to now counts, with the two
+  exceptions in the next point. These don't count: a circuit that isn't closed, a
+  rest after a rate limit, a spent request budget, a failed chain check, parameters
+  the channel refuses, an upstream this read already asked, and a channel kept for
+  last because its head is behind. One past the ten channels a read may consider
+  doesn't count either. A channel whose circuit is half-open, or whose head is
   behind, can still be tried if time is left, but no time is kept for it.
+- Two kinds of channel still count after the first try although they may not help,
+  so the current try can be cut to 60% for nothing. One is a provider that is behind
+  and was moved to the end because another provider answered that it doesn't have
+  the block. The other is a provider's second transport when its request budget has
+  room for one more: HTTP and WebSocket share that budget, so the current try can
+  spend it.
 - A try needs at least 25 ms. A first try gets at least that even when 60% is less. After
   the first try, if keeping 40% back would leave the next try under 25 ms, which happens
   with about 60 ms left or less, the try gets all the time left instead.

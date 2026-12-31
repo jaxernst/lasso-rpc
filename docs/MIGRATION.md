@@ -99,22 +99,25 @@ explicitly allow only the headers the upstream contract requires.
 Lasso applies a single method-specific deadline to each JSON-RPC item. Replay-safe
 reads may dispatch to as many as three distinct eligible channels within that
 deadline. HTTP and WebSocket on one provider can be two of those channels. While
-another dispatch and an untried channel remain, an attempt receives at most 60% of
-the time left, so two channels that never answer still leave time for a third;
-otherwise it receives all of it. For the first dispatch, any other listed channel
-counts, including one whose circuit is open, so a fallback that is down still limits
-the first attempt to 60%. After it, only a channel that could be sent to now counts:
-not one whose circuit is open or half-open, that is resting after a rate limit, whose
-request budget is spent or whose head is behind. An attempt needs at least 25 ms, so
-after the first dispatch an attempt also receives all the time left when its share
-would leave the next one less than that. Filter creation and consumption,
-subscriptions, and unknown methods receive one dispatch. A registered
-transaction send may send the same signed bytes up to three times, one provider
-at a time, within the deadline; a quota refusal, or a `-32601` to
-`eth_sendRawTransaction`, does not count. With
-a [`sends` route](ROUTING.md#routes), those sends stay with the listed providers
-under `only`, or pass on to the general pool once they are exhausted under
-`prefer`.
+another dispatch and an untried channel remain, an attempt usually receives at
+most 60% of the time left, so that a third channel can still be asked after two
+that never answer; otherwise it receives all of it. The third is not guaranteed
+the time it needs. For the first dispatch, any other listed channel counts,
+including one whose circuit is open, so a fallback that is down still limits the
+first attempt to 60%. After it, with two exceptions, only a channel that could be
+sent to now counts: not one whose circuit is open or half-open, that is resting
+after a rate limit, whose request budget is spent or whose head is behind. The
+exceptions, which can cut an attempt short for nothing, are a provider that is
+behind and was moved to the end by a missing-block answer, and a provider's other
+transport when the two share one last request of its budget. An attempt needs at
+least 25 ms. The first always gets that much, even when 60% is less. After it, an
+attempt receives all the time left when its share would leave the next one under
+25 ms. Filter creation and consumption, subscriptions, and unknown methods receive
+one dispatch. A registered transaction send may send the same signed bytes up to
+three times, one provider at a time, within the deadline; a quota refusal, or a
+`-32601` to `eth_sendRawTransaction`, does not count. With a [`sends`
+route](ROUTING.md#routes), those sends stay with the listed providers under
+`only`, or pass on to the general pool once they are exhausted under `prefer`.
 
 Default deadlines range from one second for simple identity/head methods to
 longer budgets for proofs and trace/debug calls; unknown methods default to ten
