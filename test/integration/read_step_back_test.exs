@@ -268,6 +268,54 @@ defmodule Lasso.ReadStepBackTest do
     assert asked() == [3, 4]
   end
 
+  test "without the setting, a route that hangs stays first and its hangs aren't counted", ctx do
+    publish(ctx, [%{"eth_getBalance" => @hang}, %{"eth_getBalance" => @answer}])
+    set(ctx, nil)
+    for _ <- 1..3, do: assert(%{"result" => "0x10"} = read())
+    assert asked() == [3, 3]
+
+    set(ctx, true)
+    assert %{"result" => "0x10"} = read()
+    assert asked() == [4, 4]
+  end
+
+  test "a reload applies the setting to the next read, and leaves a step back running", ctx do
+    publish(ctx, [%{"eth_getBalance" => @hang}, %{"eth_getBalance" => @answer}])
+    for _ <- 1..3, do: assert(%{"result" => "0x10"} = read())
+    assert asked() == [2, 3]
+
+    set(ctx, false)
+    assert %{"result" => "0x10"} = read()
+    assert asked() == [3, 4]
+
+    set(ctx, true)
+    assert %{"result" => "0x10"} = read()
+    assert asked() == [3, 5]
+  end
+
+  test "a profile without the setting neither follows, adds to nor ends another's step back",
+       ctx do
+    publish(ctx, [%{"eth_getBalance" => @hang}, %{"eth_getBalance" => @answer}])
+    other = Path.join(Path.dirname(ctx.path), "step-back-off.yml")
+    on_exit(fn -> File.rm!(other) end)
+    settings = %{try_hung_providers_last: false}
+    write(other, "step-back-off", %{31_337 => routes()}, settings)
+    read_off = fn -> read("eth_getBalance", "", "priority", "step-back-off/31337") end
+
+    for _ <- 1..2, do: assert(%{"result" => "0x10"} = read_off.())
+    for _ <- 1..2, do: assert(%{"result" => "0x10"} = read())
+    assert asked() == [4, 4]
+    assert %{"result" => "0x10"} = read()
+    assert asked() == [4, 5]
+
+    assert %{"result" => "0x10"} = read_off.()
+    assert asked() == [5, 6]
+
+    script(1, "eth_getBalance", [], {:answer, "0x20"})
+    assert %{"result" => "0x20"} = read_off.()
+    assert %{"result" => "0x10"} = read()
+  end
+
   test "one transport of a provider steps back while its other keeps serving", ctx do
     [p1] = publish(ctx, [%{"eth_getBalance" => {[], {:respond, &hang_on_http/2}}}])
     connect(ctx)
@@ -355,16 +403,25 @@ defmodule Lasso.ReadStepBackTest do
       end
 
     Process.put(:fleets, fleets)
-    configure(ctx, for({fleet, n} <- Enum.with_index(fleets, 1), do: {fleet, n, %{}}))
+    configure(ctx, routes())
     # The first read after a boot starts its try late, and a try cut short is no hang.
     assert %{"result" => _} = read("eth_gasPrice")
     fleets
   end
 
+  defp routes,
+    do: for({fleet, n} <- Enum.with_index(Process.get(:fleets), 1), do: {fleet, n, %{}})
+
+  defp set(ctx, on?), do: configure(ctx, routes(), %{try_hung_providers_last: on?})
+
   defp configure(ctx, routes, settings \\ %{}),
     do: write(ctx.path, "public", %{31_337 => routes}, settings)
 
+  # The setting is on unless a test says otherwise, and nil leaves it out of the profile.
   defp write(path, slug, chains, settings \\ %{}) do
+    {on?, settings} = Map.pop(settings, :try_hung_providers_last, true)
+    setting = if on? == nil, do: "", else: "try_hung_providers_last: #{on?}\n"
+
     chains =
       for {chain_id, routes} <- chains, into: %{} do
         providers =
@@ -382,7 +439,7 @@ defmodule Lasso.ReadStepBackTest do
       end
 
     config = Jason.encode!(%{chains: chains})
-    File.write!(path, "---\nname: #{slug}\nslug: #{slug}\n---\n" <> config)
+    File.write!(path, "---\nname: #{slug}\nslug: #{slug}\n#{setting}---\n" <> config)
     assert :ok = Commands.reload()
   end
 end

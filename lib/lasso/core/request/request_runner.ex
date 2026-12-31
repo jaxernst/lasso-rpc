@@ -15,6 +15,7 @@ defmodule Lasso.RPC.RequestRunner do
     ProviderCapacity,
     ReadStepBack,
     RequestContext,
+    RoutingPlan,
     SignedSend,
     StaleHedge
   }
@@ -803,14 +804,14 @@ defmodule Lasso.RPC.RequestRunner do
     })
   end
 
-  # On reads routed by priority, any answer shows the route isn't hung on the method. A timeout
-  # suggests it is, unless the attempt got less than half the method's time: a slow answer needs
-  # longer than the little a late try is left.
+  # On reads routed by priority, where the profile tries hung providers last, any answer shows the
+  # route isn't hung on the method. A timeout suggests it is, unless the attempt got less than half
+  # the method's time: a slow answer needs longer than the little a late try is left.
   defp note_hang(%{walk: %{ctx: %{opts: %{strategy: :priority}} = ctx} = walk} = state, ending) do
     route = {walk.channel.instance_id, walk.channel.transport}
 
     cond do
-      RequestContext.execution_safety(ctx) != :replay_safe ->
+      not hung_last?(ctx) or RequestContext.execution_safety(ctx) != :replay_safe ->
         state
 
       match?(Ending.response(), ending) ->
@@ -830,6 +831,11 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp note_hang(state, _ending), do: state
+
+  defp hung_last?(%{routing_capture: {:ok, _snapshot, %RoutingPlan{} = plan}}),
+    do: plan.try_hung_providers_last
+
+  defp hung_last?(_ctx), do: false
 
   # Only a WebSocket outlives the attempt, so only there can a late answer still be seen.
   defp await_late_answer(%{channel: %{raw_channel: %{socket_id: socket_id}}, ctx: ctx}, route) do

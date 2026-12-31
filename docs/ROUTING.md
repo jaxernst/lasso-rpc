@@ -438,7 +438,7 @@ Selects providers in the order defined by the `priority` field in the profile. L
 
 **Behavior**:
 - Sorts providers by priority field (ascending)
-- No dynamic reordering based on performance, with one exception: a provider that hangs on a method is tried after the others for that method. It takes two reads in a row that time out there and are answered elsewhere, and lasts 10 seconds; then one read tries the provider first again, and any answer restores its place. If that read never reaches the provider, or its client leaves, the next try comes 10 seconds later. This also applies over the order in the method's `routes` entry. Over HTTP, a provider that only ever answers after its try has ended counts as hanging, since Lasso has closed the request and can't see the answer
+- No dynamic reordering based on performance, unless the profile sets `try_hung_providers_last: true`, which is off by default. Then a provider that hangs on a method is tried after the others for that method. It takes two reads in a row that time out there and are answered elsewhere, and lasts 10 seconds; then one read tries the provider first again, and any answer restores its place. If that read never reaches the provider, or its client leaves, the next try comes 10 seconds later. See [Providers that hang on a method](CONFIGURATION.md#providers-that-hang-on-a-method) for what it can make worse
 - Still subject to health tiering (closed-circuit providers preferred)
 
 **Configuration**:

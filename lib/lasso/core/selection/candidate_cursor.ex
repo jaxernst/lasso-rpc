@@ -197,7 +197,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
 
     {_configured, {descriptors, effect_context, {ordered, deferred_routes, decisions}}, nil} =
       Ranking.prepare(plan, {ranked, nil}, nil, fn preferred, precedence ->
-        hung = opts[:step_back]
+        hung = plan.try_hung_providers_last && opts[:step_back]
         preferred = if hung, do: ReadStepBack.order(preferred, hung), else: preferred
         context = effect_context(opts, method, plan, filters)
 

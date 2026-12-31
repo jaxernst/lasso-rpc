@@ -5,12 +5,14 @@ defmodule Lasso.RPC.ReadStepBack do
   for every route is answered nowhere, so it never counts. After `@hold_ms` one client read tries
   the route first: any answer brings it back and another hang holds it again.
 
+  Only reads whose routing plan has `try_hung_providers_last` count, clear or follow any of this.
+
   An answer outweighs every hang whose try began before it, so each row keeps the time of the
   last one.
 
-  A route is an upstream instance and a transport. Profiles that use the same instance share its
-  step back, as they share its circuit and its rest, because it is one endpoint that hangs. Rows
-  exist only for registered methods and leave with their instance.
+  A route is an upstream instance and a transport. Profiles with the setting that use the same
+  instance share its step back, as they share its circuit and its rest, because it is one endpoint
+  that hangs. Rows exist only for registered methods and leave with their instance.
   """
   @table :lasso_instance_state
   @hold_ms 10_000

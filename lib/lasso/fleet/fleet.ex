@@ -59,10 +59,12 @@ defmodule Lasso.Fleet do
   end
 
   defp derive(documents, profiles) do
+    hung_last = Map.new(documents, &{&1.profile_id, Map.get(&1, :try_hung_providers_last, false)})
+
     rows =
       Enum.reduce(profiles, %{}, fn {profile, chains}, rows ->
         Enum.reduce(chains, rows, fn {chain_id, chain}, rows ->
-          build_chain(rows, profile, chain_id, chain)
+          build_chain(rows, profile, chain_id, chain, hung_last[profile])
         end)
       end)
 
@@ -139,7 +141,7 @@ defmodule Lasso.Fleet do
     end
   end
 
-  defp build_chain(rows, profile, chain_id, chain) do
+  defp build_chain(rows, profile, chain_id, chain, hung_last) do
     {entries, rows} =
       Enum.map_reduce(chain.providers, rows, fn provider, rows ->
         instance_id =
@@ -174,7 +176,7 @@ defmodule Lasso.Fleet do
 
     rows
     |> Map.put({:profile_providers, profile, chain_id}, entries)
-    |> Map.put({:routing_plan, profile, chain_id}, plan)
+    |> Map.put({:routing_plan, profile, chain_id}, %{plan | try_hung_providers_last: hung_last})
     |> Map.update({:chain_instances, chain_id}, Enum.uniq(instances), &Enum.uniq(&1 ++ instances))
   end
 
@@ -430,6 +432,9 @@ defmodule Lasso.Fleet do
     cond do
       not Enum.all?(ids, &(is_integer(&1) and &1 > 0)) ->
         {:error, :invalid_chain_id}
+
+      not is_boolean(Map.get(spec, :try_hung_providers_last, false)) ->
+        {:error, :invalid_try_hung_providers_last}
 
       length(ids) != length(Enum.uniq(ids)) ->
         {:error, :duplicate_chain_id}

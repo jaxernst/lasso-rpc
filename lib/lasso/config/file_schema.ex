@@ -12,7 +12,8 @@ defmodule Lasso.Config.FileSchema do
     "default_rps_limit" => :positive,
     "burst_limit" => :positive,
     "default_burst_limit" => :positive,
-    "unlisted" => :boolean
+    "unlisted" => :boolean,
+    "try_hung_providers_last" => :boolean
   }
   @failover %{
     "max_backfill_blocks" => :nonnegative,

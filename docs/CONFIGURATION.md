@@ -13,6 +13,7 @@ name: "My Profile"           # Display name
 slug: "my-profile"           # URL identifier (used in /rpc/profile/:slug/...)
 rps_limit: 100               # Dashboard tester maximum RPS
 burst_limit: 500             # Metadata; not enforced by OSS
+try_hung_providers_last: false  # Whether a provider that hangs on a method is tried last for it
 ---
 
 # --- Body: Chain configurations ---
@@ -32,12 +33,25 @@ chains:
 | `slug` | string | Yes | URL-safe identifier. Must be unique across profiles |
 | `rps_limit` | integer | No | Maximum RPS offered by dashboard tester controls (default: 100) |
 | `burst_limit` | integer | No | Profile metadata (default: 500); no OSS ingress enforcement |
+| `try_hung_providers_last` | boolean | No | On reads routed by priority, try a provider last for a method it hangs on (default: false). See [Providers that hang on a method](#providers-that-hang-on-a-method) |
 
 OSS does not authenticate clients or enforce per-client request quotas. Configure authentication and inbound rate limiting at your reverse proxy. Provider quota and circuit-breaker backoff are separate routing controls.
 
 Unknown YAML fields and invalid types are rejected. Use booleans (`false`), not quoted strings (`"false"`). A failed reload keeps the previous active configuration. Errors identify the field without printing credential values.
 
 Profile slugs must match their `.yml` filenames. Files beginning with `_` or `.` are skipped. Keep a `public.yml` profile: routes without a profile use `public`, and it is required at startup. `unlisted: true` hides a profile from the selector; its endpoints remain accessible.
+
+### Providers that hang on a method
+
+A provider can accept a method and never answer it while its other methods work, so its circuit stays closed. Under the `priority` strategy, every read of that method then waits out the first provider's share of the timeout before the next provider answers. With `try_hung_providers_last: true`, two such reads in a row put the provider after the others for that method for 10 seconds. Then one read tries it first again: any answer restores its place, and another hang holds it for 10 more seconds. A hang counts only when another provider answers the read.
+
+It applies to every chain in the profile. It also overrides the order of a `prefer` list in the profile's `routes`, while `only` still limits which providers are used. The provider still serves when the others can't. A read pinned to a provider always goes there first, but if it hangs there and another provider answers it, it counts. The other strategies, sends and subscriptions are unaffected.
+
+**What it can make worse.** For those 10 seconds the method's reads go to the next provider, which may be slower, cost more or be a block behind. Two very slow reads, such as wide `eth_getLogs` searches, can do this to a provider that is otherwise fine, if another provider answers them. Over HTTP, a provider that only ever answers after its share of the timeout counts as hanging, since Lasso has closed the request and can't see the answer.
+
+**Reloads.** Turning it on or off applies to requests that start after the reload. Turned off, the profile's reads follow the configured order at once. Lasso keeps what it had counted, so a provider still in its 10 seconds when the setting is turned on again is held back for the rest of them.
+
+**Profiles that share an endpoint.** Those with the setting on share what they count, as they share the endpoint's circuit. A profile with it off neither follows that nor adds to it, and its answers don't bring the provider back for the others.
 
 ## Chain Configuration
 
