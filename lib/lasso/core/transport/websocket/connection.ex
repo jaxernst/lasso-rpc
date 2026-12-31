@@ -1232,12 +1232,8 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   def handle_info(:fleet_published, state) do
     state = announce_attached(state, SocketSupervisor.attached(state.socket_id, state.attached))
 
-    # Operators may reload after fixing a credential upstream without changing its value.
-    state =
-      if state.held == :parked and sleep_state(state) == :awake,
-        do: hold(state, nil),
-        else: state
-
+    # A reload after an upstream credential fix permits one retry, at the next wake if asleep.
+    state = if state.held == :parked, do: hold(state, nil), else: state
     unless_asleep(state, fn -> fleet_published(state) end)
   end
 

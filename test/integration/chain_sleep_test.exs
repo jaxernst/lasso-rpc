@@ -713,7 +713,7 @@ defmodule Lasso.ChainSleepIntegrationTest do
     assert %{"method" => "eth_subscription"} = Jason.decode!(raw)
   end
 
-  test "a rejected key stays parked on wakes but a publication retries an awake socket",
+  test "a reload while asleep lets a rejected key retry on the next wake only",
        %{dir: dir, rows: rows} do
     ws_upstream!(rows, WSCloser, %{code: 1008, reason: "Invalid API key"})
     keyed!(dir, ["keyed1"])
@@ -757,6 +757,14 @@ defmodule Lasso.ChainSleepIntegrationTest do
     assert :ok = ConfigStore.reload()
     refute_receive {:ws_open, ^mine, _}, 500
 
+    keep = keep_awake("/rpc/base", 1_500)
+    assert_receive {:public_chain, :woke}, 1_000
+    assert_receive {:ws_open, ^mine, _}, 2_000
+    assert_receive :auth_close, 1_000
+    refute_receive {:ws_open, ^mine, _}, 500
+    Task.await(keep, 10_000)
+
+    assert_receive {:public_chain, :slept}, 4 * @sleep_after_ms
     keep = keep_awake("/rpc/base", 2_500)
     assert_receive {:public_chain, :woke}, 1_000
     refute_receive {:ws_open, ^mine, _}, 1_000
