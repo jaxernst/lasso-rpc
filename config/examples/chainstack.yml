@@ -183,7 +183,7 @@ chains:
           unsupported_categories: [debug, trace, txpool]
           unsupported_methods: ["eth_protocolVersion"]
           limits:
-            history_from: {blocks: {age: 750}, debug: {age: 750}, logs: {age: 2000000}, state: {age: 750}, trace: {age: 750}}
+            history_from: {blocks: {age: 750}, debug: {age: 750}, logs: {age: 2000000}, state: {age: 1900000}, trace: {age: 750}}
             max_block_range: 50000
 
       - id: "base_tenderly"
@@ -238,7 +238,7 @@ chains:
         subscribe_new_heads: false
         capabilities:
           limits:
-            history_from: {blocks: {age: 6000}, logs: {age: 6000}, state: {age: 6000}}
+            history_from: {blocks: {age: 6000}, logs: {age: 6000}, state: {age: 64}}
             max_block_range: 100
 
       - id: "arbitrum_thirdweb"
