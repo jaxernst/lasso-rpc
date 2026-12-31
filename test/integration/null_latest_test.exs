@@ -78,9 +78,12 @@ defmodule Lasso.NullLatestTest do
     chain = 750_000_000 + rem(System.unique_integer([:positive]), 100_000_000)
     previous = Application.get_env(:lasso, :http_client)
     Application.put_env(:lasso, :http_client, Lasso.RPC.Transport.HTTP.Client.Finch)
+    previous_ws = Application.get_env(:lasso, :ws_client_module)
+    Application.put_env(:lasso, :ws_client_module, Lasso.RPC.Transport.WebSocket.Client)
 
     on_exit(fn ->
       Application.put_env(:lasso, :http_client, previous)
+      Application.put_env(:lasso, :ws_client_module, previous_ws)
       Lasso.ProfileChainSupervisor.stop_profile_chain("public", chain)
       ChainHelper.remove_chain("public", chain)
       Providers.Catalog.build_from_config()
