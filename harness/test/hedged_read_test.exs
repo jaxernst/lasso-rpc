@@ -14,6 +14,8 @@ defmodule Lasso.Harness.HedgedReadTest do
   @broken {:status, 503, [], "unavailable"}
   @late_null {:slow, 600, {:answer, nil}}
   @busy {:status, 429, [{"retry-after", "30"}], "Too Many Requests"}
+  # A held answer is released by its read, or for the client's socket if that is noticed first.
+  @gone [:caller_abandoned, :owner_down]
   @latest %{"block_time_ms" => 2_000, "monitoring" => %{"http_heads_interval_ms" => 600_000}}
   # A log search is hedged only to a provider with a known span.
   @wide %{"limits" => %{"logs_span" => 20_000}}
@@ -746,6 +748,17 @@ defmodule Lasso.Harness.HedgedReadTest do
           do: assert(leaves_while_held(after_ms, @broken) == 1)
     end
 
+    # The read is held from its first null at 600 ms until its client is gone and its 2 s are over,
+    # so its recovery is declined. An answer dropped for the error is released as superseded.
+    test "a client gone when the recovery is declined is a client that left, not a failed read" do
+      null = [:lasso, :rpc, :missing_block, :missing]
+      held_until_gone(null, fn _null -> true end, 1_500)
+      reasons = [:superseded | @gone]
+
+      for after_ms <- [nil, 300],
+          do: assert(leaves_while_held(after_ms, @answer, reasons) == 0)
+    end
+
     test "a null is recovered from a third provider after the hedge was refused" do
       block = fresh("eth_getBlockByNumber", "0x2710")
 
@@ -1138,8 +1151,9 @@ defmodule Lasso.Harness.HedgedReadTest do
     wire
   end
 
-  # Holds the read at the first `event` that `match` accepts until its client is gone.
-  defp held_until_gone(event, match) do
+  # Holds the read at the first `event` that `match` accepts until its client is gone, and then for
+  # `more_ms`.
+  defp held_until_gone(event, match, more_ms \\ 0) do
     test = self()
     ref = make_ref()
 
@@ -1152,6 +1166,8 @@ defmodule Lasso.Harness.HedgedReadTest do
         after
           5_000 -> :ok
         end
+
+        Process.sleep(more_ms)
       end
     end
 
@@ -1159,9 +1175,9 @@ defmodule Lasso.Harness.HedgedReadTest do
     on_exit(fn -> :telemetry.detach(ref) end)
   end
 
-  # The client leaves while `held_until_gone/2` holds its read. Returns how often the recovery's
+  # The client leaves while `held_until_gone/3` holds its read. Returns how often the recovery's
   # provider was asked.
-  defp leaves_while_held(after_ms, recovery) do
+  defp leaves_while_held(after_ms, recovery, reasons \\ @gone) do
     heads([nil, {10_001, %{"hedge" => false}}], after_ms, fn world ->
       [first, second] = world.fleets
       behave(world, first, "eth_getBlockByNumber", @late_null)
@@ -1172,7 +1188,7 @@ defmodule Lasso.Harness.HedgedReadTest do
       assert_receive :held, 5_000
       Rpc.close!(client)
       assert_abandoned(reads, world)
-      assert_released_once(releases, world, %{first => :held})
+      assert_released_once(releases, world, %{first => :held}, reasons)
       asked(second, "eth_getBlockByNumber")
     end)
   end
@@ -1185,14 +1201,14 @@ defmodule Lasso.Harness.HedgedReadTest do
   end
 
   # Each provider's one answer held for the client, or request sent, gives its capacity back once.
-  defp assert_released_once(releases, world, expected) do
+  defp assert_released_once(releases, world, expected, reasons \\ @gone) do
     expected = Map.new(expected, fn {fleet, use} -> {instance(world, fleet), use} end)
     ours? = &(&1.tracked_attempt? and is_map_key(expected, &1.upstream_instance_id))
 
     released =
       Map.new(expected, fn _ ->
         assert {_, %{count: 1}, released} = Settle.event(releases, ours?)
-        if released.retained?, do: assert(released.reason == :caller_abandoned)
+        if released.retained?, do: assert(released.reason in reasons)
         {released.upstream_instance_id, if(released.retained?, do: :held, else: :sent)}
       end)
 

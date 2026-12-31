@@ -1237,9 +1237,14 @@ defmodule Lasso.RPC.RequestRunner do
   defp finish({:stopped, :caller_gone}, _, %{walk: walk}),
     do: Shell.finish({:stop, :caller_abandoned}, walk)
 
-  defp finish({:local, reason}, _, %{walk: walk, attempts: attempts, fallback: fallback}) do
+  defp finish({:local, reason}, ending, %{walk: walk, attempts: attempts, fallback: fallback}) do
     ctx = if fallback, do: note_failure(walk.ctx, Map.fetch!(attempts, fallback)), else: walk.ctx
     walk = %{walk | ctx: ctx}
+
+    reason =
+      if null_dropped?(reason, ending) and caller_gone?(walk),
+        do: {:request, :caller_abandoned},
+        else: reason
 
     case reason do
       {:request, :caller_abandoned} ->
@@ -1372,6 +1377,12 @@ defmodule Lasso.RPC.RequestRunner do
       Shell.finish(:serve_success, walk)
     end
   end
+
+  # Whether the read gave up a null it was to recover. A walk that only ran out of providers ends
+  # with the reason it settled for.
+  defp null_dropped?(:upstream_attempts_exhausted, {:recovery_declined, _}), do: true
+  defp null_dropped?(:upstream_attempts_exhausted, ending), do: ending in [:winner, :deadline]
+  defp null_dropped?(_reason, _ending), do: false
 
   defp caller_gone?(walk),
     do: Shell.caller_and_deadline(walk.ctx, walk.guard) == :caller_abandoned
