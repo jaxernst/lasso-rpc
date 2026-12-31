@@ -934,6 +934,7 @@ defmodule Lasso.RPC.RequestRunner do
          _ending,
          %{held_logs: %{attempt: original, finding: finding}, walk: walk} = state
        ) do
+    :ok = report_question(state, finding)
     walk = %{walk | attempt: original, ctx: %{walk.ctx | log_evidence: finding}}
 
     cond do
@@ -942,7 +943,6 @@ defmodule Lasso.RPC.RequestRunner do
         Shell.finish({:stop, :caller_abandoned}, walk)
 
       state.evidence == :light ->
-        :ok = report_question(state, finding)
         Shell.finish(:serve_success, walk)
 
       LassoCore.LogEvidence.held(finding, LassoCore.LogEvidence.on_dispute()) == :error ->
@@ -1088,7 +1088,7 @@ defmodule Lasso.RPC.RequestRunner do
     Shell.finish({:held, attempt, retry, fallback?}, %{ctx: ctx})
   end
 
-  # Counts a second question once its request has an answer to serve.
+  # Counts a second question once its request has an answer to serve, or its caller has left.
   defp report_question(%{held_logs: %{gap: gap, attempt: first}, walk: walk}, finding),
     do: LogGap.report(finding, %{walk | channel: first.channel}, gap.asked_us)
 

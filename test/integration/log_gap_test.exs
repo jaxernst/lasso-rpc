@@ -8,6 +8,7 @@ defmodule Lasso.Integration.LogGapTest do
   import Bitwise
 
   alias Lasso.BlockSync.HeldHeaders
+  alias Lasso.BlockSync.Registry, as: BlockSyncRegistry
   alias Lasso.Providers
   alias Lasso.Testing.{ChainHelper, Headers}
 
@@ -276,10 +277,11 @@ defmodule Lasso.Integration.LogGapTest do
       assert_kept(chain, tip, [row(tip, invented)], :bloom_disagrees)
     end
 
+    # Lasso refuses any answer with a log outside the filter, so this one is never compared.
     test "the second provider adds a log the filter does not match", %{chain: chain} do
       topicless = log(topics: [@topic], address: "0x" <> String.duplicate("bb", 20))
       tip = header(@tip, [log(), topicless])
-      assert_kept(chain, tip, [row(tip, topicless)], :filter)
+      assert_kept(chain, tip, [row(tip, topicless)], :no_answer)
     end
 
     test "the second provider lacks a row of the first", %{chain: chain, tip: tip} do
@@ -317,6 +319,24 @@ defmodule Lasso.Integration.LogGapTest do
       assert_looked("a", :gap, :no_candidate, false)
       assert asked() == %{"a" => 1}
     end
+  end
+
+  test "missing-block recovery asks about a provider known to be behind, and light only reports",
+       %{chain: chain, tip: tip} do
+    add_upstreams(chain, [{"a", []}, {"b", [row(tip, log())]}, {"c", [row(tip, log())]}])
+    hold(chain, "b", tip)
+
+    for {provider, height} <- [{"a", @tip - 1}, {"b", @tip}] do
+      instance = Providers.Catalog.lookup_instance_id("public", chain, provider)
+      :ok = BlockSyncRegistry.put_height(chain, instance, height, :http)
+    end
+
+    response = get_logs(chain, 1)
+    assert response["result"] == [row(tip, log())]
+    assert response["lasso_meta"]["log_check"]["bloom_check"] == "not_needed"
+    assert_looked("a", :gap, :recovery, false)
+    assert_looked("b", :not_needed, :none, false)
+    assert asked() == %{"a" => 1, "b" => 1}
   end
 
   # The chain's block at the height has none of the wanted logs, and the first provider says so.
