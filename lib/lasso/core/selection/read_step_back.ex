@@ -1,9 +1,10 @@
 defmodule Lasso.RPC.ReadStepBack do
   @moduledoc """
   Moves a route behind the others, on reads routed by priority, for a method it hangs on: two
-  reads in a row that timed out there and were then answered by another route. A read too heavy
-  for every route is answered nowhere, so it never counts. After `@hold_ms` one client read tries
-  the route first: any answer brings it back and another hang holds it again.
+  reads in a row that timed out there and then got a result from another route. An error from the
+  other route, such as a revert, neither counts the hang nor resets the count. A read too heavy
+  for every route gets no result, so it never counts. After `@hold_ms` one client read tries the
+  route first: any answer brings it back and another hang holds it again.
 
   A route that stepped back is a last resort: a send to any other route keeps no time for it.
 

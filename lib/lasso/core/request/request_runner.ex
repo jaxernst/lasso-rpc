@@ -844,7 +844,7 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp await_late_answer(_walk, _route), do: :ok
 
-  # Hangs count once per read, when another route answers it.
+  # Hangs count once per read, when another route returns a result for it.
   defp count_hangs(%{walk: %{ctx: ctx}, hung: hung} = state) do
     Enum.each(hung, fn {route, began} -> ReadStepBack.hung(route, ctx.method, began) end)
     %{state | hung: []}
