@@ -658,28 +658,15 @@ defmodule Lasso.Core.Support.CircuitBreaker do
       inflight_attempts: %{}
     }
 
-    state = state |> recover_persisted_lease() |> restore_recovery_timer()
+    # The breaker drops the report of an attempt admitted by its predecessor, so that attempt's
+    # lease must not hold the circuit busy.
+    :ets.delete(Storage.lease_table(), {instance_id, transport})
+    state = restore_recovery_timer(state)
     initialize_control_ring(state)
     state = schedule_control_audit(state)
     write_ets_state(state)
 
-    {:ok, state, {:continue, :reconcile_persisted_lease}}
-  end
-
-  @impl true
-  def handle_continue(:reconcile_persisted_lease, state) do
-    breaker_id = {state.instance_id, state.transport}
-
-    new_state =
-      Enum.reduce(state.inflight_attempts, state, fn {token, _attempt}, current_state ->
-        case :ets.lookup(Storage.lease_table(), breaker_id) do
-          [{^breaker_id, %{token: ^token}}] -> current_state
-          _ -> apply_attempt_release(current_state, token)
-        end
-      end)
-
-    write_ets_state(new_state)
-    {:noreply, new_state}
+    {:ok, state}
   end
 
   @impl true
@@ -1078,7 +1065,6 @@ defmodule Lasso.Core.Support.CircuitBreaker do
       attempt = %{
         admission_state: :half_open,
         transition_generation: state.transition_generation,
-        counted_generation: state.transition_generation,
         epoch: state.process_epoch,
         owner_pid: owner_pid,
         owner_monitor: owner_monitor,
@@ -1107,9 +1093,9 @@ defmodule Lasso.Core.Support.CircuitBreaker do
     end
   end
 
-  # A lease from an earlier transition or process belongs to an attempt whose report the
-  # breaker drops as stale, so it gives way to the current half-open attempt instead of holding
-  # the circuit busy until that attempt's deadline.
+  # A lease from an earlier transition belongs to an attempt whose report the breaker drops as
+  # stale, so it gives way to the current half-open attempt instead of holding the circuit busy
+  # until that attempt's deadline.
   defp replace_stale_lease(state, breaker_id, lease) do
     current = {state.transition_generation, state.process_epoch}
 
@@ -1188,8 +1174,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
           neutral_attempt_result?(result) ->
             release_half_open_attempt(state_without_attempt, attempt)
 
-          attempt.transition_generation != state.transition_generation or
-              (Map.has_key?(attempt, :epoch) and attempt.epoch != state.process_epoch) ->
+          attempt.transition_generation != state.transition_generation ->
             release_half_open_attempt(state_without_attempt, attempt)
 
           true ->
@@ -1287,7 +1272,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
 
   defp release_half_open_attempt(
          %{transition_generation: generation} = state,
-         %{admission_state: :half_open, counted_generation: generation}
+         %{admission_state: :half_open, transition_generation: generation}
        ) do
     %{state | inflight_count: max(state.inflight_count - 1, 0)}
   end
@@ -1371,62 +1356,6 @@ defmodule Lasso.Core.Support.CircuitBreaker do
       self(),
       capacity: state.control_ring_capacity
     )
-  end
-
-  defp recover_persisted_lease(state) do
-    breaker_id = {state.instance_id, state.transport}
-
-    case :ets.lookup(Storage.lease_table(), breaker_id) do
-      [
-        {^breaker_id,
-         lease = %{
-           token: token,
-           owner_pid: owner_pid,
-           generation: generation,
-           epoch: epoch
-         }}
-      ]
-      when is_binary(token) and is_pid(owner_pid) and is_integer(generation) and
-             is_integer(epoch) ->
-        if Process.alive?(owner_pid) do
-          owner_monitor = Process.monitor(owner_pid)
-
-          attempt = %{
-            admission_state: :half_open,
-            transition_generation: generation,
-            counted_generation: state.transition_generation,
-            epoch: epoch,
-            owner_pid: owner_pid,
-            owner_monitor: owner_monitor,
-            claimed?: Map.get(lease, :claimed?, false)
-          }
-
-          %{
-            state
-            | inflight_attempts: %{token => attempt},
-              inflight_count: 1,
-              state: :half_open,
-              control_health: :degraded
-          }
-        else
-          :ets.delete(Storage.lease_table(), breaker_id)
-          state
-        end
-
-      [] ->
-        state
-
-      [_corrupt] ->
-        :ets.delete(Storage.lease_table(), breaker_id)
-
-        :telemetry.execute(
-          [:lasso, :circuit_breaker, :lease_corrupt],
-          %{count: 1},
-          %{breaker_id: breaker_id}
-        )
-
-        %{state | state: :half_open, control_health: :degraded}
-    end
   end
 
   defp restore_recovery_timer(%{state: :open, recovery_deadline_ms: deadline_ms} = state)
