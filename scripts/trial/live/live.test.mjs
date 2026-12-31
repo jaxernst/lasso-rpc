@@ -21,6 +21,8 @@ const scratch = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), "live-tr
 test.after(() => { for (const d of scratchDirs) fs.rmSync(d, { recursive: true, force: true }); });
 const missingArchive = () => path.join(scratch(), "missing.tar.gz");
 const run = (args, env = {}) => spawnSync(process.execPath, [LIVE, ...args], { encoding: "utf8", env: { ...process.env, LIVE_HOLD_FILE: "", ...env }, timeout: 120_000 });
+// Node can wake a timer early. This makes every timer in a run wake 10 ms early.
+const EARLY_TIMERS = `--import=data:text/javascript,${encodeURIComponent("const set = globalThis.setTimeout; globalThis.setTimeout = (f, ms, ...a) => set(f, Math.max(0, ms - 10), ...a);")}`;
 
 test("encodes calldata the way the ABI does", () => {
   assert.equal(encode("balanceOf(address)", "0".repeat(64)), "0x70a08231" + "0".repeat(64));
@@ -541,7 +543,7 @@ test("schema validation rejects outcomes that do not add up", () => {
 test("a completed mock run exits 0 with a valid summary and never writes ROUTING_PROOF_OUTPUT", () => {
   const out = path.join(scratch(), "run");
   const target = path.join(scratch(), "proof/summary.json");
-  const r = run(["--mock", "--rounds", "2", "--gap-ms", "5", "--out", out], { ROUTING_PROOF_OUTPUT: target });
+  const r = run(["--mock", "--rounds", "2", "--gap-ms", "5", "--out", out], { ROUTING_PROOF_OUTPUT: target, NODE_OPTIONS: EARLY_TIMERS });
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /run directory <run>\n/, "a run directory outside the repository stays redacted");
   assert.ok(!r.stdout.includes(out));
@@ -552,9 +554,10 @@ test("a completed mock run exits 0 with a valid summary and never writes ROUTING
   assert.equal(summary.region, "unspecified");
   assert.equal(summary.scoringVersion, 3);
   assert.ok(summary.host.cpus > 0 && summary.host.loadAverage.start.length === 3);
-  const rec = JSON.parse(fs.readFileSync(path.join(out, "requests.ndjson"), "utf8").split("\n")[0]);
-  // A timer can wake up to 1 ms early, so a read may start just before its scheduled time; latency still counts from schedAt.
-  assert.ok(rec.schedAt > 0 && rec.doneAt > rec.schedAt && rec.requests.every((q) => q.sentAt > rec.schedAt - 2 && q.doneAt >= q.sentAt), JSON.stringify(rec));
+  for (const line of fs.readFileSync(path.join(out, "requests.ndjson"), "utf8").trim().split("\n")) {
+    const rec = JSON.parse(line);
+    assert.ok(rec.schedAt > 0 && rec.doneAt > rec.schedAt && rec.requests.every((q) => q.sentAt >= rec.schedAt && q.doneAt >= q.sentAt), line);
+  }
   assert.ok(summary.workloads.every((w) => w.verdict === "inconclusive" && w.winners.length === 0));
   for (const f of ["calls.ndjson", "requests.ndjson", "references.ndjson", "outcomes.ndjson", "warmup.ndjson", "provenance.json", "frozen/SHA256SUMS"]) assert.ok(fs.existsSync(path.join(out, f)), f);
   const provenanceText = fs.readFileSync(path.join(out, "provenance.json"), "utf8");
