@@ -255,8 +255,18 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
         Map.get(cursor.effect_context, :steer_preview, []) ++
         :queue.to_list(cursor.supported_deferred[{1, :ordinary}])
 
-    Enum.any?(listed, accepts?) or
+    Enum.any?(listed, &(first_tier?(&1) and accepts?.(&1))) or
       Enum.any?(cursor.descriptors, &ready_route?(cursor, &1, accepts?))
+  end
+
+  @doc """
+  Whether a channel's circuit and rest allow a first-tier send, read now: a list keeps the order it
+  was selected in, and a cursor may hold channels it passed earlier.
+  """
+  @spec first_tier?(Channel.t()) :: boolean()
+  def first_tier?(%{instance_id: instance_id, transport: transport}) do
+    {circuit_state, rate_limited?} = InstanceState.read_candidate_gate(instance_id, transport)
+    candidate_tier(instance_id, transport, circuit_state, rate_limited?) == 1
   end
 
   defp ready_route?(cursor, descriptor, accepts?) do

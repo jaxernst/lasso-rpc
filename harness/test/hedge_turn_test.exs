@@ -2,6 +2,7 @@ defmodule Lasso.Harness.HedgeTurnTest do
   use ExUnit.Case, async: false
   import Lasso.Test.Harness.Hedged
   alias Lasso.Core.Support.CircuitBreaker
+  alias Lasso.Core.Support.CircuitBreaker.Snapshot
   alias Lasso.Test.CircuitBreakerHelper
   alias Lasso.Test.Harness.{Fleet, Settle}
 
@@ -112,6 +113,23 @@ defmodule Lasso.Harness.HedgeTurnTest do
   test "a failed hedge leaves its provider a fresh send beside an allow list without the method" do
     listed = %{"capabilities" => %{"supported_methods" => ["eth_blockNumber"]}}
     third_unavailable(fn _world, _third -> :ok end, [%{}, %{}, listed])
+  end
+
+  # A route recovering from refused connections keeps its place in the order, so it is a third
+  # provider to go to. The second one's fresh send would fail and be the read's last.
+  test "a failed hedge leaves the last try to a third provider back from refused connections" do
+    {today, hedged} =
+      both(3, fn world ->
+        [first, second, third] = world.fleets
+        behave(world, first, "eth_getBalance", :hang)
+        behave(world, second, "eth_getBalance", [{1_000, @missing}, {:infinity, @broken}])
+        behave(world, third, "eth_getBalance", @answer)
+        half_open!(world, third)
+        read(world)
+      end)
+
+    assert {today.reply, today.calls} == {{:ok, "0x20"}, [1, 1, 1]}
+    assert {hedged.reply, hedged.calls} == {{:ok, "0x20"}, [1, 1, 1]}
   end
 
   # eth_getLogs has 5 s, so the first try is cut at 3 s. The hedge can't connect, so it costs no
@@ -236,6 +254,36 @@ defmodule Lasso.Harness.HedgeTurnTest do
         read(world)
       end)
     end)
+  end
+
+  # Refuses connections until the circuit opens, then listens again and waits out the cooldown.
+  defp half_open!(world, fleet) do
+    circuit = {instance(world, fleet), :http}
+    :ok = Fleet.suspend_listener(fleet)
+
+    Settle.await("refused connections open the circuit", fn ->
+      pinned(world, fleet, "web3_clientVersion", [], @answer)
+      circuit_state(circuit, :open)
+    end)
+
+    :ok = Fleet.resume_listener(fleet)
+    Settle.await("the circuit is half-open", fn -> circuit_state(circuit, :half_open) end)
+  end
+
+  defp circuit_state(circuit, state) do
+    case Snapshot.lookup(circuit) do
+      {:ok,
+       %{
+         state: ^state,
+         opened_by_category: :connect_failure,
+         control_health: :healthy,
+         half_open_inflight: 0
+       }} ->
+        {:ok, state}
+
+      other ->
+        {:pending, other}
+    end
   end
 
   defp fresh_send(calls, run) do
