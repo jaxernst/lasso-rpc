@@ -122,7 +122,7 @@ defmodule DownstreamHostTest do
     engine = Process.whereis(Lasso.Supervisor)
     start_time = Application.fetch_env!(:lasso, :start_time)
     tables = owned_tables(engine)
-    assert Map.has_key?(tables, :lasso_fleet_views)
+    assert Enum.any?(tables, &match?({:lasso_fleet_views, _id}, &1))
 
     # Ensure resetting the millisecond clock would be observable.
     Process.sleep(2)
@@ -202,8 +202,9 @@ defmodule DownstreamHostTest do
     ArgumentError -> {:error, :endpoint_starting}
   end
 
+  # Unnamed tables can share a name, so each table counts by its id.
   defp owned_tables(engine) do
-    for table <- :ets.all(), :ets.info(table, :owner) == engine, into: %{} do
+    for table <- :ets.all(), :ets.info(table, :owner) == engine, into: MapSet.new() do
       {:ets.info(table, :name), :ets.info(table, :id)}
     end
   end

@@ -44,6 +44,19 @@ keep their order. A valid `null` block or empty logs answer can use the
 separate one-send missing-block recovery. An upstream error leaves that
 allowance available.
 
+A `null` for the `latest` block is passed on by default. A provider at the head
+can give one when its backend hasn't stored the block it just announced. A chain
+that sets `retry_null_latest: true` gives `eth_getBlockByNumber`,
+`eth_getBlockReceipts` and `eth_getBlockTransactionCountByNumber` for `latest`
+the same one-send recovery: Lasso asks one other provider whose fresh head is
+within the chain's head band of the highest fresh head among the providers that
+serve the method, inside the request's deadline and dispatch budget. A route
+without a fresh head of its own uses its provider's other transport. If that
+provider also answers `null`, fails or can't be used, the client gets the
+original `null`. Other block tags, transaction and receipt lookups, empty logs
+up to `latest`, requests pinned to one provider and requests under `head_policy`
+keep their first answer.
+
 ## Declared capabilities
 
 An operator's capability declaration is a fact about the provider. A provider
@@ -362,11 +375,12 @@ Orders reliable upstreams by a weighted random permutation over each upstream's 
   weight = (best_mean / candidate_mean)^beta
   ```
   The mean covers successes and timeouts, each at the time it took, so a timeout counts the wait it spent before failing over. Errors that return without a timeout, rate limits and neutral answers leave it alone: an upstream whose failures are timeouts pays for them in its weight, while failing fast cannot lower an upstream's mean
+- For 10 seconds after an upstream of this profile and chain refuses for capacity, upstreams within four times the quickest mean weigh the same instead. See [Provider Selection](ARCHITECTURE.md#provider-selection)
 - Generates the permutation with exponential-race keys: `-log(U) / weight`
 - Places upstreams in this order: (1) a weighted permutation of the upstreams with current latency evidence; (2) the upstreams without it, none yet or only expired evidence, shuffled; (3) upstreams whose evidence is unreliable (three consecutive failures, or recent success probability below 0.75), ordered among themselves the same way
 - Applies reliability as a boundary, not a weight multiplier
 - Bounds the ranking, not every dispatch order: among upstreams that are not unreliable, none without current latency evidence ranks ahead of one with it, but health tiering runs afterwards and can move a measured upstream with a half-open circuit behind unmeasured ones. A [stale-route hedge](#stale-route-hedge) measures the unmeasured ones
-- Uses no latency floor or weight floor
+- Uses no latency floor or weight floor in ordinary ranking; only the 10 seconds of even weights above use a floor
 - When no candidate qualifies, emits an availability degradation; the ordering is unchanged
 
 **Configuration**:
