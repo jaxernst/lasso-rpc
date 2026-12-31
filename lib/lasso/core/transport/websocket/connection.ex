@@ -2128,6 +2128,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   defp schedule_close_recovery(state, :reconnect),
     do: schedule_reconnect(state)
 
+  # 1013 is the provider asking for a later try, so it waits whatever its reason says.
   defp close_recovery(1013, _matched, _stable), do: :rate_limited
   defp close_recovery(code, :auth, _stable) when code in [1003, 1008], do: :terminal
   defp close_recovery(code, :capacity, _stable) when code in [1003, 1008], do: :rate_limited
@@ -2167,7 +2168,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   defp authentication_close?(reason) when is_binary(reason) and byte_size(reason) <= 123 do
     Regex.match?(
-      ~r/unauthori[sz]ed|forbidden|(?:authentication|authorization|auth) (?:failed|denied|rejected|required)|(?:invalid|expired|missing) (?:api.?key|token)|(?:api.?key|token) (?:is )?(?:missing|required)|access denied/i,
+      ~r/unauthori[sz]ed|forbidden|(?:authentication|authorization|auth) (?:failed|denied|rejected|required)|(?:invalid|expired|missing) (?:api.?key|(?:api.?)?token)|(?:api.?key|token) (?:is )?(?:missing|required)|access denied/i,
       reason
     )
   end
