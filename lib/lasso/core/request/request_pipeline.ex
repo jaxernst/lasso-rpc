@@ -1241,8 +1241,13 @@ defmodule Lasso.RPC.RequestPipeline do
               else: {nil, [], ctx, []}
         end
 
+      # Too late to look for a provider: a read that was sent answers as fallback does with none
+      # left, usually with its last attempt's error.
       closed ->
-        {nil, {:capture_closed, closed}, ctx, []}
+        if closed == :deadline_exhausted and RequestContext.dispatch_count(ctx) > 0 and
+             RequestContext.execution_safety(ctx) == :replay_safe,
+           do: {nil, [], ctx, []},
+           else: {nil, {:capture_closed, closed}, ctx, []}
     end
   end
 
