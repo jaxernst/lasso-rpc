@@ -3859,7 +3859,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     instance = Providers.Catalog.lookup_instance_id("public", chain, provider)
     scope = AttemptProjection.scope_state("public", chain)
 
-    case AttemptProjection.route_state(scope, instance, :http, "system") do
+    case AttemptProjection.route_state(scope, instance, :http, "system_basic") do
       nil -> 0
       row -> row.total_failures
     end
