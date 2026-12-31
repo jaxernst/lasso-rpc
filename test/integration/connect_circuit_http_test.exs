@@ -560,7 +560,7 @@ defmodule Lasso.ConnectCircuitHTTPTest do
   end
 
   # Lets a held refusal end the attempt in time, but keeps the request from reading it until the
-  # poll's three seconds are over.
+  # poll's deadline is over.
   defp read_refusal_after_deadline(chain, instance, reason) do
     assert_receive {:refusing, held, attempt, runner}, 5_000
     attempt_ref = Process.monitor(attempt)
@@ -571,31 +571,41 @@ defmodule Lasso.ConnectCircuitHTTPTest do
         nil -> flunk("the attempt ended while its refusal was held")
       end
 
-    last = head_checks(chain, instance).last_poll_time
     :erlang.suspend_process(runner)
 
-    try do
-      send(held, :continue)
-      assert_receive {:DOWN, ^attempt_ref, :process, ^attempt, :normal}, 5_000
-      Process.sleep(3_500)
-      {:messages, messages} = Process.info(runner, :messages)
+    last =
+      try do
+        send(held, :continue)
+        last = head_checks(chain, instance).last_poll_time
+        assert_receive {:DOWN, ^attempt_ref, :process, ^attempt, :normal}, 5_000
 
-      # The runner reads its messages in order. The refusal comes before the attempt's own cutoff,
-      # so only the request's own check can find the deadline passed.
-      assert [{_task_ref, %RequestOwner.AttemptCompletion{} = ending}, {_, ^cutoff_ref, _}] =
-               Enum.filter(messages, fn
-                 {_task_ref, %RequestOwner.AttemptCompletion{}} -> true
-                 {:request_owner_cutoff, ^cutoff_ref, _token} -> true
-                 _other -> false
-               end)
+        Eventually.assert_eventually(
+          fn ->
+            {:messages, messages} = Process.info(runner, :messages)
+            Enum.any?(messages, &match?({:request_owner_cutoff, ^cutoff_ref, _token}, &1))
+          end,
+          timeout: 10_000
+        )
 
-      assert %JError{category: :local_capacity_rejection, data: %{reason: ^reason}} =
-               elem(ending.result, 1)
+        {:messages, messages} = Process.info(runner, :messages)
 
-      assert ending.completed_at_us < deadline_us
-    after
-      :erlang.resume_process(runner)
-    end
+        # The runner reads its messages in order. The refusal comes before the attempt's own cutoff,
+        # so only the request's own check can find the deadline passed.
+        assert [{_task_ref, %RequestOwner.AttemptCompletion{} = ending}, {_, ^cutoff_ref, _}] =
+                 Enum.filter(messages, fn
+                   {_task_ref, %RequestOwner.AttemptCompletion{}} -> true
+                   {:request_owner_cutoff, ^cutoff_ref, _token} -> true
+                   _other -> false
+                 end)
+
+        assert %JError{category: :local_capacity_rejection, data: %{reason: ^reason}} =
+                 elem(ending.result, 1)
+
+        assert ending.completed_at_us < deadline_us
+        last
+      after
+        :erlang.resume_process(runner)
+      end
 
     Eventually.assert_eventually(
       fn -> head_checks(chain, instance).last_poll_time != last end,
