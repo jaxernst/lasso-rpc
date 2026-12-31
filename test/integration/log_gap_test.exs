@@ -351,7 +351,7 @@ defmodule Lasso.Integration.LogGapTest do
 
   # The chain's block at the height has none of the wanted logs, and the first provider says so.
   describe "a replaced block that had logs" do
-    test "is not asked about once a newer header shows it left the chain", %{
+    test "is not asked about once its replacement is held too", %{
       chain: chain,
       tip: replaced
     } do
@@ -360,9 +360,8 @@ defmodule Lasso.Integration.LogGapTest do
       add_upstreams(chain, [{"a", []}, {"b", [row(replaced, log())]}])
       for header <- [replaced, tip, next], do: hold(chain, "a", header)
 
-      check = get_logs(chain, 1)["lasso_meta"]["log_check"]
-      assert %{"bloom_check" => "agreed", "bloom_blocks" => [%{"hash" => hash}]} = check
-      assert hash == tip["hash"]
+      assert get_logs(chain, 1)["result"] == []
+      assert_looked("a", :unchecked, :contested, false)
       assert asked() == %{"a" => 1}
     end
 
@@ -383,15 +382,15 @@ defmodule Lasso.Integration.LogGapTest do
       chain: chain,
       tip: replaced
     } do
-      tip = header(@tip, [], extra: 1)
-      next = header(@tip + 1, [], parent: tip)
+      # As feeds do, it goes on to the next block without sending the one that took the height.
+      next = header(@tip + 1, [], parent: header(@tip, [], extra: 1))
 
       reorganized = fn _filter ->
-        for header <- [tip, next], do: hold(chain, "a", header)
+        hold(chain, "a", next)
         [row(replaced, log())]
       end
 
-      assert_kept(chain, replaced, reorganized, :different_block)
+      assert_kept(chain, replaced, reorganized, :contested)
     end
 
     # The worst case: nothing Lasso holds says the block was replaced. The reply is unverified and

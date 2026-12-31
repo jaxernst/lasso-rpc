@@ -64,8 +64,11 @@ defmodule LassoCore.LogGapTest.Data do
     do: %{result: :gap, reason: reason, blocks: Enum.map(numbers, &block/1)}
 
   def replaced(blocks), do: %{result: :replaced, reason: nil, blocks: blocks}
-  def agreed(blocks, reason \\ nil), do: %{result: :agreed, reason: reason, blocks: blocks}
-  def unchecked(reason), do: %{result: :unchecked, reason: reason, blocks: []}
+  def agreed(blocks), do: %{result: :agreed, reason: nil, blocks: blocks}
+
+  def unchecked(reason, agreed \\ []),
+    do: %{result: :unchecked, reason: reason, blocks: agreed}
+
   def not_needed, do: %{result: :not_needed, reason: nil, blocks: []}
 
   def hex(bytes), do: "0x" <> Base.encode16(bytes, case: :lower)
@@ -124,14 +127,24 @@ defmodule LassoCore.LogGapTest do
     {"a row at each of the newest two heights needs no header", request(@wide), [], [99, 100],
      {:serve, not_needed()}},
     {"the newest header has not arrived", request(@wide), [header(99, bloom: :no)], [],
-     {:serve, agreed([block(99)], :no_header)}},
+     {:serve, unchecked(:no_header, [block(99)])}},
     {"the newest block missing from a wide range", request(@wide),
      [header(100), header(99), header(98, bloom: :no)], [40, 99], {:ask, gap([100])}},
     {"two suspect heights, newest first", request(@wide), [header(99), header(100)], [40],
      {:ask, gap([100, 99])}},
-    {"agreed heights beside an unchecked one name its reason", request(@wide),
+    {"a height that agreed beside an unchecked one is listed, not agreed", request(@wide),
      [header(100, fill: 1900), header(99, bloom: :no)], [],
-     {:serve, agreed([block(99)], :bloom_full)}},
+     {:serve, unchecked(:bloom_full, [block(99)])}},
+    {"two blocks at the newest height above one that agrees", request(@wide),
+     [
+       header(100, bloom: :no),
+       header(100, fork: 1, operator: "three"),
+       header(99, bloom: :no)
+     ], [], {:serve, unchecked(:contested, [block(99)])}},
+    {"the older height unchecked below one that agrees", request(@wide),
+     [header(100, bloom: :no)], [], {:serve, unchecked(:no_header, [block(100)])}},
+    {"a row at one height and agreement at the other", request(@wide),
+     [header(99, bloom: :no)], [100], {:serve, agreed([block(99)])}},
     {"a suspect height outweighs a full bloom", request(@wide),
      [header(100, fill: 1900), header(99)], [], {:ask, gap([99])}},
     {"two blocks at the newest height", request(@one),
@@ -139,11 +152,12 @@ defmodule LassoCore.LogGapTest do
     {"two blocks at the newest height, one ruling the filter out", request(@one),
      [header(100), header(100, fork: 1, operator: "three", bloom: :no)], [],
      {:serve, unchecked(:contested)}},
-    {"a replaced block beside the one on the chain is passed over", request(@one),
-     [header(100, fork: 1, on_chain: false, bloom: :no), header(100)], [], {:ask, gap([100])}},
-    {"a replaced block with a match beside an empty one on the chain", request(@one),
+    {"a replaced block beside a suspect one on the chain", request(@one),
+     [header(100, fork: 1, on_chain: false, bloom: :no), header(100)], [],
+     {:serve, unchecked(:contested)}},
+    {"a replaced block beside one on the chain that rules the filter out", request(@one),
      [header(100, fork: 1, on_chain: false), header(100, bloom: :no)], [],
-     {:serve, agreed([block(100)])}},
+     {:serve, unchecked(:contested)}},
     {"a block not on the held chain", request(@one), [header(100, on_chain: false)], [],
      {:serve, unchecked(:contested)}},
     {"a row at a contested height needs nothing", request(@one),
@@ -158,7 +172,7 @@ defmodule LassoCore.LogGapTest do
      [header(100), header(100, fork: 1)], [], {:serve, unchecked(:contested)}},
     {"a search by the hash of a replaced block", request({:hash, hash(100, 1)}),
      [header(100), header(100, fork: 1, on_chain: false)], [],
-     {:serve, unchecked(:different_block)}}
+     {:serve, unchecked(:contested)}}
   ]
 
   for {name, request, held, present, expected} <- @first do
@@ -266,7 +280,7 @@ defmodule LassoCore.LogGapTest do
     # 4. The block is still on the held chain.
     {"the block was replaced while the second provider answered", request(@one), gap([100]),
      [header(100, on_chain: false), header(100, fork: 1)], [], answer([row(100)]),
-     {:first, gap([100], :different_block)}},
+     {:first, gap([100], :contested)}},
     {"another block claims the height while the second provider answers", request(@one),
      gap([100]), [header(100), header(100, fork: 1, operator: "three")], [], answer([row(100)]),
      {:first, gap([100], :contested)}},
@@ -274,10 +288,13 @@ defmodule LassoCore.LogGapTest do
      [header(100, on_chain: false)], [], answer([row(100)]), {:first, gap([100], :contested)}},
     {"the logs are the replaced block's and the chain's block is held too", request(@one),
      gap([100]), [header(100, fork: 1, on_chain: false), header(100)], [],
-     answer([row(100, 0, fork: 1)]), {:first, gap([100], :different_block)}},
-    {"a replaced block beside the one on the chain is passed over", request(@one), gap([100]),
-     [header(100, fork: 1, on_chain: false, operator: "three"), header(100)], [],
-     answer([row(100)]), {:second, replaced([block(100)])}},
+     answer([row(100, 0, fork: 1)]), {:first, gap([100], :contested)}},
+    {"the logs are the chain's block's and a replaced one is held too", request(@one),
+     gap([100]), [header(100, fork: 1, on_chain: false, operator: "three"), header(100)], [],
+     answer([row(100)]), {:first, gap([100], :contested)}},
+    {"another height it adds rows at has two blocks", request(@wide), gap([100]),
+     [header(100), header(70), header(70, fork: 1, on_chain: false)], [],
+     answer([row(70), row(100)]), {:first, gap([100], :contested)}},
     {"the header was dropped while the second provider answered", request(@one), gap([100]), [],
      [], answer([row(100)]), {:first, gap([100], :no_header)}},
     {"another block took the height and the second answer has its logs", request(@one),

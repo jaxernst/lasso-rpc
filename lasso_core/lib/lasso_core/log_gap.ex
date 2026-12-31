@@ -13,10 +13,10 @@ defmodule LassoCore.LogGap do
   headers up again for `second/5`, since the block may have been replaced while the second provider
   answered.
 
-  A height is judged by the one block held there that is on the held chain. A replaced block is
-  passed over. When two blocks at a height are both on it, because the newest headers disagree, or
-  when none is, the height is contested and the first answer stands: an empty answer from the chain
-  must not be replaced by the logs of a block that has left it.
+  A height is judged by the one block held there. When the held headers name two, or the one has
+  left the held chain, the height is contested and the first answer stands: an empty answer from
+  the chain must not be replaced by the logs of a block that has left it, and one provider's longer
+  chain doesn't settle which block that is.
 
   The second answer is served only when it holds the whole first answer and a held header supports
   each row it adds. No finding verifies an answer: a bloom shows neither that a log exists nor how
@@ -88,9 +88,11 @@ defmodule LassoCore.LogGap do
           | :check_failed
           | LogProof.filter_reason()
   @typedoc """
-  `:agreed` lists the blocks whose bloom rules the filter out, and carries the reason of the newest
-  height looked at that went unchecked, if any. `:gap` lists the suspect blocks and why the first answer
-  stands. `:replaced` lists the blocks the second answer adds. `from` is whose header it was.
+  `:agreed` lists the blocks whose bloom rules the filter out, one for every height looked at that
+  has no row. It says the answer agrees with those headers, not that they are the chain's.
+  `:unchecked` carries the reason of the newest height that went unchecked, and lists any blocks
+  that agreed beside it. `:gap` lists the suspect blocks and why the first answer stands.
+  `:replaced` lists the blocks the second answer adds. `from` is whose header it was.
   """
   @type finding :: %{
           result: :not_needed | :agreed | :unchecked | :gap | :replaced,
@@ -106,7 +108,7 @@ defmodule LassoCore.LogGap do
   def first(%{span: span, values: values}, held, present) do
     heights =
       :lists.map(
-        fn number -> height(at(held, span, number), values, Map.has_key?(present, number)) end,
+        fn number -> height(at(held, number), values, Map.has_key?(present, number)) end,
         looked(span, held)
       )
 
@@ -116,8 +118,8 @@ defmodule LassoCore.LogGap do
 
     cond do
       suspects != [] -> {:ask, finding(:gap, :no_answer, suspects)}
-      agreed != [] -> {:serve, finding(:agreed, newest(unchecked), agreed)}
-      unchecked != [] -> {:serve, finding(:unchecked, newest(unchecked), [])}
+      unchecked != [] -> {:serve, finding(:unchecked, newest(unchecked), agreed)}
+      agreed != [] -> {:serve, finding(:agreed, nil, agreed)}
       heights == [] and Map.keys(present) == [] -> {:serve, finding(:unchecked, :no_header, [])}
       true -> {:serve, finding(:not_needed, nil, [])}
     end
@@ -166,14 +168,14 @@ defmodule LassoCore.LogGap do
     end
   end
 
-  # The headers of the one block that stands for a height, if the request covers that block.
-  defp at(held, span, number) do
+  # The headers of the one block held at a height, if it is on the held chain.
+  defp at(held, number) do
     at_height = :lists.filter(fn %{number: height} -> height == number end, held)
-    on_chain = :lists.filter(fn %{on_chain: on_chain?} -> on_chain? end, at_height)
 
-    case :lists.uniq(hashes(on_chain)) do
-      [hash] -> if covers?(span, number, hash), do: {:ok, on_chain}, else: :different_block
-      _none_or_two -> if at_height == [], do: :no_header, else: :contested
+    case {:lists.uniq(hashes(at_height)), at_height} do
+      {[], []} -> :no_header
+      {[_hash], [%{on_chain: true} | _]} -> {:ok, at_height}
+      _two_or_replaced -> :contested
     end
   end
 
@@ -287,9 +289,9 @@ defmodule LassoCore.LogGap do
         :partial_block
 
       true ->
-        with {:ok, [%{hash: on_chain} | _] = headers} <- at(held, span, number) do
+        with {:ok, [%{hash: only} | _] = headers} <- at(held, number) do
           cond do
-            on_chain != hash -> :different_block
+            only != hash -> :different_block
             not Map.has_key?(carried, key) -> :bloom_disagrees
             true -> independent(headers, operator)
           end
@@ -328,7 +330,6 @@ defmodule LassoCore.LogGap do
   end
 
   defp newest([reason | _]), do: reason
-  defp newest([]), do: nil
 
   defp block(%{number: number, hash: hash, from: from}),
     do: %{number: number, hash: hash, from: from}

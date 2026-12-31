@@ -39,8 +39,8 @@ Only receipts prove logs wrong; a header never does. When an answer names a diff
 A provider can answer for a block before it has indexed that block's logs, and leave them out without an error. With `verify_logs: light`, Lasso looks for that at the newest two heights of every `eth_getLogs` search, whatever its width, and at the block of a search by hash. It never fetches a header or receipts.
 
 1. An answer with rows at those heights is served at once.
-2. Where it has none, Lasso looks at the bloom of the header it holds for that block, from the `newHeads` feeds it already reads. With no header held, the answer is served at once.
-3. If the bloom rules the filter out, answer and header agree, and the answer is served at once. A bloom too full to tell is skipped: when chance alone would match the filter more than 1 time in 40, judged by the bits set and the number of values in the filter's shortest list.
+2. Where it has none, Lasso looks at the bloom of the header it holds for that block, from the `newHeads` feeds it already reads. With no header held, the answer is served at once. So it is when the held headers name two blocks at that height, whichever chain is longer, or when the one they name has left the chain.
+3. If the bloom rules the filter out, the answer agrees with that header and is served at once. A bloom too full to tell is skipped: when chance alone would match the filter more than 1 time in 40, judged by the bits set and the number of values in the filter's shortest list.
 4. If the bloom leaves room for a match, Lasso asks one provider of another operator for the same logs, once per request. The first answer waits at most 500 ms, reading both answers included, so a very large answer is served without the comparison.
 
 The second answer is served only when all of this holds. Otherwise, or when it's late or fails, the first is.
@@ -60,11 +60,11 @@ The second answer is served only when all of this holds. Otherwise, or when it's
 | Field | Meaning |
 |---|---|
 | `verify_logs` | `light` |
-| `bloom_check` | `not_needed`: rows at each height looked at. `agreed`: a bloom rules the filter out where there were none. `unchecked`: nothing could be said. `gap`: a bloom leaves room for logs the served answer doesn't have. `replaced`: the second answer is the one served. |
-| `bloom_reason` | For `unchecked`, and for `agreed` when another height went unchecked, why. For `gap`, why the first answer stands, such as `same_answer`, `no_answer` or `no_candidate`. |
-| `bloom_blocks` | Up to 4 of the blocks this is about, each with its `number`, `hash` and `header_provider`. The provider is null when the header came from one outside the request's profile. |
+| `bloom_check` | `not_needed`: rows at each height looked at. `agreed`: at every height looked at without rows, the bloom of the header named in `bloom_blocks` rules the filter out. `unchecked`: at least one height couldn't be judged. `gap`: a bloom leaves room for logs the served answer doesn't have. `replaced`: the second answer is the one served. |
+| `bloom_reason` | For `unchecked`, why, at the newest such height: for example `no_header`, `contested` or `bloom_full`. For `gap`, why the first answer stands, such as `same_answer`, `no_answer` or `no_candidate`. |
+| `bloom_blocks` | Up to 4 of the blocks this is about, each with its `number`, `hash` and `header_provider`. For `unchecked`, those that did agree. The provider is null when the header came from one outside the request's profile. |
 
-A `gap` isn't proof of a missing log: the bloom may have matched by chance.
+A `gap` isn't proof of a missing log: the bloom may have matched by chance. `agreed` isn't proof of a complete answer: it means the answer agrees with the headers named, and their hashes are there to compare with a node you trust.
 
 ### What it doesn't catch
 
@@ -73,6 +73,7 @@ A `gap` isn't proof of a missing log: the bloom may have matched by chance.
 - **A block whose bloom is too full,** as busy chains' often are.
 - **A gap further back than the newest two heights,** or in a search with a tag such as `latest` as a bound.
 - **A second provider that lies.** One that copies the held block's hash and invents a log the bloom leaves room for has its answer served.
+- **A false header.** If the only header held at a height is of a block that isn't on the chain, `light` can still say `agreed`.
 - **A replaced block nobody has reported.** If every header Lasso holds at the height and the second provider are on a block that was replaced, that block's logs replace a right empty answer. Compare the hash in `bloom_blocks` with a node you trust if that matters.
 
 Use `full` where a wrong log costs more than extra reads.
