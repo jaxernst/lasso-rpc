@@ -78,27 +78,10 @@ chains:
 | `chain_id` | integer | Yes | EIP-155 chain ID |
 | `name` | string | No | Display name (defaults to chain key) |
 | `head_policy` | string | No | `off` (default), `local` (one running instance), or `global` ([durable fleet setup](BLOCK_CONTINUITY_OPERATIONS.md)). Covers block choice, not automatic pinning of state reads. |
-| `verify_logs` | string | No | `off` (default) or `full`, which checks `eth_getLogs` answers against block evidence. See [Log verification](#log-verification). |
+| `verify_logs` | string | No | `off`, the only value this release accepts. A profile that sets `full` is refused when it loads or is published. |
+| `retry_null_latest` | boolean | No | `false` (default) or `true`, which asks one more provider when `eth_getBlockByNumber`, `eth_getBlockReceipts` or `eth_getBlockTransactionCountByNumber` for `latest` answers `null`. See [Missing-block failover](ROUTING.md#missing-block-failover). |
 | `block_time_ms` | integer | No | Average block time in milliseconds. Head comparison uses it to credit observations and size the head band and reference window, and with `head_policy` on it sets the floor lifetime (2 s plus one block time). Without it, all of these use the value for the chain ID in the copy of `config/profiles/public.yml` that Lasso was built with (a `public.yml` edited or mounted later does not change it), or 12000 for a chain Lasso does not ship. In that last case a chain with at least two upstreams gets a warning, logged when the node first publishes the chain and again after its configuration changes or the node restarts. An explicit value always wins. Head-poll intervals and observation freshness read only this field, never the shipped value. See [Head freshness](ROUTING.md#head-freshness). |
-
-### Log verification
-
-`verify_logs` is `off` by default. Each profile sets the level per chain, and no bundled profile
-turns it on. With `full`, Lasso checks client `eth_getLogs` requests whose filter names one block hash,
-or an inclusive numeric range of one or two blocks, against those blocks' headers and receipts.
-Wider ranges and Lasso's own reads are never checked.
-
-`verified` means the logs match the block's receipts and two providers run by different operators, as far as their addresses show, named that block, or the caller named it by hash. It doesn't mean every provider was asked, or that the block is final: near the tip, two providers can both be on a block that is later replaced.
-
-A first answer with no logs for a numbered block whose receipts hold a matching one gives the client a
-retryable error, since Lasso can't tell whether the answer left them out or the block was replaced.
-The same error ends a request when a later provider has logs for a block where the answer being held has
-none, and the two can't be settled. A retry can give the same error.
-
-Evidence reads count against your provider plans, and an answer can wait up to 500 ms for them.
-[Log verification](LOG_VERIFICATION.md) says what each verdict means, how Lasso tells operators
-apart, and the limits; [Log evidence check](ARCHITECTURE.md#log-evidence-check) says how evidence
-is read.
+| `timeouts` | mapping | No | Milliseconds a method's request may take on this chain, by method name, or `"*"` for every other method, from 1 to 300000. See [Timeouts](#timeouts). |
 
 ### HTTP chain identity
 
@@ -204,6 +187,81 @@ Limits:
 A shorter `chain_identity_interval_ms` narrows the scheduled window at the cost
 of one `eth_chainId` call per upstream per interval: 48 a day at the default, 288
 a day at 5 minutes, plus any probes that request timeouts or far heads ask for.
+
+### Timeouts
+
+Each request has one deadline for all its tries, set by its method. A chain's
+`timeouts` change it for that chain, and a reload applies them to new requests:
+
+```yaml
+chains:
+  ethereum:
+    timeouts:
+      eth_getLogs: 60000
+      debug_traceBlockByNumber: 120000
+```
+
+To set every other method at once, use `"*"`, in quotes because YAML reads a bare
+`*` as an alias:
+
+```yaml
+    timeouts:
+      "*": 20000
+      eth_getLogs: 60000
+```
+
+A method's own value wins, then `"*"`, then its default. `"*"` replaces every
+default, shorter or longer: here `debug_traceBlock` drops from 45 s to 20 s and
+`eth_blockNumber` rises from 1 s, so a provider that hangs can hold a head read for
+12 s instead of 0.6 s before Lasso tries another channel. It covers transaction sends
+and WebSocket subscribes too. `default` is not a fallback: it's read as a method
+name.
+
+A timeout is the deadline for the whole request, not for each try. Lasso limits
+single tries itself, inside that deadline, as described below.
+
+Without a value or a `"*"`, a method keeps its default: 1 s for `eth_blockNumber`,
+`eth_chainId`, `net_version` and `web3_clientVersion`; 2 s for balances, nonces,
+code, gas price, blocks, transactions by hash and `eth_newFilter`; 3 s for
+`eth_getTransactionReceipt`; 5 s for `eth_call`, `eth_estimateGas`, `eth_getLogs`
+and `eth_getFilterLogs`; 10 s for `eth_getProof` and any other method; 30 s for
+`debug_traceTransaction` and 45 s for `debug_traceBlock`.
+
+- A read can make up to three tries inside its deadline, each on a different channel.
+  A channel is one provider over one transport, so a provider with both HTTP and
+  WebSocket can be two. When another eligible channel is left, the first try waits at
+  most 60% of the deadline, then Lasso gives up on it and tries the next channel with
+  the time left. With no other channel, the first try gets the whole deadline.
+- So when a read has more than one eligible channel, even on one provider, set the
+  limit to at least 1.7 times what the read takes. Under a 60 s limit, a read that
+  takes 40 s on every channel fails, because the first try gets 36 s and the second
+  24 s; under 70 s the first try has 42 s and answers. With only one eligible channel,
+  the limit only has to exceed what the read takes.
+- A longer timeout also lets a provider that hangs hold a read for longer: 36 s of a
+  60 s limit. The given-up try doesn't count against its circuit breaker.
+- Each try of an `eth_sendRawTransaction` waits at most 60% of the time left, even
+  when there is no other provider to try.
+- A read or an `eth_sendRawTransaction` that was sent and got no answer in time
+  normally fails with `-32007`. Don't rely on that code for every expired deadline:
+  an `eth_subscribe` or `eth_unsubscribe` can get `-32000` with the message
+  `Request outcome unavailable after owner exit`, other sends and unknown methods can
+  get the [indeterminate error](API_REFERENCE.md#route-errors-and-metadata),
+  and a request that was never sent gets a different code.
+- Set your client's own timeout above the deadline, or it hangs up first. A load
+  balancer or proxy in front of Lasso with a 60 s idle limit cuts a longer request
+  whatever Lasso allows, so raise its limit too. Over HTTP/2, Lasso can't raise
+  its own 60 s limit either: a request is cut once the connection carries nothing
+  for 60 s, so a client that waits longer in silence should use HTTP/1.1.
+- An HTTP/1.1 connection normally closes after 60 s with nothing received. Once a
+  request whose deadline is over 55 s has been read, Lasso raises that limit for
+  the request to its deadline plus 5 s, or a batch's longest, and the connection
+  goes back to 60 s when the request ends, with an answer, an error or a timeout.
+  A client that stalls while sending its body is still cut at 60 s.
+- A value, `"*"` included, applies to client requests on this chain.
+  Lasso's own head polls, subscription backfill and latency hedges keep the defaults.
+- A load or reload fails, naming the field, on a key that is neither a method name nor
+  `"*"`, or a value outside 1 to 300000.
+  Lasso also refuses a profile that a host application publishes with one of these.
 
 ### Monitoring
 
