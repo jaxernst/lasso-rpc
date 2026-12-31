@@ -401,8 +401,13 @@ ordinary routing and transaction-provider boundaries. Background work skips
 that tick. Refusals do not open circuits, create learned cooldowns, or count as
 provider failures. If every eligible route is budget-refused, JSON-RPC returns
 `-32005` with `data.reason: "upstream_request_budget_exhausted"` and
-`data.retry_after_ms` for the earliest refill. Mixed failures retain the ordinary
-error rules, including log-range advice. Opt-in `lasso_meta.budget_refusals`
+`data.retry_after_ms` for the earliest refill. The exception is a transaction
+send under a [`sends` route](#routes-and-reserved-providers), raw, private or
+bundle, that was sent to no upstream: it returns `-32000` with
+`data.reason: "transaction_providers_unavailable"`, `data.retryable: true`,
+`data.upstream_attempts: 0` and the same `data.retry_after_ms`; see
+[route errors](API_REFERENCE.md#route-errors-and-metadata). Mixed failures retain
+the ordinary error rules, including log-range advice. Opt-in `lasso_meta.budget_refusals`
 identifies refused provider/transport routes separately from dispatched attempts.
 Provider details show this node's rate/burst and admitted/refused totals per
 upstream. Counts reset with a fresh bucket.
