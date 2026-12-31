@@ -68,7 +68,9 @@ defmodule LassoWeb.RPCController do
 
         with {:ok, resolved_chain_id} <- resolve_chain(profile, chain_id),
              :ok <- validate_provider_override(profile, resolved_chain_id, provider_override) do
-          requested_strategy = strategy_from(conn, params)
+          requested_strategy =
+            strategy_from(conn, params) ||
+              StrategyRegistry.default_strategy(profile, resolved_chain_id, provider_override)
 
           conn =
             conn
@@ -91,7 +93,7 @@ defmodule LassoWeb.RPCController do
 
   @spec rpc_base(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def rpc_base(conn, params) do
-    rpc_with_strategy(conn, params, StrategyRegistry.default_strategy())
+    rpc_with_strategy(conn, Map.delete(params, "strategy"), nil)
   end
 
   @spec rpc_fastest(Plug.Conn.t(), map()) :: Plug.Conn.t()
@@ -598,7 +600,7 @@ defmodule LassoWeb.RPCController do
       Helpers.request_timeout(method_timeout_ms(conn, chain, method), client_timeout_ms(conn))
 
     RequestOptionsBuilder.from_conn(conn, method,
-      strategy: extract_strategy(Keyword.put_new(opts, :conn, conn)),
+      strategy: conn.assigns.provider_strategy,
       provider_override: extract_provider_override(conn, opts),
       failover_on_override: Keyword.get(opts, :failover_on_override, false),
       transport: transport_override,
@@ -622,25 +624,11 @@ defmodule LassoWeb.RPCController do
       |> Helpers.parse_timeout_ms()
   end
 
-  defp extract_strategy(opts) do
-    case Keyword.get(opts, :strategy) do
-      nil ->
-        case Keyword.get(opts, :conn) do
-          %Plug.Conn{assigns: %{provider_strategy: s}} when not is_nil(s) -> s
-          _ -> StrategyRegistry.default_strategy()
-        end
-
-      s ->
-        s
-    end
-  end
-
   defp strategy_from(conn, params) do
     conn.private[:lasso_effective_strategy] ||
       conn.assigns[:requested_provider_strategy] ||
       conn.assigns[:provider_strategy] ||
-      Helpers.normalize_strategy_token(params["strategy"]) ||
-      StrategyRegistry.default_strategy()
+      Helpers.normalize_strategy_token(params["strategy"])
   end
 
   # Determine provider override from opts, params, or header.

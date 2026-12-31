@@ -12,7 +12,7 @@ All HTTP RPC endpoints accept `POST` requests with `Content-Type: application/js
 POST /rpc/:chain
 ```
 
-Routes using the default strategy (configurable, defaults to `:balanced_fast`).
+Routes using the [`strategy`](CONFIGURATION.md#setting-the-default-strategy) the chain or profile sets, else the node's default (`:balanced_fast` unless configured).
 
 **Example:**
 

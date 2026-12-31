@@ -20,7 +20,7 @@ defmodule LassoWeb.RPCSocket do
   require Logger
 
   alias Lasso.RPC.Response.Capacity
-  alias Lasso.Config.{ConfigStore, MethodPolicy, ProfileValidator}
+  alias Lasso.Config.{ChainConfig, ConfigStore, MethodPolicy, ProfileValidator}
   alias Lasso.Core.Request.ByteBudget
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.JSONRPC.RequestValidator
@@ -95,8 +95,7 @@ defmodule LassoWeb.RPCSocket do
         profile_slug: profile_slug,
         requested_profile: params["profile"],
         chain_id: chain_id,
-        strategy: strategy || StrategyRegistry.default_strategy(),
-        requested_strategy: strategy || StrategyRegistry.default_strategy(),
+        strategy: strategy,
         provider_id: provider_id,
         client_timeout_ms: Helpers.parse_timeout_ms(params["timeout_ms"]),
         subscriptions: %{},
@@ -495,7 +494,7 @@ defmodule LassoWeb.RPCSocket do
             route = {profile, strategy, RequestOutcome.actor_scope(scope), nil}
 
             if subscription_message?(message) and
-                 {profile, strategy} != {state.profile, state.strategy} do
+                 {profile, strategy} != {state.profile, connection_strategy(state)} do
               ByteBudget.release(reservation)
               error = JError.new(-32_002, "Subscription route requires reconnecting")
               refusal(message, state, started, error, route)
@@ -531,7 +530,14 @@ defmodule LassoWeb.RPCSocket do
     end
   end
 
-  defp connection_route(state), do: {state.profile, state.strategy, state.actor_scope, nil}
+  defp connection_route(state),
+    do: {state.profile, connection_strategy(state), state.actor_scope, nil}
+
+  # Read per message, so a config reload reaches open connections.
+  defp connection_strategy(state) do
+    state.strategy ||
+      StrategyRegistry.default_strategy(state.profile, state.chain_id, state.provider_id)
+  end
 
   defp subscription_message?(%{"method" => method}),
     do: method in ["eth_subscribe", "eth_unsubscribe"]
@@ -1162,16 +1168,6 @@ defmodule LassoWeb.RPCSocket do
 
   ## Routing parameter extraction
 
-  # Map URL strategy strings to atoms (avoids String.to_atom)
-  @strategy_map %{
-    "fastest" => :fastest,
-    "load-balanced" => :load_balanced,
-    "round-robin" => :load_balanced,
-    "balanced-fast" => :balanced_fast,
-    "latency-weighted" => :balanced_fast,
-    "priority" => :priority
-  }
-
   defp extract_routing_params(nil, _params), do: {nil, nil}
 
   defp extract_routing_params(uri, _params) when is_binary(uri) do
@@ -1193,7 +1189,7 @@ defmodule LassoWeb.RPCSocket do
       # Pattern: ["ws", "rpc", segment, _chain_id_or_provider]
       # Could be strategy or chain_id - check if it's a known strategy
       ["ws", "rpc", segment, next_segment] ->
-        case Map.get(@strategy_map, segment) do
+        case Map.get(ChainConfig.strategies(), segment) do
           nil ->
             # Not a strategy, treat as ["ws", "rpc", chain_id, provider_id]
             {nil, next_segment}

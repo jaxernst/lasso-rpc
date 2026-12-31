@@ -34,6 +34,7 @@ chains:
 | `rps_limit` | integer | No | Maximum RPS offered by dashboard tester controls (default: 100) |
 | `burst_limit` | integer | No | Profile metadata (default: 500); no OSS ingress enforcement |
 | `try_hung_providers_last` | boolean | No | On reads routed by priority, try a provider last for a method it hangs on (default: false). See [Providers that hang on a method](#providers-that-hang-on-a-method) |
+| `strategy` | string | No | Routing strategy for URLs that name none, on every chain that sets no `strategy` of its own. See [Setting the default strategy](#setting-the-default-strategy) |
 
 OSS does not authenticate clients or enforce per-client request quotas. Configure authentication and inbound rate limiting at your reverse proxy. Provider quota and circuit-breaker backoff are separate routing controls.
 
@@ -97,6 +98,7 @@ chains:
 | `verify_logs` | string | No | `off` (default), or `after`, which checks `eth_getLogs` answers against block evidence after sending them. See [Log verification](LOG_VERIFICATION.md). A profile that sets `full` is refused when it loads or is published. |
 | `verify_logs_sample` | integer | No | With `verify_logs: after`, checks one answer in this many, drawn at random. Default `1`, every answer. |
 | `retry_null_latest` | boolean | No | `false` (default) or `true`, which asks one more provider when `eth_getBlockByNumber`, `eth_getBlockReceipts` or `eth_getBlockTransactionCountByNumber` for `latest` answers `null`. See [Missing-block failover](ROUTING.md#missing-block-failover). |
+| `strategy` | string | No | Routing strategy for URLs that name none. Overrides the profile's. See [Setting the default strategy](#setting-the-default-strategy). |
 | `block_time_ms` | integer | No | Average block time in milliseconds. Head comparison uses it to credit observations and size the head band and reference window, and with `head_policy` on it sets the floor lifetime (2 s plus one block time). Without it, all of these use the value for the chain ID in the copy of `config/profiles/public.yml` that Lasso was built with (a `public.yml` edited or mounted later does not change it), or 12000 for a chain Lasso does not ship. In that last case a chain with at least two upstreams gets a warning, logged when the node first publishes the chain and again after its configuration changes or the node restarts. An explicit value always wins. Head-poll intervals and observation freshness read only this field, never the shipped value. See [Head freshness](ROUTING.md#head-freshness). |
 | `timeouts` | mapping | No | Milliseconds a method's request may take on this chain, by method name, or `"*"` for every other method, from 1 to 300000. See [Timeouts](#timeouts). |
 
@@ -516,7 +518,7 @@ providers:
 
 ## Routing Strategies
 
-Strategies control how providers are selected for each request. Set via URL path segment.
+Strategies control how providers are selected for each request. Set one in the URL path, or [in the profile](#setting-the-default-strategy) for URLs that name none.
 
 | Strategy | URL Slug | Description |
 |----------|----------|-------------|
@@ -524,6 +526,34 @@ Strategies control how providers are selected for each request. Set via URL path
 | **Fastest** | `/rpc/fastest/:chain` | Lowest recent mean latency among reliability-qualified upstreams |
 | **Load Balanced** | `/rpc/load-balanced/:chain` | Randomized order with a bounded distinct-instance first pass for replay-safe fallback |
 | **Balanced Fast** | `/rpc/balanced-fast/:chain` | Weighted permutation over each reliable provider's best latency evidence |
+
+### Setting the default strategy
+
+`strategy` sets the strategy for URLs that name none, such as `/rpc/:chain` and `/ws/rpc/:chain`. This profile sends each request to your own node first and to a backup second, on the plain URL:
+
+```yaml
+---
+name: "My Profile"
+slug: "my-profile"
+strategy: priority
+---
+chains:
+  ethereum:
+    chain_id: 1
+    providers:
+      - id: "own_node"
+        url: "http://10.0.0.5:8545"
+        priority: 1
+      - id: "backup"
+        url: "https://ethereum-rpc.publicnode.com"
+        priority: 2
+```
+
+A chain can set `strategy` too. A strategy in the URL wins, then the chain's, then the profile's, then the [node-wide default](#default-strategy). A URL pinned to a provider ignores the setting.
+
+The values are the URL slugs: `priority`, `fastest`, `load-balanced` (or `round-robin`) and `balanced-fast` (or `latency-weighted`). Any other value fails validation. A reload applies to requests that arrive after it, including those on open WebSocket connections.
+
+Subscriptions always choose their upstream by `priority`, whatever the strategy. For an `eth_subscribe`, `strategy` changes only what metadata and metrics report.
 
 ### When to Use Each Strategy
 
@@ -873,7 +903,7 @@ With the scan off, this node never copies its accepted floors into the recovered
 
 ### Default Strategy
 
-Routes that name no strategy, such as `/rpc/:chain` and `/ws/rpc/:chain`, use `:balanced_fast`. To change the node-wide default:
+Routes that name no strategy, such as `/rpc/:chain` and `/ws/rpc/:chain`, use `:balanced_fast` unless their [profile or chain sets one](#setting-the-default-strategy). To change the node-wide default:
 
 ```elixir
 config :lasso, :provider_selection_strategy, :load_balanced
