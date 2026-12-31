@@ -321,10 +321,15 @@ defmodule Lasso.ConnectCircuitHTTPTest do
     send(held, :release)
   end
 
-  test "a head poll whose time runs out after Lasso's request limit refused it still counts",
+  @tag monitoring: @head_checks_only
+  test "head checks whose time runs out after Lasso's request limit refused them still count",
        ctx do
-    {instance, :http} = breaker(ctx)
-    {:ok, poll} = HttpStrategy.start(ctx.chain, instance, poll_interval_ms: 60_000)
+    {instance, :http} = breaker = breaker(ctx)
+
+    Eventually.assert_eventually(fn -> http_status(ctx.chain, ctx.a.id) == :healthy end,
+      timeout: 5_000
+    )
+
     leases = fill_admission({:http, "127.0.0.1", ctx.a.port}, instance)
     owner = self()
     handler = {__MODULE__, make_ref()}
@@ -339,8 +344,6 @@ defmodule Lasso.ConnectCircuitHTTPTest do
 
             receive do
               :continue -> :ok
-            after
-              5_000 -> raise "refused poll was not continued"
             end
           end
         end,
@@ -350,21 +353,32 @@ defmodule Lasso.ConnectCircuitHTTPTest do
     on_exit(fn -> :telemetry.detach(handler) end)
 
     try do
-      {:polling, poll} = HttpStrategy.poll(poll)
-      assert_receive {:refused, :upstream_capacity, attempt, runner}, 2_000
+      # Two counted failures in a row mark it degraded.
+      for _ <- 1..2 do
+        assert http_status(ctx.chain, ctx.a.id) == :healthy
+        assert_receive {:refused, :upstream_capacity, attempt, runner}, 5_000
 
-      # The refusal reaches the request in time, but it reads it only after the poll's three
-      # seconds are over.
-      attempt_ref = Process.monitor(attempt)
-      :erlang.suspend_process(runner)
-      send(attempt, :continue)
-      assert_receive {:DOWN, ^attempt_ref, :process, ^attempt, :normal}, 1_000
-      Process.sleep(3_000)
-      :erlang.resume_process(runner)
+        # The refusal reaches the request in time, but it reads it only after the poll's three
+        # seconds are over.
+        attempt_ref = Process.monitor(attempt)
+        :erlang.suspend_process(runner)
+        send(attempt, :continue)
+        assert_receive {:DOWN, ^attempt_ref, :process, ^attempt, :normal}, 1_000
+        Process.sleep(3_000)
+        last = head_checks(ctx.chain, instance).last_poll_time
+        :erlang.resume_process(runner)
 
-      poll = finish_poll!(poll, :error)
-      assert HttpStrategy.get_status(poll).consecutive_failures == 1
+        Eventually.assert_eventually(
+          fn -> head_checks(ctx.chain, instance).last_poll_time != last end,
+          timeout: 1_000
+        )
+      end
+
+      assert http_status(ctx.chain, ctx.a.id) == :degraded
+      assert CircuitBreaker.get_state(breaker).state == :closed
+      assert_never_probed(instance)
     after
+      :telemetry.detach(handler)
       Enum.each(leases, &UpstreamAdmission.release/1)
     end
   end
@@ -501,10 +515,6 @@ defmodule Lasso.ConnectCircuitHTTPTest do
 
   defp poll!(poll, expected) do
     {:polling, poll} = HttpStrategy.poll(poll)
-    finish_poll!(poll, expected)
-  end
-
-  defp finish_poll!(poll, expected) do
     assert_receive {:http_strategy, :poll_result, _instance, id, pid, outcome}, 5_000
     assert %{result: {^expected, _value}} = outcome
     {:ok, poll} = HttpStrategy.handle_message({:poll_result, id, pid, outcome}, poll)
