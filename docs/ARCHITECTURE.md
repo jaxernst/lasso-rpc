@@ -868,8 +868,8 @@ has no time of its own, so routes are timed without an extra read. A route that 
 is passed over for the same thirty minutes, though it still gives headers, and one whose reads
 failed within ten seconds is passed over too. When receipts from another route fail, or the
 header's route had no block yet when it was asked early, the header's route is asked by the proven
-hash, so a failed shortcut costs one more read and changes no verdict. Nothing counts against a route
-for a hash that only the rows named.
+hash, so a failed shortcut costs one more read, which may end too late. Nothing counts against a
+route for a hash that only the rows named.
 
 Evidence is credited to the route that gave the header, which names the block, whichever route
 gave the receipts. A node runs at most 32
