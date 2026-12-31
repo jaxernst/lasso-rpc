@@ -3735,20 +3735,53 @@ defmodule Lasso.Integration.LogEvidenceTest do
     end
 
     test "the operator's stop leaves the answer as at off", %{chain: chain} do
-      previous = Application.fetch_env(:lasso, :log_evidence)
-      Application.put_env(:lasso, :log_evidence, false)
-
-      on_exit(fn ->
-        case previous do
-          {:ok, value} -> Application.put_env(:lasso, :log_evidence, value)
-          :error -> Application.delete_env(:lasso, :log_evidence)
-        end
-      end)
-
+      stop_checks()
       add_upstreams(chain, [{"a", expected(), block()}, {"b", expected(), block()}])
       response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
       refute Map.has_key?(response["lasso_meta"]["log_check"], "verify_logs")
       assert calls() == %{{"a", "eth_getLogs"} => 1}
+    end
+
+    test "the operator's stop ends a check that has not started", %{chain: chain} do
+      add_upstreams(chain, [{"a", expected(), block()}, {"b", expected(), block()}])
+      :ok = :sys.suspend(Lasso.LogCheckSupervisor)
+      on_exit(fn -> :sys.resume(Lasso.LogCheckSupervisor) end)
+
+      request = Task.async(fn -> get_logs(chain, %{"address" => @wanted}) end)
+      await_waiting_check()
+      stop_checks()
+      :ok = :sys.resume(Lasso.LogCheckSupervisor)
+
+      assert Task.await(request)["result"] == expected()
+      await_no_check()
+      assert calls() == %{{"a", "eth_getLogs"} => 1}
+      refute_received {:verdict, _, _}
+    end
+  end
+
+  defp stop_checks do
+    previous = Application.fetch_env(:lasso, :log_evidence)
+    Application.put_env(:lasso, :log_evidence, false)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:lasso, :log_evidence, value)
+        :error -> Application.delete_env(:lasso, :log_evidence)
+      end
+    end)
+  end
+
+  # A suspended supervisor keeps the request to start a check in its mailbox.
+  defp await_waiting_check(attempts \\ 100) do
+    supervisor = Process.whereis(Lasso.LogCheckSupervisor)
+
+    case Process.info(supervisor, :message_queue_len) do
+      {:message_queue_len, waiting} when waiting > 0 ->
+        :ok
+
+      _none when attempts > 0 ->
+        Process.sleep(20)
+        await_waiting_check(attempts - 1)
     end
   end
 

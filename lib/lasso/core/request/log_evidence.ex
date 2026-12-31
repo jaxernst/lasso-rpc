@@ -141,11 +141,9 @@ defmodule Lasso.RPC.LogEvidence do
   """
   @spec check_after(RequestContext.t(), Success.t(), Channel.t()) :: :ok
   def check_after(%{check_after: true} = ctx, %Success{} = answer, channel) do
-    if enabled?() do
-      case LogEvidence.coverage(ctx.params) do
-        {:covered, _selectors, _filter} -> spawn_check(ctx, answer, channel)
-        {:uncovered, _reason} = plan -> check(plan, %{ctx: ctx, channel: channel})
-      end
+    case LogEvidence.coverage(ctx.params) do
+      {:covered, _selectors, _filter} -> spawn_check(ctx, answer, channel)
+      {:uncovered, _reason} = plan -> check(plan, %{ctx: ctx, channel: channel})
     end
 
     :ok
@@ -184,10 +182,13 @@ defmodule Lasso.RPC.LogEvidence do
     end
   end
 
+  # The operator may have stopped the check since the request's first send.
   defp run_check(walk) do
-    {finding, plan} = walk |> gather() |> check(walk)
-    close(plan)
-    proven(finding, walk)
+    if enabled?() do
+      {finding, plan} = walk |> gather() |> check(walk)
+      close(plan)
+      proven(finding, walk)
+    end
   end
 
   defp proven(%{verdict: {:contradicted, reason}} = finding, %{ctx: ctx, channel: channel}) do
