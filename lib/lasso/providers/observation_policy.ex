@@ -3,6 +3,7 @@ defmodule Lasso.Providers.ObservationPolicy do
 
   alias Lasso.Config.{ChainConfig, ConfigStore, ObservationConfig}
   alias Lasso.Providers.Catalog
+  alias Lasso.RPC.Providers.Capabilities
 
   @type policy :: %{
           background_observations: boolean(),
@@ -41,7 +42,16 @@ defmodule Lasso.Providers.ObservationPolicy do
 
     chain.providers
     |> Enum.filter(&(&1.id in provider_ids))
-    |> Enum.map(&ObservationConfig.resolve(chain, &1))
+    |> Enum.map(&policy(chain, &1))
+  end
+
+  # Checked per entry, before coalescing: a shared upstream keeps the feed while another entry
+  # may still subscribe.
+  defp policy(chain, provider) do
+    policy = ObservationConfig.resolve(chain, provider)
+    may_subscribe? = Capabilities.supports_method?("eth_subscribe", provider.capabilities) == :ok
+
+    %{policy | subscribe_new_heads: policy.subscribe_new_heads and may_subscribe?}
   end
 
   @spec effective(String.t(), pos_integer(), boolean()) :: map()

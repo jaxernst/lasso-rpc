@@ -521,9 +521,13 @@ capabilities:
   open on that provider, unless a [route](ROUTING.md) covers `eth_subscribe`.
 - **Lasso's own reads.** Head polls, the reads behind `verify_logs` and transaction
   lookups after a failed send follow the list too. A provider whose list leaves out
-  `eth_blockNumber` is not polled for its head. Chain identity probes ignore the list.
-- **`eth_chainId`.** Lasso answers it from its configuration unless the request is
-  pinned to a provider, so a list doesn't refuse it.
+  `eth_blockNumber` is not polled for its head. One whose list leaves out
+  `eth_subscribe` gets no background `newHeads` subscription, and its head polls keep
+  their normal interval. When profiles share an upstream, the subscription stays while
+  any of them allows and wants it. Chain identity probes ignore the list.
+- **`eth_chainId`.** Lasso answers it from its configuration, so a list doesn't refuse
+  it. The one exception is an HTTP request pinned to a provider, which asks that
+  provider and follows its list.
 - **Patterns.** A `*` may only end a name. A `*` elsewhere, a bare `*` or an empty
   name fails the load, and so does an empty `supported_methods`.
 

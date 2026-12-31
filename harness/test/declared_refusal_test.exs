@@ -1,9 +1,10 @@
 defmodule Lasso.Test.Harness.DeclaredRefusalTest do
   use ExUnit.Case, async: false
+  alias Lasso.BlockSync.Worker
   alias Lasso.Config.ConfigStore
   alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Observations.HeadSnapshot
-  alias Lasso.Providers.HeadEvidence
+  alias Lasso.Providers.{Catalog, HeadEvidence}
   alias Lasso.RPC.Providers.CapabilityObservation
   alias Lasso.RPC.{RequestOptions, RequestPipeline}
   alias Lasso.RPC.Response.{Capacity, Success}
@@ -15,6 +16,14 @@ defmodule Lasso.Test.Harness.DeclaredRefusalTest do
   @address "0x0000000000000000000000000000000000000001"
   @slow_budget %{"requests_per_second" => 0.0833, "burst" => 1}
   @chain_id 31_337
+  @no_subscribe %{"supported_methods" => ["eth_gasPrice", "eth_blockNumber"]}
+  @observing %{
+    "monitoring" => %{
+      "http_heads_interval_ms" => 1_000,
+      "http_backup_interval_ms" => 3_000,
+      "chain_identity_interval_ms" => 1_000
+    }
+  }
   @capped %{"capabilities" => %{"limits" => %{"max_block_range" => 10}}}
 
   test "a log range every declared cap refuses is answered locally without spending a budget" do
@@ -302,6 +311,157 @@ defmodule Lasso.Test.Harness.DeclaredRefusalTest do
     end)
   end
 
+  test "background newHeads stays off a provider whose list leaves out eth_subscribe" do
+    world(~w(listed rest), %{}, fn tenant, %{"listed" => listed, "rest" => rest} = fleets ->
+      record_connections(fleets.ordered)
+
+      Tenant.replace!(tenant, fleets.ordered,
+        providers: %{"listed" => observed(listed, @no_subscribe), "rest" => observed(rest)},
+        chain: @observing
+      )
+
+      Enum.each(fleets.ordered, &Rpc.await_upstream_websocket(tenant, &1))
+      await_sends(rest, "eth_subscribe", 1)
+      await_background_reads(listed)
+      assert sends(listed, "eth_subscribe") == []
+
+      before = length(sends(rest, "eth_subscribe"))
+      Enum.each(fleets.ordered, &reconnect!/1)
+      await_sends(rest, "eth_subscribe", before + 1)
+      await_background_reads(listed)
+      assert sends(listed, "eth_subscribe") == []
+    end)
+  end
+
+  test "a profile that may not subscribe leaves another profile's background newHeads alone" do
+    world(~w(shared), %{}, fn denied, %{"shared" => shared} = fleets ->
+      record_connections(fleets.ordered)
+      configure = &[providers: %{"shared" => observed(shared, &1)}, chain: @observing]
+      Tenant.replace!(denied, fleets.ordered, configure.(@no_subscribe))
+      other = Tenant.open!(fleets.ordered, configure.(%{}))
+
+      try do
+        instance = Catalog.lookup_instance_id(denied.profile, @chain_id, "shared")
+        assert Catalog.lookup_instance_id(other.profile, @chain_id, "shared") == instance
+
+        await_feed(instance, true)
+        await_sends(shared, "eth_subscribe", 1)
+
+        before = length(sends(shared, "eth_subscribe"))
+        reconnect!(shared)
+        await_sends(shared, "eth_subscribe", before + 1)
+        assert %{ws_active_poll_interval_ms: 1_000} = await_feed(instance, true)
+
+        # Neither profile may subscribe now, so the feed ends and a reconnect brings none back.
+        Tenant.replace!(other, fleets.ordered, configure.(@no_subscribe))
+        assert %{poll_interval_ms: 1_000} = await_feed(instance, false)
+        before = length(sends(shared, "eth_subscribe"))
+        reconnect!(shared)
+        await_background_reads(shared)
+        assert length(sends(shared, "eth_subscribe")) == before
+
+        Tenant.replace!(other, fleets.ordered, configure.(%{}))
+        await_feed(instance, true)
+        await_sends(shared, "eth_subscribe", before + 1)
+      after
+        Tenant.close!(other)
+      end
+    end)
+  end
+
+  test "only a pinned HTTP eth_chainId follows the provider's list" do
+    listed = %{"capabilities" => %{"supported_methods" => ["eth_gasPrice"]}}
+
+    world(~w(listed open), %{"listed" => listed}, fn tenant, fleets ->
+      pinned = &%{tenant | rpc_url: tenant.rpc_url <> "?provider=" <> &1}
+      batch = [%{jsonrpc: "2.0", id: 1, method: "eth_chainId", params: []}]
+
+      assert {%{"error" => %{"code" => -32_601}}, []} =
+               call(pinned.("listed"), fleets, "eth_chainId", [])
+
+      assert [%{"error" => %{"code" => -32_601}}] = http_batch(pinned.("listed"), batch)
+
+      assert {%{"result" => _}, ["open"]} = call(pinned.("open"), fleets, "eth_chainId", [])
+
+      wire = wire!(pinned.("listed"))
+
+      try do
+        {replies, sends} =
+          Settle.closed(
+            fn ->
+              Rpc.send!(wire, "eth_chainId", [], 1)
+              [ws_reply(wire) | ws_batch(wire, batch)]
+            end,
+            fleets.ordered,
+            %{method: "eth_chainId", params: []}
+          )
+
+        assert [@chain_id, @chain_id] =
+                 for(%{"result" => "0x" <> id} <- replies, do: String.to_integer(id, 16))
+
+        assert sends == []
+      after
+        Rpc.close!(wire)
+      end
+    end)
+  end
+
+  defp observed(fleet, capabilities \\ %{}) do
+    %{
+      "ws_url" => fleet.ws_url,
+      "background_observations" => true,
+      "subscribe_new_heads" => true,
+      "capabilities" => capabilities
+    }
+  end
+
+  # A fleet records its WebSocket connections only once the event has a script.
+  defp record_connections(fleets),
+    do: Enum.each(fleets, &Fleet.script(&1, "fixture_connected", [], {:answer, true}))
+
+  defp reconnect!(fleet) do
+    connections = sends(fleet, "fixture_connected")
+    send(List.last(connections).connection, :fixture_disconnect)
+    await_sends(fleet, "fixture_connected", length(connections) + 1)
+  end
+
+  defp sends(fleet, method),
+    do: Enum.filter(Fleet.drain(fleet), &(&1.request["method"] == method))
+
+  defp await_sends(fleet, method, count) do
+    Settle.await(
+      "#{fleet.name} received #{count} #{method}",
+      fn ->
+        found = length(sends(fleet, method))
+        if found >= count, do: {:ok, found}, else: {:waiting, found}
+      end,
+      15_000
+    )
+  end
+
+  # Two more of each: long enough for a subscription to have followed a connect.
+  defp await_background_reads(fleet) do
+    for method <- ["eth_blockNumber", "eth_chainId"],
+        do: await_sends(fleet, method, length(sends(fleet, method)) + 2)
+  end
+
+  defp await_feed(instance, on?) do
+    Settle.await(
+      "background newHeads #{if on?, do: "on", else: "off"}",
+      fn ->
+        case Worker.get_status(@chain_id, instance) do
+          {:ok, %{config: %{subscribe_new_heads: ^on?} = config, ws_status: ws}}
+          when is_nil(ws) != on? ->
+            {:ok, config}
+
+          other ->
+            other
+        end
+      end,
+      15_000
+    )
+  end
+
   defp wire!(tenant) do
     tenant.rpc_url
     |> String.replace("http://", "ws://")
@@ -470,7 +630,7 @@ defmodule Lasso.Test.Harness.DeclaredRefusalTest do
 
   defp open_circuit!(tenant, provider) do
     breaker =
-      {Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, @chain_id, provider), :http}
+      {Catalog.lookup_instance_id(tenant.profile, @chain_id, provider), :http}
 
     CircuitBreaker.open(breaker)
 
