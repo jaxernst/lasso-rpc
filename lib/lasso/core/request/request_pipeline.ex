@@ -1458,8 +1458,8 @@ defmodule Lasso.RPC.RequestPipeline do
     if fallback_channel_available?(rest, ctx), do: :fallback_available, else: :no_fallback
   end
 
-  defp fallback_channel_available?(%CandidateCursor{} = cursor, _ctx),
-    do: CandidateCursor.pending?(cursor)
+  defp fallback_channel_available?(%CandidateCursor{} = cursor, ctx),
+    do: CandidateCursor.pending?(cursor, ctx.rpc_request["params"])
 
   defp fallback_channel_available?([], _ctx), do: false
 
