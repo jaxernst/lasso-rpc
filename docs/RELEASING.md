@@ -7,9 +7,10 @@ pass installation checks. A green build alone is not distribution verification.
 ## Prepare and verify the source release
 
 1. Start from a clean checkout; review the changes since the previous release.
-2. Update the version in `mix.exs` and `lasso_core/mix.exs`, the default image
-   tag in `deployment/compose.release.yml`, and the changelog/version comparison
-   links together. Describe any configuration or storage compatibility changes.
+2. Update the version in `mix.exs`, `lasso_core/mix.exs` and
+   `lasso_shared/mix.exs`, the default image tag in
+   `deployment/compose.release.yml`, and the changelog/version comparison links
+   together. Describe any configuration or storage compatibility changes.
    Leave the README's version badge and download links, and the `compose.yml` URL
    in `docs/DEPLOYMENT.md`, on the previous release; they move after publication.
 3. Review public setup, API, configuration, deployment, and security guidance.

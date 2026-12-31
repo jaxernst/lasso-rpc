@@ -15,8 +15,9 @@ defmodule Lasso.RPC.RoutingPlan do
                 routing: nil,
                 route: nil,
                 refused: [],
+                retry_null_latest: false,
                 verify_logs: "off",
-                retry_null_latest: false
+                verify_logs_sample: 1
               ]
 
   alias Lasso.Config.ChainConfig.Routing
@@ -48,8 +49,9 @@ defmodule Lasso.RPC.RoutingPlan do
           routing: Routing.t() | nil,
           route: Routing.route() | nil,
           refused: [provider()],
+          retry_null_latest: boolean(),
           verify_logs: String.t(),
-          retry_null_latest: boolean()
+          verify_logs_sample: pos_integer()
         }
 
   @doc """

@@ -5,6 +5,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
   """
   use ExUnit.Case, async: false
 
+  import ExUnit.CaptureLog
+
   alias Lasso.Core.Support.CircuitBreaker.Snapshot
   alias Lasso.Providers
   alias Lasso.RPC.{AttemptProjection, ChainState}
@@ -12,7 +14,6 @@ defmodule Lasso.Integration.LogEvidenceTest do
   alias Lasso.Testing.ChainHelper
 
   @moduletag :integration
-  @moduletag skip: "this release refuses verify_logs: full when a profile loads or is published"
 
   @fixtures Path.expand("../lasso_core/log_proof", __DIR__)
   @block_path Path.join(@fixtures, "arbitrum_535543687.json.gz")
@@ -1128,7 +1129,9 @@ defmodule Lasso.Integration.LogEvidenceTest do
         assert response["error"]["message"] == "Upstream logs contradict block evidence"
       end
 
-      assert_verdict({:contradicted, :missing}, :independent)
+      # The fork's receipts prove it, so the basis is that of whoever holds the fork.
+      basis = if unquote(alternative?), do: :same_source, else: :independent
+      assert_verdict({:contradicted, :missing}, basis)
     end
   end
 
@@ -3260,7 +3263,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert_verdict({:contradicted, :missing}, :independent)
   end
 
-  @tag skip: false, verify_logs: "off"
+  @tag verify_logs: "off"
   test "verify_logs off makes no evidence read and keeps nothing", %{chain: chain} do
     previous = Application.fetch_env(:lasso, :outcome_callback)
 
@@ -3296,7 +3299,15 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert stored(chain) == []
   end
 
-  for {from, to, completeness} <- [{"off", "full", "unverified"}, {"full", "off", "unverified"}] do
+  for {from, to, completeness} <- [
+        {"off", "full", "unverified"},
+        {"full", "off", "unverified"},
+        {"off", "after", "unverified"},
+        {"full", "after", "unverified"},
+        {"after", "off", "unverified"},
+        {"after", "full", "unverified"}
+      ] do
+    @tag verify_logs: "off"
     test "a request sent under #{from} keeps it when a reload sets #{to}", %{chain: chain} do
       :ok = put_chain("public", chain, unquote(from))
 
@@ -3316,10 +3327,28 @@ defmodule Lasso.Integration.LogEvidenceTest do
       check = response["lasso_meta"]["log_check"]
       assert check["completeness"] == unquote(completeness)
       assert Map.get(check, "verify_logs", "off") == unquote(from)
+      assert verdict_levels() == unquote(if from == "off", do: [], else: [from])
 
       next = get_logs(chain, %{"address" => @wanted}, path)["lasso_meta"]["log_check"]
       assert Map.get(next, "verify_logs", "off") == unquote(to)
+      await_no_check()
     end
+  end
+
+  @tag verify_logs: "after"
+  test "a request drawn for a check keeps it when a reload changes the share", %{chain: chain} do
+    add_upstreams(chain, [
+      {"a", {:slow, 400, :server_error}, block()},
+      {"b", expected(), block()}
+    ])
+
+    request = Task.async(fn -> get_logs(chain, %{"address" => @wanted}) end)
+    assert_receive {:upstream, "a", "eth_getLogs"}, 2_000
+    reload(chain, %{verify_logs_sample: 1_000_000_000})
+
+    assert Task.await(request)["result"] == expected()
+    assert verdict_levels() == ["after"]
+    await_no_check()
   end
 
   test "two profiles on one chain each follow their own verify_logs", %{chain: chain} do
@@ -3527,6 +3556,369 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert calls() == %{{"a", "eth_getLogs"} => 1}
   end
 
+  describe "with verify_logs: after" do
+    @describetag verify_logs: "after"
+
+    setup %{chain: chain} do
+      test = self()
+      handler = "log-evidence-dropped-#{chain}"
+
+      :telemetry.attach(
+        handler,
+        [:lasso, :rpc, :log_evidence, :dropped],
+        fn _event, _measurements, metadata, _ ->
+          if metadata.chain_id == chain, do: send(test, {:dropped, metadata.reason})
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(handler) end)
+      await_no_check()
+    end
+
+    test "the answer leaves before its evidence, marked as not checked", %{chain: chain} do
+      gate = :counters.new(1, [])
+      add_upstreams(chain, [{"a", expected(), block()}, {"b", [], {:gated, gate, block()}}])
+
+      response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
+      assert response["result"] == expected()
+
+      assert response["lasso_meta"]["log_check"] == %{
+               "filter_match" => "matched",
+               "completeness" => "unverified",
+               "log_contents" => "unverified",
+               "canonicality" => "unverified",
+               "verify_logs" => "after"
+             }
+
+      refute_received {:verdict, _, _}
+      :counters.add(gate, 1, 1)
+      assert_receive {:verdict, _, %{verdict: :matched, provider_id: "a", level: "after"}}, 2_000
+
+      assert calls() == %{
+               {"a", "eth_getLogs"} => 1,
+               {"b", "eth_getBlockByNumber"} => 1,
+               {"b", "eth_getBlockReceipts"} => 1
+             }
+
+      await_no_check()
+    end
+
+    for {reply, reason} <- [omitted: :missing, altered: :altered, extra: :extra] do
+      test "an answer proven wrong (#{reason}) is served and logged, and changes no route",
+           %{chain: chain} do
+        add_upstreams(chain, [
+          {"a", bad(unquote(reply)), block()},
+          {"b", expected(), block()}
+        ])
+
+        log =
+          capture_log(fn ->
+            assert get_logs(chain, %{"address" => @wanted})["result"] == bad(unquote(reply))
+            assert_verdict({:contradicted, unquote(reason)}, :independent)
+            await_no_check()
+          end)
+
+        assert [line] = proof_lines(log)
+        assert line =~ "provider=a chain=#{chain} profile=public reason=#{unquote(reason)}"
+        assert line =~ "evidence=independent blocks=#{block()["header"]["hash"]}"
+        refute line =~ String.trim_leading(@wanted, "0x")
+
+        assert served_by(chain) == "a"
+      end
+    end
+
+    # Nothing here is proven by receipts: a left-out block, an answer on a replaced block with and
+    # without its receipts, an answer beside a source on another block, and evidence that fails.
+    for {label, logs, own, evidence, reason} <- [
+          {"an empty answer beside a block with logs", quote(do: []), quote(do: block()),
+           quote(do: block()), :omitted},
+          {"rows of a replaced block its provider still holds",
+           quote(do: rows_of(moved(block()), @wanted)), quote(do: moved(block())),
+           quote(do: block()), :sources_disagree},
+          {"rows of a replaced block nobody holds", quote(do: rows_of(moved(block()), @wanted)),
+           quote(do: block()), quote(do: block()), :sources_disagree},
+          {"a right answer beside a source on another block", quote(do: expected()),
+           quote(do: block()), quote(do: invented(:empty_bloom)), :sources_disagree},
+          {"evidence that errors", quote(do: bad(:omitted)), :error, :error, :evidence_error},
+          {"null evidence", quote(do: bad(:omitted)), :null, :null, :evidence_unavailable}
+        ] do
+      test "#{label} is no proof: no log line", %{chain: chain} do
+        add_upstreams(chain, [
+          {"a", unquote(logs), unquote(own)},
+          {"b", expected(), unquote(evidence)}
+        ])
+
+        log =
+          capture_log(fn ->
+            assert served_by(chain) == "a"
+            assert_receive {:verdict, _, %{verdict: :unverified, reason: reason}}, 2_000
+            assert reason == unquote(reason)
+            await_no_check()
+          end)
+
+        assert proof_lines(log) == []
+      end
+    end
+
+    test "a check cut short by the client's timeout isn't held against its provider", %{
+      chain: chain
+    } do
+      add_upstreams(chain, [{"a", [], {:slow, 1_500, block()}}, {"b", [], block()}])
+      short = "/rpc/priority/#{chain}?timeout_ms=500"
+
+      # The second check asks a for its header again, so the first left no mark on it.
+      for _ <- 1..2 do
+        assert get_logs(chain, %{"address" => @absent}, short)["result"] == []
+        assert_verdict({:unverified, :unnamed}, :independent)
+        await_no_check()
+        assert calls()[{"a", "eth_getBlockByNumber"}] == 1
+      end
+
+      assert system_failures(chain, "a") == 0
+
+      # Without the client's timeout, the same read counts.
+      assert get_logs(chain, %{"address" => @absent})["result"] == []
+      assert_verdict({:unverified, :unnamed}, :independent)
+      await_no_check()
+      assert calls()[{"a", "eth_getBlockByNumber"}] == 1
+      assert system_failures(chain, "a") == 1
+    end
+
+    test "an answer not drawn costs no evidence read", %{chain: chain} do
+      reload(chain, %{verify_logs_sample: 1_000_000_000})
+      add_upstreams(chain, [{"a", expected(), block()}, {"b", expected(), block()}])
+
+      response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
+      assert response["lasso_meta"]["log_check"]["verify_logs"] == "after"
+      assert calls() == %{{"a", "eth_getLogs"} => 1}
+      refute_received {:verdict, _, _}
+    end
+
+    test "a ninth check at once is dropped, and room comes back", %{chain: chain} do
+      gate = :counters.new(1, [])
+      add_upstreams(chain, [{"a", expected(), block()}, {"b", [], {:gated, gate, block()}}])
+
+      for _request <- 1..9, do: assert(served_by(chain) == "a")
+      assert_receive {:dropped, :checks}
+      refute_received {:dropped, _}
+
+      :counters.add(gate, 1, 1)
+      for _check <- 1..8, do: assert_verdict(:matched, :independent)
+      await_no_check()
+
+      assert served_by(chain) == "a"
+      assert_verdict(:matched, :independent)
+      refute_received {:dropped, _}
+      await_no_check()
+    end
+
+    test "a check that is killed gives its place back", %{chain: chain} do
+      gate = :counters.new(1, [])
+      add_upstreams(chain, [{"a", expected(), block()}, {"b", [], {:gated, gate, block()}}])
+
+      for _request <- 1..8, do: assert(served_by(chain) == "a")
+      checks = Task.Supervisor.children(Lasso.LogCheckSupervisor)
+      assert length(checks) == 8
+      Enum.each(checks, &Process.exit(&1, :kill))
+      await_no_check()
+
+      :counters.add(gate, 1, 1)
+      assert served_by(chain) == "a"
+      assert_verdict(:matched, :independent)
+      refute_received {:dropped, _}
+      await_no_check()
+    end
+
+    test "an answer in a reply over 2 MB is served and dropped", %{chain: chain} do
+      logs = {:raw, String.duplicate(" ", 2 * 1_024 * 1_024) <> Jason.encode!(expected())}
+      add_upstreams(chain, [{"a", logs, block()}, {"b", [], block()}])
+
+      assert get_logs(chain, %{"address" => @wanted})["result"] == expected()
+      assert_receive {:dropped, :bytes}
+      assert calls() == %{{"a", "eth_getLogs"} => 1}
+      refute_received {:verdict, _, _}
+    end
+
+    test "an answer is served when the supervisor of checks is down", %{chain: chain} do
+      add_upstreams(chain, [{"a", expected(), block()}, {"b", [], block()}])
+      :ok = Supervisor.terminate_child(Lasso.Supervisor, Lasso.LogCheckSupervisor)
+
+      on_exit(fn ->
+        {:ok, _} = Supervisor.restart_child(Lasso.Supervisor, Lasso.LogCheckSupervisor)
+      end)
+
+      assert get_logs(chain, %{"address" => @wanted})["result"] == expected()
+      assert_receive {:dropped, :checks}
+      assert calls() == %{{"a", "eth_getLogs"} => 1}
+      refute_received {:verdict, _, _}
+    end
+
+    # The request waits while what it hands over is copied to the supervisor.
+    test "what a check starts with doesn't grow with the chain's providers", %{chain: chain} do
+      add_upstreams(chain, [{"a", expected(), block()}, {"b", expected(), block()}])
+      few = start_words(chain)
+
+      for n <- 1..20 do
+        provider = %{id: "x#{n}", name: "x#{n}", priority: 9, url: "http://x#{n}.localhost:1"}
+        {:ok, _} = Providers.add_provider("public", chain, provider, validate: false)
+      end
+
+      assert_in_delta start_words(chain), few, 20
+    end
+
+    test "a pinned request is marked and not checked", %{chain: chain} do
+      add_upstreams(chain, [{"a", bad(:altered), block()}, {"b", expected(), block()}])
+      path = "/rpc/provider/a/#{chain}?include_meta=body"
+      response = get_logs(chain, %{"address" => @wanted}, path)
+
+      assert response["result"] == bad(:altered)
+      assert response["lasso_meta"]["log_check"]["verify_logs"] == "after"
+      assert calls() == %{{"a", "eth_getLogs"} => 1}
+      refute_received {:verdict, _, _}
+    end
+
+    # The answer names a block its own provider holds and the other source does not. That block's
+    # receipts prove it wrong, so the log names it, not the other source's block.
+    test "a proof names the block and the source that prove it", %{chain: chain} do
+      own = moved(block())
+      altered = named(bad(:altered), own["header"]["hash"])
+      add_upstreams(chain, [{"a", altered, own}, {"b", expected(), block()}])
+
+      log =
+        capture_log(fn ->
+          assert served_by(chain) == "a"
+          assert_verdict({:contradicted, :altered}, :same_source)
+          await_no_check()
+        end)
+
+      assert [line] = proof_lines(log)
+      assert line =~ "evidence=same_source blocks=#{own["header"]["hash"]}"
+      refute line =~ block()["header"]["hash"]
+    end
+
+    test "a proof in a range names only the block it is wrong about", %{chain: chain} do
+      [first, second] = pair()
+      [log | logs] = second["logs"]
+      altered = first["logs"] ++ [Map.put(log, "data", "0x" <> String.duplicate("ff", 32)) | logs]
+      evidence = {:blocks, pair_blocks()}
+      add_upstreams(chain, [{"a", altered, evidence}, {"b", [], evidence}], pair_head())
+
+      log =
+        capture_log(fn ->
+          assert get_logs(chain, pair_filter(), nil, false)["result"] == altered
+          assert_verdict({:contradicted, :altered}, :independent)
+          await_no_check()
+        end)
+
+      assert [line] = proof_lines(log)
+      assert line =~ second["header"]["hash"]
+      refute line =~ first["header"]["hash"]
+    end
+
+    # `a` is behind the block, so its empty answer is held while `b` is asked, and served once `b`
+    # fails.
+    test "an answer restored after a failed recovery is marked and checked", %{chain: chain} do
+      behind = %{head: number() - 1}
+      upstreams = [{"a", [], block(), behind}, {"b", :server_error, block()}]
+      add_upstreams(chain, upstreams, number())
+      await_head(chain, number())
+
+      response = get_logs(chain, %{"address" => @absent}, meta_path(chain))
+      assert response["result"] == []
+      assert response["lasso_meta"]["selected_provider"]["id"] == "a"
+      assert response["lasso_meta"]["log_check"]["verify_logs"] == "after"
+      assert_receive {:verdict, _, %{verdict: :matched, provider_id: "a", level: "after"}}, 2_000
+      assert %{{"a", "eth_getLogs"} => 1, {"b", "eth_getLogs"} => 1} = calls()
+      await_no_check()
+    end
+
+    test "the operator's stop leaves the answer as at off", %{chain: chain} do
+      stop_checks()
+      add_upstreams(chain, [{"a", expected(), block()}, {"b", expected(), block()}])
+      response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
+      refute Map.has_key?(response["lasso_meta"]["log_check"], "verify_logs")
+      assert calls() == %{{"a", "eth_getLogs"} => 1}
+    end
+
+    test "the operator's stop ends a check that has not started", %{chain: chain} do
+      add_upstreams(chain, [{"a", expected(), block()}, {"b", expected(), block()}])
+      :ok = :sys.suspend(Lasso.LogCheckSupervisor)
+      on_exit(fn -> :sys.resume(Lasso.LogCheckSupervisor) end)
+
+      request = Task.async(fn -> get_logs(chain, %{"address" => @wanted}) end)
+      await_waiting_check()
+      stop_checks()
+      :ok = :sys.resume(Lasso.LogCheckSupervisor)
+
+      assert Task.await(request)["result"] == expected()
+      await_no_check()
+      assert calls() == %{{"a", "eth_getLogs"} => 1}
+      refute_received {:verdict, _, _}
+    end
+  end
+
+  # The heap words copied to the supervisor of checks to start one.
+  defp start_words(chain) do
+    :ok = :sys.suspend(Lasso.LogCheckSupervisor)
+    on_exit(fn -> :sys.resume(Lasso.LogCheckSupervisor) end)
+    request = Task.async(fn -> served_by(chain) end)
+    await_waiting_check()
+
+    {:messages, [start]} = Process.info(Process.whereis(Lasso.LogCheckSupervisor), :messages)
+    words = :erts_debug.flat_size(start)
+    :ok = :sys.resume(Lasso.LogCheckSupervisor)
+    assert Task.await(request) == "a"
+    await_no_check()
+    words
+  end
+
+  defp stop_checks do
+    previous = Application.fetch_env(:lasso, :log_evidence)
+    Application.put_env(:lasso, :log_evidence, false)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:lasso, :log_evidence, value)
+        :error -> Application.delete_env(:lasso, :log_evidence)
+      end
+    end)
+  end
+
+  # A suspended supervisor keeps the request to start a check in its mailbox.
+  defp await_waiting_check(attempts \\ 100) do
+    supervisor = Process.whereis(Lasso.LogCheckSupervisor)
+
+    case Process.info(supervisor, :message_queue_len) do
+      {:message_queue_len, waiting} when waiting > 0 ->
+        :ok
+
+      _none when attempts > 0 ->
+        Process.sleep(20)
+        await_waiting_check(attempts - 1)
+    end
+  end
+
+  defp proof_lines(log),
+    do: log |> String.split("\n") |> Enum.filter(&(&1 =~ "contradicts its block's receipts"))
+
+  defp served_by(chain) do
+    response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
+    response["lasso_meta"]["selected_provider"]["id"]
+  end
+
+  # A check behind an answer gives its place back when it ends, after its verdict.
+  defp await_no_check(attempts \\ 100) do
+    case Task.Supervisor.children(Lasso.LogCheckSupervisor) do
+      [] ->
+        :ok
+
+      _running when attempts > 0 ->
+        Process.sleep(20)
+        await_no_check(attempts - 1)
+    end
+  end
+
   defp assert_dispute(response) do
     assert %{"error" => %{"code" => -32_000, "message" => message, "data" => data}} = response
     assert message == "Upstreams disagree about this block, retry"
@@ -3564,6 +3956,15 @@ defmodule Lasso.Integration.LogEvidenceTest do
                    2_000
 
     assert basis in List.wrap(bases)
+  end
+
+  # The level of every verdict until none has come for a while.
+  defp verdict_levels do
+    receive do
+      {:verdict, _measurements, %{level: level}} -> [level | verdict_levels()]
+    after
+      500 -> []
+    end
   end
 
   defp evidence_reason(:error), do: :evidence_error
@@ -3798,7 +4199,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
       end
     end
 
-    @tag skip: false, verify_logs: "off"
+    @tag verify_logs: "off"
     test "with verify_logs off nothing is read", %{chain: chain} do
       add_upstreams(chain, [{"a", [], block()}, {"b", [], block()}, {"c", [], block()}])
 
@@ -3845,6 +4246,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     ctx = %{
       Lasso.RPC.RequestContext.new(chain, "eth_getLogs", [criteria], opts)
       | opts: opts,
+        verify_logs: "full",
         routing_capture: Lasso.RPC.Selection.capture("public", chain, admission)
     }
 
@@ -3950,11 +4352,34 @@ defmodule Lasso.Integration.LogEvidenceTest do
   end
 
   defp put_chain(profile, chain, level) do
-    ChainHelper.put_chain(profile, chain, %{
-      display_name: "Log evidence",
-      providers: [],
-      verify_logs: level
-    })
+    :ok =
+      ChainHelper.put_chain(profile, chain, %{
+        display_name: "Log evidence",
+        providers: [],
+        verify_logs: publishable(profile, chain, level)
+      })
+
+    raise_to_full()
+  end
+
+  # No profile may set `full`. A chain the test runs at it is published at `off`, and its routing
+  # plan is raised in the published snapshot after each publication.
+  defp publishable(profile, chain, level) do
+    Process.put({:full, profile, chain}, level == "full")
+    if level == "full", do: "off", else: level
+  end
+
+  defp raise_to_full do
+    snapshot = Providers.Catalog.snapshot()
+
+    plans =
+      Map.new(snapshot.routing_plans, fn {{profile, chain}, plan} ->
+        full? = Process.get({:full, profile, chain}, false)
+        {{profile, chain}, if(full?, do: %{plan | verify_logs: "full"}, else: plan)}
+      end)
+
+    key = Providers.Catalog.persistent_term_key()
+    :persistent_term.put(key, %{snapshot | routing_plans: plans})
   end
 
   defp other_profile(chain, level \\ "full") do
@@ -4199,7 +4624,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     do: Enum.map(entries, &Map.put(&1, "transactionHash", "0x" <> String.duplicate("ab", 32)))
 
   defp add_upstreams(chain, upstreams, head \\ nil, profile \\ "public") do
-    head = hex(head || number() + 0x100)
+    head = head || number() + 0x100
 
     for {upstream, priority} <- Enum.with_index(upstreams, 1) do
       {name, logs, evidence, config} =
@@ -4209,9 +4634,11 @@ defmodule Lasso.Integration.LogEvidenceTest do
         end
 
       # Each upstream is its own operator, on a host of its own name, unless its config names a
-      # shared host. A `ws_host` gives it a WebSocket URL on that host and its own port.
+      # shared host. A `ws_host` gives it a WebSocket URL on that host and its own port, and a `head`
+      # its own head.
       {host, config} = Map.pop(config, :host, "#{name}.localhost")
       {ws_host, config} = Map.pop(config, :ws_host)
+      {head, config} = Map.pop(config, :head, head)
 
       ref = {__MODULE__, chain, name}
 
@@ -4223,7 +4650,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
             name: name,
             logs: logs,
             evidence: evidence,
-            head: head,
+            head: hex(head),
             observer: self()
           ],
           ref: ref,
@@ -4248,6 +4675,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
                  validate: false
                )
     end
+
+    raise_to_full()
   end
 
   defp route(chain, routes), do: reload(chain, %{routes: routes})
@@ -4257,6 +4686,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
     {:ok, config} = Lasso.Config.ConfigStore.get_chain("public", chain)
     providers = Enum.map(config.providers, &Map.from_struct/1)
 
+    changes = Map.replace_lazy(changes, :verify_logs, &publishable("public", chain, &1))
+
     :ok =
       ChainHelper.put_chain(
         "public",
@@ -4265,11 +4696,10 @@ defmodule Lasso.Integration.LogEvidenceTest do
       )
 
     Providers.Catalog.build_from_config()
+    raise_to_full()
   end
 
   defp get_logs(chain, filter, path \\ nil, range? \\ true) do
-    port = LassoWeb.Endpoint.config(:http)[:port]
-    path = path || "/rpc/priority/#{chain}"
     number = block()["header"]["number"]
 
     filter =
@@ -4277,7 +4707,13 @@ defmodule Lasso.Integration.LogEvidenceTest do
         do: Map.merge(%{"fromBlock" => number, "toBlock" => number}, filter),
         else: filter
 
-    request = %{jsonrpc: "2.0", id: 1, method: "eth_getLogs", params: [filter]}
+    post(chain, "eth_getLogs", [filter], path)
+  end
+
+  defp post(chain, method, params, path) do
+    port = LassoWeb.Endpoint.config(:http)[:port]
+    path = path || "/rpc/priority/#{chain}"
+    request = %{jsonrpc: "2.0", id: 1, method: method, params: params}
 
     {:ok, response} =
       Finch.build(

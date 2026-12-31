@@ -16,9 +16,11 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   admission refused its only route or its own request limits were full, writes nothing and
   counts as no failure, unless its deadline had passed by then. An error that says nothing
   about the upstream's health, such as a rate limit or a route that leaves this provider
-  out of `eth_blockNumber`, writes `:healthy`. Stopping deletes the key, as a provider that
-  is no longer polled has no poll health. This key is exclusively owned by
-  HttpStrategy; ProbeCoordinator writes to `{:health_probe, instance_id}` separately.
+  out of `eth_blockNumber`, writes `:healthy`. A poll that went to another instance, because
+  a reload repointed its provider ID, writes nothing and counts as no failure. Stopping
+  deletes the key, as a provider that is no longer polled has no poll health. This key is
+  exclusively owned by HttpStrategy; ProbeCoordinator writes to
+  `{:health_probe, instance_id}` separately.
 
   ## Poll Telemetry
 
@@ -610,24 +612,27 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
 
       case RequestPipeline.execute_owned(scope, plan.chain_id, "eth_blockNumber", [], opts) do
         {:ok, response, ctx} ->
-          %{
-            normalize_poll_outcome(decode_poll_response(response))
-            | dispatched: dispatched_to_plan?(ctx, plan)
-          }
+          poll_outcome(decode_poll_response(response), ctx, plan)
 
         {:error, reason, ctx} ->
           if refused_before_send?(reason, ctx) do
             consume_poll_error(reason)
             {:error, :local_refusal}
           else
-            %{
-              normalize_poll_outcome({:error, consume_poll_error(reason)})
-              | dispatched: dispatched_to_plan?(ctx, plan)
-            }
+            poll_outcome({:error, consume_poll_error(reason)}, ctx, plan)
           end
       end
     end
   end
+
+  # A reload can point the plan's provider ID at another instance before the request resolves
+  # it. That instance's answer or error says nothing about the planned one.
+  defp poll_outcome(_result, %{terminal_attempt_fact: %{identity: id}}, plan)
+       when id.upstream_instance_id != plan.instance_id,
+       do: {:error, :local_refusal}
+
+  defp poll_outcome(result, ctx, plan),
+    do: %{normalize_poll_outcome(result) | dispatched: dispatched_to_plan?(ctx, plan)}
 
   defp consume_poll_error(%JError{} = error) do
     Lasso.RPC.Response.Capacity.release(error, :poll_consumed)
