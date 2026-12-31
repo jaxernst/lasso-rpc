@@ -8,7 +8,7 @@ defmodule Lasso.ConnectCircuitHTTPTest do
   alias Lasso.Core.Support.CircuitBreaker.Snapshot
   alias Lasso.Core.Support.GapFiller
   alias Lasso.Core.Request.RequestOwner
-  alias Lasso.Core.Transport.UpstreamAdmission
+  alias Lasso.Core.Transport.{OriginResolver, UpstreamAdmission}
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.Providers
   alias Lasso.Providers.{Catalog, InstanceState}
@@ -372,19 +372,24 @@ defmodule Lasso.ConnectCircuitHTTPTest do
     resolver = start_supervised!(Supervisor.child_spec({Agent, fn -> :allow end}, id: :resolver))
     previous = Application.get_env(:lasso, :custom_origin_resolver)
 
-    Application.put_env(:lasso, :custom_origin_resolver, fn _host ->
-      case Agent.get(resolver, & &1) do
-        :allow ->
-          {:ok, [{127, 0, 0, 1}]}
+    # Only this test's own provider uses 0.0.0.0, which also reaches a local server.
+    Application.put_env(:lasso, :custom_origin_resolver, fn
+      "0.0.0.0" ->
+        case Agent.get(resolver, & &1) do
+          :allow ->
+            {:ok, [{0, 0, 0, 0}]}
 
-        :refuse ->
-          {:error, :refused}
+          :refuse ->
+            {:error, :refused}
 
-        :hold ->
-          [attempt, runner | _] = Process.get(:"$callers")
-          hold_refusal(owner, attempt, runner)
-          {:error, :refused}
-      end
+          :hold ->
+            [attempt, runner | _] = Process.get(:"$callers")
+            hold_refusal(owner, attempt, runner)
+            {:error, :refused}
+        end
+
+      host ->
+        OriginResolver.resolve_addresses(host)
     end)
 
     on_exit(fn ->
@@ -403,7 +408,7 @@ defmodule Lasso.ConnectCircuitHTTPTest do
                  id: id,
                  name: "dial",
                  priority: 3,
-                 url: "http://127.0.0.1:#{ctx.a.port}/dial",
+                 url: "http://0.0.0.0:#{ctx.a.port}",
                  subscribe_new_heads: false
                },
                validate: false
@@ -558,33 +563,43 @@ defmodule Lasso.ConnectCircuitHTTPTest do
   # poll's three seconds are over.
   defp read_refusal_after_deadline(chain, instance, reason) do
     assert_receive {:refusing, held, attempt, runner}, 5_000
-    {_key, deadline_us} = Process.info(attempt, {:dictionary, :lasso_attempt_deadline_us})
     attempt_ref = Process.monitor(attempt)
+
+    %{owner: ^runner, attempt_ref: cutoff_ref, deadline_us: deadline_us} =
+      case Process.info(attempt, {:dictionary, :lasso_attempt_dispatch_context}) do
+        {_key, context} -> context
+        nil -> flunk("the attempt ended while its refusal was held")
+      end
+
     last = head_checks(chain, instance).last_poll_time
     :erlang.suspend_process(runner)
 
     try do
       send(held, :continue)
-      assert_receive {:DOWN, ^attempt_ref, :process, ^attempt, :normal}, 1_000
-
-      # The attempt ended before its deadline, so only the request's own check can find it passed.
+      assert_receive {:DOWN, ^attempt_ref, :process, ^attempt, :normal}, 5_000
+      Process.sleep(3_500)
       {:messages, messages} = Process.info(runner, :messages)
 
-      assert [%{result: result, completed_at_us: completed_at_us}] =
-               for({_ref, %RequestOwner.AttemptCompletion{} = ending} <- messages, do: ending)
+      # The runner reads its messages in order. The refusal comes before the attempt's own cutoff,
+      # so only the request's own check can find the deadline passed.
+      assert [{_task_ref, %RequestOwner.AttemptCompletion{} = ending}, {_, ^cutoff_ref, _}] =
+               Enum.filter(messages, fn
+                 {_task_ref, %RequestOwner.AttemptCompletion{}} -> true
+                 {:request_owner_cutoff, ^cutoff_ref, _token} -> true
+                 _other -> false
+               end)
 
       assert %JError{category: :local_capacity_rejection, data: %{reason: ^reason}} =
-               elem(result, 1)
+               elem(ending.result, 1)
 
-      assert completed_at_us < deadline_us
-      Process.sleep(3_000)
+      assert ending.completed_at_us < deadline_us
     after
       :erlang.resume_process(runner)
     end
 
     Eventually.assert_eventually(
       fn -> head_checks(chain, instance).last_poll_time != last end,
-      timeout: 1_000
+      timeout: 5_000
     )
   end
 
