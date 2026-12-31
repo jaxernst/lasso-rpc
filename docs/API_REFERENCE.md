@@ -201,7 +201,7 @@ POST /rpc/ethereum?timeout_ms=800
 - **Browsers** should use the query parameter on cross-origin requests, because the header isn't in the default [CORS](#cors) list.
 - **It doesn't lower a provider's ranking.** When the client's timeout is below the method's, a provider that runs out of time isn't counted as failing or slow, nothing is learned about it from that timeout, and its circuit doesn't change. Its other errors still count.
 - **Late [batch](#batch-requests) items follow a 90% rule.** The batch's 8-second limit, or a client timeout equal to or above the method's, can still cut a late item short. If the item started with less than 90% of its method's timeout, running out of time doesn't count against the provider. With at least 90% it counts as usual, even though the item was cut slightly short, and a log check that runs out of time then counts against the provider it asked. This applies to batches with no client timeout too.
-- **If every client uses a short timeout**, a provider that connects but hangs can keep getting first tries until an ordinary request or one of Lasso's own checks shows the problem, and [neither is certain to](ARCHITECTURE.md#shortened-deadlines). Each request then loses part of its time to that provider before it can fail over.
+- **If every client uses a short timeout**, a provider that connects but hangs can keep getting first tries until an ordinary request or one of Lasso's own checks shows the problem, and [neither is certain to](ARCHITECTURE.md#shortened-deadlines). Each request then loses part of its time to that provider before it can fail over. If the next provider needs more time than is left, the read can fail on every request.
 
 ---
 

@@ -34,7 +34,13 @@ defmodule Lasso.ClientDeadlineTest do
             "0xba1"
 
           method ->
-            Process.sleep(Map.get(opts[:slow], method, 0))
+            with %{^method => delay_ms} <- opts[:slow] do
+              # Answers that land together can hide the chain's statistics, so each is 40 ms
+              # later than the one before.
+              turn = :atomics.add_get(opts[:turns], 1, 1) - 1
+              Process.sleep(delay_ms + 40 * turn)
+            end
+
             "0x0"
         end
 
@@ -224,7 +230,7 @@ defmodule Lasso.ClientDeadlineTest do
     assert %{"result" => "0xba1"} = post(chain, balance(1))
     assert_receive {:evidence, "eth_getBalance", :success}, 2_000
     assert sent() == [@address]
-    before = row(chain, provider)
+    before = learned_row(chain, provider)
 
     # The balance read waits 7.5 s of the batch's 8 behind the slow reads, so an upstream that
     # answers it in 1.2 s, well inside its own 2 s, gets under 500 ms.
@@ -247,7 +253,7 @@ defmodule Lasso.ClientDeadlineTest do
     end
 
     assert sent() == [address(1), address(4)]
-    after_cut = row(chain, provider)
+    after_cut = learned_row(chain, provider)
     assert after_cut.total_failures == before.total_failures
     assert after_cut.consecutive_failures == before.consecutive_failures
     assert after_cut.mean_latency_ms == before.mean_latency_ms
@@ -264,7 +270,7 @@ defmodule Lasso.ClientDeadlineTest do
     end
 
     refute_received {:evidence, "eth_getBalance", _outcome}
-    assert row(chain, provider).total_failures == before.total_failures + 2
+    assert learned_row(chain, provider).total_failures == before.total_failures + 2
   end
 
   test "a WebSocket URL's timeout covers each read on the connection", %{chain: chain} do
@@ -343,6 +349,12 @@ defmodule Lasso.ClientDeadlineTest do
     end
   end
 
+  # A degraded scope hides every row, which would leave nothing to compare.
+  defp learned_row(chain, provider) do
+    refute AttemptProjection.learned_feedback_degraded?("public", chain)
+    assert %{} = row(chain, provider)
+  end
+
   defp row(chain, provider) do
     instance = Providers.Catalog.lookup_instance_id("public", chain, provider)
     scope = AttemptProjection.scope_state("public", chain)
@@ -404,7 +416,13 @@ defmodule Lasso.ClientDeadlineTest do
     {:ok, _} =
       Plug.Cowboy.http(
         Upstream,
-        [chain: chain, delay_ms: delay_ms, slow: slow, test_pid: self()],
+        [
+          chain: chain,
+          delay_ms: delay_ms,
+          slow: slow,
+          turns: :atomics.new(1, []),
+          test_pid: self()
+        ],
         ref: ref,
         port: 0
       )
