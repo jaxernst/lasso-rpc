@@ -1412,8 +1412,8 @@ two such probes in a row.
 Over a WebSocket, silence is judged for the whole socket. While the probe waits, any reply
 on that socket keeps the circuit closed, a late one or an error too. A subscription event
 is not a reply, so a socket that sends blocks and holds every request still opens. If the
-probe was never written, or Lasso's own connection process is too busy to say, nothing
-opens. A socket that answers `eth_chainId` but holds reads keeps its circuit closed, as on
+probe was never written, or so late that the provider had less than 5 seconds, or Lasso's
+own connection process is too busy to say, nothing opens. A socket that answers `eth_chainId` but holds reads keeps its circuit closed, as on
 HTTP. An open circuit does not cut the socket's subscriptions.
 
 A provider that answers one request at a time, in order, loses its circuit when one slow
@@ -1429,7 +1429,10 @@ silent probe the socket is therefore probed again 2 seconds after each unanswere
 or once its route no longer rests, and the first reply to a probe closes the circuit. An
 error is a reply. So is a refusal for capacity, which rests the route as well. A probe
 closes a circuit only after a silent one, and only once, so a socket that answers probes
-but holds reads does not open and close over and over.
+but holds reads does not open and close over and over. An answer to a probe sent before the
+circuit's last change closes nothing, and the probes go on. They end once reads have closed
+the circuit. A silent socket gets at most 9 of these probes a minute while it stays
+connected, and about 13 if it also keeps dropping its connection.
 
 A provider that recovers from a hang on both addresses takes reads over its WebSocket again
 once a probe is answered: within about 2 seconds, or about 7 if a probe was waiting that is

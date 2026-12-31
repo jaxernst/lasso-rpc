@@ -1350,10 +1350,17 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
     end
 
     @tag send_mode: :pause_before_write
-    test "a probe the client never wrote is no verdict", context do
-      probe = probe_task(context)
+    test "a probe written late or never is no verdict", context do
+      late = probe_task(context)
       assert_receive {:protocol_ws_accepted_before_write, ws_pid, _probe_id, _payload}
-      assert Task.await(probe) == :no_verdict
+      Process.sleep(400)
+      send(ws_pid, :resume_protocol_ws_write)
+      assert_receive {:protocol_ws_send, ^ws_pid, _probe_id, _payload}
+      assert Task.await(late) == :no_verdict
+
+      never = probe_task(context)
+      assert_receive {:protocol_ws_accepted_before_write, ^ws_pid, _probe_id, _payload}
+      assert Task.await(never) == :no_verdict
       send(ws_pid, :resume_protocol_ws_write)
     end
 

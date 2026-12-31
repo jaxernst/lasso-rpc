@@ -64,6 +64,7 @@ defmodule Lasso.WsProbeHangTest do
         :silent -> {:ok, state}
         :blocks_only -> {:ok, push_blocks(state)}
         :refuse_probe -> refuse_probe(request, state)
+        :hold_probe -> hold_probe(request, state)
         {:in_order, delays} -> {:ok, reply_in_order(request, delays, state)}
         :ok -> {:reply, reply_frame(request, state), state}
       end
@@ -89,6 +90,9 @@ defmodule Lasso.WsProbeHangTest do
     end
 
     def websocket_info(_message, state), do: {:ok, state}
+
+    defp hold_probe(%{"method" => "eth_chainId"}, state), do: {:ok, state}
+    defp hold_probe(read, state), do: {:reply, reply_frame(read, state), state}
 
     defp refuse_probe(%{"method" => "eth_chainId", "id" => id}, state) do
       error = %{code: 429, message: "rate limit exceeded", data: %{retry_after: 60}}
@@ -300,6 +304,31 @@ defmodule Lasso.WsProbeHangTest do
     assert method == "eth_chainId"
     assert now() - rested_at >= 5_900
     assert await(fn -> ws_circuit(ctx) == :closed end, 1_000)
+  end
+
+  test "reads that close the circuit end its recovery probes", ctx do
+    assert opened_after_timed_out_reads?(ctx, :silent, 1)
+    Agent.update(ctx.modes, &Map.put(&1, "main", :hold_probe))
+    assert await(fn -> rpc(ctx.chain, "ws") && ws_circuit(ctx) == :closed end, 10_000)
+    flush_main_ws()
+
+    # Longer than one probe and the wait after it.
+    refute_receive {:main_ws, "eth_chainId"}, 8_000
+    assert ws_circuit(ctx) == :closed
+  end
+
+  test "an answer older than the circuit's last failure closes nothing", ctx do
+    assert opened_after_timed_out_reads?(ctx, :silent, 1)
+    flush_main_ws()
+    Agent.update(ctx.modes, &Map.put(&1, "main", {:in_order, [3_000, 3_000]}))
+    assert_receive {:main_ws, "eth_chainId"}, 4_000
+    CircuitBreaker.open(CircuitBreaker.owner({instance_id(ctx), :ws}))
+    assert_receive :main_ws_replied, 4_000
+
+    # The next probe goes out while the circuit still isn't closed, and its answer closes it.
+    assert_receive {:main_ws, "eth_chainId"}, 4_000
+    refute ws_circuit(ctx) == :closed
+    assert await(fn -> ws_circuit(ctx) == :closed end, 5_000)
   end
 
   test "upstreams that share a socket share its probe", ctx do
