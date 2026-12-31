@@ -783,12 +783,12 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPoolTest do
       provider: provider,
       profile: profile
     } do
-      filter = %{"topics" => [[nil, "0xA"], "0xB"]}
+      filter = %{"topics" => [[nil, topic("A")], topic("B")]}
 
       {:ok, _sub_id} = SubscriptionRouter.subscribe(profile, chain_id, {:logs, filter})
 
       assert MockWSProvider.logs_subscription_filters(chain_id, provider) == [
-               %{"topics" => [nil, "0xb"]}
+               %{"topics" => [nil, topic("b")]}
              ]
     end
 
@@ -797,12 +797,12 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPoolTest do
       provider: provider,
       profile: profile
     } do
-      filter = %{"topics" => [[nil, "0xA"], "0xB"]}
+      filter = %{"topics" => [[nil, topic("A")], topic("B")]}
       {:ok, sub_id} = SubscriptionRouter.subscribe(profile, chain_id, {:logs, filter})
 
-      through_null = log_event(1, "0xaa", ["0xc", "0xb"])
-      wrong_second = log_event(2, "0xaa", ["0xa", "0xc"])
-      through_topic = log_event(3, "0xaa", ["0xa", "0xb"])
+      through_null = log_event(1, "0xaa", [topic("c"), topic("b")])
+      wrong_second = log_event(2, "0xaa", [topic("a"), topic("c")])
+      through_topic = log_event(3, "0xaa", [topic("a"), topic("b")])
 
       for log <- [through_null, wrong_second, through_topic],
           do: MockWSProvider.send_log(chain_id, provider, log)
@@ -821,19 +821,37 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPoolTest do
       profile: profile
     } do
       for topics <- [
-            [[nil, "0xA"], "0xB"],
-            [["0xa", nil], "0xb"],
-            [nil, "0xb"],
-            [["0xC", "0xa"], "0xb"],
-            [["0xA", "0xc"], "0xB"]
+            [[nil, topic("A")], topic("B")],
+            [[topic("a"), nil], topic("b")],
+            [nil, topic("b")],
+            [[topic("C"), topic("a")], topic("b")],
+            [[topic("A"), topic("c")], topic("B")]
           ] do
         {:ok, _sub_id} =
           SubscriptionRouter.subscribe(profile, chain_id, {:logs, %{"topics" => topics}})
       end
 
       assert MockWSProvider.logs_subscription_filters(chain_id, provider) == [
-               %{"topics" => [nil, "0xb"]},
-               %{"topics" => [["0xa", "0xc"], "0xb"]}
+               %{"topics" => [nil, topic("b")]},
+               %{"topics" => [[topic("a"), topic("c")], topic("b")]}
+             ]
+    end
+
+    test "keeps a malformed topic ahead of the null for the upstream to refuse", %{
+      chain_id: chain_id,
+      provider: provider,
+      profile: profile
+    } do
+      for list <- [["0xZZ", nil], [nil, "0xzz"], [nil, topic("a"), "0xabcd"], [nil, 1], [[nil]]] do
+        {:ok, _sub_id} =
+          SubscriptionRouter.subscribe(profile, chain_id, {:logs, %{"topics" => [list]}})
+      end
+
+      assert MockWSProvider.logs_subscription_filters(chain_id, provider) == [
+               %{"topics" => [["0xzz", nil]]},
+               %{"topics" => [[topic("a"), "0xabcd", nil]]},
+               %{"topics" => [[1, nil]]},
+               %{"topics" => [[[nil]]]}
              ]
     end
   end
@@ -1025,6 +1043,8 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPoolTest do
       {{:ws_status, Lasso.Providers.Catalog.ws_socket_id(instance_id)}, %{status: status}}
     )
   end
+
+  defp topic(digit), do: "0x" <> String.duplicate(digit, 64)
 
   defp log_event(block, address, topics) do
     %{
