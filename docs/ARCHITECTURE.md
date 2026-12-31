@@ -622,7 +622,8 @@ upstream's retry flag at the send cap, and `:captured_broadcast` answers with th
 dispatched error whenever candidates or sends run out, ahead of steps 2 to 4, unless a mix of
 method-not-found and other answers decides. A held error keeps its attempt ID, and the runner
 renders it from that attempt's original code and data, so upstream error codes and revert data
-reach the caller unchanged. `LassoCore.Request.ErrorChoice` names the rendered choice: a held
+reach the caller unchanged, except that a configured provider value echoed in revert data has
+its bytes covered with `*`. `LassoCore.Request.ErrorChoice` names the rendered choice: a held
 error as it is or with its retry flag cleared, an error Lasso makes, or a log read's range
 advice replacing any error Lasso makes.
 

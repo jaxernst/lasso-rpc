@@ -41,7 +41,7 @@ defmodule Lasso.Config.Backend.File do
 
   require Logger
 
-  alias Lasso.Config.{ChainConfig, FileSchema, ProfileId}
+  alias Lasso.Config.{ChainConfig, FileSchema, ProfileId, ProviderLine}
   alias Lasso.Fleet.Document
 
   @type state :: %{
@@ -89,15 +89,55 @@ defmodule Lasso.Config.Backend.File do
     end
   end
 
-  @doc "Validate existing profile files without creating directories or migrating legacy files."
+  @doc """
+  Validate existing profile files without creating directories or migrating legacy files.
+  Logs no provider line warnings: `lasso check-config` prints them, and a reload that
+  follows logs them as it loads.
+  """
   @spec validate_all(String.t()) :: {:ok, [map()]} | {:error, term()}
   def validate_all(profiles_dir) when is_binary(profiles_dir) do
     if File.dir?(profiles_dir) do
       profiles_dir
       |> list_profile_files()
-      |> load_all_profiles_from_files()
+      |> load_all_profiles_from_files(false)
     else
       {:error, {:profiles_dir_missing, profiles_dir}}
+    end
+  end
+
+  @doc """
+  Each profile's chains as loading sees them, after its provider line is expanded.
+  Call it once `validate_all/1` has accepted the directory.
+  """
+  @spec expanded_chains(String.t()) :: [{String.t(), map()}]
+  def expanded_chains(profiles_dir) when is_binary(profiles_dir) do
+    for path <- list_profile_files(profiles_dir) do
+      slug = Path.basename(path, ".yml")
+      {:ok, body} = path |> File.read!() |> profile_body()
+      {slug, ProviderLine.expand(body, slug)["chains"]}
+    end
+  end
+
+  @doc "Warnings about the public profile's provider line, for `lasso check-config`."
+  @spec line_warnings(String.t()) :: [String.t()]
+  def line_warnings(profiles_dir) when is_binary(profiles_dir) do
+    path = Path.join(profiles_dir, "public.yml")
+
+    with true <- File.exists?(path),
+         {:ok, body} <- path |> File.read!() |> profile_body(),
+         warning when is_binary(warning) <- ProviderLine.left_out_warning(body, "public") do
+      [warning]
+    else
+      _ -> []
+    end
+  end
+
+  defp profile_body(content) do
+    if String.starts_with?(String.trim(content), "---") do
+      [_frontmatter, body] = String.split(content, ~r/\r?\n---\r?\n/, parts: 2)
+      YamlElixir.read_from_string(body)
+    else
+      YamlElixir.read_from_string(content)
     end
   end
 
@@ -181,9 +221,9 @@ defmodule Lasso.Config.Backend.File do
     |> load_all_profiles_from_files()
   end
 
-  defp load_all_profiles_from_files(files) do
+  defp load_all_profiles_from_files(files, warn? \\ true) do
     Enum.reduce_while(files, {:ok, []}, fn file, {:ok, acc} ->
-      case load_profile_file(file) do
+      case load_profile_file(file, warn?) do
         {:ok, spec} ->
           {:cont, {:ok, [spec | acc]}}
 
@@ -203,9 +243,9 @@ defmodule Lasso.Config.Backend.File do
     end
   end
 
-  defp load_profile_file(path) do
+  defp load_profile_file(path, warn? \\ true) do
     with {:ok, content} <- File.read(path),
-         {:ok, spec} <- parse_profile_yaml(content),
+         {:ok, spec} <- parse_profile_yaml(content, warn?),
          :ok <- validate_slug_matches_filename(spec, path) do
       {:ok, spec}
     end
@@ -219,17 +259,17 @@ defmodule Lasso.Config.Backend.File do
       {:error, {:invalid_profile_config, field, reason}}
   end
 
-  defp parse_profile_yaml(content) do
+  defp parse_profile_yaml(content, warn?) do
     # Check if content uses frontmatter format (starts with ---)
     if String.starts_with?(String.trim(content), "---") do
-      parse_frontmatter_format(content)
+      parse_frontmatter_format(content, warn?)
     else
       # Legacy format - just chains
-      parse_legacy_format(content)
+      parse_legacy_format(content, warn?)
     end
   end
 
-  defp parse_frontmatter_format(content) do
+  defp parse_frontmatter_format(content, warn?) do
     # Split on --- markers
     # Format: ---\nmeta\n---\nchains
     case String.split(content, ~r/\r?\n---\r?\n/, parts: 2) do
@@ -238,8 +278,10 @@ defmodule Lasso.Config.Backend.File do
         frontmatter = String.replace_prefix(String.trim(frontmatter_with_marker), "---", "")
 
         with {:ok, meta} <- YamlElixir.read_from_string(frontmatter),
-             {:ok, chains_data} <- YamlElixir.read_from_string(chains_yaml),
+             {:ok, body} <- YamlElixir.read_from_string(chains_yaml),
              :ok <- FileSchema.validate_metadata!(meta),
+             :ok <- warn_left_out(body, meta["slug"], warn?),
+             chains_data = ProviderLine.expand(body, meta["slug"]),
              :ok <- FileSchema.validate_body!(chains_data),
              {:ok, chains} <- parse_chains_data(chains_data, meta["slug"]) do
           {:ok,
@@ -261,11 +303,13 @@ defmodule Lasso.Config.Backend.File do
     end
   end
 
-  defp parse_legacy_format(content) do
+  defp parse_legacy_format(content, warn?) do
     # Legacy format: just chains (from chains.yml migration)
     with {:ok, yaml_data} <- YamlElixir.read_from_string(content),
+         slug = legacy_slug(yaml_data),
+         :ok <- warn_left_out(yaml_data, slug, warn?),
+         yaml_data = ProviderLine.expand(yaml_data, slug),
          :ok <- FileSchema.validate_legacy!(yaml_data),
-         slug = yaml_data["slug"] || "public",
          {:ok, chains} <- parse_chains_data(yaml_data, slug) do
       {:ok,
        %{
@@ -281,6 +325,16 @@ defmodule Lasso.Config.Backend.File do
        }}
     end
   end
+
+  defp warn_left_out(_body, _slug, false), do: :ok
+
+  defp warn_left_out(body, slug, true) do
+    if warning = ProviderLine.left_out_warning(body, slug), do: Logger.warning(warning)
+    :ok
+  end
+
+  defp legacy_slug(%{"slug" => slug}) when is_binary(slug), do: slug
+  defp legacy_slug(_yaml_data), do: "public"
 
   defp parse_chains_data(%{"chains" => chains_data}, slug) when is_map(chains_data) do
     FileSchema.validate_chains!(chains_data)
