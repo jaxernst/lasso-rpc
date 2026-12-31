@@ -8,7 +8,7 @@ on:
         type: string
         required: false
   push:
-    branches: [main, "release/v*.x"]
+    branches: [main, "release/v*.x", "ci-check/**"]
   pull_request:
     branches: [main]
 
