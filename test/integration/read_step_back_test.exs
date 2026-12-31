@@ -234,9 +234,9 @@ defmodule Lasso.ReadStepBackTest do
     assert asked() == [2, 3]
 
     script(1, "eth_getBalance", [], {:answer, "0x20"})
-    for _ <- 1..4, do: read("eth_getBalance", "", "load-balanced")
-    assert [first, _] = asked()
-    assert first > 2
+    # Each of these picks its route at random, so read until the stepped back one answers.
+    balanced = fn _ -> read("eth_getBalance", "", "load-balanced")["result"] end
+    assert Enum.any?(1..50, &(balanced.(&1) == "0x20"))
 
     assert %{"result" => "0x10"} = read()
     assert %{"result" => "0x20"} = read("eth_getBalance", "?provider_override=p1")
