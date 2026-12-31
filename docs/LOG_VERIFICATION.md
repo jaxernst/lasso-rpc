@@ -39,7 +39,7 @@ Only receipts prove logs wrong; a header never does. When an answer names a diff
 A provider can answer for a block before it has indexed that block's logs, and leave them out without an error. With `verify_logs: light`, Lasso looks for that at the newest two heights of every `eth_getLogs` search, whatever its width, and at the block of a search by hash. It never fetches a header or receipts.
 
 1. An answer with rows at those heights is served at once.
-2. Where it has none, Lasso looks at the bloom of the header it holds for that block, from the `newHeads` feeds it already reads. With no header held, the answer is served at once. So it is when the held headers name two blocks at that height, whichever chain is longer, or when the one they name has left the chain.
+2. Where it has none, Lasso looks at the bloom of the header it holds for that block, from the `newHeads` feeds it already reads. With no header held, the answer is served at once. So it is when the held headers name two blocks at that height, whichever chain is longer, or when the one they name isn't on the newest chain Lasso has heard of.
 3. If the bloom rules the filter out, the answer agrees with that header and is served at once. A bloom too full to tell is skipped: when chance alone would match the filter more than 1 time in 40, judged by the bits set and the number of values in the filter's shortest list.
 4. If the bloom leaves room for a match, Lasso asks one provider of another operator for the same logs, once per request. The first answer waits at most 500 ms, reading both answers included, so a very large answer is served without the comparison.
 
@@ -48,7 +48,7 @@ The second answer is served only when all of this holds. Otherwise, or when it's
 - It has every row of the first, unchanged.
 - Each row it adds is at a height where the first had none, matches the filter, names the hash of the header held there, and has its address and topics in that header's bloom.
 - It adds a row at a height Lasso asked about.
-- When it arrives, the held headers still show each of those blocks on the chain, and no other block at that height.
+- When it arrives, each of those blocks is still on the newest chain Lasso has heard of, and no other block is held at that height. That isn't proof that the block wasn't replaced.
 - Both providers and the header's have known operators. The second provider's is neither the first's nor the header's.
 
 `light` never turns an answer into an error. The second question uses the request's own send limit, deadline, exclusions, pins and provider budgets, and goes only to a provider whose circuit is closed and that isn't rate limited. A request pinned to a provider is never asked about elsewhere.
@@ -71,10 +71,11 @@ A `gap` isn't proof of a missing log: the bloom may have matched by chance. `agr
 - **Some of a block's logs missing.** A block the answer has any row in isn't looked at.
 - **A gap with no header held.** Headers come only from `newHeads`, so a chain without a WebSocket provider has none. Lasso starts to keep them at the first answer it looks at, and keeps the last 64 of each provider.
 - **A block whose bloom is too full,** as busy chains' often are.
+- **A gap while a provider claims a far higher block.** Until that provider sends another head, no other block counts as on the newest chain, so nothing is asked or replaced.
 - **A gap further back than the newest two heights,** or in a search with a tag such as `latest` as a bound.
 - **A second provider that lies.** One that copies the held block's hash and invents a log the bloom leaves room for has its answer served.
 - **A false header.** If the only header held at a height is of a block that isn't on the chain, `light` can still say `agreed`.
-- **A replaced block nobody has reported.** If every header Lasso holds at the height and the second provider are on a block that was replaced, that block's logs replace a right empty answer. Compare the hash in `bloom_blocks` with a node you trust if that matters.
+- **A replaced block Lasso takes for a current one.** The newest chain it has heard of can end in a block that was replaced: when every provider it hears from is behind or disconnected, when one goes back to sending a block it had replaced, or when the newer head can't be read. If the second provider is on that block too, that block's logs replace a right empty answer. Compare the hash in `bloom_blocks` with a node you trust if that matters.
 
 Use `full` where a wrong log costs more than extra reads.
 

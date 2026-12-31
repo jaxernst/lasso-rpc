@@ -320,6 +320,14 @@ defmodule Lasso.Integration.LogGapTest do
       assert_kept(chain, tip, second, :partial_block, first: first, width: 100)
     end
 
+    test "the second provider adds a row at another held block only", %{chain: chain} do
+      older = header(@tip - 2, [log()])
+      between = header(@tip - 1, [], parent: older)
+      tip = header(@tip, [log()], parent: between)
+      opts = [held: [older, between], width: 3]
+      assert_kept(chain, tip, [row(older, log())], :not_at_gap, opts)
+    end
+
     test "only the second provider's own header supports its logs", %{chain: chain, tip: tip} do
       add_upstreams(chain, [{"a", []}, {"b", [row(tip, log())]}])
       hold(chain, "b", tip)
@@ -451,7 +459,7 @@ defmodule Lasso.Integration.LogGapTest do
     first = Keyword.get(opts, :first, [])
     width = Keyword.get(opts, :width, 1)
     add_upstreams(chain, [{"a", first}, {"b", second}, {"c", first ++ [row(tip, log())]}])
-    hold(chain, "a", tip)
+    for header <- Keyword.get(opts, :held, []) ++ [tip], do: hold(chain, "a", header)
 
     response = get_logs(chain, width)
     assert response["result"] == first
@@ -516,7 +524,7 @@ defmodule Lasso.Integration.LogGapTest do
         end
 
       {host, config} = Map.pop(config, :host, "#{name}.localhost")
-      logs = if is_function(logs), do: logs, else: fn _filter -> logs end
+      logs = if is_function(logs), do: logs, else: from_binary(:erlang.term_to_binary(logs))
       ref = {__MODULE__, chain, name}
       opts = [chain: chain, name: name, logs: logs, head: @tip + 1, observer: self()]
       {:ok, _} = Plug.Cowboy.http(Upstream, opts, ref: ref, port: 0)
@@ -533,6 +541,9 @@ defmodule Lasso.Integration.LogGapTest do
       assert {:ok, ^name} = Providers.add_provider("public", chain, provider, validate: false)
     end
   end
+
+  # A listener keeps its options in each of its 100 acceptors, which share a binary but copy a list.
+  defp from_binary(logs), do: fn _filter -> :erlang.binary_to_term(logs) end
 
   defp hold(chain, provider, header) do
     instance = Providers.Catalog.lookup_instance_id("public", chain, provider)

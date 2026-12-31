@@ -13,10 +13,11 @@ defmodule LassoCore.LogGap do
   headers up again for `second/5`, since the block may have been replaced while the second provider
   answered.
 
-  A height is judged by the one block held there. When the held headers name two, or the one has
-  left the held chain, the height is contested and the first answer stands: an empty answer from
-  the chain must not be replaced by the logs of a block that has left it, and one provider's longer
-  chain doesn't settle which block that is.
+  A height is judged by the one block held there. When the held headers name two, or the one isn't
+  on the newest chain Lasso has heard of, the height is contested and the first answer stands: an
+  empty answer from the chain must not be replaced by the logs of a block that has left it, and one
+  provider's longer chain doesn't settle which block that is. Being on the newest chain heard of
+  doesn't prove that a block wasn't replaced.
 
   The second answer is served only when it holds the whole first answer and a held header supports
   each row it adds. No finding verifies an answer: a bloom shows neither that a log exists nor how
@@ -28,8 +29,8 @@ defmodule LassoCore.LogGap do
 
   @typedoc """
   A header held from a provider's `newHeads`, bound to its hash, with what its bloom says of the
-  filter and whether its block is on the held chain. Several providers may have sent one block's.
-  `from` names the provider, or is nil when the request may not learn its name, and `operator` is
+  filter and whether its block is on the newest chain Lasso has heard of. Several providers may have
+  sent one block's. `from` names the provider, or is nil when the request may not learn its name, and `operator` is
   nil when it isn't known who runs it.
   """
   @type header :: %{
@@ -168,7 +169,7 @@ defmodule LassoCore.LogGap do
     end
   end
 
-  # The headers of the one block held at a height, if it is on the held chain.
+  # The headers of the one block held at a height, if it is on the newest chain heard of.
   defp at(held, number) do
     at_height = :lists.filter(fn %{number: height} -> height == number end, held)
 

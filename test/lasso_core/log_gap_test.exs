@@ -143,8 +143,8 @@ defmodule LassoCore.LogGapTest do
      ], [], {:serve, unchecked(:contested, [block(99)])}},
     {"the older height unchecked below one that agrees", request(@wide),
      [header(100, bloom: :no)], [], {:serve, unchecked(:no_header, [block(100)])}},
-    {"a row at one height and agreement at the other", request(@wide),
-     [header(99, bloom: :no)], [100], {:serve, agreed([block(99)])}},
+    {"a row at one height and agreement at the other", request(@wide), [header(99, bloom: :no)],
+     [100], {:serve, agreed([block(99)])}},
     {"a suspect height outweighs a full bloom", request(@wide),
      [header(100, fill: 1900), header(99)], [], {:ask, gap([99])}},
     {"two blocks at the newest height", request(@one),
@@ -171,8 +171,7 @@ defmodule LassoCore.LogGapTest do
     {"a search by hash of one of two blocks held at a height", request({:hash, hash(100)}),
      [header(100), header(100, fork: 1)], [], {:serve, unchecked(:contested)}},
     {"a search by the hash of a replaced block", request({:hash, hash(100, 1)}),
-     [header(100), header(100, fork: 1, on_chain: false)], [],
-     {:serve, unchecked(:contested)}}
+     [header(100), header(100, fork: 1, on_chain: false)], [], {:serve, unchecked(:contested)}}
   ]
 
   for {name, request, held, present, expected} <- @first do
@@ -289,8 +288,8 @@ defmodule LassoCore.LogGapTest do
     {"the logs are the replaced block's and the chain's block is held too", request(@one),
      gap([100]), [header(100, fork: 1, on_chain: false), header(100)], [],
      answer([row(100, 0, fork: 1)]), {:first, gap([100], :contested)}},
-    {"the logs are the chain's block's and a replaced one is held too", request(@one),
-     gap([100]), [header(100, fork: 1, on_chain: false, operator: "three"), header(100)], [],
+    {"the logs are the chain's block's and a replaced one is held too", request(@one), gap([100]),
+     [header(100, fork: 1, on_chain: false, operator: "three"), header(100)], [],
      answer([row(100)]), {:first, gap([100], :contested)}},
     {"another height it adds rows at has two blocks", request(@wide), gap([100]),
      [header(100), header(70), header(70, fork: 1, on_chain: false)], [],
