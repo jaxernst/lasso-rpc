@@ -1160,8 +1160,13 @@ defmodule Lasso.RPC.RequestRunner do
   defp finish({:local, :upstream_attempts_exhausted} = reply, _, %{recovery: {_, why}} = state)
        when why != :caller_gone do
     :ok = NullRecovery.decision(state.walk.ctx, why)
-    walk = Shell.effect({:release_answer, :held, :null_recovery_discarded}, state.walk)
-    finish(reply, :winner, %{state | recovery: nil, fallback: nil, walk: walk})
+
+    if caller_gone?(state.walk) do
+      abandon(Shell.effect({:retire_error, :null_recovery_discarded}, state.walk))
+    else
+      walk = Shell.effect({:release_answer, :held, :null_recovery_discarded}, state.walk)
+      finish(reply, :winner, %{state | recovery: nil, fallback: nil, walk: walk})
+    end
   end
 
   defp finish({:local, :upstream_attempts_exhausted}, _, %{recovery: {_, _}, walk: walk}),
