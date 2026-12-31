@@ -1957,6 +1957,16 @@ modules as well, and requires each file in `lasso_core/lib/lasso_core/` to hold 
 violation fails the build; `test/lasso_core/purity_test.exs` plants each kind and checks the
 build refuses it.
 
+### Shared runtime modules
+
+`lasso_shared/` is a second Mix project beside `lasso_core/`, taken by the shell the same way.
+It holds the modules that use processes, ETS or a library, or a struct the purity tracer
+refuses, and call nothing in the router: the continuity budget, publication gate, probe engine
+and URL masking among them. They keep their `Lasso.` names, read configuration from the
+`:lasso` application, and are started by the shell. The project starts no processes of its own.
+It depends on Hex packages only, not on `lasso_core`, so another application can take the
+folder as a sparse Git dependency.
+
 ### Engine evidence
 
 - `test/lasso_core/vectors/engine.transcripts` holds Engine transcripts: a policy, a deadline
@@ -1974,8 +1984,8 @@ build refuses it.
 ### scripts/check
 
 `scripts/check` is the local and CI gate. It runs the
-format check, the test compile with warnings as errors, a check that no compile-connected
-cycle runs through `lasso_core/`, Credo, the `test/lasso_core` suite and
+format check, the test, `lasso_core` and `lasso_shared` compiles with warnings as errors, a
+check that no compile-connected cycle runs through `lasso_core/`, Credo, the `test/lasso_core` suite and
 `scripts/request-cost --check`. `--full` adds the dev compile, Dialyzer, the full and tagged
 suites, the harness and the distribution tests. CI runs each part of `--full`
 (`--part static|suite|tagged|harness`) as its own job and splits the tagged suites and the
