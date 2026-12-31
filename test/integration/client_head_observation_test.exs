@@ -69,7 +69,7 @@ defmodule Lasso.RPC.ClientHeadObservationTest do
       HttpStrategy.start(chain, instance_id,
         parent: self(),
         poll_interval_ms: 10_000,
-        route_resolver: fn _, _ -> {:ok, "public", "poll-throttle"} end,
+        route_resolver: fn _, _ -> {:ok, "public", "poll-throttle", ["public"]} end,
         poll_runner: fn _ -> {:error, error} end
       )
 
@@ -120,7 +120,7 @@ defmodule Lasso.RPC.ClientHeadObservationTest do
         HttpStrategy.start(chain, instance_id,
           parent: self(),
           poll_interval_ms: 10_000,
-          route_resolver: fn _, _ -> {:ok, "public", provider_id} end
+          route_resolver: fn _, _ -> {:ok, "public", provider_id, ["public"]} end
         )
 
       assert {:polling, state} = HttpStrategy.poll(state)

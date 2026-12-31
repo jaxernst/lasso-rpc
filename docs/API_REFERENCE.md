@@ -140,11 +140,11 @@ health. While a WebSocket provider is connecting, refused, resting or behind an
 open circuit, Lasso keeps trying to start the subscription and returns `timeout`
 if none starts in time.
 
-A WebSocket provider that declares `eth_subscribe` unsupported still counts as
-having a WebSocket URL, so on a chain with no route for `eth_subscribe` the
-request ends in `timeout`, although a retry won't help. When a route covers
-`eth_subscribe`, that provider is left out of it, and the reply is
-`no_websocket_provider` if no other one has a WebSocket URL.
+When every WebSocket provider declares `eth_subscribe` unsupported or leaves it
+out of `supported_methods`, Lasso returns `-32601` at once. When a route covers
+`eth_subscribe`, those providers are left out of it, and the reply is
+`no_websocket_provider` if no other one has a WebSocket URL. A subscription pinned
+to one of them still returns `-32601`.
 
 A subscription pinned to a provider without a WebSocket URL returns `-32602`.
 
@@ -528,7 +528,9 @@ Preflight responses are cached for 24 hours.
 
 Every response to a request under a [route](CONFIGURATION.md#routes-and-reserved-providers) includes `route: {key: "sends", mode: "only", providers: [provider_id]}` in opt-in `lasso_meta`. Send-class error data carries the same object, and selected-provider metadata names the provider that received the send. When a listed provider is missing from the providers captured for the request, because the chain's published configuration does not hold it or its declared capabilities refuse the method, `route` also reports `unavailable_providers: [provider_id]`. The field does not report health: a listed provider with an open circuit or a rate limit stays out of it and is skipped by selection.
 
-When no send could be dispatched under a `sends` route, the request returns JSON-RPC `-32000` with `reason: "transaction_providers_unavailable"`, `error_type: "transaction_provider_unavailable"`, `retryable: true` and `upstream_attempts: 0`. `retry_after_ms`, when present, is the soonest time a provider the route allows on the requested transport may take the send again: a circuit recovering or a `request_budget` refilling. When any budget refused the send, it is the soonest refill among the refusing budgets, even if a circuit would recover sooner.
+When every provider a `sends` route allows declares the method unsupported or leaves it out of `supported_methods`, the request returns `-32601` with no send, and Lasso doesn't try a provider outside the route. For example, a relay whose list has `eth_sendRawTransaction` but not `eth_sendPrivateTransaction` refuses the second one this way.
+
+When no send could be dispatched under a `sends` route for any other reason, the request returns JSON-RPC `-32000` with `reason: "transaction_providers_unavailable"`, `error_type: "transaction_provider_unavailable"`, `retryable: true` and `upstream_attempts: 0`. `retry_after_ms`, when present, is the soonest time a provider the route allows on the requested transport may take the send again: a circuit recovering or a `request_budget` refilling. When any budget refused the send, it is the soonest refill among the refusing budgets, even if a circuit would recover sooner.
 
 When dispatched sends fail and no hash lookup finds the transaction, the request returns the last upstream error, with `route` in its data under a route. After an ambiguous outcome, a send classified only by its signed bytes returns `-32000` with the message `Upstream dispatch outcome is indeterminate` instead, as does an `eth_sendRawTransactionSync` that timed out after dispatch and an `eth_sendRawTransaction` whose earlier send may have broadcast the transaction when a required lookup stayed unknown and none found the hash (`null` from every required lookup keeps the rejection); `data.upstream_message`, when present, is a shortened copy of the upstream message. A pin to a provider an `only` route does not list returns `-32602` with `pin_outside_route`; a pin to a reserved provider the request's route does not name returns `-32602` with `provider_reserved`.
 
