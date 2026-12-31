@@ -10,8 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Compressed RPC answers over HTTP.** `LASSO_HTTP_COMPRESSION=true` gzips HTTP RPC answers over 300 bytes for clients that send `Accept-Encoding: gzip`, so large answers such as logs use less bandwidth and more CPU. WebSocket frames are unchanged. Off by default. See [Compressed answers](docs/CONFIGURATION.md#compressed-answers).
-- **Browser access rules.** `LASSO_CORS_ORIGINS` names the sites whose pages may read Lasso's HTTP answers, such as `https://app.example.com` or `https://*.example.com`. Other sites get no CORS headers. Unset, or set to `*`, every site is allowed as before. WebSockets are not affected. See [Browser origins](docs/CONFIGURATION.md#browser-origins).
 - `lasso_stream_deliveries_total` counts the subscription events Lasso sends to clients, by profile, chain and kind.
+- **Browser access rules.** `LASSO_CORS_ORIGINS` names the sites whose pages may read Lasso's HTTP answers, such as `https://app.example.com` or `https://*.example.com`. Other sites get no CORS headers. Unset, or set to `*`, every site is allowed as before. WebSockets are not affected. See [Browser origins](docs/CONFIGURATION.md#browser-origins).
+- **Retry a `null` latest block.** A chain in a profile can set `retry_null_latest: true`. When `eth_getBlockByNumber`, `eth_getBlockReceipts` or `eth_getBlockTransactionCountByNumber` for `latest` answers `null`, Lasso then asks one other provider at the head, within the request's deadline and dispatch budget, and serves the original `null` if that one has no block either. It is off by default, and each such `null` can cost one more upstream request.
 
 ### Changed
 
@@ -30,8 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `BenchmarkStore.get_recent_calls/3` keeps its 30-second window and newest-first order when the system clock steps. It also reads only the newest rows, where it used to scan a chain's whole table, up to 86,400 rows, in the process that records every call.
 - `lasso stop` run without `RELEASE_COOKIE` now says first how to stop the node: press Ctrl-C twice in its terminal, or send it SIGTERM. The message used to open with Erlang distribution and leave SIGTERM to the end. It also no longer says that distribution is off, which it can't know, and it names all three settings a distributed node needs: `RELEASE_COOKIE`, `LASSO_NODE_ID` and `SECRET_KEY_BASE`. It still exits with status 1.
+- `BenchmarkStore.get_recent_calls/3` keeps its 30-second window and newest-first order when the system clock steps. It also reads only the newest rows, where it used to scan a chain's whole table, up to 86,400 rows, in the process that records every call.
 - Two consecutive probe timeouts no longer overwrite a change the HTTP circuit made at the same moment. A circuit that had just closed on a successful request could be reopened, and one that a failed request had just opened could have its recovery pushed back. The open is now dropped if the circuit has changed or restarted since the probe coordinator read it, and the next probe timeout reads it again.
 - A provider whose HTTP circuit is half-open while its `newHeads` feed is live has its HTTP head checked at the normal interval, so it can return to use sooner. Before, the live feed kept its HTTP head checks at `http_backup_interval_ms`, three times the normal interval by default. With a healthy provider beside it, a half-open HTTP circuit rarely takes client reads, so a recovered provider usually waited for that slower check.
 - A provider that closes a WebSocket with a reason like "Limit exceeded" now gets a new connection after the rate-limit wait. Before, Lasso took such a close as final and never connected to that provider again until it restarted. A close that names a wrong or missing key stays final.
