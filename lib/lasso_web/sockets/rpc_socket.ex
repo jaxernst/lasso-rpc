@@ -623,7 +623,7 @@ defmodule LassoWeb.RPCSocket do
            %{
              work: %{work | batch_position: index},
              arrived_us: started,
-             timeout_ms: MethodPolicy.timeout_for(method),
+             timeout_ms: MethodPolicy.timeout_for(method, work.profile, work.chain_id),
              meta: lasso_meta_mode(rpc["lasso_meta"])
            }}
 

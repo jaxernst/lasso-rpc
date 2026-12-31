@@ -11,6 +11,8 @@ defmodule Lasso.StalledDeadlineConnectionTest do
   alias Lasso.Providers
   alias Lasso.Testing.ChainHelper
 
+  @moduletag :integration
+
   @method "web3_clientVersion"
   @budget_ms 500
   # Longer than the budget plus a second.

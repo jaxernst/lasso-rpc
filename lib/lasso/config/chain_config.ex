@@ -19,6 +19,7 @@ defmodule Lasso.Config.ChainConfig do
           retry_null_latest: boolean(),
           providers: [__MODULE__.Provider.t()],
           routing: __MODULE__.Routing.t() | nil,
+          timeouts: %{optional(String.t()) => pos_integer()},
           monitoring: __MODULE__.Monitoring.t(),
           websocket: __MODULE__.Websocket.t(),
           topology: __MODULE__.Topology.t() | nil
@@ -37,6 +38,7 @@ defmodule Lasso.Config.ChainConfig do
     head_policy: "off",
     verify_logs: "off",
     retry_null_latest: false,
+    timeouts: %{},
     url_aliases: []
   ]
 

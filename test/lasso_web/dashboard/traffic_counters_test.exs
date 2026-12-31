@@ -18,13 +18,13 @@ defmodule LassoWeb.Dashboard.TrafficCountersTest do
   test "counts exact client outcomes by profile while excluding system work" do
     unique = System.unique_integer([:positive])
     profile = "traffic-profile-#{unique}"
-    now_second = System.system_time(:second)
 
     assert :ok = TrafficCounters.record(success_event(profile, 2, :client))
     assert :ok = TrafficCounters.record(error_event(profile, 1))
     assert :ok = TrafficCounters.record(success_event(profile, 0, :client))
     assert :ignored = TrafficCounters.record(success_event(profile, 0, :system))
 
+    now_second = System.system_time(:second)
     windows = TrafficCounters.windows(profile, [:profile], 60, now_second)
 
     assert windows[:profile] == %{
