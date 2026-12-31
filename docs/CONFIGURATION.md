@@ -563,12 +563,65 @@ capabilities:
 | Field | Type | Description |
 |-------|------|-------------|
 | `unsupported_categories` | list | Method categories this provider doesn't support (e.g., `debug`, `trace`) |
-| `unsupported_methods` | list | Specific methods this provider doesn't support |
+| `unsupported_methods` | list | Specific methods this provider doesn't support. A name ending in `*`, such as `debug_*`, covers every method that starts with the text before it |
+| `supported_methods` | list | The only methods this provider gets, with the same `*` ending. `unsupported_methods` and `unsupported_categories` still apply on top. Left out, every other method is allowed |
 | `limits.max_block_range` | integer | Max block range for `eth_getLogs` |
 | `limits.history_from` | depth or map | Earliest available history for each declared resource |
 | `error_rules` | list | Provider-specific error classification overrides (first match wins) |
 
 When `capabilities` is omitted, defaults to permissive (only `local_only` methods blocked, no limits).
+
+A provider that should get only some methods, such as logs and blocks, can name them:
+
+```yaml
+capabilities:
+  supported_methods: [eth_getLogs, "eth_getBlock*", eth_blockNumber]
+```
+
+- **The whole endpoint.** Give every provider on a chain the same list. Any other
+  method is refused with `-32601` and no upstream call, with one exception. When
+  `eth_sendRawTransaction` is refused and no [route](ROUTING.md#routes) applies to it,
+  the transaction is never sent, but Lasso may look up its hash on a provider that
+  allows `eth_getTransactionByHash`. If that provider already has the transaction, the
+  client gets the hash instead of the error.
+- **Batches.** Each entry is checked on its own, over HTTP and WebSocket. A
+  refused entry gets its own error and the rest are served. An
+  `eth_sendRawTransaction` entry has the exception above.
+- **Subscriptions.** `eth_subscribe` must be in the list for a provider to carry
+  client subscriptions. If no WebSocket provider may, a new subscription is refused
+  with `-32601`. When a [route](ROUTING.md) covers `eth_subscribe`, only a
+  subscription pinned to one of those providers gets `-32601`. An unpinned one gets
+  `-32000` with `no_websocket_provider`, as described under
+  [subscription errors](API_REFERENCE.md#subscription-errors). Taking `eth_subscribe`
+  off a list on reload doesn't end subscriptions already open on that provider, unless
+  a route covers it.
+- **Lasso's own reads.** Head polls and Lasso's own `newHeads` subscription follow the
+  list too. A provider whose list leaves out `eth_blockNumber` is not polled for its
+  head. One whose list leaves out `eth_subscribe` gets no background `newHeads`
+  subscription, and its head polls, if it may serve `eth_blockNumber`, keep their normal
+  interval. When profiles share an
+  upstream, its head polls and its subscription each continue while any of them allows
+  and wants it.
+- **Calls the list doesn't stop.** Lasso can still send a provider these methods when
+  its list leaves them out:
+  - `eth_chainId`, for chain identity probes.
+  - `eth_getBlockByNumber`, in place of an `eth_blockNumber` or latest-block request
+    pinned to the provider, when `head_policy` is `local`.
+  - `eth_getTransactionByHash`, to check whether a failed send reached the provider
+    that got it.
+  - `eth_blockNumber` and the block or log reads that fill a gap in a client's
+    subscription.
+  - `eth_subscribe`, once for each subscription that was already waiting to go out as a
+    reload took `eth_subscribe` off the list: Lasso's own `newHeads` or a client's
+    `newHeads` or `logs`.
+  - `eth_unsubscribe`, to close a subscription Lasso opened before a reload.
+- **`eth_chainId`.** Lasso answers it from its configuration, so a list doesn't refuse
+  it. The one exception is an HTTP request pinned to a provider, which asks that
+  provider and follows its list.
+- **Profiles a host publishes.** `supported_methods` must be under its atom key and
+  follow the same rules as in a file. Lasso refuses the profile otherwise.
+- **Patterns.** A `*` may only end a name. A `*` elsewhere, a bare `*` or an empty
+  name fails the load, and so does an empty `supported_methods`.
 
 Unsupported methods and categories and declared limits keep a provider out of
 every request they rule out. When they rule out every candidate, Lasso refuses
@@ -716,6 +769,7 @@ Set in `config/runtime.exs` or via environment variables. Application configurat
 | `CLUSTER_DNS_QUERY` | DNS name for cluster node discovery | (disabled) |
 | `PHX_HOST` | Hostname for the Phoenix endpoint | `localhost` |
 | `PORT` | HTTP port | `4000` |
+| `LASSO_BIND_ADDRESS` | IPv4 or IPv6 address a release's HTTP listener binds, such as `127.0.0.1` for a node only its own machine calls; an invalid one fails startup. See [Deployment](DEPLOYMENT.md#core). | Every IPv4 address (`0.0.0.0`) |
 | `SECRET_KEY_BASE` | Phoenix secret key, required in production when Erlang distribution is on | Generated per boot without distribution |
 | `LASSO_OTEL_ENABLED` | Enable optional tracing (`true`, `false`, `1`, or `0`); invalid values fail startup. See [Tracing](TRACING.md). | `false` |
 | `LASSO_HTTP_COMPRESSION` | Gzip HTTP RPC answers for clients that ask (`true`, `false`, `1`, or `0`); invalid values fail startup. See [Compressed answers](#compressed-answers) | `false` |

@@ -524,7 +524,10 @@ dispatch, cancel, timer and finish, and its events are start, result, timeout an
   missing-block recovery) to its candidate cursor before it pops the next candidate.
   If a catalog swap invalidates that cursor, the request shell captures the route again
   against the new catalog and skips attempts already in the request ledger. Its deadline
-  and remaining dispatch budget still apply.
+  and remaining dispatch budget still apply. Past the deadline it captures nothing: a read
+  that was sent gets the answer fallback chooses when no provider is left, usually its last
+  attempt's error. That request's internal `terminal_reason` is `providers_exhausted`, while
+  its request terminal is still a deadline when the answer is `-32007 Request timeout`.
 - `{:cancel, id, reason}` gives `:winner`, `:deadline`, `:caller` or `:revoked`.
 - `{:timer, at_us}` stays in the vocabulary; the Engine never emits it.
 - `{:finish, %{v: 1, reply: reply, sends: sends, ending: ending}}` names the answer (an
@@ -1863,7 +1866,7 @@ providers:
 When `capabilities` is omitted, defaults to permissive behavior (only `:local_only` methods blocked).
 
 The capabilities engine handles:
-- **Method filtering**: `unsupported_categories` and `unsupported_methods`
+- **Method filtering**: `unsupported_categories`, `unsupported_methods` and the allow list `supported_methods`. In the two method lists, a name ending in `*` matches by prefix
 - **Parameter validation** uses `max_block_range` for `eth_getLogs`.
 - **Declared history** uses `limits.history_from` to exclude requests known to
   predate the resource's depth. Selection captures the block selector and one

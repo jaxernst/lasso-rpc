@@ -58,6 +58,43 @@ defmodule Lasso.Benchmarking.BenchmarkStoreRetentionTest do
     assert MetricsHelpers.get_windowed_success_rate_from_ets(profile, chain) == 100.0
   end
 
+  test "recent calls come newest first, up to the limit", context do
+    %{profile: profile, chain: chain} = context
+
+    for method <- ["first", "second", "third"] do
+      BenchmarkStore.record_rpc_call(profile, chain, "provider", method, 10, :success)
+      Process.sleep(2)
+    end
+
+    assert recent_methods(profile, chain, 10) == ["third", "second", "first"]
+    assert recent_methods(profile, chain, 2) == ["third", "second"]
+    assert recent_methods(profile, chain, 0) == []
+  end
+
+  test "recent calls in the same millisecond come newest first", context do
+    %{profile: profile, chain: chain} = context
+    now = System.monotonic_time(:millisecond)
+    wall = System.system_time(:millisecond)
+
+    record_at(profile, chain, "older", now, wall)
+    record_at(profile, chain, "newer", now, wall)
+
+    assert recent_methods(profile, chain, 1) == ["newer"]
+  end
+
+  test "recent calls keep their order and window when the system clock steps", context do
+    %{profile: profile, chain: chain} = context
+    now = System.monotonic_time(:millisecond)
+    wall = System.system_time(:millisecond)
+
+    # The clock steps back an hour before "new"; "old" is past the 30 s window.
+    record_at(profile, chain, "old", now - 31_000, wall)
+    record_at(profile, chain, "before_step", now - 20, wall)
+    record_at(profile, chain, "new", now - 10, wall - 3_600_000)
+
+    assert recent_methods(profile, chain, 10) == ["new", "before_step"]
+  end
+
   test "diagnostic ingress is bounded while the store cannot consume", context do
     %{profile: profile, chain: chain} = context
     owner = Process.whereis(BenchmarkStore)
@@ -188,6 +225,20 @@ defmodule Lasso.Benchmarking.BenchmarkStoreRetentionTest do
 
     assert measurements.cleanup_work == 0
     assert measurements.dropped == 23
+  end
+
+  defp recent_methods(profile, chain, limit),
+    do: Enum.map(BenchmarkStore.get_recent_calls(profile, chain, limit), & &1.method)
+
+  # The message `record_rpc_call/6` casts, with chosen timestamps.
+  defp record_at(profile, chain, method, monotonic_ts, system_ts) do
+    :ets.update_counter(:lasso_benchmark_retention, :ingress, {2, 1})
+
+    GenServer.cast(
+      BenchmarkStore,
+      {:record_rpc_call, profile, chain, "provider", method, 10, :success, monotonic_ts,
+       system_ts}
+    )
   end
 
   defp record_calls(profile, chain, count) do

@@ -60,11 +60,11 @@ keep their first answer.
 ## Declared capabilities
 
 An operator's capability declaration is a fact about the provider. A provider
-whose `unsupported_methods`, `unsupported_categories` or declared limits rule out
+whose `unsupported_methods`, `supported_methods`, `unsupported_categories` or declared limits rule out
 a request is never sent it. When they rule out every candidate, Lasso answers the
 request itself, before admission and before any `request_budget` token is spent:
 
-- A method every provider declares unsupported returns `-32601` (`Method not supported by proxy`).
+- A method every provider declares unsupported, or leaves out of its `supported_methods`, returns `-32601` (`Method not supported by proxy`). For `eth_sendRawTransaction` with no route, Lasso may first [look up the transaction's hash](CONFIGURATION.md#provider-capabilities) on a provider that allows `eth_getTransactionByHash`, without sending it.
 - For an `eth_getLogs` request, consider the method-capable providers whose declared history permits the range. If at least one remains and the range exceeds every remaining provider's `max_block_range`, Lasso returns `-32005` with `data.reason: "log_range_too_large"`, `data.action: "reduce_block_range"` and the largest of those caps in `data.max_block_range`.
 - A block known to predate the declared `history_from` of every method-capable candidate returns `-32000` with `data.reason: "archive_required"` and `data.upstream_attempts: 0`.
 
@@ -588,7 +588,12 @@ Listed providers are tried in the order written, ahead of the pool, which the UR
 strategy orders. Availability tiers and learned effects still move a degraded or
 refusing provider back, and a learned refuser's last-resort reach stays inside
 the set: it never crosses an `only` route and never reaches a reserved provider.
-A provider whose declared capabilities refuse the routed method is left out.
+A provider whose declared capabilities refuse the routed method is left out. When
+that leaves no provider on the route, the request returns `-32601` with no send; it
+never moves to a provider outside the route. An unpinned subscription returns
+[`no_websocket_provider`](API_REFERENCE.md#subscription-errors) instead.
+A request pinned to a provider left out this way returns `-32601`, or `-32602` when
+the pin allows failover.
 Sends ignore head lag because a send-only provider may report a stale head;
 circuits, transport admission and budgets still apply.
 
