@@ -1,6 +1,7 @@
 defmodule Lasso.RPC.Transport.WebSocket.ClientTest do
   use ExUnit.Case, async: false
 
+  alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.RPC.Transport.WebSocket.Client
 
   defmodule Handler do
@@ -84,6 +85,61 @@ defmodule Lasso.RPC.Transport.WebSocket.ClientTest do
     stop_server(server)
   end
 
+  test "a connected client's status carries no URL key or header value" do
+    server = start_server(self())
+    key = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+    header = "fake-" <> Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
+
+    assert {:ok, client} =
+             Client.start_link(
+               "ws://status.example.test:#{server.port}/v3/#{key}?apikey=#{key}",
+               Handler,
+               %{owner: self()},
+               owner: self(),
+               resolver: fn _host -> {:ok, [{127, 0, 0, 1}]} end,
+               extra_headers: [{"x-api-key", header}]
+             )
+
+    assert_receive :connected, 1_000
+    assert_receive {:handshake, request}, 1_000
+    assert request.headers["x-api-key"] == header
+
+    status = inspect(:sys.get_status(client), limit: :infinity, printable_limit: :infinity)
+
+    refute status =~ key
+    refute status =~ header
+    stop_server(server)
+  end
+
+  test "a crash while connecting reports the connect without its URL or headers" do
+    Process.flag(:trap_exit, true)
+    key = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+    header = "fake-" <> Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
+
+    log =
+      ExUnit.CaptureLog.capture_log([level: :error], fn ->
+        assert {:ok, client} =
+                 Client.start_link(
+                   "ws://status.example.test:1/v3/#{key}?apikey=#{key}",
+                   Handler,
+                   %{owner: self()},
+                   owner: self(),
+                   async_connect: true,
+                   resolver: fn _host -> {:ok, [{127, 0, 0, 1}]} end,
+                   address_orderer: fn _addresses -> raise "orderer failed" end,
+                   extra_headers: [{"x-api-key", header}]
+                 )
+
+        assert_receive {:EXIT, ^client, _reason}, 1_000
+        Process.sleep(50)
+      end)
+
+    assert log =~ "orderer failed"
+    assert log =~ "{:continue, :connect}"
+    refute log =~ key
+    refute log =~ header
+  end
+
   test "preserves a close frame received in the same batch as a ping" do
     server = start_server(self())
 
@@ -110,10 +166,73 @@ defmodule Lasso.RPC.Transport.WebSocket.ClientTest do
     stop_server(server)
   end
 
+  test "a JSON-RPC message sent in the same write as the 101 is delivered after the connect" do
+    message = ~s({"jsonrpc":"2.0","id":1,"result":"0x10"})
+    server = start_server(self(), server_frame(0x1, message))
+
+    assert {:ok, _client} =
+             Client.start_link(
+               "ws://early.example.test:#{server.port}/rpc",
+               Handler,
+               %{owner: self()},
+               owner: self(),
+               resolver: fn _host -> {:ok, [{127, 0, 0, 1}]} end
+             )
+
+    events = receive_until({:frame, {:text, message}}, 1_000)
+    assert {:frame, {:text, message}} in events
+
+    assert Enum.find_index(events, &(&1 == :connected)) <
+             Enum.find_index(events, &(&1 == {:frame, {:text, message}}))
+
+    stop_server(server)
+  end
+
+  test "a close sent in the same write as the 101 arrives as that close" do
+    server = start_server(self(), server_frame(0x8, <<1_008::16, "unauthorized">>))
+
+    assert {:ok, client} =
+             Client.start_link(
+               "ws://early-close.example.test:#{server.port}/rpc",
+               Handler,
+               %{owner: self()},
+               owner: self(),
+               resolver: fn _host -> {:ok, [{127, 0, 0, 1}]} end
+             )
+
+    monitor = Process.monitor(client)
+    assert_receive :connected
+    assert_receive {:disconnected, %{reason: {:remote, 1_008, "unauthorized"}}}, 1_000
+    # The client may have stopped before the monitor was set.
+    assert_receive {:DOWN, ^monitor, :process, ^client, reason} when reason in [:normal, :noproc],
+                   1_000
+
+    stop_server(server)
+  end
+
+  test "an early close never crashes the caller of the sync start_link" do
+    for _ <- 1..50 do
+      server = start_server(self(), server_frame(0x8, <<1_008::16, "unauthorized">>))
+
+      assert {:ok, _client} =
+               Client.start_link(
+                 "ws://early-close.example.test:#{server.port}/rpc",
+                 Handler,
+                 %{owner: self()},
+                 owner: self(),
+                 resolver: fn _host -> {:ok, [{127, 0, 0, 1}]} end
+               )
+
+      assert_receive {:disconnected, %{reason: {:remote, 1_008, "unauthorized"}}}, 1_000
+      stop_server(server)
+      flush_messages()
+    end
+  end
+
   test "fails closed when the resolver rejects any answer set" do
     server = start_server(self())
 
-    assert {:error, {:network_error, "blocked answer"}} =
+    assert {:error, {:local_capacity_rejection, :dial_refused}} =
              Client.start_link(
                "ws://blocked.example.test:#{server.port}/rpc",
                Handler,
@@ -125,6 +244,17 @@ defmodule Lasso.RPC.Transport.WebSocket.ClientTest do
 
     refute_receive {:handshake, _request}, 150
     stop_server(server)
+  end
+
+  test "a hostname ordinary DNS can't resolve counts against the upstream" do
+    assert {:error, {:network_error, :dns_resolution_failed} = error} =
+             Client.start_link("ws://missing.invalid/rpc", Handler, %{owner: self()},
+               owner: self(),
+               resolver: nil
+             )
+
+    assert %JError{category: :network_error, breaker_penalty?: true} =
+             JError.from(error, provider_id: "missing", transport: :ws)
   end
 
   test "rejects URL fragments before DNS resolution" do
@@ -213,7 +343,8 @@ defmodule Lasso.RPC.Transport.WebSocket.ClientTest do
     stop_server(server)
   end
 
-  defp start_server(owner) do
+  # Sent with `early`: the 101 and those bytes go out in one TCP send, so they arrive together.
+  defp start_server(owner, early \\ []) do
     {:ok, listener} =
       :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
 
@@ -226,7 +357,13 @@ defmodule Lasso.RPC.Transport.WebSocket.ClientTest do
             :ok = :gen_tcp.close(listener)
             request = receive_handshake(socket, "")
             send(owner, {:handshake, request})
-            :ok = :gen_tcp.send(socket, upgrade_response(request.headers["sec-websocket-key"]))
+
+            :ok =
+              :gen_tcp.send(socket, [
+                upgrade_response(request.headers["sec-websocket-key"]),
+                early
+              ])
+
             server_loop(socket, owner)
 
           {:error, :closed} ->
@@ -238,6 +375,24 @@ defmodule Lasso.RPC.Transport.WebSocket.ClientTest do
       end)
 
     %{pid: pid, listener: listener, port: port}
+  end
+
+  defp flush_messages do
+    receive do
+      _ -> flush_messages()
+    after
+      0 -> :ok
+    end
+  end
+
+  # Every message the test process gets, in order, until `target` or the time runs out.
+  defp receive_until(target, timeout, seen \\ []) do
+    receive do
+      ^target -> Enum.reverse([target | seen])
+      message -> receive_until(target, timeout, [message | seen])
+    after
+      timeout -> Enum.reverse(seen)
+    end
   end
 
   defp stop_server(server) do

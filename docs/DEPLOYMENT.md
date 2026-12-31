@@ -41,7 +41,7 @@ requires Docker Compose and OpenSSL for generating local secrets:
 
 ```bash
 mkdir lasso && cd lasso
-curl --fail --location https://github.com/jaxernst/lasso-rpc/releases/download/v0.15.0/compose.yml --output compose.yml
+curl --fail --location https://github.com/jaxernst/lasso-rpc/releases/download/v0.16.2/compose.yml --output compose.yml
 (umask 077; printf 'SECRET_KEY_BASE=%s\nRELEASE_COOKIE=%s\n' "$(openssl rand -hex 64)" "$(openssl rand -hex 32)" > .env)
 docker compose up -d --wait
 curl --fail http://localhost:4000/api/health
@@ -241,7 +241,10 @@ each boot, and writes benchmark snapshots under the release's `tmp` directory
 distribution (`rpc`, `remote`, `stop`, `restart`, `pid` and `reload`) report
 that distribution is off; stop the node with SIGTERM.
 
-Setting `RELEASE_COOKIE` or `CLUSTER_DNS_QUERY` turns distribution on. A
+Setting `RELEASE_COOKIE` turns distribution on, in a release and in the
+container image. Without it a node runs alone, whatever `CLUSTER_DNS_QUERY` or
+`RELEASE_DISTRIBUTION` say, and logs at start that it ignores them, because the
+cookie written into a release at build time is the same in every copy. A
 distributed node refuses to start without `SECRET_KEY_BASE` and `LASSO_NODE_ID`,
 because cluster members need distinct IDs and a shared signing secret. Set all
 three for a server you operate:
@@ -289,7 +292,7 @@ the defaults for a node that serves a whole application fleet.
 | Variable | Description |
 |----------|-------------|
 | `SECRET_KEY_BASE` | Phoenix signing/encryption secret. Generate with `mix phx.gen.secret` (64+ bytes). Required with distribution; without it a node generates one per boot, which signs out dashboard sessions on restart |
-| `RELEASE_COOKIE` | Erlang distribution secret. Setting it turns distribution on |
+| `RELEASE_COOKIE` | Erlang distribution secret. Setting it turns distribution on; without it the node runs alone |
 | `LASSO_NODE_ID` | Unique, stable identifier for this node. Required with distribution. Convention: use region names (e.g., `us-east-1`) for geo-distributed deployments |
 | `PHX_HOST` | Public hostname for URL generation (e.g., `rpc.example.com`) |
 | `PHX_SERVER` | Optional. Production releases already serve HTTP (`server: true` in `config/prod.exs`) |
@@ -352,9 +355,173 @@ source, then runs each one in bare Linux images and on clean macOS runners.
 Each archive is attached with its `.sha256` and SBOM once its platform passes,
 and an attached file is never replaced.
 
+#### Run it as a service
+
+On Linux with systemd, keep the program in `/opt/lasso` and your settings in
+`/etc/lasso`. From the directory where you unpacked the archive:
+
+```bash
+sudo mv lasso /opt/lasso
+sudo chown -R root:root /opt/lasso
+sudo mkdir -p /etc/lasso/profiles
+sudo install -m 644 /opt/lasso/config/profiles/*.yml /etc/lasso/profiles/
+sudo install -m 600 /dev/null /etc/lasso/lasso.env
+```
+
+If you already have your own profiles, copy those into `/etc/lasso/profiles`
+instead. Put any keys they reference as `${VAR}` in `/etc/lasso/lasso.env`, one
+`NAME=value` per line.
+
+Lasso listens on every network interface and has no client login. If other
+machines can reach this one, read
+[Before exposing Lasso](../README.md#before-exposing-lasso) before you start it.
+Then create the service and start it:
+
+```bash
+sudo tee /etc/systemd/system/lasso.service > /dev/null <<'UNIT'
+[Unit]
+Description=Lasso RPC
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=lasso
+Environment=PORT=4000
+Environment=LASSO_PROFILES_DIR=/etc/lasso/profiles
+Environment=RELEASE_TMP=/var/lib/lasso
+EnvironmentFile=/etc/lasso/lasso.env
+ExecStart=/opt/lasso/bin/lasso start
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+sudo systemctl daemon-reload
+sudo systemctl enable --now lasso
+```
+
+It now starts with the machine, and again if it crashes. `DynamicUser` runs it
+under an unprivileged account that systemd creates. After changing a profile or
+a key, run `sudo systemctl restart lasso`.
+
+#### Run it as a service without root
+
+Without `sudo`, run Lasso under your own account. From the directory where you
+unpacked the archive:
+
+```bash
+mkdir -p ~/.local ~/.config/lasso/profiles ~/.config/systemd/user
+mv lasso ~/.local/lasso
+cp ~/.local/lasso/config/profiles/*.yml ~/.config/lasso/profiles/
+install -m 600 /dev/null ~/.config/lasso/lasso.env
+```
+
+Your profiles go in `~/.config/lasso/profiles`, and their keys in
+`~/.config/lasso/lasso.env`.
+
+This service listens on every network interface too, with no client login. If
+other machines can reach this one, read
+[Before exposing Lasso](../README.md#before-exposing-lasso) before you start it.
+Then create the service and start it:
+
+```bash
+tee ~/.config/systemd/user/lasso.service > /dev/null <<'UNIT'
+[Unit]
+Description=Lasso RPC
+
+[Service]
+Environment=PORT=4000
+Environment=LASSO_PROFILES_DIR=%h/.config/lasso/profiles
+EnvironmentFile=%h/.config/lasso/lasso.env
+ExecStart=%h/.local/lasso/bin/lasso start
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+UNIT
+systemctl --user daemon-reload
+systemctl --user enable --now lasso
+loginctl enable-linger
+```
+
+`enable-linger` keeps it running after you log out and starts it with the
+machine. After changing a profile or a key, run
+`systemctl --user restart lasso`.
+
+If you add `ERL_FLAGS` to either service as an `Environment=` line, put quotes
+around the whole assignment, as in `Environment="ERL_FLAGS=+S 2:2"`. Without
+them systemd drops everything after the space, and Lasso doesn't start. In
+`lasso.env`, write it without quotes.
+
+#### Read its logs
+
+Lasso writes its logs to standard output and keeps no log file. Under systemd
+they go to the journal:
+
+```bash
+sudo journalctl -u lasso -n 50 --no-pager
+```
+
+For the service without root, use `journalctl --user -u lasso`. Use `-f` in
+place of `-n 50 --no-pager` to follow them. If Lasso doesn't answer, the reason
+is there. A missing key reads `empty value or unresolved environment variable`,
+next to the provider that needs it. `systemctl status` can still say `active`
+then, because Lasso keeps retrying.
+
+#### Check failover on a separate copy
+
+This starts a second Lasso on port 4001 with its own profiles, and leaves the
+running service alone. In the copy, the first provider can't be reached, so an
+answer has to come from the next one. The copy uses the same providers and
+keys, so its calls count toward the same plans. These commands are for the
+service set up with `sudo`.
+
+```bash
+sudo cp -r /etc/lasso/profiles /etc/lasso/profiles-check
+```
+
+In `/etc/lasso/profiles-check/public.yml`, find the provider with the lowest
+`priority` number on the chain you want to check. Set its `url` to
+`http://127.0.0.1:9`, where nothing listens, and delete its `ws_url` if it has
+one. Then start the copy:
+
+```bash
+sudo systemd-run --unit=lasso-check \
+  --property=DynamicUser=yes --property=StateDirectory=lasso-check \
+  --property=EnvironmentFile=/etc/lasso/lasso.env \
+  --setenv=PORT=4001 \
+  --setenv=LASSO_PROFILES_DIR=/etc/lasso/profiles-check \
+  --setenv=RELEASE_TMP=/var/lib/lasso-check \
+  /opt/lasso/bin/lasso start
+curl --silent --retry 30 --retry-connrefused --retry-delay 1 --output /dev/null \
+  http://localhost:4001/api/health
+```
+
+Send both the same read, through the `priority` route, which tries providers in
+the order you gave:
+
+```bash
+for port in 4000 4001; do
+  curl --silent "http://localhost:${port}/rpc/priority/ethereum?include_meta=body" \
+    -H 'Content-Type: application/json' \
+    -d '{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}'
+  echo
+done
+```
+
+Look at `selected_provider` in each answer. The service on 4000 should name your
+first provider, and the copy on 4001 the next one, with a `result` from both.
+Then remove the copy:
+
+```bash
+sudo systemctl stop lasso-check
+sudo rm -r /etc/lasso/profiles-check /var/lib/private/lasso-check /var/lib/lasso-check
+```
+
 ### Provider API Keys
 
-Provider URLs in profile YAML support `${ENV_VAR}` substitution. Unresolved placeholders crash at startup.
+Provider URLs in profile YAML support `${ENV_VAR}` substitution. Lasso doesn't start serving while a placeholder is unresolved, and its log names the provider that needs it.
 
 ```yaml
 providers:
@@ -417,6 +584,18 @@ for series limits, units, and the versioned Grafana dashboard.
 Lasso serves HTTP. Terminate TLS at your reverse proxy or load balancer. Set `PHX_HOST` to your public hostname. Production URL generation defaults to HTTPS; set `PHX_SCHEME=http` when serving locally without a TLS proxy.
 
 Lasso closes an idle HTTP connection after 65 seconds. Where your proxy allows it, set its upstream idle timeout below that so a request never lands on a closing connection.
+
+### Upstream TLS trust
+
+HTTPS and WSS upstreams are verified against the operating system's root store, as OTP's `:public_key.cacerts_get/0` loads it, with the hostname checked. That includes every root an administrator added to the store, such as a company's traffic-inspection root. On Linux OTP reads the first bundle it finds, `/etc/ssl/certs/ca-certificates.crt` on Debian and in the Lasso image; on macOS it reads the system root and System keychains. On macOS that is every certificate in those keychains, whatever their trust settings.
+
+Lasso reads the store when it starts, before any upstream connects. OTP keeps a store that loads until the node stops:
+
+- The store loads: upstream connections are verified against it.
+- The store is empty or unreadable and `cacerts_path` is set: Lasso refuses to start and names the path and the reason.
+- The store is empty or unreadable and `cacerts_path` is not set: Lasso starts and logs one warning. Upstream connections are then verified against Mint's fallback, the castore root bundle. OTP keeps no failed load, so every new connection tries the operating system's paths again. Once the system's root certificates are installed, for example with the `ca-certificates` package, new connections use the operating system's store without a restart and without a log line. Connections already open keep the roots they were verified against.
+
+No connection is made unverified. Lasso has no setting that narrows the list. To trust fewer roots, give the node a smaller bundle at the operating system's path, or point OTP at one with `ERL_FLAGS="-public_key cacerts_path '\"/path/to/roots.pem\"'"`. A change to a store that loaded takes effect when the node restarts.
 
 ### Reverse proxy examples
 
@@ -515,7 +694,7 @@ For each release/container instance, set:
 |----------|---------|---------|
 | `RELEASE_DISTRIBUTION` | `name` | Enable long node names |
 | `RELEASE_NODE` | `lasso@10.0.0.11` | This node's name, using its reachable private IP |
-| `RELEASE_COOKIE` | Shared secret | Same private value on every node |
+| `RELEASE_COOKIE` | Shared secret | Same private value on every node. Without it the node ignores the other settings here and runs alone |
 | `CLUSTER_DNS_QUERY` | `lasso.internal` | DNS A record containing all node IPs |
 | `CLUSTER_NODE_BASENAME` | `lasso` | Must match the name before `@` |
 | `LASSO_NODE_ID` | `us-east-1` | Unique observability identity |
@@ -584,9 +763,9 @@ The dashboard aggregates data across all nodes for unified observability with re
 |----------|----------|-------------|
 | `CLUSTER_DNS_QUERY` | For clustering | DNS name for node discovery |
 | `CLUSTER_NODE_BASENAME` | For clustering | Erlang distribution node basename |
-| `RELEASE_DISTRIBUTION` | No | `name` when `RELEASE_COOKIE` or `CLUSTER_DNS_QUERY` is set, otherwise `none` |
+| `RELEASE_DISTRIBUTION` | No | `name` in a release and `sname` in the container image when `RELEASE_COOKIE` is set. Without `RELEASE_COOKIE` it is always `none` |
 | `RELEASE_NODE` | For clustering | `<basename>@<reachable-private-IP>` |
-| `RELEASE_COOKIE` | For clustering and operator commands | Private distribution secret; turns distribution on; identical across cluster members. Generate it with `openssl rand -hex 32`. A value that starts with `+` or `-` is used with a `lasso` prefix, because `erl` parses such arguments as flags |
+| `RELEASE_COOKIE` | For clustering and operator commands | Private distribution secret; turns distribution on, which stays off without it; identical across cluster members. Generate it with `openssl rand -hex 32`. A value that starts with `+` or `-` is used with a `lasso` prefix, because `erl` parses such arguments as flags |
 
 ### Provider Keys
 
@@ -601,7 +780,7 @@ Any `${VAR_NAME}` in profile YAML is resolved from environment variables at star
 - [ ] `LASSO_NODE_ID` set to a unique, stable value
 - [ ] Provider credentials set when referenced by profile configuration
 - [ ] Liveness (`GET /api/health`) and readiness (`GET /api/ready`) probes configured in the orchestrator
-- [ ] Profile YAML validated (startup crashes on unresolved `${ENV_VAR}`)
+- [ ] Profile YAML validated (Lasso doesn't start serving while a `${ENV_VAR}` is unresolved)
 - [ ] Client request limits enforced at the reverse proxy; profile rate settings only configure the dashboard tester
 - [ ] TLS terminated at reverse proxy / load balancer
 - [ ] Console log drain configured. Set `LOG_FORMAT=json` for single-line JSON

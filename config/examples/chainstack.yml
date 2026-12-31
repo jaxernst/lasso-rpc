@@ -178,7 +178,7 @@ chains:
         priority: 4
         url: "https://base-rpc.publicnode.com"
         ws_url: "wss://base-rpc.publicnode.com"
-        subscribe_new_heads: false
+        subscribe_new_heads: true
         capabilities:
           unsupported_categories: [debug, trace, txpool]
           unsupported_methods: ["eth_protocolVersion"]
@@ -248,4 +248,4 @@ chains:
         subscribe_new_heads: false
         capabilities:
           limits:
-            max_block_range: 999
+            max_block_range: 1000

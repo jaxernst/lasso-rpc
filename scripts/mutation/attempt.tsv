@@ -1,4 +1,4 @@
-# Mutants of lib/lasso_core/attempt.ex that survive the core tests and vectors, by id, status and reason.
+# Mutants of lasso_core/lib/lasso_core/attempt.ex that survive the core tests and vectors, by id, status and reason.
 # Every other mutant must be killed. Ids hash the edit's place in the source, so a change to the
 # module can retire or rename them, and the check fails until this list is reviewed.
 85e9983c6aab	survived	equivalent: equal ordering bytes mean the same observation, id included, and an id seen before never reaches this comparison

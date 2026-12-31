@@ -189,6 +189,57 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategyTest do
     HttpStrategy.stop(state)
   end
 
+  test "the degraded log line leaves out the upstream's error message and data", %{
+    instance_id: instance_id
+  } do
+    key = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+
+    error =
+      Lasso.JSONRPC.Error.new(-32_000, "invalid API key #{key}",
+        category: :server_error,
+        data: %{"detail" => key}
+      )
+
+    runner = fn _plan ->
+      receive do
+        :fail ->
+          %HttpStrategy.PollOutcome{
+            result: {:error, error},
+            completed_at_us: System.monotonic_time(:microsecond),
+            observed_at_ms: System.system_time(:millisecond),
+            dispatched: true
+          }
+      end
+    end
+
+    {:ok, state} =
+      HttpStrategy.start(1, instance_id,
+        parent: self(),
+        poll_interval_ms: 10_000,
+        route_resolver: fn ^instance_id, 1 -> {:ok, "profile-a", "provider-a"} end,
+        poll_runner: runner
+      )
+
+    {state, log} =
+      ExUnit.CaptureLog.with_log(
+        [level: :warning, format: "$message $metadata\n", metadata: :all],
+        fn ->
+          Enum.reduce(1..3, state, fn _, state ->
+            assert {:polling, state} = HttpStrategy.poll(state)
+            send(state.poll_owner_pid, :fail)
+            assert_receive {:http_strategy, :poll_result, ^instance_id, id, pid, result}
+            {:ok, state} = HttpStrategy.handle_message({:poll_result, id, pid, result}, state)
+            state
+          end)
+        end
+      )
+
+    assert log =~ "HTTP polling degraded"
+    assert log =~ "code: -32000"
+    refute log =~ key
+    HttpStrategy.stop(state)
+  end
+
   test "an owner crash is local and answers the round without a height", %{
     instance_id: instance_id
   } do
