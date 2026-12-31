@@ -4242,6 +4242,25 @@ defmodule Lasso.Integration.LogEvidenceTest do
       assert_in_delta start_words(chain), few, 20
     end
 
+    # The slow answer leaves at most 250 ms of the request's own limit, too little for a header that
+    # takes 300 ms, which the half second a check may wait covers.
+    test "a check of a slow answer gets its own time limit", %{chain: chain} do
+      evidence = {:slow_at, block()["header"]["number"], 300, block()}
+      no_logs = %{capabilities: %{unsupported_methods: ["eth_getLogs"]}}
+
+      add_upstreams(chain, [
+        {"a", {:slow, 700, expected()}, block()},
+        {"b", [], evidence, no_logs}
+      ])
+
+      with_logs_timeout(1_000, fn ->
+        assert get_logs(chain, %{"address" => @wanted})["result"] == expected()
+      end)
+
+      assert_verdict(:matched, :independent)
+      await_no_check()
+    end
+
     test "a pinned request is marked and not checked", %{chain: chain} do
       add_upstreams(chain, [{"a", bad(:altered), block()}, {"b", expected(), block()}])
       path = "/rpc/provider/a/#{chain}?include_meta=body"
