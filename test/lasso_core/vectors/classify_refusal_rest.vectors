@@ -7,6 +7,10 @@
 {asked_rest,[rate_limit,nil,403,nil,<<"Monthly request quota exceeded">>],{ok,3600000}}.
 {asked_rest,[rate_limit,1000,429,nil,<<"Rate limit exceeded: per-second request quota">>],{ok,1000}}.
 {asked_rest,[rate_limit,nil,429,nil,<<"You have exceeded your credits per second limit">>],{ok,nil}}.
+{asked_rest,[rate_limit,nil,200,nil,<<"API credits limit exceeded (refills every second)">>],{ok,nil}}.
+%% A stated wait is capped at ten minutes; a spent plan's hour is not.
+{asked_rest,[quota,3600000,200,nil,<<"Too many requests">>],{ok,600000}}.
+{asked_rest,[quota,nil,402,nil,<<"Payment Required">>],{ok,3600000}}.
 %% A zero wait is no stated wait.
 {asked_rest,[rate_limit,0,429,nil,<<"Too many requests">>],{ok,nil}}.
 {asked_rest,[rate_limit,0,402,nil,<<"Payment Required">>],{ok,3600000}}.

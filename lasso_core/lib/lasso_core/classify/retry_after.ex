@@ -39,14 +39,16 @@ defmodule LassoCore.Classify.RetryAfter do
 
   @doc """
   The rest a capacity refusal asks for, for a read, a signed send, a head check or a probe on
-  any transport: a header's wait, else the body's, else an hour when the allowance is spent. A
-  wait of zero is no wait. Other categories ask for none.
+  any transport: a header's wait, else the body's, each capped at ten minutes, else an hour
+  when the allowance is spent. A wait of zero is no wait. Other categories ask for none.
   """
   @spec asked_rest(atom(), non_neg_integer() | nil, term(), term(), term()) ::
           pos_integer() | nil
   def asked_rest(category, header_wait_ms, status, data, message)
       when category in [:rate_limit, :quota] do
-    case first_wait([header_wait_ms, from_body(%{error_data: data, error_message: message})]) do
+    from_body = from_body(%{error_data: data, error_message: message})
+
+    case first_wait([bounded(header_wait_ms), from_body]) do
       none when none in [nil, 0] ->
         if Classify.plan_spent?(status) or Classify.plan_spent?(message), do: @spent_rest_ms
 

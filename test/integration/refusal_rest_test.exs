@@ -498,6 +498,47 @@ defmodule Lasso.RefusalRestTest do
     end
   end
 
+  describe "a signed send refused with HTTP 402" do
+    test "rests the provider for an hour", ctx do
+      chain = chain(ctx.base, ["first", "second"])
+      set(ctx.modes, "first", {:spent_402, :same})
+      assert %{"result" => "0x2"} = send_raw(chain)
+      assert rest_remaining_ms(chain, "first") in 3_500_000..3_600_000
+    end
+  end
+
+  describe "a signed send answered with a contract's revert" do
+    test "moves on and rests no provider, whatever the revert says", ctx do
+      for {code, message} <- [
+            {3, "daily quota exceeded"},
+            {-32_000, "execution reverted: daily quota exceeded"}
+          ] do
+        chain = chain(ctx.base, ["first", "second"])
+        assert eventually_answered_by(chain, "first", 5_000)
+        drain(chain, "first")
+        set(ctx.modes, "first", {:error_in_200, code, message})
+        assert %{"result" => "0x2"} = send_raw(chain)
+        assert [_] = drain(chain, "first")
+
+        set(ctx.modes, "first", :ok)
+        assert answered_by(chain) == "first", "#{code} #{message}"
+      end
+    end
+  end
+
+  describe "credits that refill every second" do
+    test "rest a read's provider briefly, not for an hour", ctx do
+      chain = chain(ctx.base, ["first", "second"])
+      message = "API credits limit exceeded (refills every second)"
+      set(ctx.modes, "first", {:error_in_200, -32_000, message})
+      for _ <- 1..8, do: assert(answered_by(chain) == "second")
+      assert length(drain(chain, "first")) < 8
+
+      set(ctx.modes, "first", :ok)
+      assert eventually_answered_by(chain, "first", 5_000)
+    end
+  end
+
   describe "a stated wait of zero" do
     test "is no stated wait", ctx do
       chain = chain(ctx.base, ["first", "second"])

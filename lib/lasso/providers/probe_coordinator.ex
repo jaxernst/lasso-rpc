@@ -535,7 +535,6 @@ defmodule Lasso.Providers.ProbeCoordinator do
       payload
       |> Map.get(:headers)
       |> ErrorClassifier.parse_retry_after(body)
-      |> RetryAfter.bounded()
 
     {data, message} =
       case json_rpc_error(body) do
