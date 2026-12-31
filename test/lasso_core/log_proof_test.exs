@@ -36,7 +36,7 @@ defmodule LassoCore.LogProofTest do
       test "genuine answers match", %{header: header, logs: logs, block: block} do
         hash = header["hash"]
 
-        assert {:matched, %{logs: n, blocks: 1, label_mismatches: 0}} =
+        assert {:matched, %{logs: n, blocks: 1, misnamed: 0, unlisted: 0}} =
                  LogProof.compare([block], %{"blockHash" => hash}, logs)
 
         assert n == length(logs)
@@ -258,7 +258,8 @@ defmodule LassoCore.LogProofTest do
         end
       end
 
-      test "transaction hashes stay unproven labels", %{header: header, logs: logs} = ctx do
+      test "transaction hashes that differ from the header's list never convict",
+           %{header: header, logs: logs} = ctx do
         block = ctx.block
         whole = %{"blockHash" => header["hash"]}
 
@@ -272,7 +273,7 @@ defmodule LassoCore.LogProofTest do
             swapped =
               Enum.map(logs, &Map.update!(&1, "transactionHash", fn h -> Map.get(swap, h, h) end))
 
-            assert {:matched, %{label_mismatches: n}} = LogProof.compare([block], whole, swapped)
+            assert {:matched, %{misnamed: n}} = LogProof.compare([block], whole, swapped)
             assert n > 0
 
           _ ->
@@ -333,7 +334,9 @@ defmodule LassoCore.LogProofTest do
         log(@b, [@t2, @t1, @t1], 1, 3)
       ]
 
-      %{block: %{hash: @hash, number: 9, logs: logs}}
+      transactions = named(0) <> named(1)
+      block = %{hash: @hash, number: 9, receipts: 2, logs: logs, transactions: transactions}
+      %{block: block}
     end
 
     # Each case names the logs every answer must return and the logs, short only of trailing
@@ -451,7 +454,14 @@ defmodule LassoCore.LogProofTest do
     end
 
     test "a range needs one proof per height and orders rows by block", %{block: block} do
-      next = %{hash: <<2::256>>, number: 10, logs: [log(@a, [@t1], 0, 0)]}
+      next = %{
+        hash: <<2::256>>,
+        number: 10,
+        receipts: 1,
+        logs: [log(@a, [@t1], 0, 0)],
+        transactions: named(0)
+      }
+
       range = %{"fromBlock" => "0x9", "toBlock" => "0xa"}
       rows = Enum.map(block.logs, &row(block, &1)) ++ Enum.map(next.logs, &row(next, &1))
 
@@ -511,10 +521,11 @@ defmodule LassoCore.LogProofTest do
       topics: topics,
       data: <<index>>,
       transaction_index: position,
-      log_index: index,
-      label: <<position + 100::256>>
+      log_index: index
     )
   end
+
+  defp named(position), do: <<position + 100::256>>
 
   defp row(%{hash: hash, number: number}, found) do
     %{
@@ -525,7 +536,7 @@ defmodule LassoCore.LogProofTest do
       "blockNumber" => hex(number),
       "transactionIndex" => hex(LogProof.log(found, :transaction_index)),
       "logIndex" => hex(LogProof.log(found, :log_index)),
-      "transactionHash" => hex_bytes(LogProof.log(found, :label)),
+      "transactionHash" => hex_bytes(named(LogProof.log(found, :transaction_index))),
       "removed" => false
     }
   end

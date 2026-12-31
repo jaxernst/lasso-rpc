@@ -24,6 +24,9 @@ defmodule LassoCore.LogEvidence do
   @max_span 2
   @failed_ttl_us 10_000_000
 
+  # The rows match the receipts, and the header came without a usable list of its transactions.
+  @unlisted {:unverified, :transactions_unlisted}
+
   # The route's own doing: an error answer, an unreadable one, a header for another block,
   # evidence that does not hash to what it claims, or reads that outlast the route's time. A
   # format Lasso cannot read fails on every source and is not one source's fault.
@@ -209,7 +212,7 @@ defmodule LassoCore.LogEvidence do
     reason = reason || if(repeated?(rows), do: :malformed_answer)
 
     case verdict(LogProof.compare(blocks, filter, committed, scope)) do
-      :matched when reason != nil -> {:unverified, reason}
+      found when reason != nil and found in [:matched, @unlisted] -> {:unverified, reason}
       verdict -> verdict
     end
   end
@@ -310,7 +313,7 @@ defmodule LassoCore.LogEvidence do
   read leaves the block `:unproven`. A side with no rows there, or rows naming another
   hash, is `:confirm`: contradicted only once its own upstream's header read now by number names
   that hash. Late, missing or unreadable evidence, rows past the receipts or proven only by a
-  bloom, and transaction hashes the receipts disagree with are `:unproven`.
+  bloom, and transaction hashes the header's list can't confirm are `:unproven`.
   """
   @spec proven(selector(), evidence() | nil, map(), [map()] | :unreadable) ::
           :matched | :contradicted | :confirm | :unproven
@@ -662,9 +665,10 @@ defmodule LassoCore.LogEvidence do
     end
   end
 
-  # The receipts root does not commit to transaction hashes, so rows that name another one than
-  # the receipts are neither proven nor convicted.
-  defp verdict({:matched, %{label_mismatches: 0}}), do: :matched
+  # Nothing proves the header's list of transactions, so rows that name another one than it does
+  # are neither proven nor convicted.
+  defp verdict({:matched, %{misnamed: 0, unlisted: 0}}), do: :matched
+  defp verdict({:matched, %{misnamed: 0}}), do: @unlisted
   defp verdict({:matched, _info}), do: {:unverified, :transaction_hash_mismatch}
   defp verdict({:different_block, _info}), do: {:unverified, :different_block}
   defp verdict({:unverified, reason}), do: {:unverified, reason}
