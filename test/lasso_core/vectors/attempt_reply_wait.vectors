@@ -1,0 +1,8 @@
+%% LassoCore.Attempt.Reply: a kept capacity refusal carries the wait it asks for; no wait, no field.
+{module,'Elixir.LassoCore.Attempt.Reply'}.
+{retained_report,[{error,-32005,rate_limit,3000},120],
+ {ok,{terminal,response,#{response_kind => error,error_code => -32005,error_category => rate_limit,
+                          io_duration_us => 120,retry_after_ms => 3000}}}}.
+{retained_report,[{error,-32600,invalid_request,nil},120],
+ {ok,{terminal,response,#{response_kind => error,error_code => -32600,
+                          error_category => invalid_request,io_duration_us => 120}}}}.
