@@ -1,0 +1,185 @@
+defmodule Lasso.Harness.HedgeTurnTest do
+  use ExUnit.Case, async: false
+  import Lasso.Test.Harness.Hedged
+  alias Lasso.Core.Support.CircuitBreaker
+  alias Lasso.Test.Harness.{Fleet, Settle}
+
+  @moduletag :harness
+  @moduletag feature: ["core-failover-14"]
+  @moduletag timeout: 180_000
+
+  # A read has three tries and a hedge spends one. eth_getBalance has 2 s, so a first try with a
+  # fallback is cut at 1.2 s; the hedge goes at 300 ms and is cut at 1.32 s. Each case must answer
+  # with hedging wherever it answers without, except where a test names the loss.
+  @answer {:answer, "0x20"}
+  @missing {:error, -32_000, "header not found"}
+  @broken {:status, 503, [], "unavailable"}
+  @busy {:status, 429, [], "Too Many Requests"}
+
+  # Failures that a fresh send can survive, at once or when the hedge outlives the first try's cut.
+  @survivable [
+    "never answers": :hang,
+    "lacks the block": @missing,
+    "is refused": @busy,
+    "lacks the block at the cut": {:slow, 950, @missing},
+    "is refused at the cut": {:slow, 950, @busy}
+  ]
+
+  # The known loss. The hedge was the second provider's turn, so the last try goes to the third,
+  # which looks ready and is down. The read must then end in an error the client can retry.
+  test "a failed hedge ends the read in a retryable error when the third is down" do
+    cut = ["fails at the cut": {:slow, 950, @broken}, "is too slow": {:slow, 1_200, @answer}]
+
+    results =
+      for {name, action} <- @survivable ++ cut do
+        {today, hedged} = turns(:hang, [{1_000, action}, {:infinity, @answer}], @broken)
+        {name, today.reply, retryable?(hedged.reply), hedged.calls}
+      end
+
+    assert results ==
+             for({name, _} <- @survivable ++ cut, do: {name, {:ok, "0x20"}, true, [1, 1, 1]})
+  end
+
+  test "a failed hedge leaves its provider a fresh send when it is the only one left" do
+    fresh_send([1, 2], fn action ->
+      both(2, fn world ->
+        [first, second] = world.fleets
+        behave(world, first, "eth_getBalance", :hang)
+        behave(world, second, "eth_getBalance", [{1_000, action}, {:infinity, @answer}])
+        read(world)
+      end)
+    end)
+  end
+
+  test "a hedge that never left costs no try, and its provider keeps its turn" do
+    {today, hedged} =
+      both(3, fn world ->
+        [first, second, third] = world.fleets
+        behave(world, first, "eth_getBalance", :hang)
+        behave(world, second, "eth_getBalance", @broken)
+        behave(world, third, "eth_getBalance", @answer)
+        # Nothing listens while the hedge would connect; the second provider is back at 1 s.
+        :ok = Fleet.suspend_listener(second)
+        resume = Task.async(fn -> Process.sleep(1_000) && Fleet.resume_listener(second) end)
+        result = read(world)
+        :ok = Task.await(resume)
+        result
+      end)
+
+    assert {today.reply, today.calls} == {{:ok, "0x20"}, [1, 1, 1]}
+    assert {hedged.reply, hedged.calls} == {{:ok, "0x20"}, [1, 1, 1]}
+  end
+
+  test "a failed hedge leaves its provider a fresh send while the third rests" do
+    third_unavailable(fn world, third ->
+      busy = {:status, 429, [{"retry-after", "30"}], "Too Many Requests"}
+      {method, params} = balance()
+      assert %{"error" => _} = pinned(world, third, method, params, busy).body
+    end)
+  end
+
+  test "a failed hedge leaves its provider a fresh send beside an open circuit" do
+    third_unavailable(fn world, third ->
+      circuit = {instance(world, third), :http}
+      CircuitBreaker.open(circuit)
+
+      Settle.await("the third provider's circuit is open", fn ->
+        if CircuitBreaker.get_state(circuit).state == :open, do: {:ok, :open}, else: :pending
+      end)
+    end)
+  end
+
+  # eth_getLogs has 5 s, so the first try is cut at 3 s. The hedge can't connect, so it costs no
+  # try and the send after it is the read's second, which keeps time back for the third provider,
+  # though that one refuses the range. The answer then needs 1.6 s and is cut at 1.2 s.
+  @tag skip: "needs a time split that ignores a route the read would refuse before sending"
+  test "a send after a hedge that never left is not cut short for a route that refuses the read" do
+    wide = %{"limits" => %{"logs_span" => 10_000}}
+    providers = [wide, wide, %{"limits" => %{"logs_span" => 100}}]
+
+    {today, hedged} =
+      both(3, [providers: providers], fn world ->
+        [first, second, _narrow] = world.fleets
+        behave(world, first, "eth_getLogs", :hang)
+        behave(world, second, "eth_getLogs", {:slow, 1_600, {:answer, []}})
+        :ok = Fleet.suspend_listener(second)
+        resume = Task.async(fn -> Process.sleep(1_000) && Fleet.resume_listener(second) end)
+        result = read(world, logs(1_000))
+        :ok = Task.await(resume)
+        result
+      end)
+
+    assert {today.reply, today.calls} == {{:ok, []}, [1, 1, 0]}
+    assert {hedged.reply, hedged.calls} == {{:ok, []}, [1, 1, 0]}
+  end
+
+  test "a read answered on its third try is answered when the hedge fails outright" do
+    {today, hedged} = turns(:hang, @broken, @answer)
+    assert {today.reply, today.calls} == {{:ok, "0x20"}, [1, 1, 1]}
+    assert {hedged.reply, hedged.calls} == {{:ok, "0x20"}, [1, 1, 1]}
+  end
+
+  # Each failure is worth asking again, and only the third answers.
+  test "the third provider still answers when the hedge's provider keeps failing" do
+    for action <- [@missing, @busy, :hang] do
+      {today, hedged} = turns(:hang, action, @answer)
+      assert today.reply == {:ok, "0x20"}
+      assert hedged.reply == {:ok, "0x20"}, inspect({action, hedged})
+    end
+  end
+
+  # Both hung tries are over by 1.32 s, where one after the other they take 1.68 s.
+  test "a read reaches the healthy third provider in time when the first two hang" do
+    world(3, [after: 300], fn world ->
+      [first, second, third] = world.fleets
+      for fleet <- [first, second], do: behave(world, fleet, "eth_getBalance", :hang)
+      behave(world, third, "eth_getBalance", {:slow, 200, @answer})
+      assert %{reply: {:ok, "0x20"}, ms: ms, calls: calls} = read(world)
+      assert ms < 2_000 and calls == [1, 1, 1]
+    end)
+  end
+
+  test "a first provider that fails while the hedge is pending leaves the read alive" do
+    {today, hedged} = turns({:slow, 600, @broken}, {:slow, 700, @answer}, @broken)
+    assert today.reply == {:ok, "0x20"}
+    assert hedged.reply == {:ok, "0x20"}, inspect(hedged)
+  end
+
+  test "both failing leaves the third provider its try" do
+    {today, hedged} = turns({:slow, 600, @broken}, {:slow, 500, @broken}, @answer)
+    assert today.reply == {:ok, "0x20"}
+    assert hedged.reply == {:ok, "0x20"}, inspect(hedged)
+  end
+
+  defp third_unavailable(prepare) do
+    fresh_send([1, 2, 0], fn action ->
+      both(3, fn world ->
+        [first, second, third] = world.fleets
+        prepare.(world, third)
+        behave(world, first, "eth_getBalance", :hang)
+        behave(world, second, "eth_getBalance", [{1_000, action}, {:infinity, @answer}])
+        read(world)
+      end)
+    end)
+  end
+
+  defp fresh_send(calls, run) do
+    results =
+      for {name, action} <- @survivable do
+        {today, hedged} = run.(action)
+        {name, today.reply, hedged.reply, hedged.calls}
+      end
+
+    ok = {:ok, "0x20"}
+    assert results == for({name, _} <- @survivable, do: {name, ok, ok, calls})
+  end
+
+  defp turns(first, second, third) do
+    both(3, fn world ->
+      for {fleet, behaviour} <- Enum.zip(world.fleets, [first, second, third]),
+          do: behave(world, fleet, "eth_getBalance", behaviour)
+
+      read(world)
+    end)
+  end
+end

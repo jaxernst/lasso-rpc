@@ -1,0 +1,690 @@
+defmodule Lasso.Harness.HedgedReadTest do
+  use ExUnit.Case, async: false
+  import Lasso.Test.Harness.Hedged
+  alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
+
+  @moduletag :harness
+  @moduletag feature: ["core-failover-14"]
+  @moduletag timeout: 180_000
+
+  # eth_getBalance has 2 s, so a first try with a fallback is cut at 1.2 s; the hedge goes at
+  # 300 ms. An answer between those two moments came from a hedge.
+  @balance "eth_getBalance"
+  @answer {:answer, "0x20"}
+  @broken {:status, 503, [], "unavailable"}
+  @busy {:status, 429, [{"retry-after", "30"}], "Too Many Requests"}
+  @latest %{"block_time_ms" => 2_000, "monitoring" => %{"http_heads_interval_ms" => 600_000}}
+  # A log search is hedged only to a provider with a known span.
+  @wide %{"limits" => %{"logs_span" => 20_000}}
+  @attempt [:lasso, :rpc, :attempt, :terminal]
+  @hash "0x" <> String.duplicate("ab", 32)
+  @entry %{
+    "address" => "0x" <> String.duplicate("11", 20),
+    "topics" => [],
+    "data" => "0x",
+    "blockNumber" => "0x2",
+    "blockHash" => "0x" <> String.duplicate("cd", 32),
+    "transactionHash" => "0x" <> String.duplicate("ab", 32),
+    "transactionIndex" => "0x0",
+    "logIndex" => "0x0",
+    "removed" => false
+  }
+
+  describe "the setting" do
+    test "a read stuck on its first provider is answered by one extra request at the wait" do
+      {today, hedged} = both(3, &stuck/1)
+
+      assert today.reply == {:ok, "0x20"}
+      assert today.ms >= 1_200 and today.calls == [1, 1, 0]
+      assert hedged.reply == {:ok, "0x20"}
+      assert hedged.ms in 300..1_000, inspect(hedged)
+      assert hedged.calls == [1, 1, 0]
+    end
+
+    test "a read answered before the wait makes no extra request" do
+      world(2, [after: 300], fn world ->
+        behave(world, hd(world.fleets), @balance, {:slow, 100, @answer})
+        for _ <- 1..5, do: assert(%{reply: {:ok, "0x20"}, calls: [1, 0]} = read(world))
+      end)
+    end
+
+    test "a profile's setting covers its chains, and a chain's own setting wins" do
+      world(2, fn world ->
+        profile_setting!(world, 300)
+        assert stuck(world).ms in 300..1_000
+      end)
+
+      world(2, [after: 900], fn world ->
+        profile_setting!(world, 100)
+        assert stuck(world).ms in 900..1_190
+      end)
+
+      world(2, [after: false], fn world ->
+        profile_setting!(world, 300)
+        assert %{reply: {:ok, "0x20"}, ms: ms, calls: [1, 1]} = stuck(world)
+        assert ms >= 1_200
+      end)
+    end
+
+    test "a provider that opts out serves failover and never the extra request" do
+      opts = [after: 300, providers: [%{}, %{"hedge" => false}, %{}]]
+
+      world(3, opts, fn world ->
+        assert %{reply: {:ok, "0x20"}, ms: ms, calls: [1, 0, 1]} = stuck(world)
+        assert ms in 300..1_000
+      end)
+
+      world(2, opts, fn world ->
+        assert %{reply: {:ok, "0x20"}, ms: ms, calls: [1, 1]} = stuck(world)
+        assert ms >= 1_200
+      end)
+    end
+
+    test "a provider that opts out still serves as the first" do
+      world(2, [after: 300, providers: [%{"hedge" => false}, %{}]], fn world ->
+        assert %{reply: {:ok, "0x20"}, ms: ms, calls: [1, 1]} = stuck(world)
+        assert ms in 300..1_000
+      end)
+    end
+  end
+
+  # The calls each upstream got at the commit this branch started from.
+  test "without the setting, every upstream gets the calls it always got" do
+    world(3, fn world ->
+      [first, second, third] = world.fleets
+      later = [second, third]
+
+      seen =
+        for {name, a, b, request} <- [
+              {:healthy, @answer, @answer, balance()},
+              {:slow, {:slow, 900, @answer}, @answer, balance()},
+              {:hung, :hang, @answer, balance()},
+              {:missing, {:error, -32_000, "header not found"}, @answer, balance()},
+              {:broken_twice, @broken, @broken, balance()},
+              {:slow_latest, {:slow, 900, @answer}, @answer, balance("latest")},
+              {:slow_logs, {:slow, 900, {:answer, []}}, {:answer, []}, logs(100)}
+            ] do
+          {method, _} = request
+          behave(world, first, method, a)
+          behave(world, second, method, b)
+
+          behave(
+            world,
+            third,
+            method,
+            if(method == "eth_getLogs", do: {:answer, []}, else: @answer)
+          )
+
+          %{reply: {:ok, _}, calls: calls} = read(world, request)
+          {name, calls}
+        end
+
+      assert seen == [
+               healthy: [1, 0, 0],
+               slow: [1, 0, 0],
+               hung: [1, 1, 0],
+               missing: [1, 1, 0],
+               broken_twice: [1, 1, 1],
+               slow_latest: [1, 0, 0],
+               slow_logs: [1, 0, 0]
+             ]
+
+      for fleet <- later, do: refute(Enum.any?(Fleet.drain(fleet), &(&1.transport == :ws)))
+    end)
+  end
+
+  describe "a failed hedge" do
+    test "leaves the first provider's later answer to the caller" do
+      actions = [
+        "a 503": @broken,
+        "a refusal": @busy,
+        "an error": {:error, -32_000, "upstream failed"},
+        "invalid params": {:error, -32_602, "invalid argument"},
+        "an unknown method": {:error, -32_601, "method not found"},
+        "a missing block": {:error, -32_000, "header not found"},
+        "a dropped connection": {:disconnect, 1011},
+        "a reply that isn't JSON": {:status, 200, [], "<html>"}
+      ]
+
+      results =
+        for {name, action} <- actions do
+          world(3, [after: 300], fn world ->
+            [first, second, _] = world.fleets
+            behave(world, first, @balance, {:slow, 800, {:answer, "0x1"}})
+            behave(world, second, @balance, action)
+            %{reply: reply, calls: calls} = read(world)
+            {name, reply, calls}
+          end)
+        end
+
+      assert results == for({name, _} <- actions, do: {name, {:ok, "0x1"}, [1, 1, 0]})
+    end
+
+    test "never replaces the error the caller would have had" do
+      for {first, second} <- [
+            {{:error, 3, "execution reverted", "0x08c379a0"}, @broken},
+            {{:error, -32_602, "invalid argument"}, @broken},
+            {{:error, -32_000, "header not found"}, @broken},
+            {@broken, {:error, -32_000, "header not found"}}
+          ] do
+        {today, hedged} =
+          both(2, fn world ->
+            [a, b] = world.fleets
+            behave(world, a, @balance, {:slow, 700, first})
+            behave(world, b, @balance, second)
+            read(world)
+          end)
+
+        assert {:error, was} = today.reply
+        assert {:error, now} = hedged.reply
+        assert {now["code"], now["message"]} == {was["code"], was["message"]}
+      end
+    end
+  end
+
+  describe "a hedge's refusal" do
+    test "loses no later read that is answered without hedging" do
+      # The second provider refuses until 1 s, asking for 3 s, and the third is down. The first
+      # read is the known loss; the ones after it must not pay for that refusal too.
+      busy = {:status, 429, [{"retry-after", "3"}], "Too Many Requests"}
+
+      {today, hedged} =
+        both(3, fn world ->
+          [a, b, c] = world.fleets
+          behave(world, a, @balance, :hang)
+          behave(world, b, @balance, [{1_000, busy}, {:infinity, @answer}])
+          behave(world, c, @balance, @broken)
+          first = read(world)
+          behave(world, b, @balance, @answer)
+          [first, read(world), read(world)]
+        end)
+
+      assert Enum.map(today, & &1.reply) == List.duplicate({:ok, "0x20"}, 3)
+      [known_loss | later] = hedged
+      assert retryable?(known_loss.reply), inspect(known_loss)
+      assert Enum.map(later, & &1.reply) == List.duplicate({:ok, "0x20"}, 2), inspect(later)
+    end
+
+    test "costs a later read nothing when two other providers are down" do
+      busy = {:status, 429, [{"retry-after", "3"}], "Too Many Requests"}
+
+      {today, hedged} =
+        both(4, fn world ->
+          [a, b, c, d] = world.fleets
+          behave(world, a, @balance, :hang)
+          behave(world, b, @balance, [{1_000, busy}, {:infinity, @answer}])
+          for down <- [c, d], do: behave(world, down, @balance, @broken)
+          read(world)
+          behave(world, b, @balance, @answer)
+          read(world)
+        end)
+
+      assert today.reply == {:ok, "0x20"}
+      assert hedged.reply == {:ok, "0x20"}, inspect(hedged)
+    end
+  end
+
+  describe "a hedge's target" do
+    test "is never a provider that is resting" do
+      skips_second(fn world, second ->
+        assert %{"error" => _} = pinned(world, second, @balance, params(), @busy).body
+      end)
+    end
+
+    test "is never a provider whose circuit is open" do
+      opened = Settle.listen([:lasso, :circuit_breaker, :open])
+
+      skips_second(fn world, second ->
+        for _ <- 1..5, do: pinned(world, second, "fixture_breaker", [], @broken)
+        id = instance(world, second)
+        Settle.event(opened, &(&1.instance_id == id and &1.transport == :http))
+      end)
+    end
+
+    test "is never a provider declared to refuse the method" do
+      skips_second(fn _, _ -> :ok end, [%{}, %{"limits" => %{"methods_blocked" => [@balance]}}])
+    end
+  end
+
+  describe "a read of a numbered block" do
+    test "is hedged to a provider whose head is unknown" do
+      heads([10_001, nil], fn world ->
+        [first, unknown] = world.fleets
+        behave(world, first, @balance, :hang)
+        behave(world, unknown, @balance, @answer)
+        assert %{reply: {:ok, "0x20"}, ms: ms, calls: [1, 1]} = read(world)
+        assert ms in 300..1_000
+      end)
+    end
+  end
+
+  describe "a read of the latest block" do
+    test "takes no hedge answer from a provider one block behind" do
+      heads([10_001, 10_000], fn world ->
+        [first, behind] = world.fleets
+        behave(world, first, @balance, {:slow, 800, {:answer, "0x2"}})
+        behave(world, behind, @balance, {:answer, "0x1"})
+        assert %{reply: {:ok, "0x2"}} = read(world, balance("latest"))
+      end)
+    end
+
+    test "takes no hedge answer from a provider whose head is unknown" do
+      heads([10_001, nil], fn world ->
+        [first, unknown] = world.fleets
+        behave(world, first, @balance, {:slow, 800, {:answer, "0x2"}})
+        behave(world, unknown, @balance, {:answer, "0x1"})
+        assert %{reply: {:ok, "0x2"}} = read(world, balance("latest"))
+      end)
+    end
+
+    test "takes a hedge answer from a provider at the same block" do
+      heads([10_001, 10_001], fn world ->
+        [first, level] = world.fleets
+        behave(world, first, @balance, {:slow, 1_100, {:answer, "0x2"}})
+        behave(world, level, @balance, {:answer, "0x1"})
+        assert %{reply: {:ok, "0x1"}, ms: ms} = read(world, balance("latest"))
+        assert ms in 300..1_000
+      end)
+    end
+
+    test "still fails over to a provider one block behind" do
+      heads([10_001, 10_000], fn world ->
+        [first, behind] = world.fleets
+        behave(world, first, @balance, :hang)
+        behave(world, behind, @balance, @answer)
+        assert %{reply: {:ok, "0x20"}} = read(world, balance("latest"))
+      end)
+    end
+
+    test "holds for every selector that moves with the head" do
+      for {method, params} <- [
+            {"eth_getBlockByNumber", ["latest", false]},
+            {"eth_call", [%{"to" => @entry["address"]}, "latest"]},
+            {"eth_blockNumber", []},
+            {"eth_getBalance", [@entry["address"], "pending"]},
+            {"eth_getLogs", [%{"fromBlock" => "0x2700", "toBlock" => "latest"}]}
+          ] do
+        heads([10_001, 10_000], fn world ->
+          [first, behind] = world.fleets
+          fresh = fresh(method, "0x2711")
+          behave(world, first, method, {:slow, 800, {:answer, fresh}})
+          behave(world, behind, method, {:answer, fresh(method, "0x2710")})
+          assert {method, read(world, {method, params}).reply} == {method, {:ok, fresh}}
+        end)
+      end
+    end
+  end
+
+  describe "a log search" do
+    @narrow %{"limits" => %{"logs_span" => 100}}
+
+    test "of 1,000 blocks stuck on its first provider is answered by a hedge" do
+      {today, hedged} =
+        both(2, [providers: [@wide, @wide]], fn world ->
+          [first, second] = world.fleets
+          behave(world, first, "eth_getLogs", :hang)
+          behave(world, second, "eth_getLogs", {:answer, [@entry]})
+          read(world, logs(1_000))
+        end)
+
+      # eth_getLogs has 5 s, so today's first try is cut at 3 s.
+      assert today.reply == {:ok, [@entry]} and today.ms >= 3_000
+      assert hedged.reply == {:ok, [@entry]} and hedged.calls == [1, 1]
+      assert hedged.ms in 300..1_500, inspect(hedged)
+    end
+
+    test "wider than a provider's span sends it no hedge" do
+      world(3, [after: 300, providers: [@wide, @narrow, @wide]], fn world ->
+        [first, narrow, wide] = world.fleets
+        behave(world, first, "eth_getLogs", :hang)
+        behave(world, narrow, "eth_getLogs", {:error, -32_005, "range over 100 blocks"})
+        behave(world, wide, "eth_getLogs", {:answer, [@entry]})
+        assert %{reply: {:ok, [@entry]}, calls: [1, 0, 1], ms: ms} = read(world, logs(1_000))
+        assert ms in 300..1_500
+      end)
+    end
+
+    test "that only its first provider can serve makes no extra call" do
+      world(2, [after: 300, providers: [@wide, @narrow]], fn world ->
+        [first, narrow] = world.fleets
+        behave(world, first, "eth_getLogs", {:slow, 900, {:answer, [@entry]}})
+        behave(world, narrow, "eth_getLogs", {:answer, []})
+        assert %{reply: {:ok, [@entry]}, calls: [1, 0]} = read(world, logs(1_000))
+      end)
+    end
+
+    test "that is slow everywhere costs at most one extra call each" do
+      {today, hedged} =
+        both(3, [providers: List.duplicate(@wide, 3)], fn world ->
+          for fleet <- world.fleets,
+              do: behave(world, fleet, "eth_getLogs", {:slow, 700, {:answer, [@entry]}})
+
+          for _ <- 1..10, do: read(world, logs(1_000))
+        end)
+
+      assert Enum.all?(today ++ hedged, &(&1.reply == {:ok, [@entry]}))
+      assert total(today) == 10
+      assert total(hedged) == 20
+      # The first provider asked still answers first, so it keeps its place.
+      assert Enum.all?(hedged, &(hd(&1.calls) == 1)), inspect(hedged)
+    end
+
+    test "past the hedge's provider's head takes no empty list from it" do
+      heads([10_001, 10_000], fn world ->
+        [first, behind] = world.fleets
+        behave(world, first, "eth_getLogs", {:slow, 800, {:answer, [@entry]}})
+        behave(world, behind, "eth_getLogs", {:answer, []})
+        assert %{reply: {:ok, [@entry]}} = read(world, logs(10_001))
+      end)
+    end
+
+    test "sends no hedge to a provider whose head is unknown" do
+      heads([10_001, nil], fn world ->
+        [first, unknown] = world.fleets
+        behave(world, first, "eth_getLogs", {:slow, 800, {:answer, [@entry]}})
+        behave(world, unknown, "eth_getLogs", {:answer, []})
+        assert %{reply: {:ok, [@entry]}, calls: [1, 0]} = read(world, logs(1_000))
+      end)
+    end
+  end
+
+  describe "what a hedge returns" do
+    test "a reverted call from the hedge reaches the caller as it does today" do
+      revert = {:error, 3, "execution reverted: paused", "0x08c379a0"}
+
+      {today, hedged} =
+        both(2, fn world ->
+          [first, second] = world.fleets
+          behave(world, first, "eth_call", :hang)
+          behave(world, second, "eth_call", revert)
+          read(world, {"eth_call", [%{"to" => @entry["address"]}, "0x5"]})
+        end)
+
+      assert {:error, %{"code" => 3, "data" => "0x08c379a0"} = error} = today.reply
+      assert {:error, now} = hedged.reply
+
+      assert Map.take(now, ["code", "message", "data"]) ==
+               Map.take(error, ["code", "message", "data"])
+    end
+
+    test "a null receipt from the hedge never beats the first provider's receipt" do
+      receipt = %{"transactionHash" => @hash, "blockNumber" => "0x5", "status" => "0x1"}
+
+      {today, hedged} =
+        both(3, fn world ->
+          [first, second, third] = world.fleets
+          behave(world, first, "eth_getTransactionReceipt", {:slow, 800, {:answer, receipt}})
+
+          for null <- [second, third],
+              do: behave(world, null, "eth_getTransactionReceipt", {:answer, nil})
+
+          read(world, {"eth_getTransactionReceipt", [@hash]})
+        end)
+
+      assert today.reply == {:ok, receipt}
+      assert hedged.reply == {:ok, receipt}, inspect(hedged)
+    end
+
+    test "a null block from the hedge gives way to the third provider's block" do
+      block = fresh("eth_getBlockByNumber", "0x2710")
+      hedged = null_block(block, {:answer, block})
+      assert {hedged.reply, hedged.calls} == {{:ok, block}, [1, 1, 1]}
+    end
+
+    test "a null block from the hedge gives way to an error when the third provider is down" do
+      block = fresh("eth_getBlockByNumber", "0x2710")
+      hedged = null_block(block, @broken)
+      assert hedged.calls == [1, 1, 1], inspect(hedged)
+      assert retryable?(hedged.reply), inspect(hedged)
+    end
+
+    test "a null block from the hedge gives the last send to a provider known to have the block" do
+      block = fresh("eth_getBlockByNumber", "0x2710")
+
+      run = fn world ->
+        actions = [:hang, {:answer, nil}, {:answer, nil}, {:answer, block}]
+
+        for {fleet, action} <- Enum.zip(world.fleets, actions),
+            do: behave(world, fleet, "eth_getBlockByNumber", action)
+
+        read(world, {"eth_getBlockByNumber", ["0x2710", false]})
+      end
+
+      # A provider with no known head keeps its place in the order.
+      heights = [10_001, nil, nil, 10_001]
+      assert heads(heights, nil, run).reply == {:ok, block}
+      hedged = heads(heights, run)
+      assert {hedged.reply, hedged.calls} == {{:ok, block}, [1, 1, 0, 1]}
+    end
+
+    test "a null receipt everyone else gives stays a null, not an error" do
+      {today, hedged} =
+        both(3, fn world ->
+          [first, second, third] = world.fleets
+          behave(world, first, "eth_getTransactionReceipt", :hang)
+
+          for null <- [second, third],
+              do: behave(world, null, "eth_getTransactionReceipt", {:answer, nil})
+
+          read(world, {"eth_getTransactionReceipt", [@hash]})
+        end)
+
+      assert {today.reply, hedged.reply} == {{:ok, nil}, {:ok, nil}}
+    end
+  end
+
+  describe "never doubled" do
+    # The first provider answers after the wait and before any cut, so a second call is a hedge.
+    setup do
+      previous = Application.get_env(:lasso, :method_timeouts, %{})
+      timeouts = Map.put(previous, "eth_sendRawTransaction", 3_000)
+      Application.put_env(:lasso, :method_timeouts, timeouts)
+      on_exit(fn -> Application.put_env(:lasso, :method_timeouts, previous) end)
+    end
+
+    @signed "0x02e2018001028252089411111111111111111111111111111111111111118080c0800101"
+
+    test "a transaction send, an unknown, trace or debug method, or a filter" do
+      for {method, _params} = request <- [
+            {"eth_sendRawTransaction", [@signed]},
+            {"eth_sendTransaction", [%{"to" => "0x" <> String.duplicate("11", 20)}]},
+            {"vendor_unknown", ["0x1"]},
+            {"vendor_signed_submit", [@signed]},
+            {"debug_traceTransaction", [@hash]},
+            {"trace_block", ["0x5"]},
+            {"eth_newFilter", [%{"fromBlock" => "0x1"}]}
+          ] do
+        {today, hedged} =
+          both(2, fn world ->
+            for fleet <- world.fleets,
+                do: behave(world, fleet, method, {:slow, 700, {:answer, @hash}})
+
+            read(world, request)
+          end)
+
+        assert Enum.sum(today.calls) <= 1, inspect({method, today})
+        assert {method, hedged.reply, hedged.calls} == {method, today.reply, today.calls}
+      end
+    end
+
+    test "a read pinned to one provider" do
+      for key <- ["provider", "provider_override"] do
+        world(2, [after: 300], fn world ->
+          [first, _] = world.fleets
+          behave(world, first, @balance, {:slow, 700, @answer})
+          query = "?#{key}=#{first.name}"
+          assert %{reply: {:ok, "0x20"}, calls: [1, 0]} = read(world, balance(), query: query)
+        end)
+      end
+    end
+
+    test "head checks and identity probes" do
+      {today, hedged} =
+        both(
+          2,
+          [
+            chain: %{"monitoring" => %{"http_heads_interval_ms" => 600_000}},
+            providers: List.duplicate(%{"background_observations" => true}, 2)
+          ],
+          fn world ->
+            [first, second] = world.fleets
+
+            Settle.await("both heads polled", fn ->
+              if Enum.all?([first, second], &(system_calls(&1) != [])), do: {:ok, :polled}
+            end)
+
+            # Slow system reads from here on: a second copy would land inside this window.
+            for fleet <- world.fleets, method <- ["eth_blockNumber", "eth_chainId"] do
+              value = if method == "eth_chainId", do: "0x7a69", else: "0x3e8"
+              behave(world, fleet, method, {:slow, 700, {:answer, value}})
+            end
+
+            before = Enum.map(world.fleets, &length(system_calls(&1)))
+            Process.sleep(3_000)
+            Enum.zip_with(world.fleets, before, &(length(system_calls(&1)) - &2))
+          end
+        )
+
+      assert hedged == today
+    end
+  end
+
+  test "a hedge and its cancelled loser are each one attempt, and the loser is no failure" do
+    world(2, [after: 300], fn world ->
+      [first, second] = world.fleets
+      behave(world, first, @balance, :hang)
+      behave(world, second, @balance, @answer)
+      attempts = Settle.listen(@attempt)
+      %{reply: {:ok, "0x20"}, meta: meta} = read(world, balance(), query: "?include_meta=body")
+      assert meta
+
+      {loser, winner} = {instance(world, first), instance(world, second)}
+
+      outcomes =
+        for id <- [loser, winner], into: %{} do
+          {_, _, seen} = Settle.event(attempts, &(&1.upstream_instance_id == id))
+          {id, seen.outcome}
+        end
+
+      assert outcomes == %{loser => :cancelled, winner => :usable_success}
+      Process.sleep(300)
+      refute_received {:surface, _, @attempt, _, %{upstream_instance_id: ^loser}}
+      refute_received {:surface, _, @attempt, _, %{upstream_instance_id: ^winner}}
+    end)
+  end
+
+  test "losing to hedges opens no circuit" do
+    opened = Settle.listen([:lasso, :circuit_breaker, :open])
+
+    world(2, [after: 50], fn world ->
+      [first, second] = world.fleets
+      behave(world, first, @balance, {:slow, 400, @answer})
+      behave(world, second, @balance, @answer)
+      for _ <- 1..30, do: assert(%{reply: {:ok, "0x20"}, calls: [1, 1]} = read(world))
+      id = instance(world, first)
+      refute_received {:surface, _, [:lasso, :circuit_breaker, :open], _, %{instance_id: ^id}}
+    end)
+
+    Settle.unlisten(opened)
+  end
+
+  # What a provider that hangs on one method for good costs. The counts have no pass mark yet.
+  test "every read is answered while the first provider hangs on its method" do
+    {today, hedged} =
+      both(3, fn world ->
+        [first | healthy] = world.fleets
+        behave(world, first, @balance, :hang)
+        for fleet <- healthy, do: behave(world, fleet, @balance, @answer)
+        for _ <- 1..60, do: read(world)
+      end)
+
+    for {name, reads} <- [without: today, with: hedged] do
+      assert Enum.all?(reads, &(&1.reply == {:ok, "0x20"}))
+      to_first = Enum.count(reads, &(hd(&1.calls) > 0))
+      waits = reads |> Enum.map(& &1.ms) |> Enum.sort()
+
+      IO.puts(
+        "\n#{name} hedging, 60 reads, one after another: #{to_first} asked the hung provider, " <>
+          "#{total(reads) - 60} extra requests, median #{Enum.at(waits, 30)} ms, " <>
+          "slowest #{List.last(waits)} ms"
+      )
+    end
+  end
+
+  defp stuck(world) do
+    [first | rest] = world.fleets
+    behave(world, first, @balance, :hang)
+    for fleet <- rest, do: behave(world, fleet, @balance, @answer)
+    read(world)
+  end
+
+  # The second provider in priority order may not be hedged to, so the third is.
+  defp skips_second(prepare, providers \\ []) do
+    world(3, [after: 300, providers: providers], fn world ->
+      [first, second, third] = world.fleets
+      prepare.(world, second)
+      behave(world, first, @balance, :hang)
+      behave(world, second, @balance, {:answer, "0x2"})
+      behave(world, third, @balance, {:answer, "0x3"})
+      assert %{reply: {:ok, "0x3"}, calls: [1, 0, 1], ms: ms} = read(world)
+      assert ms in 300..1_000
+    end)
+  end
+
+  # All three have reached the block, so the second provider's early null is a gap, not an answer.
+  defp null_block(block, third) do
+    run = fn world ->
+      [first, second, last] = world.fleets
+      once = [{1_000, {:answer, nil}}, {:infinity, {:answer, block}}]
+      behave(world, first, "eth_getBlockByNumber", :hang)
+      behave(world, second, "eth_getBlockByNumber", once)
+      behave(world, last, "eth_getBlockByNumber", third)
+      read(world, {"eth_getBlockByNumber", ["0x2710", false]})
+    end
+
+    heights = [10_001, 10_001, 10_001]
+    assert heads(heights, nil, run).reply == {:ok, block}
+    heads(heights, run)
+  end
+
+  # Each provider reports its height before the read; `nil` never reports one.
+  defp heads(heights, after_ms \\ 300, fun) do
+    opts = [
+      after: after_ms,
+      chain: @latest,
+      providers: Enum.map(heights, &Map.put(@wide, "background_observations", &1 != nil)),
+      prepare: fn fleets ->
+        for {fleet, height} <- Enum.zip(fleets, heights), height do
+          head = "0x" <> Integer.to_string(height, 16)
+          Fleet.script(fleet, "eth_blockNumber", [], {:answer, head})
+        end
+      end
+    ]
+
+    world(length(heights), opts, fun)
+  end
+
+  defp fresh("eth_getBlockByNumber", number),
+    do: %{"number" => number, "hash" => @hash, "timestamp" => Fleet.block_timestamp()}
+
+  defp fresh("eth_getLogs", number), do: [%{@entry | "blockNumber" => number}]
+  defp fresh(_method, number), do: number
+
+  defp system_calls(fleet),
+    do:
+      Enum.filter(
+        Fleet.drain(fleet),
+        &(&1.request["method"] in ["eth_blockNumber", "eth_chainId"])
+      )
+
+  defp params, do: elem(balance(), 1)
+  defp total(reads), do: reads |> Enum.flat_map(& &1.calls) |> Enum.sum()
+
+  # The fixture writes only a name and slug in the front matter, where a profile's settings go.
+  defp profile_setting!(%{tenant: tenant}, after_ms) do
+    [metadata, document] = tenant.file |> File.read!() |> String.split("\n---\n", parts: 2)
+    File.write!(tenant.file, "#{metadata}\nhedge_after_ms: #{after_ms}\n---\n#{document}")
+    assert :ok = Lasso.Diagnostics.reload_profiles()
+    assert %{status: 200} = Rpc.call(Tenant.credentials(tenant), "eth_chainId")
+  end
+end
