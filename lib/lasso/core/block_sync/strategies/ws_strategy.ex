@@ -25,6 +25,7 @@ defmodule Lasso.BlockSync.Strategies.WsStrategy do
   alias Lasso.BlockSync.HeldHeaders
   alias Lasso.Core.Streaming.{InstanceSubscriptionManager, InstanceSubscriptionRegistry}
   alias Lasso.Observations.HeadObservation
+  alias Lasso.RPC.LogEvidence
 
   @default_staleness_threshold_ms 35_000
 
@@ -205,6 +206,7 @@ defmodule Lasso.BlockSync.Strategies.WsStrategy do
       {:ok, observation} ->
         send(state.parent, {:head_observation, observation})
         HeldHeaders.put(state.chain_id, state.instance_id, payload)
+        LogEvidence.read_ahead(state.chain_id, state.instance_id, observation.height)
 
         first_block = state.last_block_time == nil
 

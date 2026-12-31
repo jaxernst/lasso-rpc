@@ -5,6 +5,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
   """
   use ExUnit.Case, async: false
 
+  alias Lasso.BlockSync.Strategies.WsStrategy
   alias Lasso.Core.Support.CircuitBreaker.Snapshot
   alias Lasso.Providers
   alias Lasso.RPC.ChainState
@@ -2187,6 +2188,126 @@ defmodule Lasso.Integration.LogEvidenceTest do
     end
   end
 
+  describe "with receipts read as a head arrives" do
+    setup %{chain: chain} do
+      Application.put_env(:lasso, :log_evidence_early, true)
+      on_exit(fn -> Application.delete_env(:lasso, :log_evidence_early) end)
+      [first, second, third] = blocks = three_blocks()
+      %{first: first, second: second, third: third, known: by_number(blocks), chain: chain}
+    end
+
+    test "a check finds them, and no upstream is asked twice", %{chain: chain} = context do
+      known = {:blocks, context.known}
+      add_three(chain, [{"b", known}, {"c", known}])
+
+      # Nothing is read for a chain whose logs nobody has asked for.
+      announce(chain, "b", context.second)
+      assert calls() == %{}
+
+      get_block_logs(chain, context.first)
+      assert_verdict(:matched, :independent)
+      calls()
+
+      announce(chain, "b", context.second)
+      announce(chain, "c", context.second)
+      assert calls() == %{{"b", "eth_getBlockReceipts"} => 1}
+
+      announce(chain, "b", context.second)
+      assert get_block_logs(chain, context.second)["result"] == context.second["logs"]
+      assert_verdict(:matched, :independent)
+      assert calls() == %{{"a", "eth_getLogs"} => 1}
+    end
+
+    test "nothing is read ahead unless the operator asks for it", %{chain: chain} = context do
+      Application.delete_env(:lasso, :log_evidence_early)
+      add_three(chain, [{"b", {:blocks, context.known}}])
+      get_block_logs(chain, context.first)
+      calls()
+
+      announce(chain, "b", context.second)
+      assert calls() == %{}
+    end
+
+    test "a check that starts during the read joins it", %{chain: chain} = context do
+      known = {:blocks, context.known}
+      add_three(chain, [{"b", {:parts, known, {:slow, 300, known}}}, {"c", known}])
+      get_block_logs(chain, context.first)
+      assert_verdict(:matched, :independent)
+      calls()
+
+      announce(chain, "b", context.second)
+      assert_receive {:upstream, "b", "eth_getBlockReceipts"}
+      assert get_block_logs(chain, context.second)["result"] == context.second["logs"]
+      assert_verdict(:matched, :independent)
+      assert calls() == %{{"a", "eth_getLogs"} => 1}
+    end
+
+    test "a failed read is not repeated until a check needs it", %{chain: chain} = context do
+      known = {:blocks, context.known}
+      failing = {:at, context.second["header"]["hash"], {:slow, 200, :error}, known}
+      add_three(chain, [{"b", {:parts, known, failing}}, {"c", known}])
+      get_block_logs(chain, context.first)
+      assert_verdict(:matched, :independent)
+      calls()
+
+      announce(chain, "b", context.second)
+      assert_receive {:upstream, "b", "eth_getBlockReceipts"}
+      announce(chain, "c", context.second)
+      # The check joins the read, which fails, and then reads for itself.
+      assert get_block_logs(chain, context.second)["result"] == context.second["logs"]
+      assert_verdict(:matched, :independent)
+      assert calls() == %{{"a", "eth_getLogs"} => 1, {"c", "eth_getBlockReceipts"} => 1}
+
+      announce(chain, "b", context.third)
+      assert calls() == %{}
+    end
+
+    test "a head that arrives while a check reads the block starts no read", context do
+      %{chain: chain} = context
+      known = {:blocks, context.known}
+      add_three(chain, [{"b", {:parts, known, {:slow, 300, known}}}, {"c", known}])
+      get_block_logs(chain, context.first)
+      calls()
+
+      check = Task.async(fn -> get_block_logs(chain, context.second) end)
+      assert_receive {:upstream, "b", "eth_getBlockReceipts"}, 1_000
+      announce(chain, "c", context.second)
+      assert Task.await(check)["result"] == context.second["logs"]
+      refute Map.has_key?(calls(), {"c", "eth_getBlockReceipts"})
+    end
+
+    test "they come from the soonest upstream once it announces the block", context do
+      %{chain: chain, first: first, second: second, third: third} = context
+      known = {:blocks, context.known}
+      without_first = {:blocks, Map.put(context.known, first["header"]["number"], :null)}
+      add_three(chain, [{"b", {:parts, without_first, {:slow, 250, known}}}, {"c", known}])
+
+      # b gives the third block's receipts and c the first's, which times both.
+      for block <- [third, first], do: get_block_logs(chain, block)
+      for name <- ["b", "c"], do: announce(chain, name, first)
+      calls()
+
+      announce(chain, "b", second)
+      assert calls() == %{}
+      announce(chain, "c", second)
+      assert calls() == %{{"c", "eth_getBlockReceipts"} => 1}
+    end
+
+    test "an upstream that refuses receipts leaves the block to the next one", context do
+      %{chain: chain} = context
+      known = {:blocks, context.known}
+      refused = {:refused, -32_601, "the method eth_getBlockReceipts does not exist"}
+      add_three(chain, [{"b", {:parts, known, refused}}, {"c", known}])
+      get_block_logs(chain, context.first)
+      calls()
+
+      announce(chain, "b", context.second)
+      assert calls() == %{}
+      announce(chain, "c", context.second)
+      assert calls() == %{{"c", "eth_getBlockReceipts"} => 1}
+    end
+  end
+
   test "slow evidence leaves the answer intact, and a later read never waits on that fetch", %{
     chain: chain
   } do
@@ -4229,6 +4350,17 @@ defmodule Lasso.Integration.LogEvidenceTest do
   defp get_block_logs(chain, block, path \\ nil) do
     number = block["header"]["number"]
     get_logs(chain, %{"fromBlock" => number, "toBlock" => number}, path, false)
+  end
+
+  # The block's header as `name`'s own `newHeads` feed delivers it.
+  defp announce(chain, name, block) do
+    feed = %WsStrategy{
+      chain_id: chain,
+      instance_id: Providers.Catalog.lookup_instance_id("public", chain, name),
+      parent: self()
+    }
+
+    WsStrategy.handle_new_head(feed, block["header"])
   end
 
   defp three_blocks, do: pair() ++ [block()]
