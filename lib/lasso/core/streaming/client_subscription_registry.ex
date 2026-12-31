@@ -228,10 +228,10 @@ defmodule Lasso.Core.Streaming.ClientSubscriptionRegistry do
       "Dispatching to #{length(ids)} clients for key #{inspect(key)}, subscription_ids=#{inspect(ids)}"
     )
 
-    slow_clients =
+    {slow_clients, delivered} =
       ids
       |> Enum.chunk_every(64)
-      |> Enum.reduce(MapSet.new(), fn chunk, slow_clients ->
+      |> Enum.reduce({MapSet.new(), 0}, fn chunk, {slow_clients, delivered} ->
         rows =
           Enum.flat_map(chunk, fn subscription_id ->
             case Map.get(state.by_id, subscription_id) do
@@ -260,24 +260,24 @@ defmodule Lasso.Core.Streaming.ClientSubscriptionRegistry do
             Enum.map(bounded, fn {subscription, _, bytes} -> {subscription.client_pid, bytes} end)
           )
 
-        {slow_clients, []} =
-          Enum.reduce(rows, {slow_clients, admissions}, fn
+        {slow_clients, [], delivered} =
+          Enum.reduce(rows, {slow_clients, admissions, delivered}, fn
             {%{bounded_delivery?: false} = subscription, notification, _bytes},
-            {slow, admissions} ->
+            {slow, admissions, delivered} ->
               dispatch_to_client(subscription, notification)
-              {slow, admissions}
+              {slow, admissions, delivered + 1}
 
-            {subscription, notification, bytes}, {slow, [admission | admissions]} ->
+            {subscription, notification, bytes}, {slow, [admission | admissions], delivered} ->
               pid = subscription.client_pid
 
               cond do
                 MapSet.member?(slow, pid) ->
                   if admission == :ok, do: ContinuityBudget.release_delivery(pid, bytes)
-                  {slow, admissions}
+                  {slow, admissions, delivered}
 
                 admission == :ok and not mailbox_full?(pid) ->
                   send(pid, {:subscription_event, notification, {:continuity_delivery, bytes}})
-                  {slow, admissions}
+                  {slow, admissions, delivered + 1}
 
                 true ->
                   reason =
@@ -291,12 +291,14 @@ defmodule Lasso.Core.Streaming.ClientSubscriptionRegistry do
                     end
 
                   emit_slow_consumer(state, key, pid, reason, bytes)
-                  {MapSet.put(slow, pid), admissions}
+                  {MapSet.put(slow, pid), admissions, delivered}
               end
           end)
 
-        slow_clients
+        {slow_clients, delivered}
       end)
+
+    emit_delivered(state, key, delivered)
 
     state =
       Enum.reduce(slow_clients, state, fn pid, acc ->
@@ -453,6 +455,20 @@ defmodule Lasso.Core.Streaming.ClientSubscriptionRegistry do
         :ok
     end
   end
+
+  defp emit_delivered(_state, _key, 0), do: :ok
+
+  defp emit_delivered(state, key, delivered) do
+    :telemetry.execute([:lasso, :stream, :delivered], %{count: delivered}, %{
+      profile: state.profile,
+      chain_id: state.chain_id,
+      kind: subscription_kind(key)
+    })
+  end
+
+  defp subscription_kind({:route, _route, key}), do: subscription_kind(key)
+  defp subscription_kind({kind}), do: kind
+  defp subscription_kind({kind, _filter}), do: kind
 
   defp dispatch_to_client(%{client_pid: pid, bounded_delivery?: false}, notification) do
     send(pid, {:subscription_event, notification})
