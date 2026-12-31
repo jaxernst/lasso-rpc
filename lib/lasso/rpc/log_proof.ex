@@ -9,6 +9,8 @@ defmodule Lasso.RPC.LogProof do
 
   alias LassoCore.LogProof
 
+  @type receipts :: {<<_::256>>, [LogProof.log()], non_neg_integer()}
+
   @doc "The header a decoded header proves, with its hash, number, receipts root and bloom."
   @spec verify_header(term()) :: {:verified, LogProof.header()} | {:unverified, LogProof.reason()}
   def verify_header(header) do
@@ -21,15 +23,28 @@ defmodule Lasso.RPC.LogProof do
           {:verified, LogProof.block()} | {:unverified, LogProof.reason()}
   def verify_block(header, receipts) do
     with {:verified, bound} <- verify_header(header),
-         {:ok, plan, logs} <- LogProof.receipts(receipts),
-         do: LogProof.bind_receipts(bound, root(plan), logs, length(receipts))
+         {:ok, proof} <- read_receipts(receipts),
+         do: bind_receipts(bound, proof)
   end
 
   @doc "The root that decoded receipts rebuild, whatever header they claim to belong to."
   @spec receipts_root(term()) :: {:ok, <<_::256>>} | {:unverified, LogProof.reason()}
   def receipts_root(receipts) do
-    with {:ok, plan, _logs} <- LogProof.receipts(receipts), do: {:ok, root(plan)}
+    with {:ok, {root, _logs, _count}} <- read_receipts(receipts), do: {:ok, root}
   end
+
+  @doc "The root, logs and count of decoded receipts, for `bind_receipts/2` once a header is known."
+  @spec read_receipts(term()) :: {:ok, receipts()} | {:unverified, LogProof.reason()}
+  def read_receipts(receipts) do
+    with {:ok, plan, logs} <- LogProof.receipts(receipts),
+         do: {:ok, {root(plan), logs, length(receipts)}}
+  end
+
+  @doc "The block a verified header and read receipts prove."
+  @spec bind_receipts(LogProof.header(), receipts()) ::
+          {:verified, LogProof.block()} | {:unverified, LogProof.reason()}
+  def bind_receipts(header, {root, logs, count}),
+    do: LogProof.bind_receipts(header, root, logs, count)
 
   @doc "Whether a verified header's bloom rules the filter out for its block."
   @spec bloom(LogProof.header(), term()) ::

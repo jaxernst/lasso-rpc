@@ -838,7 +838,8 @@ learned for system reads, and any provider with a declared `request_budget` in e
 answering one included, whether its spec spells the key as an atom or a string. With no route left the answer is served unverified with `no_evidence_route`. It
 reads from the first route, and from the second only when the first lacks the block, fails,
 runs out of time or returns evidence that does not verify, and a request it serves is still
-running. Once they have all ended, the first route's reads finish for the cache and no other route
+running. These are the routes a block's header comes from; its receipts may come from another, as
+below. Once they have all ended, the first route's reads finish for the cache and no other route
 is read. A numbered block above the chain's consensus height gets no second route, so polling for a block that does not exist yet costs one
 header read. One route's reads get at most 2 s together, so a fetch holds its slot for about
 4 s at worst, and reads still out on the first route are stopped when the fetch moves on. The
@@ -847,11 +848,27 @@ send budget, with the `:log_evidence` observation activity, which reports to the
 as neutral and asks for no probe. Every evidence read is admitted only through a closed, healthy
 circuit, so none takes a recovering provider's half-open attempt from a request that could settle
 it. A verified header counts only for the block the request names,
-by hash or number, and only then is its bloom read. Receipts are read, by the header's hash so
+by hash or number, and only then is its bloom read. Receipts are read, by the block's hash so
 that they are that block's even if the upstream moves to another at its height, once the header
 shows that any waiting filter's bloom admits the block, unless the node already holds a verified block
 under the header's hash, which is then used and credited to the route that named the hash.
-Evidence is credited to the route that supplied it when it arrives. A node runs at most 32
+When an answer has rows at the block, its receipts are needed whatever the header says, so they
+are read by the hash the rows name as soon as the answer arrives, beside the header. If the header
+then names another hash, that read is stopped and the header's block is read instead. An answer
+with no row there waits for the bloom, since most need no receipts.
+
+The header's hash proves receipts from any route, so they are read from whichever of the fetch's
+routes has answered them soonest, by a moving average of its times kept for thirty minutes in the
+profile and scope (`LassoCore.LogEvidence.receipts_source/3`). The header's route is asked while it
+has no time of its own, so routes are timed without an extra read. A route that refuses the method
+is passed over for the same thirty minutes, though it still gives headers, and one whose reads
+failed within ten seconds is passed over too. When receipts from another route fail, or the
+header's route had no block yet when it was asked early, the header's route is asked by the proven
+hash, so a failed shortcut costs one more read and changes no verdict. Nothing counts against a route
+for a hash that only the rows named.
+
+Evidence is credited to the route that gave the header, which names the block, whichever route
+gave the receipts. A node runs at most 32
 fetches, and each header read made for one answer, to name, cross-check or back its block, counts
 as one until it ends. With none free the read is not made: the header is missing, as if it had
 not come in time, but its provider is not marked as failed. Verified headers and blocks are cached by hash, shared by the chain's profiles, and

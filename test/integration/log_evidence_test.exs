@@ -118,6 +118,16 @@ defmodule Lasso.Integration.LogEvidenceTest do
       evidence(conn, request, block, :receipts)
     end
 
+    # The header and the receipts are answered each in its own way.
+    defp evidence(conn, request, {:parts, header, _receipts}, :header),
+      do: evidence(conn, request, header, :header)
+
+    defp evidence(conn, request, {:parts, _header, receipts}, :receipts),
+      do: evidence(conn, request, receipts, :receipts)
+
+    defp evidence(conn, request, {:refused, _code, _message} = refused, _part),
+      do: reply(conn, request, refused)
+
     defp evidence(conn, _request, :server_error, _part), do: send_resp(conn, 500, "unavailable")
     defp evidence(conn, request, :null, _part), do: reply(conn, request, nil)
 
@@ -162,6 +172,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
     defp hash({:no_receipts, block}), do: hash(block)
     defp hash({:null_receipts, block}), do: hash(block)
     defp hash({:moved, block, _other}), do: hash(block)
+    defp hash({:parts, header, _receipts}), do: hash(header)
+    defp hash({:slow, _ms, block}), do: hash(block)
     defp hash(%{"header" => %{"hash" => hash}}), do: hash
     defp hash(_failing), do: nil
 
@@ -2027,6 +2039,154 @@ defmodule Lasso.Integration.LogEvidenceTest do
            }
   end
 
+  test "receipts of the block the rows name are read beside its header", %{chain: chain} do
+    slow = {:slow, 300, block()}
+    add_upstreams(chain, [{"a", expected(), slow}, {"b", expected(), slow}])
+
+    # One after the other, the two reads would outlast the wait.
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == expected()
+    assert_verdict(:matched, :independent)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getBlockReceipts"} => 1
+           }
+  end
+
+  test "receipts not there yet are asked for again once the same route names the block", %{
+    chain: chain
+  } do
+    late = {:then, :counters.new(1, []), :null, block()}
+
+    add_upstreams(chain, [
+      {"a", expected(), block()},
+      {"b", expected(), {:parts, {:slow, 100, block()}, late}}
+    ])
+
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == expected()
+    assert_verdict(:matched, :independent)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getBlockReceipts"} => 2
+           }
+  end
+
+  test "a block only the rows name counts against no evidence route", %{chain: chain} do
+    [first, second] = pair()
+    fake = "0x" <> String.duplicate("cd", 32)
+    invented = Enum.map(first["logs"], &Map.put(&1, "blockHash", fake))
+    logs = %{first["header"]["number"] => invented, second["header"]["number"] => second["logs"]}
+    blocks = {:blocks, pair_blocks()}
+    source = {:parts, {:slow, 100, blocks}, {:at, fake, :error, blocks}}
+
+    add_upstreams(
+      chain,
+      [{"a", {:by_block, logs}, blocks}, {"b", pair_logs(), source}],
+      pair_head()
+    )
+
+    get_block_logs(chain, first)
+    assert %{{"b", "eth_getBlockReceipts"} => _} = calls()
+    assert_receive {:verdict, _measurements, _metadata}
+
+    # b is still asked before the answering route.
+    assert get_block_logs(chain, second)["result"] == second["logs"]
+    assert_verdict(:matched, :independent)
+  end
+
+  test "receipts come from the route that answers them soonest", %{chain: chain} do
+    [first, second, third] = blocks = three_blocks()
+    known = by_number(blocks)
+    slow = {:slow, 250, {:blocks, known}}
+    without_second = {:blocks, Map.put(known, second["header"]["number"], :null)}
+
+    add_three(chain, [
+      {"b", {:parts, without_second, slow}},
+      {"c", {:blocks, known}}
+    ])
+
+    # b gives the first block and c the second, which times both.
+    for block <- [first, second] do
+      assert get_block_logs(chain, block)["result"] == block["logs"]
+      assert_verdict(:matched, :independent)
+    end
+
+    calls()
+    assert get_block_logs(chain, third)["result"] == third["logs"]
+    assert_verdict(:matched, :independent)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"c", "eth_getBlockReceipts"} => 1
+           }
+  end
+
+  test "the header's route gives the receipts a faster one fails to", %{chain: chain} do
+    [first, second, third] = blocks = three_blocks()
+    known = by_number(blocks)
+    slow = {:slow, 250, {:blocks, known}}
+    without_second = {:blocks, Map.put(known, second["header"]["number"], :null)}
+    failing = {:at, third["header"]["hash"], :error, {:blocks, known}}
+
+    add_three(chain, [
+      {"b", {:parts, without_second, slow}},
+      {"c", {:parts, {:blocks, known}, failing}}
+    ])
+
+    for block <- [first, second] do
+      assert get_block_logs(chain, block)["result"] == block["logs"]
+      assert_verdict(:matched, :independent)
+    end
+
+    calls()
+    assert get_block_logs(chain, third)["result"] == third["logs"]
+    assert_verdict(:matched, :independent)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"c", "eth_getBlockReceipts"} => 1,
+             {"b", "eth_getBlockReceipts"} => 1
+           }
+  end
+
+  for {label, code, message} <- [
+        {"an unknown method", -32_601, "the method eth_getBlockReceipts does not exist"},
+        {"a method its plan leaves out", -32_000, "method not supported on the free tier"}
+      ] do
+    test "a route that refuses receipts as #{label} is asked for them once", %{chain: chain} do
+      [first, second, _third] = blocks = three_blocks()
+      known = {:blocks, by_number(blocks)}
+      refused = {:refused, unquote(code), unquote(message)}
+      add_three(chain, [{"b", {:parts, known, refused}}, {"c", known}])
+
+      assert get_block_logs(chain, first)["result"] == first["logs"]
+      assert_verdict(:matched, :independent)
+
+      assert calls() == %{
+               {"a", "eth_getLogs"} => 1,
+               {"b", "eth_getBlockByNumber"} => 1,
+               {"b", "eth_getBlockReceipts"} => 1,
+               {"c", "eth_getBlockReceipts"} => 1
+             }
+
+      assert get_block_logs(chain, second)["result"] == second["logs"]
+      assert_verdict(:matched, :independent)
+
+      assert calls() == %{
+               {"a", "eth_getLogs"} => 1,
+               {"b", "eth_getBlockByNumber"} => 1,
+               {"c", "eth_getBlockReceipts"} => 1
+             }
+    end
+  end
+
   test "slow evidence leaves the answer intact, and a later read never waits on that fetch", %{
     chain: chain
   } do
@@ -2047,7 +2207,11 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert_verdict({:unverified, :evidence_late}, [:independent, :none])
     assert elapsed_us < div(Lasso.RPC.LogEvidence.wait_ms(), 2) * 1_000
 
-    assert calls() == %{{"a", "eth_getLogs"} => 2, {"b", "eth_getBlockByNumber"} => 1}
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 2,
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getBlockReceipts"} => 1
+           }
   end
 
   test "a source that ran past the wait is read after the answering one", %{chain: chain} do
@@ -2089,7 +2253,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     [first, second] = pair()
     logs = pair_logs()
     evidence = {:blocks, pair_blocks()}
-    add_upstreams(chain, [{"a", logs, evidence}, {"b", logs, {:slow, 300, evidence}}])
+    add_upstreams(chain, [{"a", logs, evidence}, {"b", logs, {:slow, 600, evidence}}])
 
     assert get_block_logs(chain, first)["result"] == first["logs"]
     assert_verdict({:unverified, :evidence_late}, :none)
@@ -2139,6 +2303,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     assert calls() == %{
              {"b", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getBlockReceipts"} => 1,
              {"c", "eth_getBlockByNumber"} => 1,
              {"c", "eth_getBlockReceipts"} => 1
            }
@@ -2705,13 +2870,14 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert_dispute(get_logs(chain, %{"address" => @wanted}))
     refute_received {:verdict, _, %{provider_id: "a", verdict: :contradicted}}
 
+    # b is asked for the receipts of the block a's rows name, then for those of its own.
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
              {"a", "eth_getBlockByHash"} => 1,
              {"b", "eth_getLogs"} => 1,
              {"b", "eth_getBlockByNumber"} => 1,
              {"b", "eth_getBlockByHash"} => 1,
-             {"b", "eth_getBlockReceipts"} => 1
+             {"b", "eth_getBlockReceipts"} => 2
            }
   end
 
@@ -4063,6 +4229,22 @@ defmodule Lasso.Integration.LogEvidenceTest do
   defp get_block_logs(chain, block, path \\ nil) do
     number = block["header"]["number"]
     get_logs(chain, %{"fromBlock" => number, "toBlock" => number}, path, false)
+  end
+
+  defp three_blocks, do: pair() ++ [block()]
+  defp by_number(blocks), do: Map.new(blocks, &{&1["header"]["number"], &1})
+
+  # An upstream `a` that answers logs for the three blocks, then `sources` that prove them.
+  defp add_three(chain, sources) do
+    blocks = three_blocks()
+    logs = {:by_block, Map.new(blocks, &{&1["header"]["number"], &1["logs"]})}
+    head = blocks |> Enum.map(&pair_number/1) |> Enum.max()
+
+    add_upstreams(
+      chain,
+      [{"a", logs, :error} | for({name, evidence} <- sources, do: {name, logs, evidence})],
+      head + 0x100
+    )
   end
 
   defp pair_filter do

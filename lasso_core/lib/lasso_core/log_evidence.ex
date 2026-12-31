@@ -23,6 +23,7 @@ defmodule LassoCore.LogEvidence do
 
   @max_span 2
   @failed_ttl_us 10_000_000
+  @receipts_ttl_us 1_800_000_000
 
   # The route's own doing: an error answer, an unreadable one, a header for another block,
   # evidence that does not hash to what it claims, or reads that outlast the route's time. A
@@ -45,6 +46,8 @@ defmodule LassoCore.LogEvidence do
           | {:ruled_out, LogProof.header()}
           | {:unverified, atom()}
   @type verdict :: :matched | {:contradicted, atom()} | {:unverified, atom()}
+  @type receipts_note ::
+          {:took, non_neg_integer(), integer()} | {:refused, integer()} | nil
   @type basis :: :independent | :same_source | :none
   @type finding :: %{verdict: verdict(), basis: basis(), blocks: [<<_::256>>]}
   @type facts :: %{
@@ -104,6 +107,49 @@ defmodule LassoCore.LogEvidence do
   @doc "Whether a route whose last read failed at `at_us`, or `nil`, still counts as failed."
   @spec failed_since?(integer() | nil, integer()) :: boolean()
   def failed_since?(at_us, now_us), do: is_integer(at_us) and now_us - at_us <= @failed_ttl_us
+
+  @doc """
+  Which of `routes` to read a block's receipts from, given each one's note and when its last read
+  failed. The header's hash proves receipts from any route, so it is the one that has answered them
+  soonest on average. The `naming` route, which gives the header, is asked while it has no note, so
+  each route is timed by a read the check needed anyway. A route that refused receipts or failed
+  lately is passed over while another is left. Notes last thirty minutes.
+  """
+  @spec receipts_source([{id, receipts_note(), integer() | nil}], id, integer()) :: id
+        when id: term()
+  def receipts_source(routes, naming, now_us) do
+    open =
+      :lists.flatmap(
+        fn {id, note, failed_at} ->
+          case fresh(note, now_us) do
+            {:refused, _at} -> []
+            _open when is_integer(failed_at) and now_us - failed_at <= @failed_ttl_us -> []
+            {:took, us, _at} -> [{us, id}]
+            nil -> [{if(id == naming, do: 0, else: :unmeasured), id}]
+          end
+        end,
+        routes
+      )
+
+    # Integers sort before atoms, so a route without a note comes after every timed one.
+    case :lists.sort(fn {a, _id}, {b, _other} -> a <= b end, open) do
+      [{_us, id} | _rest] -> id
+      [] -> naming
+    end
+  end
+
+  @doc "A route's note after a receipts read that took `took_us`: a moving average of its times."
+  @spec receipts_time(receipts_note(), non_neg_integer(), integer()) :: receipts_note()
+  def receipts_time(note, took_us, now_us) do
+    case fresh(note, now_us) do
+      {:took, us, _at} -> {:took, us + div(took_us - us, 4), now_us}
+      _none -> {:took, took_us, now_us}
+    end
+  end
+
+  defp fresh({_kind, _us, at_us} = note, now_us) when now_us - at_us <= @receipts_ttl_us, do: note
+  defp fresh({:refused, at_us} = note, now_us) when now_us - at_us <= @receipts_ttl_us, do: note
+  defp fresh(_note, _now_us), do: nil
 
   defp placed(place, routes, answering, now_us) do
     :lists.flatmap(
@@ -336,6 +382,23 @@ defmodule LassoCore.LogEvidence do
     do: timestamp
 
   defp evidence_timestamp(_evidence), do: nil
+
+  @doc "Each selector with the hash the first row at it names, without those no row names."
+  @spec row_blocks([selector()], term()) :: [{selector(), <<_::256>>}]
+  def row_blocks(selectors, rows) when is_list(rows),
+    do: :lists.flatmap(fn selector -> row_block(selector, rows) end, selectors)
+
+  def row_blocks(_selectors, _rows), do: []
+
+  defp row_block(_selector, []), do: []
+
+  defp row_block(selector, [row | rest]) do
+    case {selector, row_number(row), row_hash(row)} do
+      {{:number, number}, {:ok, number}, {:ok, hash}} -> [{selector, hash}]
+      {{:hash, hash}, _number, {:ok, hash}} -> [{selector, hash}]
+      _other -> row_block(selector, rest)
+    end
+  end
 
   @doc "The block hash every one of these rows names, or `nil`."
   @spec named_hash([map()]) :: <<_::256>> | nil

@@ -762,6 +762,66 @@ defmodule LassoCore.LogEvidenceTest do
     end
   end
 
+  describe "receipts_source/3" do
+    @now 10_000_000_000
+    @half_hour 1_800_000_000
+
+    for {label, routes, expected} <- [
+          {"the header's route while nothing is known", [{"b", nil, nil}, {"a", nil, nil}], "a"},
+          {"the header's route until it is timed",
+           [{"b", {:took, 5, @now}, nil}, {"a", nil, nil}], "a"},
+          {"the soonest route", [{"a", {:took, 9, @now}, nil}, {"b", {:took, 5, @now}, nil}],
+           "b"},
+          {"the first of two as soon",
+           [{"b", {:took, 5, @now}, nil}, {"a", {:took, 5, @now}, nil}], "b"},
+          {"a timed route before an untimed one", [{"b", nil, nil}, {"a", {:took, 9, @now}, nil}],
+           "a"},
+          {"another route when the header's refuses receipts",
+           [{"a", {:refused, @now}, nil}, {"b", nil, nil}], "b"},
+          {"the header's route when every one refuses",
+           [{"b", {:refused, @now}, nil}, {"a", {:refused, @now}, nil}], "a"},
+          {"another route when the soonest failed lately",
+           [{"b", {:took, 5, @now}, @now - 10_000_000}, {"a", {:took, 9, @now}, nil}], "a"},
+          {"the soonest once its failure is ten seconds old",
+           [{"b", {:took, 5, @now}, @now - 10_000_001}, {"a", {:took, 9, @now}, nil}], "b"},
+          {"the header's route again after half an hour",
+           [{"b", {:took, 5, @now}, nil}, {"a", {:refused, @now - @half_hour - 1}, nil}], "a"},
+          {"by a time half an hour old",
+           [{"b", {:took, 5, @now - @half_hour}, nil}, {"a", {:took, 9, @now}, nil}], "b"}
+        ] do
+      test "names #{label}" do
+        assert LogEvidence.receipts_source(unquote(Macro.escape(routes)), "a", @now) ==
+                 unquote(expected)
+      end
+    end
+  end
+
+  test "receipts_time/3 moves a fresh average a quarter of the way to each new time" do
+    now = 10_000_000_000
+    assert LogEvidence.receipts_time(nil, 100, now) == {:took, 100, now}
+    assert LogEvidence.receipts_time({:refused, now}, 100, now) == {:took, 100, now}
+    assert LogEvidence.receipts_time({:took, 100, now - 1}, 500, now) == {:took, 200, now}
+    assert LogEvidence.receipts_time({:took, 200, now - 1}, 100, now) == {:took, 175, now}
+
+    assert LogEvidence.receipts_time({:took, 100, now - 1_800_000_001}, 500, now) ==
+             {:took, 500, now}
+  end
+
+  test "row_blocks/2 gives the hash the first readable row at each selector names" do
+    [one, two] = for byte <- [1, 2], do: :binary.copy(<<byte>>, 32)
+
+    row = fn number, hash ->
+      %{"blockNumber" => number, "blockHash" => "0x" <> Base.encode16(hash, case: :lower)}
+    end
+
+    rows = [%{"blockNumber" => "0x5"}, row.("0x5", one), row.("0x5", two), row.("0x7", two)]
+    assert LogEvidence.row_blocks([number: 5, number: 6], rows) == [{{:number, 5}, one}]
+    assert LogEvidence.row_blocks([hash: two], rows) == [{{:hash, two}, two}]
+    assert LogEvidence.row_blocks([hash: :binary.copy(<<3>>, 32)], rows) == []
+    assert LogEvidence.row_blocks([number: 5], []) == []
+    assert LogEvidence.row_blocks([number: 5], nil) == []
+  end
+
   describe "failed?/2" do
     for {label, evidence, in_time, expected} <- [
           {"a whole block in time is no failure", {:verified, %{}}, true, false},
