@@ -40,6 +40,7 @@ defmodule Lasso.RPC.RequestPipeline do
     ExecutionProjector,
     HeadPolicy,
     HistoryFrom,
+    LogEvidence,
     MissingBlock,
     NullRecovery,
     PreparedRequest,
@@ -994,10 +995,13 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp complete({:error, error, ctx, guard}), do: finalize_error(error, ctx, guard)
 
-  defp complete(%{
-         ctx: ctx,
-         attempt: %{outcome: %{fact: fact}, decision: {:ok, result}, channel: channel}
-       }) do
+  defp complete(
+         %{
+           ctx: ctx,
+           attempt: %{outcome: %{fact: fact}, decision: {:ok, result}, channel: channel}
+         } = walk
+       ) do
+    ctx = LogEvidence.check_after(ctx, result, %{channel: channel, rest: walk[:rest]})
     io_ms = fact_latency_ms(fact)
     ReplayProbe.note({:success, ReplayProbe.route(channel), io_ms})
     log_slow_request_if_needed(io_ms, ctx.method, channel, ctx)
