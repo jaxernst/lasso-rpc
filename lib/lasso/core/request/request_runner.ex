@@ -22,7 +22,6 @@ defmodule Lasso.RPC.RequestRunner do
 
   alias Lasso.RPC.RequestPipeline, as: Shell
   alias Lasso.RPC.Response.Capacity
-  alias Lasso.RPC.Transport.WebSocket.Connection
   alias LassoCore.{Budget, Classify, Ending, Engine, Request}
 
   # Log evidence verdicts that hold an answer while the request's other candidates are tried. A
@@ -821,7 +820,6 @@ defmodule Lasso.RPC.RequestRunner do
       match?(Ending.deadline(dispatch_certainty: :dispatched), ending) and
           Ending.latency_ms(ending) * 2 >=
             MethodPolicy.timeout_for(ctx.method, ctx.opts.profile, ctx.chain_id) ->
-        await_late_answer(walk, route)
         began = ReadStepBack.now() - trunc(Ending.latency_ms(ending))
         %{state | hung: [{route, began} | state.hung]}
 
@@ -836,13 +834,6 @@ defmodule Lasso.RPC.RequestRunner do
     do: plan.try_hung_providers_last
 
   defp hung_last?(_ctx), do: false
-
-  # Only a WebSocket outlives the attempt, so only there can a late answer still be seen.
-  defp await_late_answer(%{channel: %{raw_channel: %{socket_id: socket_id}}, ctx: ctx}, route) do
-    Connection.await_late_answer(socket_id, ctx.prepared_request.transport_id, route, ctx.method)
-  end
-
-  defp await_late_answer(_walk, _route), do: :ok
 
   # Hangs count once per read, when another route returns a result for it.
   defp count_hangs(%{walk: %{ctx: ctx}, hung: hung} = state) do

@@ -93,7 +93,7 @@ defmodule Lasso.ReadStepBackTest do
     assert asked() == [3, 0]
   end
 
-  # The first try ends at 1,200 ms and closes its HTTP request, so Lasso never sees these answers.
+  # The first try ends at 1,200 ms, so Lasso never uses these answers.
   test "over HTTP, answers that always come after the try has ended count as hangs", ctx do
     publish(ctx, [%{"eth_getBalance" => @answer}, %{"eth_getBalance" => @answer}])
     pace(1, 1_500)
@@ -102,13 +102,13 @@ defmodule Lasso.ReadStepBackTest do
     assert asked() == [2, 3]
   end
 
-  test "over WebSocket, an answer that comes after the try has ended clears its hang", ctx do
+  test "over WebSocket, answers that always come after the try has ended count as hangs", ctx do
     publish(ctx, [%{"eth_getBalance" => @answer}, %{"eth_getBalance" => @answer}])
     connect(ctx)
     pace(1, 1_500)
 
     for _ <- 1..3, do: assert(%{"result" => "0x10"} = read("eth_getBalance", "?transport=ws"))
-    assert asked() == [3, 3]
+    assert asked() == [2, 3]
   end
 
   test "an answer outweighs the hangs of reads that began before it", ctx do
