@@ -10,6 +10,8 @@
     "{config,lib,test,harness,fixtures}/**/*.{heex,ex,exs}",
     "lasso_core/mix.exs",
     "lasso_core/{lib,tools}/**/*.ex",
+    "lasso_shared/mix.exs",
+    "lasso_shared/lib/**/*.ex",
     "scripts/request_cost/*.exs"
   ]
 ]

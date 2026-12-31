@@ -47,6 +47,32 @@ defmodule Lasso.TwoProviderWsFailoverTest do
     assert_continuity(context)
   end
 
+  # A plan's small range would take many reads to fill in pieces, so the fill asks another source.
+  for {code, message} <- [
+        {-32_600, "eth_getLogs is limited to a 5 range, upgrade your plan to increase the limit"},
+        {-32_600, "eth_getLogs is limited to a 5 block range"},
+        {-32_600, "eth_getLogs is limited to 10000 block range"},
+        {-32_000, "you can make eth_getLogs requests with up to a 10 block range"},
+        {-32_012, "getLogs request exceeded max allowed range"}
+      ] do
+    @tag third_replacement: true, fill_refusal: {code, message}, fill_reads: 1
+    test "missed logs come whole from another source after #{code} #{message}", context do
+      assert_continuity(context)
+    end
+  end
+
+  for {code, message} <- [
+        {-32_600, "you can make eth_getLogs requests with up to a 10 block range"},
+        {-32_600, "Free tier max block range is 10. Upgrade your plan."},
+        {-32_000, "eth_getLogs is limited to 10000 block range"},
+        {-32_000, "exceed maximum block range: 10000"}
+      ] do
+    @tag third_replacement: true, fill_refusal: {code, message}, fill_reads: 5
+    test "missed logs come in halves from the same source after #{code} #{message}", context do
+      assert_continuity(context)
+    end
+  end
+
   defp assert_continuity(%{chain: chain} = context) do
     original_http = Application.get_env(:lasso, :http_client)
     original_ws = Application.get_env(:lasso, :ws_client_module)
@@ -172,7 +198,8 @@ defmodule Lasso.TwoProviderWsFailoverTest do
       assert_receive {:DOWN, ^monitor, :process, _, _}, 5_000
     end)
 
-    params = if context[:rejected_logs], do: ["logs", %{}], else: ["newHeads"]
+    logs? = context[:rejected_logs] || context[:fill_refusal]
+    params = if logs?, do: ["logs", %{}], else: ["newHeads"]
     Rpc.send!(wire, "eth_subscribe", params)
     source_fleet = if context[:connection_cooldown], do: b, else: a
     a_pid = source_fleet.pid
@@ -182,7 +209,7 @@ defmodule Lasso.TwoProviderWsFailoverTest do
                    5_000
 
     assert %{"result" => subscription} = frame!(wire)
-    key = if(context[:rejected_logs], do: {:logs, %{}}, else: {:newHeads})
+    key = if(logs?, do: {:logs, %{}}, else: {:newHeads})
 
     coordinator =
       GenServer.whereis(Lasso.Core.Streaming.StreamCoordinator.via("public", chain, key))
@@ -202,6 +229,9 @@ defmodule Lasso.TwoProviderWsFailoverTest do
 
       context[:rejected_logs] ->
         rejected_logs(chain, a, b, List.last(fleets), source, wire, subscription)
+
+      context[:fill_refusal] ->
+        fill_refusal(context, a, tl(fleets), source, wire, subscription)
 
       true ->
         Fleet.notify(source, header(100))
@@ -440,6 +470,48 @@ defmodule Lasso.TwoProviderWsFailoverTest do
     refute_receive {:rpc_frame, ^ref, _}, 100
     Rpc.close!(wire)
   end
+
+  # The first source the fill asks refuses every read of more than one block. The other serves
+  # any range.
+  defp fill_refusal(context, a, others, source, wire, subscription) do
+    {code, message} = context.fill_refusal
+    reads = start_supervised!({Agent, fn -> [] end})
+
+    for fleet <- others do
+      Fleet.script(
+        fleet,
+        "eth_getLogs",
+        [],
+        {:respond,
+         fn %{"params" => [%{"fromBlock" => from, "toBlock" => to}]} ->
+           Agent.update(reads, &(&1 ++ [{fleet.name, from, to}]))
+           [{first, _, _} | _] = Agent.get(reads, & &1)
+
+           if fleet.name == first and from != to,
+             do: {:error, code, message},
+             else: {:answer, for(height <- number(from)..number(to), do: log(height))}
+         end}
+      )
+    end
+
+    Fleet.notify(source, log(100))
+    assert_log!(wire, subscription, 100)
+    Fleet.stop(a)
+    assert_log!(wire, subscription, 101)
+    assert_log!(wire, subscription, 102)
+
+    [{first, from, to} | _] = reads = Agent.get(reads, & &1)
+    {refused, served} = Enum.split_with(reads, fn {name, _, _} -> name == first end)
+    assert length(refused) == context.fill_reads, inspect(reads)
+
+    if context.fill_reads == 1,
+      do: assert([{_, ^from, ^to}] = served),
+      else: assert(served == [])
+
+    Rpc.close!(wire)
+  end
+
+  defp number("0x" <> digits), do: String.to_integer(digits, 16)
 
   defp assert_log!(wire, subscription, height) do
     assert %{"params" => %{"subscription" => ^subscription, "result" => result}} = frame!(wire)

@@ -225,18 +225,42 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
     ReplayProbe.initialize(cursor, Keyword.get(opts, :strategy, :load_balanced), descriptors)
   end
 
-  @spec pending?(t()) :: boolean()
-  def pending?(%__MODULE__{returned: returned, limit: limit}) when returned >= limit, do: false
+  @doc """
+  Whether an untried route remains whose provider declares that it serves the method with these
+  parameters. A route that is resting, has an open circuit or is refused only by a probe still
+  counts. This opens no channel.
+  """
+  @spec pending?(t(), term()) :: boolean()
+  def pending?(%__MODULE__{returned: returned, limit: limit}, _params) when returned >= limit,
+    do: false
 
-  def pending?(%__MODULE__{pinned: [_ | _]}), do: true
-
-  def pending?(%__MODULE__{effect_context: %{steer_preview: [_ | _]}}), do: true
-
-  def pending?(%__MODULE__{} = cursor) do
-    cursor.descriptors != [] or
-      deferred_pending?(cursor.supported_deferred) or
-      deferred_pending?(cursor.unsupported_deferred)
+  def pending?(%__MODULE__{} = cursor, params) do
+    Enum.any?(cursor.descriptors, &declared_accepts?(cursor, &1, params)) or
+      Enum.any?(held_channels(cursor), &declared_accepts?(cursor, &1, params))
   end
+
+  defp held_channels(cursor) do
+    queues = Map.values(cursor.supported_deferred) ++ Map.values(cursor.unsupported_deferred)
+
+    preview = Map.get(cursor.effect_context, :steer_preview, [])
+    cursor.pinned ++ preview ++ Enum.flat_map(queues, &:queue.to_list/1)
+  end
+
+  defp declared_accepts?(%{plan: plan, method: method}, route, params) do
+    capabilities = declared_capabilities(route)
+    ctx = %{profile: plan.profile, chain_id: plan.chain_id}
+
+    Capabilities.supports_method?(method, capabilities) == :ok and
+      Capabilities.validate_params(method, params, capabilities, ctx) == :ok
+  end
+
+  defp declared_capabilities(%Channel{provider_capabilities: :unbound}), do: nil
+  defp declared_capabilities(%Channel{provider_capabilities: capabilities}), do: capabilities
+
+  defp declared_capabilities({:ranked, provider, _transport}),
+    do: Map.get(provider.config, :capabilities)
+
+  defp declared_capabilities({provider, _transport}), do: provider.capabilities
 
   @doc "Explains static exclusions from the captured selection plan without probing providers."
   @spec exhaustion_reason(t()) :: atom()
@@ -274,9 +298,6 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
         :no_eligible_providers
     end
   end
-
-  defp deferred_pending?(tiers),
-    do: Enum.any?(tiers, fn {_tier, queue} -> not :queue.is_empty(queue) end)
 
   @doc "Returns the next channel or a terminal status for the captured catalog."
   @spec next(t()) :: {:ok, Channel.t(), t()} | :done | :stale
@@ -779,14 +800,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   defp materialize(cursor, {:ranked, candidate, transport}) do
     {circuit_state, rate_limited?} =
       ReplayProbe.read {:gate, ReplayProbe.route({candidate, transport})} do
-        routing_state = ranked_routing_state(cursor, candidate, transport)
-
-        InstanceState.read_candidate_gate(
-          candidate.instance_id,
-          transport,
-          routing_state,
-          not candidate.learned_feedback_degraded?
-        )
+        InstanceState.read_candidate_gate(candidate.instance_id, transport)
       end
 
     with true <- gate_allowed?(cursor.filters, circuit_state, rate_limited?),
@@ -803,28 +817,6 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
       false -> {:skip, gate_failure(cursor.filters, circuit_state, rate_limited?)}
       {:error, error} -> {:skip, channel_failure(error)}
       _unavailable -> {:skip, :circuit_unavailable}
-    end
-  end
-
-  defp ranked_routing_state(cursor, candidate, transport) do
-    case Map.fetch!(candidate.routing_states, transport) do
-      nil ->
-        scope =
-          cursor.learned_scope ||
-            AttemptProjection.scope_state(
-              cursor.plan.profile,
-              cursor.plan.chain_id,
-              cursor.plan.generation
-            )
-
-        AttemptProjection.route_record_bounded(
-          scope,
-          candidate.routing_instance_id,
-          transport
-        )
-
-      row ->
-        row
     end
   end
 

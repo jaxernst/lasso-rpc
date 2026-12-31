@@ -78,36 +78,11 @@ chains:
 | `chain_id` | integer | Yes | EIP-155 chain ID |
 | `name` | string | No | Display name (defaults to chain key) |
 | `head_policy` | string | No | `off` (default), `local` (one running instance), or `global` ([durable fleet setup](BLOCK_CONTINUITY_OPERATIONS.md)). Covers block choice, not automatic pinning of state reads. |
-| `verify_logs` | string | No | `off` (default), `light`, which looks for a newest block left out of an `eth_getLogs` answer, or `full`, which checks answers against block evidence. See [Log verification](#log-verification). |
+| `verify_logs` | string | No | `off` (default), `after`, which checks `eth_getLogs` answers against block evidence after sending them, or `light`, which looks for a newest block left out of an answer before sending it, and can make one more call to your providers. See [Log verification](LOG_VERIFICATION.md). A profile that sets `full` is refused when it loads or is published. |
+| `verify_logs_sample` | integer | No | With `verify_logs: after`, checks one answer in this many, drawn at random. Default `1`, every answer. |
+| `retry_null_latest` | boolean | No | `false` (default) or `true`, which asks one more provider when `eth_getBlockByNumber`, `eth_getBlockReceipts` or `eth_getBlockTransactionCountByNumber` for `latest` answers `null`. See [Missing-block failover](ROUTING.md#missing-block-failover). |
 | `block_time_ms` | integer | No | Average block time in milliseconds. Head comparison uses it to credit observations and size the head band and reference window, and with `head_policy` on it sets the floor lifetime (2 s plus one block time). Without it, all of these use the value for the chain ID in the copy of `config/profiles/public.yml` that Lasso was built with (a `public.yml` edited or mounted later does not change it), or 12000 for a chain Lasso does not ship. In that last case a chain with at least two upstreams gets a warning, logged when the node first publishes the chain and again after its configuration changes or the node restarts. An explicit value always wins. Head-poll intervals and observation freshness read only this field, never the shipped value. See [Head freshness](ROUTING.md#head-freshness). |
-
-### Log verification
-
-`verify_logs` is `off` by default. Each profile sets the level per chain, and no bundled profile
-turns it on.
-
-With `light`, Lasso compares an answer that has no logs at its newest heights with the block headers it
-already holds from `newHeads`. When a header leaves room for a match, it asks one provider of another
-operator for the same logs, and serves that answer only if the header supports what it adds. That costs
-at most one more call to your providers, never an error, and verifies nothing. Lasso stops waiting for
-the second answer 500 ms after it began to look at the first; the first look itself has no time limit.
-It needs providers with a WebSocket URL. See [The light level](LOG_VERIFICATION.md#the-light-level).
-
-With `full`, Lasso checks client `eth_getLogs` requests whose filter names one block hash,
-or an inclusive numeric range of one or two blocks, against those blocks' headers and receipts.
-Wider ranges and Lasso's own reads are never checked.
-
-`verified` means the logs match the block's receipts and two providers run by different operators, as far as their addresses show, named that block, or the caller named it by hash. It doesn't mean every provider was asked, or that the block is final: near the tip, two providers can both be on a block that is later replaced.
-
-Under `full`, a first answer with no logs for a numbered block whose receipts hold a matching one gives the client a
-retryable error, since Lasso can't tell whether the answer left them out or the block was replaced.
-The same error ends a request when a later provider has logs for a block where the answer being held has
-none, and the two can't be settled. A retry can give the same error.
-
-Evidence reads count against your provider plans, and an answer can wait up to 500 ms for them.
-[Log verification](LOG_VERIFICATION.md) says what each verdict means, how Lasso tells operators
-apart, and the limits; [Log evidence check](ARCHITECTURE.md#log-evidence-check) says how evidence
-is read.
+| `timeouts` | mapping | No | Milliseconds a method's request may take on this chain, by method name, or `"*"` for every other method, from 1 to 300000. See [Timeouts](#timeouts). |
 
 ### HTTP chain identity
 
@@ -149,13 +124,22 @@ without the spacing that follows a due probe. Heads that client reads report
 never stand in for the provider's last polled head. Nothing else changes: the
 head counts and the provider keeps its place until the probe answers.
 
-A switch is stopped within one HTTP head poll plus the check. The next poll
-comes within `http_heads_interval_ms` (by default `max(2 × block_time_ms, 5 s)`),
-or, while the provider's `newHeads` evidence is fresh, within
-`http_backup_interval_ms` (three times the normal interval when unset, and a
-minute on chains created with current defaults). With
-`http_backup_interval_ms: 0` and fresh `newHeads` evidence there is no early
-check, only the scheduled one. The check
+The next successful HTTP head poll notices the switch, and the check then stops
+it. Polls run every `http_heads_interval_ms` (by default
+`max(2 × block_time_ms, 5 s)`). While the provider's `newHeads` evidence is fresh
+and its HTTP circuit is closed, they run every `http_backup_interval_ms` instead
+(three times the normal interval when unset, and a minute on chains created with
+current defaults).
+
+`http_backup_interval_ms: 0` turns off those backup polls, so a far head goes
+unnoticed while `newHeads` stays fresh and the HTTP circuit stays closed. It does
+not turn off identity probes: scheduled ones still run, and a routed request that
+times out still asks for one. Nor does it turn off polls while the circuit is not
+closed. An open circuit lets no poll through; once it is half-open, polls go out
+at the normal interval, and one that succeeds with a far head asks for the check.
+
+A poll can come later than its interval: none is sent during a rate-limit
+cooldown, and one that fails reports no head to compare. The check
 normally answers in under a second, up to the 5 s probe timeout, and still waits
 for the probe coordinator's 2 s floor between probes of a provider, its failure
 backoff and any rate-limit cooldown.
@@ -205,6 +189,86 @@ A shorter `chain_identity_interval_ms` narrows the scheduled window at the cost
 of one `eth_chainId` call per upstream per interval: 48 a day at the default, 288
 a day at 5 minutes, plus any probes that request timeouts or far heads ask for.
 
+### Timeouts
+
+Each request has one deadline for all its tries, set by its method. A chain's
+`timeouts` change it for that chain, and a reload applies them to new requests:
+
+```yaml
+chains:
+  ethereum:
+    timeouts:
+      eth_getLogs: 60000
+      debug_traceBlockByNumber: 120000
+```
+
+To set every other method at once, use `"*"`, in quotes because YAML reads a bare
+`*` as an alias:
+
+```yaml
+    timeouts:
+      "*": 20000
+      eth_getLogs: 60000
+```
+
+A method's own value wins, then `"*"`, then its default. `"*"` replaces every
+default, shorter or longer: here `debug_traceBlock` drops from 45 s to 20 s and
+`eth_blockNumber` rises from 1 s, so a provider that hangs can hold a head read for
+12 s instead of 0.6 s before Lasso tries another channel. It covers transaction sends
+and WebSocket subscribes too. `default` is not a fallback: it's read as a method
+name.
+
+A timeout is the deadline for the whole request, not for each try. Lasso limits
+single tries itself, inside that deadline, as described below.
+
+Without a value or a `"*"`, a method keeps its default: 1 s for `eth_blockNumber`,
+`eth_chainId`, `net_version` and `web3_clientVersion`; 2 s for balances, nonces,
+code, gas price, blocks, transactions by hash and `eth_newFilter`; 3 s for
+`eth_getTransactionReceipt`; 5 s for `eth_call`, `eth_estimateGas`, `eth_getLogs`
+and `eth_getFilterLogs`; 10 s for `eth_getProof` and any other method; 30 s for
+`debug_traceTransaction` and 45 s for `debug_traceBlock`.
+
+- A read can make up to three tries inside its deadline, each on a different channel.
+  A channel is one provider over one transport, so a provider with both HTTP and
+  WebSocket can be two. When another eligible channel is left, the first try waits at
+  most 60% of the deadline, then Lasso gives up on it and tries the next channel with
+  the time left. With no other channel, the first try gets the whole deadline.
+- So when a read has more than one eligible channel, even on one provider, set the
+  limit to at least 1.7 times what the read takes. Under a 60 s limit, a read that
+  takes 40 s on every channel fails, because the first try gets 36 s and the second
+  24 s; under 70 s the first try has 42 s and answers. With only one eligible channel,
+  the limit only has to exceed what the read takes.
+- A longer timeout also lets a provider that hangs hold a read for longer: 36 s of a
+  60 s limit. The given-up try doesn't count against its circuit breaker.
+- Under the built-in strategies, a provider doesn't count as another channel when what it
+  declares rules the read out: `supported_methods`, `unsupported_methods`,
+  `unsupported_categories`, or a `max_block_range` too small for an `eth_getLogs`. A range
+  that ends at `latest` is measured to the newest block Lasso knows when it sends the
+  first try.
+- Each try of an `eth_sendRawTransaction` waits at most 60% of the time left, even
+  when there is no other provider to try.
+- A read or an `eth_sendRawTransaction` that was sent and got no answer in time
+  normally fails with `-32007`. Don't rely on that code for every expired deadline:
+  an `eth_subscribe` or `eth_unsubscribe` can get `-32000` with the message
+  `Request outcome unavailable after owner exit`, other sends and unknown methods can
+  get the [indeterminate error](API_REFERENCE.md#route-errors-and-metadata),
+  and a request that was never sent gets a different code.
+- Set your client's own timeout above the deadline, or it hangs up first. A load
+  balancer or proxy in front of Lasso with a 60 s idle limit cuts a longer request
+  whatever Lasso allows, so raise its limit too. Over HTTP/2, Lasso can't raise
+  its own 60 s limit either: a request is cut once the connection carries nothing
+  for 60 s, so a client that waits longer in silence should use HTTP/1.1.
+- An HTTP/1.1 connection normally closes after 60 s with nothing received. Once a
+  request whose deadline is over 55 s has been read, Lasso raises that limit for
+  the request to its deadline plus 5 s, or a batch's longest, and the connection
+  goes back to 60 s when the request ends, with an answer, an error or a timeout.
+  A client that stalls while sending its body is still cut at 60 s.
+- A value, `"*"` included, applies to client requests on this chain.
+  Lasso's own head polls, subscription backfill and latency hedges keep the defaults.
+- A load or reload fails, naming the field, on a key that is neither a method name nor
+  `"*"`, or a value outside 1 to 300000.
+  Lasso also refuses a profile that a host application publishes with one of these.
+
 ### Monitoring
 
 Controls probe frequency and the dashboard lag status threshold. Shared upstreams use the shortest configured probe interval across profiles; HTTP polling slows while WebSocket block updates are active.
@@ -215,7 +279,7 @@ Controls probe frequency and the dashboard lag status threshold. Shared upstream
 | `lag_alert_threshold_blocks` | integer | 3 | Dashboard lag status threshold for qualified profile-scoped transport evidence; this setting does not emit lag warning logs. |
 | `background_observations` | boolean | true | Enable periodic head polling, chain-identity probes, and configured `newHeads` observation. Client requests remain separate, and a routed request that times out still schedules one probe of that upstream. A provider with a `request_budget` below one request per second, or with `role: reserved`, gets none of this unless its own entry asks; see [Small request budgets](#small-request-budgets). |
 | `http_heads_interval_ms` | integer | `probe_interval_ms` | Normal HTTP head-poll interval; `0` disables periodic head polling. A chain polls its upstreams together in one round at the shortest interval its upstreams request, and each upstream polls in the rounds where its own interval is due. An upstream fed by `newHeads` answers each round with its latest head instead of polling. |
-| `http_backup_interval_ms` | integer | 3 × normal interval | HTTP head-poll interval while WebSocket head evidence is fresh; `0` disables backup polling. |
+| `http_backup_interval_ms` | integer | 3 × normal interval | HTTP head-poll interval while `newHeads` evidence is fresh and the provider's HTTP circuit is closed; `0` disables these backup polls, but not identity probes. An open circuit lets no poll through. A half-open one is polled at the normal interval, even when this is `0`, because client requests rarely reach it while a healthy provider is beside it. |
 | `chain_identity_interval_ms` | integer | 1800000 (30 min) | Interval for `eth_chainId` probes; `0` disables periodic identity probes. A routed request that times out still schedules one probe of its upstream, so liveness does not wait for this interval. |
 | `evidence_freshness_ms` | integer | 30000–60000 from block time | Freshness window for retained head evidence. |
 | `subscribe_new_heads` | boolean | WebSocket setting | Override automatic `newHeads` observation for the chain. |
@@ -282,7 +346,7 @@ Failover limits are captured from the active profile at the beginning of each re
 
 After a `logs` replacement confirms its subscription, Lasso reads that upstream's head once with one `eth_blockNumber` request over its WebSocket, within that method's own request deadline. The subscription delivers every block above that head, so the head, raised to the last delivered block and to the highest block of any event dropped from a replacement attempt that failed, is a fixed boundary where replay ends; it stays the boundary when backfill moves to another HTTP source. When the read fails, times out or returns no block number, replay ends at the HTTP source's head once it reaches those blocks. A replay that then holds a log event, addition or removal, above the HTTP head it replayed to runs once more from the same first block through the whole block of the highest such event, which stands in for the replacement's head. A `newHeads` replacement makes no such read: its replay ends at the HTTP source's head once it reaches those blocks, and the heads it holds above that head link to it or fill a height gap as below. Lasso waits for the HTTP source to reach the boundary, then replays from the last delivered block through it. Heads and logs the replacement announces meanwhile are held and merged once after replay through the same duplicate suppression; they don't move the boundary. A held head past a height gap above the replayed head makes Lasso replay the missing heights by number from HTTP, through at least the block below it, and then merge the rest, without spending a recovery attempt. A held head that doesn't link by parent hash to the replayed head below it starts a repair that spends one. A held head at a height already merged, replayed or held, is dropped when its hash matches and starts a repair that spends one when it differs. A `logs` stream that has delivered no log replays from the first head the HTTP source reports during that replacement attempt, or from the effective block allowance below the boundary when that first head is lower. A repair of a reorg on the stream's own upstream keeps its subscription, so it ends replay at the HTTP source's head, which must reach the highest block of the events that revealed the reorg. Logs among those events are held and merged after replay, since HTTP may not serve their branch yet, including when recovery moves to another provider; heads are read again from HTTP.
 
-Log replay fetches its range in one `eth_getLogs` request. When the upstream refuses that range as too wide, including a plan restriction that names a block range, Lasso fetches it in halves, halving again whatever is still refused, under the same recovery deadline. The halves together may hold no more response bytes than one `eth_getLogs` response (`LASSO_UPSTREAM_RESPONSE_BYTE_LIMIT`, 16 MiB by default); past that, replay fails as one oversized response would. Each half's raw response counts on its own, envelope included, so a split result can reach the cap slightly before one combined response would. Every log response stays charged to the node's upstream response-byte admission until replay has handed its logs to the subscription, or discarded them. Lasso reads the hash of the range's last block before the halves and again after them, and uses the halves only when both reads return the same hash. A changed hash fetches the whole range again at once. A missing block, as when a tip reorg shortens the chain, makes recovery wait 100 ms and then for the HTTP source to reach the boundary again before replaying the same range. Both repeat until the recovery deadline, and replay stays subject to the buffer, byte, history and ingress limits below. These limits apply:
+Log replay fetches its range in one `eth_getLogs` request. When the upstream refuses that range as too wide, including most plan restrictions that name a block range, Lasso fetches it in halves, halving again whatever is still refused, under the same recovery deadline. The halves together may hold no more response bytes than one `eth_getLogs` response (`LASSO_UPSTREAM_RESPONSE_BYTE_LIMIT`, 16 MiB by default); past that, replay fails as one oversized response would. Lasso does not split after `eth_getLogs is limited to a 5 range`, the same text with `block range` under `-32600`, `getLogs request exceeded max allowed range`, or a plan's `requests with up to a 10 block range` under a code other than `-32600`. It asks another HTTP source for the whole range instead, if one is left. Each half's raw response counts on its own, envelope included, so a split result can reach the cap slightly before one combined response would. Every log response stays charged to the node's upstream response-byte admission until replay has handed its logs to the subscription, or discarded them. Lasso reads the hash of the range's last block before the halves and again after them, and uses the halves only when both reads return the same hash. A changed hash fetches the whole range again at once. A missing block, as when a tip reorg shortens the chain, makes recovery wait 100 ms and then for the HTTP source to reach the boundary again before replaying the same range. Both repeat until the recovery deadline, and replay stays subject to the buffer, byte, history and ingress limits below. These limits apply:
 
 - If the HTTP source doesn't reach a `logs` replacement's head before the recovery deadline, the subscription closes with `1011` rather than skip the logs between the two. The `[:lasso, :subs, :failover, :degraded]` telemetry event reports that close with reason `boundary_unreached`, and other closes at the recovery deadline with `recovery_deadline`. The reason records that the close came while recovery waited at the boundary before replay sent anything, so a source that reaches the boundary and then stalls on its `eth_getLogs` replay also reports `boundary_unreached`.
 - A source that reports a block before it serves that block's logs can answer `eth_getLogs` for it with no logs, and replay then misses those logs without closing the subscription.
@@ -410,8 +474,13 @@ ordinary routing and transaction-provider boundaries. Background work skips
 that tick. Refusals do not open circuits, create learned cooldowns, or count as
 provider failures. If every eligible route is budget-refused, JSON-RPC returns
 `-32005` with `data.reason: "upstream_request_budget_exhausted"` and
-`data.retry_after_ms` for the earliest refill. Mixed failures retain the ordinary
-error rules, including log-range advice. Opt-in `lasso_meta.budget_refusals`
+`data.retry_after_ms` for the earliest refill. The exception is a transaction
+send under a [`sends` route](#routes-and-reserved-providers), raw, private or
+bundle, that was sent to no upstream: it returns `-32000` with
+`data.reason: "transaction_providers_unavailable"`, `data.retryable: true`,
+`data.upstream_attempts: 0` and the same `data.retry_after_ms`; see
+[route errors](API_REFERENCE.md#route-errors-and-metadata). Mixed failures retain
+the ordinary error rules, including log-range advice. Opt-in `lasso_meta.budget_refusals`
 identifies refused provider/transport routes separately from dispatched attempts.
 Provider details show this node's rate/burst and admitted/refused totals per
 upstream. Counts reset with a fresh bucket.
@@ -500,12 +569,65 @@ capabilities:
 | Field | Type | Description |
 |-------|------|-------------|
 | `unsupported_categories` | list | Method categories this provider doesn't support (e.g., `debug`, `trace`) |
-| `unsupported_methods` | list | Specific methods this provider doesn't support |
+| `unsupported_methods` | list | Specific methods this provider doesn't support. A name ending in `*`, such as `debug_*`, covers every method that starts with the text before it |
+| `supported_methods` | list | The only methods this provider gets, with the same `*` ending. `unsupported_methods` and `unsupported_categories` still apply on top. Left out, every other method is allowed |
 | `limits.max_block_range` | integer | Max block range for `eth_getLogs` |
 | `limits.history_from` | depth or map | Earliest available history for each declared resource |
 | `error_rules` | list | Provider-specific error classification overrides (first match wins) |
 
 When `capabilities` is omitted, defaults to permissive (only `local_only` methods blocked, no limits).
+
+A provider that should get only some methods, such as logs and blocks, can name them:
+
+```yaml
+capabilities:
+  supported_methods: [eth_getLogs, "eth_getBlock*", eth_blockNumber]
+```
+
+- **The whole endpoint.** Give every provider on a chain the same list. Any other
+  method is refused with `-32601` and no upstream call, with one exception. When
+  `eth_sendRawTransaction` is refused and no [route](ROUTING.md#routes) applies to it,
+  the transaction is never sent, but Lasso may look up its hash on a provider that
+  allows `eth_getTransactionByHash`. If that provider already has the transaction, the
+  client gets the hash instead of the error.
+- **Batches.** Each entry is checked on its own, over HTTP and WebSocket. A
+  refused entry gets its own error and the rest are served. An
+  `eth_sendRawTransaction` entry has the exception above.
+- **Subscriptions.** `eth_subscribe` must be in the list for a provider to carry
+  client subscriptions. If no WebSocket provider may, a new subscription is refused
+  with `-32601`. When a [route](ROUTING.md) covers `eth_subscribe`, only a
+  subscription pinned to one of those providers gets `-32601`. An unpinned one gets
+  `-32000` with `no_websocket_provider`, as described under
+  [subscription errors](API_REFERENCE.md#subscription-errors). Taking `eth_subscribe`
+  off a list on reload doesn't end subscriptions already open on that provider, unless
+  a route covers it.
+- **Lasso's own reads.** Head polls and Lasso's own `newHeads` subscription follow the
+  list too. A provider whose list leaves out `eth_blockNumber` is not polled for its
+  head. One whose list leaves out `eth_subscribe` gets no background `newHeads`
+  subscription, and its head polls, if it may serve `eth_blockNumber`, keep their normal
+  interval. When profiles share an
+  upstream, its head polls and its subscription each continue while any of them allows
+  and wants it.
+- **Calls the list doesn't stop.** Lasso can still send a provider these methods when
+  its list leaves them out:
+  - `eth_chainId`, for chain identity probes.
+  - `eth_getBlockByNumber`, in place of an `eth_blockNumber` or latest-block request
+    pinned to the provider, when `head_policy` is `local`.
+  - `eth_getTransactionByHash`, to check whether a failed send reached the provider
+    that got it.
+  - `eth_blockNumber` and the block or log reads that fill a gap in a client's
+    subscription.
+  - `eth_subscribe`, once for each subscription that was already waiting to go out as a
+    reload took `eth_subscribe` off the list: Lasso's own `newHeads` or a client's
+    `newHeads` or `logs`.
+  - `eth_unsubscribe`, to close a subscription Lasso opened before a reload.
+- **`eth_chainId`.** Lasso answers it from its configuration, so a list doesn't refuse
+  it. The one exception is an HTTP request pinned to a provider, which asks that
+  provider and follows its list.
+- **Profiles a host publishes.** `supported_methods` must be under its atom key and
+  follow the same rules as in a file. Lasso refuses the profile otherwise.
+- **Patterns.** A `*` may only end a name. A `*` elsewhere, a bare `*` or an empty
+  name fails the load, and so does an empty `supported_methods`.
 
 Unsupported methods and categories and declared limits keep a provider out of
 every request they rule out. When they rule out every candidate, Lasso refuses
@@ -653,11 +775,15 @@ Set in `config/runtime.exs` or via environment variables. Application configurat
 | `CLUSTER_DNS_QUERY` | DNS name for cluster node discovery | (disabled) |
 | `PHX_HOST` | Hostname for the Phoenix endpoint | `localhost` |
 | `PORT` | HTTP port | `4000` |
+| `LASSO_BIND_ADDRESS` | IPv4 or IPv6 address a release's HTTP listener binds, such as `127.0.0.1` for a node only its own machine calls; an invalid one fails startup. See [Deployment](DEPLOYMENT.md#core). | Every IPv4 address (`0.0.0.0`) |
 | `SECRET_KEY_BASE` | Phoenix secret key, required in production when Erlang distribution is on | Generated per boot without distribution |
 | `LASSO_OTEL_ENABLED` | Enable optional tracing (`true`, `false`, `1`, or `0`); invalid values fail startup. See [Tracing](TRACING.md). | `false` |
+| `LASSO_HTTP_COMPRESSION` | Gzip HTTP RPC answers for clients that ask (`true`, `false`, `1`, or `0`); invalid values fail startup. See [Compressed answers](#compressed-answers) | `false` |
 | `LASSO_HTTP_RESPONSE_HEAP_TUNING_ENABLED` | Use a larger short-lived heap while validating completed HTTP upstream responses; useful for CPU-bound, high-concurrency deployments | `false` |
+| `LASSO_MAX_BATCH_REQUESTS` | Most items in one HTTP or WebSocket JSON-RPC batch. A host that embeds Core sets `config :lasso, :max_batch_requests` | `100` |
 | `LASSO_HTTP_POOL_SIZE` | Maximum HTTP/1 connections per upstream host and pool | `256` |
 | `LASSO_HTTP_POOL_COUNT` | Independent Finch pools per upstream host | `1` |
+| `LASSO_CORS_ORIGINS` | Browser sites whose pages may read Lasso's HTTP answers, comma-separated: `*`, or origins such as `https://app.example.com` and `https://*.example.com`. See [Browser origins](#browser-origins) | Any site |
 | `LASSO_UPSTREAM_ADMISSION_SHARDS` | Shards for the upstream admission ledger | `32` |
 | `LASSO_UPSTREAM_INFLIGHT_NODE_LIMIT` | Maximum concurrent upstream HTTP requests on this node | `512` |
 | `LASSO_UPSTREAM_INFLIGHT_ORIGIN_LIMIT` | Maximum concurrent requests to one physical upstream origin | `192` |
@@ -665,6 +791,47 @@ Set in `config/runtime.exs` or via environment variables. Application configurat
 | `LASSO_UPSTREAM_RESPONSE_BYTE_LIMIT` | Maximum upstream HTTP response size, in bytes | `16777216` (16 MiB) |
 
 Upstream HTTP responses are streamed under these limits. The byte budget initially charges twice the received body size to cover a conservative in-memory copy during validation and delivery. Retained JSON-RPC errors also reserve decoded heap and restored response bytes until serialization or discard; a small wire response can therefore exhaust retention capacity if its decoded representation is large. An oversized or compressed response is rejected locally; it does not penalize upstream reliability. The origin limit must be divisible by the shard count, no greater than the node limit or Finch pool capacity. The aggregate byte budget must cover twice the maximum response size. Invalid combinations fail application startup.
+
+### Compressed answers
+
+`LASSO_HTTP_COMPRESSION=true` gzips an HTTP RPC answer over 300 bytes when the
+client sends `Accept-Encoding: gzip`, as browsers and many HTTP libraries do by
+themselves. Large answers such as logs use less bandwidth, at the cost of CPU
+on the node.
+
+- It covers single and batch requests alike. RPC answers then carry
+  `vary: accept-encoding`, compressed or not.
+- WebSocket frames and requests to providers are unchanged.
+- If a proxy in front of Lasso already compresses answers, leave this off.
+
+### Browser origins
+
+`LASSO_CORS_ORIGINS` limits which sites' pages can read Lasso's HTTP answers:
+
+```bash
+LASSO_CORS_ORIGINS="https://app.example.com,https://*.example.com"
+```
+
+- **Matching.** Scheme, host and port must match: `https://app.example.com` doesn't
+  cover `http://app.example.com` or port 8443. `*.` covers every subdomain but not
+  the domain itself. An entry that isn't `*` or an origin with a valid port fails
+  startup.
+- **Listed sites** get CORS headers naming them, including
+  `access-control-allow-credentials: true`, on every HTTP path except static files
+  such as `/favicon.svg`.
+- **Other sites** get no CORS headers, so the browser won't let their pages send a
+  JSON request or read an answer.
+- **Caches.** With a list set, RPC answers carry `Vary: Origin` whether the site is
+  listed or not, so a cache keeps their answers apart. A request refused before the
+  CORS check, such as one with invalid JSON, gets neither header.
+- **CORS binds browsers only.** Clients that send no `Origin` work as before. Any
+  page can still send a form-encoded `POST` without a preflight, and a single call
+  sent that way can reach your providers, though the page can't read the answer. To
+  stop other sites from spending your provider plans, put a proxy or a key in front.
+- **WebSockets** don't follow the list. They keep the endpoint's own origin check:
+  any site in development, only `PHX_HOST` in production.
+
+Unset, blank or `*`, every site is allowed.
 
 ### Circuit Breaker Defaults
 

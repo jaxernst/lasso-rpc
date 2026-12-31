@@ -353,21 +353,17 @@ defmodule Lasso.RPC.RequestRunner do
     walk = Shell.effect({:commit_attempt, credential}, %{walk | ctx: ctx})
 
     {recovery, walk} =
-      if MissingBlock.height(walk.ctx), do: Shell.numeric_missing(walk), else: {nil, walk}
+      if MissingBlock.applies?(walk.ctx, walk.attempt.outcome),
+        do: Shell.numeric_missing(walk),
+        else: {nil, walk}
 
     result(%{state | walk: walk}, id, binding, observed, Map.put(report, :recovery, recovery))
   end
 
   # The first logs attempt settles whether the request is checked and at what level.
   defp start_evidence(%{evidence: nil, walk: walk} = state) do
-    case LogEvidence.start(nil, walk) do
-      unchecked when unchecked in [nil, :off] ->
-        %{state | evidence: unchecked}
-
-      plan ->
-        walk = put_in(walk.ctx.verify_logs, LogEvidence.level(walk.ctx))
-        %{state | evidence: plan, walk: walk}
-    end
+    walk = %{walk | ctx: LogEvidence.decide(walk.ctx)}
+    %{state | evidence: LogEvidence.start(nil, walk), walk: walk}
   end
 
   defp start_evidence(state), do: state

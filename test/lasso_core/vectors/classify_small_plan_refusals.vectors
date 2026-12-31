@@ -1,0 +1,13 @@
+%% LassoCore.Classify: eth_getLogs refusals from plans that allow only a small block range. Each
+%% term after the first is {Function, Args, Result}. Another upstream may serve the read, so none
+%% ends it as an invalid request, even under -32600. An upgrade phrase or a number without the
+%% wording does not make a plan restriction, and argument evidence still comes first.
+{module,'Elixir.LassoCore.Classify'}.
+{baseline,[-32600,<<"eth_getLogs is limited to a 5 range, upgrade your plan to increase the limit">>,<<"eth_getLogs is limited to a 5 range, upgrade your plan to increase the limit">>,nil,nil],{ok,{capability_violation,message_pattern,block_span}}}.
+{'invalid_request_plan_restriction?',[-32600,<<"eth_getLogs is limited to a 5 range, upgrade your plan to increase the limit">>,nil],{ok,true}}.
+{baseline,[-32600,<<"you can make eth_getLogs requests with up to a 10 block range">>,<<"you can make eth_getLogs requests with up to a 10 block range">>,nil,nil],{ok,{capability_violation,message_pattern,block_span}}}.
+{baseline,[35,<<"ranges over 100 blocks are not supported on free plan">>,<<"ranges over 100 blocks are not supported on free plan">>,nil,400],{ok,{capability_violation,message_pattern,block_span}}}.
+{baseline,[-32012,<<"getLogs request exceeded max allowed range">>,<<"getLogs request exceeded max allowed range">>,nil,nil],{ok,{capability_violation,message_pattern,block_span}}}.
+{'invalid_request_plan_restriction?',[-32600,<<"eth_getLogs is limited to 5 blocks">>,nil],{ok,false}}.
+{'invalid_request_plan_restriction?',[-32600,<<"invalid params: eth_getLogs is limited to a 5 range">>,nil],{ok,false}}.
+{baseline,[-32600,<<"Please upgrade to continue">>,<<"Please upgrade to continue">>,nil,nil],{ok,{invalid_request,definitive_code,unknown}}}.

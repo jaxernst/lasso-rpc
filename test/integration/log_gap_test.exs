@@ -313,7 +313,8 @@ defmodule Lasso.Integration.LogGapTest do
       chain: chain,
       tip: tip
     } do
-      assert_kept(chain, tip, {:error, "rate limit exceeded"}, :no_answer)
+      refusal = {:error, "rate limit exceeded, try again in 30 seconds"}
+      assert_kept(chain, tip, refusal, :no_answer)
       assert get_logs(chain, 1)["result"] == [row(tip, log())]
       assert asked() == %{"a" => 1, "c" => 1}
     end
@@ -570,6 +571,24 @@ defmodule Lasso.Integration.LogGapTest do
              ["canonicality", "completeness", "filter_match", "log_contents"]
 
     assert asked() == %{"a" => 1}
+    refute_received {:looked, _, _}
+  end
+
+  test "at `after`, no header is looked at and no other provider is asked for the logs", %{
+    chain: chain,
+    tip: tip
+  } do
+    :ok = put_chain(chain, "after")
+    add_upstreams(chain, [{"a", []}, {"b", [row(tip, log())]}])
+    hold(chain, "a", tip)
+
+    response = get_logs(chain, 1)
+    assert response["result"] == []
+    assert %{"verify_logs" => "after"} = check = response["lasso_meta"]["log_check"]
+    refute Map.has_key?(check, "bloom_check")
+
+    assert %{"a" => 1} = asked = asked()
+    refute Map.has_key?(asked, "b")
     refute_received {:looked, _, _}
   end
 

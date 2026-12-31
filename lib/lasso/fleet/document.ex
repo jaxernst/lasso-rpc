@@ -77,6 +77,7 @@ defmodule Lasso.Fleet.Document do
     |> atomize_keys()
     |> maybe_atomize_list(:unsupported_categories)
     |> maybe_stringify_list(:unsupported_methods)
+    |> maybe_stringify_list(:supported_methods)
     |> maybe_parse_limits()
     |> maybe_parse_error_rules()
   end
@@ -88,7 +89,7 @@ defmodule Lasso.Fleet.Document do
   end
 
   @capability_keys Map.new(
-                     ~w(unsupported_categories unsupported_methods limits error_rules max_block_range history_from code message_contains category)a,
+                     ~w(unsupported_categories unsupported_methods supported_methods limits error_rules max_block_range history_from code message_contains category)a,
                      &{Atom.to_string(&1), &1}
                    )
 
