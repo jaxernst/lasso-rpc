@@ -15,7 +15,8 @@ defmodule Lasso.RPC.RoutingPlan do
                 routing: nil,
                 route: nil,
                 verify_logs: "off",
-                retry_null_latest: false
+                retry_null_latest: false,
+                retry_sole_provider: false
               ]
 
   alias Lasso.Config.ChainConfig.Routing
@@ -47,7 +48,8 @@ defmodule Lasso.RPC.RoutingPlan do
           routing: Routing.t() | nil,
           route: Routing.route() | nil,
           verify_logs: String.t(),
-          retry_null_latest: boolean()
+          retry_null_latest: boolean(),
+          retry_sole_provider: boolean()
         }
 
   @doc """

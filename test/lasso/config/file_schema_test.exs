@@ -153,6 +153,23 @@ defmodule Lasso.Config.FileSchemaTest do
     assert path =~ "retry_null_latest"
   end
 
+  test "retry_sole_provider is off unless set to true, and only a boolean loads", ctx do
+    write_profile(ctx, body())
+    assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
+    assert spec.chains["local"].retry_sole_provider == false
+
+    write_profile(ctx, body("url: https://rpc.example.com", "retry_sole_provider: true"))
+    assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
+    assert spec.chains["local"].retry_sole_provider == true
+
+    write_profile(ctx, body("url: https://rpc.example.com", "retry_sole_provider: 1"))
+
+    assert {:error, {:invalid_profile_config, path, _reason}} =
+             FileBackend.load(ctx.backend, "public")
+
+    assert path =~ "retry_sole_provider"
+  end
+
   test "shipped profiles pass strict validation", _ctx do
     assert {:ok, profiles} = FileBackend.load_all(%{profiles_dir: "config/profiles"})
     assert Enum.any?(profiles, &(&1.slug == "public"))

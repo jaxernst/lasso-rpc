@@ -97,6 +97,7 @@ defmodule Lasso.Testing.ChainHelper do
         head_policy: data["head_policy"] || "off",
         verify_logs: Map.get(data, "verify_logs", "off"),
         retry_null_latest: Map.get(data, "retry_null_latest", false),
+        retry_sole_provider: Map.get(data, "retry_sole_provider", false),
         block_time_ms: data["block_time_ms"],
         providers: providers,
         routing: routing,

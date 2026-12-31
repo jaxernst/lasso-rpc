@@ -86,6 +86,7 @@ defmodule Lasso.Config.FileSchema do
     "head_policy" => {:enum, ["off", "local", "global"]},
     "verify_logs" => :log_check_level,
     "retry_null_latest" => :boolean,
+    "retry_sole_provider" => :boolean,
     "routes" => @routes,
     "timeouts" => {:map, :method, :timeout},
     "providers" => {:list, @provider},

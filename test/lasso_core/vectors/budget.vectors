@@ -228,3 +228,42 @@
  {ok,{ok,#{deadline_us => 300000000,execution_safety => raw_transaction_broadcast,dispatch_count => 1,execution_nonce => <<"n">>,candidate_admission_count => 0,dispatched_channels => [{<<"a">>,http}],original_timeout_ms => 300000,dispatch_limit => 3,candidate_admission_limit => 16,classified_by => registry},180000}}}.
 {reserve_dispatch,[#{deadline_us => 300000000,execution_safety => raw_transaction_broadcast,dispatch_count => 1,execution_nonce => <<"n">>,candidate_admission_count => 0,dispatched_channels => [{<<"a">>,http}],original_timeout_ms => 300000,dispatch_limit => 3,candidate_admission_limit => 16,classified_by => registry},<<"b">>,http,0,no_fallback],
  {ok,{ok,#{deadline_us => 300000000,execution_safety => raw_transaction_broadcast,dispatch_count => 2,execution_nonce => <<"n">>,candidate_admission_count => 0,dispatched_channels => [{<<"b">>,http},{<<"a">>,http}],original_timeout_ms => 300000,dispatch_limit => 3,candidate_admission_limit => 16,classified_by => registry},180000}}}.
+
+{reserve_dispatch,[#{execution_safety => replay_safe,
+                     classified_by => registry,dispatch_count => 1,
+                     candidate_admission_count => 1,deadline_us => 100000,
+                     original_timeout_ms => 100,execution_nonce => <<"repeat">>,
+                     dispatch_limit => 3,candidate_admission_limit => 16,
+                     dispatched_channels => [{<<"a">>,http}]},
+                   <<"a">>,http,0,repeat],
+                  {ok,{ok,#{execution_safety => replay_safe,
+                     classified_by => registry,dispatch_count => 2,
+                     candidate_admission_count => 1,deadline_us => 100000,
+                     original_timeout_ms => 100,execution_nonce => <<"repeat">>,
+                     dispatch_limit => 3,candidate_admission_limit => 16,
+                     dispatched_channels => [{<<"a">>,http},{<<"a">>,http}]},
+                          100}}}.
+{reserve_dispatch,[#{execution_safety => replay_safe,
+                     classified_by => registry,dispatch_count => 1,
+                     candidate_admission_count => 1,deadline_us => 100000,
+                     original_timeout_ms => 100,execution_nonce => <<"repeat">>,
+                     dispatch_limit => 3,candidate_admission_limit => 16,
+                     dispatched_channels => [{<<"a">>,http}]},
+                   <<"a">>,http,0,no_fallback],
+                  {ok,{error,duplicate_dispatch}}}.
+{reserve_dispatch,[#{execution_safety => replay_safe,
+                     classified_by => registry,dispatch_count => 3,
+                     candidate_admission_count => 1,deadline_us => 100000,
+                     original_timeout_ms => 100,execution_nonce => <<"repeat">>,
+                     dispatch_limit => 3,candidate_admission_limit => 16,
+                     dispatched_channels => [{<<"a">>,http}]},
+                   <<"a">>,http,0,repeat],
+                  {ok,{error,dispatch_budget_exhausted}}}.
+{reserve_dispatch,[#{execution_safety => raw_transaction_broadcast,
+                     classified_by => registry,dispatch_count => 1,
+                     candidate_admission_count => 1,deadline_us => 100000,
+                     original_timeout_ms => 100,execution_nonce => <<"repeat">>,
+                     dispatch_limit => 3,candidate_admission_limit => 16,
+                     dispatched_channels => [{<<"a">>,http}]},
+                   <<"a">>,http,0,repeat],
+                  {ok,{error,duplicate_dispatch}}}.

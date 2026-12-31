@@ -323,6 +323,7 @@ defmodule Lasso.Config.Backend.File do
       head_policy: Map.get(chain_data, "head_policy", "off"),
       verify_logs: Map.get(chain_data, "verify_logs", "off"),
       retry_null_latest: Map.get(chain_data, "retry_null_latest", false),
+      retry_sole_provider: Map.get(chain_data, "retry_sole_provider", false),
       providers: providers,
       routing: parse_routing!(chain_name, chain_data, providers),
       timeouts: Map.get(chain_data, "timeouts", %{}),

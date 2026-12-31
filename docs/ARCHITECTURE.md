@@ -596,6 +596,17 @@ For a valid range, `Lasso.RPC.RequestFacts.history_block?/2` uses the start heig
 starting at a fixed height can qualify even when it ends at `safe` or `finalized`. A point read
 or range starting at a moving tag keeps the ordinary send cap.
 
+**Retrying the only provider.** When a fallback finds no candidate, a chain with
+`retry_sole_provider` on may send a client read to its one provider again
+(`Lasso.RPC.SoleProviderRetry`). Without it, one dropped connection or gateway error reaches the
+client, which failover prevents on a chain with two providers. It is off by default because it
+adds calls to a provider that is already failing. The runner waits 100 ms, checks that the circuit
+is closed and the provider is not resting, and takes the same channel through every gate above.
+`reserve_dispatch/5` takes `:repeat` to allow a replay-safe read a channel it has already used, and
+the repeat spends one of the request's sends. If a route or quota gate refuses the repeat, the
+runner reports `:no_candidate`, so the request ends with the first attempt's error as it would
+without the option. A request gets one repeat at most.
+
 **Error choice and settlement.** Settlement is first-accepted: the first success finishes
 the request. The runner reports an upstream error as `{:failure, route, category, kind,
 evidence}`. A failure that is not eligible for fallback, such as a non-retriable

@@ -25,7 +25,7 @@ defmodule LassoCore.Budget do
 
   @type transport :: :http | :ws
   @type endpoint_key :: {String.t(), transport()}
-  @type fallback :: :fallback_available | :no_fallback
+  @type fallback :: :fallback_available | :no_fallback | :repeat
   @type dispatch_refusal :: :deadline_exhausted | :dispatch_budget_exhausted | :duplicate_dispatch
 
   @type t :: %{
@@ -104,6 +104,10 @@ defmodule LassoCore.Budget do
 
   def admit_candidate(_budget, _now_us), do: {:error, :candidate_budget_exhausted}
 
+  @doc """
+  Reserves one send on a channel. Each channel is sent to once, except that `:repeat` lets a
+  replay-safe read use a channel again.
+  """
   @spec reserve_dispatch(t(), String.t(), transport(), integer(), fallback()) ::
           {:ok, t(), pos_integer()}
           | {:error, dispatch_refusal()}
@@ -119,7 +123,7 @@ defmodule LassoCore.Budget do
       count >= limit ->
         {:error, :dispatch_budget_exhausted}
 
-      dispatched?(budget, channel_key) ->
+      dispatched?(budget, channel_key) and not repeat?(budget, fallback) ->
         {:error, :duplicate_dispatch}
 
       true ->
@@ -186,6 +190,9 @@ defmodule LassoCore.Budget do
   end
 
   defp dispatched?(%{dispatched_channels: channels}, key), do: :lists.member(key, channels)
+
+  defp repeat?(%{execution_safety: safety}, fallback),
+    do: safety == :replay_safe and fallback == :repeat
 
   # Only a registered send's contract makes rebroadcast safe; an unregistered
   # method carrying signed bytes may have other effects, so it executes once.

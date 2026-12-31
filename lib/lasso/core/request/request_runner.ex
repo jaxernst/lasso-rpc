@@ -14,6 +14,7 @@ defmodule Lasso.RPC.RequestRunner do
     ProviderCapacity,
     RequestContext,
     SignedSend,
+    SoleProviderRetry,
     StaleHedge
   }
 
@@ -52,6 +53,13 @@ defmodule Lasso.RPC.RequestRunner do
   # convict.
   @beyond {:unverified, :beyond_receipts}
 
+  # The fields that name a request's latest attempt.
+  @terminal_attempt [
+    :terminal_attempt_fact,
+    :terminal_attempt_channel,
+    :terminal_attempt_projection
+  ]
+
   def run(walk) do
     case Shell.prepare(walk) do
       {:continue, walk} ->
@@ -85,7 +93,8 @@ defmodule Lasso.RPC.RequestRunner do
       recovery_evidence: nil,
       evidence: nil,
       held_logs: nil,
-      bypass?: false
+      bypass?: false,
+      repeat: nil
     }
 
     result = step(state, {:start, %{}, [], %{}})
@@ -221,10 +230,42 @@ defmodule Lasso.RPC.RequestRunner do
 
       {nil, rest, ctx, held} ->
         state = %{state | walk: %{walk | ctx: ctx, source: rest, passed_over: held}}
-        retry = if held == [], do: nil, else: :passed_over
-        refuse(state, id, binding, :no_candidate, retry)
+
+        case repeat(state, binding) do
+          {:retry, channel} ->
+            walk = %{state.walk | source: {channel, []}}
+
+            state = %{
+              state
+              | walk: walk,
+                repeat: {id, Map.take(ctx, @terminal_attempt), ctx.request.retries}
+            }
+
+            candidate(state, id, binding)
+
+          :caller_abandoned ->
+            refuse(state, id, binding, {:request, :caller_abandoned})
+
+          :refuse ->
+            retry = if held == [], do: nil, else: :passed_over
+            refuse(state, id, binding, :no_candidate, retry)
+        end
     end
   end
+
+  # A read with nowhere to fail over to may ask its only provider once more.
+  defp repeat(
+         %{repeat: nil, recovery: nil, held_logs: nil, fallback: first, walk: walk} = state,
+         {:next, {:fallback, _}}
+       )
+       when first != nil and walk.passed_over == [] do
+    attempt = Map.fetch!(state.attempts, first)
+
+    with :retry <- SoleProviderRetry.decide(walk.ctx, attempt, walk.guard),
+         do: {:retry, attempt.channel}
+  end
+
+  defp repeat(_state, _binding), do: :refuse
 
   defp gate(%{walk: %{ctx: ctx, channel: channel, rest: rest}} = state, id, binding) do
     if ctx.opts.provider_override == nil and is_list(rest) and
@@ -263,6 +304,7 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp reserve(%{walk: %{ctx: ctx} = walk} = state, id, binding) do
     with {:ok, {instance, transport}, now, fallback} <- Shell.reservation(walk),
+         fallback = if(match?({^id, _, _}, state.repeat), do: :repeat, else: fallback),
          {:ok, budget, timeout} <-
            Budget.reserve_dispatch(ctx.request.budget, instance, transport, now, fallback),
          {:ok, lease} <- Shell.dispatch_capacity(state.capacity_adapter, walk) do
@@ -831,7 +873,18 @@ defmodule Lasso.RPC.RequestRunner do
   defp request(%{walk: %{ctx: ctx} = walk} = state, request),
     do: %{state | walk: %{walk | ctx: %{ctx | request: request}}}
 
-  defp refuse(state, id, binding, reason, retry \\ nil) do
+  defp refuse(state, id, binding, reason, retry \\ nil)
+
+  # A repeat that is not sent leaves the first attempt's error as the answer.
+  defp refuse(%{repeat: {id, terminal, retries}} = state, id, binding, {scope, _}, _retry)
+       when scope in [:route, :quota] do
+    ctx = Map.merge(state.walk.ctx, terminal)
+    request = %{ctx.request | retries: retries, terminal_reason: :providers_exhausted}
+    state = request(%{state | walk: %{state.walk | ctx: ctx}}, request)
+    step(state, {:result, id, {:predispatch, binding, :no_candidate, nil}})
+  end
+
+  defp refuse(state, id, binding, reason, retry) do
     state =
       case reason do
         {:request, :caller_abandoned} -> recovered(state, :caller_gone)

@@ -80,8 +80,29 @@ chains:
 | `head_policy` | string | No | `off` (default), `local` (one running instance), or `global` ([durable fleet setup](BLOCK_CONTINUITY_OPERATIONS.md)). Covers block choice, not automatic pinning of state reads. |
 | `verify_logs` | string | No | `off`, the only value this release accepts. A profile that sets `full` is refused when it loads or is published. |
 | `retry_null_latest` | boolean | No | `false` (default) or `true`, which asks one more provider when `eth_getBlockByNumber`, `eth_getBlockReceipts` or `eth_getBlockTransactionCountByNumber` for `latest` answers `null`. See [Missing-block failover](ROUTING.md#missing-block-failover). |
+| `retry_sole_provider` | boolean | No | `false` (default) or `true`, which asks the chain's only provider once more when a read fails in transit. See [Retrying the only provider](#retrying-the-only-provider). |
 | `block_time_ms` | integer | No | Average block time in milliseconds. Head comparison uses it to credit observations and size the head band and reference window, and with `head_policy` on it sets the floor lifetime (2 s plus one block time). Without it, all of these use the value for the chain ID in the copy of `config/profiles/public.yml` that Lasso was built with (a `public.yml` edited or mounted later does not change it), or 12000 for a chain Lasso does not ship. In that last case a chain with at least two upstreams gets a warning, logged when the node first publishes the chain and again after its configuration changes or the node restarts. An explicit value always wins. Head-poll intervals and observation freshness read only this field, never the shipped value. See [Head freshness](ROUTING.md#head-freshness). |
 | `timeouts` | mapping | No | Milliseconds a method's request may take on this chain, by method name, or `"*"` for every other method, from 1 to 300000. See [Timeouts](#timeouts). |
+
+### Retrying the only provider
+
+When a read fails, Lasso asks another provider. A chain with one provider has nowhere to go, so the
+client gets the error. With `retry_sole_provider: true`, Lasso waits 100 ms and asks that provider
+once more, if all of these hold:
+
+- the request can reach exactly one configured provider, after any route narrows the list, and that
+  provider has no other transport left to try. Pinning a request to one of several providers doesn't
+  count;
+- the method is a read that is safe to repeat. Transactions and unknown methods are never repeated;
+- the first send's connection broke before an answer, or it got a 502, 503 or 504. Timeouts, other
+  statuses, rate limits and errors about the request itself are returned at once;
+- the request has at least 125 ms left, and after the wait the provider's circuit is closed and it
+  is not [resting](RESTS.md).
+
+The second try counts against the request's deadline, its send limit and the provider's request
+budget. If it isn't sent, the client gets the first error. While the provider is failing, each such
+read can cost two calls, both failures count towards opening its circuit, and a second try that
+hangs keeps the client waiting until the request's deadline.
 
 ### HTTP chain identity
 
