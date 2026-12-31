@@ -268,6 +268,115 @@ defmodule Lasso.ReadStepBackTest do
     assert asked() == [3, 4]
   end
 
+  test "a slow answer gets the whole deadline when only a stepped-back route is left", ctx do
+    publish(ctx, [%{"eth_getBalance" => @hang}, %{"eth_getBalance" => @answer}])
+    for _ <- 1..2, do: assert(%{"result" => "0x10"} = read())
+
+    # A try that kept time back would stop at 1,200 ms.
+    pace(2, 1_500)
+    assert %{"result" => "0x10"} = read()
+    assert asked() == [2, 3]
+  end
+
+  test "two stepped-back routes keep no time from the route ahead, and the first gets all it leaves",
+       ctx do
+    step_two_back(ctx)
+    script(3, "eth_getBalance", [{:after, 1_500, {:answer, "0x30"}}], {:status, 503, [], "{}"})
+    assert %{"result" => "0x30"} = read()
+    assert asked() == [0, 0, 1]
+
+    script(1, "eth_getBalance", [], {:after, 1_500, {:answer, "0x20"}})
+    assert %{"result" => "0x20"} = read()
+    assert asked() == [1, 0, 1]
+  end
+
+  test "when every route has stepped back, the first still leaves time for the next", ctx do
+    step_two_back(ctx)
+    configure(ctx, Enum.take(routes(), 2))
+    script(2, "eth_getBalance", [], {:answer, "0x20"})
+
+    assert %{"result" => "0x20"} = read()
+    assert asked() == [1, 1, 0]
+  end
+
+  for {what, method, declared} <- [
+        {"method", "eth_getBalance", %{unsupported_methods: ["eth_getBalance"]}},
+        {"block range", "eth_getLogs", %{limits: %{max_block_range: 7}}}
+      ] do
+    test "a provider that doesn't serve the #{what} leaves the split between stepped-back routes",
+         ctx do
+      method = unquote(method)
+      step_two_back(ctx, method)
+      [first, second, {fleet, n, _}] = routes()
+      declared = %{capabilities: unquote(Macro.escape(declared))}
+      configure(ctx, [first, second, {fleet, n, declared}], timeouts(method))
+      script(2, method, [], {:answer, []})
+
+      assert %{"result" => []} = read(method)
+      assert asked(method) == [1, 1, 0]
+    end
+  end
+
+  test "the read that tries a route again leaves time for one that is still stepped back", ctx do
+    began = step_two_back(ctx)
+    configure(ctx, Enum.take(routes(), 2))
+    script(2, "eth_getBalance", [], {:answer, "0x20"})
+    # The first route's ten seconds are over, and the second's have two more to run.
+    Process.sleep(max(began + 10_200 - System.monotonic_time(:millisecond), 0))
+
+    assert %{"result" => "0x20"} = read()
+    assert asked() == [1, 1, 0]
+
+    # The first route hung again, so it now follows the second, which answered.
+    assert %{"result" => "0x20"} = read()
+    assert asked() == [0, 1, 0]
+  end
+
+  test "a read that began within the ten seconds leaves the next try to a later read", ctx do
+    publish(ctx, [
+      %{"eth_getBalance" => @hang} | List.duplicate(%{"eth_getBalance" => @answer}, 2)
+    ])
+
+    for _ <- 1..2, do: assert(%{"result" => "0x10"} = read())
+    assert asked() == [2, 2, 0]
+
+    # The second provider refuses after the ten seconds, so the send to the third looks ahead then.
+    script(2, "eth_getBalance", [{:after, 1_000, {:status, 503, [], "{}"}}], {:answer, "0x10"})
+    Process.sleep(9_500)
+    assert %{"result" => "0x10"} = read()
+    assert asked() == [0, 1, 1]
+
+    assert %{"result" => "0x10"} = read()
+    assert [1, _, _] = asked()
+  end
+
+  test "known limit: when a provider hangs on HTTP and WebSocket, no other is asked and neither steps back",
+       ctx do
+    publish(ctx, [%{"eth_getBalance" => @hang}, %{"eth_getBalance" => @answer}])
+    connect(ctx)
+
+    for _ <- 1..3, do: assert(%{"error" => _} = read())
+    assert asked() == [6, 0]
+  end
+
+  test "without the setting, a route that stepped back still has time kept for it", ctx do
+    [first, second] = publish(ctx, List.duplicate(%{"eth_getBalance" => @hang}, 2))
+    script(1, "eth_getBalance", [], {:answer, "0x10"})
+    configure(ctx, [{second, 1, %{}}, {first, 2, %{}}])
+    for _ <- 1..2, do: assert(%{"result" => "0x10"} = read())
+    assert asked() == [2, 2]
+
+    script(1, "eth_getBalance", [], {:hold, :hang})
+    set(ctx, false)
+    assert [{"p1", kept}, {"p2", left}] = sends(2, fn -> assert %{"error" => _} = read() end)
+    assert_in_delta kept, 1_200, 100
+    assert_in_delta left, 800, 100
+
+    set(ctx, true)
+    assert [{"p1", whole}] = sends(1, fn -> assert %{"error" => _} = read() end)
+    assert_in_delta whole, 2_000, 100
+  end
+
   test "without the setting, a route that hangs stays first and its hangs aren't counted", ctx do
     publish(ctx, [%{"eth_getBalance" => @hang}, %{"eth_getBalance" => @answer}])
     set(ctx, nil)
@@ -328,6 +437,47 @@ defmodule Lasso.ReadStepBackTest do
     assert calls == [:http, :ws, :http, :ws, :ws]
   end
 
+  # Three providers, of which the first two step back in turn. Gives the time just after the
+  # first one's ten seconds began.
+  defp step_two_back(ctx, method \\ "eth_getBalance") do
+    publish(ctx, [
+      %{method => @hang},
+      %{method => {[{:answer, []}, {:answer, []}], {:hold, :hang}}},
+      %{method => {[], {:answer, []}}}
+    ])
+
+    configure(ctx, routes(), timeouts(method))
+    for _ <- 1..2, do: assert(%{"result" => []} = read(method))
+    began = System.monotonic_time(:millisecond)
+    for _ <- 1..2, do: assert(%{"result" => []} = read(method))
+    assert asked(method) == [2, 4, 2]
+    began
+  end
+
+  defp timeouts(method), do: %{timeouts: %{method => 2_000}}
+
+  # The provider and the milliseconds of each of the `n` sends that `fun` makes.
+  defp sends(n, fun) do
+    event = [:lasso, :rpc, :attempt, :terminal]
+    test = self()
+
+    :telemetry.attach(
+      "step-back-sends",
+      event,
+      fn _, %{duration_ms: ms}, sent, _ -> send(test, {:sent, sent.provider_id, ms}) end,
+      nil
+    )
+
+    fun.()
+
+    for _ <- 1..n do
+      assert_receive {:sent, provider, ms}, 1_000
+      {provider, ms}
+    end
+  after
+    :telemetry.detach("step-back-sends")
+  end
+
   # Gives every provider a WebSocket and waits until each one serves reads.
   defp connect(ctx) do
     fleets = Process.get(:fleets)
@@ -381,7 +531,12 @@ defmodule Lasso.ReadStepBackTest do
     :ok = :gen_tcp.close(socket)
   end
 
-  defp body(method), do: Jason.encode!(%{jsonrpc: "2.0", id: 1, method: method, params: []})
+  defp body(method),
+    do: Jason.encode!(%{jsonrpc: "2.0", id: 1, method: method, params: params(method)})
+
+  # 46 blocks, as `max_block_range` counts them.
+  defp params("eth_getLogs"), do: [%{fromBlock: "0x1", toBlock: "0x2f"}]
+  defp params(_method), do: []
 
   defp pace(n, delay_ms), do: Fleet.pace(Enum.at(Process.get(:fleets), n - 1), delay_ms)
 

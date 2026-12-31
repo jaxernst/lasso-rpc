@@ -5,6 +5,8 @@ defmodule Lasso.RPC.ReadStepBack do
   for every route is answered nowhere, so it never counts. After `@hold_ms` one client read tries
   the route first: any answer brings it back and another hang holds it again.
 
+  A route that stepped back is a last resort: a send to any other route keeps no time for it.
+
   Only reads whose routing plan has `try_hung_providers_last` count, clear or follow any of this.
 
   An answer outweighs every hang whose try began before it, so each row keeps the time of the
@@ -42,21 +44,32 @@ defmodule Lasso.RPC.ReadStepBack do
     while_added(route, key, now, fn _added -> :ets.insert(@table, {key, 0, now, now}) end)
   end
 
+  @doc """
+  Moves the held routes behind the others, and lists every route that stepped back: those and the
+  one this read tries again.
+  """
+  @spec order([{map(), :http | :ws}], String.t()) ::
+          {[{map(), :http | :ws}], [{String.t(), :http | :ws}]}
   def order(routes, method) do
-    {back, front} = Enum.split_with(routes, fn {p, t} -> held?({p.instance_id, t}, method) end)
-    front ++ back
+    states = Enum.map(routes, fn {p, t} -> {{p, t}, state({p.instance_id, t}, method)} end)
+    {back, front} = Enum.split_with(states, &match?({_, :held}, &1))
+
+    {Enum.map(front ++ back, &elem(&1, 0)),
+     for({{p, t}, state} when state != :ordinary <- states, do: {p.instance_id, t})}
   end
 
   # The read that claims an ended hold goes to the route first and starts the next hold.
-  defp held?(route, method) do
+  defp state(route, method) do
     key = {:read_step_back, route, method}
 
     case :ets.lookup(@table, key) do
       [{^key, n, at, answered} = row] when n >= 2 ->
-        now() - at < @hold_ms or not replace(row, {n, now(), answered})
+        if now() - at >= @hold_ms and replace(row, {n, now(), answered}),
+          do: :retried,
+          else: :held
 
       _ ->
-        false
+        :ordinary
     end
   end
 

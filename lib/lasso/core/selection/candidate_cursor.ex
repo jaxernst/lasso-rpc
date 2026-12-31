@@ -57,6 +57,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
                 request_facts: nil,
                 shadow_proposals: [],
                 deferred_routes: MapSet.new(),
+                stepped_back: [],
                 excluded_provider_ids: MapSet.new(),
                 returned: 0,
                 excluded_fallback: nil,
@@ -195,13 +196,18 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
         do: [],
         else: order_descriptors(plan, strategy, transport, filters, learned_scope)
 
-    {_configured, {descriptors, effect_context, {ordered, deferred_routes, decisions}}, nil} =
+    {_configured,
+     {{descriptors, stepped_back}, effect_context, {ordered, deferred_routes, decisions}},
+     nil} =
       Ranking.prepare(plan, {ranked, nil}, nil, fn preferred, precedence ->
         hung = plan.try_hung_providers_last && opts[:step_back]
-        preferred = if hung, do: ReadStepBack.order(preferred, hung), else: preferred
+
+        {preferred, back} =
+          if hung, do: ReadStepBack.order(preferred, hung), else: {preferred, []}
+
         context = effect_context(opts, method, plan, filters)
 
-        {preferred, context,
+        {{preferred, back}, context,
          Effects.order_with_decision(preferred, plan, method, context, precedence)}
       end)
 
@@ -221,6 +227,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
       shadow_proposals: Effects.shadow_proposals(descriptors, plan, method, effect_context),
       descriptors: ordered,
       deferred_routes: deferred_routes,
+      stepped_back: stepped_back,
       limit: limit,
       deadline_us: Keyword.get(opts, :deadline_us),
       candidate_labels: [],
@@ -231,18 +238,29 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   end
 
   @doc """
-  Whether an untried route remains whose provider declares that it serves the method with these
-  parameters. A route that is resting, has an open circuit or is refused only by a probe still
-  counts. This opens no channel.
+  Whether an untried route remains, for a send to `channel`, whose provider declares that it
+  serves the method with these parameters. A route that is resting, has an open circuit or is
+  refused only by a probe still counts. One that `Lasso.RPC.ReadStepBack` moved back counts only
+  when `channel` is such a route too. This opens no channel.
   """
-  @spec pending?(t(), term()) :: boolean()
-  def pending?(%__MODULE__{returned: returned, limit: limit}, _params) when returned >= limit,
-    do: false
+  @spec pending?(t(), term(), Channel.t()) :: boolean()
+  def pending?(%__MODULE__{returned: returned, limit: limit}, _params, _channel)
+      when returned >= limit,
+      do: false
 
-  def pending?(%__MODULE__{} = cursor, params) do
-    Enum.any?(cursor.descriptors, &declared_accepts?(cursor, &1, params)) or
-      Enum.any?(held_channels(cursor), &declared_accepts?(cursor, &1, params))
+  def pending?(%__MODULE__{} = cursor, params, channel) do
+    last_resorts = last_resorts(cursor, channel)
+
+    counts? = fn route ->
+      Decision.route(route) not in last_resorts and declared_accepts?(cursor, route, params)
+    end
+
+    Enum.any?(cursor.descriptors, counts?) or Enum.any?(held_channels(cursor), counts?)
   end
+
+  # The routes a send to `channel` keeps no time for.
+  defp last_resorts(%{stepped_back: routes}, channel),
+    do: if(Decision.route(channel) in routes, do: [], else: routes)
 
   defp held_channels(cursor) do
     queues = Map.values(cursor.supported_deferred) ++ Map.values(cursor.unsupported_deferred)
