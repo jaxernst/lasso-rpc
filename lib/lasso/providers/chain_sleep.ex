@@ -11,8 +11,10 @@ defmodule Lasso.Providers.ChainSleep do
 
   When a chain falls asleep, the heights of its upstreams that no awake chain observes are
   forgotten, so none counts as fresh after it wakes; rests and used-up allowances are
-  kept. For 15 s after a wake the chain counts as settling, which readiness treats as
-  ready. A chain written in a profile never sleeps.
+  kept. A head still on its way to the height table then is dropped by `record_head/4`,
+  even when it arrives after the next wake. For 15 s after a wake the chain counts as
+  settling, which readiness treats as ready. A chain written in a profile never sleeps;
+  when a reload hands it to a provider line, it starts out awake.
 
   `awake?/2` is the one place that decides. Waking and falling asleep both run in this
   process, so they never interleave. A request never waits on it: a wake is a cast, and
@@ -25,16 +27,19 @@ defmodule Lasso.Providers.ChainSleep do
   alias Lasso.BlockSync.Registry, as: Heights
   alias Lasso.Config.{ChainConfig, ConfigStore}
   alias Lasso.Core.Streaming.ClientSubscriptionRegistry
-  alias Lasso.Providers.{Catalog, ObservationPolicy}
+  alias Lasso.Providers.Catalog
 
   @table __MODULE__
   @running Module.concat(__MODULE__, Running)
+  @fences Module.concat(__MODULE__, Fences)
   @sleep_after_ms :timer.minutes(30)
   @settle_ms 15_000
 
   # @table rows are {{profile, chain_id}, last_active_ms, woke_at_ms}; a row means awake.
   # @running rows are {{key, ref}, pid}, one per running client request; one whose process
   # died without saying so is dropped by the sweep.
+  # @fences rows are {{chain_id, instance_id}, from_ms}: a head observed before that wall-clock
+  # time was seen before the upstream's last sleep or wake.
 
   @spec start_link(term()) :: GenServer.on_start()
   def start_link(_opts), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
@@ -104,7 +109,7 @@ defmodule Lasso.Providers.ChainSleep do
       :ets.insert(@running, {{key, ref}, self()})
 
       unless :ets.update_element(@table, key, {2, now()}),
-        do: GenServer.cast(__MODULE__, {:wake, key, origin})
+        do: GenServer.cast(__MODULE__, {:wake, key, origin, wall_now()})
 
       {key, ref}
     else
@@ -130,6 +135,68 @@ defmodule Lasso.Providers.ChainSleep do
   @spec touch(String.t(), pos_integer()) :: :ok
   def touch(profile, chain_id), do: done(begin(profile, chain_id, :subscription))
 
+  @doc """
+  Marks awake each chain that `profiles` lets sleep and `previous` did not. The publisher
+  calls this before it publishes `profiles`, so the sockets of a chain in use never see it
+  asleep. A chain nothing uses then falls asleep after the usual quiet time.
+  """
+  @spec carry_over(profiles, profiles) :: :ok
+        when profiles: %{String.t() => %{pos_integer() => ChainConfig.t()}}
+  def carry_over(previous, profiles) do
+    for {profile, chains} <- profiles,
+        {chain_id, %ChainConfig{sleeps: true}} <- chains,
+        match?(%{^profile => %{^chain_id => %ChainConfig{sleeps: false}}}, previous) do
+      key = {profile, chain_id}
+
+      # It was awake all along, so it isn't settling.
+      unless :ets.update_element(@table, key, {2, now()}),
+        do: :ets.insert_new(@table, {key, now(), now() - settle_ms()})
+    end
+
+    :ok
+  rescue
+    ArgumentError -> :ok
+  end
+
+  @doc """
+  Runs `store`, which records a head of the upstream observed at `observed_at_ms`, unless
+  every chain that uses the upstream sleeps or the head is from before its last sleep.
+  """
+  @spec record_head(pos_integer(), String.t(), integer(), (-> :ok | :ignored)) :: :ok | :ignored
+  def record_head(chain_id, instance_id, observed_at_ms, store) do
+    cond do
+      not enabled?() ->
+        store.()
+
+      late?(chain_id, instance_id, observed_at_ms) ->
+        :ignored
+
+      true ->
+        result = store.()
+
+        # The upstream can fall asleep between the check and the write.
+        if late?(chain_id, instance_id, observed_at_ms) do
+          Heights.remove_observed(chain_id, instance_id, observed_at_ms)
+          :ignored
+        else
+          result
+        end
+    end
+  end
+
+  defp late?(chain_id, instance_id, observed_at_ms) do
+    not observed?(chain_id, instance_id) or
+      observed_at_ms < :ets.lookup_element(@fences, {chain_id, instance_id}, 2, 0)
+  rescue
+    ArgumentError -> false
+  end
+
+  # Whether an awake chain uses the upstream. One no profile has published yet counts.
+  defp observed?(chain_id, instance_id) do
+    profiles = Catalog.get_instance_refs(instance_id)
+    profiles == [] or Enum.any?(profiles, &awake?(&1, chain_id))
+  end
+
   @doc false
   # Tests shorten the time to sleep, and with it the time to settle; it is not a setting.
   @spec put_sleep_after(pos_integer()) :: :ok
@@ -146,6 +213,7 @@ defmodule Lasso.Providers.ChainSleep do
     opts = [:named_table, :public, :set, write_concurrency: true, read_concurrency: true]
     :ets.new(@table, opts)
     :ets.new(@running, opts)
+    :ets.new(@fences, opts)
     {:ok, schedule(nil), {:continue, :subscribed}}
   end
 
@@ -158,7 +226,7 @@ defmodule Lasso.Providers.ChainSleep do
           {:ok, chains} <- [ConfigStore.get_profile_chains(profile)],
           %ChainConfig{sleeps: true, chain_id: chain_id} <- Map.values(chains),
           subscriptions?({profile, chain_id}),
-          do: wake({profile, chain_id}, :subscription)
+          do: wake({profile, chain_id}, :subscription, wall_now())
 
       # The new table has every other chain asleep: their sockets close. Sent after the wakes
       # above, so a subscribed chain's socket stays open.
@@ -173,8 +241,8 @@ defmodule Lasso.Providers.ChainSleep do
   end
 
   @impl true
-  def handle_cast({:wake, key, origin}, timer) do
-    wake(key, origin)
+  def handle_cast({:wake, key, origin, at_ms}, timer) do
+    wake(key, origin, at_ms)
     {:noreply, timer}
   end
 
@@ -187,7 +255,14 @@ defmodule Lasso.Providers.ChainSleep do
     {:noreply, schedule(timer)}
   end
 
-  defp wake({profile, chain_id} = key, origin) do
+  # Heads observed from `at_ms` on count, so the waking request's own answer does.
+  defp wake({profile, chain_id} = key, origin, at_ms) do
+    unless :ets.member(@table, key) do
+      for instance_id <- instances(profile, chain_id),
+          not observed?(chain_id, instance_id),
+          do: :ets.insert(@fences, {{chain_id, instance_id}, at_ms})
+    end
+
     if :ets.insert_new(@table, {key, now(), now()}) do
       reconfigure(profile, chain_id)
 
@@ -202,13 +277,14 @@ defmodule Lasso.Providers.ChainSleep do
   end
 
   # A running request or an open subscription keeps the chain awake and restarts its quiet
-  # time.
+  # time. A chain that a reload has since written in its profile stays awake without its row.
   defp sweep(key, last, cutoff) do
     if running?(key) or subscriptions?(key) do
       :ets.update_element(@table, key, {2, now()})
     else
-      if last <= cutoff and :ets.select_delete(@table, [{{key, last, :_}, [], [true]}]) == 1,
-        do: fall_asleep(key)
+      if last <= cutoff and :ets.select_delete(@table, [{{key, last, :_}, [], [true]}]) == 1 and
+           not awake?(elem(key, 0), elem(key, 1)),
+         do: fall_asleep(key)
     end
   end
 
@@ -266,13 +342,13 @@ defmodule Lasso.Providers.ChainSleep do
     end
   end
 
-  # Forgets the heights of the chain's upstreams that no awake chain observes.
+  # Forgets the heights of the chain's upstreams that no awake chain observes. The fence comes
+  # first, so a head written after the removal finds it and is taken back.
   defp forget({profile, chain_id}) do
-    for instance_id <- instances(profile, chain_id),
-        instance_id
-        |> ObservationPolicy.references(chain_id)
-        |> Enum.all?(fn {ref, chain, _policy} -> not awake?(ref, chain) end),
-        do: Heights.remove_instance(chain_id, instance_id)
+    for instance_id <- instances(profile, chain_id), not observed?(chain_id, instance_id) do
+      :ets.insert(@fences, {{chain_id, instance_id}, wall_now() + 1})
+      Heights.remove_instance(chain_id, instance_id)
+    end
   end
 
   defp schedule(timer) do
@@ -281,4 +357,5 @@ defmodule Lasso.Providers.ChainSleep do
   end
 
   defp now, do: System.monotonic_time(:millisecond)
+  defp wall_now, do: System.system_time(:millisecond)
 end

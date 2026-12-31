@@ -519,16 +519,102 @@ defmodule Lasso.ChainSleepIntegrationTest do
     upstreams = for {:upstream, "eth_subscribe", socket} <- drain(), uniq: true, do: socket
     assert upstreams != []
 
-    assert Enum.find_value(1..20, fn n ->
-             for socket <- upstreams, do: send(socket, {:head, 5_000 + n})
+    assert delivers_heads?(upstreams)
+  end
 
-             receive do
-               {:rpc_frame, _, {:text, raw}} ->
-                 match?(%{"method" => "eth_subscription"}, Jason.decode!(raw))
-             after
-               300 -> nil
-             end
+  test "a reload that hands a written chain to the line keeps its subscription's socket and heads; it sleeps once the subscription ends",
+       %{dir: dir, rows: rows, ports: ports} do
+    ws_upstream!(rows, WSUpstream)
+    instance = written!(dir, ports)
+
+    wire = Lasso.Test.Harness.Rpc.wire!(url("/ws/rpc/base", "ws"))
+    on_exit(fn -> if Process.alive?(wire.pid), do: Lasso.Test.Harness.Rpc.close!(wire) end)
+    Lasso.Test.Harness.Rpc.send!(wire, "eth_subscribe", ["newHeads"], 1)
+    assert_receive {:rpc_frame, _, {:text, raw}}, 10_000
+    assert %{"result" => _} = Jason.decode!(raw)
+    assert_receive {:upstream, "eth_subscribe", socket}, 10_000
+
+    start!(dir, "alpha://#{key(:alpha)}")
+    assert Lasso.Providers.Catalog.lookup_instance_id("public", 8453, "alpha") == instance
+
+    refute_receive :ws_closed, 3 * @sleep_after_ms
+    refute_received {:chain, :slept}
+    assert delivers_heads?([socket])
+
+    Lasso.Test.Harness.Rpc.close!(wire)
+    assert_receive {:chain, :slept}, 2_500
+    assert_receive :ws_closed, 2_000
+  end
+
+  test "a written chain nothing uses falls asleep after a reload hands it to the line",
+       %{dir: dir, rows: rows, ports: ports} do
+    ws_upstream!(rows, WSUpstream)
+    written!(dir, ports)
+    assert_receive {:ws_open, _, _}, 10_000
+
+    start!(dir, "alpha://#{key(:alpha)}")
+    assert_receive {:chain, :slept}, 4 * @sleep_after_ms
+    assert_receive :ws_closed, 2_000
+    refute_receive {:ws_open, _, _}, 1_000
+  end
+
+  test "a head still queued when its chain falls asleep doesn't bring a height back",
+       %{dir: dir, rows: rows} do
+    ws_upstream!(rows, WSUpstream)
+    start!(dir, "alpha://#{key(:alpha)}")
+    worker = queue_head!(7_000)
+
+    assert_receive {:chain, :slept}, 4 * @sleep_after_ms
+    resume!(worker)
+    assert heights() == [nil, nil]
+    assert newest() == {:error, :no_data}
+  end
+
+  test "a head queued before a sleep doesn't bring a height back after the next wake; a new head counts",
+       %{dir: dir, rows: rows} do
+    ws_upstream!(rows, WSUpstream)
+    start!(dir, "alpha://#{key(:alpha)}")
+    worker = queue_head!(7_000)
+
+    assert_receive {:chain, :slept}, 4 * @sleep_after_ms
+    assert_receive :ws_closed, 2_000
+    drain()
+    keep = keep_awake("/rpc/base", 30_000)
+    assert_receive {:chain, :woke}, 1_000
+    resume!(worker)
+    assert heights() == [nil, nil]
+
+    assert_receive {:upstream, "eth_subscribe", socket}, 10_000
+
+    assert Enum.any?(1..80, fn _ ->
+             send(socket, {:head, 7_001})
+             Process.sleep(100)
+             hd(heights()) == 7_001
            end)
+
+    Task.shutdown(keep, :brutal_kill)
+  end
+
+  test "a head queued when a line chain falls asleep still counts for a written profile that shares the upstream",
+       %{dir: dir, rows: rows, ports: ports} do
+    ws_upstream!(rows, WSUpstream)
+
+    File.write!(Path.join(dir, "typed.yml"), """
+    ---
+    name: Typed
+    slug: typed
+    ---
+    #{written_chain(ports)}
+    """)
+
+    start!(dir, "alpha://#{key(:alpha)}")
+    instance = Lasso.Providers.Catalog.lookup_instance_id("public", 8453, "alpha")
+    assert instance == Lasso.Providers.Catalog.lookup_instance_id("typed", 8453, "alpha")
+    worker = queue_head!(7_000)
+
+    assert_receive {:chain, :slept}, 4 * @sleep_after_ms
+    resume!(worker)
+    assert hd(heights()) == 7_000
   end
 
   test "asleep, a chain holds no WebSocket; a read wakes it over HTTP, the socket follows, and closes at sleep",
@@ -864,6 +950,81 @@ defmodule Lasso.ChainSleepIntegrationTest do
       for _ <- 1..div(ms, 50) do
         rpc(path, "eth_getBalance", @balance)
         Process.sleep(50)
+      end
+    end)
+  end
+
+  # The public profile with "base" written in it, on the endpoints the line gives alpha.
+  # Returns the upstream's instance ID.
+  defp written!(dir, ports) do
+    File.write!(
+      Path.join(dir, "public.yml"),
+      "---\nname: Public\nslug: public\n---\n" <> written_chain(ports)
+    )
+
+    System.delete_env("LASSO_PROVIDERS")
+    assert :ok = ConfigStore.reload()
+    Lasso.Providers.Catalog.lookup_instance_id("public", 8453, "alpha")
+  end
+
+  defp written_chain(ports) do
+    """
+    chains:
+      base:
+        chain_id: 8453
+        providers:
+          - id: alpha
+            url: http://127.0.0.1:#{ports.alpha}/base/#{key(:alpha)}
+            ws_url: ws://127.0.0.1:#{:ranch.get_port({__MODULE__, WSUpstream})}/base/#{key(:alpha)}
+    """
+  end
+
+  # Wakes the public chain, waits for a stored head, then holds the process that stores heads
+  # and has the provider send `number`. HTTP checks fail, so only WebSocket heads count.
+  defp queue_head!(number) do
+    :persistent_term.put({Upstream, :alpha}, %{heads: :error})
+
+    socket =
+      Enum.find_value(1..150, fn _ ->
+        rpc("/rpc/base", "eth_getBalance", @balance)
+
+        receive do
+          {:upstream, "eth_subscribe", socket} -> socket
+        after
+          100 -> nil
+        end
+      end)
+
+    assert is_pid(socket)
+
+    assert poll_until(fn ->
+             send(socket, {:head, number - 1})
+             hd(heights()) == number - 1
+           end)
+
+    instance = Lasso.Providers.Catalog.lookup_instance_id("public", 8453, "alpha")
+    worker = GenServer.whereis(Lasso.BlockSync.Worker.via(8453, instance))
+    :ok = :sys.suspend(worker)
+    on_exit(fn -> if Process.alive?(worker), do: :sys.resume(worker) end)
+    send(socket, {:head, number})
+    worker
+  end
+
+  # A head passes through the worker's mailbox twice, so two calls see it stored or dropped.
+  defp resume!(worker) do
+    :ok = :sys.resume(worker)
+    for _ <- 1..2, do: :sys.get_state(worker, 10_000)
+  end
+
+  defp delivers_heads?(sockets) do
+    Enum.find_value(1..20, fn n ->
+      for socket <- sockets, do: send(socket, {:head, 5_000 + n})
+
+      receive do
+        {:rpc_frame, _, {:text, raw}} ->
+          match?(%{"method" => "eth_subscription"}, Jason.decode!(raw))
+      after
+        300 -> nil
       end
     end)
   end

@@ -38,7 +38,7 @@ defmodule Lasso.BlockSync.Worker do
   alias Lasso.Core.Support.CircuitBreaker.Snapshot, as: BreakerSnapshot
   alias Lasso.Events.HeadObserved
   alias Lasso.Observations.HeadObservation
-  alias Lasso.Providers.{Catalog, ChainIdentity, HeadEvidence, ObservationPolicy}
+  alias Lasso.Providers.{Catalog, ChainIdentity, ChainSleep, HeadEvidence, ObservationPolicy}
   alias Lasso.Providers.{ProbeCoordinator, RestartCounter}
   alias Lasso.RPC.Transport.WebSocket.Connection
 
@@ -99,7 +99,7 @@ defmodule Lasso.BlockSync.Worker do
         %HeadObservation{attributes: %{collection: collection}} = observation
       )
       when collection in [:client, :diagnostic] do
-    case BlockSyncRegistry.put_observation(observation) do
+    case record_observation(observation) do
       :ok ->
         broadcast_height_update(observation)
 
@@ -259,14 +259,18 @@ defmodule Lasso.BlockSync.Worker do
 
     observed_at_ms = Map.get(metadata, :observed_at_ms, System.system_time(:millisecond))
 
-    case BlockSyncRegistry.put_height_at(
-           state.chain_id,
-           instance_id,
-           height,
-           observed_at_ms,
-           source,
-           Map.delete(metadata, :observed_at_ms)
-         ) do
+    store = fn ->
+      BlockSyncRegistry.put_height_at(
+        state.chain_id,
+        instance_id,
+        height,
+        observed_at_ms,
+        source,
+        Map.delete(metadata, :observed_at_ms)
+      )
+    end
+
+    case ChainSleep.record_head(state.chain_id, instance_id, observed_at_ms, store) do
       :ok ->
         case BlockSyncRegistry.get_observation(state.chain_id, instance_id, source) do
           {:ok, %HeadObservation{height: ^height, observed_at_ms: ^observed_at_ms} = observation} ->
@@ -301,7 +305,7 @@ defmodule Lasso.BlockSync.Worker do
       |> Map.put(:attributes, attributes)
       |> HeadObservation.with_origin(Topology.self_node_id())
 
-    case BlockSyncRegistry.put_observation(observation) do
+    case record_observation(observation) do
       :ok ->
         broadcast_height_update(observation)
         {:noreply, maybe_clear_restart_count(state)}
@@ -461,6 +465,15 @@ defmodule Lasso.BlockSync.Worker do
   end
 
   ## Private Functions
+
+  defp record_observation(observation) do
+    ChainSleep.record_head(
+      observation.chain_id,
+      observation.instance_id,
+      observation.observed_at_ms,
+      fn -> BlockSyncRegistry.put_observation(observation) end
+    )
+  end
 
   # While newHeads feeds the worker, its latest head answers at once, and a due
   # HTTP poll only refreshes HTTP evidence.

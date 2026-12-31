@@ -459,6 +459,31 @@ defmodule Lasso.BlockSync.Registry do
     :ets.delete(@table, {:height, chain_id, provider_id})
     :ets.delete(@table, {:head_observation, chain_id, provider_id, :http})
     :ets.delete(@table, {:head_observation, chain_id, provider_id, :ws})
+    retire_evidence(chain_id)
+  end
+
+  @doc "Remove an upstream's head facts observed at or before `through_ms`, keeping later ones."
+  @spec remove_observed(pos_integer(), String.t(), integer()) :: :ok
+  def remove_observed(chain_id, provider_id, through_ms)
+      when is_integer(chain_id) and chain_id > 0 and is_binary(provider_id) and
+             is_integer(through_ms) do
+    :ets.select_delete(@table, [
+      {{{:height, chain_id, provider_id}, {:_, :"$1", :_, :_}}, [{:"=<", :"$1", through_ms}],
+       [true]}
+    ])
+
+    for transport <- [:http, :ws] do
+      :ets.select_delete(@table, [
+        {{{:head_observation, chain_id, provider_id, transport}, {:"$1", :_}},
+         [{:"=<", {:map_get, :observed_at_ms, :"$1"}, through_ms}], [true]}
+      ])
+    end
+
+    retire_evidence(chain_id)
+  end
+
+  # Readers derive the chain's comparison again from the facts that are left.
+  defp retire_evidence(chain_id) do
     next_head_revision(chain_id)
 
     :ets.match_delete(
