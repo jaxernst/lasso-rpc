@@ -17,7 +17,9 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   Remote closes retain bounded, redacted `last_close` evidence in connection and
   instance WS status across recovery. Connection recovery is separate from RPC
   retry eligibility: protocol/authentication refusals park; code 1013 and
-  capacity-marked codes 1003/1008 use existing rate-limit backoff. Code 4429 and
+  capacity-marked codes 1003/1008 use existing rate-limit backoff, except that a
+  1013 idle timeout on a stable socket with nothing pending uses the ordinary
+  reconnect backoff. Code 4429 and
   capacity-marked codes 3000 or above use it only when the socket closes before
   the stability mark, and reconnect at once after it; an authentication reason on
   them parks either way. A provider that closes each connection just after the
@@ -2104,6 +2106,8 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   defp schedule_close_recovery(state, :reconnect),
     do: schedule_reconnect(state)
 
+  # 1013 is the provider asking for a later try, so it waits even when its reason names a key.
+  # The caller reconnects without this wait when `idle_timeout_close?/4` matches.
   defp close_recovery(1013, _reason, _stable), do: :rate_limited
 
   defp close_recovery(code, reason, _stable) when code in [1003, 1008] do
@@ -2129,14 +2133,17 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   defp close_recovery(_code, _reason, _stable), do: :reconnect
 
   defp capacity_close?(reason) when is_binary(reason) and byte_size(reason) <= 123 do
-    Regex.match?(~r/rate.?limit|too many|connection.?limit|capacity|overload|throttl/i, reason)
+    Regex.match?(
+      ~r/rate.?limit|limit.?exceeded|too many|connection.?limit|capacity|overload|throttl/i,
+      reason
+    )
   end
 
   defp capacity_close?(_reason), do: false
 
   defp authentication_close?(reason) when is_binary(reason) and byte_size(reason) <= 123 do
     Regex.match?(
-      ~r/unauthori[sz]ed|forbidden|(?:authentication|authorization|auth) (?:failed|denied|rejected|required)|invalid (?:api.?key|token)|expired (?:api.?key|token)|access denied/i,
+      ~r/unauthori[sz]ed|forbidden|(?:authentication|authorization|auth) (?:failed|denied|rejected|required)|(?:invalid|expired|missing) (?:api.?key|(?:api.?)?token)|(?:api.?key|token) (?:is )?(?:missing|required)|access denied/i,
       reason
     )
   end

@@ -210,21 +210,28 @@ fact: code, redacted reason, recovery disposition, observation time, and whether
 reconnection was scheduled at that close. It survives reconnection and resets
 when the connection owner is replaced.
 
-Protocol and authentication refusals park the connection. Code 1013, and codes
-1003 and 1008 whose reason mentions a rate limit, "too many", a connection
-limit, capacity, overload or throttling, in any case, wait the existing
-60-second delay before reconnecting. Codes 3000 and above with such a reason,
+Protocol and authentication refusals park the connection. Code 1013, with the
+idle-timeout exception below, and codes
+1003 and 1008 whose reason mentions a rate limit, "limit exceeded", "too
+many", a connection limit, capacity, overload or throttling, in any case, wait
+the existing 60-second delay before reconnecting. Codes 3000 and above with such a reason,
 and code 4429 with any reason, an empty one included, wait that delay only when
 the socket closes before its 5-second stability mark: the provider is refusing
 the connection. A close after the mark reconnects at once, so a subscription on
 a lone provider usually survives it. An authentication refusal parks the
-connection on any of these codes, before the mark or after, even when the
-reason also names a capacity limit, such as 4008 "Unauthorized: too many
-connections". It is a reason that says unauthorized, forbidden, authentication,
-authorization or auth failed, denied, rejected or required, an invalid or
-expired API key or token, or access denied. Other recoverable closes use the
-ordinary reconnect backoff, whose first reconnect is immediate, the same whether
-or not the circuit is open. A provider that accepts each connection and closes
+connection on any of these codes except 1013, before the mark or after, even
+when the reason also names a capacity limit, such as 4008 "Unauthorized: too
+many connections". Code 1013 asks for a later try, so it waits the
+60-second delay, even with a reason such as "Missing API token". The one
+exception is an idle timeout: when the reason contains "connection timeout
+exceeded", in any case, and the socket is past its stability mark with no request
+waiting on it, Lasso reconnects with the ordinary backoff and records the
+recovery as `idle_timeout`. An
+authentication refusal is a reason that says unauthorized, forbidden, authentication,
+authorization or auth failed, denied, rejected or required, an invalid,
+expired, missing or required API key, API token or token, or access denied. Other
+recoverable closes use the ordinary reconnect backoff, whose first reconnect is
+immediate, the same whether or not the circuit is open. A provider that accepts each connection and closes
 it just after the 5-second mark is redialled 11 to 12 times a minute. An
 oversized message remains nonretryable as an RPC but allows future WebSocket
 traffic to reconnect. Logs and telemetry use the same bounded, redacted reason.
