@@ -291,6 +291,20 @@ defmodule Lasso.Core.Support.ConfiguredValuesTest do
              ~s("<redacted> next <redacted>")
   end
 
+  test "inspect_masked preserves text and invalid binary rendering at the preview cutoff" do
+    leading = String.duplicate("a-", 2_499)
+    values = [leading]
+
+    assert ConfiguredValues.inspect_masked(leading <> "aé next", values) ==
+             ~s("<redacted>a")
+
+    assert ConfiguredValues.inspect_masked(leading <> <<255, 97, 98>>, values) ==
+             inspect(<<"<redacted>", 255, 97>>)
+
+    assert ConfiguredValues.inspect_masked(leading <> <<97, 195, 32>>, values) ==
+             inspect(<<"<redacted>a", 195>>)
+  end
+
   test "mask/2 and inspect_masked/2 return <unprintable> instead of raising" do
     assert ConfiguredValues.mask("bad key k1k2k3k4k5", [:not_a_string]) == "<unprintable>"
     assert ConfiguredValues.inspect_masked({:k, "k1k2k3k4k5"}, [:not_a_string]) == "<unprintable>"

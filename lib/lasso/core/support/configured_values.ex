@@ -301,7 +301,21 @@ defmodule Lasso.Core.Support.ConfiguredValues do
         # bytes beyond the cutoff can become visible after earlier redactions.
         search_size = min(byte_size(string), preview_limit + max(longest - 1, 0))
         preview = binary_part(string, 0, search_size)
-        replace_matches(preview, all, replacement, preview_limit)
+        shortened = replace_matches(preview, all, replacement, preview_limit)
+
+        case :unicode.characters_to_binary(shortened) do
+          {:incomplete, whole, rest} ->
+            following_size = min(3, byte_size(string) - preview_limit)
+            following = binary_part(string, preview_limit, following_size)
+
+            case rest <> following do
+              <<_::utf8, _::binary>> -> whole
+              _ -> shortened
+            end
+
+          _ ->
+            shortened
+        end
       else
         pattern = if string =~ @hex, do: long, else: all
         replace_matches(string, pattern, replacement)
