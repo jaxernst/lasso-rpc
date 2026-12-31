@@ -113,25 +113,32 @@ defmodule Lasso.Core.Support.LogRangeLimit do
 
   def translate(_method, _reason, _opts), do: :not_range_limit
 
-  # Narrowing can't satisfy a plan's refusal of one block, and its own words say more than
-  # Lasso could.
+  # Narrowing can't satisfy a refusal of one block, so another provider is tried. A plan's
+  # refusal keeps its own code, message and data, which say more than Lasso could.
   defp one_block_refusal(error, wording, opts) do
-    if plan_refusal?(error, wording) do
-      :not_range_limit
-    else
-      {:capability_refusal,
-       JError.new(
-         -32_006,
-         "This provider cannot serve eth_getLogs for this block; history may not be retained",
-         category: :capability_violation,
+    refusal =
+      if plan_refusal?(error, wording) do
+        error
+      else
+        %{
+          JError.new(
+            -32_006,
+            "This provider cannot serve eth_getLogs for this block; history may not be retained",
+            source: :lasso
+          )
+          | capacity_lease: error.capacity_lease
+        }
+      end
+
+    {:capability_refusal,
+     %{
+       refusal
+       | category: :capability_violation,
          retriable?: true,
          breaker_penalty?: false,
          provider_id: error.provider_id || Keyword.get(opts, :provider_id),
-         source: :lasso,
-         transport: error.transport || Keyword.get(opts, :transport),
-         capacity_lease: error.capacity_lease
-       )}
-    end
+         transport: error.transport || Keyword.get(opts, :transport)
+     }}
   end
 
   @doc "The range error for a block range that every candidate's declared cap refuses."

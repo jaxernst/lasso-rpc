@@ -10,10 +10,11 @@ defmodule Lasso.PlanRefusalReplyTest do
   @one_block [%{"fromBlock" => "0x100", "toBlock" => "0x100"}]
   @wide [%{"fromBlock" => "0x100", "toBlock" => "0x1ff"}]
 
-  # These codes name no plan, so the wording alone keeps them from reading as missing history.
+  # These codes name no plan, so the wording alone marks these as a plan's refusal.
   for {code, message} <- [
         {-32_000, "Free tier max block range is 10. Upgrade your plan."},
-        {35, "ranges over 100 blocks are not supported on free plan"}
+        {35, "ranges over 100 blocks are not supported on free plan"},
+        {-32_602, "Maximum block range on the free plan is 100 blocks"}
       ] do
     test "a one-block plan refusal under #{code} moves on to a peer that serves it", %{
       chain: chain
@@ -40,6 +41,18 @@ defmodule Lasso.PlanRefusalReplyTest do
 
       assert ask(:http, chain, @one_block)["error"] == second
       assert calls() == ["first", "second"]
+    end
+  end
+
+  for message <- ["invalid params: unknown field", "invalid argument 0: maximum block range"] do
+    test "#{inspect(message)} under -32602 ends the read without asking a peer", %{chain: chain} do
+      error = %{"code" => -32_602, "message" => unquote(message), "data" => nil}
+      setup_providers([refusing("first", 1, error), serving("peer", 2)])
+
+      assert %{"code" => -32_602, "message" => unquote(message)} =
+               ask(:http, chain, @one_block)["error"]
+
+      assert calls() == ["first"]
     end
   end
 

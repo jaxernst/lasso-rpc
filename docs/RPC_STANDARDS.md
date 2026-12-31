@@ -102,8 +102,8 @@ Some upstreams send a plan's range limit as `-32600` with their own text and
 data. When none serves a wider read, the client gets the `-32005` error and data
 above instead, without the plan's text or data. A plan refusal keeps the
 upstream's code, message and data when the read selects one block, under
-`-32600` or another code such as `35` or `-32000`, or when it names no range,
-such as a method the plan excludes. Lasso tries the remaining providers first.
+`-32600` or another code such as `35`, `-32000` or `-32602`, or when it names no
+range, such as a method the plan excludes. Lasso tries the remaining providers first.
 
 A read selects one block when its resolved `fromBlock` and `toBlock` are equal,
 with an omitted bound read as `latest`, or when the filter specifies `blockHash`.

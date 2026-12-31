@@ -64,6 +64,7 @@ defmodule Lasso.Core.Support.LogRangeLimitTest do
     @ten "Under the Free tier plan, you can make eth_getLogs requests with up to a 10 block range. Based on your parameters, this block range should work: [0x1000000, 0x1000009]. Upgrade to PAYG for expanded block range."
     @five "eth_getLogs is limited to a 5 range, upgrade your plan to increase the limit"
     @hundred "ranges over 100 blocks are not supported on free plan"
+    @hundred_maximum "Maximum block range on the free plan is 100 blocks"
 
     # `span` is the request's toBlock - fromBlock. A request no wider than the cap gets none.
     for {code, message, span, cap, hint} <- [
@@ -107,12 +108,35 @@ defmodule Lasso.Core.Support.LogRangeLimitTest do
             {-32_600, @ten},
             {-32_000, @five},
             {-32_000, "Free tier max block range is 10. Upgrade your plan."},
+            {-32_602, @hundred_maximum},
             {35, @hundred},
             {-32_012, "getLogs request exceeded max allowed range"}
           ] do
-        error = JError.new(code, message, category: :capability_violation)
-        assert LogRangeLimit.translate("eth_getLogs", error, params: block) == :not_range_limit
+        error = JError.new(code, message, data: %{"plan" => "free"}, category: :invalid_params)
+
+        assert {:capability_refusal, refusal} =
+                 LogRangeLimit.translate("eth_getLogs", error, params: block)
+
+        assert Map.take(refusal, [:code, :message, :data]) ==
+                 Map.take(error, [:code, :message, :data])
+
+        assert %{category: :capability_violation, retriable?: true, breaker_penalty?: false} =
+                 refusal
       end
+    end
+
+    test "a plan maximum that does not say how it counts gives no cap" do
+      error = JError.new(-32_602, @hundred_maximum)
+
+      assert {:ok, :upstream, %{code: -32_005, data: %{max_block_range: nil}}} =
+               LogRangeLimit.translate("eth_getLogs", error, params: @params)
+    end
+
+    test "an invalid argument stays terminal even when it names a range" do
+      block = [%{"fromBlock" => "0x1000000", "toBlock" => "0x1000000"}]
+      error = JError.new(-32_602, "invalid argument 0: maximum block range on the free plan")
+
+      assert LogRangeLimit.translate("eth_getLogs", error, params: block) == :not_range_limit
     end
 
     for {code, message} <- [
