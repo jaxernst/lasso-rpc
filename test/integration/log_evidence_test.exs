@@ -2051,7 +2051,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
   # `x`'s block stays cached with its wrong list, so an honest answer differs from it, and `x`
   # matching its own list settles nothing.
-  test "wrong hashes in a cached block never replace an honest answer by hash", %{chain: chain} do
+  test "an upstream's own wrong list can't make it replace a right answer", %{chain: chain} do
     add_upstreams(chain, [
       {"a", expected(), block()},
       {"x", renamed(expected()), renamed_block()}

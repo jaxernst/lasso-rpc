@@ -962,8 +962,9 @@ an answer rather than a walk over every candidate. Any other alternate is releas
 goes on. For an answer held for another reason, the first alternate that
 matches the evidence is served, as is one that holds every log the evidence has
 (`beyond_receipts`, `bloom_only`) or that no check judged (`disabled`); any other is released
-and the walk goes on. An alternate that is `transactions_unlisted` never replaces a held answer,
-whatever it was held for, since nothing was compared with its transaction hashes. A checked alternate replaces a `transaction_hash_mismatch`
+and the walk goes on. An alternate whose final verdict is `transactions_unlisted` never replaces
+a held answer, since nothing was compared with its transaction hashes. One that backs a disputed
+block ends as `sources_disagree` instead, so it can be served, unverified, without a usable list. A checked alternate replaces a `transaction_hash_mismatch`
 hold only when its evidence is `independent`, so a provider, or another endpoint of its operator,
 whose answer matches a block it invented itself never does. Such a replacement, and any
 alternate served after a header in the request named another block, is served unverified (`sources_disagree`): the held answer's upstream was never

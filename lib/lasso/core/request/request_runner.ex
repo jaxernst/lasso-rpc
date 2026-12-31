@@ -451,7 +451,7 @@ defmodule Lasso.RPC.RequestRunner do
   # height where the held answer has none ends the request in the dispute error too, backed or
   # not: those logs may be an abandoned block's. Otherwise the held answer gives way to an
   # alternate that matches the evidence or holds every log it has, or that was not checked, but
-  # never to one whose transaction hashes could not be compared with a list. Once
+  # never to one whose final verdict is that its transaction hashes had no list to compare. Once
   # any header in the request has named another block, only evidence from another operator than
   # the alternate's can show it complete. An answer whose blocks upstreams disagree about, and
   # whose contents their receipts prove, is served unverified once another operator backs its
