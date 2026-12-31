@@ -32,6 +32,8 @@ defmodule Lasso.StalledDeadlineConnectionTest do
           reply(conn, body, "0x" <> Integer.to_string(opts[:chain], 16))
 
         Agent.get(opts[:hold], & &1) ->
+          {_adapter, request} = conn.adapter
+          send(opts[:owner], {:held, request.pid})
           Process.sleep(10_000)
           reply(conn, body, "late")
 
@@ -65,7 +67,9 @@ defmodule Lasso.StalledDeadlineConnectionTest do
         monitoring: %{background_observations: false}
       })
 
-    {:ok, _} = Plug.Cowboy.http(Upstream, [chain: chain, hold: hold], ref: ref, port: 0)
+    {:ok, _} =
+      Plug.Cowboy.http(Upstream, [chain: chain, hold: hold, owner: self()], ref: ref, port: 0)
+
     port = :ranch.get_port(ref)
     id = "stalled-deadline-#{chain}"
 
@@ -141,8 +145,24 @@ defmodule Lasso.StalledDeadlineConnectionTest do
         callers
       end
 
+    # The process that serves one connection ends when that connection closes.
+    connections =
+      for _ <- 1..@reads do
+        assert_receive {:held, connection}, @budget_ms
+        Process.monitor(connection)
+      end
+
     during.(callers |> List.flatten() |> Enum.uniq())
     for read <- reads, do: assert(%{"error" => _} = Task.await(read, 10_000))
+
+    # Checked before any later read, so neither a fresh connection nor one closed for being idle
+    # when next used can hide a connection kept with its reply still owed.
+    for connection <- connections do
+      assert_receive {:DOWN, ^connection, :process, _pid, _reason},
+                     1_000,
+                     "a connection stayed open after its read timed out"
+    end
+
     Agent.update(ctx.hold, fn _ -> false end)
   end
 
