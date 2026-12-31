@@ -42,6 +42,72 @@ defmodule Lasso.Config.FileSchemaTest do
     end
   end
 
+  test "timeouts load by method name and refuse values outside 1 to 300000", ctx do
+    write_profile(ctx, body())
+    assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
+    assert spec.chains["local"].timeouts == %{}
+
+    write_profile(ctx, body("url: https://rpc.example.com", "timeouts: {eth_getLogs: 60000}"))
+    assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
+    assert spec.chains["local"].timeouts == %{"eth_getLogs" => 60_000}
+
+    write_profile(
+      ctx,
+      body("url: https://rpc.example.com", "timeouts: {\"*\": 300000, default: 1}")
+    )
+
+    assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
+    assert spec.chains["local"].timeouts == %{"*" => 300_000, "default" => 1}
+
+    for key <- ["eth_getLogs", "*"], value <- ["0", "300001", "\"60000\"", "1.5", "null"] do
+      write_profile(
+        ctx,
+        body("url: https://rpc.example.com", "timeouts: {\"#{key}\": #{value}}")
+      )
+
+      path = "profile.public.chains.local.timeouts." <> key
+
+      assert {:error, {:invalid_profile_config, ^path, reason}} =
+               FileBackend.load(ctx.backend, "public")
+
+      assert reason =~ "1 to 300000"
+    end
+
+    for timeouts <- [
+          "{\"eth getLogs\": 1000}",
+          "{\"eth_*\": 1000}",
+          "{\"**\": 1000}",
+          "[eth_getLogs]",
+          "60000"
+        ] do
+      write_profile(ctx, body("url: https://rpc.example.com", "timeouts: #{timeouts}"))
+
+      assert {:error, {:invalid_profile_config, "profile.public.chains.local.timeouts" <> _, _}} =
+               FileBackend.load(ctx.backend, "public")
+    end
+  end
+
+  test "a published profile's timeouts follow the same rules as a file's", ctx do
+    write_profile(ctx, body())
+    assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
+    publish = &Lasso.Fleet.validate_profile_spec(put_in(spec.chains["local"].timeouts, &1), false)
+
+    assert :ok = publish.(%{})
+    assert :ok = publish.(%{"eth_getLogs" => 60_000, "*" => 300_000})
+
+    for timeouts <- [
+          %{"eth_getLogs" => "60000"},
+          %{"*" => 0},
+          %{"*" => 300_001},
+          %{"eth_*" => 1_000},
+          %{eth_getLogs: 60_000},
+          [{"eth_getLogs", 60_000}],
+          nil
+        ] do
+      assert {:error, :invalid_timeouts} = publish.(timeouts)
+    end
+  end
+
   test "verify_logs is off unless set, and any other level is refused by name", ctx do
     write_profile(ctx, body())
     assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
@@ -68,6 +134,23 @@ defmodule Lasso.Config.FileSchemaTest do
       published = put_in(spec.chains["local"].verify_logs, value)
       assert {:error, :invalid_verify_logs} = Lasso.Fleet.validate_profile_spec(published, false)
     end
+  end
+
+  test "retry_null_latest is off unless set, and takes only a boolean", ctx do
+    write_profile(ctx, body())
+    assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
+    assert spec.chains["local"].retry_null_latest == false
+
+    write_profile(ctx, body("url: https://rpc.example.com", "retry_null_latest: true"))
+    assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
+    assert spec.chains["local"].retry_null_latest == true
+
+    write_profile(ctx, body("url: https://rpc.example.com", "retry_null_latest: latest"))
+
+    assert {:error, {:invalid_profile_config, path, _reason}} =
+             FileBackend.load(ctx.backend, "public")
+
+    assert path =~ "retry_null_latest"
   end
 
   test "shipped profiles pass strict validation", _ctx do
