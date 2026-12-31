@@ -88,6 +88,18 @@ defmodule Lasso.Release.OperatorCommandTest do
     assert stderr =~ "RELEASE_COOKIE is not set"
   end
 
+  test "without a cookie, stop makes no claim about the running node and names what it needs",
+       ctx do
+    assert {"", stderr, 1} = run_status(ctx, ["stop"], nil)
+    refute stderr =~ "distribution is off"
+    assert stderr =~ "If the node was started with RELEASE_COOKIE, run 'stop' with the same value"
+
+    for name <- ["RELEASE_COOKIE", "LASSO_NODE_ID", "SECRET_KEY_BASE"] do
+      assert [_, setup] = String.split(stderr, "Otherwise")
+      assert setup =~ name
+    end
+  end
+
   test "with a cookie, stop reaches the release", ctx do
     cookie = String.duplicate("0f", 32)
     assert {"stop " <> ^cookie, "", 0} = run_status(ctx, ["stop"], cookie)
