@@ -1,6 +1,7 @@
 defmodule Lasso.Harness.HangingUpstreamTest do
   use ExUnit.Case, async: false
   alias Lasso.Core.Support.CircuitBreaker
+  alias Lasso.Providers.{Catalog, ChainIdentity, InstanceState}
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
   @moduletag :harness
   @moduletag feature: ["core-failover-5"]
@@ -81,6 +82,8 @@ defmodule Lasso.Harness.HangingUpstreamTest do
 
       Fleet.script(limited, "eth_getBalance", [], too_many_requests([]))
       hang(hung, "eth_getBalance")
+      # The third still has time kept for it although no channel to it is open yet.
+      assert_unopened(tenant, healthy)
 
       assert {"0x10", [limited.name, hung.name, healthy.name]} ==
                sends(fleets, fn -> balance(credentials, 2) end)
@@ -114,6 +117,95 @@ defmodule Lasso.Harness.HangingUpstreamTest do
         end
       end)
     end)
+  end
+
+  test "a slow second upstream answers a refused read while a third never opened rests" do
+    slow_second(fn tenant, third -> rest_unopened(tenant, third) end)
+  end
+
+  test "a slow second upstream answers a refused read when the third serves another chain" do
+    slow_second(fn tenant, third ->
+      Fleet.script(third, "eth_chainId", [], {:answer, "0x1"})
+      instance = Catalog.lookup_instance_id(tenant.profile, 31_337, third.name)
+      ChainIdentity.record(ChainIdentity.capture(instance, Catalog.snapshot()), :rejected)
+      assert {:error, :chain_identity_rejected} = ChainIdentity.check(instance, :http)
+    end)
+  end
+
+  test "on the default route a slow second upstream answers while a third never opened rests" do
+    journey(3, fn tenant, [third | others] = fleets ->
+      default = %{rpc_url: String.replace(tenant.rpc_url, "/priority/", "/")}
+
+      for fleet <- others do
+        only = %{rpc_url: default.rpc_url <> "?provider_override=" <> fleet.name}
+        assert balance(only, 1) == "0x10"
+      end
+
+      rest_unopened(tenant, third)
+
+      # Whichever of the other two is asked first refuses, and the second is slow.
+      asked = :atomics.new(1, [])
+
+      for fleet <- others do
+        Fleet.script(
+          fleet,
+          "eth_getBalance",
+          [],
+          {:respond,
+           fn _ ->
+             if :atomics.add_get(asked, 1, 1) == 1,
+               do: too_many_requests([]),
+               else: {:after, 1_500, {:answer, "0x20"}}
+           end}
+        )
+      end
+
+      assert {"0x20", Enum.map(others, & &1.name)} ==
+               sends(fleets, fn -> balance(default, 2) end)
+    end)
+  end
+
+  test "a slow second upstream answers a refused log read whose range the third refuses" do
+    journey(3, [nil, nil, %{"limits" => %{"logs_span" => 10}}], fn tenant,
+                                                                   [limited, slow, _third] =
+                                                                     fleets ->
+      logs = [%{"fromBlock" => "0x1", "toBlock" => "0x65"}]
+      Fleet.script(limited, "eth_getLogs", [], too_many_requests([]))
+      # Longer than 60% of a log read's five seconds.
+      Fleet.script(slow, "eth_getLogs", [], {:after, 3_600, {:answer, []}})
+      rejected = Settle.listen([:lasso, :capabilities, :param_reject])
+
+      response = Rpc.call(tenant, "eth_getLogs", logs, receive_timeout: 8_000)
+      assert response.body["result"] == []
+
+      asked = for f <- fleets, _ <- reads(f, "eth_getLogs"), do: f.name
+      assert asked == [limited.name, slow.name]
+
+      # Looking ahead at the third reports no refusal, because the read never reached it.
+      Settle.unlisten(rejected)
+      refute_received {:surface, _, [:lasso, :capabilities, :param_reject], _, _}
+    end)
+  end
+
+  test "a slow second upstream answers a refused read when the third entry is the same upstream" do
+    unique = Lasso.Test.Harness.Unique.integer()
+    [limited, slow] = fleets = for n <- 1..2, do: Fleet.start!(self(), "same-#{n}-#{unique}")
+
+    try do
+      tenant = Tenant.open!(fleets ++ [%{slow | name: "same-3-#{unique}"}])
+
+      try do
+        Fleet.script(limited, "eth_getBalance", [], too_many_requests([]))
+        Fleet.pace(slow, 1_500)
+
+        assert {"0x10", [limited.name, slow.name]} ==
+                 sends(fleets, fn -> balance(Tenant.credentials(tenant), 1) end)
+      after
+        Tenant.close!(tenant)
+      end
+    after
+      Enum.each(fleets, &Fleet.stop/1)
+    end
   end
 
   test "a read that every upstream answers too late asks all three and fails" do
@@ -176,15 +268,34 @@ defmodule Lasso.Harness.HangingUpstreamTest do
     end)
   end
 
+  # Rests the upstream without asking it, so no channel to it is opened.
+  defp rest_unopened(tenant, fleet) do
+    rest(tenant, fleet)
+    assert_unopened(tenant, fleet)
+  end
+
+  defp assert_unopened(tenant, fleet),
+    do:
+      assert(
+        [] = :ets.lookup(:transport_channel_cache, {tenant.profile, 31_337, fleet.name, :http})
+      )
+
+  defp rest(tenant, fleet) do
+    instance = Catalog.lookup_instance_id(tenant.profile, 31_337, fleet.name)
+    InstanceState.record_rate_limit(instance, :http, 30_000)
+    assert %{rate_limited: true} = InstanceState.read_rate_limit(instance, :http)
+  end
+
   defp too_many_requests(headers),
     do: {:status, 429, headers, %{error: %{code: -32_005, message: "Too many requests"}}}
 
-  defp journey(count, fun) do
+  defp journey(count, fields \\ [], fun) do
     unique = Lasso.Test.Harness.Unique.integer()
     fleets = for n <- 1..count, do: Fleet.start!(self(), "hang-#{n}-#{unique}")
 
     try do
-      tenant = Tenant.open!(fleets)
+      providers = for {fleet, %{} = extra} <- Enum.zip(fleets, fields), do: {fleet.name, extra}
+      tenant = Tenant.open!(fleets, providers: Map.new(providers))
 
       try do
         fun.(tenant, fleets)
@@ -218,8 +329,10 @@ defmodule Lasso.Harness.HangingUpstreamTest do
     {result, sent}
   end
 
-  defp balance_reads(fleet),
-    do: Enum.count(Fleet.drain(fleet), &(&1.request["method"] == "eth_getBalance"))
+  defp balance_reads(fleet), do: length(reads(fleet, "eth_getBalance"))
+
+  defp reads(fleet, method),
+    do: Enum.filter(Fleet.drain(fleet), &(&1.request["method"] == method))
 
   defp held_reads(fleets) do
     for fleet <- fleets,
