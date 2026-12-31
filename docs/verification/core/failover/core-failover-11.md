@@ -1,6 +1,6 @@
 # core-failover-11
 
-- `core-failover-11` Requests that time out on an upstream that keeps answering identity probes ask for at most one identity probe per window, where the window is the chain-identity interval, at least 2 s and at most 60 s. An upstream that hangs after a successful scheduled probe still leaves the route after two probe timeouts, and one that hangs after a successful timeout-triggered probe leaves it within one window plus two probe timeouts.
+- `core-failover-11` Requests that time out on an upstream that keeps answering identity probes ask for at most one identity probe per window, where the window is the chain-identity interval, at least 2 s and at most 60 s. An upstream that hangs after a successful scheduled probe leaves the route once the probe a read timeout asks for times out too, and one that hangs after a successful timeout-triggered probe leaves it within one window plus two probe timeouts.
 
 [Area and shared preconditions](README.md).
 

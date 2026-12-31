@@ -20,7 +20,7 @@ defmodule LassoCore.Breaker do
   callers whose budget is too short for a working provider win trial after trial and keep it
   out of service. The cost is that while a hung provider is half-open, callers take its trial
   one after another and each waits out its attempt, until its own failures open the circuit:
-  two probe timeouts in a row.
+  two timeouts in a row, of which a request's can be only the first and a probe's is the last.
   """
   @spec counts?(mode(), atom(), boolean()) :: boolean()
   def counts?(:shared, :server_error, _marked), do: true

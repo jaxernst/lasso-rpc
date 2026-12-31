@@ -20,9 +20,11 @@ defmodule Lasso.Providers.ProbeCoordinator do
     scheduled visit, in the order instances were marked due
   - After a successful due probe, the instance's next due probe waits its chain-identity
     interval, at least 2s and at most 60s; a scheduled probe or a failure starts no such wait
-  - Two consecutive probe timeouts open the instance's HTTP circuit; probes never
-    close a circuit or count toward its probation
+  - Two consecutive timeouts open the instance's HTTP circuit: two probes, or an HTTP request
+    and the probe after it. HTTP probes never close a circuit or count toward its probation
   - A probe refused locally before it is sent stays due
+  - A request that timed out over a WebSocket is probed at once over that socket instead (see
+    `probe_ws_soon/2`), and the HTTP route is left to its own probes
 
   ## ETS Write Partitioning
 
@@ -44,6 +46,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
   alias Lasso.Discovery.ErrorClassifier
   alias Lasso.Providers.{Catalog, ChainIdentity, InstanceState, ObservationPolicy, RestartCounter}
   alias Lasso.RPC.Transport.HTTP.Client.Finch, as: BoundedHTTP
+  alias Lasso.RPC.Transport.WebSocket.Connection
   alias LassoCore.Classify
   alias LassoCore.Classify.RetryAfter
 
@@ -54,7 +57,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
   @rate_limit_backoff_ms 30_000
   @auth_backoff_ms 120_000
   @jitter_percent 0.2
-  @probe_timeouts_to_open 2
+  @timeouts_to_open 2
   @max_due_spacing_ms 60_000
 
   @type instance_state :: %{
@@ -65,7 +68,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
           cached_interval_ms: non_neg_integer() | nil,
           cached_at: integer() | nil,
           probe_ref: reference() | nil,
-          probe_timeouts: non_neg_integer(),
+          timeouts: non_neg_integer(),
           due_sent_monotonic: integer() | nil
         }
 
@@ -76,6 +79,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
     probe_order: [],
     probe_index: 0,
     due: [],
+    ws_probes: %{},
     last_reload_at: 0,
     subscribed_instances: [],
     restart_count_cleared: false
@@ -95,7 +99,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
   end
 
   @doc """
-  Probes an instance on the coordinator's next tick, after a request to it timed out. The verdict
+  Probes an instance on the coordinator's next tick, after an HTTP request to it timed out. The verdict
   comes from a probe with its own fixed budget rather than from what was left of one request's.
   It keeps to the scheduler's pacing: one probe of an instance at a time, one due probe per tick
   beside the scheduled one, and none within the failure backoff or a rate-limit cooldown. A due
@@ -104,6 +108,21 @@ defmodule Lasso.Providers.ProbeCoordinator do
   @spec probe_soon(pos_integer(), String.t() | nil) :: :ok
   def probe_soon(chain_id, instance_id),
     do: GenServer.cast(via_name(chain_id), {:probe_soon, instance_id})
+
+  @doc """
+  Probes an instance over its WebSocket after a request to it timed out there: `eth_chainId` on
+  the same connection. If the provider replies to nothing on that socket for the probe's five
+  seconds, the socket's circuit opens. One probe of an instance at a time, none within 2s of the
+  last one's end or while the route rests, and none for 60s after an answer, so a socket that
+  answers probes while its reads time out is not probed every few seconds. A timeout inside
+  those waits is dropped, and the next one asks again.
+
+  An HTTP route is brought back by head checks. A provider with only a WebSocket has none, so
+  after a probe opens its circuit the probes go on until one is answered, and that one closes it.
+  """
+  @spec probe_ws_soon(pos_integer(), String.t()) :: :ok
+  def probe_ws_soon(chain_id, instance_id),
+    do: GenServer.cast(via_name(chain_id), {:probe_ws_soon, instance_id})
 
   @doc """
   As `probe_soon/2`, without the spacing after a due probe's success. A far-ahead head asks
@@ -131,16 +150,22 @@ defmodule Lasso.Providers.ProbeCoordinator do
     {:noreply, do_reload_instances(state)}
   end
 
+  # The request's timeout is the first in a row, however many requests time out, so the circuit
+  # opens if the next probe times out too. A far-ahead head is no timeout.
+  def handle_cast({:probe_soon, instance_id}, state),
+    do: {:noreply, mark_due(state, instance_id, &%{&1 | timeouts: max(&1.timeouts, 1)})}
+
+  def handle_cast({:probe_identity_soon, instance_id}, state),
+    do: {:noreply, mark_due(state, instance_id, &%{&1 | due_sent_monotonic: nil})}
+
+  def handle_cast({:probe_ws_soon, instance_id}, state),
+    do: {:noreply, probe_ws(state, instance_id)}
+
   # Due instances wait in arrival order, so a provider that keeps timing out cannot keep another
   # one's probe waiting.
-  def handle_cast({:probe_soon, instance_id}, state) do
+  defp mark_due(state, instance_id, update) do
     due = if instance_id in state.due, do: state.due, else: state.due ++ [instance_id]
-    {:noreply, %{state | due: due}}
-  end
-
-  def handle_cast({:probe_identity_soon, instance_id}, state) do
-    instances = Map.replace_lazy(state.instances, instance_id, &%{&1 | due_sent_monotonic: nil})
-    handle_cast({:probe_soon, instance_id}, %{state | instances: instances})
+    %{state | due: due, instances: Map.replace_lazy(state.instances, instance_id, update)}
   end
 
   @impl true
@@ -163,6 +188,16 @@ defmodule Lasso.Providers.ProbeCoordinator do
   end
 
   @impl true
+  def handle_info({:probe_ws, instance_id}, state), do: {:noreply, probe_ws(state, instance_id)}
+
+  @impl true
+  def handle_info({ref, {:ws_probe, instance_id, socket_id, result}}, state)
+      when is_reference(ref) do
+    Process.demonitor(ref, [:flush])
+    {:noreply, handle_ws_probe_result(instance_id, socket_id, result, state)}
+  end
+
+  @impl true
   def handle_info({ref, {instance_id, result}}, state) when is_reference(ref) do
     Process.demonitor(ref, [:flush])
     handle_probe_result(instance_id, result, state)
@@ -176,7 +211,8 @@ defmodule Lasso.Providers.ProbeCoordinator do
         entry -> entry
       end)
 
-    {:noreply, %{state | instances: instances}}
+    ws_probes = Map.reject(state.ws_probes, fn {_id, probe} -> probe.ref == ref end)
+    {:noreply, %{state | instances: instances, ws_probes: ws_probes}}
   end
 
   defp handle_probe_result(instance_id, result, state) do
@@ -208,12 +244,12 @@ defmodule Lasso.Providers.ProbeCoordinator do
         updated = %{
           updated
           | probe_ref: nil,
-            probe_timeouts: probe_timeouts(inst, result),
+            timeouts: timeouts(inst, result),
             due_sent_monotonic: due_wait_from(inst, result)
         }
 
-        if updated.probe_timeouts >= @probe_timeouts_to_open and timeout?(result),
-          do: open_circuit(instance_id)
+        if updated.timeouts >= @timeouts_to_open and timeout?(result),
+          do: open_circuit({instance_id, :http})
 
         state =
           state
@@ -229,8 +265,8 @@ defmodule Lasso.Providers.ProbeCoordinator do
   # routing while it stays open with its recovery deadline. A transition since the snapshot wins
   # over the open. With no snapshot there is no state to judge, and no request is admitted either.
   # The streak stands in both cases, so the next timeout asks again from a fresh snapshot.
-  defp open_circuit(instance_id) do
-    case Snapshot.lookup({instance_id, :http}) do
+  defp open_circuit(breaker_id) do
+    case Snapshot.lookup(breaker_id) do
       {:ok, %{state: state} = snapshot} when state != :open ->
         CircuitBreaker.open_if_unchanged(snapshot)
 
@@ -240,14 +276,12 @@ defmodule Lasso.Providers.ProbeCoordinator do
   end
 
   # A request timeout never counts against a circuit and asks for a probe instead, because a
-  # probe's budget is the same for every profile sharing the route. The probe-timeout streak
+  # probe's budget is the same for every profile sharing the route. The timeout streak
   # opens a circuit that is not already open, so it takes a hung provider out of a half-open
   # route but leaves an open circuit's recovery deadline in place. Any other outcome shows the
   # upstream answered and ends the streak; a local refusal sent nothing and leaves it.
-  defp probe_timeouts(inst, :refused), do: inst.probe_timeouts
-
-  defp probe_timeouts(inst, result),
-    do: if(timeout?(result), do: inst.probe_timeouts + 1, else: 0)
+  defp timeouts(inst, :refused), do: inst.timeouts
+  defp timeouts(inst, result), do: if(timeout?(result), do: inst.timeouts + 1, else: 0)
 
   # Only a due probe's success starts the due wait. A due send stamps both times alike, and any
   # later send moves the last probe time past the stamp.
@@ -293,7 +327,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
               cached_interval_ms: nil,
               cached_at: nil,
               probe_ref: nil,
-              probe_timeouts: 0,
+              timeouts: 0,
               due_sent_monotonic: nil
             }
 
@@ -305,6 +339,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
     %{
       state
       | instances: new_instances,
+        ws_probes: Map.take(state.ws_probes, instance_ids),
         probe_order: instance_ids,
         probe_index: 0,
         last_reload_at: now
@@ -326,6 +361,69 @@ defmodule Lasso.Providers.ProbeCoordinator do
 
     %{state | subscribed_instances: new_instance_ids}
   end
+
+  defp probe_ws(state, instance_id) do
+    now = System.monotonic_time(:millisecond)
+    idle = %{ref: nil, quiet_until: now, recovering?: false}
+    probe = Map.get(state.ws_probes, instance_id, idle)
+    socket_id = Catalog.ws_socket_id(instance_id)
+
+    if socket_id && is_nil(probe.ref) && now >= probe.quiet_until &&
+         (probe.recovering? or not InstanceState.resting?(instance_id, :ws)) do
+      task =
+        Task.Supervisor.async_nolink(Lasso.TaskSupervisor, fn ->
+          {:ws_probe, instance_id, socket_id, do_ws_probe(instance_id, socket_id)}
+        end)
+
+      put_in(state.ws_probes[instance_id], %{probe | ref: task.ref})
+    else
+      state
+    end
+  end
+
+  defp do_ws_probe(instance_id, socket_id) do
+    sent_ms = System.monotonic_time(:millisecond)
+    result = Connection.probe(socket_id, instance_id, @default_timeout_ms)
+
+    with {:refused, _asked_ms} <- result,
+         do: InstanceState.rest(instance_id, :ws, result, sent_ms)
+
+    result
+  end
+
+  # The request's timeout was the first in a row, so one silent probe opens the circuit. A probe
+  # closes it only after a silent one, and only once, so a socket that answers probes but holds
+  # reads cannot make it flap.
+  defp handle_ws_probe_result(instance_id, socket_id, result, state) do
+    breaker = {socket_id, :ws}
+    open? = match?({:ok, %{state: :open}}, Snapshot.lookup(breaker))
+    probe = Map.get(state.ws_probes, instance_id, %{recovering?: false})
+
+    recovering? =
+      case result do
+        :silent ->
+          unless open?, do: CircuitBreaker.open(breaker)
+          not http?(instance_id)
+
+        :no_verdict ->
+          probe.recovering?
+
+        _answered_or_refused ->
+          if probe.recovering?, do: CircuitBreaker.close(breaker)
+          false
+      end
+
+    quiet_ms = if result == :answered, do: @max_due_spacing_ms, else: @base_backoff_ms
+    quiet_until = System.monotonic_time(:millisecond) + quiet_ms
+
+    if recovering?,
+      do: Process.send_after(self(), {:probe_ws, instance_id}, quiet_until, abs: true)
+
+    probe = %{ref: nil, quiet_until: quiet_until, recovering?: recovering?}
+    put_in(state.ws_probes[instance_id], probe)
+  end
+
+  defp http?(instance_id), do: match?({:ok, %{url: "" <> _}}, Catalog.get_instance(instance_id))
 
   # A due probe never takes the scheduled visit's place, so a provider whose reads keep timing out
   # cannot hold back the chain's other probes.
