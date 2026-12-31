@@ -16,7 +16,8 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   Remote closes retain bounded, redacted `last_close` evidence in connection and
   instance WS status across recovery. Connection recovery is separate from RPC
-  retry eligibility: protocol/authentication refusals park; code 1013 and
+  retry eligibility: protocol/authentication refusals park; an upgrade refused
+  with HTTP 403 is dialled again after five minutes; code 1013 and
   capacity-marked codes 1003/1008 use existing rate-limit backoff. Code 4429 and
   capacity-marked codes 3000 or above use it only when the socket closes before
   the stability mark, and reconnect at once after it; an authentication reason on
@@ -52,7 +53,8 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   * `[:lasso, :websocket, :reconnect_scheduled]` - Reconnection scheduled
     * Measurements: `%{delay_ms}`: the scheduled wait
-    * Metadata: `%{provider_id, attempt, max_attempts}`
+    * Metadata: `%{provider_id, attempt, max_attempts}`, with a `reason` of `:rate_limited`,
+      `:refused` or `:idle_timeout` when the wait isn't the ordinary backoff
 
   * `[:lasso, :websocket, :reconnect_exhausted]` - Max reconnection attempts reached
     * Measurements: `%{}`
@@ -184,6 +186,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       transport_diagnostics: %{},
       heartbeat_ref: nil,
       reconnect_ref: nil,
+      refusal_ref: nil,
       stability_timer_ref: nil,
       connection_stable: false,
       last_close: nil,
@@ -423,6 +426,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   @default_rate_limit_delay_ms 60_000
   @min_rate_limit_delay_ms 30_000
   @max_rate_limit_delay_ms 300_000
+  @refusal_retry_ms 300_000
 
   defp do_connect(%{connection: connection} = state) when is_pid(connection),
     do: {:noreply, state}
@@ -446,8 +450,11 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
         end
 
         case ProviderCapacity.acquire(:connection, facts) do
-          {:ok, lease} -> connect_with_lease(state, lease)
-          {:deny, retry, _reason} -> {:noreply, schedule_reconnect_rate_limited(state, retry)}
+          {:ok, lease} ->
+            connect_with_lease(state, lease)
+
+          {:deny, retry, _reason} ->
+            {:noreply, schedule_reconnect_after(state, retry, :rate_limited)}
         end
 
       :unpublished ->
@@ -518,7 +525,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
         error_code: jerr.code,
         error_message: detail,
         retriable: jerr.retriable?,
-        will_reconnect: jerr.retriable?
+        will_reconnect: jerr.retriable? or jerr.code == 403
       }
     )
 
@@ -1106,8 +1113,9 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       state.connected ->
         {:noreply, announce_connected_profiles(state)}
 
-      state.connection == nil and state.reconnect_ref == nil ->
-        start_connecting(state)
+      # A new configuration may have fixed what the provider refused, so that wait ends here.
+      state.connection == nil and state.reconnect_ref in [nil, state.refusal_ref] ->
+        state |> cancel_pending_reconnect() |> start_connecting()
 
       true ->
         {:noreply, state}
@@ -2072,7 +2080,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     end
   end
 
-  defp schedule_reconnect_rate_limited(state, delay) do
+  defp schedule_reconnect_after(state, delay, reason) do
     state = cancel_pending_reconnect(state)
 
     :telemetry.execute(
@@ -2082,7 +2090,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
         provider_id: state.endpoint.id,
         attempt: state.reconnect_attempts,
         max_attempts: state.endpoint.max_reconnect_attempts,
-        reason: :rate_limited
+        reason: reason
       }
     )
 
@@ -2091,21 +2099,33 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     %{state | reconnect_ref: ref}
   end
 
+  # A 403 can be a provider's bot check or IP rule, which can lift with nothing changed here.
+  # The slow pace keeps a refusal that never lifts to about 11 dials an hour.
+  defp schedule_connect_error_recovery(state, %JError{code: 403}),
+    do: schedule_refusal_retry(state)
+
   defp schedule_connect_error_recovery(state, %JError{retriable?: false}), do: state
 
   defp schedule_connect_error_recovery(state, %JError{category: :rate_limit} = error) do
-    schedule_reconnect_rate_limited(state, rate_limit_delay(error))
+    schedule_reconnect_after(state, rate_limit_delay(error), :rate_limited)
   end
 
   defp schedule_connect_error_recovery(state, %JError{retriable?: true}),
     do: schedule_reconnect(state)
+
+  defp schedule_refusal_retry(state) do
+    base = Application.get_env(:lasso, :ws_refusal_retry_ms, @refusal_retry_ms)
+    delay = base + :rand.uniform(max(div(base, 10), 1))
+    state = schedule_reconnect_after(state, delay, :refused)
+    %{state | refusal_ref: state.reconnect_ref}
+  end
 
   # Connection recovery is distinct from whether a failed RPC may be retried.
   # A too-large message, for example, must not permanently park future WS traffic.
   defp schedule_close_recovery(state, :terminal), do: state
 
   defp schedule_close_recovery(state, :rate_limited),
-    do: schedule_reconnect_rate_limited(state, @default_rate_limit_delay_ms)
+    do: schedule_reconnect_after(state, @default_rate_limit_delay_ms, :rate_limited)
 
   defp schedule_close_recovery(state, :reconnect),
     do: schedule_reconnect(state)
