@@ -647,6 +647,7 @@ Set in `config/runtime.exs` or via environment variables. Application configurat
 | `SECRET_KEY_BASE` | Phoenix secret key, required in production when Erlang distribution is on | Generated per boot without distribution |
 | `LASSO_OTEL_ENABLED` | Enable optional tracing (`true`, `false`, `1`, or `0`); invalid values fail startup. See [Tracing](TRACING.md). | `false` |
 | `LASSO_HTTP_RESPONSE_HEAP_TUNING_ENABLED` | Use a larger short-lived heap while validating completed HTTP upstream responses; useful for CPU-bound, high-concurrency deployments | `false` |
+| `LASSO_CORS_ORIGINS` | Browser sites whose pages may read Lasso's HTTP answers, comma-separated: `*`, or origins such as `https://app.example.com` and `https://*.example.com`. See [Browser origins](#browser-origins) | Any site |
 | `LASSO_HTTP_POOL_SIZE` | Maximum HTTP/1 connections per upstream host and pool | `256` |
 | `LASSO_HTTP_POOL_COUNT` | Independent Finch pools per upstream host | `1` |
 | `LASSO_UPSTREAM_ADMISSION_SHARDS` | Shards for the upstream admission ledger | `32` |
@@ -656,6 +657,30 @@ Set in `config/runtime.exs` or via environment variables. Application configurat
 | `LASSO_UPSTREAM_RESPONSE_BYTE_LIMIT` | Maximum upstream HTTP response size, in bytes | `16777216` (16 MiB) |
 
 Upstream HTTP responses are streamed under these limits. The byte budget initially charges twice the received body size to cover a conservative in-memory copy during validation and delivery. Retained JSON-RPC errors also reserve decoded heap and restored response bytes until serialization or discard; a small wire response can therefore exhaust retention capacity if its decoded representation is large. An oversized or compressed response is rejected locally; it does not penalize upstream reliability. The origin limit must be divisible by the shard count, no greater than the node limit or Finch pool capacity. The aggregate byte budget must cover twice the maximum response size. Invalid combinations fail application startup.
+
+### Browser origins
+
+`LASSO_CORS_ORIGINS` limits which sites' pages can read Lasso's HTTP answers:
+
+```bash
+LASSO_CORS_ORIGINS="https://app.example.com,https://*.example.com"
+```
+
+- **Matching.** Scheme, host and port must match: `https://app.example.com` doesn't
+  cover `http://app.example.com` or port 8443. `*.` covers every subdomain but not
+  the domain itself. An entry that isn't `*` or an origin fails startup.
+- **Listed sites** get CORS headers naming them, on every HTTP path, including
+  `access-control-allow-credentials: true`.
+- **Other sites** get no CORS headers, so the browser won't let their pages send a
+  JSON request or read an answer.
+- **CORS binds browsers only.** Clients that send no `Origin` work as before. Any
+  page can still send a plain-text `POST` without a preflight. Lasso serves it,
+  single or batch, and the page can't read the answer. To stop other sites from
+  spending your provider plans, put a proxy or a key in front.
+- **WebSockets** don't follow the list. They keep the endpoint's own origin check:
+  any site in development, only `PHX_HOST` in production.
+
+Unset, blank or `*`, every site is allowed.
 
 ### Circuit Breaker Defaults
 

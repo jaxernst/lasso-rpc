@@ -54,7 +54,7 @@ defmodule LassoWeb.Endpoint do
   plug(Plug.Session, @session_options)
 
   plug(CORSPlug,
-    origin: "*",
+    origin: &LassoWeb.Origins.cors/1,
     max_age: 86_400,
     expose: ["x-lasso-meta", "x-lasso-profile", "x-lasso-request-id", "x-request-id"],
     methods: ["GET", "POST", "OPTIONS"],
