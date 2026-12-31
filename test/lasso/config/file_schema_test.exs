@@ -174,6 +174,82 @@ defmodule Lasso.Config.FileSchemaTest do
     end
   end
 
+  test "a method allow list loads from a file, and a bad one names the provider",
+       ctx do
+    list = &body("url: https://rpc.example.com\n        capabilities: {supported_methods: #{&1}}")
+
+    write_profile(ctx, list.(~s([eth_getLogs, "eth_getBlock*"])))
+    assert {:ok, profile} = FileBackend.load(ctx.backend, "public")
+    assert [provider] = profile.chains["local"].providers
+    assert provider.capabilities.supported_methods == ["eth_getLogs", "eth_getBlock*"]
+
+    for value <- ["eth_call", "[1]", "null"] do
+      write_profile(ctx, list.(value))
+
+      assert {:error, {:invalid_profile_config, path, _reason}} =
+               FileBackend.load(ctx.backend, "public")
+
+      assert path =~ "primary.capabilities.supported_methods"
+    end
+
+    for value <- ["[]", ~s(["*"]), ~s(["eth_*Block"])] do
+      write_profile(ctx, list.(value))
+
+      assert_raise RuntimeError, ~r/"primary": supported_methods/, fn ->
+        FileBackend.load(ctx.backend, "public")
+      end
+    end
+  end
+
+  test "a published allow list follows the file's rules, under its atom key", ctx do
+    write_profile(
+      ctx,
+      body("url: https://rpc.example.com", "routes: {eth_call: {only: [primary]}}")
+    )
+
+    assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
+    chain = spec.chains["local"]
+
+    publish = fn capabilities, routing ->
+      providers = Enum.map(chain.providers, &%{&1 | capabilities: capabilities})
+
+      Lasso.Config.ConfigStore.validate_profile_specs([
+        put_in(spec.chains["local"], %{chain | providers: providers, routing: routing})
+      ])
+    end
+
+    for capabilities <- [
+          nil,
+          %{},
+          %{supported_methods: ["eth_getLogs", "eth_getBlock*"]},
+          # The older fields are still published as they are.
+          %{"unsupported_methods" => ["eth_getLogs"]},
+          %{unsupported_methods: nil}
+        ] do
+      assert :ok = publish.(capabilities, nil)
+    end
+
+    for capabilities <- [
+          %{"supported_methods" => ["eth_getLogs"]},
+          %{"supported_methods" => nil},
+          %{:supported_methods => ["eth_getLogs"], "supported_methods" => ["eth_call"]},
+          %{supported_methods: "eth_getLogs"},
+          %{supported_methods: MapSet.new(["eth_getLogs"])},
+          %{supported_methods: %{"eth_getLogs" => true}},
+          %{supported_methods: nil},
+          %{supported_methods: ["*"]},
+          %{supported_methods: []},
+          %{supported_methods: [123]},
+          %{supported_methods: [""]},
+          %{supported_methods: ["eth_*Block"]}
+        ],
+        # A route that names the provider matches its method against the list.
+        routing <- [nil, chain.routing] do
+      assert {:error, {:invalid_supported_methods, "local", "primary"}} =
+               publish.(capabilities, routing)
+    end
+  end
+
   test "explicit history wins over legacy fields and validation names the provider", ctx do
     legacy =
       "url: https://rpc.example.com\n        archival: false\n        capabilities:\n          limits:\n            max_block_age: 64\n            block_age_methods: [eth_getBalance]\n            history_from: "

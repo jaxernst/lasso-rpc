@@ -289,13 +289,27 @@ defmodule Lasso.RPC.RequestPipeline do
         end
 
       :missing ->
-        refusal = pin_refusal(ctx.routing_capture, ctx.opts.provider_override)
-        {:capture_refused, {:refuse_pin, refusal}, ctx}
+        if strict_pin_refused?(ctx) do
+          {:capture_refused, {:declared, unsupported_method_error()}, ctx}
+        else
+          refusal = pin_refusal(ctx.routing_capture, ctx.opts.provider_override)
+          {:capture_refused, {:refuse_pin, refusal}, ctx}
+        end
 
       :excluded ->
         {:capture_refused, {:refuse_pin, :excluded}, ctx}
     end
   end
+
+  # A route leaves out a provider whose declarations refuse the method, so its pin is answered
+  # as the same refusal it gets with no route.
+  defp strict_pin_refused?(%{
+         opts: %{provider_override: id, failover_on_override: false},
+         routing_capture: {:ok, _snapshot, plan}
+       }),
+       do: RoutingPlan.refused(plan, id) != nil
+
+  defp strict_pin_refused?(_ctx), do: false
 
   defp pin_refusal({:ok, _snapshot, %{route: %{mode: :only} = route}}, provider_id),
     do: if(provider_id in route.providers, do: :not_found, else: :outside_route)
@@ -342,6 +356,9 @@ defmodule Lasso.RPC.RequestPipeline do
       breaker_penalty?: false
     )
   end
+
+  defp unsupported_method_error,
+    do: %{product_policy_error() | data: %{reason: :unsupported_method}}
 
   defp provider_override(
          %RequestOptions{captured_channel: channel, request_origin: :system},
@@ -1322,7 +1339,7 @@ defmodule Lasso.RPC.RequestPipeline do
   defp declared_refusal_for_params(ctx, opts, method, params) do
     case declared_refusal_providers(ctx, opts) do
       [] ->
-        :serves
+        if route_refused?(ctx), do: unsupported_method(), else: :serves
 
       providers ->
         declared_refusal(
@@ -1371,7 +1388,7 @@ defmodule Lasso.RPC.RequestPipeline do
         :serves
 
       [] ->
-        {:unsupported_method, %{product_policy_error() | data: %{reason: :unsupported_method}}}
+        unsupported_method()
 
       limits ->
         {:declared_limit,
@@ -1380,6 +1397,14 @@ defmodule Lasso.RPC.RequestPipeline do
          |> declared_limit_error(method)}
     end
   end
+
+  defp unsupported_method, do: {:unsupported_method, unsupported_method_error()}
+
+  # Lasso's own reads over a captured channel don't depend on the method's route.
+  defp route_refused?(%{opts: %{captured_channel: nil}, routing_capture: {:ok, _, plan}}),
+    do: RoutingPlan.route_refused?(plan)
+
+  defp route_refused?(_ctx), do: false
 
   defp declared_history(providers, %{routing_capture: {:ok, _, plan}, block_facts: facts}, method)
        when not is_nil(facts) do

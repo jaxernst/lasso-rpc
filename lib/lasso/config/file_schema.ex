@@ -34,6 +34,7 @@ defmodule Lasso.Config.FileSchema do
   @capabilities %{
     "unsupported_categories" => {:list, :string},
     "unsupported_methods" => {:list, :string},
+    "supported_methods" => {:list, :string},
     "limits" => %{
       "max_block_range" => :nonnegative,
       "history_from" => :history_from,
