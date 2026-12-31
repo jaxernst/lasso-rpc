@@ -255,15 +255,24 @@ defmodule Lasso.Config.ProviderLine do
         name in entry.chains ->
           name
 
-        name in ProviderTable.public_chains() ->
-          invalid!(
-            "#{path}.only[#{index}]",
-            "#{entry.id} has no #{name} chain; it serves #{Enum.join(Enum.sort(entry.chains), ", ")}"
-          )
+        name in ProviderTable.chains() ->
+          invalid!("#{path}.only[#{index}]", "#{entry.id} has no #{name} chain; #{serves(entry)}")
 
         true ->
-          invalid!("#{path}.only[#{index}]", "expected a chain name")
+          invalid!("#{path}.only[#{index}]", "expected a chain name; #{serves(entry)}")
       end
+    end
+  end
+
+  # The first few chain names an entry's provider serves, for an error.
+  defp serves(entry) do
+    case Enum.split(Enum.sort(entry.chains), 6) do
+      {names, []} ->
+        "#{entry.id} serves #{Enum.join(names, ", ")}"
+
+      {names, rest} ->
+        "#{entry.id} serves #{Enum.join(names, ", ")} and #{length(rest)} more, listed in " <>
+          "docs/CONFIGURATION.md under One-line provider setup"
     end
   end
 
@@ -319,7 +328,7 @@ defmodule Lasso.Config.ProviderLine do
         nil
 
       providers ->
-        ProviderTable.public_chains()
+        ProviderTable.chains()
         |> Enum.find(&(shipped_id(&1) == id))
         |> ProviderTable.chain_settings()
         |> merge(Map.delete(own, "providers"))
