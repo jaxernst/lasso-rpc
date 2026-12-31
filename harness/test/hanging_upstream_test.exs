@@ -19,7 +19,8 @@ defmodule Lasso.Harness.HangingUpstreamTest do
 
       # Both reads time out on each hung upstream within one probe budget and no read follows,
       # so each upstream's second probe comes from a timeout that arrived during its first.
-      for n <- 1..2, do: balance(Tenant.credentials(tenant), n)
+      # The third upstream still answers both, in the time each read keeps back for it.
+      assert Enum.map(1..2, &balance(Tenant.credentials(tenant), &1)) == ["0x20", "0x20"]
 
       Enum.reduce(instances, instances, fn _, waiting ->
         {_, _, %{instance_id: id}} =

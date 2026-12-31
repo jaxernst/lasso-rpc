@@ -64,6 +64,40 @@
                             original_timeout_ms => 1000,dispatch_limit => 3,
                             candidate_admission_limit => 16,classified_by => registry},
                           1000}}}.
+{reserve_dispatch,[#{deadline_us => 1000000,execution_safety => replay_safe,
+                     dispatch_count => 1,execution_nonce => <<"n">>,
+                     candidate_admission_count => 0,
+                     dispatched_channels => [{<<"a">>,http}],
+                     original_timeout_ms => 1000,dispatch_limit => 3,
+                     candidate_admission_limit => 16,
+                     classified_by => registry},
+                   <<"b">>,http,400000,fallback_available],
+                  {ok,{ok,#{deadline_us => 1000000,
+                            execution_safety => replay_safe,
+                            dispatch_count => 2,execution_nonce => <<"n">>,
+                            candidate_admission_count => 0,
+                            dispatched_channels =>
+                                [{<<"b">>,http},{<<"a">>,http}],
+                            original_timeout_ms => 1000,dispatch_limit => 3,
+                            candidate_admission_limit => 16,classified_by => registry},
+                          360}}}.
+{reserve_dispatch,[#{deadline_us => 1000000,execution_safety => replay_safe,
+                     dispatch_count => 2,execution_nonce => <<"n">>,
+                     candidate_admission_count => 0,
+                     dispatched_channels => [{<<"b">>,http},{<<"a">>,http}],
+                     original_timeout_ms => 1000,dispatch_limit => 3,
+                     candidate_admission_limit => 16,
+                     classified_by => registry},
+                   <<"c">>,http,760000,fallback_available],
+                  {ok,{ok,#{deadline_us => 1000000,
+                            execution_safety => replay_safe,
+                            dispatch_count => 3,execution_nonce => <<"n">>,
+                            candidate_admission_count => 0,
+                            dispatched_channels =>
+                                [{<<"c">>,http},{<<"b">>,http},{<<"a">>,http}],
+                            original_timeout_ms => 1000,dispatch_limit => 3,
+                            candidate_admission_limit => 16,classified_by => registry},
+                          240}}}.
 {wait_ms,[1000,0],{ok,1}}.
 {wait_ms,[1001,0],{ok,2}}.
 {wait_ms,[999,0],{ok,1}}.
