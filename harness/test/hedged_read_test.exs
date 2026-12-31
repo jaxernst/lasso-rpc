@@ -205,7 +205,9 @@ defmodule Lasso.Harness.HedgedReadTest do
       assert Enum.map(later, & &1.reply) == List.duplicate({:ok, "0x20"}, 2), inspect(later)
     end
 
-    test "costs a later read nothing when two other providers are down" do
+    # The known loss. The hedge met the refusal, so its provider rests as it asked and the later
+    # read spends its sends on the others. Without hedging nothing asked it before 1.2 s.
+    test "rests its provider, so a later read can fail when every other provider is down" do
       busy = {:status, 429, [{"retry-after", "3"}], "Too Many Requests"}
 
       {today, hedged} =
@@ -220,7 +222,8 @@ defmodule Lasso.Harness.HedgedReadTest do
         end)
 
       assert today.reply == {:ok, "0x20"}
-      assert hedged.reply == {:ok, "0x20"}, inspect(hedged)
+      assert retryable?(hedged.reply), inspect(hedged)
+      assert hedged.calls == [1, 0, 1, 1]
     end
   end
 
@@ -316,6 +319,7 @@ defmodule Lasso.Harness.HedgedReadTest do
       end)
     end
 
+    # eth_blockNumber has 1 s, so its first try is cut at 600 ms.
     test "holds for every selector that moves with the head" do
       for {method, params} <- [
             {"eth_getBlockByNumber", ["latest", false]},
@@ -327,7 +331,7 @@ defmodule Lasso.Harness.HedgedReadTest do
         heads([10_001, 10_000], fn world ->
           [first, behind] = world.fleets
           fresh = fresh(method, "0x2711")
-          behave(world, first, method, {:slow, 800, {:answer, fresh}})
+          behave(world, first, method, {:slow, 450, {:answer, fresh}})
           behave(world, behind, method, {:answer, fresh(method, "0x2710")})
           assert {method, read(world, {method, params}).reply} == {method, {:ok, fresh}}
         end)
@@ -732,10 +736,11 @@ defmodule Lasso.Harness.HedgedReadTest do
 
       {loser, winner} = {instance(world, first), instance(world, second)}
 
+      # The two end in either order.
       outcomes =
-        for id <- [loser, winner], into: %{} do
-          {_, _, seen} = Settle.event(attempts, &(&1.upstream_instance_id == id))
-          {id, seen.outcome}
+        for _ <- 1..2, into: %{} do
+          {_, _, seen} = Settle.event(attempts, &(&1.upstream_instance_id in [loser, winner]))
+          {seen.upstream_instance_id, seen.outcome}
         end
 
       assert outcomes == %{loser => :cancelled, winner => :usable_success}

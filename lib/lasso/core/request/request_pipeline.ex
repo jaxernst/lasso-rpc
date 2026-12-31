@@ -1488,7 +1488,7 @@ defmodule Lasso.RPC.RequestPipeline do
   # A read's first send keeps time back for any listed route. A later one does so only for a route
   # that could be sent to now, so an open or resting route cannot cut short a slow answer.
   defp fallback_channel_available?(%CandidateCursor{} = cursor, ctx) do
-    if ctx.request.budget.dispatch_count == 0,
+    if RequestContext.dispatch_count(ctx) == 0,
       do: CandidateCursor.pending?(cursor),
       else: CandidateCursor.ready?(cursor)
   end

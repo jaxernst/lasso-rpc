@@ -2,6 +2,7 @@ defmodule Lasso.Harness.HedgeTurnTest do
   use ExUnit.Case, async: false
   import Lasso.Test.Harness.Hedged
   alias Lasso.Core.Support.CircuitBreaker
+  alias Lasso.Test.CircuitBreakerHelper
   alias Lasso.Test.Harness.{Fleet, Settle}
 
   @moduletag :harness
@@ -96,6 +97,8 @@ defmodule Lasso.Harness.HedgeTurnTest do
   end
 
   test "a failed hedge leaves its provider a fresh send beside an open circuit" do
+    CircuitBreakerHelper.hold_open_cooldown()
+
     third_unavailable(fn world, third ->
       circuit = {instance(world, third), :http}
       CircuitBreaker.open(circuit)
