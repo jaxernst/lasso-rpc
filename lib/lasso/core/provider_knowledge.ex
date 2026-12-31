@@ -14,7 +14,7 @@ defmodule Lasso.RPC.ProviderKnowledge do
     SpanBracket
   }
 
-  alias Lasso.RPC.Providers.CapabilityObservation
+  alias Lasso.RPC.Providers.{Capabilities, CapabilityObservation}
 
   @dispatcher Lasso.ExecutionProjectionDispatcher
   @max_payload_bytes 2_048
@@ -411,9 +411,8 @@ defmodule Lasso.RPC.ProviderKnowledge do
   end
 
   defp refuses_method?(capabilities, method, category) do
-    methods = Map.get(capabilities, :unsupported_methods) || []
     categories = Map.get(capabilities, :unsupported_categories) || []
-    method in methods or category in categories
+    Capabilities.refuses_method_name?(capabilities, method) or category in categories
   end
 
   defp limit_hint(limits, key, dimension) do

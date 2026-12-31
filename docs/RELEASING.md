@@ -11,8 +11,8 @@ pass installation checks. A green build alone is not distribution verification.
    `lasso_shared/mix.exs`, the default image tag in
    `deployment/compose.release.yml`, and the changelog/version comparison links
    together. Describe any configuration or storage compatibility changes.
-   Leave the README's version badge and download links on the previous release;
-   they move after publication.
+   Leave the README's version badge and download links, and the `compose.yml` URL
+   in `docs/DEPLOYMENT.md`, on the previous release; they move after publication.
 3. Review public setup, API, configuration, deployment, and security guidance.
    Keep private operational material, credentials, `.env` files, local data, and
    generated build artifacts out of the commit.
@@ -111,7 +111,7 @@ the release; it does not rewrite an immutable image version.
 
 Once that report passes and the Linux standalone archives are attached, open a PR
 that moves the README's version badge, Quick Start `compose.yml` URL and standalone
-archive links to the new version. Until then they name the previous release, so
+archive links, and the `compose.yml` URL in `docs/DEPLOYMENT.md`, to the new version. Until then they name the previous release, so
 every download a reader copies from `main` exists. The README links only Linux
 archives, so this need not wait for macOS.
 

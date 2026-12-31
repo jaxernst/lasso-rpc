@@ -27,7 +27,7 @@ defmodule Lasso.PrometheusFrozenHeadTest do
       result =
         case request["method"] do
           "eth_chainId" -> hex(opts[:chain_id])
-          "eth_blockNumber" -> hex(height(chain, opts[:provider]))
+          "eth_blockNumber" -> hex(round_height(opts[:chain], opts[:provider]))
           _other -> opts[:provider]
         end
 
@@ -36,6 +36,31 @@ defmodule Lasso.PrometheusFrozenHeadTest do
         200,
         Jason.encode!(%{"jsonrpc" => "2.0", "id" => request["id"], "result" => result})
       )
+    end
+
+    # A round asks its upstreams moments apart, and a block between two answers is a real lag
+    # of one. Asks within a second of the first get its head, so a healthy pair always agrees.
+    defp round_height(agent, provider) do
+      Agent.get_and_update(agent, fn chain ->
+        now = System.monotonic_time(:millisecond)
+
+        chain =
+          if now - chain.round_at < 1_000,
+            do: chain,
+            else: %{chain | round_at: now, round_head: head(chain)}
+
+        chain = put_in(chain.answered_at[provider], now)
+
+        chain =
+          if Enum.all?(chain.answered_at, fn {_provider, at} -> at >= chain.round_at end),
+            do: %{chain | compared_at: chain.round_at},
+            else: chain
+
+        case chain.modes[provider] do
+          {:frozen, height} -> {height, chain}
+          _live_or_hung -> {chain.round_head, chain}
+        end
+      end)
     end
 
     def height(chain, provider) do
@@ -132,8 +157,9 @@ defmodule Lasso.PrometheusFrozenHeadTest do
            "the lag did not clear after the provider caught up: #{show(thawed)}"
   end
 
-  # After the freeze the provider hangs: its lag holds until the measurement outlives the
-  # observation's freshness window, then head_observed drops in the same scrape.
+  # After the freeze the provider hangs. Its lag lasts one freshness window from the last round
+  # both upstreams answered, and head_observed one window from its own last answer, so a round
+  # that only it answered opens a gap as long as the time between the two.
   test "at 0.25 s blocks a healthy pair stays quiet and the alert pair covers a freeze then a hang" do
     route = start_route(250)
     quiet = sample(route, 60)
@@ -141,11 +167,30 @@ defmodule Lasso.PrometheusFrozenHeadTest do
     frozen_at = now_ms()
     frozen = sample(route, 30, frozen_at)
     set_mode(route, "faulty", :hang)
-    trace = frozen ++ sample(route, 45, frozen_at)
+    hung_at = (now_ms() - frozen_at) / 1_000
+    hung = sample(route, 45, frozen_at)
+    trace = frozen ++ hung
 
     assert_quiet(quiet)
     assert_freeze_fires(frozen, crossed_by_s: 20, min_last_lag: 80)
     assert_steady(quiet ++ frozen)
+
+    # Both windows are 30 s. An answer in flight at the hang and a scrape step can end one a few
+    # seconds late, and 40 s still catches a doubled window. A lag last measured two 5 s rounds
+    # before the hang ends about 19 s after it, and 15 s still catches samples that disappear at
+    # the first timeout.
+    for {change, changed?} <- [
+          {"the lag sample disappeared", fn {lag, _observed} -> is_nil(lag) end},
+          {"head_observed dropped", &observed_rule?/1}
+        ] do
+      after_s =
+        Enum.find_value(hung, fn {at, values} ->
+          if changed?.(values["faulty"]), do: at - hung_at
+        end)
+
+      assert is_number(after_s) and after_s >= 15 and after_s <= 40,
+             "#{change} #{inspect(after_s)} s after the hang: #{show(trace)}"
+    end
 
     covered =
       Enum.map(trace, fn {_at, values} ->
@@ -162,13 +207,23 @@ defmodule Lasso.PrometheusFrozenHeadTest do
     assert List.last(covered) and List.last(alerted),
            "the pair did not end firing: #{show(trace)}"
 
+    %{answered_at: answered_at, compared_at: compared_at} = Agent.get(route.chain, & &1)
+
+    # The upstreams group answers by time, not by the product's rounds, so they can miss a
+    # comparison it made. The cap of two 5 s rounds keeps that from excusing a longer gap.
+    uncompared_s = min((answered_at["faulty"] - compared_at) / 1_000, 10)
+
+    # Each edge of the gap can fall up to one scrape step late.
     expression_gap = uncovered_s(trace, covered)
     alert_gap = uncovered_s(trace, alerted)
-    assert expression_gap <= 2, "#{expression_gap} s with neither rule true: #{show(trace)}"
+
+    assert expression_gap <= uncompared_s + 2,
+           "#{expression_gap} s with neither rule true, #{uncompared_s} s of answers no round " <>
+             "compared: #{show(trace)}"
 
     # The lag rule resolves when its sample disappears and head_observed then waits out its own
     # `for: 10s`; the margin covers the scrape step.
-    assert alert_gap <= @rule_for_s + 3,
+    assert alert_gap <= uncompared_s + @rule_for_s + 3,
            "#{alert_gap} s with neither alert firing: #{show(trace)}"
   end
 
@@ -390,8 +445,14 @@ defmodule Lasso.PrometheusFrozenHeadTest do
       start_supervised!(
         {Agent,
          fn ->
+           now = System.monotonic_time(:millisecond)
+
            %{
-             started_at: System.monotonic_time(:millisecond),
+             started_at: now,
+             round_at: now,
+             round_head: 1_000,
+             answered_at: Map.new(@providers, &{&1, now - 1}),
+             compared_at: now,
              block_time_ms: block_time_ms,
              modes: Map.new(@providers, &{&1, :live})
            }
@@ -405,7 +466,10 @@ defmodule Lasso.PrometheusFrozenHeadTest do
         {:ok, _} =
           Plug.Cowboy.http(Upstream, [chain_id: chain_id, chain: chain, provider: provider],
             ref: ref,
-            port: 0
+            port: 0,
+            # Cowboy closes a connection idle for 5 s by default, just as the next round's poll
+            # reuses it.
+            protocol_options: [request_timeout: :infinity]
           )
 
         ws_port =

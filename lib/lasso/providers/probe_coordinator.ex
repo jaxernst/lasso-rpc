@@ -14,7 +14,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
     is not probed
   - Exponential backoff per-instance on failure (2s base, 30s max, ±20% jitter)
   - Rate-limited providers back off to 30s
-  - Auth-failed providers (401/402) back off to 120s
+  - Auth-failed providers (401) back off to 120s
   - An instance has at most one probe in flight
   - An instance whose request timed out is probed on the next tick, beside the
     scheduled visit, in the order instances were marked due
@@ -23,6 +23,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
   - Two consecutive probe timeouts open the instance's HTTP circuit; probes never
     close a circuit or count toward its probation
   - A probe refused locally before it is sent stays due
+  - `Lasso.Providers.ProbeTelemetry` reports each probe that was sent
 
   ## ETS Write Partitioning
 
@@ -32,7 +33,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
   - `{:health_block_sync, id}` — HttpStrategy (block sync polling)
   - `{:health_routing, id}` — Observability (real request outcomes)
   - `{:ws_status, id}` — WebSocket Connection
-  - `{:rate_limit, id, transport}` — Observability + ProbeCoordinator (write-if-earlier)
+  - `{:rest, id, transport}` — `InstanceState.rest/4`, for every source of a refusal or answer
   """
 
   use GenServer
@@ -40,9 +41,13 @@ defmodule Lasso.Providers.ProbeCoordinator do
 
   alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Core.Support.CircuitBreaker.Snapshot
+  alias Lasso.Core.Support.ErrorClassifier, as: ClientErrorClassifier
   alias Lasso.Discovery.ErrorClassifier
-  alias Lasso.Providers.{Catalog, ChainIdentity, InstanceState, ObservationPolicy, RestartCounter}
+  alias Lasso.Providers.{Catalog, ChainIdentity, InstanceState, ObservationPolicy}
+  alias Lasso.Providers.{ProbeTelemetry, RestartCounter}
   alias Lasso.RPC.Transport.HTTP.Client.Finch, as: BoundedHTTP
+  alias LassoCore.Classify
+  alias LassoCore.Classify.RetryAfter
 
   @tick_interval_ms 200
   @default_timeout_ms 5_000
@@ -160,10 +165,8 @@ defmodule Lasso.Providers.ProbeCoordinator do
   end
 
   @impl true
-  def handle_info({ref, {instance_id, result}}, state) when is_reference(ref) do
-    Process.demonitor(ref, [:flush])
-    handle_probe_result(instance_id, result, state)
-  end
+  def handle_info({:probe_result, instance_id, result}, state),
+    do: handle_probe_result(instance_id, result, state)
 
   @impl true
   def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
@@ -209,11 +212,8 @@ defmodule Lasso.Providers.ProbeCoordinator do
             due_sent_monotonic: due_wait_from(inst, result)
         }
 
-        # The breaker's own state, not the routing view: a restarted breaker reads as half-open
-        # to routing while it stays open with its recovery deadline.
-        if updated.probe_timeouts >= @probe_timeouts_to_open and timeout?(result) and
-             not match?({:ok, %{state: :open}}, Snapshot.lookup({instance_id, :http})),
-           do: CircuitBreaker.open({instance_id, :http})
+        if updated.probe_timeouts >= @probe_timeouts_to_open and timeout?(result),
+          do: open_circuit(instance_id)
 
         state =
           state
@@ -222,6 +222,20 @@ defmodule Lasso.Providers.ProbeCoordinator do
           |> maybe_clear_restart_count(result)
 
         {:noreply, state}
+    end
+  end
+
+  # The breaker's own state, not the routing view: a restarted breaker reads as half-open to
+  # routing while it stays open with its recovery deadline. A transition since the snapshot wins
+  # over the open. With no snapshot there is no state to judge, and no request is admitted either.
+  # The streak stands in both cases, so the next timeout asks again from a fresh snapshot.
+  defp open_circuit(instance_id) do
+    case Snapshot.lookup({instance_id, :http}) do
+      {:ok, %{state: state} = snapshot} when state != :open ->
+        CircuitBreaker.open_if_unchanged(snapshot)
+
+      _open_or_missing ->
+        :ok
     end
   end
 
@@ -453,13 +467,23 @@ defmodule Lasso.Providers.ProbeCoordinator do
         headers = Map.get(instance, :headers, [{"content-type", "application/json"}])
 
         observation = ChainIdentity.capture(instance_id, snapshot)
+        profiles = Catalog.get_instance_refs(snapshot, instance_id)
+        coordinator = self()
 
-        task =
-          Task.Supervisor.async_nolink(Lasso.TaskSupervisor, fn ->
-            do_http_probe(instance_id, url, chain_id, headers, observation)
+        # The result is sent before its event, so a slow telemetry handler can't hold it up.
+        {:ok, pid} =
+          Task.Supervisor.start_child(Lasso.TaskSupervisor, fn ->
+            request = probe_request(url, headers)
+            budget = request_budget(instance_id)
+
+            # The deadline starts here, once the request is ready to send.
+            probe = ProbeTelemetry.start(instance_id, chain_id, profiles, @default_timeout_ms)
+            result = do_http_probe(probe, request, budget, observation)
+            send(coordinator, {:probe_result, instance_id, result})
+            ProbeTelemetry.stop(probe, result)
           end)
 
-        mark_probe_attempt(state, instance_id, %{inst | probe_ref: task.ref}, now)
+        mark_probe_attempt(state, instance_id, %{inst | probe_ref: Process.monitor(pid)}, now)
 
       _ ->
         state
@@ -479,44 +503,53 @@ defmodule Lasso.Providers.ProbeCoordinator do
     %{state | instances: Map.put(state.instances, instance_id, updated_inst)}
   end
 
-  defp do_http_probe(instance_id, url, chain_id, headers, observation) do
+  defp probe_request(url, headers) do
     body =
       Jason.encode!(%{"jsonrpc" => "2.0", "method" => "eth_chainId", "params" => [], "id" => 1})
 
-    request = Finch.build(:post, url, headers, body)
+    Finch.build(:post, url, headers, body)
+  end
+
+  defp request_budget(instance_id) do
+    case Catalog.get_instance(instance_id) do
+      {:ok, config} -> Map.get(config, :request_budget_handle)
+      _ -> nil
+    end
+  end
+
+  defp do_http_probe(probe, request, budget, observation) do
+    %{instance_id: instance_id, chain_id: chain_id, dispatch: dispatch} = probe
+    sent_ms = System.monotonic_time(:millisecond)
 
     result =
       run_probe_request(fn ->
         BoundedHTTP.bounded_request(
           request,
           [
-            receive_timeout: @default_timeout_ms,
+            deadline_us: dispatch.deadline_us,
+            attempt_dispatch: dispatch,
             upstream_instance_id: instance_id,
-            request_budget:
-              case Catalog.get_instance(instance_id) do
-                {:ok, config} -> Map.get(config, :request_budget_handle)
-                _ -> nil
-              end
+            request_budget: budget
           ],
-          &handle_probe_response_with_cooldown(&1, instance_id, chain_id, observation)
+          &handle_probe_response_with_cooldown(&1, instance_id, chain_id, observation, sent_ms)
         )
       end)
 
     # Only the response handler returns a tagged result; any error before it is a local refusal
     # that sent nothing, and an exit is a probe that may have reached the upstream.
     case result do
-      {^instance_id, _probed} -> result
-      {:error, {:request_exit, _} = reason} -> {instance_id, {:failure, reason}}
-      {:error, _refused} -> {instance_id, :refused}
+      {^instance_id, probed} -> probed
+      {:error, {:request_exit, _} = reason} -> {:failure, reason}
+      {:error, _refused} -> :refused
     end
   end
 
-  defp handle_probe_response_with_cooldown(response, instance_id, chain_id, observation) do
+  defp handle_probe_response_with_cooldown(response, instance_id, chain_id, observation, sent_ms) do
     result = handle_http_probe_response(response, instance_id, chain_id, observation)
 
     case {result, response} do
       {{^instance_id, {:rate_limited, _}}, {:ok, payload}} ->
-        InstanceState.record_rate_limit(instance_id, :http, probe_cooldown_ms(payload))
+        InstanceState.rest(instance_id, :http, {:refused, probe_rest_ms(payload)}, sent_ms)
 
       _ ->
         :ok
@@ -525,21 +558,26 @@ defmodule Lasso.Providers.ProbeCoordinator do
     result
   end
 
-  # The upstream's own retry hint bounds the cooldown; without one it matches a client 429's.
-  defp probe_cooldown_ms(payload) do
-    case ErrorClassifier.parse_retry_after(Map.get(payload, :headers), Map.get(payload, :body)) do
-      retry_after when is_integer(retry_after) and retry_after > 0 ->
-        min(retry_after, 2_147_483_647)
+  # A probe's refusal rests the provider by the same rule as a client read's.
+  defp probe_rest_ms(%{status: status, body: body} = payload) do
+    stated =
+      payload
+      |> Map.get(:headers)
+      |> ErrorClassifier.parse_retry_after(body)
 
-      _none ->
-        @rate_limit_backoff_ms
-    end
+    {data, message} =
+      case json_rpc_error(body) do
+        %{} = error -> {error["data"], message(error)}
+        nil -> {nil, body}
+      end
+
+    RetryAfter.asked_rest(:rate_limit, stated, status, data, message)
   end
 
   defp handle_http_probe_response(response, instance_id, chain_id, observation) do
     case response do
       {:ok, %{status: status, body: resp_body}} when status in 200..299 ->
-        case classify_response_body(resp_body, chain_id) do
+        case classify_response_body(resp_body, status, chain_id) do
           :ok ->
             ChainIdentity.record(observation, :verified)
             write_probe_success(instance_id)
@@ -559,16 +597,16 @@ defmodule Lasso.Providers.ProbeCoordinator do
             {instance_id, {:failure, {:json_rpc_error, reason}}}
         end
 
-      {:ok, %{status: status}} when status in [401, 402] ->
+      {:ok, %{status: 401 = status}} ->
         write_probe_auth_failure(instance_id, status)
         {instance_id, {:auth_failed, status}}
 
-      {:ok, %{status: status}} when status in [403, 429] ->
+      {:ok, %{status: status}} when status in [402, 403, 429] ->
         write_probe_success(instance_id)
         {instance_id, {:rate_limited, status}}
 
       {:ok, %{status: status, body: resp_body}} when status in 500..599 ->
-        if rate_limit_in_body?(resp_body) do
+        if refusal_body?(resp_body, status) do
           write_probe_success(instance_id)
           {instance_id, {:rate_limited, status}}
         else
@@ -594,18 +632,11 @@ defmodule Lasso.Providers.ProbeCoordinator do
     :exit, reason -> {:error, {:request_exit, reason}}
   end
 
-  @rate_limit_codes [-32_005, -32_007, -32_029]
-
-  defp classify_response_body(body, chain_id) when is_binary(body) do
+  defp classify_response_body(body, status, chain_id) when is_binary(body) do
     case Jason.decode(body) do
-      {:ok, %{"error" => %{"code" => code, "message" => msg}}} when code in @rate_limit_codes ->
-        {:rate_limited, "#{code}: #{msg}"}
-
-      {:ok, %{"error" => %{"code" => code, "message" => msg}}} ->
-        {:error, "#{code}: #{msg}"}
-
-      {:ok, %{"error" => %{"message" => msg}}} ->
-        {:error, msg}
+      {:ok, %{"error" => %{} = error}} ->
+        reason = error_reason(error)
+        if refusal?(error, status), do: {:rate_limited, reason}, else: {:error, reason}
 
       # Only a readable chain ID can prove the wrong chain; a malformed answer is an ordinary
       # failure, which leaves admission unchanged.
@@ -624,14 +655,49 @@ defmodule Lasso.Providers.ProbeCoordinator do
     end
   end
 
-  defp classify_response_body(_, _chain_id), do: {:error, "empty response body"}
+  defp classify_response_body(_, _status, _chain_id), do: {:error, "empty response body"}
 
-  defp rate_limit_in_body?(body) when is_binary(body) do
-    lower = String.downcase(body)
-    String.contains?(lower, "rate limit") or String.contains?(lower, "too many requests")
+  # An upstream can put any JSON value in these fields.
+  defp error_reason(%{"code" => code, "message" => msg}) when is_integer(code) and is_binary(msg),
+    do: "#{code}: #{msg}"
+
+  defp error_reason(%{"message" => msg}) when is_binary(msg), do: msg
+  defp error_reason(_error), do: "JSON-RPC error"
+
+  # A probe's reply is a refusal by the same classifier as a client read's.
+  defp refusal?(%{"code" => code} = error, status) when is_integer(code) do
+    classification =
+      ClientErrorClassifier.classify(code, message(error),
+        data: error["data"],
+        http_status: status,
+        emit?: false
+      )
+
+    classification.control_category == :rate_limit
   end
 
-  defp rate_limit_in_body?(_), do: false
+  defp refusal?(error, _status), do: Classify.categorize(nil, message(error)) == :rate_limit
+
+  defp message(%{"message" => message}) when is_binary(message), do: message
+  defp message(_error), do: nil
+
+  defp refusal_body?(body, status) when is_binary(body) do
+    case json_rpc_error(body) do
+      %{} = error -> refusal?(error, status)
+      nil -> Classify.categorize(nil, body) == :rate_limit
+    end
+  end
+
+  defp refusal_body?(_body, _status), do: false
+
+  defp json_rpc_error(body) when is_binary(body) do
+    case Jason.decode(body) do
+      {:ok, %{"error" => %{} = error}} -> error
+      _not_json_rpc_error -> nil
+    end
+  end
+
+  defp json_rpc_error(_body), do: nil
 
   defp write_probe_success(instance_id) do
     existing = read_existing_probe(instance_id)

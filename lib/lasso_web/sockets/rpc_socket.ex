@@ -20,7 +20,7 @@ defmodule LassoWeb.RPCSocket do
   require Logger
 
   alias Lasso.RPC.Response.Capacity
-  alias Lasso.Config.{ConfigStore, ProfileValidator}
+  alias Lasso.Config.{ConfigStore, MethodPolicy, ProfileValidator}
   alias Lasso.Core.Request.ByteBudget
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.JSONRPC.RequestValidator
@@ -540,7 +540,11 @@ defmodule LassoWeb.RPCSocket do
   defp handle_batch(requests, state, started, reservation) do
     if requests == [] or length(requests) > Helpers.max_batch_requests() do
       ByteBudget.release(reservation)
-      error = JError.new(-32_600, "Invalid Request")
+
+      error =
+        if requests == [],
+          do: JError.new(-32_600, "Invalid Request"),
+          else: Helpers.batch_too_large(length(requests))
 
       if RequestOutcome.configured?() do
         op_id = RequestContext.new_request_id()
@@ -618,7 +622,8 @@ defmodule LassoWeb.RPCSocket do
           {id, respond?,
            %{
              work: %{work | batch_position: index},
-             deadline_us: ItemOwner.deadline(work),
+             arrived_us: started,
+             timeout_ms: MethodPolicy.timeout_for(method, work.profile, work.chain_id),
              meta: lasso_meta_mode(rpc["lasso_meta"])
            }}
 

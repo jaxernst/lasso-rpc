@@ -24,6 +24,13 @@
                                    error_code => -32005,
                                    error_category => rate_limit,
                                    retry_after_ms => 600000}}}}.
+%% A spent plan's hour is reported whole.
+{normalized_report,[402,quota,0,{some,3600000}],
+                   {ok,{terminal,response,
+                                 #{response_kind => error,io_duration_us => 0,
+                                   error_code => 402,
+                                   error_category => quota,
+                                   retry_after_ms => 3600000}}}}.
 {failed_status,[404],{ok,client_error}}.
 {failed_status,[408],{ok,server_error}}.
 {failed_status,[500],{ok,server_error}}.

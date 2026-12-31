@@ -4,7 +4,7 @@ defmodule LassoShared.MixProject do
   def project do
     [
       app: :lasso_shared,
-      version: "0.16.2",
+      version: "0.17.0",
       elixir: "~> 1.17",
       # Read only when this project compiles on its own; a dependency uses its parent's.
       build_path: "../_build/lasso_shared",
