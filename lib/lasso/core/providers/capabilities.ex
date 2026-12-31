@@ -105,6 +105,13 @@ defmodule Lasso.RPC.Providers.Capabilities do
       end
   end
 
+  @doc "Whether `methods` can be an allow list: at least one name, each with at most a final `*`."
+  @spec allow_list?(term()) :: boolean()
+  def allow_list?([_ | _] = methods), do: Enum.all?(methods, &method_name?/1)
+  def allow_list?(_methods), do: false
+
+  defp method_name?(name), do: is_binary(name) and name =~ ~r/\A[^*]+\*?\z/
+
   defp matches_any?(patterns, method), do: Enum.any?(patterns, &method_matches?(&1, method))
 
   defp method_matches?(pattern, method) do
@@ -416,7 +423,7 @@ defmodule Lasso.RPC.Providers.Capabilities do
       raise "Provider #{inspect(provider_id)}: #{field} must be a list of strings."
     end
 
-    if pattern = Enum.find(methods, &(not (&1 =~ ~r/\A[^*]+\*?\z/))) do
+    if pattern = Enum.find(methods, &(not method_name?(&1))) do
       raise "Provider #{inspect(provider_id)}: #{field} entry #{inspect(pattern)} " <>
               "must be a method name, optionally ending in one *."
     end

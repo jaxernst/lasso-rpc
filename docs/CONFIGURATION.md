@@ -580,12 +580,13 @@ capabilities:
 
 - **The whole endpoint.** Give every provider on a chain the same list. Any other
   method is refused with `-32601` and no upstream call, with one exception. When
-  `eth_sendRawTransaction` is refused on a chain without a `sends` route, the
-  transaction is never sent, but Lasso may look up its hash on a provider that allows
-  `eth_getTransactionByHash`. If that provider already has the transaction, the client
-  gets the hash instead of the error.
+  `eth_sendRawTransaction` is refused and no [route](ROUTING.md#routes) applies to it,
+  the transaction is never sent, but Lasso may look up its hash on a provider that
+  allows `eth_getTransactionByHash`. If that provider already has the transaction, the
+  client gets the hash instead of the error.
 - **Batches.** Each entry is checked on its own, over HTTP and WebSocket. A
-  refused entry gets its own error and the rest are served.
+  refused entry gets its own error and the rest are served. An
+  `eth_sendRawTransaction` entry has the exception above.
 - **Subscriptions.** `eth_subscribe` must be in the list for a provider to carry
   client subscriptions. If no WebSocket provider may, a new subscription is refused
   with `-32601`. When a [route](ROUTING.md) covers `eth_subscribe`, only a
@@ -597,7 +598,8 @@ capabilities:
 - **Lasso's own reads.** Head polls and Lasso's own `newHeads` subscription follow the
   list too. A provider whose list leaves out `eth_blockNumber` is not polled for its
   head. One whose list leaves out `eth_subscribe` gets no background `newHeads`
-  subscription, and its head polls keep their normal interval. When profiles share an
+  subscription, and its head polls, if it may serve `eth_blockNumber`, keep their normal
+  interval. When profiles share an
   upstream, its head polls and its subscription each continue while any of them allows
   and wants it.
 - **Calls the list doesn't stop.** Lasso can still send a provider these methods when
@@ -609,14 +611,15 @@ capabilities:
     that got it.
   - `eth_blockNumber` and the block or log reads that fill a gap in a client's
     subscription.
-  - `eth_subscribe`, once, when Lasso's own `newHeads` subscription was already waiting
-    to go out as a reload took `eth_subscribe` off the list.
+  - `eth_subscribe`, once for each subscription that was already waiting to go out as a
+    reload took `eth_subscribe` off the list: Lasso's own `newHeads` or a client's
+    `newHeads` or `logs`.
   - `eth_unsubscribe`, to close a subscription Lasso opened before a reload.
 - **`eth_chainId`.** Lasso answers it from its configuration, so a list doesn't refuse
   it. The one exception is an HTTP request pinned to a provider, which asks that
   provider and follows its list.
-- **Profiles a host publishes.** `supported_methods` must be a list under its atom key.
-  Lasso refuses the profile otherwise.
+- **Profiles a host publishes.** `supported_methods` must be under its atom key and
+  follow the same rules as in a file. Lasso refuses the profile otherwise.
 - **Patterns.** A `*` may only end a name. A `*` elsewhere, a bare `*` or an empty
   name fails the load, and so does an empty `supported_methods`.
 

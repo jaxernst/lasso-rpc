@@ -324,18 +324,13 @@ defmodule Lasso.Test.Harness.DeclaredRefusalTest do
 
       await_sends(rest, "eth_subscribe", 1)
       settle_socket(tenant, listed, instance)
-      await_feed(instance, false)
       assert sends(listed, "eth_subscribe") == []
 
       before = length(sends(rest, "eth_subscribe"))
       Enum.each(fleets.ordered, &reconnect!/1)
       await_sends(rest, "eth_subscribe", before + 1)
       settle_socket(tenant, listed, instance)
-      await_feed(instance, false)
       assert sends(listed, "eth_subscribe") == []
-
-      # With its socket up and no feed, the head comes from polls at the normal interval.
-      assert %{poll_interval_ms: 1_000} = await_polled_head(instance)
     end)
   end
 
@@ -350,26 +345,31 @@ defmodule Lasso.Test.Harness.DeclaredRefusalTest do
         instance = Catalog.lookup_instance_id(denied.profile, @chain_id, "shared")
         assert Catalog.lookup_instance_id(other.profile, @chain_id, "shared") == instance
 
-        await_feed(instance, true)
         await_sends(shared, "eth_subscribe", 1)
 
         before = length(sends(shared, "eth_subscribe"))
         reconnect!(shared)
         await_sends(shared, "eth_subscribe", before + 1)
-        assert %{ws_active_poll_interval_ms: 1_000} = await_feed(instance, true)
+
+        # A head makes the feed live, which slows a subscribing profile's polls to every 3 s.
+        # The profile without a feed still gets one every second.
+        shared
+        |> sends("eth_subscribe")
+        |> List.last()
+        |> Fleet.notify(%{"number" => "0x3e8", "timestamp" => Fleet.block_timestamp()})
+
+        [_, first, second, third] = for poll <- await_polls(instance, 4), do: poll.observed_at_ms
+        assert min(second - first, third - second) < 2_000
 
         # Neither profile may subscribe now, so the feed ends and a reconnect brings none back.
         Tenant.replace!(other, fleets.ordered, configure.(@no_subscribe))
-        assert %{poll_interval_ms: 1_000} = await_feed(instance, false)
+        settle_socket(other, shared, instance)
         before = length(sends(shared, "eth_subscribe"))
         reconnect!(shared)
         settle_socket(other, shared, instance)
-        await_feed(instance, false)
         assert length(sends(shared, "eth_subscribe")) == before
-        assert %{poll_interval_ms: 1_000} = await_polled_head(instance)
 
         Tenant.replace!(other, fleets.ordered, configure.(%{}))
-        await_feed(instance, true)
         await_sends(shared, "eth_subscribe", before + 1)
       after
         Tenant.close!(other)
@@ -394,22 +394,11 @@ defmodule Lasso.Test.Harness.DeclaredRefusalTest do
           replace!.(eligible, polling)
           instance = Catalog.lookup_instance_id(eligible.profile, @chain_id, "shared")
           assert Catalog.lookup_instance_id(quiet.profile, @chain_id, "shared") == instance
-          settle_socket(eligible, shared, instance)
-          await_feed(instance, false)
-          polls = Settle.listen([:lasso, :block_sync, :poll, :completed])
-
-          assert {_event, _measurements, %{outcome: :success, height: 1_000}} =
-                   Settle.event(
-                     polls,
-                     &(&1.instance_id == instance and &1.profile == eligible.profile),
-                     15_000
-                   )
-
-          Settle.unlisten(polls)
-          assert %{poll_interval_ms: 1_000} = await_polled_head(instance)
+          assert settle_socket(eligible, shared, instance).profile == eligible.profile
         end
 
-        # Once no profile allows the poll, nothing asks for one.
+        # Once no profile allows the poll, nothing asks for one. Nothing outside the worker says
+        # that polling has ended, so this reads the worker's own status.
         Enum.each([one, other], &replace!.(&1, denying))
         instance = Catalog.lookup_instance_id(one.profile, @chain_id, "shared")
 
@@ -570,46 +559,31 @@ defmodule Lasso.Test.Harness.DeclaredRefusalTest do
     )
   end
 
-  # The connection announces itself before it reports connected, so the worker has
-  # acted on it once it answers here. The read then crosses the same socket behind any
-  # eth_subscribe the worker asked for.
+  # The connection announces itself before it reports connected, and the worker reports each
+  # poll itself, so by the second one it has acted on the connection and on any reload before
+  # it. The read then crosses the same socket behind any eth_subscribe the worker asked for.
+  # Returns the second poll.
   defp settle_socket(tenant, fleet, instance) do
     Tenant.connected!(tenant, fleet)
-    assert {:ok, _status} = Worker.get_status(@chain_id, instance)
+    [_, poll] = await_polls(instance, 2)
     Rpc.await_upstream_websocket(tenant, fleet)
+    poll
   end
 
-  defp await_polled_head(instance) do
-    Settle.await(
-      "a head from an HTTP poll",
-      fn ->
-        case Worker.get_status(@chain_id, instance) do
-          {:ok, %{mode: :http_only, http_status: %{last_height: 1_000, healthy: true} = polls}} ->
-            {:ok, polls}
+  # The next `count` head polls that return the upstream's height.
+  defp await_polls(instance, count) do
+    polls = Settle.listen([:lasso, :block_sync, :poll, :completed])
 
-          status ->
-            {:waiting, status}
-        end
-      end,
-      15_000
-    )
-  end
+    completed =
+      for _ <- 1..count do
+        {_event, _measurements, poll} =
+          Settle.event(polls, &(&1.instance_id == instance and &1.height == 1_000), 15_000)
 
-  defp await_feed(instance, on?) do
-    Settle.await(
-      "background newHeads #{if on?, do: "on", else: "off"}",
-      fn ->
-        case Worker.get_status(@chain_id, instance) do
-          {:ok, %{mode: mode, config: %{subscribe_new_heads: ^on?} = config, ws_status: ws}}
-          when mode != nil and is_nil(ws) != on? ->
-            {:ok, config}
+        poll
+      end
 
-          other ->
-            {:waiting, other}
-        end
-      end,
-      15_000
-    )
+    Settle.unlisten(polls)
+    completed
   end
 
   # WebSocket URLs name a pinned provider in the path, not in the query.

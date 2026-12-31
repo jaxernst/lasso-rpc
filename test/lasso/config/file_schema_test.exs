@@ -201,16 +201,20 @@ defmodule Lasso.Config.FileSchemaTest do
     end
   end
 
-  test "a published allow list must be a list under its atom key", ctx do
-    write_profile(ctx, body())
+  test "a published allow list follows the file's rules, under its atom key", ctx do
+    write_profile(
+      ctx,
+      body("url: https://rpc.example.com", "routes: {eth_call: {only: [primary]}}")
+    )
+
     assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
     chain = spec.chains["local"]
 
-    publish = fn capabilities ->
+    publish = fn capabilities, routing ->
       providers = Enum.map(chain.providers, &%{&1 | capabilities: capabilities})
 
       Lasso.Config.ConfigStore.validate_profile_specs([
-        put_in(spec.chains["local"].providers, providers)
+        put_in(spec.chains["local"], %{chain | providers: providers, routing: routing})
       ])
     end
 
@@ -222,7 +226,7 @@ defmodule Lasso.Config.FileSchemaTest do
           %{"unsupported_methods" => ["eth_getLogs"]},
           %{unsupported_methods: nil}
         ] do
-      assert :ok = publish.(capabilities)
+      assert :ok = publish.(capabilities, nil)
     end
 
     for capabilities <- [
@@ -232,9 +236,17 @@ defmodule Lasso.Config.FileSchemaTest do
           %{supported_methods: "eth_getLogs"},
           %{supported_methods: MapSet.new(["eth_getLogs"])},
           %{supported_methods: %{"eth_getLogs" => true}},
-          %{supported_methods: nil}
-        ] do
-      assert {:error, {:invalid_supported_methods, "local", "primary"}} = publish.(capabilities)
+          %{supported_methods: nil},
+          %{supported_methods: ["*"]},
+          %{supported_methods: []},
+          %{supported_methods: [123]},
+          %{supported_methods: [""]},
+          %{supported_methods: ["eth_*Block"]}
+        ],
+        # A route that names the provider matches its method against the list.
+        routing <- [nil, chain.routing] do
+      assert {:error, {:invalid_supported_methods, "local", "primary"}} =
+               publish.(capabilities, routing)
     end
   end
 
