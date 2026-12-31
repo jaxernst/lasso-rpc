@@ -3657,13 +3657,18 @@ defmodule Lasso.Integration.LogEvidenceTest do
     end
 
     test "an answer past the bytes a node keeps is served and dropped", %{chain: chain} do
-      padding = String.duplicate(" ", 16 * 1_024 * 1_024)
-      logs = {:raw, padding <> Jason.encode!(expected())}
-      add_upstreams(chain, [{"a", logs, block()}, {"b", [], block()}])
+      gate = :counters.new(1, [])
+      logs = {:raw, String.duplicate(" ", 6 * 1_024 * 1_024) <> Jason.encode!(expected())}
+      add_upstreams(chain, [{"a", logs, block()}, {"b", [], {:gated, gate, block()}}])
 
-      assert get_logs(chain, %{"address" => @wanted})["result"] == expected()
+      for _request <- 1..3,
+          do: assert(get_logs(chain, %{"address" => @wanted})["result"] == expected())
+
       assert_receive {:dropped, :bytes}
-      assert calls() == %{{"a", "eth_getLogs"} => 1}
+      refute_received {:dropped, _}
+
+      :counters.add(gate, 1, 1)
+      for _check <- 1..2, do: assert_verdict(:matched, :independent)
       await_no_check()
     end
 
