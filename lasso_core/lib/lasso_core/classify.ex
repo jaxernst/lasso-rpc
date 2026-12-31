@@ -619,7 +619,7 @@ defmodule LassoCore.Classify do
 
   @one_request_scope Regex.compile!(
                        "\\b(?:ranges?|intervals?|older than|batch(?:es)?|block count|" <>
-                         "(?:[0-9,]+k?|many|requested|max(?:imum)?|number of)[\\s-]+blocks|" <>
+                         "(?:[0-9,]+k?|many|requested|allowed|max(?:imum)?|number of)[\\s-]+blocks|" <>
                          "size|payload|gas|depth|lookback|simulat\\w*|" <>
                          "per[\\s-]+(?:request|call|query))\\b",
                        ""

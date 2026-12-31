@@ -72,6 +72,8 @@
 {'plan_spent?',[<<"Too many blocks requested, exceeds the daily limit">>],{ok,false}}.
 {'plan_spent?',[<<"Number of blocks exceeds the allowance for your plan">>],{ok,false}}.
 {'plan_spent?',[<<"10,000 blocks exceeds the allowance for your plan">>],{ok,false}}.
+{'plan_spent?',[<<"Maximum allowed blocks for your plan exceeded">>],{ok,false}}.
+{'plan_spent?',[<<"Maximum allowed blocks exceeds the allowance for your plan">>],{ok,false}}.
 {'plan_spent?',[<<"requested range exceeds the limit for your plan">>],{ok,false}}.
 {'plan_spent?',[<<"logs older than 1 day exceed your plan, please upgrade">>],{ok,false}}.
 {'plan_spent?',[<<"batch size exceeds the monthly plan maximum">>],{ok,false}}.
