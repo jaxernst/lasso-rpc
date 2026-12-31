@@ -6,11 +6,12 @@ defmodule Lasso.ChainSleepIntegrationTest do
   """
   use ExUnit.Case, async: false
 
+  alias Lasso.BlockSync.Strategies.HttpStrategy
   alias Lasso.Config.Backend.File, as: FileBackend
   alias Lasso.Config.ConfigStore
   alias Lasso.Operator.Commands
   alias Lasso.Core.Streaming.ClientSubscriptionRegistry
-  alias Lasso.Providers.{Catalog, ChainIdentity, ChainSleep, ProbeCoordinator}
+  alias Lasso.Providers.{Catalog, ChainIdentity, ChainSleep, InstanceState, ProbeCoordinator}
 
   @moduletag :integration
   @moduletag :tmp_dir
@@ -233,6 +234,21 @@ defmodule Lasso.ChainSleepIntegrationTest do
 
     assert_quiet(:alpha, 1_000)
     refute_received {:chain, :woke}
+  end
+
+  test "a queued head poll on a sleeping chain does not count as a provider failure",
+       %{dir: dir} do
+    start!(dir, "alpha://#{key(:alpha)}")
+    instance = Catalog.lookup_instance_id("public", 8453, "alpha")
+    previous_health = InstanceState.read_block_sync_health(instance)
+    {:ok, strategy} = HttpStrategy.start(8453, instance, [])
+    round = make_ref()
+
+    assert {:polling, _strategy} = HttpStrategy.poll(strategy, {self(), round})
+    assert_receive {:round_answer, ^round, ^instance, _, :error}
+
+    assert InstanceState.read_block_sync_health(instance) == previous_health
+    assert_quiet(:alpha, 300)
   end
 
   test "a rejected identity is not rechecked while all its profiles sleep", %{dir: dir} do

@@ -686,12 +686,14 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
 
     entries =
       for profile <- profiles,
-          ChainSleep.awake?(profile, chain_id),
           %{instance_id: ^instance_id, provider_id: provider_id} <-
             Catalog.get_profile_providers(profile, chain_id),
           do: {profile, provider_id}
 
-    route = Enum.find(entries, List.first(entries), &may_poll?(&1, chain_id))
+    awake_entries =
+      Enum.filter(entries, fn {profile, _} -> ChainSleep.awake?(profile, chain_id) end)
+
+    route = Enum.find(awake_entries, List.first(awake_entries), &may_poll?(&1, chain_id))
 
     case route do
       {profile, provider_id}
@@ -699,6 +701,10 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
         if Catalog.snapshot() == snapshot,
           do: {:ok, profile, provider_id, profiles},
           else: {:error, :route_changed}
+
+      nil when entries != [] ->
+        # A queued round can arrive after the last referring chain went to sleep.
+        {:error, :local_refusal}
 
       nil ->
         {:error, :no_provider_id}
