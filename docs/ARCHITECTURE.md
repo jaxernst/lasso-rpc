@@ -698,8 +698,8 @@ each holds, what it claims and how operator keys are inferred (`SiblingLast.oper
 the request was sent under, and is absent at `off`, so a request there gets the same `log_check`
 as without the check, and the ordinary row filter check still runs. At `after` it doesn't say the
 answer was checked: the answer left first, and may not have been drawn or may have been dropped.
-This release accepts only `off` and `after`, so `completeness` and `log_contents` are always
-`unverified`, and `checked_blocks` and `evidence_basis` are absent.
+`completeness` and `log_contents` are then `unverified`, and `checked_blocks` and `evidence_basis`
+absent. An answer at `full` can be unverified too.
 `canonicality` stays `unverified`. Any other answer,
 including a held answer served after its alternates failed, keeps all three `unverified`. A
 matched empty result shows only that no returned row broke the filter, not that the range has
@@ -786,9 +786,8 @@ answer is compared only after passing it, and one that fails it is a failed atte
 
 ### Log evidence check
 
-This release refuses a profile that sets `verify_logs: full` when it loads or is published, so no
-answer is checked before it's served. What this section says of `full` describes the code kept for
-it, which `verify_logs: after` runs behind the answer, as the end of the section says.
+At `verify_logs: full` the check runs before the answer is served, as this section describes. At
+`after` the same check runs behind the answer, as the end of the section says.
 
 The check is opt-in per chain of a profile: it runs only when the chain of the profile a
 request is routed under sets `verify_logs`, read once, by `LogEvidence.decide/1`, from the

@@ -2137,6 +2137,30 @@ defmodule Lasso.Integration.LogEvidenceTest do
     end
   end
 
+  # Known limit: nothing proves a transaction hash, so two operators can agree on a wrong one.
+  for {label, by_hash?} <- [{"number", false}, {"hash", true}] do
+    test "two operators' same wrong hashes replace a right answer by #{label}, unverified",
+         %{chain: chain} do
+      add_upstreams(chain, [
+        {"a", expected(), block()},
+        {"x", :server_error, renamed_block()},
+        {"y", renamed(expected()), renamed_block(), %{request_budget: @budget.request_budget}}
+      ])
+
+      filter =
+        if unquote(by_hash?),
+          do: %{"address" => @wanted, "blockHash" => block()["header"]["hash"]},
+          else: %{"address" => @wanted}
+
+      response = get_logs(chain, filter, meta_path(chain), not unquote(by_hash?))
+      assert response["result"] == renamed(expected())
+      assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+      assert_verdict({:unverified, :transaction_hash_mismatch}, :independent)
+      # Its own check matched; the reply is unverified because the upstreams disagreed.
+      assert_verdict(:matched, :independent)
+    end
+  end
+
   test "wrong hashes by hash aren't verified on their own upstream's block", %{chain: chain} do
     add_upstreams(chain, [{"x", renamed(expected()), renamed_block()}])
     by_hash = %{"address" => @wanted, "blockHash" => block()["header"]["hash"]}
@@ -4663,30 +4687,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
       ChainHelper.put_chain(profile, chain, %{
         display_name: "Log evidence",
         providers: [],
-        verify_logs: publishable(profile, chain, level)
+        verify_logs: level
       })
-
-    raise_to_full()
-  end
-
-  # No profile may set `full`. A chain the test runs at it is published at `off`, and its routing
-  # plan is raised in the published snapshot after each publication.
-  defp publishable(profile, chain, level) do
-    Process.put({:full, profile, chain}, level == "full")
-    if level == "full", do: "off", else: level
-  end
-
-  defp raise_to_full do
-    snapshot = Providers.Catalog.snapshot()
-
-    plans =
-      Map.new(snapshot.routing_plans, fn {{profile, chain}, plan} ->
-        full? = Process.get({:full, profile, chain}, false)
-        {{profile, chain}, if(full?, do: %{plan | verify_logs: "full"}, else: plan)}
-      end)
-
-    key = Providers.Catalog.persistent_term_key()
-    :persistent_term.put(key, %{snapshot | routing_plans: plans})
   end
 
   defp other_profile(chain, level \\ "full") do
@@ -4989,8 +4991,6 @@ defmodule Lasso.Integration.LogEvidenceTest do
                  validate: false
                )
     end
-
-    raise_to_full()
   end
 
   defp route(chain, routes), do: reload(chain, %{routes: routes})
@@ -5013,8 +5013,6 @@ defmodule Lasso.Integration.LogEvidenceTest do
     {:ok, config} = Lasso.Config.ConfigStore.get_chain("public", chain)
     providers = Enum.map(config.providers, &Map.from_struct/1)
 
-    changes = Map.replace_lazy(changes, :verify_logs, &publishable("public", chain, &1))
-
     :ok =
       ChainHelper.put_chain(
         "public",
@@ -5023,7 +5021,6 @@ defmodule Lasso.Integration.LogEvidenceTest do
       )
 
     Providers.Catalog.build_from_config()
-    raise_to_full()
   end
 
   defp get_logs(chain, filter, path \\ nil, range? \\ true) do
