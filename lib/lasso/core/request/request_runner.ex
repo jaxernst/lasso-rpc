@@ -803,10 +803,15 @@ defmodule Lasso.RPC.RequestRunner do
     })
   end
 
-  # On reads routed by priority, where the profile tries hung providers last, any answer shows the
-  # route isn't hung on the method. A timeout suggests it is, unless the attempt got less than half
-  # the method's time: a slow answer needs longer than the little a late try is left.
-  defp note_hang(%{walk: %{ctx: %{opts: %{strategy: :priority}} = ctx} = walk} = state, ending) do
+  # On client reads routed by priority, where the profile tries hung providers last, any answer
+  # shows the route isn't hung on the method. A timeout suggests it is, unless the attempt got
+  # less than half the method's time: a slow answer needs longer than the little a late try is
+  # left.
+  defp note_hang(
+         %{walk: %{ctx: %{opts: %{strategy: :priority, request_origin: :client}} = ctx} = walk} =
+           state,
+         ending
+       ) do
     route = {walk.channel.instance_id, walk.channel.transport}
 
     cond do

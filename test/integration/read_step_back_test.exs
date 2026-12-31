@@ -2,6 +2,7 @@ defmodule Lasso.ReadStepBackTest do
   use ExUnit.Case, async: false
 
   alias Lasso.Operator.Commands
+  alias Lasso.RPC.{RequestOptions, RequestPipeline}
   alias Lasso.Test.Harness.Fleet
 
   @moduletag :integration
@@ -55,6 +56,29 @@ defmodule Lasso.ReadStepBackTest do
 
     for _ <- 1..4, do: assert(%{"result" => "0x10"} = read())
     assert asked() == [4, 3]
+  end
+
+  test "a request of Lasso's own that is answered clears no hang", ctx do
+    publish(ctx, [
+      %{"eth_getBalance" => {[{:hold, :hang}, {:answer, "0x10"}], {:hold, :hang}}},
+      %{"eth_getBalance" => @answer}
+    ])
+
+    assert %{"result" => "0x10"} = read()
+    assert {:ok, _, _} = system_read(provider_override: "p1")
+    assert asked() == [2, 1]
+
+    for _ <- 1..2, do: assert(%{"result" => "0x10"} = read())
+    assert asked() == [3, 3]
+  end
+
+  test "requests of Lasso's own that hang move no route back", ctx do
+    publish(ctx, [%{"eth_getBalance" => @hang}, %{"eth_getBalance" => @answer}])
+    for _ <- 1..2, do: assert({:ok, _, _} = system_read())
+    assert asked() == [2, 2]
+
+    assert %{"result" => "0x10"} = read()
+    assert asked() == [3, 3]
   end
 
   test "a read too heavy for every route moves no route back", ctx do
@@ -517,6 +541,17 @@ defmodule Lasso.ReadStepBackTest do
       |> Finch.request(Lasso.Finch, receive_timeout: 5_000)
 
     Jason.decode!(response.body)
+  end
+
+  # Sent as block polls and gap filling send theirs, which no client can.
+  defp system_read(opts \\ []) do
+    opts =
+      struct!(
+        %RequestOptions{strategy: :priority, request_origin: :system, timeout_ms: 2_000},
+        opts
+      )
+
+    RequestPipeline.execute_via_channels(31_337, "eth_getBalance", [], opts)
   end
 
   # Closes the client's connection once the first provider has the read.
