@@ -3600,13 +3600,13 @@ defmodule Lasso.Integration.LogEvidenceTest do
            quote(do: block()), :omitted},
           {"rows of a replaced block its provider still holds",
            quote(do: rows_of(moved(block()), @wanted)), quote(do: moved(block())),
-           quote(do: block()), nil},
+           quote(do: block()), :sources_disagree},
           {"rows of a replaced block nobody holds", quote(do: rows_of(moved(block()), @wanted)),
-           quote(do: block()), quote(do: block()), nil},
+           quote(do: block()), quote(do: block()), :sources_disagree},
           {"a right answer beside a source on another block", quote(do: expected()),
-           quote(do: block()), quote(do: invented(:empty_bloom)), nil},
+           quote(do: block()), quote(do: invented(:empty_bloom)), :sources_disagree},
           {"evidence that errors", quote(do: bad(:omitted)), :error, :error, :evidence_error},
-          {"null evidence", quote(do: bad(:omitted)), :null, :null, nil}
+          {"null evidence", quote(do: bad(:omitted)), :null, :null, :evidence_unavailable}
         ] do
       test "#{label} is no proof: no log line and no deferral", %{chain: chain} do
         reload(chain, %{verify_logs_defer_s: 60})
@@ -3620,7 +3620,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
           capture_log(fn ->
             assert served_by(chain) == "a"
             assert_receive {:verdict, _, %{verdict: :unverified, reason: reason}}, 2_000
-            if unquote(reason), do: assert(reason == unquote(reason))
+            assert reason == unquote(reason)
             await_no_check()
           end)
 
