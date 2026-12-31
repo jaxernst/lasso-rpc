@@ -496,12 +496,8 @@ defmodule Lasso.Providers.CandidateListingTest do
   end
 
   defp set_rate_limited(instance_id, transport) do
-    expiry = System.monotonic_time(:millisecond) + 60_000
-
-    :ets.insert(@instance_table, {
-      {:rate_limit, instance_id, transport},
-      %{expiry_ms: expiry}
-    })
+    now_ms = System.monotonic_time(:millisecond)
+    :ets.insert(@instance_table, {{:rest, instance_id, transport}, {now_ms, now_ms + 60_000, 1}})
   end
 
   defp set_health_status(instance_id, status) do
@@ -528,8 +524,8 @@ defmodule Lasso.Providers.CandidateListingTest do
         Lasso.Core.Support.CircuitBreaker.owner({pp.instance_id, :ws})
       )
 
-      :ets.delete(@instance_table, {:rate_limit, pp.instance_id, :http})
-      :ets.delete(@instance_table, {:rate_limit, pp.instance_id, :ws})
+      :ets.delete(@instance_table, {:rest, pp.instance_id, :http})
+      :ets.delete(@instance_table, {:rest, pp.instance_id, :ws})
 
       :ets.delete(
         @instance_table,
