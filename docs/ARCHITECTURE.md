@@ -791,6 +791,7 @@ with rows at the newest two heights costs that scan and no lookup or decoding.
 
 To ask, the runner holds the answer as it holds a `full` one, and the Engine sends the second
 question as a retry, under the request's send limit and a deadline capped at the 500 ms wait. The
+wait starts with the look at the first answer, so a look that takes all of it asks nobody. The
 runner first narrows the walk to candidates of other operators that could be sent it now
 (`RequestPipeline.ready_candidates/3`); with none, the answer is served at once. A candidate
 refused before its send gives way to the next, and none follows a send. A provider publication after

@@ -282,6 +282,25 @@ defmodule Lasso.Integration.LogGapTest do
       assert route_failures(chain, "b") == 0
     end
 
+    # The first look counts towards the wait, so what it takes is gone from the question's.
+    test "the first look took most of the short wait", %{chain: chain, tip: tip} do
+      slow = fn _filter ->
+        Process.sleep(3_000)
+        []
+      end
+
+      slow_look(400)
+      assert_kept(chain, tip, slow, :no_answer, wait_ms: 400)
+    end
+
+    # Reading the first answer outgrows the reader's heap. Read without that cap, it would only be
+    # found to have rows the second answer lacks.
+    test "the first answer is too large to read", %{chain: chain, tip: tip} do
+      older = header(@tip - 50, [])
+      first = for index <- 1..30_000, do: row(older, log(), index)
+      assert_kept(chain, tip, [row(tip, log())], :unreadable_answer, first: first, width: 100)
+    end
+
     test "the second provider is unavailable, which its route's record counts", %{
       chain: chain,
       tip: tip
@@ -368,6 +387,21 @@ defmodule Lasso.Integration.LogGapTest do
       assert_looked("a", :gap, :no_candidate, false)
       assert asked() == %{"a" => 1}
     end
+  end
+
+  test "a first look that takes the whole wait asks nobody and serves the first answer", %{
+    chain: chain,
+    tip: tip
+  } do
+    add_upstreams(chain, [{"a", []}, {"b", [row(tip, log())]}])
+    hold(chain, "a", tip)
+    slow_look(600)
+
+    response = get_logs(chain, 1)
+    assert response["result"] == []
+    assert response["lasso_meta"]["selected_provider"]["id"] == "a"
+    assert_looked("a", :gap, :no_candidate, false)
+    assert asked() == %{"a" => 1}
   end
 
   # The second question never goes to a provider the current configuration may not allow.
@@ -555,7 +589,7 @@ defmodule Lasso.Integration.LogGapTest do
              response["lasso_meta"]["log_check"]
 
     assert named == Atom.to_string(reason)
-    assert_looked("a", :gap, reason, true)
+    assert_looked("a", :gap, reason, true, Keyword.get(opts, :wait_ms, 1_500))
     assert asked() == %{"a" => 1, "b" => 1}
 
     # The request is recorded as answered by the provider whose answer was served.
@@ -563,12 +597,12 @@ defmodule Lasso.Integration.LogGapTest do
     response["lasso_meta"]
   end
 
-  defp assert_looked(provider, result, reason, asked?) do
+  defp assert_looked(provider, result, reason, asked?, wait_ms \\ 1_500) do
     assert_receive {:looked, %{count: 1, wait_us: wait_us}, metadata}, 2_000
 
     assert %{provider_id: ^provider, result: ^result, reason: ^reason, asked: ^asked?} = metadata
     assert wait_us > 0 == asked?
-    assert wait_us < 1_500_000
+    assert wait_us < wait_ms * 1_000
   end
 
   defp asked do
@@ -613,6 +647,17 @@ defmodule Lasso.Integration.LogGapTest do
     before = Providers.Catalog.publication()
     :ok = Providers.Catalog.build_from_config()
     true = Providers.Catalog.publication() != before
+  end
+
+  # Makes each lookup of held headers take this long.
+  defp slow_look(ms) do
+    :ok = :meck.new(HeldHeaders, [:passthrough, :no_link])
+    on_exit(fn -> :meck.unload(HeldHeaders) end)
+
+    :meck.expect(HeldHeaders, :at, fn chain_id, number ->
+      Process.sleep(ms)
+      :meck.passthrough([chain_id, number])
+    end)
   end
 
   defp now_us, do: System.monotonic_time(:microsecond)

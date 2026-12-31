@@ -32,13 +32,18 @@ defmodule Lasso.RPC.LogGap do
           until_us: integer()
         }
 
-  @doc "Whether to serve the walk's accepted answer, or to ask another provider about it first."
+  @doc """
+  Whether to serve the walk's accepted answer, or to ask another provider about it first. The wait
+  runs from the start of this look, so a slow one leaves less of it for the question, or none.
+  """
   @spec first(map()) :: {:serve, LogGap.finding()} | {:ask, gap()}
   def first(%{
         ctx: %{params: [criteria | _]} = ctx,
         channel: %Channel{} = channel,
         attempt: %{decision: {:ok, %Success{} = answer}}
       }) do
+    started_us = System.monotonic_time(:microsecond)
+
     with {:ok, span} <- LassoCore.LogProof.span(criteria),
          {:ok, present} <- silence(span, ctx.chain_id, answer),
          {:ok, compiled} <- LogProof.compile_bloom(criteria) do
@@ -59,8 +64,6 @@ defmodule Lasso.RPC.LogGap do
           {:serve, finding}
 
         {:ask, finding} ->
-          now_us = System.monotonic_time(:microsecond)
-
           {:ask,
            %{
              request: request,
@@ -68,8 +71,8 @@ defmodule Lasso.RPC.LogGap do
              held: held,
              finding: finding,
              answer: answer,
-             asked_us: now_us,
-             until_us: LogEvidence.wait_until(ctx, now_us, 0)
+             asked_us: System.monotonic_time(:microsecond),
+             until_us: LogEvidence.wait_until(ctx, started_us, 0)
            }}
       end
     else
@@ -77,8 +80,8 @@ defmodule Lasso.RPC.LogGap do
       {:unverified, reason} -> {:serve, unchecked(reason)}
     end
   rescue
-    _error ->
-      Logger.warning("Log gap check failed")
+    error ->
+      Logger.warning("Log gap check failed: #{inspect(error.__struct__)}")
       {:serve, unchecked(:check_failed)}
   end
 
