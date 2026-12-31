@@ -44,8 +44,8 @@ defmodule Lasso.RPC.Transport.WebSocket.ConnectionUpgradeFramesTest do
     assert {:ok, _, _} = TelemetrySync.await_event(connected, timeout: 5_000)
   end
 
-  test "a published configuration ends the wait after a 403" do
-    refusal_delay(60_000)
+  test "publishing a configuration does not shorten the wait after a 403" do
+    refusal_delay(1_500)
     endpoint = endpoint("republished_ws")
     scheduled = collect([:lasso, :websocket, :reconnect_scheduled], endpoint)
     pid = connect(endpoint, fn dial -> if dial == 1, do: {:status, 403}, else: :accept end)
@@ -53,9 +53,14 @@ defmodule Lasso.RPC.Transport.WebSocket.ConnectionUpgradeFramesTest do
     assert {:ok, %{delay_ms: delay}, %{reason: :refused}} =
              TelemetrySync.await_event(scheduled, timeout: 5_000)
 
-    assert delay in 60_000..66_000
+    assert delay in 1_500..1_650
     assert_received {:dialled, 1}
-    send(pid, :fleet_published)
+
+    for _ <- 1..10 do
+      send(pid, :fleet_published)
+      refute_receive {:dialled, _}, 100
+    end
+
     assert_receive {:dialled, 2}, 5_000
   end
 

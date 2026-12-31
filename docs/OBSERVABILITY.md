@@ -231,16 +231,18 @@ connections". It is a reason that says unauthorized, forbidden, authentication,
 authorization or auth failed, denied, rejected or required, an invalid,
 expired, missing or required API key or token, or access denied. Other
 recoverable closes use the ordinary reconnect backoff, whose first reconnect is
-immediate, the same whether or not the circuit is open. A provider that accepts each connection and closes
-it just after the 5-second mark is redialled 11 to 12 times a minute. An
-oversized message remains nonretryable as an RPC but allows future WebSocket
-traffic to reconnect. Logs and telemetry use the same bounded, redacted reason.
+immediate, the same whether or not the circuit is open. A provider that accepts
+each connection and closes it just after the 5-second mark is redialled 11 to 12
+times a minute. An oversized message remains nonretryable as an RPC but allows
+future WebSocket traffic to reconnect. Logs and telemetry use the same bounded,
+redacted reason.
 
 A provider can also refuse the WebSocket upgrade itself, before there is a close.
 After HTTP 403, which a bot check or an IP rule can answer and later lift, Lasso
-dials again every 5 to 5.5 minutes, or at once when a configuration is
-published. After 401 and most other 4xx answers it waits for a new
-configuration. A 408, a 429 or a 5xx is retried sooner.
+dials again every 5 to 5.5 minutes. Publishing a configuration doesn't shorten
+that wait, but one that changes the provider's WebSocket URL or credentials
+opens a new socket, which dials at once. After 401 and most other 4xx answers
+Lasso waits for a new configuration. A 408, a 429 or a 5xx is retried sooner.
 
 A socket waiting out a slow-down close comes back after about 60 seconds. Until
 then, Lasso moves each subscription on it to another WebSocket provider for the

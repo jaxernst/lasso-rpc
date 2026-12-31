@@ -185,7 +185,6 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       transport_diagnostics: %{},
       heartbeat_ref: nil,
       reconnect_ref: nil,
-      refusal_ref: nil,
       stability_timer_ref: nil,
       connection_stable: false,
       last_close: nil,
@@ -1112,9 +1111,8 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       state.connected ->
         {:noreply, announce_connected_profiles(state)}
 
-      # A new configuration may have fixed what the provider refused, so that wait ends here.
-      state.connection == nil and state.reconnect_ref in [nil, state.refusal_ref] ->
-        state |> cancel_pending_reconnect() |> start_connecting()
+      state.connection == nil and state.reconnect_ref == nil ->
+        start_connecting(state)
 
       true ->
         {:noreply, state}
@@ -2115,8 +2113,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   defp schedule_refusal_retry(state) do
     base = Application.get_env(:lasso, :ws_refusal_retry_ms, @refusal_retry_ms)
     delay = base + :rand.uniform(max(div(base, 10), 1))
-    state = schedule_reconnect_after(state, delay, :refused)
-    %{state | refusal_ref: state.reconnect_ref}
+    schedule_reconnect_after(state, delay, :refused)
   end
 
   # Connection recovery is distinct from whether a failed RPC may be retried.
