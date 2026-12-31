@@ -217,6 +217,21 @@ defmodule Lasso.Observability.PrometheusMetricsTest do
     assert body =~ ~s(lasso_stream_memory_bytes{kind="limit"} 1000)
   end
 
+  test "stream deliveries add up by profile, chain and kind" do
+    for count <- [3, 2] do
+      :telemetry.execute([:lasso, :stream, :delivered], %{count: count}, %{
+        profile: "custom",
+        chain_id: 1,
+        kind: :newHeads
+      })
+    end
+
+    body = output()
+
+    assert body =~
+             ~s(lasso_stream_deliveries_total{profile="custom",chain="1",kind="newHeads"} 5)
+  end
+
   test "shared WebSocket events expose physical instance identity" do
     :telemetry.execute([:lasso, :websocket, :connected], %{count: 1}, %{
       chain_id: 1,

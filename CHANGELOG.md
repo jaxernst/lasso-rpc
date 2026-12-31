@@ -10,10 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `LASSO_BIND_ADDRESS` sets the IPv4 or IPv6 address a release's HTTP listener binds, such as `127.0.0.1` for a node only its own machine calls, without editing the release's `runtime.exs`. Unset or empty, it still listens on every IPv4 address, `0.0.0.0`. A value that is not an address fails startup. See [Environment Variables Reference](docs/DEPLOYMENT.md#core).
+- `lasso_stream_deliveries_total` counts the subscription events handed to a client connection, by profile, chain and kind. A few may be dropped after that, such as one for a subscription that just ended.
 
 ### Fixed
 
 - A read that was sent and passed its deadline while the configuration was republished now gets the answer it would get with no provider left to try, usually `-32007 Request timeout`. It used to get `-32000 Request deadline exhausted`. A log read still gets an earlier provider's block range advice first.
+- `BenchmarkStore.get_recent_calls/3` keeps its 30-second window and newest-first order when the system clock steps. It also reads only the newest rows, where it used to scan a chain's whole table, up to 86,400 rows, in the process that records every call.
 
 ## [0.17.0] - 2027-01-01
 
