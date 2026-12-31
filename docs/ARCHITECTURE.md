@@ -727,8 +727,12 @@ covered height (possibly an honest fork), or `:unverified` with a reason. Moving
 empty list of topic alternatives and missing proofs are unverified. Transaction hashes
 are not committed by the receipts root, so a disagreeing `transactionHash` is counted and
 never convicts; the answer is unverified as `transaction_hash_mismatch`. Receipts that
-name no transaction leave the rows' names unjudged. A bound header is not shown to be canonical. A header's bloom can rule a
-filter out for its block without receipts; a positive bloom proves nothing.
+name no transaction leave the rows' names unjudged. A bound header is not shown to be canonical.
+
+A header's bloom can rule a filter out for its block without receipts; a positive bloom proves
+nothing. `LassoCore.LogBloom` decides that for any 256-byte bloom, bound to a header or not:
+`Lasso.RPC.LogProof.compile_bloom/1` hashes the filter's values once, and `match/2` then only
+tests bits, so one filter can be read against many blocks. An all-zero bloom is unknown to it.
 A log that satisfies every topic position it has but has fewer topics than the filter has
 positions, short only of trailing null ones, is returned by some clients and not by others,
 so an answer may return it or leave it out, each such log on its own; returned, it must be
@@ -1126,6 +1130,16 @@ validated HTTP fact and one validated WebSocket fact per physical upstream.
 The HTTP fact carries any qualified profile references captured before that
 poll began. Removing the final profile reference to an upstream clears its
 retained facts; a profile reload does not leave a removed upstream voting.
+
+**BlockSync.HeldHeaders** (`Lasso.BlockSync.HeldHeaders`)
+
+Keeps the last 32 `newHeads` headers of each upstream whole, so a caller can read a recent
+block's logs bloom without a request. The registry's facts keep only a head's height, hash and
+time. Holding a header means hashing it, so a chain's headers are held only from the first time
+someone asks for them, and a header that doesn't hash to its own `hash` is never held. `at/2`
+returns every header held at a height with the upstream that sent it, since upstreams can name
+different blocks there. `on_chain?/2` says whether held parent links still lead from the newest
+block back to a given one. Neither shows that a block is canonical.
 
 **Profile-scoped reference** (`Lasso.Providers.HeadEvidence` and
 `Lasso.Observations.HeadComparison`)

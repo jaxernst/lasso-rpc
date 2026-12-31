@@ -17,7 +17,6 @@ defmodule Lasso.RPC.ChainState do
   require Logger
 
   alias Lasso.BlockSync.Registry, as: BlockSyncRegistry
-  alias Lasso.Core.BlockCache
 
   # Compatibility freshness window for all_provider_heights/2.
   @default_freshness_ms 30_000
@@ -98,26 +97,6 @@ defmodule Lasso.RPC.ChainState do
       heights when map_size(heights) > 0 -> true
       _ -> false
     end
-  end
-
-  ## Rich Block Data (via BlockCache)
-
-  @doc """
-  Get the latest block for a chain with full block data.
-
-  Returns rich block data including hash, timestamp, gas, parent_hash, etc.
-  Data comes from WebSocket newHeads subscriptions for real-time updates.
-
-  ## Example
-
-      {:ok, block} = ChainState.get_latest_block("ethereum")
-      block.number  # 18500000
-      block.hash    # "0xabc..."
-      block.timestamp # 1699876543
-  """
-  @spec get_latest_block(pos_integer()) :: {:ok, map()} | {:error, term()}
-  def get_latest_block(chain_id) when is_integer(chain_id) and chain_id > 0 do
-    BlockCache.get_latest_block(chain_id)
   end
 
   @doc """

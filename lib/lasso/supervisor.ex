@@ -84,6 +84,7 @@ defmodule Lasso.Supervisor do
       write_concurrency: true
     ])
 
+    Lasso.BlockSync.HeldHeaders.create_table!()
     Lasso.Core.Streaming.Ingress.create_tables!()
   end
 

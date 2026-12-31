@@ -2,7 +2,7 @@ defmodule Lasso.RPC.HeadWsSourceAcceptanceTest do
   use Lasso.Test.LassoIntegrationCase
 
   alias Lasso.Testing.ChainHelper
-  alias Lasso.BlockSync.{Registry, Supervisor, Worker}
+  alias Lasso.BlockSync.{HeldHeaders, Registry, Supervisor, Worker}
   alias Lasso.Events.HeadObserved
   alias Lasso.Observations.HeadObservation
   alias Lasso.Providers.{Catalog, HeadEvidence}
@@ -109,6 +109,37 @@ defmodule Lasso.RPC.HeadWsSourceAcceptanceTest do
              |> CandidateCursor.next()
 
     assert {:ok, %{ws_status: %{status: :active}}} = Worker.get_status(chain, ids[majority_a])
+  end
+
+  test "a header read off the newHeads feed is held whole, by the instance that sent it", %{
+    chain: chain
+  } do
+    profile = "public"
+    provider = "held-#{chain}"
+
+    assert :ok = ChainHelper.put_chain(profile, chain, %{block_time_ms: 1_000, providers: []})
+
+    setup_providers([%{id: provider, priority: 1, background_observations: true}],
+      provider_type: :ws
+    )
+
+    id = Catalog.lookup_instance_id(profile, chain, provider)
+    assert {:ok, _pid} = Supervisor.start_worker(chain, id)
+
+    Lasso.Test.Eventually.assert_eventually(fn ->
+      match?({:ok, %{mode: :http_with_ws}}, Worker.get_status(chain, id))
+    end)
+
+    assert HeldHeaders.at(chain, 100) == []
+    header = Lasso.Testing.Headers.build(100, bloom: <<5::2048>>)
+    assert :ok = MockWSProvider.send_block(chain, provider, header)
+
+    Lasso.Test.Eventually.assert_eventually(fn ->
+      match?([%{instance_id: ^id, bloom: <<5::2048>>}], HeldHeaders.at(chain, 100))
+    end)
+
+    [%{hash: hash}] = HeldHeaders.at(chain, 100)
+    assert HeldHeaders.on_chain?(chain, hash)
   end
 
   test "dashboard attributes a delivered head to its remote member and active profile instance",
