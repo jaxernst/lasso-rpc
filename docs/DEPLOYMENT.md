@@ -764,6 +764,7 @@ The dashboard aggregates data across all nodes for unified observability with re
 | `LASSO_MAX_BATCH_REQUESTS` | No | Most items in one HTTP or WebSocket JSON-RPC batch | `100` |
 | `LASSO_HTTP_POOL_SIZE` | No | Maximum HTTP/1 connections per upstream host and pool | `256` |
 | `LASSO_HTTP_POOL_COUNT` | No | Independent Finch pools per upstream host | `1` |
+| `LASSO_CORS_ORIGINS` | No | Browser sites whose pages may read HTTP answers. See [Browser origins](CONFIGURATION.md#browser-origins) | Any site |
 
 ### Clustering
 

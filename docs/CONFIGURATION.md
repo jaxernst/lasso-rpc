@@ -656,6 +656,7 @@ Set in `config/runtime.exs` or via environment variables. Application configurat
 | `LASSO_MAX_BATCH_REQUESTS` | Most items in one HTTP or WebSocket JSON-RPC batch. A host that embeds Core sets `config :lasso, :max_batch_requests` | `100` |
 | `LASSO_HTTP_POOL_SIZE` | Maximum HTTP/1 connections per upstream host and pool | `256` |
 | `LASSO_HTTP_POOL_COUNT` | Independent Finch pools per upstream host | `1` |
+| `LASSO_CORS_ORIGINS` | Browser sites whose pages may read Lasso's HTTP answers, comma-separated: `*`, or origins such as `https://app.example.com` and `https://*.example.com`. See [Browser origins](#browser-origins) | Any site |
 | `LASSO_UPSTREAM_ADMISSION_SHARDS` | Shards for the upstream admission ledger | `32` |
 | `LASSO_UPSTREAM_INFLIGHT_NODE_LIMIT` | Maximum concurrent upstream HTTP requests on this node | `512` |
 | `LASSO_UPSTREAM_INFLIGHT_ORIGIN_LIMIT` | Maximum concurrent requests to one physical upstream origin | `192` |
@@ -675,6 +676,35 @@ on the node.
   `vary: accept-encoding`, compressed or not.
 - WebSocket frames and requests to providers are unchanged.
 - If a proxy in front of Lasso already compresses answers, leave this off.
+
+### Browser origins
+
+`LASSO_CORS_ORIGINS` limits which sites' pages can read Lasso's HTTP answers:
+
+```bash
+LASSO_CORS_ORIGINS="https://app.example.com,https://*.example.com"
+```
+
+- **Matching.** Scheme, host and port must match: `https://app.example.com` doesn't
+  cover `http://app.example.com` or port 8443. `*.` covers every subdomain but not
+  the domain itself. An entry that isn't `*` or an origin with a valid port fails
+  startup.
+- **Listed sites** get CORS headers naming them, including
+  `access-control-allow-credentials: true`, on every HTTP path except static files
+  such as `/favicon.svg`.
+- **Other sites** get no CORS headers, so the browser won't let their pages send a
+  JSON request or read an answer.
+- **Caches.** With a list set, RPC answers carry `Vary: Origin` whether the site is
+  listed or not, so a cache keeps their answers apart. A request refused before the
+  CORS check, such as one with invalid JSON, gets neither header.
+- **CORS binds browsers only.** Clients that send no `Origin` work as before. Any
+  page can still send a form-encoded `POST` without a preflight, and a single call
+  sent that way can reach your providers, though the page can't read the answer. To
+  stop other sites from spending your provider plans, put a proxy or a key in front.
+- **WebSockets** don't follow the list. They keep the endpoint's own origin check:
+  any site in development, only `PHX_HOST` in production.
+
+Unset, blank or `*`, every site is allowed.
 
 ### Circuit Breaker Defaults
 
