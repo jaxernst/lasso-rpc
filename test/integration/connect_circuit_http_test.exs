@@ -6,6 +6,7 @@ defmodule Lasso.ConnectCircuitHTTPTest do
   alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Core.Support.CircuitBreaker.Snapshot
   alias Lasso.Core.Support.GapFiller
+  alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.Providers
   alias Lasso.Providers.{Catalog, InstanceState}
   alias Lasso.RPC.TransportRegistry
@@ -265,10 +266,66 @@ defmodule Lasso.ConnectCircuitHTTPTest do
     HttpStrategy.stop(poll)
   end
 
-  defp poll!(poll) do
+  test "a head poll Lasso's own request limit refuses doesn't count against the upstream", ctx do
+    {instance, :http} = breaker = breaker(ctx)
+    {:ok, poll} = HttpStrategy.start(ctx.chain, instance, poll_interval_ms: 60_000)
+    poll = poll!(poll, :ok)
+    health = InstanceState.read_block_sync_health(instance)
+    leases = fill_admission({:http, "127.0.0.1", ctx.a.port}, instance)
+
+    poll =
+      try do
+        Enum.reduce(1..3, poll, fn _, poll -> poll!(poll) end)
+      after
+        Enum.each(leases, &UpstreamAdmission.release/1)
+      end
+
+    assert poll.consecutive_failures == 0
+    assert InstanceState.read_block_sync_health(instance) == health
+    assert CircuitBreaker.get_state(breaker).state == :closed
+    assert poll!(poll, :ok).consecutive_failures == 0
+    HttpStrategy.stop(poll)
+  end
+
+  # The attempt's fact calls a failed handshake `:local`, as it does a full request limit.
+  test "a head poll whose TLS handshake fails counts against the upstream", ctx do
+    id = "connect-#{ctx.chain}-tls"
+
+    assert {:ok, ^id} =
+             Providers.add_provider(
+               ctx.chain,
+               %{
+                 id: id,
+                 name: "tls",
+                 priority: 3,
+                 url: "https://127.0.0.1:#{ctx.a.port}",
+                 subscribe_new_heads: false
+               },
+               validate: false
+             )
+
+    on_exit(fn -> Providers.remove_provider(ctx.chain, id) end)
+    instance = Catalog.lookup_instance_id("public", ctx.chain, id)
+    {:ok, poll} = HttpStrategy.start(ctx.chain, instance, poll_interval_ms: 60_000)
+
+    poll = Enum.reduce(1..2, poll, fn _, poll -> poll!(poll) end)
+    assert poll.consecutive_failures == 2
+    assert %{http_status: :degraded} = InstanceState.read_block_sync_health(instance)
+    HttpStrategy.stop(poll)
+  end
+
+  defp fill_admission(capacity_key, instance) do
+    Stream.repeatedly(fn -> UpstreamAdmission.acquire(capacity_key, instance) end)
+    |> Enum.reduce_while([], fn
+      {:ok, lease}, leases -> {:cont, [lease | leases]}
+      {:error, :upstream_capacity}, leases -> {:halt, leases}
+    end)
+  end
+
+  defp poll!(poll, expected \\ :error) do
     {:polling, poll} = HttpStrategy.poll(poll)
     assert_receive {:http_strategy, :poll_result, _instance, id, pid, outcome}, 5_000
-    assert %{result: {:error, _reason}} = outcome
+    assert %{result: {^expected, _value}} = outcome
     {:ok, poll} = HttpStrategy.handle_message({:poll_result, id, pid, outcome}, poll)
     poll
   end

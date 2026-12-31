@@ -12,10 +12,10 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
 
   Each successful poll writes `http_status: :healthy` to `{:health_block_sync, instance_id}`
   in ETS. Failed polls write `http_status` as `:degraded` (2+) or `:unhealthy` (5+). A poll
-  that Lasso refused before sending, because the origin resolver refused its dial or
-  admission refused its only route, writes nothing and counts as no failure. This key is
-  exclusively owned by HttpStrategy; ProbeCoordinator writes to `{:health_probe, instance_id}`
-  separately.
+  that Lasso refused before sending, because the origin resolver refused its dial,
+  admission refused its only route or its own request limits were full, writes nothing and
+  counts as no failure. This key is exclusively owned by HttpStrategy; ProbeCoordinator
+  writes to `{:health_probe, instance_id}` separately.
 
   ## Poll Telemetry
 
@@ -57,6 +57,13 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   @degraded_threshold 2
   @unhealthy_threshold 5
   @quota_exhaustion_poll_delay_ms :timer.hours(1)
+  # Lasso's own limits, which refuse an attempt before anything is sent.
+  @local_refusals [
+    :upstream_capacity,
+    :node_capacity,
+    :admission_unavailable,
+    :dispatch_tracker_unavailable
+  ]
 
   defmodule PollPlan do
     @moduledoc false
@@ -464,6 +471,14 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
     RequestContext.dispatch_count(ctx) == 0 and
       RequestContext.terminal_reason(ctx) != :deadline_exhausted
   end
+
+  # The fact's own reason can't tell these from a failed TLS handshake or an unreachable host,
+  # which it also calls `:local` and which count against the upstream.
+  defp refused_before_send?(%{
+         terminal_attempt_fact: %PredispatchFailure{},
+         terminal_attempt_refusal: refusal
+       }),
+       do: refusal in @local_refusals
 
   defp refused_before_send?(_ctx), do: false
 

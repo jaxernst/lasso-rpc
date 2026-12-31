@@ -29,7 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A head check that Lasso refuses before sending, because the provider's circuit is open, its chain identity is refused or its capacity is used up, no longer counts as a failed check. Before, two such checks in a row marked the provider's HTTP health degraded and five marked it unhealthy, though it was never asked. A failed connection, an error from the provider and a check that ran out of time still count.
+- A head check that Lasso refuses before sending, because the provider's circuit is open, its chain identity is refused or Lasso's own limit on open requests is reached, no longer counts as a failed check. Before, two such checks in a row marked the provider's HTTP health degraded and five marked it unhealthy, though it was never asked. A failed connection or TLS handshake, an error from the provider and a check that ran out of time still count.
 - When `:custom_origin_resolver` refuses a WebSocket upstream's host, the connect now fails as a local refusal (`{:local_capacity_rejection, :dial_refused}`), as an HTTP dial through `Dial` already did. It used to fail as a network error, which counted against the upstream's WebSocket circuit, so a host the resolver refuses could open that circuit.
 - A WebSocket frame that arrives in the same read as the upgrade response is no longer lost. Most often it is a close for a rejected key: the close was dropped, the TCP close after it looked like a dropped connection, and the socket dialled again with the same key. Those frames are now read as the connection's first, after it counts as connected.
 

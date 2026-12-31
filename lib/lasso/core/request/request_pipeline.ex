@@ -1609,8 +1609,19 @@ defmodule Lasso.RPC.RequestPipeline do
   # The attempt that answers for the request if it ends now, with its qualified projection.
   defp commit_attempt_context(ctx, channel, outcome, projection) do
     ctx = RequestContext.record_terminal_attempt(ctx, channel, outcome.fact)
-    %{ctx | terminal_attempt_projection: projection}
+
+    %{
+      ctx
+      | terminal_attempt_projection: projection,
+        terminal_attempt_refusal: local_refusal(error_details(outcome))
+    }
   end
+
+  defp local_refusal(%JError{category: :local_capacity_rejection, data: %{reason: reason}})
+       when is_atom(reason),
+       do: reason
+
+  defp local_refusal(_error), do: nil
 
   defp error_details(%{result: {:error, %JError{} = error, _elapsed}}), do: error
   defp error_details(%{result: {:error, %JError{} = error}}), do: error
