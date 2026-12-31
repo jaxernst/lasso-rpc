@@ -323,6 +323,7 @@ defmodule LassoCore.Classify do
     "invalid block range",
     {"max is 1k blocks", :block_span},
     {"eth_getlogs requests with up to", :block_span},
+    {"getlogs request exceeded max allowed range", :block_span},
     "range is too large",
     "blocks are not supported",
     "ranges over",
@@ -393,6 +394,7 @@ defmodule LassoCore.Classify do
     :method_not_allowed,
     :namespace_disabled,
     "you can make eth_getlogs requests with up to",
+    :getlogs_limited_block_range,
     "free tier max block range is",
     "free tier maximum block range is",
     "free tier only allows",
@@ -577,8 +579,8 @@ defmodule LassoCore.Classify do
   Identifies the affirmative plan restrictions admitted under code -32600.
 
   Structural revert data and argument/execution evidence remain protected. A
-  recognized restriction belongs to this upstream's plan, so a log-range
-  translator must not replace it with a terminal instruction to the caller.
+  recognized restriction belongs to this upstream's plan, so another upstream
+  may still serve the request.
   """
   @spec invalid_request_plan_restriction?(integer() | nil, String.t() | nil, term()) :: boolean()
   def invalid_request_plan_restriction?(code, message, data) do

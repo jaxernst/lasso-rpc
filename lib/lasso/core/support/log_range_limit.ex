@@ -32,7 +32,9 @@ defmodule Lasso.Core.Support.LogRangeLimit do
     "block range exceeded",
     "range too large",
     "range is too large",
-    "ranges over"
+    "ranges over",
+    "getlogs request exceeded max allowed range",
+    "eth_getlogs requests with up to"
   ]
   @result_patterns [
     "query returned more than",
@@ -46,6 +48,14 @@ defmodule Lasso.Core.Support.LogRangeLimit do
     "response size exceeded"
   ]
   @patterns @span_patterns ++ @result_patterns
+  # Range wordings that name a plan under codes other than -32600.
+  @plan_wordings [
+    "getlogs request exceeded max allowed range",
+    "eth_getlogs requests with up to",
+    "eth_getlogs is limited to a",
+    "free plan",
+    "free tier"
+  ]
   @history_words ["history", "historical", "retain", "prune"]
   @argument_validation_patterns [
     "invalid argument",
@@ -75,22 +85,11 @@ defmodule Lasso.Core.Support.LogRangeLimit do
 
     cond do
       wording && single_block? ->
-        {:capability_refusal,
-         JError.new(
-           -32_006,
-           "This provider cannot serve eth_getLogs for this block; history may not be retained",
-           category: :capability_violation,
-           retriable?: true,
-           breaker_penalty?: false,
-           provider_id: error.provider_id || Keyword.get(opts, :provider_id),
-           source: :lasso,
-           transport: error.transport || Keyword.get(opts, :transport),
-           capacity_lease: error.capacity_lease
-         )}
+        one_block_refusal(error, wording, opts)
 
       local? or wording ->
-        hint = suggested_range(wording, params)
         cap = max_block_range(wording)
+        hint = wording |> suggested_range(params) |> within_cap(cap)
         kind = if local? or result_wording?(wording), do: :results, else: :span
         data = if local?, do: %{limit_fired: :response_volume}, else: %{}
 
@@ -113,6 +112,27 @@ defmodule Lasso.Core.Support.LogRangeLimit do
   end
 
   def translate(_method, _reason, _opts), do: :not_range_limit
+
+  # Narrowing can't satisfy a plan's refusal of one block, and its own words say more than
+  # Lasso could.
+  defp one_block_refusal(error, wording, opts) do
+    if plan_refusal?(error, wording) do
+      :not_range_limit
+    else
+      {:capability_refusal,
+       JError.new(
+         -32_006,
+         "This provider cannot serve eth_getLogs for this block; history may not be retained",
+         category: :capability_violation,
+         retriable?: true,
+         breaker_penalty?: false,
+         provider_id: error.provider_id || Keyword.get(opts, :provider_id),
+         source: :lasso,
+         transport: error.transport || Keyword.get(opts, :transport),
+         capacity_lease: error.capacity_lease
+       )}
+    end
+  end
 
   @doc "The range error for a block range that every candidate's declared cap refuses."
   @spec declared_refusal(non_neg_integer()) :: JError.t()
@@ -194,13 +214,22 @@ defmodule Lasso.Core.Support.LogRangeLimit do
 
   defp suggested_range(_message, _params), do: nil
 
+  # A suggestion wider than the cap beside it is dropped, so the message never contradicts itself.
+  defp within_cap({from, to}, cap) when is_integer(cap) and to - from > cap, do: nil
+  defp within_cap(hint, _cap), do: hint
+
   # Refusal wordings that state a cap, in precedence order. Each captures the number. A number
-  # of blocks counts both ends, so it allows a span one lower.
+  # of blocks counts both ends, so it allows a span one lower. "Limited to a N range" does not
+  # say how it counts, so it takes that lower reading. "Ranges over N blocks are not supported
+  # on free plan" refuses only spans above N; other endings give no cap.
   defp stated_cap_patterns,
     do: [
       {~r/\brange \d[\d,]* exceeds limit of\s+(\d[\d,]*)\b/i, :blocks},
       {~r/\bblock range greater than\s+(\d[\d,]*)\s+max\b/i, :span},
       {~r/\beth_getlogs is limited to\s+(\d[\d,]*)\s+block range\b/i, :span},
+      {~r/\beth_getlogs is limited to\s+an?\s+(\d[\d,]*)\s+range\b/i, :blocks},
+      {~r/\beth_getlogs requests with up to\s+(?:an?\s+)?(\d[\d,]*)\s+block range\b/i, :blocks},
+      {~r/\branges over\s+(\d[\d,]*)\s+blocks are not supported on free plan\b/i, :span},
       {~r/\bquery spans\s+\d[\d,]*\s+blocks(?:\s+\([^()\r\n]*\))?,\s*but only\s+(\d[\d,]*)\s+are allowed for this request\b/i,
        :blocks},
       {~r/\bmaximum allowed number of requested blocks is\s+(\d[\d,]*)\b/i, :blocks},
@@ -306,14 +335,14 @@ defmodule Lasso.Core.Support.LogRangeLimit do
   @doc """
   Whether an upstream plan restriction refuses an eth_getLogs block range.
 
-  The pipeline keeps such a refusal as the upstream's own capability error, so
-  a caller that can narrow the range recognizes it here. A plan restriction
-  without range wording, such as a method the plan excludes, does not qualify.
+  A caller that can narrow the range recognizes here a refusal the pipeline did
+  not translate. A plan restriction without range wording, such as a method the
+  plan excludes, does not qualify.
   """
   @spec plan_range_refusal?(term()) :: boolean()
-  def plan_range_refusal?(%JError{code: code, message: message, data: data})
+  def plan_range_refusal?(%JError{message: message} = error)
       when is_binary(message) do
-    ErrorClassification.invalid_request_plan_restriction?(code, message, data) and
+    plan_restriction?(error) and
       message
       |> String.slice(0, 4_096)
       |> String.downcase()
@@ -321,6 +350,12 @@ defmodule Lasso.Core.Support.LogRangeLimit do
   end
 
   def plan_range_refusal?(_reason), do: false
+
+  defp plan_refusal?(error, wording),
+    do: plan_restriction?(error) or String.contains?(String.downcase(wording), @plan_wordings)
+
+  defp plan_restriction?(%JError{code: code, message: message, data: data}),
+    do: ErrorClassification.invalid_request_plan_restriction?(code, message, data)
 
   defp local_response_too_large?(%JError{category: :local_capacity_rejection, data: data})
        when is_map(data) do
@@ -330,13 +365,11 @@ defmodule Lasso.Core.Support.LogRangeLimit do
 
   defp local_response_too_large?(_error), do: false
 
-  defp provider_range_wording(%JError{category: category, message: message} = error)
+  defp provider_range_wording(%JError{category: category, message: message})
        when category in @provider_categories and is_binary(message) do
     text = String.slice(message, 0, 4_096)
 
-    if not ErrorClassification.invalid_request_plan_restriction?(error.code, message, error.data) and
-         not invalid_argument?(text) and range_wording?(text),
-       do: text
+    if not invalid_argument?(text) and range_wording?(text), do: text
   end
 
   defp provider_range_wording(_error), do: nil

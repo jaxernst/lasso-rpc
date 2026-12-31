@@ -59,6 +59,77 @@ defmodule Lasso.Core.Support.LogRangeLimitTest do
     end
   end
 
+  # Each refusal arrives under its own code, so the classifier picks its category.
+  describe "a plan that allows only a small block range" do
+    @ten "Under the Free tier plan, you can make eth_getLogs requests with up to a 10 block range. Based on your parameters, this block range should work: [0x1000000, 0x1000009]. Upgrade to PAYG for expanded block range."
+    @five "eth_getLogs is limited to a 5 range, upgrade your plan to increase the limit"
+    @hundred "ranges over 100 blocks are not supported on free plan"
+
+    # `span` is the request's toBlock - fromBlock. A request no wider than the cap gets none.
+    for {code, message, span, cap, hint} <- [
+          {-32_600, @five, 5, 4, ""},
+          {-32_600, @five, 4, nil, ""},
+          {-32_600, "eth_getLogs is limited to a 3,000 range", 65_536, 2_999, ""},
+          {-32_600, "eth_getLogs is limited to an 800 range", 65_536, 799, ""},
+          {-32_600, "eth_getLogs is limited to a 1 range", 65_536, nil, ""},
+          {-32_600, @ten, 10, 9, " Try with this block range [0x1000000, 0x1000009]"},
+          {-32_600, @ten, 9, nil, ""},
+          {35, @hundred, 101, 100, ""},
+          {35, @hundred, 100, nil, ""},
+          {35, "ranges over 100 blocks are not supported on this tier", 101, nil, ""},
+          {-32_600, String.replace(@ten, "0x1000009", "0x1000013"), 65_536, 9, ""},
+          {-32_600, "you can make eth_getLogs requests with up to a 1 block range", 10, nil, ""},
+          {-32_600, "you can make eth_getLogs requests with up to a 2K block range", 65_536, nil,
+           ""},
+          {-32_012, "getLogs request exceeded max allowed range", 65_536, nil, ""}
+        ] do
+      test "#{inspect(String.slice(message, 0, 80))} names #{inspect(cap)} for a span of #{span}" do
+        to = "0x" <> Integer.to_string(0x1000000 + unquote(span), 16)
+        cap = unquote(cap)
+
+        assert {:ok, :upstream, %JError{code: -32_005} = error} =
+                 LogRangeLimit.translate(
+                   "eth_getLogs",
+                   JError.new(unquote(code), unquote(message)),
+                   params: [%{"fromBlock" => "0x1000000", "toBlock" => to}]
+                 )
+
+        assert error.data.max_block_range == cap
+        assert error.message == if(cap, do: stated(cap), else: @unknown) <> unquote(hint)
+      end
+    end
+
+    test "a refusal of one block stays the upstream's own" do
+      block = [%{"fromBlock" => "0x1000000", "toBlock" => "0x1000000"}]
+
+      for {code, message} <- [
+            {-32_600, @five},
+            {-32_600, @ten},
+            {-32_000, @five},
+            {-32_000, "Free tier max block range is 10. Upgrade your plan."},
+            {35, @hundred},
+            {-32_012, "getLogs request exceeded max allowed range"}
+          ] do
+        error = JError.new(code, message, category: :capability_violation)
+        assert LogRangeLimit.translate("eth_getLogs", error, params: block) == :not_range_limit
+      end
+    end
+
+    for {code, message} <- [
+          {-32_600,
+           "eth_getLogs is not available on the free tier. Upgrade your plan to use it."},
+          {-32_600, "eth_getLogs is limited to a 10 block range"},
+          {-32_602, "invalid params: topics exceed max allowed range"}
+        ] do
+      test "#{inspect(message)} stays the upstream's own" do
+        upstream = JError.new(unquote(code), unquote(message))
+
+        assert LogRangeLimit.translate("eth_getLogs", upstream, params: @params) ==
+                 :not_range_limit
+      end
+    end
+  end
+
   describe "a range the upstream suggests" do
     for {message, expected_message} <- [
           {"query returned more than 10000 results. Try with this block range [0x1000000, 0x10003E7]",
