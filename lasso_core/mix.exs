@@ -6,7 +6,7 @@ defmodule LassoCore.MixProject do
   def project do
     [
       app: :lasso_core,
-      version: "0.16.2",
+      version: "0.17.0",
       elixir: "~> 1.17",
       elixirc_options: [tracers: [LassoCore.Purity]],
       compilers: Mix.compilers() ++ [:core_purity]
