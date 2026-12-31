@@ -201,6 +201,43 @@ defmodule Lasso.Config.FileSchemaTest do
     end
   end
 
+  test "a published allow list must be a list under its atom key", ctx do
+    write_profile(ctx, body())
+    assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
+    chain = spec.chains["local"]
+
+    publish = fn capabilities ->
+      providers = Enum.map(chain.providers, &%{&1 | capabilities: capabilities})
+
+      Lasso.Config.ConfigStore.validate_profile_specs([
+        put_in(spec.chains["local"].providers, providers)
+      ])
+    end
+
+    for capabilities <- [
+          nil,
+          %{},
+          %{supported_methods: ["eth_getLogs", "eth_getBlock*"]},
+          # The older fields are still published as they are.
+          %{"unsupported_methods" => ["eth_getLogs"]},
+          %{unsupported_methods: nil}
+        ] do
+      assert :ok = publish.(capabilities)
+    end
+
+    for capabilities <- [
+          %{"supported_methods" => ["eth_getLogs"]},
+          %{"supported_methods" => nil},
+          %{:supported_methods => ["eth_getLogs"], "supported_methods" => ["eth_call"]},
+          %{supported_methods: "eth_getLogs"},
+          %{supported_methods: MapSet.new(["eth_getLogs"])},
+          %{supported_methods: %{"eth_getLogs" => true}},
+          %{supported_methods: nil}
+        ] do
+      assert {:error, {:invalid_supported_methods, "local", "primary"}} = publish.(capabilities)
+    end
+  end
+
   test "explicit history wins over legacy fields and validation names the provider", ctx do
     legacy =
       "url: https://rpc.example.com\n        archival: false\n        capabilities:\n          limits:\n            max_block_age: 64\n            block_age_methods: [eth_getBalance]\n            history_from: "

@@ -462,7 +462,8 @@ defmodule Lasso.Fleet do
              :ok <- validate_profile_routing(chains),
              :ok <- validate_profile_provider_placeholders(chains),
              :ok <- validate_profile_provider_urls(chains),
-             :ok <- validate_profile_provider_headers(chains) do
+             :ok <- validate_profile_provider_headers(chains),
+             :ok <- validate_profile_allow_lists(chains) do
           case spec do
             %{name: name} when is_binary(name) -> :ok
             _ -> {:error, :invalid_profile_spec}
@@ -521,6 +522,20 @@ defmodule Lasso.Fleet do
       end
     end)
   end
+
+  # Published any other way, an allow list would be ignored and leave its provider unrestricted.
+  defp validate_profile_allow_lists(chains) do
+    Enum.reduce_while(chains, :ok, fn {chain_name, chain}, :ok ->
+      case Enum.find(chain.providers, &(not allow_list?(&1.capabilities))) do
+        nil -> {:cont, :ok}
+        provider -> {:halt, {:error, {:invalid_supported_methods, chain_name, provider.id}}}
+      end
+    end)
+  end
+
+  defp allow_list?(%{"supported_methods" => _}), do: false
+  defp allow_list?(%{supported_methods: methods}), do: is_list(methods)
+  defp allow_list?(_capabilities), do: true
 
   defp validate_chain_aliases(chains, chain_ids) do
     aliases =
