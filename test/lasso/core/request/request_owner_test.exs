@@ -905,6 +905,20 @@ defmodule Lasso.Core.Request.RequestOwnerTest do
       assert Process.info(self(), :messages) == {:messages, []}
     end
 
+    test "an attempt that lost before its deadline is cancelled, though it is stopped after it" do
+      RequestOwner.trapping(fn trap ->
+        deadline_us = deadline_after(50)
+        slow = start_attempt(trap, fn -> Process.sleep(:infinity) end, deadline_us)
+        quick = start_attempt(trap, &answer/0)
+        assert {:quick, _outcome} = RequestOwner.await(%{slow: slow, quick: quick}, :infinity)
+        assert System.monotonic_time(:microsecond) < deadline_us
+
+        Process.sleep(60)
+        stopped = RequestOwner.stop(%{slow: slow}, :slow, :superseded)
+        assert %AttemptTerminal.Cancelled{reason: :superseded} = stopped.fact
+      end)
+    end
+
     test "a wake time ends the wait and leaves the attempts running" do
       RequestOwner.trapping(fn trap ->
         slow = start_attempt(trap, fn -> Process.sleep(:infinity) end)
@@ -930,9 +944,8 @@ defmodule Lasso.Core.Request.RequestOwnerTest do
       end)
     end
 
-    defp start_attempt(trap, fun) do
-      assert {:running, attempt} =
-               RequestOwner.start(identity(), deadline_after(1_000), fun, [], trap)
+    defp start_attempt(trap, fun, deadline_us \\ deadline_after(1_000)) do
+      assert {:running, attempt} = RequestOwner.start(identity(), deadline_us, fun, [], trap)
 
       attempt
     end

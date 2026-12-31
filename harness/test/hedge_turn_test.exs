@@ -168,6 +168,57 @@ defmodule Lasso.Harness.HedgeTurnTest do
     assert hedged.reply == {:ok, "0x20"}, inspect(hedged)
   end
 
+  # An exact history refusal spends no send, with hedging or without.
+  test "a read that keeps failing costs the sends it costs without hedging" do
+    pruned = {:error, 4444, "pruned history unavailable"}
+
+    results =
+      for {name, second} <- [
+            pruned: pruned,
+            broken: @broken,
+            missing: @missing,
+            busy: @busy,
+            hung: :hang
+          ] do
+        {today, hedged} =
+          both(5, fn world ->
+            down = [{:slow, 600, @broken}, second, @broken, @broken, @broken]
+
+            for {fleet, action} <- Enum.zip(world.fleets, down),
+                do: behave(world, fleet, "eth_getBalance", action)
+
+            read(world)
+          end)
+
+        assert {:error, _} = today.reply
+        assert {:error, _} = hedged.reply
+        {name, today.calls, hedged.calls}
+      end
+
+    three = [1, 1, 1, 0, 0]
+    four = [1, 1, 1, 1, 0]
+
+    assert results ==
+             [{:pruned, four, four}] ++
+               for(name <- [:broken, :missing, :busy, :hung], do: {name, three, three})
+  end
+
+  test "a hedge refused for history still leaves the read both providers after it" do
+    {today, hedged} =
+      both(4, fn world ->
+        pruned = {:error, 4444, "pruned history unavailable"}
+
+        for {fleet, action} <-
+              Enum.zip(world.fleets, [{:slow, 600, @broken}, pruned, @broken, @answer]),
+            do: behave(world, fleet, "eth_getBalance", action)
+
+        read(world)
+      end)
+
+    assert {today.reply, today.calls} == {{:ok, "0x20"}, [1, 1, 1, 1]}
+    assert {hedged.reply, hedged.calls} == {{:ok, "0x20"}, [1, 1, 1, 1]}
+  end
+
   defp third_unavailable(prepare) do
     fresh_send([1, 2, 0], fn action ->
       both(3, fn world ->

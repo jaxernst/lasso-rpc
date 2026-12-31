@@ -256,6 +256,26 @@ defmodule Lasso.Harness.HedgedReadTest do
         assert ms in 300..1_000
       end)
     end
+
+    # A provider that is behind can answer block receipts with an empty list, as it can logs.
+    test "asks for block receipts only from a provider known to have the block" do
+      method = "eth_getBlockReceipts"
+      receipts = [%{"transactionHash" => @hash, "blockNumber" => "0x2711"}]
+
+      results =
+        for second <- [10_000, nil, 10_001] do
+          heads([10_001, second], fn world ->
+            [first, other] = world.fleets
+            behave(world, first, method, {:slow, 800, {:answer, receipts}})
+            behave(world, other, method, {:answer, if(second == 10_001, do: receipts, else: [])})
+            %{reply: reply, calls: calls} = read(world, {method, ["0x2711"]})
+            {second, reply, calls}
+          end)
+        end
+
+      ok = {:ok, receipts}
+      assert results == [{10_000, ok, [1, 0]}, {nil, ok, [1, 0]}, {10_001, ok, [1, 1]}]
+    end
   end
 
   describe "a read of the latest block" do
@@ -312,6 +332,26 @@ defmodule Lasso.Harness.HedgedReadTest do
           assert {method, read(world, {method, params}).reply} == {method, {:ok, fresh}}
         end)
       end
+    end
+  end
+
+  # Both providers have the same head, so only the selector keeps the hedge away.
+  test "a read of the safe or finalized block is never hedged" do
+    for {method, params} <- [
+          {"eth_getBalance", [@entry["address"], "safe"]},
+          {"eth_getBalance", [@entry["address"], "finalized"]},
+          {"eth_getBlockByNumber", ["finalized", false]},
+          {"eth_call", [%{"to" => @entry["address"]}, "safe"]},
+          {"eth_getLogs", [%{"fromBlock" => "0x2700", "toBlock" => "finalized"}]}
+        ] do
+      heads([10_001, 10_001], fn world ->
+        [first, second] = world.fleets
+        answer = fresh(method, "0x2710")
+        behave(world, first, method, {:slow, 800, {:answer, answer}})
+        behave(world, second, method, {:answer, fresh(method, "0x270f")})
+        %{reply: reply, calls: calls} = read(world, {method, params})
+        assert {method, params, reply, calls} == {method, params, {:ok, answer}, [1, 0]}
+      end)
     end
   end
 
@@ -519,13 +559,44 @@ defmodule Lasso.Harness.HedgedReadTest do
       assert {hedged.reply, hedged.calls} == {{:ok, block}, [1, 1, 1, 0]}
     end
 
+    test "the first provider's null waits for a hedge to the only provider known to have the block" do
+      block = fresh("eth_getBlockByNumber", "0x2710")
+      actions = [{:slow, 600, {:answer, nil}}, {:slow, 500, {:answer, block}}]
+      today = heads([nil, 10_001], nil, &block(&1, actions))
+      hedged = heads([nil, 10_001], &block(&1, actions))
+      assert {today.reply, today.calls} == {{:ok, block}, [1, 1]}
+      assert {hedged.reply, hedged.calls} == {{:ok, block}, [1, 1]}
+    end
+
+    # The fourth is known to have the block and is resting. The third is ready and has no known
+    # head, so its null says nothing.
+    test "a null block leaves the hedge's provider its turn while the one that has the block rests" do
+      block = fresh("eth_getBlockByNumber", "0x2710")
+      late = [{1_000, {:answer, nil}}, {:infinity, {:answer, block}}]
+
+      run = fn world ->
+        resting = List.last(world.fleets)
+        params = ["0x2710", false]
+
+        assert %{"error" => _} =
+                 pinned(world, resting, "eth_getBlockByNumber", params, @busy).body
+
+        block(world, [:hang, late, {:answer, nil}, {:answer, block}])
+      end
+
+      today = heads([nil, nil, nil, 10_001], nil, run)
+      hedged = heads([nil, nil, nil, 10_001], run)
+      assert {today.reply, today.calls} == {{:ok, block}, [1, 1, 0, 0]}
+      assert {hedged.reply, hedged.calls} == {{:ok, block}, [1, 2, 0, 0]}
+    end
+
     test "every read that says null for a block it lacks goes on to a provider that has it" do
       for {method, answer} <- [
             {"eth_getBlockReceipts", [%{"transactionHash" => @hash, "blockNumber" => "0x2710"}]},
             {"eth_getBlockTransactionCountByNumber", "0x7"}
           ] do
         hedged =
-          heads([10_001, nil, nil, 10_001], fn world ->
+          heads([10_001, 10_001, nil, 10_001], fn world ->
             actions = [{:slow, 900, @broken}, {:answer, nil}, {:answer, nil}, {:answer, answer}]
 
             for {fleet, action} <- Enum.zip(world.fleets, actions),
@@ -687,6 +758,37 @@ defmodule Lasso.Harness.HedgedReadTest do
     end)
 
     Settle.unlisten(opened)
+  end
+
+  test "an attempt cancelled because the other won is no failure, whichever won" do
+    failures = Settle.listen([:lasso, :circuit_breaker, :failure])
+
+    for {first, second, loser} <- [{:hang, @answer, 0}, {{:slow, 600, @answer}, :hang, 1}] do
+      world(2, [after: 300], fn world ->
+        for {fleet, action} <- Enum.zip(world.fleets, [first, second]),
+            do: behave(world, fleet, @balance, action)
+
+        attempts = Settle.listen(@attempt)
+        for _ <- 1..5, do: assert(%{reply: {:ok, "0x20"}, calls: [1, 1]} = read(world))
+        id = instance(world, Enum.at(world.fleets, loser))
+
+        outcomes =
+          for _ <- 1..5 do
+            {_, _, seen} = Settle.event(attempts, &(&1.upstream_instance_id == id))
+            seen.outcome
+          end
+
+        assert {loser, outcomes} == {loser, List.duplicate(:cancelled, 5)}
+        Process.sleep(300)
+
+        refute_received {:surface, _, [:lasso, :circuit_breaker, :failure], _,
+                         %{instance_id: ^id}}
+
+        Settle.unlisten(attempts)
+      end)
+    end
+
+    Settle.unlisten(failures)
   end
 
   # What a provider that hangs on one method for good costs. The counts have no pass mark yet.
