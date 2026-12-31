@@ -24,23 +24,36 @@ defmodule Lasso.Harness.UpstreamIdleConnectionTest do
     spawn_link(fn -> accept_loop(listener, test, 1) end)
 
     upstream = %{name: "idle-#{Unique.integer()}", url: "http://127.0.0.1:#{port}"}
+    %{upstream: upstream}
+  end
+
+  @tag feature: ["core-idle-connection-1"]
+  test "a read after the upstream's keep-alive goes out on a new connection", c do
+    with_tenant(c.upstream, fn tenant ->
+      first = read!(tenant, 1)
+      Process.sleep(@keep_alive_ms + 200)
+
+      assert read!(tenant, 2) != first
+      refute_received {:request_on_expired_connection, _connection}
+    end)
+  end
+
+  @tag feature: ["core-idle-connection-1"]
+  test "reads in quick succession reuse connections", c do
+    with_tenant(c.upstream, fn tenant ->
+      connections = for n <- 1..8, do: read!(tenant, n)
+      assert length(Enum.uniq(connections)) < length(connections)
+    end)
+  end
+
+  defp with_tenant(upstream, fun) do
     tenant = Tenant.open!([upstream])
 
-    on_exit(fn -> Tenant.close!(tenant) end)
-    %{tenant: tenant}
-  end
-
-  test "a read after the upstream's keep-alive goes out on a new connection", c do
-    first = read!(c.tenant, 1)
-    Process.sleep(@keep_alive_ms + 200)
-
-    assert read!(c.tenant, 2) != first
-    refute_received {:request_on_expired_connection, _connection}
-  end
-
-  test "reads in quick succession reuse connections", c do
-    connections = for n <- 1..8, do: read!(c.tenant, n)
-    assert length(Enum.uniq(connections)) < length(connections)
+    try do
+      fun.(tenant)
+    after
+      Tenant.close!(tenant)
+    end
   end
 
   # Returns the number of the connection the upstream answered the read on.
