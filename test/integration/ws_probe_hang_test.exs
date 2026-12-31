@@ -151,7 +151,12 @@ defmodule Lasso.WsProbeHangTest do
         providers: [],
         head_policy: "off",
         websocket: %{subscribe_new_heads: false},
-        monitoring: %{chain_identity_interval_ms: 600_000, subscribe_new_heads: false}
+        # No head checks: one that times out would count as an HTTP read's timeout.
+        monitoring: %{
+          http_heads_interval_ms: 0,
+          chain_identity_interval_ms: 600_000,
+          subscribe_new_heads: false
+        }
       })
 
     ws_ref = {__MODULE__, :ws, chain}
@@ -339,7 +344,7 @@ defmodule Lasso.WsProbeHangTest do
     # The probe's silence waits, unread, while a read closes the circuit.
     [{coordinator, _}] = Registry.lookup(Lasso.Registry, {:probe_coordinator, ctx.chain})
     :sys.suspend(coordinator)
-    Process.sleep(5_600)
+    assert await(fn -> silence_waiting?(coordinator) end, 8_000)
     Agent.update(ctx.modes, &Map.put(&1, "main", :hold_probe))
     closed? = await(fn -> rpc(ctx.chain, "ws") && ws_circuit(ctx) == :closed end, 5_000)
     :sys.resume(coordinator)
@@ -413,6 +418,11 @@ defmodule Lasso.WsProbeHangTest do
       done?.()
     end)
     |> Enum.find(&(&1 or now() >= until))
+  end
+
+  defp silence_waiting?(coordinator) do
+    {:messages, messages} = Process.info(coordinator, :messages)
+    Enum.any?(messages, &match?({_ref, {:ws_probe, _socket_id, :silent}}, &1))
   end
 
   defp ws_circuit(ctx), do: circuit(ctx, :ws)
