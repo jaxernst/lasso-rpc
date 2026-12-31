@@ -54,8 +54,7 @@ defmodule Lasso.Fleet.Source.Core do
   def handle_call(:load_all_profiles, _from, state) do
     case do_load_all_profiles(state) do
       {:ok, profiles, new_state} ->
-        {:reply, {:ok, profiles},
-         %{new_state | db_degraded: false, runtime_dirty_profiles: MapSet.new()}}
+        {:reply, {:ok, profiles}, leave_degraded_mode(new_state)}
 
       {:degraded, profiles, new_state} ->
         Logger.warning("Initial configuration load was degraded; scheduling retry")
@@ -73,7 +72,7 @@ defmodule Lasso.Fleet.Source.Core do
   def handle_call(:reload, _from, state) do
     case do_load_all_profiles(state, preserve_current_ets_on_degraded?: true) do
       {:ok, _profiles, new_state} ->
-        {:reply, :ok, %{new_state | db_degraded: false, runtime_dirty_profiles: MapSet.new()}}
+        {:reply, :ok, leave_degraded_mode(new_state)}
 
       {:degraded, _profiles, new_state} ->
         # Keep serving the last good snapshot and retry in the background.
@@ -477,6 +476,20 @@ defmodule Lasso.Fleet.Source.Core do
         {_, remaining} -> {:ok, remaining, nil}
       end
     end)
+  end
+
+  # A complete load leaves nothing for an armed retry to recover, so its timer goes too, along
+  # with a message it sent while the load ran.
+  defp leave_degraded_mode(state) do
+    if state.retry_timer && Process.cancel_timer(state.retry_timer) == false do
+      receive do
+        :retry_eager_load -> :ok
+      after
+        0 -> :ok
+      end
+    end
+
+    %{state | retry_timer: nil, db_degraded: false, runtime_dirty_profiles: MapSet.new()}
   end
 
   # Schedule eager-load retry and spread retries across nodes with jitter.
