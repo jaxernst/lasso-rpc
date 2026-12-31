@@ -644,6 +644,7 @@ Set in `config/runtime.exs` or via environment variables. Application configurat
 | `CLUSTER_DNS_QUERY` | DNS name for cluster node discovery | (disabled) |
 | `PHX_HOST` | Hostname for the Phoenix endpoint | `localhost` |
 | `PORT` | HTTP port | `4000` |
+| `LASSO_BIND_ADDRESS` | IPv4 or IPv6 address a release's HTTP listener binds, such as `127.0.0.1` for a node only its own machine calls; an invalid one fails startup. See [Deployment](DEPLOYMENT.md#core). | Every IPv4 address (`0.0.0.0`) |
 | `SECRET_KEY_BASE` | Phoenix secret key, required in production when Erlang distribution is on | Generated per boot without distribution |
 | `LASSO_OTEL_ENABLED` | Enable optional tracing (`true`, `false`, `1`, or `0`); invalid values fail startup. See [Tracing](TRACING.md). | `false` |
 | `LASSO_HTTP_RESPONSE_HEAP_TUNING_ENABLED` | Use a larger short-lived heap while validating completed HTTP upstream responses; useful for CPU-bound, high-concurrency deployments | `false` |
