@@ -217,6 +217,21 @@ defmodule Lasso.Observability.PrometheusMetricsTest do
     assert body =~ ~s(lasso_stream_memory_bytes{kind="limit"} 1000)
   end
 
+  test "stream deliveries add up by profile, chain and kind" do
+    for count <- [3, 2] do
+      :telemetry.execute([:lasso, :stream, :delivered], %{count: count}, %{
+        profile: "custom",
+        chain_id: 1,
+        kind: :newHeads
+      })
+    end
+
+    body = output()
+
+    assert body =~
+             ~s(lasso_stream_deliveries_total{profile="custom",chain="1",kind="newHeads"} 5)
+  end
+
   test "shared WebSocket events expose physical instance identity" do
     :telemetry.execute([:lasso, :websocket, :connected], %{count: 1}, %{
       chain_id: 1,
@@ -615,6 +630,26 @@ defmodule Lasso.Observability.PrometheusMetricsTest do
       assert_receive {:terminal, %{error_category: ^expected}}, 1000
       assert output() =~ ~s(category="#{expected}")
     end
+  end
+
+  test "log checks count by level, provider and verdict, and drops by reason" do
+    check = %{chain_id: 1, provider_id: "alchemy", level: "after", reason: :none}
+
+    for verdict <- [:matched, :unverified, :contradicted, :contradicted] do
+      meta = Map.put(check, :verdict, verdict)
+      :telemetry.execute([:lasso, :rpc, :log_evidence], %{wait_us: 5}, meta)
+    end
+
+    dropped = %{chain_id: 1, provider_id: "alchemy", reason: :checks}
+    :telemetry.execute([:lasso, :rpc, :log_evidence, :dropped], %{count: 1}, dropped)
+
+    labels = ~s(chain="1",provider="alchemy",level="after")
+    assert output() =~ ~s(lasso_log_checks_total{#{labels},verdict="matched"} 1)
+    assert output() =~ ~s(lasso_log_checks_total{#{labels},verdict="unverified"} 1)
+    assert output() =~ ~s(lasso_log_checks_total{#{labels},verdict="contradicted"} 2)
+
+    assert output() =~
+             ~s(lasso_log_checks_dropped_total{chain="1",provider="alchemy",reason="checks"} 1)
   end
 
   test "scrape contains one TYPE per family and VM metrics do not require a dashboard" do

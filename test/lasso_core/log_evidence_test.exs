@@ -196,6 +196,12 @@ defmodule LassoCore.LogEvidenceTest do
         assert {:contradicted, _reason} =
                  LogEvidence.judge(selectors, evidence, filter, altered)
 
+        assert {{:contradicted, _reason}, [^proven]} =
+                 LogEvidence.judge_naming(selectors, evidence, filter, altered)
+
+        assert {{:contradicted, :missing}, ^selectors} =
+                 LogEvidence.judge_naming(selectors, evidence, filter, [])
+
         assert {:unverified, :evidence_unavailable} =
                  LogEvidence.judge(selectors, evidence, filter, ctx.logs)
 

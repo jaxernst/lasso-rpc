@@ -30,60 +30,83 @@ defmodule Lasso.Config.ConfigStoreAtomicSwapTest do
     end
   end
 
-  defmodule BlockingBackend do
-    def load_all({owner, specs}) do
-      send(owner, {:retry_load_started, self()})
+  defmodule AnsweredBackend do
+    # The test answers every load: a reload's runs in the config store, a retry's in its own task.
+    def load_all(owner) do
+      send(owner, {:load, self()})
 
       receive do
-        :complete_retry_load -> {:ok, specs}
+        {:loaded, result} -> result
+      after
+        2_000 -> {:error, :unanswered}
       end
     end
   end
 
-  test "a degraded retry cannot overwrite runtime mutations made while it loads" do
-    alias Lasso.Config.Backend.File, as: FileBackend
+  describe "a retry after a failed reload" do
+    setup :answer_loads
 
-    {:ok, backend_state} =
-      FileBackend.init(
-        profiles_dir: "test/support/profiles",
-        legacy_config_path: "test/support/chains.yml"
-      )
+    @tag retry_interval_ms: 50
+    test "cannot overwrite runtime mutations made while it loads", ctx do
+      chain_id = 876_543_210
+      on_exit(fn -> ChainHelper.remove_chain("public", chain_id) end)
+      retry = start_retry(ctx)
 
-    {:ok, specs} = FileBackend.load_all(backend_state)
-    retry_specs = Enum.reject(specs, &(&1.profile_id == "public"))
-    original_state = :sys.get_state(ConfigStore)
-    owner = self()
-    chain_id = 876_543_210
+      assert :ok =
+               ChainHelper.put_chain("public", chain_id, %{
+                 display_name: "Retry-Safe Runtime Chain",
+                 url_aliases: ["retry-safe-runtime"],
+                 providers: []
+               })
 
-    on_exit(fn ->
-      ChainHelper.remove_chain("public", chain_id)
-      TestHelper.restore_config_store_backend(original_state)
-    end)
+      finish_retry(retry, ctx.stale)
+      assert {:ok, _chain} = ConfigStore.get_chain("public", chain_id)
+    end
 
-    :sys.replace_state(ConfigStore, fn state ->
-      %{
-        state
-        | backend_module: BlockingBackend,
-          backend_state: {owner, retry_specs},
-          retry_timer: nil,
-          retry_task_ref: nil,
-          retry_task_snapshot: nil
-      }
-    end)
+    @tag retry_interval_ms: 500
+    test "never starts once a reload succeeds", ctx do
+      fail_reload(ctx)
+      succeed_reload(ctx)
+      refute_receive {:load, _loader}, 1_000
+    end
 
-    assert :ok =
-             ChainHelper.put_chain("public", chain_id, %{
-               display_name: "Retry-Safe Runtime Chain",
-               url_aliases: ["retry-safe-runtime"],
-               providers: []
-             })
+    @tag retry_interval_ms: 500
+    test "never starts when it fell due during the reload that succeeds", ctx do
+      fail_reload(ctx)
+      reload = start_reload(ctx)
+      Process.sleep(700)
+      send(ctx.store, {:loaded, ctx.current})
+      assert :ok = Task.await(reload)
+      refute_receive {:load, _loader}, 1_000
+    end
 
-    send(ConfigStore, :retry_eager_load)
-    assert_receive {:retry_load_started, retry_task}, 1_000
-    send(retry_task, :complete_retry_load)
+    @tag retry_interval_ms: 50
+    test "is the last one when it fails after a reload succeeds", ctx do
+      retry = start_retry(ctx)
+      succeed_reload(ctx)
+      finish_retry(retry, {:error, :unavailable})
+      refute_receive {:load, _loader}, 500
+    end
 
-    assert eventually(fn -> :sys.get_state(ConfigStore).retry_task_ref == nil end)
-    assert {:ok, _chain} = ConfigStore.get_chain("public", chain_id)
+    @tag retry_interval_ms: 50
+    test "publishes nothing when it finishes after a reload succeeds", ctx do
+      retry = start_retry(ctx)
+      succeed_reload(ctx)
+      finish_retry(retry, ctx.stale)
+      assert {:ok, _profile} = ConfigStore.get_profile("public")
+    end
+
+    @tag retry_interval_ms: 50
+    test "publishes nothing when it finishes during the reload that succeeds", ctx do
+      retry = start_retry(ctx)
+      reload = start_reload(ctx)
+      end_retry_task(retry, ctx.stale)
+      send(ctx.store, {:loaded, ctx.current})
+      assert :ok = Task.await(reload)
+      ConfigStore.status()
+      assert {:ok, _profile} = ConfigStore.get_profile("public")
+      assert Process.whereis(ConfigStore) == ctx.store
+    end
   end
 
   test "concurrent readers never observe a missing system profile across reload" do
@@ -446,6 +469,74 @@ defmodule Lasso.Config.ConfigStoreAtomicSwapTest do
       burst_limit: 1,
       chains: %{"invalid" => build_chain("invalid", "invalid", chain_id: chain_id)}
     }
+  end
+
+  # `current` is the configuration already loaded; `stale` lacks its `public` profile.
+  defp answer_loads(ctx) do
+    alias Lasso.Config.Backend.File, as: FileBackend
+
+    {:ok, backend_state} =
+      FileBackend.init(
+        profiles_dir: "test/support/profiles",
+        legacy_config_path: "test/support/chains.yml"
+      )
+
+    {:ok, specs} = FileBackend.load_all(backend_state)
+    original_state = :sys.get_state(ConfigStore)
+    owner = self()
+    on_exit(fn -> TestHelper.restore_config_store_backend(original_state) end)
+
+    :sys.replace_state(ConfigStore, fn state ->
+      %{
+        state
+        | backend_module: AnsweredBackend,
+          backend_state: owner,
+          retry_interval_ms: ctx.retry_interval_ms
+      }
+    end)
+
+    %{
+      store: Process.whereis(ConfigStore),
+      current: {:ok, specs},
+      stale: {:ok, Enum.reject(specs, &(&1.profile_id == "public"))}
+    }
+  end
+
+  defp start_reload(%{store: store}) do
+    reload = Task.async(&ConfigStore.reload/0)
+    assert_receive {:load, ^store}, 1_000
+    reload
+  end
+
+  defp succeed_reload(ctx) do
+    reload = start_reload(ctx)
+    send(ctx.store, {:loaded, ctx.current})
+    assert :ok = Task.await(reload)
+  end
+
+  defp fail_reload(ctx) do
+    reload = start_reload(ctx)
+    send(ctx.store, {:loaded, {:error, :unavailable}})
+    assert {:error, :unavailable} = Task.await(reload)
+  end
+
+  defp start_retry(ctx) do
+    fail_reload(ctx)
+    assert_receive {:load, retry}, 1_000
+    assert retry != ctx.store
+    retry
+  end
+
+  # The store has handled the retry's result once it answers a call made after the task ended.
+  defp finish_retry(retry, result) do
+    end_retry_task(retry, result)
+    ConfigStore.status()
+  end
+
+  defp end_retry_task(retry, result) do
+    monitor = Process.monitor(retry)
+    send(retry, {:loaded, result})
+    assert_receive {:DOWN, ^monitor, :process, ^retry, :normal}, 1_000
   end
 
   defp eventually(fun, attempts \\ 20)

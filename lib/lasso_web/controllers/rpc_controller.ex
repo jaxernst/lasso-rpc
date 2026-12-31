@@ -261,6 +261,9 @@ defmodule LassoWeb.RPCController do
 
     forwarded = Enum.reverse(forwarded)
 
+    if forwarded != [],
+      do: keep_open(conn, forwarded |> Enum.map(& &1.opts.timeout_ms) |> Enum.max())
+
     executed =
       case forwarded do
         [] ->
@@ -369,7 +372,9 @@ defmodule LassoWeb.RPCController do
 
       true ->
         opts =
-          build_request_options(conn, method, item.request_id, jsonrpc_id_present?: item.respond?)
+          build_request_options(conn, chain, method, item.request_id,
+            jsonrpc_id_present?: item.respond?
+          )
 
         {:forward,
          Map.merge(item, %{
@@ -563,12 +568,24 @@ defmodule LassoWeb.RPCController do
   defp forward_rpc_request(chain, method, params, opts) when is_list(opts) do
     conn = Keyword.get(opts, :conn)
     jsonrpc_id = Keyword.get(opts, :jsonrpc_id)
-    request_options = build_request_options(conn, method, jsonrpc_id, opts)
+    request_options = build_request_options(conn, chain, method, jsonrpc_id, opts)
+    keep_open(conn, request_options.timeout_ms)
 
     RequestPipeline.execute_via_channels(chain, method, params, request_options)
   end
 
-  defp build_request_options(conn, method, jsonrpc_id, opts) do
+  # Cowboy closes an HTTP/1.1 connection that receives nothing for 60 s, even while a request
+  # runs. A request allowed close to that or longer raises the limit for its own stream once
+  # its body is read; Cowboy restores the limit when the stream ends. HTTP/2 ignores this.
+  @idle_timeout_ms 60_000
+  @idle_margin_ms 5_000
+  defp keep_open(%Plug.Conn{adapter: {Plug.Cowboy.Conn, req}}, timeout_ms)
+       when timeout_ms + @idle_margin_ms > @idle_timeout_ms,
+       do: :cowboy_req.cast({:set_options, %{idle_timeout: timeout_ms + @idle_margin_ms}}, req)
+
+  defp keep_open(_conn, _timeout_ms), do: :ok
+
+  defp build_request_options(conn, chain, method, jsonrpc_id, opts) do
     transport_override = extract_transport_override(conn, method)
 
     RequestOptionsBuilder.from_conn(conn, method,
@@ -576,7 +593,7 @@ defmodule LassoWeb.RPCController do
       provider_override: extract_provider_override(conn, opts),
       failover_on_override: Keyword.get(opts, :failover_on_override, false),
       transport: transport_override,
-      timeout_ms: MethodPolicy.timeout_for(method),
+      timeout_ms: MethodPolicy.timeout_for(method, routing_profile(conn), chain),
       jsonrpc_id: jsonrpc_id,
       jsonrpc_id_present?: Keyword.get(opts, :jsonrpc_id_present?, true)
     )

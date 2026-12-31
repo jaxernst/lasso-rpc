@@ -5,6 +5,7 @@ Lasso routes EVM JSON-RPC across execution nodes, RPC providers and private rela
 ## Where things are
 
 - `lasso_core/lib/lasso_core/`: pure decisions. The compiler tracer (`lasso_core/tools/core_purity.ex`) rejects I/O, ETS, clocks, processes, logging and telemetry in core code. Clocks arrive as integers. Core code uses plain maps, tagged tuples, records and `:lists` with static callbacks; the tracer rejects `Enum`, structs and protocols there, and its error says what to use instead.
+- `lasso_shared/lib/lasso/`: shell modules that call nothing in the router or `lasso_core`, so another application can take them alone.
 - `lib/lasso/`: the shell. It owns processes, sockets, ETS and time, and carries out the core's decisions.
 - `CONTEXT.md`: the domain vocabulary. Use its terms; "attempt" and "admission" mean different things.
 - `docs/ARCHITECTURE.md`: how the shipped code works. `docs/DESIGN.md`: the target design, with the three laws, the four domains, the Engine's commands and events, and the host extension points. A change to any of these edits the file that holds it in the same pull request with a short paragraph saying why.

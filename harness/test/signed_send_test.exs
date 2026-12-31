@@ -2,7 +2,7 @@ defmodule Lasso.Test.Harness.SignedSendTest do
   use ExUnit.Case, async: false
 
   alias Lasso.Core.Transport.UpstreamAdmission
-  alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
+  alias Lasso.Test.Harness.{Fallback, Fleet, Rpc, Settle, Tenant}
 
   @moduletag :harness
   @moduletag feature: ["core-failover-10"]
@@ -61,6 +61,40 @@ defmodule Lasso.Test.Harness.SignedSendTest do
 
   test "a sync send held past its attempt deadline is sent once and ends indeterminate over a client WebSocket",
     do: sync_held(:ws)
+
+  test "a signed send that timed out answers the same after a republish while time remains" do
+    # The attempt ends at 60% of this, which leaves the republish 2 seconds.
+    limit_method(@send, 5_000)
+
+    for {step, routes} <- [{fn _, _ -> :ok end, :current}, {&Tenant.replace!/2, :republished}] do
+      {error, ^routes} = timed_out(@send, fn tenant, fleets, _cursor -> step.(tenant, fleets) end)
+      assert %{"code" => -32_007, "message" => "Request timeout", "data" => data} = error
+      assert data["next_action"] == "It is safe to resend the same signed transaction."
+    end
+  end
+
+  # Only sent reads answer past the deadline as the fallback would without a republish.
+  test "a signed send past its deadline is sent once and keeps its own answers" do
+    late = fn step ->
+      timed_out(@send, fn tenant, fleets, cursor ->
+        step.(tenant, fleets)
+        Fallback.pass_deadline(cursor)
+      end)
+    end
+
+    {current, :current} = late.(fn _, _ -> :ok end)
+    assert %{"code" => -32_007, "message" => "Request timeout"} = current
+    assert current["data"]["next_action"] =~ "safe to resend the same signed transaction"
+
+    {republished, :republished} = late.(&Tenant.replace!/2)
+    assert %{"code" => -32_000, "message" => "Request deadline exhausted"} = republished
+    assert republished["data"]["next_action"] =~ "Check this transaction's hash"
+  end
+
+  test "a sync send that timed out looks for no other provider" do
+    assert {%{"code" => -32_000, "message" => @indeterminate}, :not_read} =
+             timed_out(@sync, fn _, _, _ -> :ok end)
+  end
 
   test "a signed send whose connection closes is sent once and ends indeterminate over HTTP",
     do: connection_closed(:http)
@@ -292,6 +326,33 @@ defmodule Lasso.Test.Harness.SignedSendTest do
       assert body["error"]["message"] == @indeterminate, inspect(body)
       assert sends == [{first.name, @sync}]
     end)
+  end
+
+  # The error of a send its only upstream receives and never answers, sent once. `step` runs
+  # before the send looks for another provider.
+  defp timed_out(method, step) do
+    journey(1, fn tenant, [upstream] = fleets ->
+      token = make_ref()
+      cursors = cursors(fleets)
+      Fleet.script(upstream, method, [{:hold, token}], {:answer, hash()})
+
+      try do
+        {%{body: %{"error" => error}}, routes} =
+          Fallback.before_read(tenant, method, 2, &step.(tenant, fleets, &1), fn ->
+            Rpc.call(tenant, method, [@raw], receive_timeout: 15_000)
+          end)
+
+        assert arrivals(fleets, cursors) == [{upstream.name, method}]
+        {error, routes}
+      after
+        Fleet.release(upstream, token, {:answer, hash()})
+      end
+    end)
+  end
+
+  defp limit_method(method, timeout_ms) do
+    timeouts = Application.fetch_env!(:lasso, :method_timeouts)
+    Application.put_env(:lasso, :method_timeouts, Map.put(timeouts, method, timeout_ms))
   end
 
   defp connection_closed(ingress) do

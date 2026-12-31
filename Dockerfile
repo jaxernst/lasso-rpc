@@ -26,6 +26,7 @@ RUN mix local.hex --force && \
 COPY mix.exs mix.lock ./
 COPY lasso_core/mix.exs ./lasso_core/
 COPY lasso_core/tools/ ./lasso_core/tools/
+COPY lasso_shared/mix.exs ./lasso_shared/
 COPY config/ ./config/
 
 # Install dependencies (prod only)
@@ -34,6 +35,7 @@ RUN mix deps.get --only prod
 # Copy application source (explicit directories)
 COPY lib/ ./lib/
 COPY lasso_core/lib/ ./lasso_core/lib/
+COPY lasso_shared/lib/ ./lasso_shared/lib/
 COPY assets/ ./assets/
 COPY priv/ ./priv/
 COPY rel/operator-lasso ./rel/operator-lasso

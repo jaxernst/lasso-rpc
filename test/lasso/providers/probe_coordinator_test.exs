@@ -263,8 +263,7 @@ defmodule Lasso.Providers.ProbeCoordinatorTest do
       [first_id | _] = instance_ids
 
       # Simulate receiving a success result
-      ref = make_ref()
-      send(pid, {ref, {first_id, :success}})
+      send(pid, {:probe_result, first_id, :success})
       Process.sleep(50)
 
       state = :sys.get_state(pid)
@@ -279,8 +278,7 @@ defmodule Lasso.Providers.ProbeCoordinatorTest do
       [first_id | _] = instance_ids
 
       # Simulate receiving a failure result
-      ref = make_ref()
-      send(pid, {ref, {first_id, {:failure, :timeout}}})
+      send(pid, {:probe_result, first_id, {:failure, :timeout}})
       Process.sleep(50)
 
       state = :sys.get_state(pid)
@@ -296,8 +294,7 @@ defmodule Lasso.Providers.ProbeCoordinatorTest do
 
       # Send multiple failures
       for _ <- 1..4 do
-        ref = make_ref()
-        send(pid, {ref, {first_id, {:failure, :timeout}}})
+        send(pid, {:probe_result, first_id, {:failure, :timeout}})
         Process.sleep(10)
       end
 
@@ -557,8 +554,7 @@ defmodule Lasso.Providers.ProbeCoordinatorTest do
     test "ignores results for instance_ids not in state" do
       {:ok, pid} = start_coordinator(@chain)
 
-      ref = make_ref()
-      send(pid, {ref, {"unknown:fake:000000000000", :success}})
+      send(pid, {:probe_result, "unknown:fake:000000000000", :success})
       Process.sleep(50)
 
       # Should not crash
@@ -582,8 +578,7 @@ defmodule Lasso.Providers.ProbeCoordinatorTest do
       {:ok, pid} = start_coordinator(@chain)
       [first_id | _] = Catalog.list_instances_for_chain(@chain)
 
-      ref = make_ref()
-      send(pid, {ref, {first_id, {:rate_limited, 429}}})
+      send(pid, {:probe_result, first_id, {:rate_limited, 429}})
       Process.sleep(50)
 
       state = :sys.get_state(pid)
@@ -604,8 +599,7 @@ defmodule Lasso.Providers.ProbeCoordinatorTest do
         %{s | instances: Map.put(s.instances, first_id, modified)}
       end)
 
-      ref = make_ref()
-      send(pid, {ref, {first_id, {:rate_limited, 429}}})
+      send(pid, {:probe_result, first_id, {:rate_limited, 429}})
       Process.sleep(50)
 
       state = :sys.get_state(pid)
@@ -619,8 +613,7 @@ defmodule Lasso.Providers.ProbeCoordinatorTest do
       {:ok, pid} = start_coordinator(@chain)
       [first_id | _] = Catalog.list_instances_for_chain(@chain)
 
-      ref = make_ref()
-      send(pid, {ref, {first_id, {:auth_failed, 401}}})
+      send(pid, {:probe_result, first_id, {:auth_failed, 401}})
       Process.sleep(50)
 
       state = :sys.get_state(pid)
@@ -794,7 +787,7 @@ defmodule Lasso.Providers.ProbeCoordinatorTest do
   # Returns once the coordinator has acted on the outcome.
   defp probe_timeout(coordinator, {instance_id, :http}) do
     failure = {:failure, %Finch.TransportError{reason: :timeout}}
-    send(coordinator, {make_ref(), {instance_id, failure}})
+    send(coordinator, {:probe_result, instance_id, failure})
     :sys.get_state(coordinator)
     :ok
   end

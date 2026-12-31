@@ -26,6 +26,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
   - A probe refused locally before it is sent stays due
   - A request that timed out over a WebSocket is probed at once over that socket instead (see
     `probe_ws_soon/2`), and the HTTP route is left to its own probes
+  - `Lasso.Providers.ProbeTelemetry` reports each probe that was sent over HTTP
 
   ## ETS Write Partitioning
 
@@ -45,16 +46,8 @@ defmodule Lasso.Providers.ProbeCoordinator do
   alias Lasso.Core.Support.CircuitBreaker.Snapshot
   alias Lasso.Core.Support.ErrorClassifier, as: ClientErrorClassifier
   alias Lasso.Discovery.ErrorClassifier
-
-  alias Lasso.Providers.{
-    Catalog,
-    ChainIdentity,
-    InstanceState,
-    ObservationPolicy,
-    RestartCounter,
-    SocketSupervisor
-  }
-
+  alias Lasso.Providers.{Catalog, ChainIdentity, InstanceState, ObservationPolicy}
+  alias Lasso.Providers.{ProbeTelemetry, RestartCounter, SocketSupervisor}
   alias Lasso.RPC.Transport.HTTP.Client.Finch, as: BoundedHTTP
   alias Lasso.RPC.Transport.WebSocket.Connection
   alias LassoCore.Classify
@@ -225,10 +218,8 @@ defmodule Lasso.Providers.ProbeCoordinator do
   end
 
   @impl true
-  def handle_info({ref, {instance_id, result}}, state) when is_reference(ref) do
-    Process.demonitor(ref, [:flush])
-    handle_probe_result(instance_id, result, state)
-  end
+  def handle_info({:probe_result, instance_id, result}, state),
+    do: handle_probe_result(instance_id, result, state)
 
   @impl true
   def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
@@ -612,13 +603,23 @@ defmodule Lasso.Providers.ProbeCoordinator do
         headers = Map.get(instance, :headers, [{"content-type", "application/json"}])
 
         observation = ChainIdentity.capture(instance_id, snapshot)
+        profiles = Catalog.get_instance_refs(snapshot, instance_id)
+        coordinator = self()
 
-        task =
-          Task.Supervisor.async_nolink(Lasso.TaskSupervisor, fn ->
-            do_http_probe(instance_id, url, chain_id, headers, observation)
+        # The result is sent before its event, so a slow telemetry handler can't hold it up.
+        {:ok, pid} =
+          Task.Supervisor.start_child(Lasso.TaskSupervisor, fn ->
+            request = probe_request(url, headers)
+            budget = request_budget(instance_id)
+
+            # The deadline starts here, once the request is ready to send.
+            probe = ProbeTelemetry.start(instance_id, chain_id, profiles, @default_timeout_ms)
+            result = do_http_probe(probe, request, budget, observation)
+            send(coordinator, {:probe_result, instance_id, result})
+            ProbeTelemetry.stop(probe, result)
           end)
 
-        mark_probe_attempt(state, instance_id, %{inst | probe_ref: task.ref}, now)
+        mark_probe_attempt(state, instance_id, %{inst | probe_ref: Process.monitor(pid)}, now)
 
       _ ->
         state
@@ -638,11 +639,22 @@ defmodule Lasso.Providers.ProbeCoordinator do
     %{state | instances: Map.put(state.instances, instance_id, updated_inst)}
   end
 
-  defp do_http_probe(instance_id, url, chain_id, headers, observation) do
+  defp probe_request(url, headers) do
     body =
       Jason.encode!(%{"jsonrpc" => "2.0", "method" => "eth_chainId", "params" => [], "id" => 1})
 
-    request = Finch.build(:post, url, headers, body)
+    Finch.build(:post, url, headers, body)
+  end
+
+  defp request_budget(instance_id) do
+    case Catalog.get_instance(instance_id) do
+      {:ok, config} -> Map.get(config, :request_budget_handle)
+      _ -> nil
+    end
+  end
+
+  defp do_http_probe(probe, request, budget, observation) do
+    %{instance_id: instance_id, chain_id: chain_id, dispatch: dispatch} = probe
     sent_ms = System.monotonic_time(:millisecond)
 
     result =
@@ -650,13 +662,10 @@ defmodule Lasso.Providers.ProbeCoordinator do
         BoundedHTTP.bounded_request(
           request,
           [
-            receive_timeout: @default_timeout_ms,
+            deadline_us: dispatch.deadline_us,
+            attempt_dispatch: dispatch,
             upstream_instance_id: instance_id,
-            request_budget:
-              case Catalog.get_instance(instance_id) do
-                {:ok, config} -> Map.get(config, :request_budget_handle)
-                _ -> nil
-              end
+            request_budget: budget
           ],
           &handle_probe_response_with_cooldown(&1, instance_id, chain_id, observation, sent_ms)
         )
@@ -665,9 +674,9 @@ defmodule Lasso.Providers.ProbeCoordinator do
     # Only the response handler returns a tagged result; any error before it is a local refusal
     # that sent nothing, and an exit is a probe that may have reached the upstream.
     case result do
-      {^instance_id, _probed} -> result
-      {:error, {:request_exit, _} = reason} -> {instance_id, {:failure, reason}}
-      {:error, _refused} -> {instance_id, :refused}
+      {^instance_id, probed} -> probed
+      {:error, {:request_exit, _} = reason} -> {:failure, reason}
+      {:error, _refused} -> :refused
     end
   end
 
@@ -784,8 +793,11 @@ defmodule Lasso.Providers.ProbeCoordinator do
 
   defp classify_response_body(_, _status, _chain_id), do: {:error, "empty response body"}
 
-  defp error_reason(%{"code" => code, "message" => msg}), do: "#{code}: #{msg}"
-  defp error_reason(%{"message" => msg}), do: msg
+  # An upstream can put any JSON value in these fields.
+  defp error_reason(%{"code" => code, "message" => msg}) when is_integer(code) and is_binary(msg),
+    do: "#{code}: #{msg}"
+
+  defp error_reason(%{"message" => msg}) when is_binary(msg), do: msg
   defp error_reason(_error), do: "JSON-RPC error"
 
   # A probe's reply is a refusal by the same classifier as a client read's.

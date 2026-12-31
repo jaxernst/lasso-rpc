@@ -87,10 +87,23 @@ defmodule Lasso.RPC.ProviderKnowledge.Evidence do
 
         height = Lasso.RPC.RequestFacts.numeric_interval(facts)
 
+        # The reference head can trail the provider. Answered data above it is at
+        # the head, not at an unknown depth. A refusal there has no age: zero
+        # would claim that every older block is refused too.
         historical_age =
-          if height && is_integer(head_height) && head_height >= elem(height, 0),
-            do: head_height - elem(height, 0),
-            else: historical_age(analysis, head_height)
+          cond do
+            is_nil(height) or not is_integer(head_height) ->
+              historical_age(analysis, head_height)
+
+            head_height >= elem(height, 0) ->
+              head_height - elem(height, 0)
+
+            outcome == :success ->
+              0
+
+            true ->
+              nil
+          end
 
         evidence = %__MODULE__{
           subject: subject.id,

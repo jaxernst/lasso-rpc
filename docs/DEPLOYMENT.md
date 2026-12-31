@@ -41,7 +41,7 @@ requires Docker Compose and OpenSSL for generating local secrets:
 
 ```bash
 mkdir lasso && cd lasso
-curl --fail --location https://github.com/jaxernst/lasso-rpc/releases/download/v0.16.2/compose.yml --output compose.yml
+curl --fail --location https://github.com/jaxernst/lasso-rpc/releases/download/v0.17.0/compose.yml --output compose.yml
 (umask 077; printf 'SECRET_KEY_BASE=%s\nRELEASE_COOKIE=%s\n' "$(openssl rand -hex 64)" "$(openssl rand -hex 32)" > .env)
 docker compose up -d --wait
 curl --fail http://localhost:4000/api/health
@@ -317,6 +317,13 @@ it is, its download returns 404; use the previous release or try again later.
 Download, check and start the Linux archive with the commands in the
 [README Quick Start](../README.md#quick-start). For Linux aarch64, use
 `linux-aarch64` in place of `linux-x86_64`.
+
+To let only this machine call Lasso, start it with
+`LASSO_BIND_ADDRESS=127.0.0.1`. In a systemd service, put
+`Environment=LASSO_BIND_ADDRESS=127.0.0.1` in the unit file. To listen on one
+interface, give that interface's address, and use it for local requests and
+health checks too. Without the setting, Lasso answers on every IPv4 address, and
+it has no login. v0.17.0 and earlier ignore the setting.
 
 The node serves the bundled profiles on port 4000 with no environment variables,
 as described in [Launching a Native Release](#launching-a-native-release). See
@@ -754,6 +761,7 @@ The dashboard aggregates data across all nodes for unified observability with re
 | `PHX_SCHEME` | No | External URL scheme | `https` in production |
 | `PHX_SERVER` | No | Starts the HTTP server; production already enables it in `config/prod.exs` | Enabled in production |
 | `PORT` | No | HTTP listener port | `4000` |
+| `LASSO_BIND_ADDRESS` | No | IPv4 or IPv6 address a release's HTTP listener binds, such as `127.0.0.1` or `::1` for a node only this machine calls. A value that is not an address fails startup; an empty value counts as unset. v0.17.0 and earlier ignore the setting. It does not move the EPMD port (4369) and distribution port a node opens when distribution is on; a node started without `RELEASE_COOKIE` opens neither (see [Launching a Native Release](#launching-a-native-release)). In the Docker image, the health check asks `127.0.0.1`, so any address that doesn't accept `127.0.0.1`, such as `::1` or the container's own, reports unhealthy, and `127.0.0.1` leaves the published port unreachable, because Docker forwards it to the container's own address. | Every IPv4 address (`0.0.0.0`) |
 | `LASSO_NODE_ID` | With distribution | Unique node identifier | `"local"` |
 | `LASSO_DATA_DIR` | No | Base directory for profiles and snapshots | `/data` in Docker; unset outside Docker |
 | `LASSO_PROFILES_DIR` | No | Profile YAML directory; overrides the data directory | The release's `config/profiles` outside Docker |

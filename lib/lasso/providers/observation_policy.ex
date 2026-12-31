@@ -3,6 +3,7 @@ defmodule Lasso.Providers.ObservationPolicy do
 
   alias Lasso.Config.{ChainConfig, ConfigStore, ObservationConfig}
   alias Lasso.Providers.Catalog
+  alias Lasso.RPC.Providers.Capabilities
 
   @type policy :: %{
           background_observations: boolean(),
@@ -41,7 +42,33 @@ defmodule Lasso.Providers.ObservationPolicy do
 
     chain.providers
     |> Enum.filter(&(&1.id in provider_ids))
-    |> Enum.map(&ObservationConfig.resolve(chain, &1))
+    |> Enum.map(&policy(chain, &1))
+  end
+
+  @doc "Whether one provider entry asks for HTTP head polls and its declarations allow them."
+  @spec polls_heads?(String.t(), pos_integer(), String.t()) :: boolean()
+  def polls_heads?(profile, chain_id, provider_id) do
+    with {:ok, chain} <- ConfigStore.get_chain(profile, chain_id),
+         %{} = provider <- Enum.find(chain.providers, &(&1.id == provider_id)) do
+      policy = policy(chain, provider)
+      policy.background_observations and policy.http_heads_interval_ms > 0
+    else
+      _missing -> false
+    end
+  end
+
+  # Checked per entry, before coalescing: a shared upstream keeps its feed and its polls while
+  # another entry may still ask for them.
+  defp policy(chain, provider) do
+    policy = ObservationConfig.resolve(chain, provider)
+    allows? = &(Capabilities.supports_method?(&1, provider.capabilities) == :ok)
+
+    %{
+      policy
+      | subscribe_new_heads: policy.subscribe_new_heads and allows?.("eth_subscribe"),
+        http_heads_interval_ms:
+          if(allows?.("eth_blockNumber"), do: policy.http_heads_interval_ms, else: 0)
+    }
   end
 
   @spec effective(String.t(), pos_integer(), boolean()) :: map()

@@ -16,8 +16,11 @@ defmodule Lasso.Config.ChainConfig do
           block_time_ms: non_neg_integer() | nil,
           head_policy: String.t(),
           verify_logs: String.t(),
+          retry_null_latest: boolean(),
+          verify_logs_sample: pos_integer(),
           providers: [__MODULE__.Provider.t()],
           routing: __MODULE__.Routing.t() | nil,
+          timeouts: %{optional(String.t()) => pos_integer()},
           monitoring: __MODULE__.Monitoring.t(),
           websocket: __MODULE__.Websocket.t(),
           topology: __MODULE__.Topology.t() | nil
@@ -35,6 +38,9 @@ defmodule Lasso.Config.ChainConfig do
     :topology,
     head_policy: "off",
     verify_logs: "off",
+    retry_null_latest: false,
+    timeouts: %{},
+    verify_logs_sample: 1,
     url_aliases: []
   ]
 
@@ -187,11 +193,19 @@ defmodule Lasso.Config.ChainConfig do
               size: :md
   end
 
-  @log_check_levels ["off", "full"]
+  @log_check_levels ["off", "after"]
 
-  @doc "The `eth_getLogs` check levels a chain's `verify_logs` can name; `off` is the default."
+  @doc "The `eth_getLogs` check levels a profile can set for a chain's `verify_logs`."
   @spec log_check_levels() :: [String.t()]
   def log_check_levels, do: @log_check_levels
+
+  @doc "Whether a chain's `verify_logs` settings are ones a routing plan can carry."
+  @spec valid_log_check?(map()) :: boolean()
+  def valid_log_check?(chain) do
+    sample = Map.get(chain, :verify_logs_sample, 1)
+
+    Map.get(chain, :verify_logs, "off") in @log_check_levels and is_integer(sample) and sample > 0
+  end
 
   @doc """
   Gets a specific provider by ID.

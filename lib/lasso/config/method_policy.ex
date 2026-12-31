@@ -2,13 +2,17 @@ defmodule Lasso.Config.MethodPolicy do
   @moduledoc """
   Central source of truth for per-method timeouts and policies.
 
-  Timeouts can be overridden via application config:
+  A chain's `timeouts` in its profile set a method's timeout on that chain, or under `"*"`
+  every other method's, and a reload applies them. Application config overrides the defaults
+  on every chain:
 
       config :lasso, :method_timeouts, %{
         "eth_getLogs" => 60_000,
         "eth_call" => 20_000
       }
   """
+
+  alias Lasso.Config.ConfigStore
 
   @type method :: String.t()
 
@@ -43,6 +47,21 @@ defmodule Lasso.Config.MethodPolicy do
 
   @default_fallback 10_000
   @default_max_failovers 3
+
+  @doc """
+  The timeout for `method` on a profile's chain: the chain's value for the method, else its
+  `"*"` value, else `timeout_for/1`.
+  """
+  @spec timeout_for(method, String.t() | nil, pos_integer()) :: non_neg_integer()
+  def timeout_for(method, profile, chain_id) when is_binary(profile) do
+    case ConfigStore.get_chain(profile, chain_id) do
+      {:ok, %{timeouts: %{^method => timeout_ms}}} -> timeout_ms
+      {:ok, %{timeouts: %{"*" => timeout_ms}}} -> timeout_ms
+      _other -> timeout_for(method)
+    end
+  end
+
+  def timeout_for(method, _profile, _chain_id), do: timeout_for(method)
 
   @spec timeout_for(method) :: non_neg_integer()
   def timeout_for(method) when is_binary(method) do

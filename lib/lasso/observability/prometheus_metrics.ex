@@ -36,7 +36,7 @@ defmodule Lasso.Observability.PrometheusMetrics do
     circuit_open deadline_exceeded healthy degraded exhausted admission_rejected
     fast_fail degraded_mode degraded_success exhaustion initiated resubscribe_initiated
     completed stale_head_dropped disconnected connected slow_consumer
-    continuity_resource_exhausted dropped_event orphaned_event rejected
+    continuity_resource_exhausted newHeads logs dropped_event orphaned_event rejected
     stream_bytes delivery_bytes delivery_messages
     node_limit stream_limit client_limit client_message_limit budget_unavailable
     event_buffer_overflow event_too_large invalid_header invalid_log stale_provider
@@ -48,7 +48,8 @@ defmodule Lasso.Observability.PrometheusMetrics do
     breaker_admission_timeout breaker_unavailable
     no_providers_configured providers_excluded
     transport_unavailable archive_required no_eligible_providers
-    recovery_deadline boundary_unreached)
+    recovery_deadline boundary_unreached
+    full after matched contradicted unverified checks bytes)
 
   @route_labels [:profile, :chain, :provider, :method, :transport, :origin, :outcome]
   @definitions [
@@ -67,6 +68,8 @@ defmodule Lasso.Observability.PrometheusMetrics do
      "Upstream WebSocket connection lifecycle events"},
     {"lasso_subscription_events_total", :counter,
      "Subscription failover, drops and slow consumer events"},
+    {"lasso_stream_deliveries_total", :counter,
+     "Subscription events handed to a client connection; a few may be dropped after that"},
     {"lasso_subscription_recovery_duration_seconds", :histogram,
      "Subscription failover or canonical repair duration"},
     {"lasso_stream_budget_bytes", :gauge, "Reserved continuity bytes by kind"},
@@ -81,7 +84,11 @@ defmodule Lasso.Observability.PrometheusMetrics do
     {"lasso_credential_health_events_total", :counter,
      "Managed upstream credential health transitions"},
     {"lasso_rpc_runner_send_mismatch_total", :counter,
-     "Requests whose Engine send count differed from the dispatch ledger"}
+     "Requests whose Engine send count differed from the dispatch ledger"},
+    {"lasso_log_checks_total", :counter,
+     "Checks of eth_getLogs answers by verify_logs level, provider and verdict"},
+    {"lasso_log_checks_dropped_total", :counter,
+     "Served eth_getLogs answers not checked because the node had no room"}
   ]
   @events [
     [:lasso, :rpc, :request, :terminal],
@@ -105,13 +112,16 @@ defmodule Lasso.Observability.PrometheusMetrics do
     [:lasso, :stream, :dropped_event],
     [:lasso, :stream, :slow_consumer],
     [:lasso, :stream, :continuity_resource_exhausted],
+    [:lasso, :stream, :delivered],
     [:lasso, :upstream_subscriptions, :orphaned_event],
     [:lasso, :stream, :continuity_budget, :snapshot],
     [:lasso, :stream, :continuity_budget, :rejected],
     [:lasso, :stream, :ingress, :snapshot],
     [:lasso, :stream, :memory, :snapshot],
     [:lasso, :provider, :credential_health],
-    [:lasso, :rpc, :runner_send_mismatch]
+    [:lasso, :rpc, :runner_send_mismatch],
+    [:lasso, :rpc, :log_evidence],
+    [:lasso, :rpc, :log_evidence, :dropped]
   ]
 
   @doc "Telemetry events the exporter observes."
@@ -272,6 +282,14 @@ defmodule Lasso.Observability.PrometheusMetrics do
     gauge("lasso_stream_memory_bytes", [kind: "limit"], ms[:limit_bytes])
   end
 
+  defp observe([:lasso, :stream, :delivered], ms, meta) do
+    counter(
+      "lasso_stream_deliveries_total",
+      [profile: identity(meta[:profile]), chain: chain(meta), kind: enum(meta[:kind])],
+      ms[:count]
+    )
+  end
+
   defp observe([:lasso, :stream, kind], _ms, meta) do
     counter(
       "lasso_subscription_events_total",
@@ -292,6 +310,23 @@ defmodule Lasso.Observability.PrometheusMetrics do
 
   defp observe([:lasso, :rpc, :runner_send_mismatch], _ms, meta),
     do: counter("lasso_rpc_runner_send_mismatch_total", method: method(meta[:method]))
+
+  defp observe([:lasso, :rpc, :log_evidence], _ms, meta) do
+    counter("lasso_log_checks_total",
+      chain: chain(meta),
+      provider: identity(meta[:provider_id]),
+      level: enum(meta[:level]),
+      verdict: enum(meta[:verdict])
+    )
+  end
+
+  defp observe([:lasso, :rpc, :log_evidence, :dropped], _ms, meta) do
+    counter("lasso_log_checks_dropped_total",
+      chain: chain(meta),
+      provider: identity(meta[:provider_id]),
+      reason: enum(meta[:reason])
+    )
+  end
 
   defp observe(_event, _ms, _meta), do: :ok
 

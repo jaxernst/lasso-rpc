@@ -252,6 +252,7 @@ defmodule Lasso.Config.Backend.File do
              rps_limit: meta["rps_limit"] || meta["default_rps_limit"] || 100,
              burst_limit: meta["burst_limit"] || meta["default_burst_limit"] || 500,
              unlisted: meta["unlisted"] == true,
+             try_hung_providers_last: meta["try_hung_providers_last"] == true,
              chains: chains
            }}
         end
@@ -277,6 +278,7 @@ defmodule Lasso.Config.Backend.File do
          rps_limit: yaml_data["rps_limit"] || yaml_data["default_rps_limit"] || 100,
          burst_limit: yaml_data["burst_limit"] || yaml_data["default_burst_limit"] || 500,
          unlisted: yaml_data["unlisted"] == true,
+         try_hung_providers_last: yaml_data["try_hung_providers_last"] == true,
          chains: chains
        }}
     end
@@ -322,8 +324,11 @@ defmodule Lasso.Config.Backend.File do
       block_time_ms: chain_data["block_time_ms"],
       head_policy: Map.get(chain_data, "head_policy", "off"),
       verify_logs: Map.get(chain_data, "verify_logs", "off"),
+      retry_null_latest: Map.get(chain_data, "retry_null_latest", false),
+      verify_logs_sample: Map.get(chain_data, "verify_logs_sample", 1),
       providers: providers,
       routing: parse_routing!(chain_name, chain_data, providers),
+      timeouts: Map.get(chain_data, "timeouts", %{}),
       monitoring:
         Document.monitoring(chain_data["monitoring"] || %{}, chain_data["block_time_ms"]),
       websocket: Document.websocket(chain_data["websocket"], chain_data),

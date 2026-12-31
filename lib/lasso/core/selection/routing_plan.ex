@@ -9,7 +9,17 @@ defmodule Lasso.RPC.RoutingPlan do
     :provider_priorities,
     :head_scope
   ]
-  defstruct @enforce_keys ++ [scope: :system, routing: nil, route: nil, verify_logs: "off"]
+  defstruct @enforce_keys ++
+              [
+                scope: :system,
+                routing: nil,
+                route: nil,
+                refused: [],
+                retry_null_latest: false,
+                verify_logs: "off",
+                verify_logs_sample: 1,
+                try_hung_providers_last: false
+              ]
 
   alias Lasso.Config.ChainConfig.Routing
   alias Lasso.RPC.Providers.Capabilities
@@ -39,7 +49,11 @@ defmodule Lasso.RPC.RoutingPlan do
           head_scope: Lasso.Observations.HeadScope.t(),
           routing: Routing.t() | nil,
           route: Routing.route() | nil,
-          verify_logs: String.t()
+          refused: [provider()],
+          retry_null_latest: boolean(),
+          verify_logs: String.t(),
+          verify_logs_sample: pos_integer(),
+          try_hung_providers_last: boolean()
         }
 
   @doc """
@@ -47,7 +61,7 @@ defmodule Lasso.RPC.RoutingPlan do
   to. `only` keeps the listed providers in written order; `prefer` puts them first and then
   the general pool; with no route the general pool serves it. A reserved provider appears
   only where a route names it, and a provider whose declared capabilities refuse a routed
-  method is removed. `class` is the request's execution safety, classified from the method
+  method moves to `refused`. `class` is the request's execution safety, classified from the method
   when not given.
   """
   @spec for_request(t(), String.t(), atom() | nil) :: t()
@@ -65,15 +79,31 @@ defmodule Lasso.RPC.RoutingPlan do
         listed = for id <- ids, provider <- plan.providers, provider.id == id, do: provider
         pool = if mode == :prefer, do: Enum.reject(pool(plan), &(&1.id in ids)), else: []
 
-        providers =
-          Enum.filter(
+        {providers, refused} =
+          Enum.split_with(
             listed ++ pool,
             &(Capabilities.supports_method?(method, &1.capabilities) == :ok)
           )
 
-        %{project(plan, providers) | route: route}
+        %{project(plan, providers) | route: route, refused: refused}
     end
   end
+
+  @doc """
+  Whether declared capabilities alone keep the route from serving its method. A listed provider
+  the plan doesn't hold may return, so its absence is not a refusal.
+  """
+  @spec route_refused?(t()) :: boolean()
+  def route_refused?(%__MODULE__{providers: [], route: %{providers: ids}, refused: refused}) do
+    refused_ids = Enum.map(refused, & &1.id)
+    Enum.all?(ids, &(&1 in refused_ids))
+  end
+
+  def route_refused?(%__MODULE__{}), do: false
+
+  @doc "The provider the route reaches but its declared capabilities refuse, or nil."
+  @spec refused(t(), String.t()) :: provider() | nil
+  def refused(%__MODULE__{refused: refused}, id), do: Enum.find(refused, &(&1.id == id))
 
   @doc "The plan narrowed to the chain's general pool: every provider that is not reserved."
   @spec general_pool(t()) :: t()

@@ -54,8 +54,7 @@ defmodule Lasso.Fleet.Source.Core do
   def handle_call(:load_all_profiles, _from, state) do
     case do_load_all_profiles(state) do
       {:ok, profiles, new_state} ->
-        {:reply, {:ok, profiles},
-         %{new_state | db_degraded: false, runtime_dirty_profiles: MapSet.new()}}
+        {:reply, {:ok, profiles}, leave_degraded_mode(new_state)}
 
       {:degraded, profiles, new_state} ->
         Logger.warning("Initial configuration load was degraded; scheduling retry")
@@ -73,7 +72,7 @@ defmodule Lasso.Fleet.Source.Core do
   def handle_call(:reload, _from, state) do
     case do_load_all_profiles(state, preserve_current_ets_on_degraded?: true) do
       {:ok, _profiles, new_state} ->
-        {:reply, :ok, %{new_state | db_degraded: false, runtime_dirty_profiles: MapSet.new()}}
+        {:reply, :ok, leave_degraded_mode(new_state)}
 
       {:degraded, _profiles, new_state} ->
         # Keep serving the last good snapshot and retry in the background.
@@ -251,8 +250,7 @@ defmodule Lasso.Fleet.Source.Core do
   # stays responsive. Snapshot bounds removals to avoid evicting profiles that
   # were injected while the Task was running.
   @impl true
-  def handle_info(:retry_eager_load, state) do
-    if state.retry_timer, do: Process.cancel_timer(state.retry_timer)
+  def handle_info({:timeout, timer, :retry_eager_load}, %{retry_timer: timer} = state) do
     state = %{state | retry_timer: nil}
 
     if state.retry_task_ref do
@@ -285,6 +283,9 @@ defmodule Lasso.Fleet.Source.Core do
       end
     end
   end
+
+  # A timer that was replaced or cancelled after it had already sent its message.
+  def handle_info({:timeout, _timer, :retry_eager_load}, state), do: {:noreply, state}
 
   # Apply retry-task results as deltas against current ETS state.
   @impl true
@@ -479,11 +480,37 @@ defmodule Lasso.Fleet.Source.Core do
     end)
   end
 
+  # A complete load leaves nothing for a retry to recover, so an armed timer is cancelled and
+  # the result of a load already running is dropped, including one waiting in the mailbox.
+  defp leave_degraded_mode(state) do
+    if state.retry_timer, do: Process.cancel_timer(state.retry_timer)
+    if state.retry_task_ref, do: drop_retry_result(state.retry_task_ref)
+
+    %{
+      state
+      | retry_timer: nil,
+        retry_task_ref: nil,
+        retry_task_snapshot: nil,
+        db_degraded: false,
+        runtime_dirty_profiles: MapSet.new()
+    }
+  end
+
+  defp drop_retry_result(ref) do
+    Process.demonitor(ref, [:flush])
+
+    receive do
+      {^ref, _result} -> :ok
+    after
+      0 -> :ok
+    end
+  end
+
   # Schedule eager-load retry and spread retries across nodes with jitter.
   defp schedule_retry(%{retry_timer: prior, retry_interval_ms: ms} = state) do
     if prior, do: Process.cancel_timer(prior)
     delay = ms + jitter(ms)
-    timer = Process.send_after(self(), :retry_eager_load, delay)
+    timer = :erlang.start_timer(delay, self(), :retry_eager_load)
     %{state | retry_timer: timer}
   end
 

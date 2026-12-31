@@ -524,7 +524,10 @@ dispatch, cancel, timer and finish, and its events are start, result, timeout an
   missing-block recovery) to its candidate cursor before it pops the next candidate.
   If a catalog swap invalidates that cursor, the request shell captures the route again
   against the new catalog and skips attempts already in the request ledger. Its deadline
-  and remaining dispatch budget still apply.
+  and remaining dispatch budget still apply. Past the deadline it captures nothing: a read
+  that was sent gets the answer fallback chooses when no provider is left, usually its last
+  attempt's error. That request's internal `terminal_reason` is `providers_exhausted`, while
+  its request terminal is still a deadline when the answer is `-32007 Request timeout`.
 - `{:cancel, id, reason}` gives `:winner`, `:deadline`, `:caller` or `:revoked`.
 - `{:timer, at_us}` stays in the vocabulary; the Engine never emits it.
 - `{:finish, %{v: 1, reply: reply, sends: sends, ending: ending}}` names the answer (an
@@ -692,9 +695,11 @@ lists the checked blocks' hashes, and `evidence_basis` says whose operator key t
 credited to, `same_source` or `independent`. [Log verification](LOG_VERIFICATION.md) says when
 each holds, what it claims and how operator keys are inferred (`SiblingLast.operator/1`).
 `verify_logs` names the level
-of a request the check started for, and is absent otherwise, so a request at `off` gets the same
-`log_check` as without the check. A request at `full` can still return an unverified answer. At
-`off`, the ordinary row filter check still runs.
+the request was sent under, and is absent at `off`, so a request there gets the same `log_check`
+as without the check, and the ordinary row filter check still runs. At `after` it doesn't say the
+answer was checked: the answer left first, and may not have been drawn or may have been dropped.
+This release accepts only `off` and `after`, so `completeness` and `log_contents` are always
+`unverified`, and `checked_blocks` and `evidence_basis` are absent.
 `canonicality` stays `unverified`. Any other answer,
 including a held answer served after its alternates failed, keeps all three `unverified`. A
 matched empty result shows only that no returned row broke the filter, not that the range has
@@ -778,8 +783,12 @@ answer is compared only after passing it, and one that fails it is a failed atte
 
 ### Log evidence check
 
+This release refuses a profile that sets `verify_logs: full` when it loads or is published, so no
+answer is checked before it's served. What this section says of `full` describes the code kept for
+it, which `verify_logs: after` runs behind the answer, as the end of the section says.
+
 The check is opt-in per chain of a profile: it runs only when the chain of the profile a
-request is routed under sets `verify_logs: full`, read once, by `LogEvidence.level/1`, from the
+request is routed under sets `verify_logs`, read once, by `LogEvidence.decide/1`, from the
 routing plan captured when the request sends its first logs attempt, so a reload after that
 changes neither the check nor the level its metadata names.
 `off` is the default, and no bundled profile sets another level. With it off, a logs request
@@ -980,6 +989,24 @@ upstream's operator or to an unknown one, `:independent` when it is all credited
 operators, and `:none` without evidence. `:independent` does not mean the block is canonical: two upstreams that invent the same
 block vouch for each other.
 The request keeps the verdict, basis and verified block hashes for client log metadata.
+
+At `verify_logs: after` the runner makes no check. `LogEvidence.decide/1` also draws one request in
+`verify_logs_sample`. Where the pipeline ends a drawn request with an upstream's answer, restored or
+not, `LogEvidence.check_after/3` starts a task for it and returns, so the answer waits for that
+start, but for no evidence. The task gets only what the check reads of the request, never the
+routing plan it captured, since the answer waits while that is copied. It runs the check described
+above, from its first evidence read to its verdict, with the request's own time limit counted from
+then and the same fetches, cache and 32 fetch slots. `Lasso.LogCheckSupervisor` runs at most 8 of
+them, and a reply over 2 MB gets none, so they hold at most 16 MB of replies. An answer past either
+limit, or one that comes while that supervisor is down, is dropped from checking and
+`[:lasso, :rpc, :log_evidence, :dropped]` counts it, since a queue would hold memory that grows with
+load. A request pinned to a provider isn't checked. Client metadata names the level and stays unverified. The
+verdict isn't kept for the client to ask for: that would hold a result per request, and an answer
+not drawn or dropped has none.
+
+Only a contradiction, which receipts prove, is logged, with the blocks that prove it and whose evidence
+that was. Every other verdict says nothing about the provider, and none changes a route or reports to the
+breaker.
 
 ### Transport Implementations
 
@@ -1284,6 +1311,7 @@ ProbeCoordinator implements exponential backoff for degraded instances to reduce
 **:priority**
 
 - Tries upstreams in their configured priority order
+- With the profile's `try_hung_providers_last`, off by default, a route that hangs on a method steps back for that method, on every client read this strategy orders, whichever URL it came by. Two client reads in a row that time out there, each after at least half the method's timeout, and get a result from another route put it behind the others for 10 seconds, also when the method's `routes` entry lists it first. If the other route returns an error, such as a revert, that hang isn't counted and the count isn't reset. Then one client read tries it first: any answer, an error included, brings it back, and another hang holds it for 10 more seconds. The read is chosen when its candidates are ordered, so one that never reaches the route, or whose client leaves, costs another 10 seconds. An answer outweighs every hang whose try began before it. The route still serves when the others can't, but as a last resort: a send to a route that hasn't stepped back keeps no time for those that have. It splits its time as usual while another route that hasn't stepped back can serve the read, and only when none is left does a slow answer get all the time left. A send to a stepped-back route, the read that tries it again included, splits its time as usual. The cost is a read whose first route hangs while a stepped-back one, its only alternative, has recovered: it fails, where the configured order would have served it. A read marks its stepped-back routes once, when its candidates are ordered. Each read takes the setting from its routing plan, so one that recaptures the plan after a reload may switch for its remaining tries. A read that runs with it off throughout keeps the configured order and writes nothing; one under way when it is turned off may still count a hang it saw before. The counts belong to the route, so the profiles with the setting on share them, and turning it off leaves them in place. Without this, every read of that method would first wait out its share of the timeout, because a circuit opens for a whole route and other methods' answers keep it closed. Only an answer within its try counts, over HTTP and WebSocket alike, because Lasso never uses a later one. So an upstream whose answers always come after the try steps back like one that hangs, and is still tried again every 10 seconds. Only client reads count or clear: Lasso's own requests, such as block polls and gap filling, do neither. Those, pinned reads, other strategies, sends and subscriptions are never reordered ([`Lasso.RPC.ReadStepBack`](../lib/lasso/core/selection/read_step_back.ex)).
 
 Each strategy has a URL preset: `/fastest`, `/balanced-fast` (alias `/latency-weighted`),
 `/load-balanced` (alias `/round-robin`) and `/priority`, under both `/rpc/` and
@@ -1776,7 +1804,10 @@ in order. The hostname stays the pool key, the upstream admission key, the
 `Host` header, TLS SNI and certificate name, so hostnames sharing an address
 share none of these. A resolver's decision applies when a connection opens;
 pooled connections are reused without re-checking. A pooled connection keeps its
-validated address until it closes. Finch's `pool_max_idle_time` stops a pool,
+validated address until it closes. When a request takes a connection from the
+pool, Lasso doesn't pick one that has been idle for more than 2 seconds: it
+closes it and uses another, opening a new one if none is fresh. The resolver is
+asked again only when a new one opens. Finch's `pool_max_idle_time` stops a pool,
 closing its connections, after 60 seconds without a checkout; otherwise the
 upstream or an error closes it. Lasso keeps no answer between calls.
 
@@ -1797,7 +1828,8 @@ candidate and no circuit records a failure. A send that finds an idle pooled
 connection uses it, so a refusal takes effect for a hostname as its connections
 are replaced, and for a literal origin on its next send. Identity probes and
 head polls count a refusal as local, so it leaves provider health and readiness
-unchanged; a failed connect or TLS handshake still counts against the upstream.
+unchanged; a failed connect or TLS handshake, or a head poll whose deadline has
+also passed, still counts against the upstream.
 When the resolver refuses a WebSocket connection, no circuit records a failure
 either, and the connection retries on its reconnect schedule.
 
@@ -1900,7 +1932,7 @@ providers:
 When `capabilities` is omitted, defaults to permissive behavior (only `:local_only` methods blocked).
 
 The capabilities engine handles:
-- **Method filtering**: `unsupported_categories` and `unsupported_methods`
+- **Method filtering**: `unsupported_categories`, `unsupported_methods` and the allow list `supported_methods`. In the two method lists, a name ending in `*` matches by prefix
 - **Parameter validation** uses `max_block_range` for `eth_getLogs`.
 - **Declared history** uses `limits.history_from` to exclude requests known to
   predate the resource's depth. Selection captures the block selector and one
@@ -2046,6 +2078,16 @@ modules as well, and requires each file in `lasso_core/lib/lasso_core/` to hold 
 violation fails the build; `test/lasso_core/purity_test.exs` plants each kind and checks the
 build refuses it.
 
+### Shared runtime modules
+
+`lasso_shared/` is a second Mix project beside `lasso_core/`, taken by the shell the same way.
+It holds the modules that use processes, ETS or a library, or a struct the purity tracer
+refuses, and call nothing in the router: the continuity budget, publication gate, probe engine
+and URL masking among them. They keep their `Lasso.` names, read configuration from the
+`:lasso` application, and are started by the shell. The project starts no processes of its own.
+It depends on Hex packages only, not on `lasso_core`, so another application can take the
+folder as a sparse Git dependency.
+
 ### Engine evidence
 
 - `test/lasso_core/vectors/engine.transcripts` holds Engine transcripts: a policy, a deadline
@@ -2063,8 +2105,8 @@ build refuses it.
 ### scripts/check
 
 `scripts/check` is the local and CI gate. It runs the
-format check, the test compile with warnings as errors, a check that no compile-connected
-cycle runs through `lasso_core/`, Credo, the `test/lasso_core` suite and
+format check, the test, `lasso_core` and `lasso_shared` compiles with warnings as errors, a
+check that no compile-connected cycle runs through `lasso_core/`, Credo, the `test/lasso_core` suite and
 `scripts/request-cost --check`. `--full` adds the dev compile, Dialyzer, the full and tagged
 suites, the harness and the distribution tests. CI runs each part of `--full`
 (`--part static|suite|tagged|harness`) as its own job and splits the tagged suites and the
