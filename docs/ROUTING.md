@@ -592,6 +592,8 @@ A provider whose declared capabilities refuse the routed method is left out. Whe
 that leaves no provider on the route, the request returns `-32601` with no send; it
 never moves to a provider outside the route. An unpinned subscription returns
 [`no_websocket_provider`](API_REFERENCE.md#subscription-errors) instead.
+A request pinned to a provider left out this way returns `-32601`, or `-32602` when
+the pin allows failover.
 Sends ignore head lag because a send-only provider may report a stale head;
 circuits, transport admission and budgets still apply.
 
