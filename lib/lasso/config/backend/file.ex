@@ -252,6 +252,7 @@ defmodule Lasso.Config.Backend.File do
              rps_limit: meta["rps_limit"] || meta["default_rps_limit"] || 100,
              burst_limit: meta["burst_limit"] || meta["default_burst_limit"] || 500,
              unlisted: meta["unlisted"] == true,
+             try_hung_providers_last: meta["try_hung_providers_last"] == true,
              chains: chains
            }}
         end
@@ -277,6 +278,7 @@ defmodule Lasso.Config.Backend.File do
          rps_limit: yaml_data["rps_limit"] || yaml_data["default_rps_limit"] || 100,
          burst_limit: yaml_data["burst_limit"] || yaml_data["default_burst_limit"] || 500,
          unlisted: yaml_data["unlisted"] == true,
+         try_hung_providers_last: yaml_data["try_hung_providers_last"] == true,
          chains: chains
        }}
     end
