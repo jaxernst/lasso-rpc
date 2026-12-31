@@ -14,8 +14,10 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   in ETS. Failed polls write `http_status` as `:degraded` (2+) or `:unhealthy` (5+). A poll
   that Lasso refused before sending, because the origin resolver refused its dial,
   admission refused its only route or its own request limits were full, writes nothing and
-  counts as no failure. This key is exclusively owned by HttpStrategy; ProbeCoordinator
-  writes to `{:health_probe, instance_id}` separately.
+  counts as no failure, unless its deadline had passed by then. An error that says nothing
+  about the upstream's health, such as a rate limit or a route that leaves this provider
+  out of `eth_blockNumber`, writes `:healthy`. This key is exclusively owned by
+  HttpStrategy; ProbeCoordinator writes to `{:health_probe, instance_id}` separately.
 
   ## Poll Telemetry
 
@@ -466,22 +468,30 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
 
   defp dispatched_to_plan?(_ctx, _plan), do: false
 
+  # A route that leaves this provider out of `eth_blockNumber` refuses every poll, so keeping
+  # its health row would leave an unhealthy provider no way to recover.
+  defp refused_before_send?(%JError{category: :invalid_params}, %{terminal_attempt_fact: nil}),
+    do: false
+
   # Admission (an open or busy circuit, chain identity, provider capacity) refused the only
   # route, so nothing reached the upstream. A deadline spent before sending still counts.
-  defp refused_before_send?(%{terminal_attempt_fact: nil} = ctx) do
+  defp refused_before_send?(_reason, %{terminal_attempt_fact: nil} = ctx) do
     RequestContext.dispatch_count(ctx) == 0 and
       RequestContext.terminal_reason(ctx) != :deadline_exhausted
   end
 
   # The fact's own reason can't tell these from a failed TLS handshake or an unreachable host,
-  # which it also calls `:local` and which count against the upstream.
-  defp refused_before_send?(%{
-         terminal_attempt_fact: %PredispatchFailure{},
-         terminal_attempt_refusal: refusal
-       }),
-       do: refusal in @local_refusals
+  # which it also calls `:local` and which count against the upstream. The deadline can pass
+  # after the refusal is recorded.
+  defp refused_before_send?(
+         _reason,
+         %{terminal_attempt_fact: %PredispatchFailure{}, terminal_attempt_refusal: refusal} = ctx
+       ) do
+    refusal in @local_refusals and
+      RequestContext.terminal_reason(ctx) != :deadline_exhausted
+  end
 
-  defp refused_before_send?(_ctx), do: false
+  defp refused_before_send?(_reason, _ctx), do: false
 
   defp dispatched?(%AttemptTerminal.Response{}), do: true
   defp dispatched?(%AttemptTerminal.InvalidResponse{}), do: true
@@ -601,7 +611,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
           {:error, :local_refusal}
 
         {:error, reason, ctx} ->
-          if refused_before_send?(ctx) do
+          if refused_before_send?(reason, ctx) do
             consume_poll_error(reason)
             {:error, :local_refusal}
           else
