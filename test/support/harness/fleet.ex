@@ -19,6 +19,24 @@ defmodule Lasso.Test.Harness.Fleet do
   def suspend_listener(f), do: GenServer.call(f.pid, :suspend_listener)
   def resume_listener(f), do: GenServer.call(f.pid, :resume_listener)
 
+  @doc """
+  Closes the open connections, which `suspend_listener/1` leaves to be reused. Each is ended the
+  way an idle server ends one, and this returns once the client has closed its side too, so no
+  request can be sent on it. Call it while no request is in flight.
+  """
+  def close_connections(f) do
+    for pid <- GenServer.call(f.pid, :connections) do
+      monitor = Process.monitor(pid)
+      :ok = :sys.terminate(pid, :shutdown)
+
+      receive do
+        {:DOWN, ^monitor, :process, ^pid, _reason} -> :ok
+      end
+    end
+
+    :ok
+  end
+
   def script(f, method, calls, fallback \\ :default),
     do: GenServer.call(f.pid, {:script, method, calls, fallback})
 
@@ -153,6 +171,8 @@ defmodule Lasso.Test.Harness.Fleet do
 
   def handle_call(:resume_listener, _, s),
     do: {:reply, :ranch.resume_listener(s.ref), s}
+
+  def handle_call(:connections, _, s), do: {:reply, :ranch.procs(s.ref, :connections), s}
 
   def handle_call({:script, method, calls, fallback}, _, s),
     do: {:reply, :ok, put_in(s.scripts[method], {calls, fallback})}

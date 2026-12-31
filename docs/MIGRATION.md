@@ -98,9 +98,11 @@ explicitly allow only the headers the upstream contract requires.
 
 Lasso applies a single method-specific deadline to each JSON-RPC item. Replay-safe
 reads may dispatch to as many as three distinct eligible channels within that
-deadline. HTTP and WebSocket on one provider can be two of those channels. When
-another eligible channel is left, the first attempt receives at most 60% of the
-original budget so that fallback retains time; otherwise it receives all of it. Filter creation and consumption,
+deadline. HTTP and WebSocket on one provider can be two of those channels. While
+another dispatch and an untried channel remain, an attempt receives at most 60% of
+the time left, so two channels that never answer still leave time for a third;
+otherwise it receives all of it. After the first dispatch, a channel whose circuit
+is open or that is resting after a rate limit does not count as untried. Filter creation and consumption,
 subscriptions, and unknown methods receive one dispatch. A registered
 transaction send may send the same signed bytes up to three times, one provider
 at a time, within the deadline; a quota refusal, or a `-32601` to

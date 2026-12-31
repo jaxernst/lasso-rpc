@@ -57,6 +57,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
                 shadow_proposals: [],
                 deferred_routes: MapSet.new(),
                 excluded_provider_ids: MapSet.new(),
+                routes: :any,
                 returned: 0,
                 excluded_fallback: nil,
                 diversity_seen: nil,
@@ -238,6 +239,43 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
       deferred_pending?(cursor.unsupported_deferred)
   end
 
+  @doc """
+  Whether an untried route could be sent to now: its circuit and rest allow a first-tier send,
+  nothing recorded says it refuses the method, and `accepts?` takes its channel. `pending?/1` also
+  counts routes that would be passed over or kept for last. This only reads: a route with no open
+  channel is judged from the plan, so `accepts?` must not send on the channel it is given.
+  """
+  @spec ready?(t(), (Channel.t() -> boolean())) :: boolean()
+  def ready?(%__MODULE__{returned: returned, limit: limit}, _accepts?) when returned >= limit,
+    do: false
+
+  def ready?(%__MODULE__{} = cursor, accepts?) do
+    listed =
+      cursor.pinned ++
+        Map.get(cursor.effect_context, :steer_preview, []) ++
+        :queue.to_list(cursor.supported_deferred[{1, :ordinary}])
+
+    Enum.any?(listed, &(first_tier?(&1) and accepts?.(&1))) or
+      Enum.any?(cursor.descriptors, &ready_route?(cursor, &1, accepts?))
+  end
+
+  @doc """
+  Whether a channel's circuit and rest allow a first-tier send, read now: a list keeps the order it
+  was selected in, and a cursor may hold channels it passed earlier.
+  """
+  @spec first_tier?(Channel.t()) :: boolean()
+  def first_tier?(%{instance_id: instance_id, transport: transport}) do
+    {circuit_state, rate_limited?} = InstanceState.read_candidate_gate(instance_id, transport)
+    candidate_tier(instance_id, transport, circuit_state, rate_limited?) == 1
+  end
+
+  defp ready_route?(cursor, descriptor, accepts?) do
+    case materialize(%{cursor | channel_lookup: :describe}, descriptor) do
+      {:ok, channel, 1, nil} -> bucket(cursor, descriptor) == :ordinary and accepts?.(channel)
+      _unavailable -> false
+    end
+  end
+
   @doc "Explains static exclusions from the captured selection plan without probing providers."
   @spec exhaustion_reason(t()) :: atom()
   def exhaustion_reason(%__MODULE__{} = cursor) do
@@ -302,10 +340,10 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
     end
   end
 
-  @doc "Assesses remaining cached channels without opening uncached routes."
-  @spec next_cached(t()) :: {:ok, Channel.t(), t()} | {:done | :stale, t()}
-  def next_cached(%__MODULE__{} = cursor),
-    do: next_with_evidence(%{cursor | channel_lookup: :cached})
+  @doc "Assesses remaining channels without waiting for a WebSocket that is not connected."
+  @spec next_connected(t()) :: {:ok, Channel.t(), t()} | {:done | :stale, t()}
+  def next_connected(%__MODULE__{} = cursor),
+    do: next_with_evidence(%{cursor | channel_lookup: :connected})
 
   @doc "Looks ahead without opening a channel or going around an uncached candidate."
   @spec next_for_steer(t()) :: {:ok, Channel.t(), t()} | :unavailable
@@ -349,21 +387,33 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   @spec exclude_provider(t(), String.t()) :: t()
   def exclude_provider(%__MODULE__{} = cursor, provider_id) when is_binary(provider_id) do
     ReplayProbe.operation :exclude_provider, cursor, [provider_id] do
-      %{
-        cursor
-        | excluded_fallback:
-            if(cursor.excluded_fallback && cursor.excluded_fallback.provider_id != provider_id,
-              do: cursor.excluded_fallback
-            ),
-          pinned: Enum.reject(cursor.pinned, &(&1.provider_id == provider_id)),
-          effect_context: exclude_preview(cursor.effect_context, provider_id),
-          descriptors:
-            Enum.reject(cursor.descriptors, &(descriptor_provider_id(&1) == provider_id)),
-          supported_deferred: reject_queued_provider(cursor.supported_deferred, provider_id),
-          unsupported_deferred: reject_queued_provider(cursor.unsupported_deferred, provider_id),
-          excluded_provider_ids: MapSet.put(cursor.excluded_provider_ids, provider_id)
-      }
+      cursor
+      |> reject(fn {id, _instance, _transport} -> id == provider_id end)
+      |> Map.update!(:excluded_provider_ids, &MapSet.put(&1, provider_id))
     end
+  end
+
+  @doc "Keeps only these instance and transport pairs. `routes` lets a rebuilt cursor do the same."
+  @spec only(t(), [{String.t(), :http | :ws}]) :: t()
+  def only(%__MODULE__{} = cursor, routes) do
+    cursor
+    |> reject(fn {_id, instance, transport} -> {instance, transport} not in routes end)
+    |> Map.put(:routes, routes)
+  end
+
+  defp reject(cursor, out?) do
+    channel_out? = &out?.(channel_identity(&1))
+    fallback = cursor.excluded_fallback
+
+    %{
+      cursor
+      | excluded_fallback: if(fallback && not channel_out?.(fallback), do: fallback),
+        pinned: Enum.reject(cursor.pinned, channel_out?),
+        effect_context: reject_preview(cursor.effect_context, channel_out?),
+        descriptors: Enum.reject(cursor.descriptors, &out?.(descriptor_identity(&1))),
+        supported_deferred: reject_queued(cursor.supported_deferred, channel_out?),
+        unsupported_deferred: reject_queued(cursor.unsupported_deferred, channel_out?)
+    }
   end
 
   @doc "Removes dispatched provider and transport pairs from a freshly built cursor."
@@ -429,10 +479,10 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   defp descriptor_identity({:ranked, provider, transport}),
     do: {provider.id, provider.instance_id, transport}
 
-  defp exclude_preview(%{steer_preview: channels} = context, provider_id),
-    do: %{context | steer_preview: Enum.reject(channels, &(&1.provider_id == provider_id))}
+  defp reject_preview(%{steer_preview: channels} = context, out?),
+    do: %{context | steer_preview: Enum.reject(channels, out?)}
 
-  defp exclude_preview(context, _provider_id), do: context
+  defp reject_preview(context, _out?), do: context
 
   defp scan(%__MODULE__{pinned: [channel | rest]} = cursor),
     do: {:ok, channel, %{cursor | pinned: rest}}
@@ -820,7 +870,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   defp channel_failure(_), do: :channel_lookup_failed
 
   defp channel(%{channel_lookup: lookup} = cursor, candidate, transport)
-       when lookup in [:cached, :steer] do
+       when lookup in [:cached, :steer] or (lookup == :connected and transport == :ws) do
     ReplayProbe.read {:channel, lookup, ReplayProbe.route({candidate, transport})} do
       TransportRegistry.get_cached_channel_from_plan(
         cursor.plan,
@@ -829,6 +879,13 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
         cursor.method
       )
     end
+  end
+
+  defp channel(%{channel_lookup: :describe} = cursor, candidate, transport) do
+    with {:error, :channel_uncached} <-
+           channel(%{cursor | channel_lookup: :cached}, candidate, transport),
+         do:
+           {:ok, TransportRegistry.describe_channel_from_plan(cursor.plan, candidate, transport)}
   end
 
   defp channel(cursor, candidate, transport) do
@@ -955,10 +1012,9 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
     "#{descriptor_provider_id(descriptor)}:#{transport}"
   end
 
-  defp reject_queued_provider(queues, provider_id) do
+  defp reject_queued(queues, out?) do
     Map.new(queues, fn {tier, queue} ->
-      filtered = queue |> :queue.to_list() |> Enum.reject(&(&1.provider_id == provider_id))
-      {tier, :queue.from_list(filtered)}
+      {tier, queue |> :queue.to_list() |> Enum.reject(out?) |> :queue.from_list()}
     end)
   end
 end

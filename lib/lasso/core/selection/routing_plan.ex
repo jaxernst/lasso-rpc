@@ -16,6 +16,7 @@ defmodule Lasso.RPC.RoutingPlan do
                 route: nil,
                 refused: [],
                 verify_logs: "off",
+                hedge_after_ms: nil,
                 retry_null_latest: false
               ]
 
@@ -30,6 +31,7 @@ defmodule Lasso.RPC.RoutingPlan do
           required(:config) => map(),
           required(:priority) => non_neg_integer(),
           required(:capabilities) => map() | nil,
+          required(:hedge) => boolean(),
           required(:history_from) => Lasso.RPC.HistoryFrom.t(),
           required(:subscribe_new_heads) => boolean(),
           required(:observes_heads?) => boolean(),
@@ -49,6 +51,7 @@ defmodule Lasso.RPC.RoutingPlan do
           route: Routing.route() | nil,
           refused: [provider()],
           verify_logs: String.t(),
+          hedge_after_ms: pos_integer() | nil,
           retry_null_latest: boolean()
         }
 

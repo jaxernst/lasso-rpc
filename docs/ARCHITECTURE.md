@@ -504,7 +504,7 @@ RequestPipeline.execute_via_channels/4 (execute_owned/5 with an owned scope)
      ↓
 RequestRunner.run/1
      ├─ RequestPipeline.prepare/1, then select_channels/1: ordered candidate channels
-     └─ LassoCore.Engine.step/4 loop: one attempt at a time, failover to the next channel
+     └─ LassoCore.Engine.step/4 loop: one attempt at a time and at most one hedge, failover to the next channel
      ↓
 TransactionConfirmation.confirm/6 (acts only on raw transaction sends)
      ↓
@@ -516,7 +516,8 @@ Response; each attempt records metrics per provider, transport and method
 `Lasso.RPC.RequestRunner` runs every request through the pure `LassoCore.Engine`
 (`step(state, event, now_us, now_ms)`, described in
 [the pure request core](verification/core/pure-request/README.md)). The Engine's commands are
-dispatch, cancel, timer and finish, and its events are start, result, timeout and abort.
+dispatch, cancel, take, recall, timer and finish, and its events are start, result, timeout and
+abort.
 
 - `{:dispatch, id, role, binding, :request, deadline_us}` sends attempt `id` as `:primary`
   or `:retry`. The binding is `:next` or `{:next, action}`; the runner applies the action
@@ -528,8 +529,29 @@ dispatch, cancel, timer and finish, and its events are start, result, timeout an
   that was sent gets the answer fallback chooses when no provider is left, usually its last
   attempt's error. That request's internal `terminal_reason` is `providers_exhausted`, while
   its request terminal is still a deadline when the answer is `-32007 Request timeout`.
-- `{:cancel, id, reason}` gives `:winner`, `:deadline`, `:caller` or `:revoked`.
-- `{:timer, at_us}` stays in the vocabulary; the Engine never emits it.
+  The role `:hedge` always has the binding `:peek`: the runner sends to the candidate
+  `LassoCore.Engine.Hedge.target/2` picks and leaves it in the cursor.
+- `{:cancel, id, reason}` gives `:winner`, `:deadline`, `:caller` or `:revoked`. An ended hedge
+  is dropped with `:ask_again` when its route keeps its ordinary turn, and with
+  `{:spent, routes}` when it gave a null for a block that `routes` are known to have. The runner
+  then leaves only those routes in its cursor. The command stops an attempt that is out and lets go
+  of the result of one that has ended.
+- `{:take, id}` makes an ended second attempt the walk's next try. The runner takes its
+  candidate off the cursor and reports the full result under the same ID instead of sending.
+- `{:recall, id}` stops a second attempt that is still out and has the runner report how it ended.
+  The Engine asks for it before a missing-block recovery, which then gets all the time it would have
+  alone. An answer that had already arrived finishes the request. Anything else is dropped with
+  `:ask_again`, and the recovery is sent.
+  Once the timer has made the request look for a hedge, a recovery that gives no answer, or is
+  declined for lack of sends or time, ends in `:upstream_attempts_exhausted` and the null is
+  released. A recovery that is null too confirms the null, unless the hedge was rate limited, before
+  the null or as it was recalled. Logs that their block's receipts reject confirm nothing, so the
+  runner reports that recovery as `:cancelled`.
+- `{:timer, at_us}` asks for a `:timeout` at that time. The Engine emits it only for a request
+  that may hedge, and only when 100 ms would be left after it: 25 ms for the runner to find a
+  provider, the 50 ms a missing-block recovery needs to be sent, and 25 ms for a late timer or a
+  search that runs over. The runner handles no answer while it looks, so a later timer could keep
+  the recovery from starting. The recovery may still run out of time.
 - `{:finish, %{v: 1, reply: reply, sends: sends, ending: ending}}` names the answer (an
   attempt to serve, a held error, a stop or a local error), the number of sends and why the
   request ended.
@@ -537,12 +559,18 @@ dispatch, cancel, timer and finish, and its events are start, result, timeout an
   `{:abort, :caller_gone | {:revoked, binding}}`.
 
 `start` accepts only the policy the runner sends: `settle: :first_accepted`, a positive
-`max_sends` (the request's dispatch limit), `hedge_after_us: :none` and an optional
-`dispatched_error` (`:replay_safe`, `:broadcast` or `:captured_broadcast`), with an empty
-request map in the start event. A request therefore runs one attempt at a time, every dispatch
-is a plain request, and the runner delivers the deadline as `:timeout`; the Engine emits no
-timer. Any other policy or start fails its function clause. A later budgeted hedge design
-widens the policy again with its own transcripts.
+`max_sends` (the request's dispatch limit), `hedge_after_us` (`:none` or a positive wait) and
+an optional `dispatched_error` (`:replay_safe`, `:broadcast` or `:captured_broadcast`), with an
+empty request map in the start event. Every dispatch is a plain request, and the runner delivers
+the deadline as `:timeout`. Any other policy or start fails its function clause. With
+`hedge_after_us: :none`, the default, a request runs one attempt at a time and the Engine emits
+no timer.
+
+`Lasso.RPC.HedgePolicy` sets the wait from the profile's `hedge_after_ms` for the reads that may
+[hedge](ROUTING.md#hedged-reads), and reads the facts `LassoCore.Engine.Hedge` picks a target
+from. `test/lasso_core/vectors/engine_hedge.transcripts` holds the Engine's side. The hedge's
+budget is one per request, inside `max_sends`: a rate across requests would need state no
+request holds, and `hedge: false` covers a provider that must not take the extra load.
 
 A plain read takes two steps: `:start` dispatches the first attempt as `:primary`, or
 finishes at once when the deadline has already passed, and its `{:ok, route}` result finishes
@@ -550,7 +578,10 @@ with that attempt as the answer.
 
 The runner is inline. It calls `Engine.step/4` in the caller's process, and each attempt runs
 in a task under `Lasso.Core.Request.RequestOwner.execute/4` that the runner waits on. Nothing
-else holds the Engine state between steps.
+else holds the Engine state between steps. A request that may hedge starts its attempts with
+`RequestOwner.start/5`, waits on all of them and the timer with `await/2`, and ends a loser with
+`stop/3`. That part of the runner knows a second attempt, not a hedge, so another policy can use
+it.
 
 Before each send the runner checks the live gates in order: the caller and deadline
 (`RequestPipeline.caller_and_deadline/2`), a learned method refusal (which demotes the
@@ -616,6 +647,9 @@ of candidates, sends or time, `choose_error` in the Engine picks, in order:
 5. otherwise a typed local error: `:admission_unavailable` when nothing was sent,
    `:upstream_attempts_exhausted` when candidates ran out after a send, the deadline, or an
    upstream request budget exhaustion with the earliest retry time.
+
+A read that looked for a hedge and whose missing-block recovery didn't confirm the null also ends in
+`:upstream_attempts_exhausted`, without this choice.
 
 The `dispatched_error` policy changes this for transaction sends: `:broadcast` keeps the
 upstream's retry flag at the send cap, and `:captured_broadcast` answers with the last

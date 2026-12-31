@@ -37,6 +37,7 @@ defmodule Lasso.RPC.StaleHedge do
 
   alias Lasso.RPC.{
     AttemptProjection,
+    HedgePolicy,
     RequestContext,
     RequestOptions,
     RequestPipeline
@@ -143,7 +144,7 @@ defmodule Lasso.RPC.StaleHedge do
     case CandidateCursor.hedge_channel(cursor) do
       {:ok, target} ->
         AdapterFilter.method_supported?(target, method) and
-          Request.hedge_within_span?(span(method, target, params)) and
+          Request.hedge_within_span?(HedgePolicy.span(method, target, params)) and
           AdapterFilter.validate_params(target, method, params) == :ok and
           dispatched?(send_hedge(target, request, timeout_ms))
 
@@ -151,18 +152,6 @@ defmodule Lasso.RPC.StaleHedge do
         false
     end
   end
-
-  defp span("eth_getLogs", target, params) do
-    limit =
-      case AdapterFilter.logs_span_limit(target) do
-        limit when is_integer(limit) -> {:some, limit}
-        _unbounded -> :none
-      end
-
-    {limit, logs_bound(target, params, "fromBlock"), logs_bound(target, params, "toBlock")}
-  end
-
-  defp span(_method, _target, _params), do: :any
 
   # A declared request budget marks a provider whose sends are scarce, so it takes no hedges.
   # This is the one place that decides which budgets are small enough to skip.
@@ -191,27 +180,6 @@ defmodule Lasso.RPC.StaleHedge do
   end
 
   defp range_end(_bound), do: :unbounded
-
-  # A logs hedge needs a known span and both ends of the range as block numbers within it, so
-  # its cost is bounded. `latest` counts only against a qualified head; other tags never do.
-  defp logs_bound(target, params, field) do
-    head = %{profile: target.profile, chain_id: target.chain_id}
-
-    case List.wrap(params) do
-      [%{} = filter] -> block_bound(Map.get(filter, field, "latest"), head)
-      _unbounded -> :error
-    end
-  end
-
-  defp block_bound("latest", head), do: bound(AdapterHelpers.parse_block_number("latest", head))
-
-  defp block_bound("0x" <> _ = bound, head),
-    do: bound(AdapterHelpers.parse_block_number(bound, head))
-
-  defp block_bound(_bound, _head), do: :error
-
-  defp bound({:ok, height}), do: {:ok, height}
-  defp bound(_unknown), do: :error
 
   defp window_open?(key, now_ms) do
     case :ets.lookup(@table, key) do

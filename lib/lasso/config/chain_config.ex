@@ -16,6 +16,7 @@ defmodule Lasso.Config.ChainConfig do
           block_time_ms: non_neg_integer() | nil,
           head_policy: String.t(),
           verify_logs: String.t(),
+          hedge_after_ms: pos_integer() | nil,
           retry_null_latest: boolean(),
           providers: [__MODULE__.Provider.t()],
           routing: __MODULE__.Routing.t() | nil,
@@ -30,6 +31,7 @@ defmodule Lasso.Config.ChainConfig do
     :name,
     :display_name,
     :block_time_ms,
+    :hedge_after_ms,
     :providers,
     :routing,
     :monitoring,
@@ -61,6 +63,7 @@ defmodule Lasso.Config.ChainConfig do
             capabilities: map() | nil,
             subscribe_new_heads: boolean() | nil,
             archival: boolean(),
+            hedge: boolean(),
             background_observations: boolean() | nil,
             observation_overrides: map() | nil,
             request_budget: map() | nil,
@@ -92,6 +95,7 @@ defmodule Lasso.Config.ChainConfig do
       :block_poll_interval_ms,
       :background_observations,
       archival: true,
+      hedge: true,
       sharing_mode: :auto
     ]
 

@@ -28,7 +28,14 @@ defmodule Lasso.RPC.RequestPipeline do
   alias Lasso.Core.Support.CircuitBreaker.AdmissionReceipt
   alias Lasso.Core.Support.{ConfiguredValues, CredentialHealth, LogRangeLimit}
   alias Lasso.JSONRPC.Error, as: JError
-  alias Lasso.Providers.{CandidateListing, Catalog, ChainIdentity, ProbeCoordinator}
+  alias Lasso.Observability.Tracing
+
+  alias Lasso.Providers.{
+    CandidateListing,
+    Catalog,
+    ChainIdentity,
+    ProbeCoordinator
+  }
 
   alias Lasso.RPC.{
     AttemptIdentity,
@@ -39,6 +46,7 @@ defmodule Lasso.RPC.RequestPipeline do
     ExecutionEnding,
     ExecutionProjector,
     HeadPolicy,
+    HedgePolicy,
     HistoryFrom,
     MissingBlock,
     NullRecovery,
@@ -83,6 +91,11 @@ defmodule Lasso.RPC.RequestPipeline do
 
   # Configuration
   @max_channel_candidates 10
+
+  # Looking for a second attempt may open a connection, and no answer from the first is read
+  # until it returns. An open channel is found at once. The Engine sets no hedge timer that would
+  # leave a recovery too little time to start after this.
+  @peek_us 25_000
 
   # Reasons a channel was skipped before dispatch; requests ending on one report admission_unavailable.
   @admission_causes [
@@ -763,7 +776,7 @@ defmodule Lasso.RPC.RequestPipeline do
         }
     }
 
-    cursor = cap_recovery_cursor(walk.rest, RequestContext.deadline_us(ctx))
+    cursor = cap_cursor(walk.rest, RequestContext.deadline_us(ctx))
     ctx = RequestContext.add_upstream_latency(ctx, fact_latency_ms(fact))
 
     case alternate(cursor, ctx, walk.guard, MapSet.new(routes)) do
@@ -810,15 +823,40 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
+  @doc "Sends the activated attempt, waits for it and reports its outcome."
+  def send_candidate(%{channel: channel, ctx: ctx, attempt: {timeout_ms, _}} = walk) do
+    %{identity: identity, attempt_deadline_us: deadline_us, guard: guard} = walk
+
+    outcome =
+      Tracing.attempt(channel, ctx, fn ->
+        task = attempt_task(channel, ctx, identity, timeout_ms)
+        RequestOwner.execute(identity, deadline_us, task, caller_guard_options(guard))
+      end)
+
+    report_candidate(walk, outcome)
+  end
+
+  @doc "Starts the activated attempt inside `RequestOwner.trapping/1` without waiting for it."
+  def start_candidate(walk, previous_trap_exit) do
+    %{channel: channel, ctx: ctx, attempt: {timeout_ms, _}, identity: identity} = walk
+    %{attempt_deadline_us: deadline_us, guard: guard} = walk
+
+    Tracing.start_attempt(channel, ctx, fn ->
+      task = attempt_task(channel, ctx, identity, timeout_ms)
+      opts = caller_guard_options(guard)
+      RequestOwner.start(identity, deadline_us, task, opts, previous_trap_exit)
+    end)
+  end
+
   @doc """
-  Sends the activated attempt and reports its outcome to the breaker, projections and
-  knowledge. An attempt whose projected breaker effect is a failure and that timed out or
-  ran into its deadline asks for a probe.
+  Reports an attempt's outcome to the breaker, projections and knowledge. An attempt whose
+  projected breaker effect is a failure and that timed out or ran into its deadline asks for a
+  probe.
   """
-  def send_candidate(
-        %{channel: channel, ctx: ctx, attempt: {timeout_ms, knowledge_dispatch}} = walk
+  def report_candidate(
+        %{channel: channel, ctx: ctx, attempt: {_timeout_ms, knowledge_dispatch}} = walk,
+        outcome
       ) do
-    outcome = run_owned_attempt(channel, ctx, walk, timeout_ms)
     {:attempted, observed} = observe_attempt(outcome, channel, ctx)
     observed = breaker_neutral(observed, ctx)
     attempt = new_attempt(outcome, channel, knowledge_dispatch)
@@ -882,6 +920,54 @@ defmodule Lasso.RPC.RequestPipeline do
        refusal: observe_refusal(outcome, ctx)
      }, %{walk | ctx: ctx, attempt: %{attempt | decision: decision, projection: projection}}}
   end
+
+  @doc "The next candidate a second attempt may go to now, left where it is in the walk's source."
+  def peek_candidate(%{rest: rest, channel: channel, ctx: ctx}) do
+    rest = cap_cursor(rest, System.monotonic_time(:microsecond) + @peek_us)
+
+    untried =
+      for next <- upcoming(rest, 8),
+          next.instance_id != channel.instance_id,
+          not RequestContext.attempted_instance?(ctx, next.instance_id, next.transport),
+          do: next
+
+    HedgePolicy.target(ctx, channel, untried)
+  end
+
+  @doc """
+  Whether a provider on one of `routes`, other than the walk's and the second attempt's, is ready
+  to be sent to. `:any` stands for every route.
+  """
+  def third_ready?(%{rest: rest, channel: channel, ctx: ctx}, second, routes) do
+    rest
+    |> only(routes)
+    |> exclude_provider(channel)
+    |> exclude_provider(second)
+    |> fallback_channel_available?(ctx, second)
+  end
+
+  @doc "Leaves the walk its candidates on `routes`."
+  def narrow(%{source: source} = walk, routes) do
+    source = only(source, routes)
+    %{walk | source: source, rest: source}
+  end
+
+  defp only(candidates, :any), do: candidates
+  defp only(%CandidateCursor{} = cursor, routes), do: CandidateCursor.only(cursor, routes)
+
+  defp only(channels, routes),
+    do: Enum.filter(channels, &({&1.instance_id, &1.transport} in routes))
+
+  defp upcoming(_source, 0), do: []
+
+  defp upcoming(%CandidateCursor{} = cursor, count) do
+    case CandidateCursor.next_connected(cursor) do
+      {:ok, channel, rest} -> [channel | upcoming(rest, count - 1)]
+      {_done, _cursor} -> []
+    end
+  end
+
+  defp upcoming(channels, count), do: Enum.take(channels, count)
 
   # A log evidence read checks another request's answer. Its outcome says nothing the breaker
   # should act on, so it neither opens nor closes the route's breaker and asks for no probe.
@@ -955,7 +1041,7 @@ defmodule Lasso.RPC.RequestPipeline do
   def reservation(%{channel: channel, ctx: ctx, rest: rest}) do
     with :ok <- check_chain_identity(channel, ctx) do
       {:ok, {channel.instance_id, channel.transport}, RequestContext.since_start_us(ctx),
-       fallback_availability(rest, ctx)}
+       fallback_availability(rest, ctx, channel)}
     end
   end
 
@@ -1230,7 +1316,7 @@ defmodule Lasso.RPC.RequestPipeline do
         case validate_capture(ctx) do
           :ok ->
             {source, ctx} = selection_source(ctx)
-            pop_refreshed(source, ctx, guard, held, previous.excluded_provider_ids)
+            pop_refreshed(source, ctx, guard, held, previous)
 
           {:capture_refused, {:scope, _} = refusal, ctx} ->
             {nil, {:capture_refused, refusal}, ctx, []}
@@ -1251,10 +1337,11 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  defp pop_refreshed(%CandidateCursor{} = cursor, ctx, guard, held, excluded) do
+  defp pop_refreshed(%CandidateCursor{} = cursor, ctx, guard, held, previous) do
     cursor =
-      excluded
+      previous.excluded_provider_ids
       |> Enum.reduce(cursor, &CandidateCursor.exclude_provider(&2, &1))
+      |> only(previous.routes)
       |> CandidateCursor.exclude_dispatched_routes(RequestContext.dispatched_provider_routes(ctx))
 
     {cursor, held} = CandidateCursor.retain_passed_over(cursor, held)
@@ -1262,13 +1349,14 @@ defmodule Lasso.RPC.RequestPipeline do
     pop_cursor(cursor, ctx, guard, held, :exhaust)
   end
 
-  defp pop_refreshed(source, ctx, guard, _held, excluded) when is_list(source) do
+  defp pop_refreshed(source, ctx, guard, _held, previous) when is_list(source) do
     dispatched = RequestContext.dispatched_provider_routes(ctx)
 
     source =
       source
+      |> only(previous.routes)
       |> Enum.reject(fn channel ->
-        MapSet.member?(excluded, channel.provider_id) or
+        MapSet.member?(previous.excluded_provider_ids, channel.provider_id) or
           MapSet.member?(
             dispatched,
             {BoundedIdentifier.encode(channel.provider_id), channel.transport}
@@ -1279,7 +1367,7 @@ defmodule Lasso.RPC.RequestPipeline do
     next_candidate(source, ctx, guard, [])
   end
 
-  defp pop_refreshed({:unavailable, _} = source, ctx, _guard, _held, _excluded),
+  defp pop_refreshed({:unavailable, _} = source, ctx, _guard, _held, _previous),
     do: {nil, source, ctx, []}
 
   # Each selection phase records the facts and head reference it used, so every
@@ -1454,21 +1542,43 @@ defmodule Lasso.RPC.RequestPipeline do
   defp check_chain_identity(channel, _ctx),
     do: ChainIdentity.check(channel.instance_id, channel.transport)
 
-  defp fallback_availability(rest, ctx) do
-    if fallback_channel_available?(rest, ctx), do: :fallback_available, else: :no_fallback
+  defp fallback_availability(rest, ctx, channel) do
+    if fallback_channel_available?(rest, ctx, channel),
+      do: :fallback_available,
+      else: :no_fallback
   end
 
-  defp fallback_channel_available?(%CandidateCursor{} = cursor, _ctx),
-    do: CandidateCursor.pending?(cursor)
-
-  defp fallback_channel_available?([], _ctx), do: false
+  # A read's first send keeps time back for any listed route. A later one does so only for a route
+  # that could be sent to now, so a route that would be refused cannot cut short a slow answer.
+  defp fallback_channel_available?(%CandidateCursor{} = cursor, ctx, channel) do
+    if RequestContext.dispatch_count(ctx) == 0,
+      do: CandidateCursor.pending?(cursor),
+      else: CandidateCursor.ready?(cursor, &sendable?(&1, ctx, channel))
+  end
 
   # Without an override a learned-refused channel is only a last resort, so it
   # reserves no time.
-  defp fallback_channel_available?(candidates, %{opts: %{provider_override: nil}} = ctx),
-    do: Enum.any?(candidates, &(not learned_method_refused?(ctx, &1)))
+  defp fallback_channel_available?(candidates, ctx, channel) when is_list(candidates) do
+    first_send? = RequestContext.dispatch_count(ctx) == 0
+    override? = not is_nil(ctx.opts.provider_override)
 
-  defp fallback_channel_available?(_candidates, _ctx), do: true
+    Enum.any?(candidates, fn route ->
+      (override? or not learned_method_refused?(ctx, route)) and
+        (first_send? or
+           (CandidateCursor.first_tier?(route) and sendable?(route, ctx, channel)))
+    end)
+  end
+
+  # The refusals a route meets after selection that can be read without admitting it: an upstream
+  # this request already asks, its parameters and its chain identity.
+  defp sendable?(route, ctx, channel) do
+    %{"method" => method, "params" => params} = ctx.rpc_request
+
+    {route.instance_id, route.transport} != {channel.instance_id, channel.transport} and
+      not RequestContext.attempted_instance?(ctx, route.instance_id, route.transport) and
+      AdapterFilter.params_accepted?(route, method, params) and
+      check_chain_identity(route, ctx) == :ok
+  end
 
   defp send_parameters(channel, %{
          ctx: ctx,
@@ -1493,23 +1603,14 @@ defmodule Lasso.RPC.RequestPipeline do
     {timeout_ms, knowledge_dispatch}
   end
 
-  defp run_owned_attempt(channel, ctx, walk, timeout_ms) do
-    %{identity: identity, attempt_deadline_us: attempt_deadline_us, guard: caller_guard} = walk
-    prepared_request = ctx.prepared_request
-
-    Lasso.Observability.Tracing.attempt(channel, ctx, fn ->
-      RequestOwner.execute(
-        identity,
-        attempt_deadline_us,
-        build_transport_task(channel, prepared_request, timeout_ms, ctx.opts)
-        |> Lasso.BlockSync.ClientObservation.wrap(
-          prepared_request,
-          identity,
-          ctx.opts.request_origin
-        ),
-        caller_guard_options(caller_guard)
-      )
-    end)
+  defp attempt_task(channel, ctx, identity, timeout_ms) do
+    channel
+    |> build_transport_task(ctx.prepared_request, timeout_ms, ctx.opts)
+    |> Lasso.BlockSync.ClientObservation.wrap(
+      ctx.prepared_request,
+      identity,
+      ctx.opts.request_origin
+    )
   end
 
   defp observe_attempt(outcome, channel, ctx) do
@@ -1949,14 +2050,14 @@ defmodule Lasso.RPC.RequestPipeline do
   defp fact_certainty(%AttemptTerminal.InvalidResponse{}), do: :dispatched
   defp fact_certainty(%{dispatch_certainty: certainty}), do: certainty
 
-  defp cap_recovery_cursor(%CandidateCursor{deadline_us: cap} = cursor, deadline_us)
+  defp cap_cursor(%CandidateCursor{deadline_us: cap} = cursor, deadline_us)
        when is_integer(cap),
        do: %{cursor | deadline_us: min(cap, deadline_us)}
 
-  defp cap_recovery_cursor(%CandidateCursor{} = cursor, deadline_us),
+  defp cap_cursor(%CandidateCursor{} = cursor, deadline_us),
     do: %{cursor | deadline_us: deadline_us}
 
-  defp cap_recovery_cursor(cursor, _deadline_us), do: cursor
+  defp cap_cursor(cursor, _deadline_us), do: cursor
 
   defp steer_window(source, _ctx, 0, channels), do: {Enum.reverse(channels), source}
 

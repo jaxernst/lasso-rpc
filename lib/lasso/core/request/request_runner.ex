@@ -3,11 +3,14 @@ defmodule Lasso.RPC.RequestRunner do
   require Logger
   require LassoCore.Ending
 
+  alias Lasso.Core.Request.RequestOwner
   alias Lasso.JSONRPC.Error, as: JError
+  alias Lasso.Observability.Tracing
 
   alias Lasso.RPC.{
     Channel,
     ExecutionEnding,
+    HedgePolicy,
     LogEvidence,
     MissingBlock,
     NullRecovery,
@@ -20,6 +23,12 @@ defmodule Lasso.RPC.RequestRunner do
   alias Lasso.RPC.RequestPipeline, as: Shell
   alias Lasso.RPC.Response.Capacity
   alias LassoCore.{Budget, Classify, Ending, Engine, Request}
+  alias LassoCore.Request.Recovery
+
+  # What the walk holds for its current attempt, and the parts of its context that go with it.
+  # The rest of a walk belongs to the request, whichever attempt it is on.
+  @attempt [:channel, :receipt, :identity, :attempt_deadline_us, :attempt]
+  @attempt_ctx [:prepared_request, :head_policy, :selected_provider, :circuit_breaker_state]
 
   # Log evidence verdicts that hold an answer while the request's other candidates are tried. A
   # malformed answer has a row the proof cannot read in blocks it has already proven.
@@ -68,7 +77,7 @@ defmodule Lasso.RPC.RequestRunner do
 
     policy = %{
       max_sends: ctx.request.budget.dispatch_limit,
-      hedge_after_us: :none,
+      hedge_after_us: HedgePolicy.after_us(ctx),
       settle: :first_accepted,
       dispatched_error: SignedSend.dispatched_error(ctx)
     }
@@ -85,10 +94,25 @@ defmodule Lasso.RPC.RequestRunner do
       recovery_evidence: nil,
       evidence: nil,
       held_logs: nil,
-      bypass?: false
+      bypass?: false,
+      # A request that may have a second attempt out waits for its attempts here: `trap` is then
+      # the caller's exit flag, `lane` the walk while a second attempt is being prepared, `peeked`
+      # the ended second attempts, and `covered` the time its attempts have accounted for.
+      trap: nil,
+      timer: :infinity,
+      running: %{},
+      peeked: %{},
+      lane: nil,
+      covered: nil
     }
 
-    result = step(state, {:start, %{}, [], %{}})
+    start = {:start, %{}, [], %{}}
+
+    result =
+      if policy.hedge_after_us == :none,
+        do: step(state, start),
+        else: RequestOwner.trapping(&step(%{state | trap: &1}, start))
+
     StaleHedge.maybe_start(remaining, result)
     result
   end
@@ -101,24 +125,47 @@ defmodule Lasso.RPC.RequestRunner do
     execute_commands(commands, %{state | engine: engine})
   end
 
+  defp execute_commands([], state), do: wait(state)
+
+  defp execute_commands([{:timer, at_us} | rest], state),
+    do: execute_commands(rest, %{state | timer: at_us})
+
+  defp execute_commands([{:cancel, id, reason} | rest], state),
+    do: execute_commands(rest, cancel(state, id, reason))
+
   defp execute_commands([command], state), do: execute(command, state)
 
-  # The owner has already completed the attempt whose result the guard suppressed.
-  defp execute_commands([{:cancel, _, _}, {:finish, _} = command], state) do
-    execute(command, state)
+  # Waits for the attempts that are out, or for the Engine's timer.
+  defp wait(%{walk: walk} = state) do
+    if caller_gone?(walk) do
+      step(state, {:abort, :caller_gone})
+    else
+      case RequestOwner.await(owners(state), state.timer) do
+        :wake ->
+          step(%{state | timer: :infinity}, :timeout)
+
+        {id, outcome} ->
+          {attempt, running} = Map.pop!(state.running, id)
+          ended(%{state | running: running}, id, attempt, outcome)
+      end
+    end
   end
+
+  defp owners(%{running: running}),
+    do: Map.new(running, fn {id, %{owner: owner}} -> {id, owner} end)
 
   defp execute({:dispatch, id, _, {:next, {:recover, routes}} = binding, :request, cap}, state) do
     %{walk: %{ctx: %{request: request} = ctx}} = state
     budget = Budget.cap_deadline(request.budget, cap - ctx.started_at_us)
 
-    state = %{
-      request(state, %{request | budget: budget})
-      | recovery: {id, :alternate_unavailable},
-        recovery_evidence: ctx.log_evidence
-    }
+    %{walk: walk} =
+      state = %{
+        request(state, %{request | budget: budget})
+        | recovery: {id, :alternate_unavailable},
+          recovery_evidence: ctx.log_evidence
+      }
 
-    case Shell.recover_missing(routes, state.walk) do
+    case Shell.recover_missing(routes, walk) do
       {:ok, walk} ->
         candidate(skipped(%{state | walk: walk}), id, binding)
 
@@ -127,13 +174,38 @@ defmodule Lasso.RPC.RequestRunner do
         walk = Shell.effect({:release_answer, :held, :profile_not_found}, walk)
         Shell.finish({:capture_refused, refusal}, walk)
 
-      {:unavailable, walk} ->
-        refuse(%{state | walk: walk}, id, binding, :no_candidate)
+      {:unavailable, %{ctx: ctx}} ->
+        refuse(%{state | walk: %{walk | ctx: ctx}}, id, binding, :no_candidate)
     end
   end
 
   defp execute({:dispatch, id, _, {:next, {:fallback, _}} = binding, :request, _}, state),
     do: candidate(action(state, binding), id, binding)
+
+  defp execute({:dispatch, id, _, :peek, :request, _}, %{walk: walk} = state) do
+    case Shell.peek_candidate(walk) do
+      {:ok, channel} ->
+        gate(%{state | walk: %{walk | channel: channel}, lane: walk}, id, :peek)
+
+      :none ->
+        step(state, {:result, id, {:predispatch, :peek, :no_candidate, nil}})
+    end
+  end
+
+  # The ended second attempt becomes the walk's own, and is reported in full.
+  defp execute({:take, id}, state) do
+    {{observed, report, walk}, peeked} = Map.pop!(state.peeked, id)
+    state = superseded(%{state | peeked: peeked})
+    walk = focus(state.walk, walk)
+    sent(%{state | walk: %{walk | rest: walk.source}}, id, :next, observed, report)
+  end
+
+  # A reply that had already arrived is reported. Anything else is cancelled, a queued timeout too.
+  defp execute({:recall, id}, state) do
+    {attempt, running} = Map.pop!(state.running, id)
+    outcome = RequestOwner.stop(owners(state), id, :superseded)
+    ended(%{state | running: running}, id, attempt, outcome)
+  end
 
   defp execute({:dispatch, id, _, binding, :request, _}, %{walk: walk} = state) do
     case Shell.caller_and_deadline(walk.ctx, walk.guard) do
@@ -263,6 +335,7 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp reserve(%{walk: %{ctx: ctx} = walk} = state, id, binding) do
     with {:ok, {instance, transport}, now, fallback} <- Shell.reservation(walk),
+         fallback = if(binding == :peek, do: :fallback_available, else: fallback),
          {:ok, budget, timeout} <-
            Budget.reserve_dispatch(ctx.request.budget, instance, transport, now, fallback),
          {:ok, lease} <- Shell.dispatch_capacity(state.capacity_adapter, walk) do
@@ -326,7 +399,224 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp send_attempt(state, id, binding, lease) do
     %{walk: walk} = state = start_evidence(state)
-    {observed, report, walk} = dispatch(walk, lease)
+
+    if state.trap == nil do
+      {observed, report, walk} = dispatch(walk, lease)
+      sent(%{state | walk: walk}, id, binding, observed, report)
+    else
+      start_attempt(state, id, binding, lease)
+    end
+  end
+
+  defp start_attempt(%{walk: walk, lane: lane} = state, id, binding, lease) do
+    {started, span} = start_candidate(walk, state.trap, lease)
+    attempt = %{binding: binding, lease: lease, span: span, walk: walk}
+
+    state =
+      if binding == :peek do
+        budget = walk.ctx.request.budget
+        request(%{state | walk: lane, lane: nil}, %{lane.ctx.request | budget: budget})
+      else
+        state
+      end
+
+    case started do
+      {:running, owner} -> wait(put_in(state.running[id], Map.put(attempt, :owner, owner)))
+      {:ended, outcome} -> ended(state, id, attempt, outcome)
+    end
+  end
+
+  defp start_candidate(walk, trap, lease) do
+    Shell.start_candidate(walk, trap)
+  catch
+    kind, reason ->
+      ProviderCapacity.release(lease)
+      :erlang.raise(kind, reason, __STACKTRACE__)
+  end
+
+  defp ended(state, id, attempt, outcome) do
+    {state, observed, report, walk} = settle(state, attempt, outcome)
+
+    if attempt.binding == :peek,
+      do: peeked(state, id, walk, observed, report),
+      else: sent(%{state | walk: walk}, id, attempt.binding, observed, report)
+  end
+
+  defp settle(state, %{lease: lease, span: span, walk: walk}, outcome) do
+    ProviderCapacity.release(lease)
+    :ok = Tracing.end_attempt(outcome, span)
+    state = overlapped(state, outcome.fact |> ExecutionEnding.from_fact() |> Ending.latency_ms())
+    {observed, report, walk} = Shell.report_candidate(focus(state.walk, walk), outcome)
+    {state, observed, report, walk}
+  end
+
+  # Each attempt adds its own time to the request's upstream time, so the time two of them were
+  # out together comes off once.
+  defp overlapped(%{walk: walk} = state, took_ms) do
+    now_ms = System.monotonic_time(:microsecond) / 1_000
+    from_ms = now_ms - took_ms
+    {first_ms, last_ms} = state.covered || {from_ms, from_ms}
+    twice_ms = last_ms - max(first_ms, from_ms)
+    state = %{state | covered: {min(first_ms, from_ms), now_ms}}
+
+    if twice_ms > 0,
+      do: put_in(state.walk.ctx, RequestContext.add_upstream_latency(walk.ctx, -twice_ms)),
+      else: state
+  end
+
+  defp focus(walk, attempt) do
+    ctx = Map.merge(walk.ctx, Map.take(attempt.ctx, @attempt_ctx))
+    walk |> Map.merge(Map.take(attempt, @attempt)) |> Map.put(:ctx, ctx)
+  end
+
+  # A second attempt's usable answer serves the request at once. Anything else is held for the
+  # Engine to take or cancel, and the walk keeps what it learned about the block.
+  defp peeked(state, id, walk, observed, report) do
+    {judged, full} = committed(%{state | walk: walk}, observed, report)
+
+    case judge(judged, full) do
+      {:serve, judged, full} ->
+        accepted(superseded(judged), id, observed.route, observed, full)
+
+      {:hold, judged} ->
+        state = put_in(state.walk.ctx.missing_block, judged.walk.ctx.missing_block)
+        peeked = Map.put(state.peeked, id, {observed, report, walk})
+        state = %{state | evidence: judged.evidence, peeked: peeked}
+        ready? = &Shell.third_ready?(state.walk, walk.channel, &1)
+        step(state, {:result, id, outline(observed, full, ready?)})
+    end
+  end
+
+  defp judge(state, %{disposition: :ok, answer: answer, recovery: recovery} = report)
+       when answer != {:success, :null} do
+    with true <- recovery == nil or Recovery.assess_answer(answer, recovery) == :ordinary,
+         {%{} = state, report} <- verify_logs(state, report) do
+      {:serve, state, %{report | recovery: nil}}
+    else
+      false -> {:hold, state}
+      {:contradicted, _reason, state} -> {:hold, state}
+      {_gap, state} -> {:hold, state}
+    end
+  end
+
+  defp judge(state, _report), do: {:hold, state}
+
+  # What the Engine needs to choose between taking a held result and dropping it. An answer that
+  # evidence contradicts has an alternative only on the routes the evidence names.
+  defp outline(%{route: route} = observed, report, ready?) do
+    cond do
+      Ending.authoritative_not_dispatched?(observed.ending) ->
+        {:predispatch, :peek, :unsent, nil}
+
+      report.disposition == :ok ->
+        evidence = report.recovery || :none
+
+        routes =
+          case Recovery.assess_answer(report.answer, evidence) do
+            {:recover, _height, routes} -> routes
+            _answer -> :any
+          end
+
+        {:missing_block, route, report.answer, evidence, %{alternative: ready?.(routes)}}
+
+      report.disposition in [:retry, :error] ->
+        {:rejected_stale, route, {:typed, :retry}}
+
+      true ->
+        category =
+          if observed.timed_out or match?(Ending.deadline(), observed.ending),
+            do: :timeout,
+            else: elem(Request.attempt_error_summary(observed.error), 0)
+
+        {:failure, route, category, :fallback, %{alternative: ready?.(:any)}}
+    end
+  end
+
+  defp cancel(%{running: running, peeked: peeked, attempts: attempts} = state, id, reason) do
+    case {running, peeked} do
+      {%{^id => attempt}, _} ->
+        stopped = if reason == :winner, do: :superseded, else: :caller_abandoned
+        outcome = RequestOwner.stop(owners(state), id, stopped)
+        state = %{state | running: Map.delete(running, id)}
+        {state, observed, _report, walk} = settle(state, attempt, outcome)
+        dropped(state, observed, walk)
+
+      {_, %{^id => {observed, _report, walk}}} ->
+        state = %{state | peeked: Map.delete(peeked, id)}
+
+        state =
+          case reason do
+            {:spent, routes} -> closed(state, observed.route, routes)
+            _ -> reopened(state, walk, observed)
+          end
+
+        unsent? = Ending.authoritative_not_dispatched?(observed.ending)
+        if unsent?, do: discard(state, walk), else: dropped(state, observed, walk)
+
+      # The walk's own answer, which a second attempt's replaced.
+      _ when reason == :winner and state.recovery == nil and is_map_key(attempts, id) ->
+        walk = %{state.walk | attempt: Map.fetch!(attempts, id)}
+        walk = Shell.effect({:release_answer, :qualified, :superseded}, walk)
+        %{state | walk: Shell.effect(:note_alternate_latency, walk)}
+
+      # An attempt that has already been reported has nothing left to cancel.
+      _ ->
+        state
+    end
+  end
+
+  defp closed(state, {:some, route}, routes) do
+    state = put_in(state.walk.ctx.request.attempted_instance_transports[route], true)
+    %{state | walk: Shell.narrow(state.walk, routes)}
+  end
+
+  # The route of a dropped second attempt can be sent to again. One that was sent keeps its count.
+  defp reopened(%{walk: %{ctx: %{request: request}}} = state, %{channel: channel}, observed) do
+    released = Budget.release_dispatch(request.budget, channel.instance_id, channel.transport)
+
+    count =
+      if Ending.authoritative_not_dispatched?(observed.ending),
+        do: released.dispatch_count,
+        else: request.budget.dispatch_count
+
+    request(state, %{request | budget: %{released | dispatch_count: count}})
+  end
+
+  # A dropped attempt is listed ahead of the last one, whose outcome is the request's.
+  defp dropped(state, observed, walk) do
+    %{walk: %{ctx: ctx}} = state = discard(state, walk)
+    ctx = RequestContext.add_upstream_latency(ctx, Ending.latency_ms(observed.ending))
+
+    {outcome, {category, code}} =
+      cond do
+        match?(Ending.cancelled(), observed.ending) -> {:cancelled, {nil, nil}}
+        match?({:ok, _, _}, walk.attempt.outcome.result) -> {:success, {nil, nil}}
+        true -> {:error, Request.attempt_error_summary(observed.error)}
+      end
+
+    entry = %{outcome: outcome, category: category, code: code, channel: observed.identity}
+    listed = List.insert_at(ctx.request.attempted_channels, -2, entry)
+    put_in(state.walk.ctx, %{ctx | request: %{ctx.request | attempted_channels: listed}})
+  end
+
+  # Lets go of a dropped answer, or of its error as `moved_on/2` does.
+  defp discard(state, %{attempt: %{outcome: %{result: result}} = attempt} = walk) do
+    unless match?({:ok, _, _}, result), do: note_failure(walk.ctx, attempt)
+    RequestContext.release_lease(state.walk.ctx, result, :superseded)
+    state
+  end
+
+  defp superseded(%{fallback: nil} = state), do: state
+
+  defp superseded(%{walk: walk} = state),
+    do: %{state | fallback: nil, walk: %{walk | ctx: moved_on(walk.ctx, state)}}
+
+  defp sent(state, id, binding, observed, report) do
+    {state, report} = committed(state, observed, report)
+    result(state, id, binding, observed, report)
+  end
+
+  defp committed(%{walk: walk} = state, observed, report) do
     ctx = RequestContext.runner_report(walk.ctx, observed.certainty, report.refused_vendor_groups)
 
     ctx =
@@ -346,7 +636,7 @@ defmodule Lasso.RPC.RequestRunner do
         do: Shell.numeric_missing(walk),
         else: {nil, walk}
 
-    result(%{state | walk: walk}, id, binding, observed, Map.put(report, :recovery, recovery))
+    {%{state | walk: walk}, Map.put(report, :recovery, recovery)}
   end
 
   # The first logs attempt settles whether the request is checked and at what level.
@@ -396,7 +686,7 @@ defmodule Lasso.RPC.RequestRunner do
         case verify_logs(state, report) do
           {:contradicted, reason, state} -> contradicted(state, id, observed, reason)
           {:gap, state} -> contradicted(hold(state, id), id, observed, :missing)
-          {:unproven, state} -> unproven(state, id, route, observed)
+          {:unproven, state} -> unproven(state, id, observed)
           {state, report} -> accepted(state, id, route, observed, report)
         end
 
@@ -596,14 +886,14 @@ defmodule Lasso.RPC.RequestRunner do
     %{state | held_logs: held}
   end
 
-  # The alternate is released and the engine restores the held original, as for a null one.
-  defp unproven(state, id, route, observed) do
+  # The evidence rejected the alternate, so it is released and says nothing about the original.
+  defp unproven(state, id, observed) do
     state = record(state, observed, %{outcome: :success, category: nil, code: nil})
     state = %{state | attempts: Map.put(state.attempts, id, state.walk.attempt)}
     walk = Shell.effect({:release_answer, :qualified, :log_recovery_unproven}, state.walk)
     walk = Shell.effect(:note_alternate_latency, walk)
     state = recovered(%{state | walk: walk}, :alternate_unproven)
-    step(state, {:result, id, {:missing_block, route, {:success, :null}, :none}})
+    step(state, {:result, id, :cancelled})
   end
 
   # A contradicted answer is released and retried like a typed head-policy rejection, so it keeps
@@ -831,7 +1121,12 @@ defmodule Lasso.RPC.RequestRunner do
   defp request(%{walk: %{ctx: ctx} = walk} = state, request),
     do: %{state | walk: %{walk | ctx: %{ctx | request: request}}}
 
-  defp refuse(state, id, binding, reason, retry \\ nil) do
+  defp refuse(state, id, binding, reason, retry \\ nil)
+
+  defp refuse(%{lane: lane} = state, id, :peek, reason, _retry),
+    do: step(%{state | walk: lane, lane: nil}, {:result, id, {:predispatch, :peek, reason, nil}})
+
+  defp refuse(state, id, binding, reason, retry) do
     state =
       case reason do
         {:request, :caller_abandoned} -> recovered(state, :caller_gone)
@@ -861,6 +1156,23 @@ defmodule Lasso.RPC.RequestRunner do
       )
 
   defp alternate_failed(state, _attempt), do: state
+
+  # Once the read has looked for a hedge. The alternate's failure has been noted, so it is no
+  # fallback here.
+  defp finish({:local, :upstream_attempts_exhausted} = reply, _, %{recovery: {_, why}} = state)
+       when why != :caller_gone do
+    :ok = NullRecovery.decision(state.walk.ctx, why)
+
+    if caller_gone?(state.walk) do
+      abandon(Shell.effect({:retire_error, :null_recovery_discarded}, state.walk))
+    else
+      walk = Shell.effect({:release_answer, :held, :null_recovery_discarded}, state.walk)
+      finish(reply, :winner, %{state | recovery: nil, fallback: nil, walk: walk})
+    end
+  end
+
+  defp finish({:local, :upstream_attempts_exhausted}, _, %{recovery: {_, _}, walk: walk}),
+    do: restore(:caller_gone, walk)
 
   # A held logs answer is released when an alternate that matched the evidence replaces it.
   # However else the request ends, a live caller gets it unverified, or the dispute error when
@@ -927,9 +1239,14 @@ defmodule Lasso.RPC.RequestRunner do
   defp finish({:stopped, :caller_gone}, _, %{walk: walk}),
     do: Shell.finish({:stop, :caller_abandoned}, walk)
 
-  defp finish({:local, reason}, _, %{walk: walk, attempts: attempts, fallback: fallback}) do
+  defp finish({:local, reason}, ending, %{walk: walk, attempts: attempts, fallback: fallback}) do
     ctx = if fallback, do: note_failure(walk.ctx, Map.fetch!(attempts, fallback)), else: walk.ctx
     walk = %{walk | ctx: ctx}
+
+    reason =
+      if null_dropped?(reason, ending) and caller_gone?(walk),
+        do: {:request, :caller_abandoned},
+        else: reason
 
     case reason do
       {:request, :caller_abandoned} ->
@@ -1062,6 +1379,12 @@ defmodule Lasso.RPC.RequestRunner do
       Shell.finish(:serve_success, walk)
     end
   end
+
+  # Whether the read gave up a null it was to recover. A walk that only ran out of providers ends
+  # with the reason it settled for.
+  defp null_dropped?(:upstream_attempts_exhausted, {:recovery_declined, _}), do: true
+  defp null_dropped?(:upstream_attempts_exhausted, ending), do: ending in [:winner, :deadline]
+  defp null_dropped?(_reason, _ending), do: false
 
   defp caller_gone?(walk),
     do: Shell.caller_and_deadline(walk.ctx, walk.guard) == :caller_abandoned

@@ -21,7 +21,7 @@ Candidate Pool → Strategy Ranking → Health Tiering → Execution
 1. **Candidate Pool**: All providers configured in the profile that support the requested chain and method
 2. **Strategy Ranking**: Strategy-specific ordering (latency, weighted random, priority, etc.)
 3. **Health Tiering**: Circuit breaker and rate limit state reordering into 4 tiers
-4. **Execution**: Sequential attempts with failover
+4. **Execution**: Sequential attempts with failover, plus at most one [hedge](#hedged-reads) when a profile turns hedged reads on
 
 The pipeline ensures that healthy providers receive preference while recovering providers are gradually reintroduced. Open-circuit providers are excluded entirely.
 
@@ -390,6 +390,8 @@ Orders reliable upstreams by a weighted random permutation over each upstream's 
 
 #### Stale-route hedge
 
+This hedge measures a provider in the background and never answers a client. It is separate from [hedged reads](#hedged-reads), which `hedge_after_ms` turns on.
+
 Client reads go to measured upstreams, so an upstream without current latency evidence in the family, none yet or only expired evidence, is measured by a hedge instead. When a replay-safe client read's first pick has current latency evidence, Lasso may send a copy of the read to one upstream from the reliable group that has none, picked at random. The hedge is a system request (`request_origin: :system`) pinned to that upstream and run in its own unsupervised task (`Lasso.RPC.StaleHedge`), so starting it never waits on another process. The client read is ranked, dispatched and failed over exactly as it would be without the hedge. The hedge starts only once that read has its answer, after any failover, so it never competes with the read for capacity; the client path only looks at the read's own params and the upstream's declared budget, with no head or catalog lookup, and claims the hedge window, and the task materializes the upstream's channel, applies its gates and sends. The hedge gets its own deadline from the moment it is sent, the timeout an ordinary read of the method gets (`Lasso.Config.MethodPolicy.timeout_for/1`), so a read that spent its deadline on failover never hands its hedge a false timeout. Preparing the hedge's channel has a separate cap of the same length; a preparation that runs out sends nothing and records no evidence. The hedge's answer is released and dropped: nothing returns it to the client. The hedge's outcome, a success at its latency or a timeout at the time it waited, lands in the upstream's system evidence for the read's family. Ranking uses that evidence for client reads until client evidence replaces it, so a route that answers quickly earns traffic back, and the client-facing best route keeps its usual contract.
 
 **Profile scope.** A hedge goes only to an upstream that the client's profile includes, taken from the candidates its read was ranked over, so no request reaches an upstream the profile didn't configure. Only the latency evidence is shared across profiles: system evidence is keyed by upstream instance, so every profile on the node that includes the upstream ranks on it, as with head polls.
@@ -535,6 +537,52 @@ After tiering, Lasso attempts providers sequentially until success or all provid
 **All Exhausted**: Returns HTTP `200 OK` with a standard JSON-RPC error response. The error uses code `-32000`, preserves the client's request ID, and does not expose internal provider-attempt details.
 
 See [API_REFERENCE.md](API_REFERENCE.md#error-responses) for error format details.
+
+### Hedged reads
+
+Off by default. With [`hedge_after_ms`](CONFIGURATION.md#hedged-reads) set, a read whose attempt has been out that long sends one hedge, the same request to one other provider. The first usable answer is returned and the other attempt is cancelled. A read sends at most one hedge.
+
+**Which reads.** Replay-safe client reads in the method families Lasso ranks on, `eth_getLogs` included. Never a transaction send, a subscription, a trace or debug method, a method Lasso doesn't know, a read pinned to one provider, or Lasso's own reads (head checks, probes and stale-route hedges).
+
+**Which provider.** The first remaining candidate, in the read's own order, that:
+
+- does not set `hedge: false`
+- has a closed circuit and is not resting after a rate limit
+- supports the method and its parameters, and has not refused the method
+- for a read of `latest`, has a known head no older than the first provider's
+- for `eth_getLogs`, has a known block span that covers the range, both ends of which resolve to block numbers
+- for `eth_getLogs` and `eth_getBlockReceipts`, has a known head at or past the range's end or the block. A provider that is behind can answer either with an empty list.
+
+A log search or block-receipts read that doesn't name its blocks by number is never hedged, since no known height shows which provider can answer it. Neither is a read of `safe`, `finalized` or `pending`: two providers with the same newest block can still differ on those.
+
+If no candidate fits when the wait ends, the read carries on without a hedge and does not look again.
+
+A read is not hedged when too little time would be left for it to matter, which is less than 100 ms between the end of the wait and the read's deadline. That leaves time to find a provider and still start the [extra attempt](#missing-block-failover) a null can need, with 25 ms to spare. It doesn't promise that the attempt finishes. A read with a short timeout, or one that reaches its next provider late, may therefore go without a hedge.
+
+**It counts as one of the read's sends.** A hedge never raises the limit a read has without it, normally three, and goes out only while one send would be left after it. It passes the same admission, circuit and capacity checks as any attempt, and appears in telemetry and the read's attempts with its own outcome.
+
+**A failed hedge never ends the read.** The walk goes on with the attempt that is still out, or the next candidate.
+
+- A hedge that never left Lasso costs no send and leaves its provider's ordinary turn in place.
+- A hedge that timed out, found the block missing or was refused for its rate leaves that turn in place only when no other provider is ready to be sent to. The read can then ask the same provider again.
+- Any other failed hedge was its provider's turn, and the walk moves past it. If its error is the last result the read has, that is what the client gets.
+- A null block is never returned from a hedge while another provider is known to have reached that block. If one of those providers is ready, the read asks only them next. If none is, the hedge's provider keeps its ordinary turn.
+- When the first provider answers null for a block another provider is known to have, the read makes the [extra attempt](#missing-block-failover) such a null gets, with all the time it would have without hedging. A hedge that is still out is cancelled first, unless its answer has already arrived, which the read then returns. So the same provider can be asked twice, and the time the hedge had already spent is lost.
+- Once the read has looked for a hedge, whether or not it found a provider, that first null is returned only if the extra attempt answers null too. If the attempt fails, times out, finds no provider or can't be made for lack of time or sends, the read ends in an error the client can retry, because looking may have cost the attempt the block.
+- If the hedge was refused for its rate, its provider rests and that extra attempt goes to another one. The read then ends in the same error even when the attempt answers null, because the resting provider might have had the block.
+
+**The cancelled attempt** counts as neither a failure nor a success for its provider. Its circuit, latency evidence and rate-limit state do not move, and its connection and capacity are released.
+
+**Known limits:**
+
+- Because a cancelled attempt is neutral, a hanging provider is not pushed down by the reads hedged away from it. While it hangs and stays first, each read waits `hedge_after_ms` and costs one extra request.
+- With hedging on, a read can fail when the first provider hangs, the extra request fails (it times out, finds the block missing or is rate limited), and the last provider looks ready but is broken, though a second try at the hedged one might have worked. The client gets an error, never an empty answer in its place.
+- Some reads that end in a null without hedging end in a retryable error with it: those that looked for a hedge, got a null from the first provider for a block another one is known to have, and got no answer from the extra attempt.
+- Lasso handles no other answer while it looks for a provider. If the first provider fails in that time, the next try starts up to about 25 ms late, and a read close to its deadline can end in an error it would have avoided.
+- If the circuit breaker's process is slow when a hedge asks to be admitted, the first provider's answer waits for it. The read can then be answered late or end in an error. The breaker is asked only when its circuit changes just after the provider was chosen.
+- A hedge that is rate limited rests its provider as any request would. The same read can then end in a retryable error where it would have ended in a null or found the block without hedging. A read that follows can fail when the first provider hangs and every other one is broken, though without hedging the rested provider might not have been asked until it could answer.
+- A read is not hedged over a WebSocket that is not yet connected. Lasso spends no more than about 25 ms opening a connection for a hedge, and after that sends it only over one that is already open. The first provider's answer is not handled during that time, so it can be returned up to about 25 ms late.
+- A read of `latest`, a log search or a block-receipts read is not hedged to a provider with no known head, nor a log search to one with no known span.
 
 ## Configuration Reference
 

@@ -26,6 +26,17 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
     def healthy?(_), do: true
     def capabilities(_), do: %{unary?: true, subscriptions?: false, methods: :all}
 
+    def request(%{unsent?: true} = raw, _request, _timeout) do
+      raw.on_request.()
+      :ok = AttemptProtocol.predispatch_failure(AttemptProtocol.context(), :connect_failure)
+
+      {:error,
+       Lasso.JSONRPC.Error.new(-32_000, "connection refused",
+         retriable?: true,
+         category: :network_error
+       ), 1}
+    end
+
     def request(raw, request, _timeout) do
       context = AttemptProtocol.context()
       :ok = AttemptProtocol.send_started(context)
@@ -619,6 +630,42 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
     assert dispatched(3) == [{"bad-a", :http}, {"bad-b", :http}, {"capable", :http}]
   end
 
+  # The read has 2 s, so a send that keeps time back for another route is cut at 1.2 s.
+  test "a slow send is not cut short for a deferred sibling whose circuit has opened" do
+    Lasso.Test.CircuitBreakerHelper.hold_open_cooldown()
+
+    {chain, snapshot, plan} =
+      fixture([
+        {"bad-a", true, [:http, :ws]},
+        {"bad-b", true, [:http]},
+        {"capable", true, [:http]}
+      ])
+
+    sibling = CircuitBreaker.owner({Catalog.lookup_instance_id("public", chain, "bad-a"), :ws})
+
+    # The sibling is deferred when bad-b is chosen, and its circuit opens before bad-b fails to
+    # connect. That costs no send, so the slow provider's is the read's second of three.
+    open = fn ->
+      CircuitBreaker.open(sibling)
+      assert CircuitBreaker.get_state(sibling).state == :open
+    end
+
+    script(chain, "bad-b", %{unsent?: true, on_request: open})
+    script(chain, "capable", %{on_request: fn -> Process.sleep(1_500) end})
+    params = ["0x0000000000000000000000000000000000000001", "0x1"]
+
+    {seed, _} =
+      find_order(snapshot, plan, params, :both, fn order ->
+        order == [{"bad-a", :http}, {"bad-a", :ws}, {"bad-b", :http}, {"capable", :http}]
+      end)
+
+    :rand.seed(:exsss, {seed, seed + 1, seed + 2})
+    assert {:ok, _, ctx} = execute(chain, params, :both)
+    assert CircuitBreaker.get_state(sibling).state == :open
+    assert ctx.request.budget.dispatch_count == 2
+    assert dispatched(2) == [{"bad-a", :http}, {"capable", :http}]
+  end
+
   test "explicit recovered-head preference preserves observed transport and remaining order" do
     {chain, snapshot, plan} = fixture([{"bad-a", true, [:http, :ws]}, {"capable", true, [:http]}])
     ahead = Catalog.lookup_instance_id("public", chain, "bad-a")
@@ -678,6 +725,13 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
     assert {:ok, %{provider_id: "bad-a", transport: :http}, cursor} = CandidateCursor.next(cursor)
     assert {:ok, %{provider_id: "bad-a", transport: :ws}, cursor} = CandidateCursor.next(cursor)
     assert {:ok, %{provider_id: "capable"}, _} = CandidateCursor.next(cursor)
+  end
+
+  defp script(chain, provider, behaviour) do
+    key = {"public", chain, provider, :http}
+    [{^key, channel}] = :ets.lookup(:transport_channel_cache, key)
+    raw = Map.merge(channel.raw_channel, behaviour)
+    :ets.insert(:transport_channel_cache, {key, %{channel | raw_channel: raw}})
   end
 
   defp dispatched(count) do

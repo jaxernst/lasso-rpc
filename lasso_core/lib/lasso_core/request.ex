@@ -24,7 +24,7 @@ defmodule LassoCore.Request do
   @type attempt :: %{
           optional(:exhaustion_category) => atom(),
           channel: route_identity(),
-          outcome: :success | :error,
+          outcome: :success | :error | :cancelled,
           category: atom() | nil,
           code: integer() | nil
         }
