@@ -283,11 +283,11 @@ defmodule Lasso.ReadStepBackTest do
     step_two_back(ctx)
     script(3, "eth_getBalance", [{:after, 1_500, {:answer, "0x30"}}], {:status, 503, [], "{}"})
     assert %{"result" => "0x30"} = read()
-    assert asked() == [0, 0, 1]
+    assert asked() == [2, 4, 3]
 
     script(1, "eth_getBalance", [], {:after, 1_500, {:answer, "0x20"}})
     assert %{"result" => "0x20"} = read()
-    assert asked() == [1, 0, 1]
+    assert asked() == [3, 4, 4]
   end
 
   test "when every route has stepped back, the first still leaves time for the next", ctx do
@@ -296,7 +296,7 @@ defmodule Lasso.ReadStepBackTest do
     script(2, "eth_getBalance", [], {:answer, "0x20"})
 
     assert %{"result" => "0x20"} = read()
-    assert asked() == [1, 1, 0]
+    assert asked() == [3, 5, 2]
   end
 
   for {what, method, declared} <- [
@@ -313,7 +313,7 @@ defmodule Lasso.ReadStepBackTest do
       script(2, method, [], {:answer, []})
 
       assert %{"result" => []} = read(method)
-      assert asked(method) == [1, 1, 0]
+      assert asked(method) == [3, 5, 2]
     end
   end
 
@@ -325,11 +325,11 @@ defmodule Lasso.ReadStepBackTest do
     Process.sleep(max(began + 10_200 - System.monotonic_time(:millisecond), 0))
 
     assert %{"result" => "0x20"} = read()
-    assert asked() == [1, 1, 0]
+    assert asked() == [3, 5, 2]
 
     # The first route hung again, so it now follows the second, which answered.
     assert %{"result" => "0x20"} = read()
-    assert asked() == [0, 1, 0]
+    assert asked() == [3, 6, 2]
   end
 
   test "a read that began within the ten seconds leaves the next try to a later read", ctx do
@@ -344,15 +344,16 @@ defmodule Lasso.ReadStepBackTest do
     script(2, "eth_getBalance", [{:after, 1_000, {:status, 503, [], "{}"}}], {:answer, "0x10"})
     Process.sleep(9_500)
     assert %{"result" => "0x10"} = read()
-    assert asked() == [0, 1, 1]
+    assert asked() == [2, 3, 1]
 
     assert %{"result" => "0x10"} = read()
-    assert [1, _, _] = asked()
+    assert [3, _, _] = asked()
   end
 
   test "known limit: when a provider hangs on HTTP and WebSocket, no other is asked and neither steps back",
        ctx do
-    publish(ctx, [%{"eth_getBalance" => @hang}, %{"eth_getBalance" => @answer}])
+    hang = {:respond, &hang_on_both/2}
+    publish(ctx, [%{"eth_getBalance" => {[], hang}}, %{"eth_getBalance" => @answer}])
     connect(ctx)
 
     for _ <- 1..3, do: assert(%{"error" => _} = read())
@@ -492,6 +493,10 @@ defmodule Lasso.ReadStepBackTest do
 
   defp hang_on_http(_request, :http), do: {:hold, :hang}
   defp hang_on_http(_request, :ws), do: {:answer, "0x10"}
+
+  # A held WebSocket request would block the connection, and the fake would miss the next ones.
+  defp hang_on_both(_request, :http), do: {:hold, :hang}
+  defp hang_on_both(_request, :ws), do: :unanswered
 
   defp read(
          method \\ "eth_getBalance",
