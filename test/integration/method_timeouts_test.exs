@@ -123,21 +123,35 @@ defmodule Lasso.MethodTimeoutsTest do
     handler = {__MODULE__, chain}
 
     :ok =
-      :telemetry.attach(
+      :telemetry.attach_many(
         handler,
-        [:lasso, :block_sync, :poll, :completed],
-        fn _event, _measurements, meta, _config ->
-          if meta.chain_id == chain, do: send(test_pid, {:polled, meta.outcome, meta[:height]})
+        [[:lasso, :block_sync, :poll, :completed], [:lasso, :rpc, :request, :terminal]],
+        fn
+          [_, _, :poll, _], _measurements, %{chain_id: ^chain} = meta, _config ->
+            send(test_pid, {:polled, meta.outcome, meta[:height]})
+
+          [_, _, :request, _], _measurements, %{chain_id: ^chain} = meta, _config ->
+            send(test_pid, {:ended, meta.request_origin, meta.method, meta.dispatch_count})
+
+          _event, _measurements, _meta, _config ->
+            :ok
         end,
         nil
       )
 
     on_exit(fn -> :telemetry.detach(handler) end)
 
-    put_chain(chain, %{"*" => 100}, %{monitoring: %{http_heads_interval_ms: 1_000}})
-    add_upstream(chain, "slow-head", 1, 0, 400)
+    timeouts = %{"*" => 100, "eth_getBalance" => 10_000}
+    put_chain(chain, timeouts, %{monitoring: %{http_heads_interval_ms: 1_000}})
+    slow = add_upstream(chain, "slow-head", 1, 0, 400)
+    expected = "0x" <> Base.encode16(slow, case: :lower)
+
+    # The first request in a VM can spend 100 ms loading code before it is sent.
+    assert %{"result" => ^expected} = rpc(chain, "eth_getBalance", [@address, "0x1"])
 
     assert %{"error" => %{"code" => -32_007}} = rpc(chain, "eth_blockNumber", [])
+    # Polls end as `:system` requests.
+    assert_receive {:ended, :client, "eth_blockNumber", 1}, 5_000
     assert_receive {:polled, :success, 0x100}, 5_000
   end
 
