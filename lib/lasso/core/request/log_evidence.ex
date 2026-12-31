@@ -42,6 +42,7 @@ defmodule Lasso.RPC.LogEvidence do
 
   require Logger
 
+  alias Lasso.BlockSync.HeldHeaders
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Transport.LogBlocks
   alias Lasso.Providers.Catalog
@@ -852,9 +853,8 @@ defmodule Lasso.RPC.LogEvidence do
   # A block the node already holds under the verified header's hash needs no receipts read; it
   # stays credited to the route that named the hash. A header is kept only when nothing is cached
   # under its hash, so repeated reads of one block neither rewrite nor recount it.
-  defp read_done(fetch, :header, {:ok, json}) do
-    with {:verified, header} <- LogProof.verify_header(json),
-         true <- LogEvidence.names?(fetch.selector, header) do
+  defp read_done(fetch, :header, {:ok, header}) do
+    if LogEvidence.names?(fetch.selector, header) do
       fetch = %{fetch | header: header}
 
       case Cache.get(fetch.chain_id, header.hash) do
@@ -872,8 +872,7 @@ defmodule Lasso.RPC.LogEvidence do
           end
       end
     else
-      false -> {:done, fetch, {:unverified, :evidence_mismatch}}
-      {:unverified, reason} -> {:done, fetch, {:unverified, reason}}
+      {:done, fetch, {:unverified, :evidence_mismatch}}
     end
   end
 
@@ -987,14 +986,30 @@ defmodule Lasso.RPC.LogEvidence do
     )
   end
 
-  # Each spawned read ends in its own `exit/1`, which hands the result to its monitor.
-  defp hashed_read(route, chain_id, kind, selector, timeout_ms) do
+  # Each spawned read ends in its own `exit/1`, which hands the result to its monitor. A header the
+  # route's upstream sent over `newHeads` is taken in place of a read, unless it sent several at
+  # that height.
+  defp hashed_read(route, chain_id, :header, {:number, number} = selector, timeout_ms) do
+    case for(h <- HeldHeaders.at(chain_id, number), h.instance_id == route.instance_id, do: h) do
+      [header] -> {:ok, header}
+      _none_or_several -> upstream_read(route, chain_id, :header, selector, timeout_ms)
+    end
+  end
+
+  defp hashed_read(route, chain_id, kind, selector, timeout_ms),
+    do: upstream_read(route, chain_id, kind, selector, timeout_ms)
+
+  defp upstream_read(route, chain_id, kind, selector, timeout_ms) do
     {result, response} = read(route, chain_id, kind, selector, timeout_ms)
     if response, do: Success.release_capacity(response, :log_evidence)
 
-    with {:ok, receipts} when kind == :receipts <- result,
-         {:unverified, reason} <- LogProof.read_receipts(receipts),
-         do: {:error, reason}
+    with {:ok, json} <- result do
+      case if(kind == :header, do: LogProof.verify_header(json), else: LogProof.read_receipts(json)) do
+        {:verified, header} -> {:ok, header}
+        {:unverified, reason} -> {:error, reason}
+        {:ok, _proof} = read -> read
+      end
+    end
   end
 
   defp heap(:receipts), do: [min_heap_size: @receipts_heap_words]
@@ -1363,8 +1378,7 @@ defmodule Lasso.RPC.LogEvidence do
 
   # The hash of the verified header a read returned for the block `selector` names, or `nil`.
   defp read_hash(read, selector) do
-    with {:ok, json} <- read,
-         {:verified, header} <- LogProof.verify_header(json),
+    with {:ok, header} <- read,
          true <- LogEvidence.names?(selector, header) do
       header.hash
     else
