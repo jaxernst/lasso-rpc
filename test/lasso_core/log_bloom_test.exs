@@ -42,6 +42,17 @@ defmodule LassoCore.LogBloomTest do
     end
   end
 
+  test "an address with any one of its three bits unset was not logged" do
+    <<bits::2048>> = bloom([@a])
+    set = for bit <- 0..2047, (bits >>> bit &&& 1) == 1, do: bit
+    assert length(set) == 3
+
+    for bit <- set do
+      missing_one = <<bxor(bits, 1 <<< bit)::2048>>
+      assert LogBloom.match(compile(%{"address" => @a}), missing_one) == :no
+    end
+  end
+
   test "a full bloom rules nothing out" do
     full = :binary.copy(<<0xFF>>, 256)
     assert LogBloom.match(compile(%{"address" => @a2}), full) == :maybe

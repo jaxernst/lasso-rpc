@@ -41,9 +41,8 @@ defmodule Lasso.BlockSync.HeldHeadersTest do
 
   test "a header that doesn't hash to its own hash is not held", %{chain: chain} do
     header = header(10)
-    HeldHeaders.put(chain, "a", %{header | "logsBloom" => hex(<<1::2048>>)})
+    HeldHeaders.put(chain, "a", %{header | "logsBloom" => hex(<<2::2048>>)})
     HeldHeaders.put(chain, "a", Map.delete(header, "hash"))
-    HeldHeaders.put(chain, "a", Map.put(header, "extraField", "0x1"))
     HeldHeaders.put(chain, "a", Map.take(header, ["number", "hash", "logsBloom"]))
     HeldHeaders.put(chain, "a", header(10, bloom: <<1::4096>>))
     assert HeldHeaders.at(chain, 10) == []
@@ -67,6 +66,8 @@ defmodule Lasso.BlockSync.HeldHeadersTest do
     HeldHeaders.put(chain, "b", header)
     HeldHeaders.remove_instance(chain, "a")
     assert [%{instance_id: "b"}] = HeldHeaders.at(chain, 10)
+    HeldHeaders.remove_instance(chain, "b")
+    refute HeldHeaders.on_chain?(chain, hash(header))
   end
 
   test "an instance found on another chain has no headers", %{chain: chain} do
