@@ -11,7 +11,8 @@ defmodule Lasso.Harness.UpstreamIdleConnectionTest do
   @moduletag :harness
   @moduletag timeout: 60_000
 
-  @keep_alive_ms 3_000
+  # Just past Lasso's 2 s idle limit, so a limit of 3 s fails the test.
+  @keep_alive_ms 2_200
   @address "0x" <> String.duplicate("11", 20)
 
   setup do
@@ -31,7 +32,7 @@ defmodule Lasso.Harness.UpstreamIdleConnectionTest do
 
   test "a read after the upstream's keep-alive goes out on a new connection", c do
     first = read!(c.tenant, 1)
-    Process.sleep(@keep_alive_ms + 500)
+    Process.sleep(@keep_alive_ms + 200)
 
     assert read!(c.tenant, 2) != first
     refute_received {:request_on_expired_connection, _connection}
