@@ -200,6 +200,13 @@ if port = System.get_env("PORT") do
   config :lasso, LassoWeb.Endpoint, http: [port: String.to_integer(port)]
 end
 
+# Gzip HTTP answers for clients that ask with Accept-Encoding
+case System.get_env("LASSO_HTTP_COMPRESSION", "false") do
+  value when value in ["true", "1"] -> config :lasso, LassoWeb.Endpoint, http: [compress: true]
+  value when value in ["false", "0"] -> :ok
+  _ -> raise "LASSO_HTTP_COMPRESSION must be true, false, 1, or 0"
+end
+
 # Node identity label
 # Unique identifier for this node instance, used for state partitioning (circuit breakers,
 # metrics) via {provider_id, node_id} keys. Each node in a cluster MUST have a distinct value.

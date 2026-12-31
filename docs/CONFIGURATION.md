@@ -646,6 +646,7 @@ Set in `config/runtime.exs` or via environment variables. Application configurat
 | `PORT` | HTTP port | `4000` |
 | `SECRET_KEY_BASE` | Phoenix secret key, required in production when Erlang distribution is on | Generated per boot without distribution |
 | `LASSO_OTEL_ENABLED` | Enable optional tracing (`true`, `false`, `1`, or `0`); invalid values fail startup. See [Tracing](TRACING.md). | `false` |
+| `LASSO_HTTP_COMPRESSION` | Gzip HTTP answers for clients that ask (`true`, `false`, `1`, or `0`); invalid values fail startup. See [Compressed answers](#compressed-answers) | `false` |
 | `LASSO_HTTP_RESPONSE_HEAP_TUNING_ENABLED` | Use a larger short-lived heap while validating completed HTTP upstream responses; useful for CPU-bound, high-concurrency deployments | `false` |
 | `LASSO_HTTP_POOL_SIZE` | Maximum HTTP/1 connections per upstream host and pool | `256` |
 | `LASSO_HTTP_POOL_COUNT` | Independent Finch pools per upstream host | `1` |
@@ -656,6 +657,17 @@ Set in `config/runtime.exs` or via environment variables. Application configurat
 | `LASSO_UPSTREAM_RESPONSE_BYTE_LIMIT` | Maximum upstream HTTP response size, in bytes | `16777216` (16 MiB) |
 
 Upstream HTTP responses are streamed under these limits. The byte budget initially charges twice the received body size to cover a conservative in-memory copy during validation and delivery. Retained JSON-RPC errors also reserve decoded heap and restored response bytes until serialization or discard; a small wire response can therefore exhaust retention capacity if its decoded representation is large. An oversized or compressed response is rejected locally; it does not penalize upstream reliability. The origin limit must be divisible by the shard count, no greater than the node limit or Finch pool capacity. The aggregate byte budget must cover twice the maximum response size. Invalid combinations fail application startup.
+
+### Compressed answers
+
+`LASSO_HTTP_COMPRESSION=true` gzips an HTTP answer over 300 bytes when the client
+sends `Accept-Encoding: gzip`, as browsers and many HTTP libraries do by themselves.
+Large answers such as logs use less bandwidth, at the cost of CPU on the node.
+
+- It covers every HTTP path, single and batch requests alike. Every HTTP answer then
+  carries `vary: accept-encoding`.
+- WebSocket frames and requests to providers are unchanged.
+- If a proxy in front of Lasso already compresses answers, leave this off.
 
 ### Circuit Breaker Defaults
 
