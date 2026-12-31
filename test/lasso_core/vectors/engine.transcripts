@@ -506,6 +506,14 @@
    {<<"eth_getLogs">>,client,false,{some,100},
     {some,{{head,[{observation,{a,http},true,{some,100}}],2},{b,http}}}}}},
    [{finish,#{v => 1, ending => winner, reply => {attempt,2}, sends => 2}}]}]}.
+{recovery_alternate_rejected_by_its_evidence_serves_empty_logs, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 100000,
+ [{0,{start,#{},[],#{}},[{dispatch,1,primary,next,request,100000}]},
+  {1000,{result,1,{missing_block,a,{success,empty_array},
+   {<<"eth_getLogs">>,client,false,{some,100},
+    {some,{{head,[{observation,{a,http},true,{some,90}},{observation,{b,http},true,{some,100}}],2},{a,http}}}}}},
+   [{dispatch,2,retry,{next,{recover,[{b,http}]}},request,75000}]},
+  {2000,{result,2,cancelled},
+   [{finish,#{v => 1, ending => winner, reply => {attempt,1}, sends => 2}}]}]}.
 {recovery_released_alternate_returns_its_send, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 100000,
  [{0,{start,#{},[],#{}},[{dispatch,1,primary,next,request,100000}]},
   {1000,{result,1,{missing_block,a,{success,null},

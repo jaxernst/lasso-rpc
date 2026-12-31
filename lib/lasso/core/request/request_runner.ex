@@ -684,7 +684,7 @@ defmodule Lasso.RPC.RequestRunner do
         case verify_logs(state, report) do
           {:contradicted, reason, state} -> contradicted(state, id, observed, reason)
           {:gap, state} -> contradicted(hold(state, id), id, observed, :missing)
-          {:unproven, state} -> unproven(state, id, route, observed)
+          {:unproven, state} -> unproven(state, id, observed)
           {state, report} -> accepted(state, id, route, observed, report)
         end
 
@@ -884,14 +884,14 @@ defmodule Lasso.RPC.RequestRunner do
     %{state | held_logs: held}
   end
 
-  # The alternate is released and the engine restores the held original, as for a null one.
-  defp unproven(state, id, route, observed) do
+  # The evidence rejected the alternate, so it is released and says nothing about the original.
+  defp unproven(state, id, observed) do
     state = record(state, observed, %{outcome: :success, category: nil, code: nil})
     state = %{state | attempts: Map.put(state.attempts, id, state.walk.attempt)}
     walk = Shell.effect({:release_answer, :qualified, :log_recovery_unproven}, state.walk)
     walk = Shell.effect(:note_alternate_latency, walk)
     state = recovered(%{state | walk: walk}, :alternate_unproven)
-    step(state, {:result, id, {:missing_block, route, {:success, :null}, :none}})
+    step(state, {:result, id, :cancelled})
   end
 
   # A contradicted answer is released and retried like a typed head-policy rejection, so it keeps

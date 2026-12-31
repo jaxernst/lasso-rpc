@@ -18,6 +18,7 @@ defmodule Lasso.Harness.HedgedReadTest do
   # A log search is hedged only to a provider with a known span.
   @wide %{"limits" => %{"logs_span" => 20_000}}
   @attempt [:lasso, :rpc, :attempt, :terminal]
+  @log_block Path.expand("../../test/lasso_core/log_proof/arbitrum_535543687.json.gz", __DIR__)
   @hash "0x" <> String.duplicate("ab", 32)
   @entry %{
     "address" => "0x" <> String.duplicate("11", 20),
@@ -669,6 +670,89 @@ defmodule Lasso.Harness.HedgedReadTest do
       end
     end
 
+    # The first's empty list waits until 1.1 s for the block's receipts, then goes to recovery. The
+    # receipts are in by 1.4 s and show that the second's rows, at 2.3 s, are altered.
+    test "rows the receipts reject confirm no empty list after looking for a hedge" do
+      %{"header" => header, "receipts" => receipts, "logs" => logs} =
+        @log_block |> File.read!() |> :zlib.gunzip() |> Jason.decode!()
+
+      "0x" <> digits = height = header["number"]
+      address = hd(logs)["address"]
+      rows = Enum.filter(logs, &(&1["address"] == address))
+      altered = List.update_at(rows, -1, &%{&1 | "data" => "0x" <> String.duplicate("ff", 32)})
+      heights = [nil, {String.to_integer(digits, 16) + 1, %{"hedge" => false}}]
+
+      run = fn world ->
+        [first, second] = world.fleets
+        behave(world, first, "eth_getLogs", {:slow, 600, {:answer, []}})
+        behave(world, second, "eth_getLogs", {:slow, 1_200, {:answer, altered}})
+        behave(world, second, "eth_getBlockByNumber", {:slow, 1_400, {:answer, header}})
+        behave(world, second, "eth_getBlockReceipts", {:answer, receipts})
+        decisions = Settle.listen([:lasso, :rpc, :null_recovery, :decision])
+        filter = %{"fromBlock" => height, "toBlock" => height, "address" => address}
+        read = read(world, {"eth_getLogs", [filter]})
+        Settle.event(decisions, &(&1.result == :alternate_unproven))
+        read
+      end
+
+      today = heads(heights, nil, %{"verify_logs" => "full"}, run)
+      hedged = heads(heights, 300, %{"verify_logs" => "full"}, run)
+      assert {today.reply, today.calls} == {{:ok, []}, [1, 1]}
+      assert retryable?(hedged.reply), inspect(hedged)
+      assert hedged.calls == [1, 1]
+    end
+
+    test "a client that leaves during the recovery frees the null and the recovery once each" do
+      for after_ms <- [nil, 300] do
+        heads([nil, {10_001, %{"hedge" => false}}], after_ms, fn world ->
+          [first, second] = world.fleets
+          behave(world, first, "eth_getBlockByNumber", @late_null)
+          behave(world, second, "eth_getBlockByNumber", :hang)
+          releases = Settle.listen([:lasso, :upstream_admission, :released])
+          client = client(world, {"eth_getBlockByNumber", ["0x2710", false]})
+
+          Settle.await("the recovery is out", fn ->
+            case asked(second, "eth_getBlockByNumber") do
+              1 -> {:ok, :out}
+              other -> other
+            end
+          end)
+
+          Rpc.close!(client)
+          assert_released_once(releases, world, %{first => :held, second => :sent})
+        end)
+      end
+    end
+
+    # The read is held from its first null until its client is gone, so it finds that out as it
+    # sends the recovery.
+    test "a client gone before the recovery is sent frees the null once and asks nobody else" do
+      test = self()
+
+      on_missing_block(:missing, fn ->
+        send(test, :null)
+
+        receive do
+          {:DOWN, _monitor, :process, _client, _reason} -> :ok
+        after
+          5_000 -> :ok
+        end
+      end)
+
+      for after_ms <- [nil, 300] do
+        heads([nil, {10_001, %{"hedge" => false}}], after_ms, fn world ->
+          [first, second] = world.fleets
+          behave(world, first, "eth_getBlockByNumber", @late_null)
+          releases = Settle.listen([:lasso, :upstream_admission, :released])
+          client = client(world, {"eth_getBlockByNumber", ["0x2710", false]})
+          assert_receive :null, 5_000
+          Rpc.close!(client)
+          assert_released_once(releases, world, %{first => :held})
+          assert asked(second, "eth_getBlockByNumber") == 0
+        end)
+      end
+    end
+
     test "a null is recovered from a third provider after the hedge was refused" do
       block = fresh("eth_getBlockByNumber", "0x2710")
 
@@ -1049,15 +1133,47 @@ defmodule Lasso.Harness.HedgedReadTest do
   defp asked(fleet, method),
     do: fleet |> Fleet.drain() |> Enum.count(&(&1.request["method"] == method))
 
+  # A client on a socket of its own, with one read out. `Rpc.close!/1` makes it leave.
+  defp client(world, {method, params}) do
+    wire =
+      world.tenant.rpc_url
+      |> String.replace("http://", "ws://")
+      |> String.replace("/rpc/", "/ws/rpc/")
+      |> Rpc.wire!()
+
+    Rpc.send!(wire, method, params)
+    wire
+  end
+
+  # Each provider's one answer held for the client, or request sent, gives its capacity back once.
+  defp assert_released_once(releases, world, expected) do
+    expected = Map.new(expected, fn {fleet, use} -> {instance(world, fleet), use} end)
+    ours? = &(&1.tracked_attempt? and is_map_key(expected, &1.upstream_instance_id))
+
+    released =
+      Map.new(expected, fn _ ->
+        assert {_, %{count: 1}, released} = Settle.event(releases, ours?)
+        if released.retained?, do: assert(released.reason in [:caller_abandoned, :owner_down])
+        {released.upstream_instance_id, if(released.retained?, do: :held, else: :sent)}
+      end)
+
+    assert released == expected
+    ref = releases.id
+
+    refute_receive {:surface, ^ref, _, _, %{tracked_attempt?: true, upstream_instance_id: id}}
+                   when is_map_key(expected, id),
+                   100
+  end
+
   # Each provider reports its height before the read; `nil` never reports one. A height may come
-  # with more of its provider's fields.
-  defp heads(heights, after_ms \\ 300, fun) do
+  # with more of its provider's fields. `settings` adds to the chain's own.
+  defp heads(heights, after_ms \\ 300, settings \\ %{}, fun) do
     {heights, fields} =
       Enum.unzip(for entry <- heights, do: if(is_tuple(entry), do: entry, else: {entry, %{}}))
 
     opts = [
       after: after_ms,
-      chain: @latest,
+      chain: Map.merge(@latest, settings),
       providers:
         for {height, fields} <- Enum.zip(heights, fields) do
           Map.merge(%{"background_observations" => height != nil}, Map.merge(@wide, fields))

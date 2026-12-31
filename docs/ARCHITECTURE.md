@@ -542,7 +542,8 @@ abort.
   Once the timer has made the request look for a hedge, a recovery that gives no answer, or is
   declined for lack of sends or time, ends in `:upstream_attempts_exhausted` and the null is
   released. A recovery that is null too confirms the null, unless the hedge was rate limited, before
-  the null or as it was recalled.
+  the null or as it was recalled. Logs that their block's receipts reject confirm nothing, so the
+  runner reports that recovery as `:cancelled`.
 - `{:timer, at_us}` asks for a `:timeout` at that time. The Engine emits it only for a request
   that may hedge, and only when 100 ms would be left after it: 25 ms for the runner to find a
   provider, the 50 ms a missing-block recovery needs to be sent, and 25 ms for a late timer or a
