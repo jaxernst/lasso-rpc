@@ -59,13 +59,6 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     defp logs_for({:by_address, logs}, [filter]), do: Map.fetch!(logs, filter["address"])
     defp logs_for({:by_block, logs}, [filter]), do: Map.fetch!(logs, filter["fromBlock"])
-
-    # A lie in one of every `n` answers, the first of them after `n - 1` right ones.
-    defp logs_for({:one_in, served, n, lie, logs}, _params) do
-      :counters.add(served, 1, 1)
-      if rem(:counters.get(served, 1), n) == 0, do: lie, else: logs
-    end
-
     defp logs_for(logs, _params), do: logs
 
     defp evidence(conn, request, {:slow, ms, block}, part) do
@@ -1137,7 +1130,9 @@ defmodule Lasso.Integration.LogEvidenceTest do
         assert response["error"]["message"] == "Upstream logs contradict block evidence"
       end
 
-      assert_verdict({:contradicted, :missing}, :independent)
+      # The fork's receipts prove it, so the basis is that of whoever holds the fork.
+      basis = if unquote(alternative?), do: :same_source, else: :independent
+      assert_verdict({:contradicted, :missing}, basis)
     end
   end
 
@@ -3536,10 +3531,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
     end
 
     for {reply, reason} <- [omitted: :missing, altered: :altered, extra: :extra] do
-      test "an answer proven wrong (#{reason}) is served, logged, and defers its provider",
+      test "an answer proven wrong (#{reason}) is served and logged, and changes no route",
            %{chain: chain} do
-        reload(chain, %{verify_logs_defer_s: 60})
-
         add_upstreams(chain, [
           {"a", bad(unquote(reply)), block()},
           {"b", expected(), block()}
@@ -3557,39 +3550,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
         assert line =~ "evidence=independent blocks=#{block()["header"]["hash"]}"
         refute line =~ String.trim_leading(@wanted, "0x")
 
-        assert served_by(chain) == "b"
-      end
-    end
-
-    test "a proof changes no route unless verify_logs_defer_s is set", %{chain: chain} do
-      add_upstreams(chain, [{"a", bad(:omitted), block()}, {"b", expected(), block()}])
-      assert served_by(chain) == "a"
-      assert_verdict({:contradicted, :missing}, :independent)
-      await_no_check()
-      assert served_by(chain) == "a"
-    end
-
-    test "a deferral ends after verify_logs_defer_s and covers only logs", %{chain: chain} do
-      reload(chain, %{verify_logs_defer_s: 2})
-      add_upstreams(chain, [{"a", bad(:omitted), block()}, {"b", expected(), block()}])
-      assert served_by(chain) == "a"
-      assert_verdict({:contradicted, :missing}, :independent)
-      await_no_check()
-      assert served_by(chain) == "b"
-      assert served_by(chain, "eth_gasPrice", []) == "a"
-      Process.sleep(2_100)
-      assert served_by(chain) == "a"
-    end
-
-    test "a deferred provider still answers when it is the only one", %{chain: chain} do
-      reload(chain, %{verify_logs_defer_s: 60})
-      no_logs = %{capabilities: %{unsupported_methods: ["eth_getLogs"]}}
-      add_upstreams(chain, [{"a", bad(:omitted), block()}, {"b", [], block(), no_logs}])
-
-      for _request <- 1..2 do
         assert served_by(chain) == "a"
-        assert_verdict({:contradicted, :missing}, :independent)
-        await_no_check()
       end
     end
 
@@ -3608,9 +3569,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
           {"evidence that errors", quote(do: bad(:omitted)), :error, :error, :evidence_error},
           {"null evidence", quote(do: bad(:omitted)), :null, :null, :evidence_unavailable}
         ] do
-      test "#{label} is no proof: no log line and no deferral", %{chain: chain} do
-        reload(chain, %{verify_logs_defer_s: 60})
-
+      test "#{label} is no proof: no log line", %{chain: chain} do
         add_upstreams(chain, [
           {"a", unquote(logs), unquote(own)},
           {"b", expected(), unquote(evidence)}
@@ -3625,7 +3584,6 @@ defmodule Lasso.Integration.LogEvidenceTest do
           end)
 
         assert proof_lines(log) == []
-        assert served_by(chain) == "a"
       end
     end
 
@@ -3657,27 +3615,97 @@ defmodule Lasso.Integration.LogEvidenceTest do
       await_no_check()
     end
 
-    test "an answer past the bytes a node keeps is served and dropped", %{chain: chain} do
+    test "a check that is killed gives its place back", %{chain: chain} do
       gate = :counters.new(1, [])
-      logs = {:raw, String.duplicate(" ", 6 * 1_024 * 1_024) <> Jason.encode!(expected())}
-      add_upstreams(chain, [{"a", logs, block()}, {"b", [], {:gated, gate, block()}}])
+      add_upstreams(chain, [{"a", expected(), block()}, {"b", [], {:gated, gate, block()}}])
 
-      for _request <- 1..3,
-          do: assert(get_logs(chain, %{"address" => @wanted})["result"] == expected())
-
-      assert_receive {:dropped, :bytes}
-      refute_received {:dropped, _}
+      for _request <- 1..8, do: assert(served_by(chain) == "a")
+      checks = Task.Supervisor.children(Lasso.LogCheckSupervisor)
+      assert length(checks) == 8
+      Enum.each(checks, &Process.exit(&1, :kill))
+      await_no_check()
 
       :counters.add(gate, 1, 1)
-      for _check <- 1..2, do: assert_verdict(:matched, :independent)
+      assert served_by(chain) == "a"
+      assert_verdict(:matched, :independent)
+      refute_received {:dropped, _}
       await_no_check()
     end
 
-    test "a pinned request reads evidence only from its own provider", %{chain: chain} do
-      add_upstreams(chain, [{"a", expected(), block()}, {"b", expected(), block()}])
-      get_logs(chain, %{"address" => @wanted}, "/rpc/provider/a/#{chain}")
-      assert_verdict({:unverified, :own_evidence}, :same_source)
-      refute Enum.any?(calls(), fn {{name, _method}, _count} -> name == "b" end)
+    test "an answer in a reply over 2 MB is served and dropped", %{chain: chain} do
+      logs = {:raw, String.duplicate(" ", 2 * 1_024 * 1_024) <> Jason.encode!(expected())}
+      add_upstreams(chain, [{"a", logs, block()}, {"b", [], block()}])
+
+      assert get_logs(chain, %{"address" => @wanted})["result"] == expected()
+      assert_receive {:dropped, :bytes}
+      assert calls() == %{{"a", "eth_getLogs"} => 1}
+      refute_received {:verdict, _, _}
+    end
+
+    test "a pinned request is marked and not checked", %{chain: chain} do
+      add_upstreams(chain, [{"a", bad(:altered), block()}, {"b", expected(), block()}])
+      path = "/rpc/provider/a/#{chain}?include_meta=body"
+      response = get_logs(chain, %{"address" => @wanted}, path)
+
+      assert response["result"] == bad(:altered)
+      assert response["lasso_meta"]["log_check"]["verify_logs"] == "after"
+      assert calls() == %{{"a", "eth_getLogs"} => 1}
+      refute_received {:verdict, _, _}
+    end
+
+    # The answer names a block its own provider holds and the other source does not. That block's
+    # receipts prove it wrong, so the log names it, not the other source's block.
+    test "a proof names the block and the source that prove it", %{chain: chain} do
+      own = moved(block())
+      altered = named(bad(:altered), own["header"]["hash"])
+      add_upstreams(chain, [{"a", altered, own}, {"b", expected(), block()}])
+
+      log =
+        capture_log(fn ->
+          assert served_by(chain) == "a"
+          assert_verdict({:contradicted, :altered}, :same_source)
+          await_no_check()
+        end)
+
+      assert [line] = proof_lines(log)
+      assert line =~ "evidence=same_source blocks=#{own["header"]["hash"]}"
+      refute line =~ block()["header"]["hash"]
+    end
+
+    test "a proof in a range names only the block it is wrong about", %{chain: chain} do
+      [first, second] = pair()
+      [log | logs] = second["logs"]
+      altered = first["logs"] ++ [Map.put(log, "data", "0x" <> String.duplicate("ff", 32)) | logs]
+      evidence = {:blocks, pair_blocks()}
+      add_upstreams(chain, [{"a", altered, evidence}, {"b", [], evidence}], pair_head())
+
+      log =
+        capture_log(fn ->
+          assert get_logs(chain, pair_filter(), nil, false)["result"] == altered
+          assert_verdict({:contradicted, :altered}, :independent)
+          await_no_check()
+        end)
+
+      assert [line] = proof_lines(log)
+      assert line =~ second["header"]["hash"]
+      refute line =~ first["header"]["hash"]
+    end
+
+    # `a` is behind the block, so its empty answer is held while `b` is asked, and served once `b`
+    # fails.
+    test "an answer restored after a failed recovery is marked and checked", %{chain: chain} do
+      behind = %{head: number() - 1}
+      upstreams = [{"a", [], block(), behind}, {"b", :server_error, block()}]
+      add_upstreams(chain, upstreams, number())
+      await_head(chain, number())
+
+      response = get_logs(chain, %{"address" => @absent}, meta_path(chain))
+      assert response["result"] == []
+      assert response["lasso_meta"]["selected_provider"]["id"] == "a"
+      assert response["lasso_meta"]["log_check"]["verify_logs"] == "after"
+      assert_receive {:verdict, _, %{verdict: :matched, provider_id: "a", level: "after"}}, 2_000
+      assert %{{"a", "eth_getLogs"} => 1, {"b", "eth_getLogs"} => 1} = calls()
+      await_no_check()
     end
 
     test "the operator's stop leaves the answer as at off", %{chain: chain} do
@@ -3701,16 +3729,15 @@ defmodule Lasso.Integration.LogEvidenceTest do
   defp proof_lines(log),
     do: log |> String.split("\n") |> Enum.filter(&(&1 =~ "contradicts its block's receipts"))
 
-  defp served_by(chain, method \\ "eth_getLogs", params \\ nil) do
-    number = block()["header"]["number"]
-    params = params || [%{"address" => @wanted, "fromBlock" => number, "toBlock" => number}]
-    post(chain, method, params, meta_path(chain))["lasso_meta"]["selected_provider"]["id"]
+  defp served_by(chain) do
+    response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
+    response["lasso_meta"]["selected_provider"]["id"]
   end
 
-  # A check behind an answer gives its room back when it ends, after its verdict.
+  # A check behind an answer gives its place back when it ends, after its verdict.
   defp await_no_check(attempts \\ 100) do
-    case :ets.lookup(:lasso_log_evidence, :checks_after) do
-      running when running in [[], [{:checks_after, 0, 0}]] ->
+    case Task.Supervisor.children(Lasso.LogCheckSupervisor) do
+      [] ->
         :ok
 
       _running when attempts > 0 ->
@@ -4381,7 +4408,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     do: Enum.map(entries, &Map.put(&1, "transactionHash", "0x" <> String.duplicate("ab", 32)))
 
   defp add_upstreams(chain, upstreams, head \\ nil, profile \\ "public") do
-    head = hex(head || number() + 0x100)
+    head = head || number() + 0x100
 
     for {upstream, priority} <- Enum.with_index(upstreams, 1) do
       {name, logs, evidence, config} =
@@ -4391,9 +4418,11 @@ defmodule Lasso.Integration.LogEvidenceTest do
         end
 
       # Each upstream is its own operator, on a host of its own name, unless its config names a
-      # shared host. A `ws_host` gives it a WebSocket URL on that host and its own port.
+      # shared host. A `ws_host` gives it a WebSocket URL on that host and its own port, and a `head`
+      # its own head.
       {host, config} = Map.pop(config, :host, "#{name}.localhost")
       {ws_host, config} = Map.pop(config, :ws_host)
+      {head, config} = Map.pop(config, :head, head)
 
       ref = {__MODULE__, chain, name}
 
@@ -4405,7 +4434,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
             name: name,
             logs: logs,
             evidence: evidence,
-            head: head,
+            head: hex(head),
             observer: self()
           ],
           ref: ref,

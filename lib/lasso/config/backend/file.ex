@@ -324,7 +324,6 @@ defmodule Lasso.Config.Backend.File do
       verify_logs: Map.get(chain_data, "verify_logs", "off"),
       retry_null_latest: Map.get(chain_data, "retry_null_latest", false),
       verify_logs_sample: Map.get(chain_data, "verify_logs_sample", 1),
-      verify_logs_defer_s: Map.get(chain_data, "verify_logs_defer_s", 0),
       providers: providers,
       routing: parse_routing!(chain_name, chain_data, providers),
       timeouts: Map.get(chain_data, "timeouts", %{}),

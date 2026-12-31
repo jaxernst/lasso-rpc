@@ -17,8 +17,7 @@ defmodule Lasso.RPC.RoutingPlan do
                 refused: [],
                 retry_null_latest: false,
                 verify_logs: "off",
-                verify_logs_sample: 1,
-                verify_logs_defer_s: 0
+                verify_logs_sample: 1
               ]
 
   alias Lasso.Config.ChainConfig.Routing
@@ -52,8 +51,7 @@ defmodule Lasso.RPC.RoutingPlan do
           refused: [provider()],
           retry_null_latest: boolean(),
           verify_logs: String.t(),
-          verify_logs_sample: pos_integer(),
-          verify_logs_defer_s: non_neg_integer()
+          verify_logs_sample: pos_integer()
         }
 
   @doc """

@@ -88,7 +88,6 @@ defmodule Lasso.Config.FileSchema do
     "verify_logs" => :log_check_level,
     "retry_null_latest" => :boolean,
     "verify_logs_sample" => :positive,
-    "verify_logs_defer_s" => :nonnegative,
     "routes" => @routes,
     "timeouts" => {:map, :method, :timeout},
     "providers" => {:list, @provider},

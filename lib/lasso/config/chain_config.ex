@@ -18,7 +18,6 @@ defmodule Lasso.Config.ChainConfig do
           verify_logs: String.t(),
           retry_null_latest: boolean(),
           verify_logs_sample: pos_integer(),
-          verify_logs_defer_s: non_neg_integer(),
           providers: [__MODULE__.Provider.t()],
           routing: __MODULE__.Routing.t() | nil,
           timeouts: %{optional(String.t()) => pos_integer()},
@@ -42,7 +41,6 @@ defmodule Lasso.Config.ChainConfig do
     retry_null_latest: false,
     timeouts: %{},
     verify_logs_sample: 1,
-    verify_logs_defer_s: 0,
     url_aliases: []
   ]
 
@@ -205,10 +203,8 @@ defmodule Lasso.Config.ChainConfig do
   @spec valid_log_check?(map()) :: boolean()
   def valid_log_check?(chain) do
     sample = Map.get(chain, :verify_logs_sample, 1)
-    defer_s = Map.get(chain, :verify_logs_defer_s, 0)
 
-    Map.get(chain, :verify_logs, "off") in @log_check_levels and
-      is_integer(sample) and sample > 0 and is_integer(defer_s) and defer_s >= 0
+    Map.get(chain, :verify_logs, "off") in @log_check_levels and is_integer(sample) and sample > 0
   end
 
   @doc """

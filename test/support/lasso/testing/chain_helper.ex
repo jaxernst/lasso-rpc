@@ -98,7 +98,6 @@ defmodule Lasso.Testing.ChainHelper do
         verify_logs: Map.get(data, "verify_logs", "off"),
         retry_null_latest: Map.get(data, "retry_null_latest", false),
         verify_logs_sample: Map.get(data, "verify_logs_sample", 1),
-        verify_logs_defer_s: Map.get(data, "verify_logs_defer_s", 0),
         block_time_ms: data["block_time_ms"],
         providers: providers,
         routing: routing,

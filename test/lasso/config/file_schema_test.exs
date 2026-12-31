@@ -153,24 +153,23 @@ defmodule Lasso.Config.FileSchemaTest do
     assert path =~ "retry_null_latest"
   end
 
-  test "verify_logs: after checks every answer and defers nobody unless told", ctx do
+  test "verify_logs: after checks every answer unless told", ctx do
     write_profile(ctx, body("url: https://rpc.example.com", "verify_logs: after"))
     assert {:ok, %{chains: %{"local" => chain}}} = FileBackend.load(ctx.backend, "public")
 
-    assert %{verify_logs: "after", verify_logs_sample: 1, verify_logs_defer_s: 0} = chain
+    assert %{verify_logs: "after", verify_logs_sample: 1} = chain
 
-    settings = "verify_logs_sample: 10\n    verify_logs_defer_s: 600"
-    write_profile(ctx, body("url: https://rpc.example.com", settings))
+    write_profile(ctx, body("url: https://rpc.example.com", "verify_logs_sample: 10"))
     assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
-    assert %{verify_logs_sample: 10, verify_logs_defer_s: 600} = spec.chains["local"]
+    assert spec.chains["local"].verify_logs_sample == 10
 
-    for setting <- ["verify_logs_sample: 0", "verify_logs_sample: 0.1", "verify_logs_defer_s: -1"] do
+    for setting <- ["verify_logs_sample: 0", "verify_logs_sample: 0.1"] do
       write_profile(ctx, body("url: https://rpc.example.com", setting))
 
       assert {:error, {:invalid_profile_config, path, _reason}} =
                FileBackend.load(ctx.backend, "public")
 
-      assert path =~ setting |> String.split(":") |> hd()
+      assert path =~ "verify_logs_sample"
     end
 
     published = put_in(spec.chains["local"].verify_logs_sample, 0)

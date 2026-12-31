@@ -3,7 +3,6 @@ defmodule Lasso.RPC.ProviderKnowledge.Effects do
 
   alias Lasso.Config.ProfileId
   alias Lasso.RPC.BoundedIdentifier
-  alias Lasso.RPC.LogEvidence.Proofs
   alias Lasso.RPC.ProviderKnowledge
   alias Lasso.RPC.ProviderKnowledge.Decision
   alias Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth
@@ -104,16 +103,15 @@ defmodule Lasso.RPC.ProviderKnowledge.Effects do
         hint = if historical?, do: historical_prediction(descriptor, scope, context)
 
         {hint,
-         proof_deferral(descriptor, plan, method) ||
-           descriptor_deferral(
-             descriptor,
-             scope,
-             hint,
-             method,
-             context,
-             method_refusal?,
-             span_limit?
-           )}
+         descriptor_deferral(
+           descriptor,
+           scope,
+           hint,
+           method,
+           context,
+           method_refusal?,
+           span_limit?
+         )}
       end)
       |> Enum.unzip()
 
@@ -159,16 +157,6 @@ defmodule Lasso.RPC.ProviderKnowledge.Effects do
     {provider, _transport} = route(descriptor)
     Lasso.RPC.HistoryFrom.defer_hash?(Map.get(provider, :history_from, %{}), history)
   end
-
-  # A provider that served logs its block's receipts contradict goes last for logs, never away.
-  defp proof_deferral(descriptor, plan, "eth_getLogs") do
-    {provider, _transport} = route(descriptor)
-
-    if Proofs.defers?(plan, provider.instance_id),
-      do: deferral(descriptor, :contradicted_logs, :logs)
-  end
-
-  defp proof_deferral(_descriptor, _plan, _method), do: nil
 
   defp descriptor_deferral(descriptor, _scope, hint, _method, context, _refusal?, _span?)
        when is_map(hint),

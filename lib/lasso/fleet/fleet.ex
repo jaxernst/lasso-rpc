@@ -348,7 +348,6 @@ defmodule Lasso.Fleet do
       verify_logs: Map.get(chain_config, :verify_logs, "off"),
       retry_null_latest: Map.get(chain_config, :retry_null_latest, false),
       verify_logs_sample: Map.get(chain_config, :verify_logs_sample, 1),
-      verify_logs_defer_s: Map.get(chain_config, :verify_logs_defer_s, 0),
       provider_priorities: Map.new(providers, &{&1.id, &1.priority}),
       head_scope: head_scope
     }

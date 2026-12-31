@@ -76,7 +76,7 @@ or subscription keys.
 | `lasso_credential_health_events_total` | Credential active/recovered transitions; not an active-alert gauge | provider, status |
 | `lasso_rpc_runner_send_mismatch_total` | Requests whose Engine send count differed from the dispatch ledger; should stay at zero | method |
 | `lasso_log_checks_total` | Checks of `eth_getLogs` answers against block evidence; only `contradicted` is a wrong answer proven by receipts | chain, provider, level=full/after, verdict=matched/contradicted/unverified |
-| `lasso_log_checks_dropped_total` | Answers served under `verify_logs: after` and not checked, because the node was at its limit | chain, provider, reason=checks/bytes |
+| `lasso_log_checks_dropped_total` | Answers served under `verify_logs: after` and not checked, because 8 checks were running or the reply was over 2 MB | chain, provider, reason=checks/bytes |
 | `lasso_vm_*` | BEAM allocation, processes/limits, ports/limits, atoms/limits, ETS, run queue, schedulers, GC, reductions, I/O and uptime | node-local, kind/direction where applicable |
 | `lasso_build_info` | Running application/Elixir/OTP versions | version, elixir, otp |
 | `lasso_observer_*` | New observer occupancy, capacity, drops and invalid measurements | node-local |
@@ -323,7 +323,5 @@ presented as a latency. An idle histogram follows the same rule.
 - `lasso_provider_knowledge_retractions_total{kind,reason="contradicted"}` counts a published hint withdrawn after an accepted success contradicted its boundary. Expiry and witness eviction do not count.
 
 Both are node-local since startup, with three fixed kinds: `method_refusal`,
-`historical_depth` and `span_limit`. Deferrals have a fourth, `contradicted_logs`, for a provider
-asked last under [`verify_logs_defer_s`](CONFIGURATION.md#log-verification). They add seven series,
-with no provider, profile, endpoint, request or customer labels. Restarts reset the counters and
-learned state.
+`historical_depth` and `span_limit`. They add six series, with no provider, profile,
+endpoint, request or customer labels. Restarts reset the counters and learned state.

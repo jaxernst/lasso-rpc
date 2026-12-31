@@ -989,24 +989,20 @@ operators, and `:none` without evidence. `:independent` does not mean the block 
 block vouch for each other.
 The request keeps the verdict, basis and verified block hashes for client log metadata.
 
-At `verify_logs: after` the runner makes no check. Where the pipeline renders a served success,
-`LogEvidence.check_after/3` draws one answer in `verify_logs_sample`, hands it to a process of its
-own and returns, so the answer waits for no evidence. That process runs the check `full` runs, from
-its first evidence read to its verdict, with the request's own time limit counted from then and the
-same fetches, cache and 32 fetch slots. A pinned request's check keeps the candidates its pin
-allows. The process monitors and links nothing: a crash loses one check. A node counts the running checks and the
-bytes of the replies they hold in one ETS row, claimed before the process starts and given back when
-it ends; past 8 checks or 16 MB the answer is dropped from checking and
-`[:lasso, :rpc, :log_evidence, :dropped]` counts it, since a queue would hold memory that grows with
-load. Client metadata names the level and stays unverified. The verdict isn't kept for the client to
-ask for: that would hold a result per request, and an answer not drawn or dropped has none.
+At `verify_logs: after` the runner makes no check. Where the pipeline ends a request with an upstream's
+answer, restored or not, `LogEvidence.check_after/3` draws one answer in `verify_logs_sample`, hands it
+to a task and returns, so the answer waits for no evidence. The task runs the check `full` runs, from its
+first evidence read to its verdict, with the request's own time limit counted from then and the same
+fetches, cache and 32 fetch slots. `Lasso.LogCheckSupervisor` runs at most 8 of them, and a reply over
+2 MB gets none, so they hold at most 16 MB of replies. An answer past either limit is dropped from
+checking and `[:lasso, :rpc, :log_evidence, :dropped]` counts it, since a queue would hold memory that
+grows with load. A request pinned to a provider isn't checked. Client metadata names the level and stays
+unverified. The verdict isn't kept for the client to ask for: that would hold a result per request, and
+an answer not drawn or dropped has none.
 
-Only a contradiction, which receipts prove, is logged and recorded in `LogEvidence.Proofs`, one row
-per profile, chain and instance. Every other verdict says nothing about the provider. With
-`verify_logs_defer_s` set, `Effects.order_with_decision/7` puts an instance with a proof younger than
-that last for `eth_getLogs`, as it does a learned refuser, so it is never removed. The proof doesn't
-report to the breaker, which weighs failures against successes: a provider wrong once in a hundred
-answers never opens it. `full` reads and writes no proofs.
+Only a contradiction, which receipts prove, is logged, with the blocks that prove it and whose evidence
+that was. Every other verdict says nothing about the provider, and none changes a route or reports to the
+breaker.
 
 ### Transport Implementations
 
