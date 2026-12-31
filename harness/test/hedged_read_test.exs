@@ -386,6 +386,17 @@ defmodule Lasso.Harness.HedgedReadTest do
         assert %{reply: {:ok, [@entry]}, calls: [1, 0]} = read(world, logs(1_000))
       end)
     end
+
+    # A block hash gives no height to compare, so no provider is known to have the block.
+    test "by block hash sends no hedge" do
+      heads([10_001, 10_000], fn world ->
+        [first, behind] = world.fleets
+        behave(world, first, "eth_getLogs", {:slow, 800, {:answer, [@entry]}})
+        behave(world, behind, "eth_getLogs", {:answer, []})
+        request = {"eth_getLogs", [%{"blockHash" => @entry["blockHash"]}]}
+        assert %{reply: {:ok, [@entry]}, calls: [1, 0]} = read(world, request)
+      end)
+    end
   end
 
   describe "what a hedge returns" do
@@ -478,6 +489,16 @@ defmodule Lasso.Harness.HedgedReadTest do
       late = [{1_000, {:answer, nil}}, {:infinity, {:answer, block}}]
       today = heads([nil, nil, nil], nil, &block(&1, [:hang, late, {:answer, nil}]))
       hedged = heads([nil, nil, nil], &block(&1, [:hang, late, {:answer, nil}]))
+      assert {today.reply, today.calls} == {{:ok, block}, [1, 1, 0]}
+      assert {hedged.reply, hedged.calls} == {{:ok, block}, [1, 2, 0]}
+    end
+
+    # The third is ready but isn't known to have the block, so it can't take the second's turn.
+    test "a null block only the hung first is known to have leaves the hedge's provider its turn" do
+      block = fresh("eth_getBlockByNumber", "0x2710")
+      late = [{1_000, {:answer, nil}}, {:infinity, {:answer, block}}]
+      today = heads([10_001, nil, nil], nil, &block(&1, [:hang, late, {:answer, nil}]))
+      hedged = heads([10_001, nil, nil], &block(&1, [:hang, late, {:answer, nil}]))
       assert {today.reply, today.calls} == {{:ok, block}, [1, 1, 0]}
       assert {hedged.reply, hedged.calls} == {{:ok, block}, [1, 2, 0]}
     end
