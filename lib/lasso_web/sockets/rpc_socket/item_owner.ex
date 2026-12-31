@@ -99,7 +99,7 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
     execute_item(work, socket, scope)
   end
 
-  def deadline(work),
+  defp deadline(work),
     do:
       work.started_at_us +
         MethodPolicy.timeout_for(work.method, work.profile, work.chain_id) * 1_000
@@ -198,7 +198,7 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
         plug_start_time: work.started_at_us
       )
 
-    timeout_ms = div(ExecutionScope.deadline_us(scope) - work.started_at_us, 1_000)
+    timeout_ms = div(ExecutionScope.deadline_us(scope) - work.started_at_us + 999, 1_000)
 
     opts = %RequestOptions{
       profile: work.profile,

@@ -267,10 +267,6 @@ defmodule Lasso.Config.FileSchema do
         )
   end
 
-  defp timeout_key?(key), do: is_binary(key) and key =~ ~r/^(\*|[A-Za-z][A-Za-z0-9_]*)$/
-
-  defp timeout?(value), do: is_integer(value) and value > 0 and value <= @max_timeout_ms
-
   # A retired field still loads so an upgrade never takes a profile offline; the
   # loader warns that it has no effect.
   defp validate!(_value, :retired, _), do: :ok
@@ -431,6 +427,10 @@ defmodule Lasso.Config.FileSchema do
 
   # Runtime input can key a map with any term, so a key that is not a string is shown
   # as one rather than interpolated.
+  defp timeout_key?(key), do: is_binary(key) and key =~ ~r/^(\*|[A-Za-z][A-Za-z0-9_]*)$/
+
+  defp timeout?(value), do: is_integer(value) and value > 0 and value <= @max_timeout_ms
+
   defp key_path(path, key) when is_binary(key), do: path <> "." <> key
   defp key_path(path, key), do: path <> "." <> inspect(key)
 
