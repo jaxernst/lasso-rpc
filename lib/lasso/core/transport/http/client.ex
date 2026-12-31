@@ -33,7 +33,8 @@ defmodule Lasso.RPC.Transport.HTTP.Client do
   @type raw_response :: {:raw, binary()}
   @type retained_raw_response ::
           {:raw, binary(), Lasso.Core.Transport.UpstreamAdmission.Lease.t()}
-          | {:raw, binary(), Lasso.Core.Transport.UpstreamAdmission.Lease.t(), integer()}
+          | {:raw, binary(), Lasso.Core.Transport.UpstreamAdmission.Lease.t(), integer(),
+             non_neg_integer() | nil}
 
   @callback request(provider_config, method, params, opts) ::
               {:ok, raw_response() | retained_raw_response()} | {:error, error_reason}
@@ -153,7 +154,7 @@ defmodule Lasso.RPC.Transport.HTTP.Client do
           Lasso.Core.Transport.UpstreamAdmission.release(lease, :decoded)
         end
 
-      {:ok, {:raw, bytes, lease, _status}} ->
+      {:ok, {:raw, bytes, lease, _status, _stated_ms}} ->
         try do
           case Jason.decode(bytes) do
             {:ok, json} -> {:ok, json}
