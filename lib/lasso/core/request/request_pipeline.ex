@@ -931,7 +931,7 @@ defmodule Lasso.RPC.RequestPipeline do
   defp upcoming(_source, 0), do: []
 
   defp upcoming(%CandidateCursor{} = cursor, count) do
-    case CandidateCursor.next_cached(cursor) do
+    case CandidateCursor.next_connected(cursor) do
       {:ok, channel, rest} -> [channel | upcoming(rest, count - 1)]
       {_done, _cursor} -> []
     end

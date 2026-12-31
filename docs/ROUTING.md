@@ -561,7 +561,7 @@ If no candidate fits when the wait ends, the read carries on without a hedge and
 - Because a cancelled attempt is neutral, a hanging provider is not pushed down by the reads hedged away from it. While it hangs and stays first, each read waits `hedge_after_ms` and costs one extra request.
 - With hedging on, a read can fail when the first provider hangs, the extra request fails (it times out, finds the block missing or is rate limited), and the last provider looks ready but is broken, though a second try at the hedged one might have worked. The client gets an error, never an empty answer in its place.
 - A hedge that is rate limited rests its provider as any request would. A read that follows can fail when the first provider hangs and every other one is broken, though without hedging the rested provider might not have been asked until it could answer.
-- A read is not hedged to a provider this process has not yet connected to. Its first head poll or ordinary request makes the connection.
+- A read is not hedged over a WebSocket that is not yet connected.
 - A read of `latest`, a log search or a block-receipts read is not hedged to a provider with no known head, nor a log search to one with no known span.
 
 ## Configuration Reference

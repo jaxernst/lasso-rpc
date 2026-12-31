@@ -48,8 +48,7 @@ defmodule Lasso.Test.Harness.Hedged do
   Opens a world that `close!/1` closes. `after:` sets the chain's `hedge_after_ms`, `providers:`
   lists each upstream's own fields, and `prepare:` scripts the upstreams before the profile
   starts to observe them. Every upstream has reported its head once when this returns, except one
-  with `"background_observations" => false`, whose head stays unknown and which has served one
-  other request, since a read is hedged only over a connection already in use.
+  with `"background_observations" => false`, whose head stays unknown.
   """
   def open!(count, opts \\ []) do
     unique = Unique.integer()
@@ -74,10 +73,17 @@ defmodule Lasso.Test.Harness.Hedged do
       tenant = Tenant.open!(fleets, chain: chain, providers: providers)
       world = %{tenant: tenant, fleets: fleets, clock: :atomics.new(1, signed: true)}
 
-      for fleet <- fleets do
-        if providers[fleet.name]["background_observations"],
-          do: reported(world, fleet),
-          else: pinned(world, fleet, "fixture_opened", [], {:answer, "0x1"})
+      for fleet <- fleets, providers[fleet.name]["background_observations"] do
+        id = instance(world, fleet)
+
+        Settle.await("#{fleet.name} reports its head", fn ->
+          now = System.system_time(:millisecond)
+
+          case Observation.read_transport(@chain, id, :http, now, 600_000) do
+            {:ok, %{height: height}} -> {:ok, height}
+            other -> other
+          end
+        end)
       end
 
       world
@@ -86,19 +92,6 @@ defmodule Lasso.Test.Harness.Hedged do
         Enum.each(fleets, &Fleet.stop/1)
         reraise error, __STACKTRACE__
     end
-  end
-
-  defp reported(world, fleet) do
-    id = instance(world, fleet)
-
-    Settle.await("#{fleet.name} reports its head", fn ->
-      now = System.system_time(:millisecond)
-
-      case Observation.read_transport(@chain, id, :http, now, 600_000) do
-        {:ok, %{height: height}} -> {:ok, height}
-        other -> other
-      end
-    end)
   end
 
   def close!(world) do

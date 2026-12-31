@@ -328,10 +328,10 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
     end
   end
 
-  @doc "Assesses remaining cached channels without opening uncached routes."
-  @spec next_cached(t()) :: {:ok, Channel.t(), t()} | {:done | :stale, t()}
-  def next_cached(%__MODULE__{} = cursor),
-    do: next_with_evidence(%{cursor | channel_lookup: :cached})
+  @doc "Assesses remaining channels without waiting for a WebSocket that is not connected."
+  @spec next_connected(t()) :: {:ok, Channel.t(), t()} | {:done | :stale, t()}
+  def next_connected(%__MODULE__{} = cursor),
+    do: next_with_evidence(%{cursor | channel_lookup: :connected})
 
   @doc "Looks ahead without opening a channel or going around an uncached candidate."
   @spec next_for_steer(t()) :: {:ok, Channel.t(), t()} | :unavailable
@@ -864,7 +864,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   defp channel_failure(_), do: :channel_lookup_failed
 
   defp channel(%{channel_lookup: lookup} = cursor, candidate, transport)
-       when lookup in [:cached, :steer] do
+       when lookup in [:cached, :steer] or (lookup == :connected and transport == :ws) do
     ReplayProbe.read {:channel, lookup, ReplayProbe.route({candidate, transport})} do
       TransportRegistry.get_cached_channel_from_plan(
         cursor.plan,

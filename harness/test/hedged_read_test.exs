@@ -228,6 +228,31 @@ defmodule Lasso.Harness.HedgedReadTest do
   end
 
   describe "a hedge's target" do
+    # One profile's head polls serve every profile that shares the upstream.
+    test "can be a provider that no read of its profile has reached" do
+      polled = %{"background_observations" => true}
+      monitoring = %{"http_heads_interval_ms" => 600_000}
+
+      world(2, [after: 300], fn world ->
+        other =
+          Tenant.open!(world.fleets,
+            chain: %{"hedge_after_ms" => 300, "monitoring" => monitoring},
+            providers: Map.new(world.fleets, &{&1.name, polled})
+          )
+
+        try do
+          for tenant <- [world.tenant, other] do
+            assert %{reply: {:ok, "0x20"}, ms: ms, calls: [1, 1]} =
+                     stuck(%{world | tenant: tenant})
+
+            assert ms in 300..1_000
+          end
+        after
+          Tenant.close!(other)
+        end
+      end)
+    end
+
     test "is never a provider that is resting" do
       skips_second(fn world, second ->
         assert %{"error" => _} = pinned(world, second, @balance, params(), @busy).body
