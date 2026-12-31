@@ -544,6 +544,8 @@ A log search or block-receipts read that doesn't name its blocks by number is ne
 
 If no candidate fits when the wait ends, the read carries on without a hedge and does not look again.
 
+A read is not hedged when too little time would be left for it to matter, which is less than 75 ms between the end of the wait and the read's deadline. That time covers finding a provider and still making the [extra attempt](#missing-block-failover) a null can need. A read with a short timeout, or one that reaches its next provider late, may therefore go without a hedge.
+
 **It counts as one of the read's sends.** A hedge never raises the limit a read has without it, normally three, and goes out only while one send would be left after it. It passes the same admission, circuit and capacity checks as any attempt, and appears in telemetry and the read's attempts with its own outcome.
 
 **A failed hedge never ends the read.** The walk goes on with the attempt that is still out, or the next candidate.
@@ -562,7 +564,7 @@ If no candidate fits when the wait ends, the read carries on without a hedge and
 - Because a cancelled attempt is neutral, a hanging provider is not pushed down by the reads hedged away from it. While it hangs and stays first, each read waits `hedge_after_ms` and costs one extra request.
 - With hedging on, a read can fail when the first provider hangs, the extra request fails (it times out, finds the block missing or is rate limited), and the last provider looks ready but is broken, though a second try at the hedged one might have worked. The client gets an error, never an empty answer in its place.
 - A hedge that is rate limited rests its provider as any request would. The same read can then end in a retryable error where it would have ended in a null or found the block without hedging. A read that follows can fail when the first provider hangs and every other one is broken, though without hedging the rested provider might not have been asked until it could answer.
-- A read is not hedged over a WebSocket that is not yet connected. Lasso spends no more than about 25 ms opening a connection for a hedge, and after that sends it only over one that is already open.
+- A read is not hedged over a WebSocket that is not yet connected. Lasso spends no more than about 25 ms opening a connection for a hedge, and after that sends it only over one that is already open. The first provider's answer is not handled during that time, so it can be returned up to about 25 ms late.
 - A read of `latest`, a log search or a block-receipts read is not hedged to a provider with no known head, nor a log search to one with no known span.
 
 ## Configuration Reference

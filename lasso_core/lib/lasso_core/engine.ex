@@ -53,8 +53,9 @@ defmodule LassoCore.Engine do
   a time, and the only `:timeout` is the runner's own deadline.
 
   A positive `hedge_after_us` puts `{:timer, at_us}` ahead of a dispatch that leaves two sends
-  after it. If the attempt is still out when the runner delivers `:timeout`, the Engine
-  dispatches one hedge for the request: `{:dispatch, id, :hedge, :peek, :request, deadline}`,
+  after it, if 75 ms would be left after the timer. If the attempt is still out when the runner
+  delivers `:timeout`, the Engine dispatches one hedge for the request:
+  `{:dispatch, id, :hedge, :peek, :request, deadline}`,
   counted in `sends`. `:peek` binds the candidate `LassoCore.Engine.Hedge.target/2` picks and
   leaves it in the runner's cursor. The first usable answer finishes the request and cancels
   the other attempt, which is then neither a failure nor a success for its route. A hedge that
@@ -96,6 +97,11 @@ defmodule LassoCore.Engine do
   alias LassoCore.Request.Recovery
 
   @recovery_margin_us 25_000
+
+  # What a hedge's timer leaves: 25 ms for the runner to find a provider, during which it handles
+  # no answer, then the least time in which a missing-block recovery can still be sent.
+  @hedge_room_us 25_000 + @recovery_margin_us + Budget.minimum_attempt_ms() * 1_000
+
   @range_priority 3
   @result_evidence %{
     missing_block: [:recovery],
@@ -514,12 +520,12 @@ defmodule LassoCore.Engine do
     {state, hedge_timer(state, now_us) ++ [{:dispatch, id, role, binding, :request, deadline}]}
   end
 
-  # A hedge leaves the request at least one send, and only a request still walking takes one.
+  # A hedge leaves a send and the time to use it, and only a request still walking takes one.
   defp hedge_timer(
          %{hedge_after_us: wait, original: :none, sends: sends, max_sends: max, deadline_us: at},
          now_us
        )
-       when is_integer(wait) and sends + 1 < max and now_us + wait < at,
+       when is_integer(wait) and sends + 1 < max and now_us + wait + @hedge_room_us <= at,
        do: [{:timer, now_us + wait}]
 
   defp hedge_timer(_state, _now_us), do: []

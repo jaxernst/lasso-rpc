@@ -543,7 +543,9 @@ abort.
   for lack of sends or time, or finds nothing, ends in `:upstream_attempts_exhausted` and the null
   is released.
 - `{:timer, at_us}` asks for a `:timeout` at that time. The Engine emits it only for a request
-  that may hedge.
+  that may hedge, and only when 75 ms would be left after it: 25 ms for the runner to find a
+  provider, and the 50 ms a missing-block recovery needs to be sent. The runner handles no answer
+  while it looks, so a later timer could cost the recovery its chance.
 - `{:finish, %{v: 1, reply: reply, sends: sends, ending: ending}}` names the answer (an
   attempt to serve, a held error, a stop or a local error), the number of sends and why the
   request ended.
