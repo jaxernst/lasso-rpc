@@ -141,7 +141,7 @@ defmodule Lasso.Discovery.ErrorClassifier do
   @doc """
   Parses the `Retry-After` value from an HTTP response, preferring the response
   header (integer seconds or HTTP-date) over a JSON body field, then falling back
-  to `nil`. Returns milliseconds when a value is found.
+  to `nil`. A header of zero gives way to the body. Returns milliseconds when a value is found.
 
   `headers` is a list of `{name, value}` tuples (Finch format, lowercase names).
   `body` is the raw response body binary (may be nil/empty).
@@ -149,7 +149,10 @@ defmodule Lasso.Discovery.ErrorClassifier do
   @spec parse_retry_after([{String.t(), String.t()}] | nil, String.t() | nil) ::
           non_neg_integer() | nil
   def parse_retry_after(headers, body) do
-    from_header(headers) || from_body(body)
+    case from_header(headers) do
+      none when none in [nil, 0] -> from_body(body) || none
+      wait_ms -> wait_ms
+    end
   end
 
   defp from_header(nil), do: nil
