@@ -13,4 +13,4 @@ Use the configured profile’s RPC URL with a real HTTP or WebSocket client.
 - Recovery is bounded; arbitrary outages do not promise lossless delivery.
 
 Source baseline: Core `0538eecf8e422635560350ca5a2c1bd531678a30`; retirement
-completion is introduced with this map. Inspected source paths: lib/lasso_web/sockets/rpc_socket.ex; lib/lasso_web/sockets/rpc_socket/item_owner.ex; lib/lasso/core/streaming/upstream_subscription_pool.ex; lib/lasso/core/streaming/replay_window.ex.
+completion is introduced with this map. Inspected source paths: lib/lasso_web/sockets/rpc_socket.ex; lib/lasso_web/sockets/rpc_socket/item_owner.ex; lib/lasso/core/streaming/upstream_subscription_pool.ex; lasso_shared/lib/lasso/core/streaming/replay_window.ex.

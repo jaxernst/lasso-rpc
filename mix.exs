@@ -79,6 +79,7 @@ defmodule Lasso.MixProject do
   defp deps do
     [
       {:lasso_core, path: "lasso_core"},
+      {:lasso_shared, path: "lasso_shared"},
       {:ex_keccak, "~> 0.7"},
       {:rustler, "~> 0.36.2", runtime: false},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
@@ -125,9 +126,13 @@ defmodule Lasso.MixProject do
     [
       plt_core_path: "priv/plts/core.plt",
       plt_local_path: "priv/plts/local.plt",
-      # The core builds as a path dependency; analyze it with the shell instead of the PLT.
-      plt_ignore_apps: [:lasso_core],
-      paths: for(app <- ["lasso", "lasso_core"], do: Path.join([build_path, "lib", app, "ebin"])),
+      # The path dependencies are analyzed with the shell instead of in the PLT.
+      plt_ignore_apps: [:lasso_core, :lasso_shared],
+      paths:
+        for(
+          app <- ["lasso", "lasso_core", "lasso_shared"],
+          do: Path.join([build_path, "lib", app, "ebin"])
+        ),
       ignore_warnings: ".dialyzer_ignore.exs",
       list_unused_filters: true
     ]

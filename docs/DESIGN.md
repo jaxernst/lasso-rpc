@@ -118,6 +118,7 @@ A pure failover and reorg-replay machine that reuses the Engine for backfill rea
 ## 6. Packages and host extension points
 
 - **`lasso_core`** contains the pure Elixir libraries and has no supervision tree. It builds as a separate Mix project so other applications can use the routing decisions without depending on the OTP shell. The shell takes `lasso_core/` as a path dependency, and the core project runs its purity checks whenever it compiles ([ARCHITECTURE.md](ARCHITECTURE.md#purity)).
+- **`lasso_shared`** contains runtime modules that need nothing else from the router, so another application can use them before `lasso_engine` exists as a package ([ARCHITECTURE.md](ARCHITECTURE.md#shared-runtime-modules)).
 - **`lasso_engine`**: the OTP runtime, including shared HTTP, WebSocket and batch ingress.
 - **`@lasso/core`**: a TypeScript port of the Engine, strategies and Fleet with a `viem` transport, sharing a versioned JSON rulebook and conformance fixtures with Elixir.
 
