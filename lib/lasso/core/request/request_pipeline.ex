@@ -40,6 +40,7 @@ defmodule Lasso.RPC.RequestPipeline do
     ExecutionProjector,
     HeadPolicy,
     HistoryFrom,
+    LogEvidence,
     MissingBlock,
     NullRecovery,
     PreparedRequest,
@@ -1003,7 +1004,13 @@ defmodule Lasso.RPC.RequestPipeline do
     io_ms = fact_latency_ms(fact)
     ReplayProbe.note({:success, ReplayProbe.route(channel), io_ms})
     log_slow_request_if_needed(io_ms, ctx.method, channel, ctx)
-    render_success(result, io_ms, channel, ctx)
+    complete({:served, result, channel, render_success(result, io_ms, channel, ctx)})
+  end
+
+  # Every upstream answer the request serves ends here, whichever attempt it came from.
+  defp complete({:served, result, channel, ctx}) do
+    :ok = LogEvidence.check_after(ctx, result, channel)
+    {:ok, result, ctx}
   end
 
   defp complete({:ok, _, _} = result), do: result
@@ -1111,7 +1118,7 @@ defmodule Lasso.RPC.RequestPipeline do
       |> Map.put(:public_response_attempt, fact)
       |> RequestContext.record_success(response)
 
-    {:ok, response, ctx}
+    {:served, response, channel, ctx}
   end
 
   defp prepare_answer(:alternate_replaced, %{ctx: ctx} = walk) do
@@ -1460,8 +1467,8 @@ defmodule Lasso.RPC.RequestPipeline do
     if fallback_channel_available?(rest, ctx), do: :fallback_available, else: :no_fallback
   end
 
-  defp fallback_channel_available?(%CandidateCursor{} = cursor, _ctx),
-    do: CandidateCursor.pending?(cursor)
+  defp fallback_channel_available?(%CandidateCursor{} = cursor, ctx),
+    do: CandidateCursor.pending?(cursor, ctx.rpc_request["params"])
 
   defp fallback_channel_available?([], _ctx), do: false
 
@@ -1810,7 +1817,8 @@ defmodule Lasso.RPC.RequestPipeline do
              params: ctx.params,
              context: %{profile: channel.profile, chain_id: ctx.chain_id},
              provider_id: channel.provider_id,
-             transport: channel.transport
+             transport: channel.transport,
+             request_origin: ctx.opts.request_origin
            ) do
       translation
     else
@@ -1993,15 +2001,12 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp render_success(result, io_ms, channel, ctx) do
     # Update context with success info
-    ctx =
-      ctx
-      |> RequestContext.add_upstream_latency(io_ms)
-      |> RequestContext.set_executed_channel(channel)
-      |> RequestContext.mark_upstream_end()
-      |> RequestContext.record_success(result)
-      |> Map.put(:public_response_attempt, ctx.terminal_attempt_fact)
-
-    {:ok, result, ctx}
+    ctx
+    |> RequestContext.add_upstream_latency(io_ms)
+    |> RequestContext.set_executed_channel(channel)
+    |> RequestContext.mark_upstream_end()
+    |> RequestContext.record_success(result)
+    |> Map.put(:public_response_attempt, ctx.terminal_attempt_fact)
   end
 
   defp log_circuit_open(channel, %{request_id: request_id}) do

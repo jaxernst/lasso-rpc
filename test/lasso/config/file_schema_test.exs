@@ -153,6 +153,29 @@ defmodule Lasso.Config.FileSchemaTest do
     assert path =~ "retry_null_latest"
   end
 
+  test "verify_logs: after checks every answer unless told", ctx do
+    write_profile(ctx, body("url: https://rpc.example.com", "verify_logs: after"))
+    assert {:ok, %{chains: %{"local" => chain}}} = FileBackend.load(ctx.backend, "public")
+
+    assert %{verify_logs: "after", verify_logs_sample: 1} = chain
+
+    write_profile(ctx, body("url: https://rpc.example.com", "verify_logs_sample: 10"))
+    assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
+    assert spec.chains["local"].verify_logs_sample == 10
+
+    for setting <- ["verify_logs_sample: 0", "verify_logs_sample: 0.1"] do
+      write_profile(ctx, body("url: https://rpc.example.com", setting))
+
+      assert {:error, {:invalid_profile_config, path, _reason}} =
+               FileBackend.load(ctx.backend, "public")
+
+      assert path =~ "verify_logs_sample"
+    end
+
+    published = put_in(spec.chains["local"].verify_logs_sample, 0)
+    assert {:error, :invalid_verify_logs} = Lasso.Fleet.validate_profile_spec(published, false)
+  end
+
   test "shipped profiles pass strict validation", _ctx do
     assert {:ok, profiles} = FileBackend.load_all(%{profiles_dir: "config/profiles"})
     assert Enum.any?(profiles, &(&1.slug == "public"))

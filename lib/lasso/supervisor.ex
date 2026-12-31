@@ -134,6 +134,9 @@ defmodule Lasso.Supervisor do
       # Task supervisor for async operations (needed by Topology)
       {Task.Supervisor, name: Lasso.TaskSupervisor},
 
+      # Checks of logs answers already served. Its limit drops a check instead of queueing it.
+      {Task.Supervisor, name: Lasso.LogCheckSupervisor, max_children: 8},
+
       # Fixed, sharded admission ledger for aggregate in-flight request bytes.
       Lasso.Core.Request.ByteBudget,
 

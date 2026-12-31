@@ -356,14 +356,8 @@ defmodule Lasso.RPC.RequestRunner do
 
   # The first logs attempt settles whether the request is checked and at what level.
   defp start_evidence(%{evidence: nil, walk: walk} = state) do
-    case LogEvidence.start(nil, walk) do
-      unchecked when unchecked in [nil, :off] ->
-        %{state | evidence: unchecked}
-
-      plan ->
-        walk = put_in(walk.ctx.verify_logs, LogEvidence.level(walk.ctx))
-        %{state | evidence: plan, walk: walk}
-    end
+    walk = %{walk | ctx: LogEvidence.decide(walk.ctx)}
+    %{state | evidence: LogEvidence.start(nil, walk), walk: walk}
   end
 
   defp start_evidence(state), do: state

@@ -48,7 +48,8 @@ defmodule Lasso.Observability.PrometheusMetrics do
     breaker_admission_timeout breaker_unavailable
     no_providers_configured providers_excluded
     transport_unavailable archive_required no_eligible_providers
-    recovery_deadline boundary_unreached)
+    recovery_deadline boundary_unreached
+    full after matched contradicted unverified checks bytes)
 
   @route_labels [:profile, :chain, :provider, :method, :transport, :origin, :outcome]
   @definitions [
@@ -83,7 +84,11 @@ defmodule Lasso.Observability.PrometheusMetrics do
     {"lasso_credential_health_events_total", :counter,
      "Managed upstream credential health transitions"},
     {"lasso_rpc_runner_send_mismatch_total", :counter,
-     "Requests whose Engine send count differed from the dispatch ledger"}
+     "Requests whose Engine send count differed from the dispatch ledger"},
+    {"lasso_log_checks_total", :counter,
+     "Checks of eth_getLogs answers by verify_logs level, provider and verdict"},
+    {"lasso_log_checks_dropped_total", :counter,
+     "Served eth_getLogs answers not checked because the node had no room"}
   ]
   @events [
     [:lasso, :rpc, :request, :terminal],
@@ -114,7 +119,9 @@ defmodule Lasso.Observability.PrometheusMetrics do
     [:lasso, :stream, :ingress, :snapshot],
     [:lasso, :stream, :memory, :snapshot],
     [:lasso, :provider, :credential_health],
-    [:lasso, :rpc, :runner_send_mismatch]
+    [:lasso, :rpc, :runner_send_mismatch],
+    [:lasso, :rpc, :log_evidence],
+    [:lasso, :rpc, :log_evidence, :dropped]
   ]
 
   @doc "Telemetry events the exporter observes."
@@ -303,6 +310,23 @@ defmodule Lasso.Observability.PrometheusMetrics do
 
   defp observe([:lasso, :rpc, :runner_send_mismatch], _ms, meta),
     do: counter("lasso_rpc_runner_send_mismatch_total", method: method(meta[:method]))
+
+  defp observe([:lasso, :rpc, :log_evidence], _ms, meta) do
+    counter("lasso_log_checks_total",
+      chain: chain(meta),
+      provider: identity(meta[:provider_id]),
+      level: enum(meta[:level]),
+      verdict: enum(meta[:verdict])
+    )
+  end
+
+  defp observe([:lasso, :rpc, :log_evidence, :dropped], _ms, meta) do
+    counter("lasso_log_checks_dropped_total",
+      chain: chain(meta),
+      provider: identity(meta[:provider_id]),
+      reason: enum(meta[:reason])
+    )
+  end
 
   defp observe(_event, _ms, _meta), do: :ok
 
