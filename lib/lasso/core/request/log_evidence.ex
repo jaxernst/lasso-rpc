@@ -12,10 +12,11 @@ defmodule Lasso.RPC.LogEvidence do
   Reads are system reads outside the send budget, on routes a system selection returns from the
   profile's routes for all three evidence methods, in the request's admitted scope and under its
   exclusions, over HTTP unless the request pins a transport, or, for a request pinned to a
-  provider, its own next candidates; never on a route with a declared request budget or a refusal
-  of an evidence method. Other upstream instances go first in the selection's order, then the
-  answering one, and last, for ten seconds, a route whose reads failed or ended after the wait,
-  as `LassoCore.LogEvidence.source_order/3` decides. One route's reads get at most 2 s in total.
+  provider, on those of its own next candidates that the same routes allow; never on a route with
+  a declared request budget or a refusal of an evidence method. Other upstream instances go first
+  in the selection's order, then the answering one, and last, for ten seconds, a route whose reads
+  failed or ended after the wait, as `LassoCore.LogEvidence.source_order/3` decides. One route's
+  reads get at most 2 s in total.
   When they fail or their evidence does not verify, the fetch reads one more route while a request
   it serves is still running, except for a numbered block above the known head, so a poll for a
   block that does not exist yet costs one header read.
@@ -231,11 +232,12 @@ defmodule Lasso.RPC.LogEvidence do
   # request was admitted with and under its exclusions, so an upstream that serves no logs can
   # still check them. Reads go over HTTP unless the request pins a transport, and a ranked
   # strategy orders them as load balancing does, which spreads the reads. A pinned
-  # request keeps its own candidates, so it reads only what its pin allows.
-  defp evidence_routes(%{opts: %RequestOptions{provider_override: nil} = opts} = ctx, _rest) do
-    profile = ctx.routing_profile || opts.profile
+  # request reads only its own candidates, and of those only what the same routes allow.
+  defp evidence_routes(%{opts: opts} = ctx, rest),
+    do: {ctx.routing_profile || opts.profile, opts.profile_admission, evidence_source(opts, rest)}
 
-    {:select, profile, opts.profile_admission,
+  defp evidence_source(%RequestOptions{provider_override: nil} = opts, _rest) do
+    {:select,
      [
        strategy: if(opts.strategy == :priority, do: :priority, else: :load_balanced),
        transport: opts.transport || :http,
@@ -243,7 +245,7 @@ defmodule Lasso.RPC.LogEvidence do
      ]}
   end
 
-  defp evidence_routes(_ctx, rest), do: rest
+  defp evidence_source(_opts, rest), do: {:pinned, rest}
 
   @doc """
   The finding on the walk's accepted logs answer, waiting for missing evidence within the
@@ -1531,47 +1533,42 @@ defmodule Lasso.RPC.LogEvidence do
     |> Enum.uniq_by(& &1.instance_id)
   end
 
-  # One capture narrowed to the providers every evidence method's route allows; the answering
-  # route is read only when that capture still holds its instance.
-  defp candidates({:select, profile, admission, opts}, channel, {chain_id, _}, selector, until_us) do
-    {method, params} = evidence_call(:receipts, selector)
+  # One capture narrowed to the providers every evidence method's route allows; a pinned request's
+  # candidates and the answering route are read only when that capture still holds their instance.
+  defp candidates({profile, admission, source}, channel, {chain_id, _}, selector, until_us) do
     capture = profile |> Selection.capture(chain_id, admission) |> Selection.route_all(@methods)
-
-    selected =
-      Selection.select_channels(
-        profile,
-        chain_id,
-        method,
-        opts ++
-          [
-            captured_selection: capture,
-            request_origin: :system,
-            include_half_open: false,
-            params: params,
-            deadline_us: until_us
-          ]
-      )
-
-    {selected, routed(capture, channel)}
+    {sourced(source, capture, {profile, chain_id}, selector, until_us), routed(capture, channel)}
   end
 
-  defp candidates(rest, channel, _scope, _selector, until_us),
-    do: {peek(rest, until_us, @lookahead, []), [channel]}
+  defp sourced({:select, opts}, capture, {profile, chain_id}, selector, until_us) do
+    {method, params} = evidence_call(:receipts, selector)
+
+    Selection.select_channels(
+      profile,
+      chain_id,
+      method,
+      opts ++
+        [
+          captured_selection: capture,
+          request_origin: :system,
+          include_half_open: false,
+          params: params,
+          deadline_us: until_us
+        ]
+    )
+  end
+
+  defp sourced({:pinned, rest}, capture, _scope, _selector, until_us),
+    do: rest |> peek(until_us, @lookahead, []) |> Enum.flat_map(&routed(capture, &1))
 
   # Whether the answering route may be asked for a block's header: it serves the method, and the
-  # profile's routes let it, unless the request is pinned to its own candidates.
-  defp names_blocks?(plan, channel) do
+  # profile's routes let it.
+  defp names_blocks?(%{candidates: {_first, {profile, admission, _source}}} = plan, channel) do
     method = "eth_getBlockByNumber"
+    capture = Selection.capture(profile, elem(plan.scope, 0), admission)
 
     usable?(channel, [method]) and
-      case plan.candidates do
-        {_first, {:select, profile, admission, _opts}} ->
-          capture = Selection.capture(profile, elem(plan.scope, 0), admission)
-          routed(Selection.route_all(capture, [method]), channel) != []
-
-        _pinned ->
-          true
-      end
+      routed(Selection.route_all(capture, [method]), channel) != []
   end
 
   defp routed(capture, %Channel{provider_id: id, instance_id: instance} = channel) do

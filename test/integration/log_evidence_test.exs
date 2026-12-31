@@ -1922,6 +1922,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
            }
   end
 
+  # `a`'s answer is held while `b` is asked for the logs, and served once `b` fails.
   test "receipts naming another transaction never replace an honest answer", %{chain: chain} do
     add_upstreams(chain, [
       {"a", expected(), block()},
@@ -2974,6 +2975,58 @@ defmodule Lasso.Integration.LogEvidenceTest do
              {"a", "eth_getLogs"} => 1,
              {"a", "eth_getBlockByNumber"} => 1,
              {"a", "eth_getBlockReceipts"} => 1
+           }
+  end
+
+  # `a` left out a log, and its own receipts would show it.
+  for {label, only, reserved?} <- [
+        {"an evidence method's route leaves out", ["b"], false},
+        {"is reserved for logs", nil, true}
+      ] do
+    test "a pinned provider that #{label} is asked for no evidence", %{chain: chain} do
+      add_upstreams(chain, [{"a", bad(:omitted), block()}, {"b", expected(), block()}])
+      logs = %{"eth_getLogs" => %{"only" => ["a"]}}
+
+      if unquote(reserved?),
+        do: reserve(chain, "a", logs),
+        else: route(chain, %{"eth_getBlockByNumber" => %{"only" => unquote(only)}})
+
+      response =
+        get_logs(chain, %{"address" => @wanted}, "/rpc/provider/a/#{chain}?include_meta=body")
+
+      assert response["result"] == bad(:omitted)
+      assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+      assert calls() == %{{"a", "eth_getLogs"} => 1}
+    end
+  end
+
+  # Only an internal caller can let a pin fail over, so this one asks the pipeline.
+  test "a pin that may fail over reads evidence only where the routes allow", %{chain: chain} do
+    add_upstreams(chain, for(name <- ~w(a b c), do: {name, expected(), block()}))
+    route(chain, %{"eth_getBlockReceipts" => %{"only" => ["c"]}})
+
+    filter = %{"address" => @wanted, "fromBlock" => hex(number()), "toBlock" => hex(number())}
+
+    assert {:ok, _response, _ctx} =
+             Lasso.RPC.RequestPipeline.execute_via_channels(
+               chain,
+               "eth_getLogs",
+               [filter],
+               %Lasso.RPC.RequestOptions{
+                 profile: "public",
+                 provider_override: "a",
+                 failover_on_override: true,
+                 strategy: :priority,
+                 timeout_ms: 30_000
+               }
+             )
+
+    assert_verdict(:matched, :independent)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"c", "eth_getBlockByNumber"} => 1,
+             {"c", "eth_getBlockReceipts"} => 1
            }
   end
 
@@ -4905,6 +4958,19 @@ defmodule Lasso.Integration.LogEvidenceTest do
   end
 
   defp route(chain, routes), do: reload(chain, %{routes: routes})
+
+  # Reserves one provider for the routes that name it.
+  defp reserve(chain, name, routes) do
+    {:ok, config} = Lasso.Config.ConfigStore.get_chain("public", chain)
+
+    providers =
+      for provider <- config.providers do
+        provider = Map.from_struct(provider)
+        if provider.id == name, do: Map.put(provider, :role, "reserved"), else: provider
+      end
+
+    reload(chain, %{routes: routes, providers: providers})
+  end
 
   # Publishes the chain again with `changes` and the providers it has now.
   defp reload(chain, changes) do

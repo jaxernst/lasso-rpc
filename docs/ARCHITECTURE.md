@@ -823,8 +823,10 @@ WebSocket supplies evidence only as the answering route, and a socket that is do
 for on each fetch. It ranks with `:priority` for a priority request and as load balancing
 otherwise, which spreads the reads. A read is pinned to the channel the selection
 chose and can only be refused, never moved to another provider. A profile whose routes leave no
-provider for all three methods gets no evidence. A request pinned to a provider takes its next
-three candidates instead, so a strict pin reads only its provider. The attempt's own route is
+provider for all three methods gets no evidence. A request pinned to a provider takes, in place
+of the selection, those of its next three candidates that the same narrowed capture holds, so a
+strict pin reads only its provider, and not even that where an evidence method's `only` route
+leaves the provider out or it is reserved for other methods. The attempt's own route is
 added when the narrowed capture still holds its instance, one route per upstream instance,
 opening a channel no request has used yet for at most 500 ms, and the fetch reads the other
 instances in the selection's order, then the answering route, and last, in the same order, every
