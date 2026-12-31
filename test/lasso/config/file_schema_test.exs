@@ -64,6 +64,23 @@ defmodule Lasso.Config.FileSchemaTest do
     assert {:error, :invalid_verify_logs} = Lasso.Fleet.validate_profile_spec(published, false)
   end
 
+  test "retry_null_latest is off unless set, and takes only a boolean", ctx do
+    write_profile(ctx, body())
+    assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
+    assert spec.chains["local"].retry_null_latest == false
+
+    write_profile(ctx, body("url: https://rpc.example.com", "retry_null_latest: true"))
+    assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
+    assert spec.chains["local"].retry_null_latest == true
+
+    write_profile(ctx, body("url: https://rpc.example.com", "retry_null_latest: latest"))
+
+    assert {:error, {:invalid_profile_config, path, _reason}} =
+             FileBackend.load(ctx.backend, "public")
+
+    assert path =~ "retry_null_latest"
+  end
+
   test "shipped profiles pass strict validation", _ctx do
     assert {:ok, profiles} = FileBackend.load_all(%{profiles_dir: "config/profiles"})
     assert Enum.any?(profiles, &(&1.slug == "public"))

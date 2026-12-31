@@ -12,14 +12,40 @@ defmodule Lasso.RPC.MissingBlock do
 
   require LassoCore.Request.Recovery
 
-  @doc "Whether a validated numeric answer needs head evidence for its missing-block decision."
+  @doc """
+  Whether an answer goes through the missing-block decision: any answer at a numeric height,
+  or a null for the `latest` block on a chain that sets `retry_null_latest`.
+  """
+  @spec applies?(map(), term()) :: boolean()
+  def applies?(ctx, outcome), do: not is_nil(height(ctx)) or null_latest?(ctx, outcome)
+
+  @doc "Whether a validated answer needs head evidence for its missing-block decision."
   @spec candidate?(term(), term()) :: boolean()
   def candidate?(%{method: method} = ctx, outcome) do
     answer = answer(outcome)
-    not is_nil(height(ctx)) and (missing?(method, answer) or empty_logs?(method, answer))
+
+    case height(ctx) do
+      nil -> null_latest?(ctx, outcome)
+      _height -> missing?(method, answer) or empty_logs?(method, answer)
+    end
   end
 
   def candidate?(_ctx, _outcome), do: false
+
+  defp null_latest?(%{method: method} = ctx, outcome),
+    do: selector(ctx) == {:latest, true} and checked?(method, answer(outcome))
+
+  defp null_latest?(_ctx, _outcome), do: false
+
+  defp selector(%{block_facts: %{block: {:tag, :latest, nil}}} = ctx),
+    do: {:latest, retry_null_latest?(ctx)}
+
+  defp selector(ctx), do: known_height(ctx)
+
+  defp retry_null_latest?(%{routing_capture: {:ok, _snapshot, %RoutingPlan{} = plan}}),
+    do: plan.retry_null_latest
+
+  defp retry_null_latest?(_ctx), do: false
 
   @doc "Records the first ordinary answer and first missing answer independently of retries."
   @spec observe(map(), map(), map(), HeadSuitability.t() | nil) :: map()
@@ -116,11 +142,11 @@ defmodule Lasso.RPC.MissingBlock do
     )
   end
 
-  @doc "The numeric selector and scoped evidence for the recovery decision."
+  @doc "The block selector and scoped evidence for the recovery decision."
   @spec recovery_evidence(map(), HeadSuitability.t() | nil, map()) ::
-          {{:some, non_neg_integer()} | :none,
+          {Recovery.selector(),
            {:some, {Recovery.head(), LassoCore.Budget.endpoint_key()}} | :none}
-  def recovery_evidence(ctx, head, channel), do: {known_height(ctx), core_head(head, channel)}
+  def recovery_evidence(ctx, head, channel), do: {selector(ctx), core_head(head, channel)}
 
   defp kind({:ok, %Success{}}), do: :success
   defp kind({:error, %Error{category: :block_not_available}}), do: :block_not_available
