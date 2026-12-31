@@ -713,7 +713,7 @@ defmodule Lasso.ChainSleepIntegrationTest do
     assert %{"method" => "eth_subscription"} = Jason.decode!(raw)
   end
 
-  test "a socket parked for a rejected key isn't redialled when another profile's chain wakes, nor when its own sleeps and wakes",
+  test "a rejected key stays parked on wakes but a publication retries an awake socket",
        %{dir: dir, rows: rows} do
     ws_upstream!(rows, WSCloser, %{code: 1008, reason: "Invalid API key"})
     keyed!(dir, ["keyed1"])
@@ -724,30 +724,47 @@ defmodule Lasso.ChainSleepIntegrationTest do
     handler = {__MODULE__, make_ref()}
 
     :ok =
-      :telemetry.attach(
+      :telemetry.attach_many(
         handler,
-        [:lasso, :websocket, :disconnected],
-        fn _, _, metadata, _ -> send(test_pid, {:close_match, Map.get(metadata, :matched)}) end,
+        [[:lasso, :websocket, :disconnected], [:lasso, :chain, :slept], [:lasso, :chain, :woke]],
+        fn
+          [:lasso, :websocket, :disconnected], _, %{matched: :auth}, _ ->
+            send(test_pid, :auth_close)
+
+          [:lasso, :chain, event], _, %{profile: "public", chain_id: 8453}, _ ->
+            send(test_pid, {:public_chain, event})
+
+          _, _, _, _ ->
+            :ok
+        end,
         nil
       )
 
     on_exit(fn -> :telemetry.detach(handler) end)
 
     keep = keep_awake("/rpc/base", 2_000)
+    assert_receive {:public_chain, :woke}, 1_000
     assert_receive {:ws_open, ^mine, _}, 2_000
-    assert_receive {:close_match, :auth}, 1_000
+    assert_receive :auth_close, 1_000
     refute_receive {:ws_open, ^mine, _}, 800
 
-    keyed!(dir, ["keyed1", "keyed2"])
-    assert :ok = ConfigStore.reload()
     assert %{"result" => "0x1"} = rpc("/rpc/profile/keyed1/base", "eth_getBalance", @balance)
     refute_receive {:ws_open, ^mine, _}, 1_000
     Task.await(keep, 10_000)
 
-    assert_receive {:chain, :slept}, 4 * @sleep_after_ms
-    assert %{"result" => "0x1"} = rpc("/rpc/base", "eth_getBalance", @balance)
-    assert_receive {:chain, :woke}, 1_000
+    assert_receive {:public_chain, :slept}, 4 * @sleep_after_ms
+    keyed!(dir, ["keyed1", "keyed2"])
+    assert :ok = ConfigStore.reload()
+    refute_receive {:ws_open, ^mine, _}, 500
+
+    keep = keep_awake("/rpc/base", 2_500)
+    assert_receive {:public_chain, :woke}, 1_000
     refute_receive {:ws_open, ^mine, _}, 1_000
+
+    keyed!(dir, ["keyed1", "keyed2", "keyed3"])
+    assert :ok = ConfigStore.reload()
+    assert_receive {:ws_open, ^mine, _}, 2_000
+    Task.await(keep, 10_000)
   end
 
   test "a wait the provider asked for isn't cut short by a subscription's wake, on another profile's chain or its own",
