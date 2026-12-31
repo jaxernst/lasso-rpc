@@ -86,14 +86,17 @@ defmodule Lasso.RPC.HedgePolicy do
 
   # A provider that is behind answers these with an empty list, so they need a known height. It
   # answers any other read of a numbered block with an error or a null, which never ends the read.
-  # Equal heads say nothing about which block two providers call safe or finalized.
+  # Equal heads say nothing about which block two providers call safe or finalized, nor about a
+  # block parameter Lasso can't read, such as null, which a provider may take for the latest.
   defp needed_head(%{method: method, block_facts: facts} = ctx, first) do
+    exact? = Analysis.selector_class(method, facts) in [:number, :hash]
+
     case HeadSuitability.requirement(method, facts, nil) do
       {:request_height, height} when method in @empty_when_behind -> height
       _no_height when method in @empty_when_behind -> :unknown
       {:request_height, _height} -> :any
       :at_head -> head(ctx, first) || :unknown
-      nil -> if Analysis.selector_class(method, facts) == :moving, do: :unknown, else: :any
+      nil -> if exact?, do: :any, else: :unknown
     end
   end
 
