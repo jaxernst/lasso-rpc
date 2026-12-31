@@ -238,16 +238,15 @@ and `eth_getFilterLogs`; 10 s for `eth_getProof` and any other method; 30 s for
 request past its deadline gets `-32007`.
 
 - A read can try up to three providers inside its deadline. When another provider
-  could answer, the first try waits at most 60% of the deadline and never more than
-  30 s, then Lasso gives up on it and asks the next provider with the time left. A
-  provider that hangs holds a read for at most 30 s, and the given-up try doesn't
-  count against its circuit breaker. Each try of an `eth_sendRawTransaction` also
-  waits at most 30 s.
-- So with more than one provider, a read that takes T seconds on every provider,
-  with T over 30, needs a limit of at least T + 30 s. Under a 60 s limit, a read
-  that takes 40 s everywhere fails with `-32007`; under 71 s it answers after
-  about 70 s, from the second provider. With one provider, the limit itself is
-  enough.
+  could answer, the first try waits at most 60% of the deadline, then Lasso gives up
+  on it and asks the next provider with the time left. A longer timeout therefore
+  also lets a provider that hangs hold a read for longer: 36 s of a 60 s limit. The
+  given-up try doesn't count against its circuit breaker. Each try of an
+  `eth_sendRawTransaction` waits at most 60% of the time left.
+- So with more than one provider, set the limit to at least 1.7 times what the read
+  takes. Under a 60 s limit, a read that takes 40 s on every provider fails with
+  `-32007`; under 70 s the first provider has 42 s and answers. With one provider,
+  the limit itself is enough.
 - Set your client's own timeout above the deadline, or it hangs up first. A load
   balancer or proxy in front of Lasso with a 60 s idle limit cuts a longer request
   whatever Lasso allows, so raise its limit too. Over HTTP/2, Lasso can't raise
@@ -262,6 +261,7 @@ request past its deadline gets `-32007`.
   Lasso's own head polls, subscription backfill and latency hedges keep the defaults.
 - A load or reload fails, naming the field, on a key that is neither a method name nor
   `"*"`, or a value outside 1 to 300000.
+  Lasso also refuses a profile that a host application publishes with one of these.
 
 ### Monitoring
 

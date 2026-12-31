@@ -98,8 +98,8 @@ explicitly allow only the headers the upstream contract requires.
 
 Lasso applies a single method-specific deadline to each JSON-RPC item. Replay-safe
 reads may dispatch to as many as three distinct eligible channels within that
-deadline; the first attempt receives at most 60% of the original budget, and at
-most 30 s, so that fallback retains time. Filter creation and consumption,
+deadline; the first attempt receives at most 60% of the original budget so that
+fallback retains time. Filter creation and consumption,
 subscriptions, and unknown methods receive one dispatch. A registered
 transaction send may send the same signed bytes up to three times, one provider
 at a time, within the deadline; a quota refusal, or a `-32601` to

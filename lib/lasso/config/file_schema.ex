@@ -118,6 +118,13 @@ defmodule Lasso.Config.FileSchema do
 
   def validate_legacy!(_body), do: invalid!("profile", "expected a mapping")
 
+  @doc "Whether a chain's `timeouts` pass the file's rules, for a profile published without a file."
+  @spec timeouts?(term()) :: boolean()
+  def timeouts?(timeouts) when is_map(timeouts),
+    do: Enum.all?(timeouts, fn {key, value} -> timeout_key?(key) and timeout?(value) end)
+
+  def timeouts?(_timeouts), do: false
+
   @spec validate_body!(term()) :: :ok
   def validate_body!(body) do
     unless is_map(body) and Map.keys(body) == ["chains"],
@@ -247,18 +254,22 @@ defmodule Lasso.Config.FileSchema do
   end
 
   defp validate!(value, :method, path) do
-    unless is_binary(value) and value =~ ~r/^(\*|[A-Za-z][A-Za-z0-9_]*)$/,
+    unless timeout_key?(value),
       do: invalid!(path, ~s(expected a JSON-RPC method name, or "*" for every other method))
   end
 
   defp validate!(value, :timeout, path) do
-    unless is_integer(value) and value > 0 and value <= @max_timeout_ms,
+    unless timeout?(value),
       do:
         invalid!(
           path,
           "expected milliseconds from 1 to #{@max_timeout_ms}; found #{found_number(value)}"
         )
   end
+
+  defp timeout_key?(key), do: is_binary(key) and key =~ ~r/^(\*|[A-Za-z][A-Za-z0-9_]*)$/
+
+  defp timeout?(value), do: is_integer(value) and value > 0 and value <= @max_timeout_ms
 
   # A retired field still loads so an upgrade never takes a profile offline; the
   # loader warns that it has no effect.

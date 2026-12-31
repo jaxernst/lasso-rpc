@@ -132,22 +132,21 @@ defmodule Lasso.MethodTimeoutsTest do
     assert_receive {:polled, :success, 0x100}, 5_000
   end
 
-  @tag timeout: 90_000
-  test "a long timeout keeps a hung first upstream for 30 s, then the next one answers", %{
+  test "a hung first upstream gets 60% of the timeout, then the next one answers", %{
     chain: chain
   } do
-    put_chain(chain, %{"eth_getBalance" => 100_000})
-    hung = add_upstream(chain, "hung", 1, 120_000)
+    put_chain(chain, %{"eth_getBalance" => 5_000})
+    hung = add_upstream(chain, "hung", 1, 10_000)
     ready = add_upstream(chain, "ready", 2, 0)
 
     started = System.monotonic_time(:millisecond)
-    response = rpc(chain, "eth_getBalance", [@address, "0x1"], 90_000)
+    response = rpc(chain, "eth_getBalance", [@address, "0x1"])
     elapsed = System.monotonic_time(:millisecond) - started
 
     expected = "0x" <> Base.encode16(ready, case: :lower)
     assert %{"result" => ^expected} = response
     assert_received {:called, ^hung}
-    assert elapsed in 29_500..35_000, "answered after #{elapsed} ms"
+    assert elapsed in 2_900..4_500, "answered after #{elapsed} ms"
   end
 
   @tag :slow

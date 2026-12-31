@@ -14,9 +14,6 @@ defmodule LassoCore.Budget do
   @minimum_attempt_ms 25
   @max_candidate_admissions 16
   @max_replay_safe_dispatches 3
-  # A hung upstream holds a long read or a send no longer than this before the next is tried.
-  # It is above 60% of every default timeout, so only a longer configured timeout reaches it.
-  @attempt_cap_ms 30_000
 
   @type execution_safety ::
           :replay_safe
@@ -198,18 +195,14 @@ defmodule LassoCore.Budget do
 
   # Leave time for sequential alternatives and the final evidence lookup.
   defp attempt_timeout_ms(%{execution_safety: :raw_transaction_broadcast}, remaining_ms, _),
-    do: max(@minimum_attempt_ms, min(share(remaining_ms, 60), @attempt_cap_ms))
+    do: max(@minimum_attempt_ms, share(remaining_ms, 60))
 
   defp attempt_timeout_ms(
          %{execution_safety: :replay_safe, dispatch_count: 1},
          remaining_ms,
          :fallback_available
        ),
-       do:
-         min(
-           remaining_ms,
-           max(@minimum_attempt_ms, min(share(remaining_ms, 60), @attempt_cap_ms))
-         )
+       do: min(remaining_ms, max(@minimum_attempt_ms, share(remaining_ms, 60)))
 
   defp attempt_timeout_ms(_budget, remaining_ms, _fallback), do: remaining_ms
 

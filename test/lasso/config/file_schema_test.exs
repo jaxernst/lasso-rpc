@@ -87,6 +87,27 @@ defmodule Lasso.Config.FileSchemaTest do
     end
   end
 
+  test "a published profile's timeouts follow the same rules as a file's", ctx do
+    write_profile(ctx, body())
+    assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
+    publish = &Lasso.Fleet.validate_profile_spec(put_in(spec.chains["local"].timeouts, &1), false)
+
+    assert :ok = publish.(%{})
+    assert :ok = publish.(%{"eth_getLogs" => 60_000, "*" => 300_000})
+
+    for timeouts <- [
+          %{"eth_getLogs" => "60000"},
+          %{"*" => 0},
+          %{"*" => 300_001},
+          %{"eth_*" => 1_000},
+          %{eth_getLogs: 60_000},
+          [{"eth_getLogs", 60_000}],
+          nil
+        ] do
+      assert {:error, :invalid_timeouts} = publish.(timeouts)
+    end
+  end
+
   test "verify_logs is off unless set, and an unknown level is refused by name", ctx do
     write_profile(ctx, body())
     assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
