@@ -553,6 +553,7 @@ If no candidate fits when the wait ends, the read carries on without a hedge and
 - Any other failed hedge was its provider's turn, and the walk moves past it. If its error is the last result the read has, that is what the client gets.
 - A null block is never returned from a hedge while another provider is known to have reached that block. If one of those providers is ready, the read asks only them next. If none is, the hedge's provider keeps its ordinary turn.
 - When the first provider answers null for a block another provider is known to have, the read makes the [extra attempt](#missing-block-failover) such a null gets, with all the time it would have without hedging. A hedge that is still out is cancelled first, unless its answer has already arrived, which the read then returns. So the same provider can be asked twice, and the time the hedge had already spent is lost.
+- If the hedge was refused for its rate, its provider rests and that extra attempt goes to another one. When the attempt finds no block, the read ends in an error the client can retry, not in the first null, because the resting provider might have had the block.
 
 **The cancelled attempt** counts as neither a failure nor a success for its provider. Its circuit, latency evidence and rate-limit state do not move, and its connection and capacity are released.
 
@@ -560,7 +561,7 @@ If no candidate fits when the wait ends, the read carries on without a hedge and
 
 - Because a cancelled attempt is neutral, a hanging provider is not pushed down by the reads hedged away from it. While it hangs and stays first, each read waits `hedge_after_ms` and costs one extra request.
 - With hedging on, a read can fail when the first provider hangs, the extra request fails (it times out, finds the block missing or is rate limited), and the last provider looks ready but is broken, though a second try at the hedged one might have worked. The client gets an error, never an empty answer in its place.
-- A hedge that is rate limited rests its provider as any request would. A read that follows can fail when the first provider hangs and every other one is broken, though without hedging the rested provider might not have been asked until it could answer.
+- A hedge that is rate limited rests its provider as any request would. The same read can then end in a retryable error where it would have ended in a null or found the block without hedging. A read that follows can fail when the first provider hangs and every other one is broken, though without hedging the rested provider might not have been asked until it could answer.
 - A read is not hedged over a WebSocket that is not yet connected. Lasso spends no more than about 25 ms opening a connection for a hedge, and after that sends it only over one that is already open.
 - A read of `latest`, a log search or a block-receipts read is not hedged to a provider with no known head, nor a log search to one with no known span.
 

@@ -12,6 +12,7 @@ defmodule Lasso.Harness.HedgedReadTest do
   @balance "eth_getBalance"
   @answer {:answer, "0x20"}
   @broken {:status, 503, [], "unavailable"}
+  @late_null {:slow, 600, {:answer, nil}}
   @busy {:status, 429, [{"retry-after", "30"}], "Too Many Requests"}
   @latest %{"block_time_ms" => 2_000, "monitoring" => %{"http_heads_interval_ms" => 600_000}}
   # A log search is hedged only to a provider with a known span.
@@ -633,25 +634,35 @@ defmodule Lasso.Harness.HedgedReadTest do
       assert {hedged.reply, hedged.calls} == {{:ok, block}, [1, 1]}
     end
 
-    test "a refusal the hedge already has rests its provider before the null is recovered" do
+    # The refusal rests the second provider, so the recovery asks the third. The second might have
+    # had the block, so the third's null must not become the read's answer.
+    test "a null is no answer after the hedge was refused and the recovery finds nothing" do
+      hedged = heads([nil, 10_001, 10_001], &block(&1, [@late_null, @busy, {:answer, nil}]))
+      assert retryable?(hedged.reply), inspect(hedged)
+      assert hedged.calls == [1, 1, 1]
+    end
+
+    # The request is held from the null at 600 ms until 1.1 s, and the refusal comes at 800 ms.
+    test "a null is no answer when the refusal is found as the hedge is called back" do
+      actions = [@late_null, {:slow, 500, @busy}, {:answer, nil}]
+      hedged = held_at_null(fn -> heads([nil, 10_001, 10_001], &block(&1, actions)) end)
+      assert retryable?(hedged.reply), inspect(hedged)
+      assert hedged.calls == [1, 1, 1]
+    end
+
+    test "a null is no answer when only the provider that refused the hedge might have the block" do
+      hedged = heads([nil, 10_001], &block(&1, [@late_null, @busy]))
+      assert retryable?(hedged.reply), inspect(hedged)
+    end
+
+    test "a null is recovered from a third provider after the hedge was refused" do
       block = fresh("eth_getBlockByNumber", "0x2710")
-      null = {:slow, 600, {:answer, nil}}
 
-      today =
-        heads([nil, 10_001], nil, fn world ->
-          params = ["0x2710", false]
-          resting = List.last(world.fleets)
-
-          assert %{"error" => _} =
-                   pinned(world, resting, "eth_getBlockByNumber", params, @busy).body
-
-          block(world, [null, {:answer, block}])
-        end)
-
-      late = [{1_000, {:slow, 500, @busy}}, {:infinity, {:answer, block}}]
-      hedged = held_at_null(fn -> heads([nil, 10_001], &block(&1, [null, late])) end)
-      [1, recovered] = today.calls
-      assert {hedged.reply, hedged.calls} == {today.reply, [1, 1 + recovered]}
+      for {refusal, run} <- [{@busy, & &1.()}, {{:slow, 500, @busy}, &held_at_null/1}] do
+        actions = [@late_null, refusal, {:answer, block}]
+        hedged = run.(fn -> heads([nil, 10_001, 10_001], &block(&1, actions)) end)
+        assert {hedged.reply, hedged.calls} == {{:ok, block}, [1, 1, 1]}
+      end
     end
 
     # The second takes no hedge and is next in the walk, so the null asks it and not the third.
@@ -1005,7 +1016,7 @@ defmodule Lasso.Harness.HedgedReadTest do
 
     Settle.await("the read waits again", fn ->
       case Process.info(reader, :current_function) do
-        {:current_function, {Lasso.RPC.RequestOwner, :await, 2}} -> {:ok, :waiting}
+        {:current_function, {Lasso.Core.Request.RequestOwner, :await, 2}} -> {:ok, :waiting}
         other -> other
       end
     end)

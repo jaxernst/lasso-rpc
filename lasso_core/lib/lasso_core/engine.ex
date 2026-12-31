@@ -67,6 +67,7 @@ defmodule LassoCore.Engine do
   Missing-block recovery sends as it would alone, so a hedge that is still out is first called
   back with `{:recall, id}`: the runner stops it and reports how it ended. An answer it already
   had finishes the request; anything else is dropped with `:ask_again` before the recovery goes.
+  After a hedge's rate limit, a recovery that fails ends in a retryable error, not the original.
   A `{:cancel, id, reason}` for a kept result, or for an answer another replaced, releases it.
 
   A `settle: {:log_quorum, settings}` policy settles a numeric `eth_getLogs` range of at least
@@ -137,6 +138,7 @@ defmodule LassoCore.Engine do
       max_sends: max_sends,
       hedge_after_us: wait,
       kept: [],
+      limited: false,
       pending: [],
       next_id: 1,
       sends: 0,
@@ -407,6 +409,7 @@ defmodule LassoCore.Engine do
          now_us
        ) do
     deadline = cutoff - @recovery_margin_us
+    state = %{state | original: {:attempt, id}}
 
     cond do
       sends >= cap ->
@@ -417,7 +420,7 @@ defmodule LassoCore.Engine do
 
       true ->
         cancels = :lists.map(fn kept_id -> {:cancel, kept_id, :winner} end, kept)
-        state = %{state | original: {:attempt, id}, deadline_us: deadline, kept: []}
+        state = %{state | deadline_us: deadline, kept: []}
         {state, commands} = advance(%{state | binding: {:next, {:recover, routes}}}, now_us)
         {state, cancels ++ commands}
     end
@@ -539,6 +542,7 @@ defmodule LassoCore.Engine do
 
   defp hedged(%{pending: pending, sends: sends, original: original} = state, id, result, now_us) do
     state = if released?(result), do: %{state | sends: sends - 1}, else: state
+    state = %{state | limited: match?({:failure, _, :rate_limit, _, _}, result)}
     ended = if original == :none, do: Hedge.ended(result), else: :ask_again
 
     {state, cancels} =
@@ -679,6 +683,16 @@ defmodule LassoCore.Engine do
   defp finish(%{quorum: %{lane: :open}} = state, reply, reason)
        when reason not in [:caller, :revoked],
        do: unanswered(state, reply, reason)
+
+  # The hedge's rate limit may have kept the recovery from a provider that has the block.
+  defp finish(%{limited: true, original: {:attempt, id} = reply} = state, reply, reason) do
+    {cancel, ending} = ending(state, reply, reason)
+
+    {state, commands} =
+      close(state, {:local, :upstream_attempts_exhausted}, cancel, ending, :none)
+
+    {state, [{:cancel, id, :winner} | commands]}
+  end
 
   defp finish(state, reply, reason) do
     {cancel, ending} = ending(state, reply, reason)

@@ -200,7 +200,7 @@ defmodule Lasso.RPC.RequestRunner do
     sent(%{state | walk: %{walk | rest: walk.source}}, id, :next, observed, report)
   end
 
-  # A stopped attempt keeps the outcome it already had, and is reported like any other.
+  # A reply that had already arrived is reported. Anything else is cancelled, a queued timeout too.
   defp execute({:recall, id}, state) do
     {attempt, running} = Map.pop!(state.running, id)
     outcome = RequestOwner.stop(owners(state), id, :superseded)
@@ -554,7 +554,7 @@ defmodule Lasso.RPC.RequestRunner do
         if unsent?, do: discard(state, walk), else: dropped(state, observed, walk)
 
       # The walk's own answer, which a second attempt's replaced.
-      _ when reason == :winner and is_map_key(attempts, id) ->
+      _ when reason == :winner and state.recovery == nil and is_map_key(attempts, id) ->
         walk = %{state.walk | attempt: Map.fetch!(attempts, id)}
         walk = Shell.effect({:release_answer, :qualified, :superseded}, walk)
         %{state | walk: Shell.effect(:note_alternate_latency, walk)}
@@ -1154,6 +1154,14 @@ defmodule Lasso.RPC.RequestRunner do
       )
 
   defp alternate_failed(state, _attempt), do: state
+
+  # After a hedge's rate limit. The alternate's failure has been noted, so it is no fallback here.
+  defp finish({:local, :upstream_attempts_exhausted} = reply, _, %{recovery: {_, why}} = state)
+       when why != :caller_gone do
+    :ok = NullRecovery.decision(state.walk.ctx, why)
+    walk = Shell.effect({:release_answer, :held, :null_recovery_discarded}, state.walk)
+    finish(reply, :winner, %{state | recovery: nil, fallback: nil, walk: walk})
+  end
 
   # A held logs answer is released when an alternate that matched the evidence replaces it.
   # However else the request ends, a live caller gets it unverified, or the dispute error when
