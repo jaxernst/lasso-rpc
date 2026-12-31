@@ -37,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Two answers change for signed transactions sent by a method Lasso doesn't know.** What `eth_sendRawTransaction` returns is unchanged, except when a contract's revert names a quota or a rate limit: that is now handled like any other revert, so it counts toward the three sends and is followed by a lookup of the transaction. These changes are for a method Lasso recognizes as a send only by the signed bytes in it, which it still sends only once.
   - Refused with used-up wording that Lasso didn't recognize before, such as `Insufficient credits`, at HTTP 200 or 500 or over WebSocket, it now returns the provider's refusal instead of an indeterminate outcome. The refusal is the provider's word, not proof that the transaction was never broadcast.
   - Refused with used-up wording at HTTP 502, 503 or 504, it now always ends indeterminate. Before, wording Lasso recognized returned the refusal.
+- **A subscription no provider can serve is refused at once.** When no provider the chain uses for `eth_subscribe` has a WebSocket URL, the client gets `-32000` with `data.reason: "no_websocket_provider"` instead of waiting about four seconds for a timeout. The refusal is permanent until the configuration changes, so retrying doesn't help. A WebSocket provider that is connecting, refused, resting or behind an open circuit doesn't cause it: those subscriptions still wait, and can be retried after a timeout. See [subscription errors](docs/API_REFERENCE.md#subscription-errors).
 
 ### Fixed
 
