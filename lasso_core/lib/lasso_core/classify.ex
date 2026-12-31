@@ -216,6 +216,9 @@ defmodule LassoCore.Classify do
     "response size exceeded"
   ]
 
+  @one_request_patterns @result_size_violation_patterns ++
+                          ["per request", "single request", "block range"]
+
   # Parameter validation errors that providers return (often under -32000 instead of -32602).
   # These are request-caused — the caller sent malformed or invalid parameters.
   @invalid_params_patterns [
@@ -547,7 +550,14 @@ defmodule LassoCore.Classify do
   defp do_categorize(code, message) when is_binary(message) do
     {message, complete?} = claim_message(message)
 
+    # A spent allowance is a rest under any code that reaches here, even when its wording also
+    # names a plan tier.
+    spent? = plan_spent?(message) and not contains_any?(message, ["revert"])
+
     case classify_message(message) do
+      {category, _claim} when spent? and category in [nil, :capability_violation] ->
+        {:rate_limit, :message_pattern, :unknown}
+
       {nil, _claim} ->
         {classify_by_code(code), :code_based, :unknown}
 
@@ -584,6 +594,32 @@ defmodule LassoCore.Classify do
       categorize_with_path(code, message, data) == {:capability_violation, :message_pattern}
   end
 
+  @per_second_or_minute ~r/\bper[\s-]+(?:second|minute|sec|min)\b|\/\s*(?:second|minute|sec|min)\b|\b(?:rps|rpm)\b/
+
+  @quota_scope ~r/daily|monthly|quota|credits|plan allowance|usage limit for your current plan|billing period/
+
+  # An allowance is named by the usage it counts. A day, month or plan alone can also bound one
+  # request, such as its batch or gas. When unsure, don't match: a miss costs a short rest that
+  # doubles, a false match costs an hour.
+  @allowance_scope Regex.compile!(
+                     "\\b(?:daily|monthly) (?:free )?(?:compute |api )?" <>
+                       "(?:requests?|calls?|units?|cus?|credits?|usage|capacity|" <>
+                       "quota|allowance|limit)\\b|" <>
+                       "\\bcredits?\\b|\\bplan allowance\\b|" <>
+                       "\\b(?:request limit|usage|usage limit|quota|allowance) " <>
+                       "(?:for|of|on) (?:your|the) (?:current )?plan\\b|" <>
+                       "\\b(?:requests?|calls?|units?|limit|quota|allowance)" <>
+                       "(?: per | this | for the | for this |\\s*/\\s*)(?:day|month)\\b",
+                     ""
+                   )
+
+  @one_request_scope Regex.compile!(
+                       "\\b(?:ranges?|intervals?|blocks|older than|batch(?:es)?|block count|" <>
+                         "size|payload|gas|depth|lookback|simulat\\w*|" <>
+                         "per[\\s-]+(?:request|call|query))\\b",
+                       ""
+                     )
+
   @doc """
   Returns true when a response unambiguously reports an exhausted allowance.
 
@@ -599,19 +635,47 @@ defmodule LassoCore.Classify do
   def quota_exhausted?(%{"message" => message}) when is_binary(message),
     do: quota_exhausted?(message)
 
-  def quota_exhausted?(message) when is_binary(message) do
-    message = message |> bounded_message() |> String.downcase()
-
-    :lists.any(&affirmative_quota_exhaustion?/1, String.split(message, ~r/[.;!]|\bbut\b/))
-  end
+  def quota_exhausted?(message) when is_binary(message),
+    do: message |> bounded_message() |> String.downcase() |> spent_clause?(@quota_scope)
 
   def quota_exhausted?(_value), do: false
+
+  @doc """
+  Returns true when a response plainly reports a spent plan, which rests for an hour: HTTP
+  402, or wording that says a day's, a month's or a plan's allowance, or the credits, are
+  used up.
+
+  Anything unclear does not qualify and keeps the ordinary retry cadence: a quota with no
+  day, month, plan or credits named, any limit per second or per minute, a plan's limit that
+  doesn't say it counts usage, and any refusal about one request's size, range, age, gas or
+  results.
+  """
+  @spec plan_spent?(integer() | String.t() | nil) :: boolean()
+  def plan_spent?(402), do: true
+
+  def plan_spent?(message) when is_binary(message) do
+    message = message |> bounded_message() |> String.downcase()
+
+    spent_clause?(message, @allowance_scope) and
+      not contains_any?(message, @one_request_patterns) and
+      not Regex.match?(@one_request_scope, message) and
+      not Regex.match?(@per_second_or_minute, message)
+  end
+
+  def plan_spent?(_value), do: false
 
   @doc "Identifies provider billing vocabulary rather than sender-balance wording."
   @spec provider_billing?(binary()) :: boolean()
   def provider_billing?(message), do: Regex.match?(@provider_billing_pattern, message)
 
-  defp affirmative_quota_exhaustion?(clause) do
+  defp spent_clause?(message, scope) do
+    :lists.any(
+      &affirmative_quota_exhaustion?(&1, scope),
+      String.split(message, ~r/[.;!]|\bbut\b/)
+    )
+  end
+
+  defp affirmative_quota_exhaustion?(clause, scope) do
     negated? = Regex.match?(~r/\b(?:not|never|without)\b|\b\w+n(?:'|’)t\b/, clause)
 
     exhausted? =
@@ -625,18 +689,7 @@ defmodule LassoCore.Classify do
         "used up"
       ])
 
-    quota_scope? =
-      contains_any?(clause, [
-        "daily",
-        "monthly",
-        "quota",
-        "credits",
-        "plan allowance",
-        "usage limit for your current plan",
-        "billing period"
-      ])
-
-    exhausted? and quota_scope? and not negated?
+    exhausted? and Regex.match?(scope, clause) and not negated?
   end
 
   @doc """
