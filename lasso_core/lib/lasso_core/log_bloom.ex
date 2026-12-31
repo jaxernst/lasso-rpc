@@ -25,7 +25,6 @@ defmodule LassoCore.LogBloom do
   @typep bits :: {0..2047, 0..2047, 0..2047}
 
   @zero <<0::2048>>
-  @ones List.to_tuple(for byte <- 0..255, do: byte |> Integer.digits(2) |> Enum.sum())
 
   @doc "The bits of a filter, given the hash of each value in each of its groups of alternatives."
   @spec compile([[<<_::256>>]]) :: compiled()
@@ -71,6 +70,6 @@ defmodule LassoCore.LogBloom do
     bit == 1
   end
 
-  defp ones(<<byte, rest::binary>>, count), do: ones(rest, count + elem(@ones, byte))
+  defp ones(<<bit::1, rest::bitstring>>, count), do: ones(rest, count + bit)
   defp ones(<<>>, count), do: count
 end

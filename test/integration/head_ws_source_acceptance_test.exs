@@ -140,6 +140,9 @@ defmodule Lasso.RPC.HeadWsSourceAcceptanceTest do
 
     [%{hash: hash}] = HeldHeaders.at(chain, 100)
     assert HeldHeaders.on_chain?(chain, hash)
+
+    assert :ok = ChainHelper.remove_chain(profile, chain)
+    assert HeldHeaders.at(chain, 100) == []
   end
 
   test "dashboard attributes a delivered head to its remote member and active profile instance",
