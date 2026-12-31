@@ -1,10 +1,20 @@
 %% LassoCore.Breaker: each term after the first is {Function, Args, Result}. Failure rules are
 %% read from main c37a86cfd lib/lasso/core/support/circuit_breaker.ex, handle_failure/2
-%% (1630-1750). A success clears a closed breaker's failures and closes an open or half-open one.
+%% (1630-1750). A success closes an open or half-open breaker and clears a closed one's failures,
+%% except a system success that follows a client failure with no success between them.
 {module,'Elixir.LassoCore.Breaker'}.
-{success,[closed],{ok,clear_failures}}.
-{success,[open],{ok,close}}.
-{success,[half_open],{ok,close}}.
+{success,[closed,client,false],{ok,clear_failures}}.
+{success,[closed,client,true],{ok,clear_failures}}.
+{success,[closed,system,false],{ok,clear_failures}}.
+{success,[closed,system,true],{ok,keep_failures}}.
+{success,[open,client,true],{ok,close}}.
+{success,[open,system,true],{ok,close}}.
+{success,[half_open,client,false],{ok,close}}.
+{success,[half_open,system,true],{ok,close}}.
+{'client_failed?',[client,false],{ok,true}}.
+{'client_failed?',[client,true],{ok,true}}.
+{'client_failed?',[system,false],{ok,false}}.
+{'client_failed?',[system,true],{ok,true}}.
 {failure,[closed,4,5],{ok,{open,5}}}.
 {failure,[closed,3,5],{ok,{count,4}}}.
 {failure,[closed,0,1],{ok,{open,1}}}.

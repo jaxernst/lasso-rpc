@@ -92,6 +92,63 @@ defmodule Lasso.RPC.ClientHeadObservationTest do
     HttpStrategy.stop(state)
   end
 
+  test "a head poll reports its completion only when it reached the upstream", %{chain: chain} do
+    setup_providers([
+      %{id: "poll-telemetry", priority: 1, behavior: :healthy, background_observations: false}
+    ])
+
+    [{mock_pid, _}] = Registry.lookup(Lasso.Registry, {:http_provider, "poll-telemetry"})
+
+    :sys.replace_state(
+      mock_pid,
+      &%{&1 | behavior: {:conditional, fn _, _, _ -> {:ok, "0x64"} end}}
+    )
+
+    instance_id = Catalog.lookup_instance_id("public", chain, "poll-telemetry")
+    test_pid = self()
+    handler = make_ref()
+
+    :telemetry.attach(
+      handler,
+      [:lasso, :block_sync, :poll, :completed],
+      fn _event, _measurements, meta, _ -> send(test_pid, {:poll_completed, meta}) end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    for {provider_id, reached?} <- [{"poll-telemetry", true}, {"unlisted-provider", false}] do
+      {:ok, state} =
+        HttpStrategy.start(chain, instance_id,
+          parent: self(),
+          poll_interval_ms: 10_000,
+          route_resolver: fn _, _ -> {:ok, "public", provider_id} end
+        )
+
+      assert {:polling, state} = HttpStrategy.poll(state)
+
+      assert_receive {:http_strategy, :poll_result, ^instance_id, owner_id, owner_pid, outcome},
+                     5_000
+
+      assert {:ok, state} =
+               HttpStrategy.handle_message({:poll_result, owner_id, owner_pid, outcome}, state)
+
+      HttpStrategy.stop(state)
+
+      if reached? do
+        assert_received {:poll_completed,
+                         %{
+                           instance_id: ^instance_id,
+                           provider_id: ^provider_id,
+                           outcome: :success,
+                           height: 100
+                         }}
+      end
+
+      refute_received {:poll_completed, %{instance_id: ^instance_id}}
+    end
+  end
+
   test "malformed and oversized client head responses do not publish evidence", %{chain: chain} do
     setup_providers([
       %{id: "client-head-bounds", priority: 1, behavior: :healthy, background_observations: false}

@@ -261,6 +261,26 @@ defmodule Lasso.RPC.RequestPipelineGlobalPublicationTest do
              RequestTerminals.recorded(ctx)
   end
 
+  @tag global_mode: true
+  test "a refused block choice is counted once by reason, mode, profile and chain", %{
+    chain: chain
+  } do
+    handler = attach_refusals()
+    publish(chain, 101, System.system_time(:second) - 120)
+    assert {:error, %Error{data: %{reason: "block_stale"}}, ctx} = request(chain)
+    chain_id = ctx.chain_id
+
+    assert_receive {:refused, ^handler, %{count: 1},
+                    %{
+                      reason: "block_stale",
+                      mode: "global",
+                      profile: "public",
+                      chain_id: ^chain_id
+                    }}
+
+    refute_receive {:refused, ^handler, _, %{chain_id: ^chain_id}}
+  end
+
   test "an in-flight unprotected response cannot escape after activation", %{chain: chain} do
     observer = self()
 
@@ -419,6 +439,23 @@ defmodule Lasso.RPC.RequestPipelineGlobalPublicationTest do
              request(chain, "eth_blockNumber", [], %{"bad" => "id"})
 
     assert ctx.request.budget.dispatch_count == 0
+  end
+
+  defp attach_refusals do
+    handler = make_ref()
+    test = self()
+
+    :telemetry.attach(
+      handler,
+      [:lasso, :rpc, :head_policy, :refused],
+      fn _, measurements, metadata, _ ->
+        send(test, {:refused, handler, measurements, metadata})
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+    handler
   end
 
   defp node_id, do: Lasso.Cluster.Topology.self_node_id()

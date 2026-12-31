@@ -16,17 +16,16 @@ defmodule Lasso.Providers.ChainIdentityTest do
     assert ChainIdentity.check(id, :ws) == :ok
   end
 
-  test "rejection is isolated by instance and transport", %{
+  test "rejection covers both transports and is isolated by instance", %{
     id: id,
     snapshot: snapshot
   } do
     ChainIdentity.record(ChainIdentity.capture(id, snapshot), :rejected)
 
-    assert ChainIdentity.check(id, :http) ==
-             {:error, :chain_identity_rejected}
-
-    assert ChainIdentity.check(id, :ws) == :ok
+    assert ChainIdentity.check(id, :http) == {:error, :chain_identity_rejected}
+    assert ChainIdentity.check(id, :ws) == {:error, :chain_identity_rejected}
     assert ChainIdentity.check(id <> "other", :http) == :ok
+    assert ChainIdentity.check(id <> "other", :ws) == :ok
   end
 
   test "only a later matching observation clears rejection", %{id: id, snapshot: snapshot} do
@@ -41,6 +40,7 @@ defmodule Lasso.Providers.ChainIdentityTest do
 
     ChainIdentity.record(recovery, :verified)
     assert ChainIdentity.check(id, :http) == :ok
+    assert ChainIdentity.check(id, :ws) == :ok
     ChainIdentity.record(rejection, :rejected)
     assert ChainIdentity.check(id, :http) == :ok
   end

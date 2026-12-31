@@ -1140,7 +1140,7 @@ defmodule LassoWeb.Dashboard.Components.ProviderDetailsPanel do
   end
 
   defp format_event_message(message) when is_binary(message) do
-    if String.starts_with?(message, "%Lasso.JSONRPC.Error{") do
+    if String.starts_with?(message, ["%Lasso.JSONRPC.Error{", "#Lasso.JSONRPC.Error<"]) do
       parse_jsonrpc_error(message)
     else
       message
@@ -1168,7 +1168,7 @@ defmodule LassoWeb.Dashboard.Components.ProviderDetailsPanel do
   end
 
   defp extract_field(str, field) do
-    case Regex.run(~r/#{Regex.escape(field)}\s*([^,}]+)/, str) do
+    case Regex.run(~r/#{Regex.escape(field)}\s*([^,}>]+)/, str) do
       [_, value] -> String.trim(value)
       _ -> nil
     end

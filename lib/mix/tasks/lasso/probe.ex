@@ -94,11 +94,7 @@ defmodule Mix.Tasks.Lasso.Probe do
     {:ok, _} = Application.ensure_all_started(:finch)
 
     # Start Finch pool for HTTP requests (same name as main app uses)
-    pools = %{
-      default: [conn_opts: [transport_opts: Lasso.Core.Transport.TrustedRoots.transport_opts()]]
-    }
-
-    case Finch.start_link(name: Lasso.Finch, pools: pools) do
+    case Finch.start_link(name: Lasso.Finch) do
       {:ok, _} -> :ok
       {:error, {:already_started, _}} -> :ok
     end

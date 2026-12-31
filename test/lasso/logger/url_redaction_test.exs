@@ -31,4 +31,23 @@ defmodule Lasso.Logger.URLRedactionTest do
     refute output =~ token
     refute output =~ "private-account"
   end
+
+  test "JSON output keeps an error's class and masked detail" do
+    url = "https://rpc.example/v3/abcdefghijklmnopqrstuvwxyz"
+
+    metadata = [
+      error_class: :network_error,
+      detail: inspect({:closed, url}),
+      body_bytes: 42,
+      content_type: "text/html"
+    ]
+
+    %{"metadata" => fields} =
+      Lasso.Logger.JSONFormatter.format(:info, "detail", nil, metadata) |> Jason.decode!()
+
+    assert %{"error_class" => "network_error", "body_bytes" => 42} = fields
+    assert fields["content_type"] == "text/html"
+    assert fields["detail"] =~ ":closed"
+    refute fields["detail"] =~ "abcdefghijklmnopqrstuvwxyz"
+  end
 end

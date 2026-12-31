@@ -1,0 +1,292 @@
+defmodule LassoCore.Engine.Quorum do
+  @moduledoc """
+  Settlement of an `eth_getLogs` numeric range that two distinct operators answer.
+
+  `LassoCore.Engine` runs the request: the lane (its ordinary serial walk with failover and
+  error choice) and one peer that repeats the client's request, the peer's send reservation,
+  the proof dispatch, the timer, cancellation and the only finish. This module keeps the facts
+  settlement needs (the held answers' attempt IDs and digests, the comparison and the proof
+  results) and decides at each step whether to hold, ask for a proof or finish with a reply.
+
+  Agreement is agreement about the returned logs. `LassoCore.LogCompare` reads both answers
+  block by block, so an empty block has no returned hash to agree on, and equal heights can
+  straddle a reorg. A proof checks the differing blocks it names against their headers and
+  receipts and settles only those blocks. The lane is side `:a` and the peer side `:b` in the
+  `{:log_proof, [{number, kind}]}` wire spec.
+
+  An unavailable comparison is told apart from a confirmed disagreement. The peer may be late,
+  refused before sending, failed or without an answer; either answer may be unreadable; or an
+  operator may be unknown or the one that answered the lane. Then the lane's answer is served.
+  An `:unread` block is no disagreement, since the digest cannot tell whether its rows differ:
+  when the proof is late or inconclusive and every difference is `:unread`, the answer is
+  served with the comparison unavailable. An answer proven wrong is never served outside
+  observation, so two contradicted answers end in an error. Whether an unresolved disagreement
+  returns an error or serves the lane's answer marked is `on_dispute`: `:error` or
+  `:serve_marked`. With `observe: true` the lane's own reply is always served and the verdict
+  is still computed; the reply and its time differ from the lane alone only by the wait after
+  an accepted answer, so a lane error ends the request at once with `{:unavailable, :lane_failed}`.
+  Waits and proofs end 50 ms before the request deadline.
+
+  Verdicts: `:agreed`; `:settled` when the proof contradicted only the other side and matched
+  the served side on every differing block, or when every difference is `:unread` and the
+  proof matched both sides on all of them; `:other_disproven` when the proof contradicted only
+  the other side but did not cover every difference;
+  `{:disputed, :both_disproven | :unsettled | :proof_late}`; `{:unavailable, reason}`; and
+  `:none` when there is no answer to settle.
+  """
+
+  alias LassoCore.LogCompare
+
+  @margin_us 50_000
+
+  @type settings :: %{
+          wait_us: pos_integer(),
+          proof_us: pos_integer(),
+          prove_max: pos_integer(),
+          on_dispute: :error | :serve_marked,
+          observe: boolean()
+        }
+  @type answer :: {:answer, pos_integer(), LogCompare.blocks(), term()}
+  @type failed :: {:failed, %{reply: term(), cancel: atom(), ending: term(), sent: boolean()}}
+  @type peer :: :pending | answer() | {:failed, pos_integer()} | {:unavailable, term()}
+  @type action ::
+          :hold
+          | {:hold, integer()}
+          | {:prove, [{non_neg_integer(), LogCompare.kind()}], integer()}
+          | {:finish, term(), atom(), term(), term()}
+
+  @spec new(settings()) :: map()
+  def new(
+        %{wait_us: wait, proof_us: proof, prove_max: most, on_dispute: dispute, observe: observe} =
+          settings
+      )
+      when is_integer(wait) and wait > 0 and is_integer(proof) and proof > 0 and
+             is_integer(most) and most > 0 and dispute in [:error, :serve_marked] and
+             observe in [true, false] do
+    %{
+      settings: settings,
+      range: :none,
+      lane: :open,
+      peer: {:unavailable, :not_sent},
+      wait_until_us: :none,
+      compared: :none,
+      proof: :none,
+      ending: :winner
+    }
+  end
+
+  @spec start(map(), {non_neg_integer(), non_neg_integer()}) :: map()
+  def start(quorum, range), do: %{quorum | range: range}
+
+  @doc """
+  The lane's accepted answer, with the ending serving it would have alone, or its chosen error.
+  A held answer starts the peer's wait.
+  """
+  @spec lane(map(), answer() | failed(), term(), integer(), integer()) :: map()
+  def lane(
+        %{settings: %{wait_us: wait}} = quorum,
+        {:answer, _, _, _} = answer,
+        ending,
+        now_us,
+        deadline_us
+      ),
+      do: %{
+        quorum
+        | lane: answer,
+          ending: ending,
+          wait_until_us: min(now_us + wait, deadline_us - @margin_us)
+      }
+
+  def lane(quorum, {:failed, _} = failed, _ending, _now_us, _deadline_us),
+    do: %{quorum | lane: failed}
+
+  @spec peer(map(), peer()) :: map()
+  def peer(quorum, peer), do: %{quorum | peer: peer}
+
+  @doc "Per proven block and side, `:matched`, `:contradicted` or `:unproven`; anything else proves nothing."
+  @spec proven(map(), term()) :: map()
+  def proven(%{proof: {:pending, blocks, _}} = quorum, {:log_proof, %{lane: lane, peer: peer}})
+      when length(lane) == length(blocks) and length(peer) == length(blocks),
+      do: %{quorum | proof: {:done, blocks, lane, peer}}
+
+  def proven(%{proof: {:pending, blocks, _}} = quorum, _result) do
+    unproven = :lists.map(fn _block -> :unproven end, blocks)
+    %{quorum | proof: {:done, blocks, unproven, unproven}}
+  end
+
+  @doc "What the Engine does next."
+  @spec decide(map(), integer(), integer()) :: {map(), action()}
+  def decide(%{lane: :open} = quorum, _now_us, _deadline_us), do: {quorum, :hold}
+
+  def decide(%{lane: {:failed, %{cancel: cancel}}, settings: %{observe: true}} = quorum, _, _),
+    do: {quorum, own(quorum, cancel, {:unavailable, :lane_failed})}
+
+  def decide(%{lane: {:failed, lane}, peer: peer} = quorum, now_us, deadline_us) do
+    %{cancel: cancel, ending: ending, sent: sent} = lane
+
+    case peer do
+      {:answer, id, _, _} when ending == :deadline ->
+        {quorum, reply(quorum, {:attempt, id}, cancel, :deadline, {:unavailable, :deadline})}
+
+      {:answer, id, _, _} ->
+        {quorum, reply(quorum, {:attempt, id}, cancel, :winner, {:unavailable, :lane_failed})}
+
+      :pending when ending != :deadline and now_us < deadline_us ->
+        {quorum, :hold}
+
+      :pending ->
+        {quorum, own(quorum, :deadline, :none)}
+
+      {:failed, id} when not sent ->
+        {quorum, reply(quorum, {:held, id, :as_is}, cancel, :winner, :none)}
+
+      _unavailable ->
+        {quorum, own(quorum, cancel, :none)}
+    end
+  end
+
+  def decide(%{peer: :pending, wait_until_us: until} = quorum, now_us, _deadline_us) do
+    if now_us >= until,
+      do: {quorum, own(quorum, :winner, {:unavailable, :peer_late})},
+      else: {quorum, {:hold, until}}
+  end
+
+  def decide(%{peer: {:failed, _}} = quorum, _now_us, _deadline_us),
+    do: {quorum, own(quorum, :winner, {:unavailable, :peer_failed})}
+
+  def decide(%{peer: {:unavailable, reason}} = quorum, _now_us, _deadline_us),
+    do: {quorum, own(quorum, :winner, {:unavailable, reason})}
+
+  # Only answers from two known, distinct operators are compared.
+  def decide(%{lane: {:answer, _, _, lane}, peer: {:answer, _, _, peer}} = quorum, _now, _dl)
+      when lane == :unknown or peer == :unknown,
+      do: {quorum, own(quorum, :winner, {:unavailable, :operator_unknown})}
+
+  def decide(
+        %{lane: {:answer, _, _, operator}, peer: {:answer, _, _, operator}} = quorum,
+        _now_us,
+        _deadline_us
+      ),
+      do: {quorum, own(quorum, :winner, {:unavailable, :same_operator})}
+
+  def decide(
+        %{lane: {:answer, _, lane, _}, peer: {:answer, _, peer, _}, compared: :none, range: range} =
+          quorum,
+        now_us,
+        deadline_us
+      ) do
+    compared = LogCompare.compare(lane, peer, range)
+    decide(%{quorum | compared: compared}, now_us, deadline_us)
+  end
+
+  def decide(%{compared: :agree} = quorum, _now_us, _deadline_us),
+    do: {quorum, own(quorum, :winner, :agreed)}
+
+  def decide(%{compared: {:unreadable, _}} = quorum, _now_us, _deadline_us),
+    do: {quorum, own(quorum, :winner, {:unavailable, :unreadable})}
+
+  def decide(%{compared: {:differ, blocks, cut}, proof: :none} = quorum, now_us, deadline_us) do
+    %{settings: %{proof_us: proof, prove_max: most}} = quorum
+    until = min(now_us + proof, deadline_us - @margin_us)
+
+    if until <= now_us do
+      {quorum, dispute(quorum, blocks, :proof_late)}
+    else
+      chosen = choose(blocks, cut, most)
+      {%{quorum | proof: {:pending, chosen, until}}, {:prove, chosen, until}}
+    end
+  end
+
+  def decide(%{compared: {:differ, blocks, _}, proof: {:pending, _, until}} = quorum, now, _) do
+    if now >= until,
+      do: {quorum, dispute(quorum, blocks, :proof_late)},
+      else: {quorum, {:hold, until}}
+  end
+
+  def decide(
+        %{compared: {:differ, blocks, _}, proof: {:done, chosen, lane, peer}} = quorum,
+        _,
+        _
+      ),
+      do: {quorum, judge(quorum, blocks, length(chosen) == length(blocks), lane, peer)}
+
+  # One contradicted block disproves its side, and an answer proven wrong is served only
+  # under observation.
+  defp judge(%{peer: {:answer, peer_id, _, _}} = quorum, blocks, whole, lane, peer) do
+    lane_disproven = :lists.member(:contradicted, lane)
+    peer_disproven = :lists.member(:contradicted, peer)
+
+    cond do
+      lane_disproven and peer_disproven ->
+        refuse(quorum, :both_disproven)
+
+      peer_disproven ->
+        own(quorum, :winner, settled(whole, lane))
+
+      lane_disproven ->
+        reply(quorum, {:attempt, peer_id}, :winner, :winner, settled(whole, peer))
+
+      whole and matched?(lane) and matched?(peer) and unread?(blocks) ->
+        own(quorum, :winner, :settled)
+
+      true ->
+        dispute(quorum, blocks, :unsettled)
+    end
+  end
+
+  defp settled(whole, served),
+    do: if(whole and matched?(served), do: :settled, else: :other_disproven)
+
+  defp matched?(values), do: :lists.all(fn value -> value == :matched end, values)
+
+  # The first block of a cut-short side's missing tail goes first: one proven block there
+  # disproves the short side. Observed differences go before unread blocks.
+  defp choose(blocks, cut, most) do
+    first = tail_start(blocks, cut)
+    rest = :lists.filter(fn block -> not :lists.member(block, first) end, blocks)
+    observed = :lists.filter(fn {_number, kind} -> kind != :unread end, rest)
+    unread = :lists.filter(fn {_number, kind} -> kind == :unread end, rest)
+    :lists.sublist(first ++ observed ++ unread, most)
+  end
+
+  defp tail_start(_blocks, :none), do: []
+
+  defp tail_start(blocks, short) do
+    long = if short == :a, do: :b, else: :a
+
+    case :lists.search(fn {_number, kind} -> kind == {:only, long} end, blocks) do
+      {:value, block} -> [block]
+      false -> []
+    end
+  end
+
+  defp unread?(blocks), do: :lists.all(fn {_number, kind} -> kind == :unread end, blocks)
+
+  # Unread blocks are no disagreement: the digest could not tell whether their rows differ.
+  defp dispute(quorum, blocks, reason) do
+    if unread?(blocks),
+      do: own(quorum, :winner, {:unavailable, :unread}),
+      else: unsettled(quorum, reason)
+  end
+
+  defp unsettled(%{settings: %{on_dispute: :error}} = quorum, reason), do: refuse(quorum, reason)
+  defp unsettled(quorum, reason), do: own(quorum, :winner, {:disputed, reason})
+
+  defp refuse(%{settings: %{observe: false}}, reason),
+    do: {:finish, {:local, :log_disputed}, :winner, :log_disputed, {:disputed, reason}}
+
+  defp refuse(quorum, reason), do: own(quorum, :winner, {:disputed, reason})
+
+  defp reply(%{settings: %{observe: true}} = quorum, _reply, cancel, _ending, verdict),
+    do: own(quorum, cancel, verdict)
+
+  defp reply(_quorum, reply, cancel, ending, verdict),
+    do: {:finish, reply, cancel, ending, verdict}
+
+  # The lane's own reply: its accepted answer, or the error its walk chose.
+  defp own(%{lane: {:answer, id, _, _}, ending: ending}, cancel, verdict),
+    do: {:finish, {:attempt, id}, cancel, ending, verdict}
+
+  defp own(%{lane: {:failed, %{reply: reply, ending: ending}}}, cancel, verdict),
+    do: {:finish, reply, cancel, ending, verdict}
+end

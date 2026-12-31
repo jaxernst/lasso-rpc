@@ -56,6 +56,8 @@ defmodule Lasso.Testing.MockWSProvider do
   - `:auto_confirm` - Automatically confirm subscriptions (default: true)
   - `:confirm_delay` - Delay before confirming subscriptions in ms (default: 0)
   - `:priority` - Provider priority (default: 100)
+  - `:ws_url` - WebSocket URL to configure (default: `ws://mock-<id>.test`)
+  - `:subscribe_error` - A `Lasso.JSONRPC.Error` to answer every `eth_subscribe` with
   """
   def start_mock(chain_id, spec) when is_integer(chain_id) and chain_id > 0 and is_map(spec) do
     provider_id = Map.get(spec, :id) || raise "Mock WS provider requires :id field"
@@ -65,7 +67,7 @@ defmodule Lasso.Testing.MockWSProvider do
       id: provider_id,
       name: "Mock WS Provider #{provider_id}",
       url: "http://mock-#{provider_id}.test",
-      ws_url: "ws://mock-#{provider_id}.test",
+      ws_url: Map.get(spec, :ws_url, "ws://mock-#{provider_id}.test"),
       type: "test",
       priority: Map.get(spec, :priority, 100),
       capabilities: Map.get(spec, :capabilities),
@@ -310,6 +312,7 @@ defmodule Lasso.Testing.MockWSProvider do
       subscriptions: %{},
       auto_confirm: Map.get(spec, :auto_confirm, true),
       confirm_delay: Map.get(spec, :confirm_delay, 0),
+      subscribe_error: Map.get(spec, :subscribe_error),
       next_sub_id: 1
     }
 
@@ -342,6 +345,9 @@ defmodule Lasso.Testing.MockWSProvider do
 
     # Handle eth_subscribe specially to return subscription ID synchronously
     case method do
+      "eth_subscribe" when state.subscribe_error != nil ->
+        {:reply, {:error, state.subscribe_error}, state}
+
       "eth_subscribe" ->
         if state.confirm_delay > 0, do: Process.sleep(state.confirm_delay)
 

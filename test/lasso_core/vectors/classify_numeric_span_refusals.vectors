@@ -1,0 +1,37 @@
+%% LassoCore.Classify: log range refusals that state the node's block span limit as a number.
+%% Each term after the first is {Function, Args, Result}. geth with --rpc.rangelimit, BlockPI and
+%% other nodes each name a number after their wording, and the rule requires it, so the refusal
+%% claims a block span and teaches a span limit. Without the number, or with other words where
+%% it goes, the wording keeps the category its code gives. "Maximum allowed number of
+%% requested blocks" also accompanies result-size refusals, so it claims no dimension.
+{module,'Elixir.LassoCore.Classify'}.
+{baseline,[-32000,<<"exceed maximum block range: 10000">>,<<"exceed maximum block range: 10000">>,nil,nil],{ok,{capability_violation,message_pattern,block_span}}}.
+{baseline,[-32701,<<"exceed maximum block range: 50000">>,<<"exceed maximum block range: 50000">>,nil,nil],{ok,{capability_violation,message_pattern,block_span}}}.
+{baseline,[-32602,<<"eth_getLogs is limited to 5,000 block range. Please check the parameter requirements">>,<<"eth_getLogs is limited to 5,000 block range. Please check the parameter requirements">>,nil,nil],{ok,{capability_violation,message_pattern,block_span}}}.
+{baseline,[-32602,<<"block range greater than 1000 max">>,<<"block range greater than 1000 max">>,nil,nil],{ok,{capability_violation,message_pattern,block_span}}}.
+{baseline,[-32602,<<"eth_getLogs is limited to a 3,000 range">>,<<"eth_getLogs is limited to a 3,000 range">>,nil,nil],{ok,{capability_violation,message_pattern,block_span}}}.
+{baseline,[-32602,<<"eth_getLogs is limited to an 800 range">>,<<"eth_getLogs is limited to an 800 range">>,nil,nil],{ok,{capability_violation,message_pattern,block_span}}}.
+{'retriable?',[-32000,<<"exceed maximum block range: 10000">>],{ok,true}}.
+{constraint_kind,[#{code => -32000,data => nil,message => <<"exceed maximum block range: 10000">>,category => capability_violation,http_status => 200,resolution => #{constraint_claim => block_span}}],{ok,block_range}}.
+{baseline,[-32000,<<"exceed maximum block range">>,<<"exceed maximum block range">>,nil,nil],{ok,{unclassified_server_error,code_based,unknown}}}.
+{baseline,[-32000,<<"exceed maximum block range: abc">>,<<"exceed maximum block range: abc">>,nil,nil],{ok,{unclassified_server_error,code_based,unknown}}}.
+{baseline,[-32000,<<"exceed maximum block range: ,abc">>,<<"exceed maximum block range: ,abc">>,nil,nil],{ok,{unclassified_server_error,code_based,unknown}}}.
+{baseline,[-32602,<<"block range greater than current head">>,<<"block range greater than current head">>,nil,nil],{ok,{invalid_params,code_based,unknown}}}.
+{baseline,[-32602,<<"block range greater than 1000 maxes">>,<<"block range greater than 1000 maxes">>,nil,nil],{ok,{invalid_params,code_based,unknown}}}.
+{baseline,[-32000,<<"query spans 65537 blocks, but only 10000 are allowed for this request">>,<<"query spans 65537 blocks, but only 10000 are allowed for this request">>,nil,nil],{ok,{capability_violation,message_pattern,block_span}}}.
+{baseline,[-32005,<<"query spans 65537 blocks, but only 10000 are allowed for this request">>,<<"query spans 65537 blocks, but only 10000 are allowed for this request">>,nil,nil],{ok,{capability_violation,message_pattern,block_span}}}.
+{baseline,[-32000,<<"query spans 65537 blocks (0x1000000-0x1010000), but only 10,000 are allowed for this request; narrow the block range, or add an address filter">>,<<"query spans 65537 blocks (0x1000000-0x1010000), but only 10,000 are allowed for this request; narrow the block range, or add an address filter">>,nil,nil],{ok,{capability_violation,message_pattern,block_span}}}.
+{baseline,[-32005,<<"query spans 65537 blocks (0x1000000-0x1010000), but only 10,000 are allowed for this request; narrow the block range, or add an address filter">>,<<"query spans 65537 blocks (0x1000000-0x1010000), but only 10,000 are allowed for this request; narrow the block range, or add an address filter">>,nil,nil],{ok,{capability_violation,message_pattern,block_span}}}.
+{baseline,[-32000,<<"Maximum allowed number of requested blocks is 1000">>,<<"Maximum allowed number of requested blocks is 1000">>,nil,nil],{ok,{capability_violation,message_pattern,unknown}}}.
+{baseline,[-32005,<<"Maximum allowed number of requested blocks is 1000">>,<<"Maximum allowed number of requested blocks is 1000">>,nil,nil],{ok,{capability_violation,message_pattern,unknown}}}.
+{baseline,[-32000,<<"block range exceeds the limit; maximum allowed is 10000 blocks">>,<<"block range exceeds the limit; maximum allowed is 10000 blocks">>,nil,nil],{ok,{capability_violation,message_pattern,block_span}}}.
+{baseline,[-32005,<<"block range exceeds the limit; maximum allowed is 10000 blocks">>,<<"block range exceeds the limit; maximum allowed is 10000 blocks">>,nil,nil],{ok,{capability_violation,message_pattern,block_span}}}.
+{baseline,[-32000,<<"query exceeds max results 20000, retry with the range 16777216-16787216">>,<<"query exceeds max results 20000, retry with the range 16777216-16787216">>,nil,nil],{ok,{capability_violation,message_pattern,result_volume}}}.
+{baseline,[-32005,<<"query exceeds max results 20000, retry with the range 16777216-16787216">>,<<"query exceeds max results 20000, retry with the range 16777216-16787216">>,nil,nil],{ok,{capability_violation,message_pattern,result_volume}}}.
+{baseline,[-32005,<<"Log response size exceeded. Maximum allowed number of requested blocks is 1000">>,<<"Log response size exceeded. Maximum allowed number of requested blocks is 1000">>,nil,nil],{ok,{capability_violation,message_pattern,result_volume}}}.
+{baseline,[-32005,<<"query spans many blocks">>,<<"query spans many blocks">>,nil,nil],{ok,{rate_limit,code_based,unknown}}}.
+{baseline,[-32005,<<"maximum allowed number of requests is 1000">>,<<"maximum allowed number of requests is 1000">>,nil,nil],{ok,{rate_limit,code_based,unknown}}}.
+{baseline,[-32000,<<"maximum block range: 10,000 blocks">>,<<"maximum block range: 10,000 blocks">>,nil,nil],{ok,{capability_violation,message_pattern,block_span}}}.
+{baseline,[-32005,<<"maximum block range: 10,000 blocks">>,<<"maximum block range: 10,000 blocks">>,nil,nil],{ok,{capability_violation,message_pattern,block_span}}}.
+{baseline,[-32000,<<"query spans , blocks, but only , are allowed for this request">>,<<"query spans , blocks, but only , are allowed for this request">>,nil,nil],{ok,{unclassified_server_error,code_based,unknown}}}.
+{baseline,[-32000,<<"maximum allowed number of requested blocks is ,1">>,<<"maximum allowed number of requested blocks is ,1">>,nil,nil],{ok,{unclassified_server_error,code_based,unknown}}}.

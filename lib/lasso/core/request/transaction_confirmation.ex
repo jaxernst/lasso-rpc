@@ -247,10 +247,12 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
       if transaction_provider_unavailable? do
         %{
           error
-          | retriable?: true,
+          | code: -32_000,
+            retriable?: true,
             data:
               Map.merge(TransactionOutcome.data_map(error.data), %{
-                reason: :transaction_providers_unavailable
+                reason: :transaction_providers_unavailable,
+                upstream_attempts: 0
               })
         }
       else

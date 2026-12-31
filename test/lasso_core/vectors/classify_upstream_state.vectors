@@ -1,0 +1,38 @@
+%% LassoCore.Classify: a gateway's code-1 refusal, which lists each upstream it passed over, and
+%% Nethermind's -32002 "No state available". Each term after the first is {Function, Args,
+%% Result}. An upstream whose lowest retained data is above the block makes the refusal a
+%% capability violation, and one whose head is below the block makes it block-not-available,
+%% which wins when both appear. "No state available" is a capability violation. Archival
+%% evidence, which teaches state depth at the refused block, needs either "No state available"
+%% or a code-1 list under 200 bytes in which every entry is a STATE lower bound: a mixed list, a
+%% RECEIPTS bound, a 200-byte list that may be cut and a list cut inside an entry are not. The
+%% gateway cuts the list after "Cause - " at 200 bytes, so a 199-byte list is whole.
+{module,'Elixir.LassoCore.Classify'}.
+{categorize,[1,<<"no available upstreams to process a request. Cause - up-0 - Upstream lower height 9728 of type STATE is greater than 9700">>],{ok,capability_violation}}.
+{categorize,[1,<<"no available upstreams to process a request. Cause - up-0 - Upstream lower height 9800 of type STATE is greater than 9700; up-1 - Upstream lower height 9728 of type STATE is greater than 9700">>],{ok,capability_violation}}.
+{categorize,[1,<<"no available upstreams to process a request. Cause - up-0 - Upstream lower height 9728 of type RECEIPTS is greater than 9700">>],{ok,capability_violation}}.
+{categorize,[1,<<"no available upstreams to process a request. Cause - up-0 - Upstream height 4120345 is less than 4120400">>],{ok,block_not_available}}.
+{categorize,[1,<<"no available upstreams to process a request. Cause - up-0 - Upstream lower height 9728 of type STATE is greater than 9700; up-1 - Upstream height 9650 is less than 9700">>],{ok,block_not_available}}.
+{categorize,[1,<<"no available upstreams to process a request. Cause - up-0 - Upstream lower height 9728 of type STATE is greater than 9500; bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb - Upstream lower height 9728 of type STATE is greater than 9500">>],{ok,capability_violation}}.
+{'retriable?',[1,<<"no available upstreams to process a request. Cause - up-0 - Upstream lower height 9728 of type STATE is greater than 9700">>],{ok,true}}.
+{'retriable?',[1,<<"no available upstreams to process a request. Cause - up-0 - Upstream height 4120345 is less than 4120400">>],{ok,true}}.
+{'state_unavailable?',[<<"no available upstreams to process a request. Cause - up-0 - Upstream lower height 9728 of type STATE is greater than 9700">>],{ok,true}}.
+{'state_unavailable?',[<<"no available upstreams to process a request. Cause - up-0 - Upstream lower height 9800 of type STATE is greater than 9700; up-1 - Upstream lower height 9728 of type STATE is greater than 9700">>],{ok,true}}.
+{'state_unavailable?',[<<"no available upstreams to process a request. Cause - up-0 - Upstream lower height 9728 of type STATE is greater than 9700; up-1 - Upstream height 9650 is less than 9700">>],{ok,false}}.
+{'state_unavailable?',[<<"no available upstreams to process a request. Cause - up-0 - Upstream lower height 9728 of type RECEIPTS is greater than 9700">>],{ok,false}}.
+{'state_unavailable?',[<<"no available upstreams to process a request. Cause - up-0 - Upstream lower height 9728 of type STATE is greater than 9500; bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb - Upstream lower height 9728 of type STATE is greater than 9500">>],{ok,true}}.
+{'state_unavailable?',[<<"no available upstreams to process a request. Cause - up-0 - Upstream lower height 9728 of type STATE is greater than 9500; bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb - Upstream lower height 9728 of type STATE is greater than 9500">>],{ok,false}}.
+{'state_unavailable?',[<<"no available upstreams to process a request. Cause - up-0 - Upstream lower height 9728 of type STATE is greater than 9700; up-1 - Upstream lower he">>],{ok,false}}.
+{'state_unavailable?',[<<"no available upstreams to process a request. Cause - ">>],{ok,false}}.
+{'state_unavailable?',[<<"up-0 - Upstream lower height 9728 of type STATE is greater than 9700">>],{ok,false}}.
+{constraint_kind,[#{code => 1,data => nil,message => <<"no available upstreams to process a request. Cause - up-0 - Upstream lower height 9728 of type STATE is greater than 9700">>,category => capability_violation,resolution => nil,http_status => nil}],{ok,archival}}.
+{constraint_kind,[#{code => 1,data => nil,message => <<"no available upstreams to process a request. Cause - up-0 - Upstream lower height 9800 of type STATE is greater than 9700; up-1 - Upstream lower height 9728 of type STATE is greater than 9700">>,category => capability_violation,resolution => nil,http_status => nil}],{ok,archival}}.
+{constraint_kind,[#{code => 1,data => nil,message => <<"no available upstreams to process a request. Cause - up-0 - Upstream lower height 9728 of type STATE is greater than 9700; up-1 - Upstream height 9650 is less than 9700">>,category => block_not_available,resolution => nil,http_status => nil}],{ok,nil}}.
+{constraint_kind,[#{code => 1,data => nil,message => <<"no available upstreams to process a request. Cause - up-0 - Upstream lower height 9728 of type RECEIPTS is greater than 9700">>,category => capability_violation,resolution => nil,http_status => nil}],{ok,nil}}.
+{constraint_kind,[#{code => 1,data => nil,message => <<"no available upstreams to process a request. Cause - up-0 - Upstream lower height 9728 of type STATE is greater than 9500; bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb - Upstream lower height 9728 of type STATE is greater than 9500">>,category => capability_violation,resolution => nil,http_status => nil}],{ok,archival}}.
+{constraint_kind,[#{code => 1,data => nil,message => <<"no available upstreams to process a request. Cause - up-0 - Upstream lower height 9728 of type STATE is greater than 9500; bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb - Upstream lower height 9728 of type STATE is greater than 9500">>,category => capability_violation,resolution => nil,http_status => nil}],{ok,nil}}.
+{categorize,[-32002,<<"No state available for block 49403633 (0x6c5e9f1a)">>],{ok,capability_violation}}.
+{'retriable?',[-32002,<<"No state available for block 49403633 (0x6c5e9f1a)">>],{ok,true}}.
+{constraint_kind,[#{code => -32002,data => nil,message => <<"No state available for block 49403633 (0x6c5e9f1a)">>,category => capability_violation,resolution => nil,http_status => nil}],{ok,archival}}.
+{categorize,[-32002,nil],{ok,server_error}}.
+{categorize,[1,<<"no available upstreams to process a request">>],{ok,unknown_error}}.

@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Runs a scenario set REPEATS times, then analyze.mjs. See README.md.
 # Usage: [QUALIFY=<spec>] scripts/trial/run.sh [default|backfill|midrun|degraded|learning|idle|all|S2,S4,...]
+#        scripts/trial/run.sh quick   (Lasso against a script on four rate-limited plans; see quick/quick.mjs)
 # QUALIFY names a spec in qualify/ (or a path); its scenarios, candidates, arms and repeats become the
 # defaults, and the run ends with its verdict. Without LASSO_REL it downloads and checks this
 # checkout's release archive from GitHub.
 # Exits nonzero when any run failed, when an expected outcome failed in an exploratory run, or when a
 # qualification failed or is incomplete; the remaining runs still go ahead.
 set -eu
+node -e 'process.exit(Number(process.versions.node.split(".")[0]) < 18 ? 1 : 0)' 2> /dev/null || { echo "run.sh needs Node.js 18 or newer on PATH" >&2; exit 1; }
 
 KIT="$(cd "$(dirname "$0")" && pwd)"
 SPEC=""
@@ -34,6 +36,7 @@ case "$SET" in
   degraded) SCENARIOS="S12" ;;
   learning) SCENARIOS="L1 L2 S5 S12 B1 S3 L3 L1d" ;;
   idle) SCENARIOS="S8 S10" ;;
+  quick) SCENARIOS=""; CANDIDATES=lasso ;;
   all) SCENARIOS="S1 S2 S2m S2r S3 S4 S5 S6 S9b S9s S9m B1 S4m S4r S4n S11 S12 L1 L2 L3 L1d D1 D2 D2a D3 S9a S8 S10 P1" ;;
   *) SCENARIOS="$(printf '%s' "$SET" | tr ',' ' ')" ;;
 esac
@@ -64,10 +67,11 @@ case "$CANDIDATES" in
       esac
       NAME="lasso-$VERSION-$PLATFORM"
       URL="https://github.com/jaxernst/lasso-rpc/releases/download/v$VERSION"
+      command -v curl > /dev/null || { echo "downloading the release needs curl; or set LASSO_REL to a release directory" >&2; exit 1; }
       echo "downloading $NAME from $URL"
       mkdir "$OUT/release"
       if ! curl -fsSL -o "$OUT/release/$NAME.tar.gz" "$URL/$NAME.tar.gz" || ! curl -fsSL -o "$OUT/release/$NAME.sha256" "$URL/$NAME.sha256"; then
-        echo "could not download $NAME from the v$VERSION release; set LASSO_REL to a release directory" >&2
+        echo "could not download $NAME from the v$VERSION release. Each platform's archives are attached once its own checks pass, so macOS can come after Linux; try again later or set LASSO_REL to a release directory" >&2
         exit 1
       fi
       if command -v sha256sum > /dev/null; then sum="$(sha256sum "$OUT/release/$NAME.tar.gz")"; else sum="$(shasum -a 256 "$OUT/release/$NAME.tar.gz")"; fi
@@ -84,6 +88,7 @@ case "$CANDIDATES" in
     echo "lasso: $LASSO_REL"
     ;;
 esac
+if [ "$SET" = quick ]; then exec node "$KIT/quick/quick.mjs" "$OUT"; fi
 SCENARIOS="$SCENARIOS" CANDIDATES="$CANDIDATES" REPEATS="$REPEATS" DURATION="$DURATION" SPEC="$SPEC" \
   LASSO_ARCHIVE="${LASSO_ARCHIVE:-}" LASSO_SHA256="${LASSO_SHA256:-}" node -e '
     const fs = require("fs"), path = require("path"), e = process.env;

@@ -26,6 +26,48 @@ defmodule Lasso.BlockPublication.PostgresTest do
     assert {:error, :membership_mismatch} = Postgres.ensure(key, ["a"], 60_000)
   end
 
+  test "reenabling takes the configured roster once every dropped member is fenced" do
+    key = {"replaced-members", 1}
+    previous = Application.get_env(:lasso, :block_publication)
+
+    on_exit(fn ->
+      if previous,
+        do: Application.put_env(:lasso, :block_publication, previous),
+        else: Application.delete_env(:lasso, :block_publication)
+    end)
+
+    Application.put_env(
+      :lasso,
+      :block_publication,
+      Keyword.put(previous || [], :members, ["a", "c", "a"])
+    )
+
+    published = publish(key, block(101))
+    assert published["phase"] == "active"
+    assert {:error, :membership_mismatch} = Postgres.ensure(key, ["a", "c"], 60_000)
+
+    assert {:ok, _} = Postgres.command(key, :disable)
+    assert {:ok, _} = close(key)
+
+    assert {:ok, %{"phase" => "disabled"}} =
+             Postgres.command(key, {:fence, "a", "boot-a", "Test boot stopped"})
+
+    assert {:ok, _} = Postgres.command(key, {:join, "a", "boot-a2", nil})
+    assert {:error, :membership_mismatch} = Postgres.ensure(key, ["a", "c"], 60_000)
+
+    assert {:error, :member_requires_fence} = Postgres.configure(key, "global", 12_000)
+    assert Map.keys(Postgres.get(key)["members"]) == ["a", "b"]
+
+    assert {:ok, _} = Postgres.command(key, {:fence, "b", "boot-b", "VM externally stopped"})
+    assert {:ok, enabled} = Postgres.configure(key, "global", 12_000)
+    assert enabled["phase"] == "joining"
+    assert enabled["members"] == %{"a" => "boot-a2", "c" => nil}
+    assert enabled["published"] == published["published"]
+    assert enabled["minimum_height"] == published["minimum_height"]
+    assert enabled["fenced_boots"] == %{"boot-a" => "a", "boot-b" => "b"}
+    assert {:error, :boot_fenced} = Postgres.command(key, {:join, "c", "boot-b", nil})
+  end
+
   test "disabled history is retained and does not appear in every active poll" do
     state = %{
       Publication.new(["a"], 60_000)
@@ -73,5 +115,40 @@ defmodule Lasso.BlockPublication.PostgresTest do
         Repo.query!("DELETE FROM block_publications WHERE profile LIKE $1", [prefix <> "%"])
       end
     end)
+  end
+
+  defp publish(key, block) do
+    assert {:ok, _} = Postgres.ensure(key, ["a", "b"], 60_000)
+    assert {:ok, _} = Postgres.command(key, {:join, "a", "boot-a", nil})
+    assert {:ok, _} = Postgres.command(key, {:join, "b", "boot-b", nil})
+    assert {:ok, %{"epoch" => epoch}} = Postgres.command(key, {:propose, "a", "boot-a", block})
+    evidence = %{"block_hash" => block["hash"], "anchor_hash" => nil}
+
+    for {member, boot} <- [{"a", "boot-a"}, {"b", "boot-b"}],
+        do: assert({:ok, _} = Postgres.command(key, {:ready, epoch, member, boot, evidence}))
+
+    assert {:ok, published} = close(key)
+    published
+  end
+
+  defp close(key) do
+    epoch = Postgres.get(key)["epoch"]
+    assert {:ok, _} = Postgres.command(key, {:closed, epoch, "a", "boot-a"})
+    Postgres.command(key, {:closed, epoch, "b", "boot-b"})
+  end
+
+  defp block(n) do
+    now = System.system_time(:millisecond)
+
+    header = %{
+      "number" => Lasso.JSONRPC.Quantity.encode(n),
+      "hash" => "0x" <> String.pad_leading(Integer.to_string(n, 16), 64, "0"),
+      "parentHash" => "0x" <> String.pad_leading(Integer.to_string(n - 1, 16), 64, "0"),
+      "timestamp" => Lasso.JSONRPC.Quantity.encode(div(now, 1_000)),
+      "transactions" => []
+    }
+
+    {:ok, block} = Lasso.BlockPublication.Block.decode(header, now, 60_000)
+    block
   end
 end

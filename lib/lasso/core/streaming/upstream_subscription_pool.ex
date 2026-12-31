@@ -17,8 +17,10 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
   require Logger
 
   alias Lasso.Config.ConfigStore
+  alias Lasso.Core.Support.ConfiguredValues
   alias Lasso.Events.{Provider, Subscription}
   alias Lasso.JSONRPC.Error, as: JError
+  alias Lasso.Providers.{Catalog, ChainIdentity}
 
   alias Lasso.RPC.{
     Channel,
@@ -749,16 +751,14 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
         strategy: :priority,
         transport: :ws,
         exclude: excluded_providers,
-        limit: if(provider_constraint, do: 1_000, else: 1),
         requires_subscribe_new_heads: subscription_key == {:newHeads}
       )
 
     channel =
-      if provider_constraint do
-        Enum.find(channels, &(&1.provider_id == provider_constraint))
-      else
-        List.first(channels)
-      end
+      Enum.find(channels, fn %Channel{} = channel ->
+        provider_constraint in [nil, channel.provider_id] and
+          ChainIdentity.check(channel.instance_id, :ws) == :ok
+      end)
 
     case channel do
       %Channel{provider_id: provider_id} -> {:ok, provider_id}
@@ -815,7 +815,11 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
         {:error, {:noproc, instance_id}}
 
       {:error, reason} ->
-        Logger.warning("Upstream subscribe failed on instance #{instance_id}: #{inspect(reason)}")
+        Logger.warning(
+          "Upstream subscribe failed on instance #{instance_id}: " <>
+            ConfiguredValues.inspect_masked(reason, Catalog.configured_values(instance_id))
+        )
+
         {:error, {:subscribe_failed, provider_id, reason}}
     end
   end
@@ -2015,11 +2019,12 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
          _entry,
          coordinator_pid,
          new_provider_id,
-         _new_instance_id,
+         new_instance_id,
          {:error, reason}
        ) do
     Logger.error(
-      "Resubscription failed for #{inspect(pool_key)} to #{new_provider_id}: #{inspect(reason)}"
+      "Resubscription failed for #{inspect(pool_key)} to #{new_provider_id}: " <>
+        ConfiguredValues.inspect_masked(reason, Catalog.configured_values(new_instance_id))
     )
 
     send(coordinator_pid, {:subscription_failed, reason})

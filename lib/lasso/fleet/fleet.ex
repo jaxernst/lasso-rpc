@@ -7,6 +7,7 @@ defmodule Lasso.Fleet do
 
   alias Lasso.Config.{ChainConfig, ConfigValidator, ObservationConfig}
   alias Lasso.Core.Transport.UpstreamAdmission
+  alias Lasso.Fleet.{Instance, Socket}
   alias Lasso.Providers.{HeadEvidence, InstanceId, ProviderHeaders}
   alias Lasso.RPC.{BoundedIdentifier, RoutingPlan}
 
@@ -239,6 +240,7 @@ defmodule Lasso.Fleet do
         ws_url: provider.ws_url
       }
     })
+    |> then(&struct!(Instance, &1))
   end
 
   defp ws_socket_id(_profile, _chain_id, %{ws_url: nil}), do: nil
@@ -271,7 +273,7 @@ defmodule Lasso.Fleet do
               do: profiles[profile][owner.chain_id].websocket.new_heads_timeout_ms
         )
 
-      Map.put(rows, {:ws_socket, socket}, %{
+      Map.put(rows, {:ws_socket, socket}, %Socket{
         chain_id: owner.chain_id,
         name: owner.name,
         ws_url: owner.ws_url,
@@ -342,6 +344,7 @@ defmodule Lasso.Fleet do
       generation: 0,
       providers: providers,
       routing: chain_config.routing,
+      verify_logs: Map.get(chain_config, :verify_logs, "off"),
       provider_priorities: Map.new(providers, &{&1.id, &1.priority}),
       head_scope: head_scope
     }
@@ -438,6 +441,11 @@ defmodule Lasso.Fleet do
         not Lasso.RPC.HeadPolicy.valid_mode?(Map.get(chain, :head_policy, "off"))
       end) ->
         {:error, :invalid_head_policy}
+
+      Enum.any?(chains, fn {_, chain} ->
+        Map.get(chain, :verify_logs, "off") not in ChainConfig.log_check_levels()
+      end) ->
+        {:error, :invalid_verify_logs}
 
       Enum.any?(chains, fn {_, chain} -> Map.get(chain, :head_policy) == "global" end) and
           not global_publication? ->

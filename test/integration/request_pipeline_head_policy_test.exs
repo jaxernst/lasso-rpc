@@ -137,6 +137,31 @@ defmodule Lasso.RPC.RequestPipelineHeadPolicyTest do
     end
   end
 
+  test "a refused header is counted by reason, mode, profile and chain", %{chain: chain} do
+    setup_providers([%{id: "head", priority: 1, behavior: :healthy}])
+    handler = make_ref()
+    test = self()
+
+    :telemetry.attach(
+      handler,
+      [:lasso, :rpc, :head_policy, :refused],
+      fn _, measurements, metadata, _ ->
+        send(test, {:refused, handler, measurements, metadata})
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+    serve("head", header(100, timestamp: System.system_time(:second) - 120))
+    assert {:error, %Error{data: %{reason: reason}}, ctx} = request(chain)
+    chain_id = ctx.chain_id
+
+    assert_receive {:refused, ^handler, %{count: 1},
+                    %{reason: ^reason, mode: "local", profile: "public", chain_id: ^chain_id}}
+
+    refute_receive {:refused, ^handler, _, %{chain_id: ^chain_id}}
+  end
+
   test "the floor provider can revise its hash at the accepted height", %{
     chain: chain
   } do
