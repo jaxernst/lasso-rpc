@@ -523,6 +523,25 @@ defmodule LassoWeb.RPCSocketItemOwnerTest do
     assert state.forwarded_item_counts.stale_subscription_event == 1
   end
 
+  test "a subscribe that outlasts its deadline is a timeout only when the client set it" do
+    set_owner_mode(:hold)
+
+    # A client timeout longer than the method's own doesn't apply.
+    for {client_ms, code} <- [{200, -32_007}, {600_000, -32_000}, {nil, -32_000}] do
+      state = %{socket_state() | client_timeout_ms: client_ms}
+
+      assert {:ok, state} = subscribe(state, 33, ["newHeads"])
+      assert_receive {:item_owner_started, item_ref, owner, _work}
+      %{monitor: monitor} = state.forwarded_items[item_ref]
+      Process.exit(owner, :deadline_expired)
+      assert_receive down = {:DOWN, ^monitor, :process, ^owner, :deadline_expired}
+
+      assert {:push, {:text, json}, state} = RPCSocket.handle_info(down, state)
+      assert %{"id" => 33, "error" => %{"code" => ^code}} = Jason.decode!(json)
+      assert state.orphaned_subscription_count == 1
+    end
+  end
+
   test "continuity exhaustion closes a socket that owns the subscription" do
     state = %{socket_state() | subscriptions: %{"sub-1" => true}}
 
@@ -566,6 +585,11 @@ defmodule LassoWeb.RPCSocketItemOwnerTest do
 
     assert error.code == -32_000
     assert error.message == "Subscription request is no longer authorized"
+
+    item_ref = make_ref()
+    assert {:ok, owner} = ItemOwner.start(self(), item_ref, %{work | client_timeout_ms: 200})
+    assert_receive {:rpc_item_result, ^item_ref, ^owner, {:error, error, _context}}
+    assert error.code == -32_007
   end
 
   for phase <- [:before_send, :send_started, :send_confirmed] do

@@ -139,6 +139,17 @@ defmodule LassoWeb.RPC.Helpers do
       else: {policy_ms, false}
   end
 
+  @doc "The reply when a client's own timeout ends a request that no provider attempt was timing."
+  @spec client_timeout_error() :: JError.t()
+  def client_timeout_error do
+    JError.new(-32_007, "Request timeout",
+      category: :timeout,
+      retriable?: true,
+      breaker_penalty?: false,
+      data: %{reason: :deadline_expired}
+    )
+  end
+
   @doc """
   Gets the hexadecimal chain ID for a given chain name.
 

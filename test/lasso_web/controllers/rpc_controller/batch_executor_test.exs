@@ -82,6 +82,35 @@ defmodule LassoWeb.RPCController.BatchExecutorTest do
     assert started == []
   end
 
+  test "queued work that expires says whether the client's deadline or the method's ended it" do
+    test_pid = self()
+    deadline_us = System.monotonic_time(:microsecond) + 100_000
+
+    items =
+      for index <- 0..2,
+          do: %{index: index, deadline_us: deadline_us, client_deadline?: index == 1}
+
+    result =
+      BatchExecutor.run(
+        items,
+        fn item, _scope ->
+          send(test_pid, {:batch_item_started, item.index, self()})
+          Process.sleep(200)
+          :done
+        end,
+        max_active: 1
+      )
+
+    assert [
+             {%{index: 0}, :done},
+             {%{index: 1}, {:error, :client_deadline_expired}},
+             {%{index: 2}, {:error, :deadline_expired}}
+           ] = result.items
+
+    assert result.counters.started == 1
+    assert result.counters.deadline == 2
+  end
+
   test "the admission high-water mark excludes owners past their horizons" do
     test_pid = self()
     now_us = System.monotonic_time(:microsecond)

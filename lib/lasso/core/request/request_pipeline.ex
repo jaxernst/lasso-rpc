@@ -840,8 +840,8 @@ defmodule Lasso.RPC.RequestPipeline do
 
     marked = SiblingLast.mark(ctx, outcome, channel, options)
 
-    _knowledge_result =
-      ProviderKnowledge.record_attempt(channel, ctx, outcome.fact, qualification, options)
+    if not client_cut?(outcome.fact, ctx),
+      do: ProviderKnowledge.record_attempt(channel, ctx, outcome.fact, qualification, options)
 
     ctx = ShadowAgreement.observe(ctx, channel, outcome, qualification, options)
 
@@ -867,6 +867,17 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp routing_qualification(:accepted, %{opts: %{client_deadline?: true}}), do: :client_deadline
   defp routing_qualification(qualification, _ctx), do: qualification
+
+  # A timeout under a deadline the client shortened says nothing about the upstream.
+  defp client_cut?(%AttemptTerminal.Deadline{}, %{opts: %{client_deadline?: true}}), do: true
+
+  defp client_cut?(
+         %AttemptTerminal.TransportFailure{reason: :timeout},
+         %{opts: %{client_deadline?: true}}
+       ),
+       do: true
+
+  defp client_cut?(_fact, _ctx), do: false
 
   # A log evidence read checks another request's answer. Its outcome says nothing the breaker
   # should act on, so it neither opens nor closes the route's breaker and asks for no probe.
@@ -2196,6 +2207,17 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp render_error({:held, :log_range, _retry}, ctx, _given), do: ctx.log_range_error
   defp render_error({:held, :given, _retry}, _ctx, given), do: given
+
+  # The client's own timeout ends in the same error whether or not an attempt was running.
+  defp render_error({:bounded, :deadline_exhausted}, %{opts: %{client_deadline?: true}}, _given) do
+    JError.new(-32_007, "Request timeout",
+      category: :timeout,
+      retriable?: true,
+      breaker_penalty?: false,
+      data: %{reason: :deadline_exhausted}
+    )
+  end
+
   defp render_error({:bounded, reason}, _ctx, _given), do: bounded_error(reason)
 
   defp render_error(:budget_exhausted, ctx, _given) do

@@ -4,6 +4,7 @@ defmodule LassoWeb.RPC.BatchResult do
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.RPC.{ReplyProjection, RequestOutcome, Response}
   alias Lasso.RPC.Response.Capacity
+  alias LassoWeb.RPC.Helpers
 
   def finish(item, result, settlement, requested_profile) do
     {response, context} = normalize(result, item.request_id)
@@ -99,6 +100,8 @@ defmodule LassoWeb.RPC.BatchResult do
 
   defp owner_error(:response_handoff_failed),
     do: owner_error({:owner_down, :response_handoff_failed})
+
+  defp owner_error(:client_deadline_expired), do: Helpers.client_timeout_error()
 
   defp owner_error(reason) do
     {code, message, category, retriable?} = batch_owner_error_fields(reason)

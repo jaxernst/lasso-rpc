@@ -373,6 +373,7 @@ defmodule LassoWeb.RPCController do
          Map.merge(item, %{
            chain: chain,
            deadline_us: started_at_us + opts.timeout_ms * 1_000,
+           client_deadline?: opts.client_deadline?,
            method: method,
            opts: %{opts | batch_item?: true, batch_position: item.index},
            params: params

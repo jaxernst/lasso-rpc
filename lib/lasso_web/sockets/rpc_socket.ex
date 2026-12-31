@@ -620,6 +620,7 @@ defmodule LassoWeb.RPCSocket do
            %{
              work: %{work | batch_position: index},
              deadline_us: ItemOwner.deadline(work),
+             client_deadline?: ItemOwner.client_deadline?(work),
              meta: lasso_meta_mode(rpc["lasso_meta"])
            }}
 
@@ -689,6 +690,7 @@ defmodule LassoWeb.RPCSocket do
         method: method,
         respond?: respond?,
         subscription_add?: method == "eth_subscribe",
+        client_deadline?: ItemOwner.client_deadline?(work),
         lasso_meta_mode: lasso_meta_mode
       }
 
@@ -943,6 +945,9 @@ defmodule LassoWeb.RPCSocket do
 
     as_reply(item_error(item, state, :local_error, error, 0))
   end
+
+  defp owner_down_response(%{client_deadline?: true} = item, state, :deadline_expired),
+    do: item_error(item, state, :deadline, Helpers.client_timeout_error(), nil)
 
   defp owner_down_response(item, state, reason) do
     ending = if reason == :deadline_expired, do: :deadline, else: :local_error

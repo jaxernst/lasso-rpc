@@ -158,12 +158,12 @@ A client that won't wait as long as Lasso does can say so with the `timeout_ms` 
 POST /rpc/ethereum?timeout_ms=800
 ```
 
-- **It only shortens.** Each method has its own timeout, and the smaller of the two applies. It covers the whole request, failover included, and when it runs out the client gets the same timeout error as without it.
-- **In a batch**, it applies to each item, counted from when the batch arrives, so items still waiting their turn can run out of time. The items already answered keep their answers.
+- **It only shortens.** Each method has its own timeout, and the smaller of the two applies. It covers the whole request, failover included, and when it runs out the client gets a `-32007` timeout error.
+- **In a batch**, it applies to each item, counted from when the batch arrives, so items still waiting their turn can run out of time. Those get the same timeout error and aren't sent to a provider. The items already answered keep their answers.
 - **On a WebSocket**, put `timeout_ms` in the connection URL. It covers every request on that connection, including `eth_subscribe` and `eth_unsubscribe`, but not how long a subscription lasts. The header isn't read there.
 - **If both are sent**, the query parameter is used. A value that isn't a positive whole number is ignored.
 - **Browsers** should use the query parameter on cross-origin requests, because the header isn't in the default [CORS](#cors) list.
-- **It doesn't lower a provider's ranking.** When the client's timeout is the shorter one, a provider that runs out of time isn't counted as failing or slow. Its other errors still count.
+- **It doesn't lower a provider's ranking.** When the client's timeout is the shorter one, a provider that runs out of time isn't counted as failing or slow, and nothing is learned about it from that timeout. Its other errors still count.
 
 ---
 
@@ -379,6 +379,7 @@ The `websocket_url` mirrors the HTTP request path — for example, a request to
 | `-32603` | Internal error |
 | `-32000` | Server error (for example, upstream rate limiting or exhausted routing) |
 | `-32005` | All eligible routes exhausted their configured outbound request budgets (`data.reason: "upstream_request_budget_exhausted"`, `data.retry_after_ms` gives the earliest refill), a local response-size/framing limit, or a known `eth_getLogs` range/result limit. The latter returns `data.reason: "log_range_too_large"` and `data.action: "reduce_block_range"`; retry with a narrower range. When Lasso's own response-size cap refuses a one-block or `blockHash` read, the action is `"narrow_filter"`; retry with a narrower address or topics filter. An upstream's refusal of such a read returns `-32006` without this advice. Exhaustion preserves the range advice across later timeouts and rate limits, without their retry delays. `data.max_block_range` is a cap measured as `toBlock - fromBlock`, like `capabilities.limits.max_block_range`, or `null` when none is known; a `narrow_filter` error has no `max_block_range` key. Lasso's own response-size cap adds `data.limit_fired: "response_volume"`. When every provider's declared cap refuses the range and Lasso answers without a send, it is the largest declared cap, the widest range any provider serves. When upstreams refused the range after it was sent, it is the widest cap a refusing upstream stated, named only when narrower than the request; see [log range exhaustion](RPC_STANDARDS.md#log-range-exhaustion). These limits do not penalize upstream reliability. |
+| `-32007` | The request timed out, under its method's timeout or a shorter [client timeout](#client-timeout) |
 | `-32008` | Local transport capacity unavailable before dispatch; eligible routes may be retried |
 
 With `include_meta=body` or WebSocket metadata enabled, `budget_refusals` lists

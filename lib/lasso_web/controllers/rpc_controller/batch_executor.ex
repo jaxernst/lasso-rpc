@@ -73,7 +73,7 @@ defmodule LassoWeb.RPCController.BatchExecutor do
       expired?(item, now_us) ->
         state
         |> Map.put(:pending, rest)
-        |> put_result(item, {:error, :deadline_expired})
+        |> put_result(item, {:error, expiry(item)})
         |> update_counter(:deadline)
         |> start_available()
 
@@ -210,6 +210,10 @@ defmodule LassoWeb.RPCController.BatchExecutor do
 
   defp expired?(item, now_us), do: item.deadline_us <= now_us
 
+  # Out of time by the client's own deadline is a timeout; by the method's, a lack of capacity.
+  defp expiry(%{client_deadline?: true}), do: :client_deadline_expired
+  defp expiry(_item), do: :deadline_expired
+
   defp expire_pending(state) do
     now_us = System.monotonic_time(:microsecond)
     {expired, pending} = Enum.split_with(state.pending, &expired?(&1, now_us))
@@ -217,7 +221,7 @@ defmodule LassoWeb.RPCController.BatchExecutor do
     state =
       Enum.reduce(expired, %{state | pending: pending}, fn item, acc ->
         acc
-        |> put_result(item, {:error, :deadline_expired})
+        |> put_result(item, {:error, expiry(item)})
         |> update_counter(:deadline)
       end)
 

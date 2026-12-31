@@ -3,6 +3,7 @@ defmodule Lasso.ClientDeadlineTest do
 
   alias Lasso.Providers
   alias Lasso.RPC.AttemptProjection
+  alias Lasso.RPC.Transport.WebSocket.Client
   alias Lasso.Test.Harness.Rpc
   alias Lasso.Testing.ChainHelper
 
@@ -28,6 +29,7 @@ defmodule Lasso.ClientDeadlineTest do
             "0x100"
 
           "eth_getBalance" ->
+            send(opts[:test_pid], {:upstream_balance, hd(request["params"])})
             Process.sleep(opts[:delay_ms])
             "0xba1"
 
@@ -36,6 +38,19 @@ defmodule Lasso.ClientDeadlineTest do
         end
 
       send_resp(conn, 200, Jason.encode!(%{jsonrpc: "2.0", id: request["id"], result: result}))
+    end
+  end
+
+  defmodule Knowledge do
+    @behaviour Lasso.RPC.ProviderKnowledge.Persistence
+
+    def epoch(_target), do: 0
+    def allowed?(_target, _scope), do: true
+    def apply_loss, do: %{total: 0, counters: %{}}
+
+    def observe(evidence) do
+      send(:persistent_term.get(__MODULE__), {:evidence, evidence.method, evidence.outcome})
+      :ok
     end
   end
 
@@ -81,6 +96,54 @@ defmodule Lasso.ClientDeadlineTest do
 
     assert [%{"id" => 1, "error" => %{"code" => -32_007}}, %{"id" => 2, "result" => "0x0"}] =
              chain |> post(batch, "?timeout_ms=400") |> Enum.sort_by(& &1["id"])
+  end
+
+  # HTTP runs four items of a batch at once and a WebSocket runs one.
+  test "batch items still queued when the client's timeout ends get its error and aren't sent",
+       %{chain: chain} do
+    add_upstream(chain, 1_200)
+    batch = for id <- 1..6, do: balance(id, address(id))
+
+    responses = post(chain, batch, "?timeout_ms=300")
+    assert codes(responses) == List.duplicate(-32_007, 6)
+    assert sent() == Enum.map(1..4, &address/1)
+
+    wire = wire(chain, "?timeout_ms=300")
+    Client.cast(wire.pid, {:send, batch})
+    assert codes(reply(wire)) == List.duplicate(-32_007, 6)
+    assert sent() == [address(1)]
+  end
+
+  test "batch items that the method's own timeout ends in the queue report local capacity",
+       %{chain: chain} do
+    add_upstream(chain, 4_000)
+    batch = for id <- 1..6, do: balance(id, address(id))
+
+    assert [_, _, _, _, -32_005, -32_005] = codes(post(chain, batch, "?timeout_ms=60000"))
+    assert sent() == Enum.map(1..4, &address/1)
+  end
+
+  test "a timeout the client shortened leaves no provider knowledge", %{chain: chain} do
+    previous = Application.get_env(:lasso, :provider_knowledge_persistence)
+    :persistent_term.put(Knowledge, self())
+    Application.put_env(:lasso, :provider_knowledge_persistence, Knowledge)
+
+    on_exit(fn ->
+      if previous,
+        do: Application.put_env(:lasso, :provider_knowledge_persistence, previous),
+        else: Application.delete_env(:lasso, :provider_knowledge_persistence)
+
+      :persistent_term.erase(Knowledge)
+    end)
+
+    add_upstream(chain, 600)
+
+    assert %{"error" => %{"code" => -32_007}} = post(chain, balance(1), "?timeout_ms=200")
+    assert %{"result" => "0xba1"} = post(chain, balance(1))
+
+    # Evidence for one provider arrives in order, so the timeout's would have come first.
+    assert_receive {:evidence, "eth_getBalance", outcome}, 2_000
+    assert outcome == :success
   end
 
   test "a WebSocket URL's timeout covers every request on the connection", %{chain: chain} do
@@ -134,8 +197,21 @@ defmodule Lasso.ClientDeadlineTest do
     end
   end
 
-  defp balance(id),
-    do: %{jsonrpc: "2.0", id: id, method: "eth_getBalance", params: [@address, "0x1"]}
+  defp balance(id, address \\ @address),
+    do: %{jsonrpc: "2.0", id: id, method: "eth_getBalance", params: [address, "0x1"]}
+
+  defp address(id), do: "0x" <> String.pad_leading("#{id}", 40, "0")
+
+  defp codes(responses),
+    do: responses |> Enum.sort_by(& &1["id"]) |> Enum.map(& &1["error"]["code"])
+
+  defp sent(addresses \\ []) do
+    receive do
+      {:upstream_balance, address} -> sent([address | addresses])
+    after
+      0 -> Enum.sort(addresses)
+    end
+  end
 
   defp timed(fun) do
     started = System.monotonic_time(:millisecond)
@@ -159,7 +235,12 @@ defmodule Lasso.ClientDeadlineTest do
     id = "slow-#{chain}"
     ref = {__MODULE__, chain}
 
-    {:ok, _} = Plug.Cowboy.http(Upstream, [chain: chain, delay_ms: delay_ms], ref: ref, port: 0)
+    {:ok, _} =
+      Plug.Cowboy.http(Upstream, [chain: chain, delay_ms: delay_ms, test_pid: self()],
+        ref: ref,
+        port: 0
+      )
+
     on_exit(fn -> Plug.Cowboy.shutdown(ref) end)
 
     assert {:ok, ^id} =
