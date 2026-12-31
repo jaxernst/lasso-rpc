@@ -2,6 +2,7 @@ defmodule Lasso.MethodTimeoutsTest do
   use ExUnit.Case, async: false
 
   alias Lasso.Providers
+  alias Lasso.RPC.Transport.WebSocket.Client
   alias Lasso.Test.Harness.Rpc
   alias Lasso.Testing.ChainHelper
 
@@ -79,6 +80,14 @@ defmodule Lasso.MethodTimeoutsTest do
     assert %{"result" => ^expected} = rpc(chain, "eth_getBalance", [@address, "0x1"])
 
     assert %{"result" => ^expected} = ws_rpc(chain, "eth_getBalance", [@address, "0x1"])
+
+    batch = [%{jsonrpc: "2.0", id: 8, method: "eth_getBalance", params: [@address, "0x1"]}]
+    assert [%{"id" => 8, "result" => ^expected}] = post(batch, chain, 15_000)
+
+    wire = wire(chain)
+    Client.cast(wire.pid, {:send, batch})
+    assert_receive {:rpc_frame, _, {:text, raw}}, 6_000
+    assert [%{"id" => 8, "result" => ^expected}] = Jason.decode!(raw)
   end
 
   test "a chain's \"*\" timeout covers each method without its own, and a reload sets it", %{
@@ -286,9 +295,7 @@ defmodule Lasso.MethodTimeoutsTest do
     do: post(%{jsonrpc: "2.0", id: 1, method: method, params: params}, chain, receive_timeout)
 
   defp ws_rpc(chain, method, params) do
-    port = LassoWeb.Endpoint.config(:http)[:port]
-    wire = Rpc.wire!("ws://127.0.0.1:#{port}/ws/rpc/priority/#{chain}")
-    on_exit(fn -> if Process.alive?(wire.pid), do: Rpc.close!(wire) end)
+    wire = wire(chain)
     Rpc.send!(wire, method, params, 7)
     assert_receive {:rpc_frame, _, {:text, raw}}, 6_000
     assert %{"id" => 7} = reply = Jason.decode!(raw)
@@ -308,5 +315,12 @@ defmodule Lasso.MethodTimeoutsTest do
       |> Finch.request(Lasso.Finch, receive_timeout: receive_timeout)
 
     Jason.decode!(response.body)
+  end
+
+  defp wire(chain) do
+    port = LassoWeb.Endpoint.config(:http)[:port]
+    wire = Rpc.wire!("ws://127.0.0.1:#{port}/ws/rpc/priority/#{chain}")
+    on_exit(fn -> if Process.alive?(wire.pid), do: Rpc.close!(wire) end)
+    wire
   end
 end
