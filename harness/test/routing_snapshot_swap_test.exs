@@ -4,8 +4,17 @@ defmodule Lasso.Harness.RoutingSnapshotSwapTest do
   alias Lasso.Config.ConfigStore
   alias Lasso.Fleet.Source
   alias Lasso.RPC.Providers.CapabilityObservation
-  alias Lasso.RPC.{RequestContext, RequestOptions, RequestPipeline, Response, Selection}
-  alias Lasso.Test.Harness.{Fleet, Rpc, Tenant, Unique}
+
+  alias Lasso.RPC.{
+    RequestContext,
+    RequestOptions,
+    RequestPipeline,
+    Response,
+    Selection,
+    TransportRegistry
+  }
+
+  alias Lasso.Test.Harness.{Fallback, Fleet, Rpc, Tenant, Unique}
 
   @moduletag :harness
   @moduletag feature: ["core-routing-13"]
@@ -301,49 +310,111 @@ defmodule Lasso.Harness.RoutingSnapshotSwapTest do
   end
 
   test "a sent read that times out after a swap answers with its own timeout" do
-    for swap? <- [false, true] do
-      assert timed_out_read(["silent"], swap?) == {-32_007, "Request timeout", [1]}
+    timeout = {-32_007, "Request timeout", [1]}
+
+    assert timed_out_read(["silent"], fn _tenant, _providers -> :ok end) == {timeout, :current}
+    assert timed_out_read(["silent"], &Tenant.replace!/2) == {timeout, :republished}
+  end
+
+  # Past its deadline a request can use a channel that is already open but can't open one. An
+  # open one is found and refused for time; without one, no provider is left.
+  test "a current route past its deadline answers by whether the untried channel is open" do
+    names = ["first", "second", "untried"]
+
+    assert timed_out_read(names, &close_last/2) ==
+             {{-32_007, "Request timeout", [1, 1, 0]}, :current}
+
+    assert timed_out_read(names, &open_last/2) ==
+             {{-32_000, "Request deadline exhausted", [1, 1, 0]}, :current}
+  end
+
+  test "a swapped route past its deadline answers with the timeout, open channel or not" do
+    for channel <- [&close_last/2, &open_last/2] do
+      swap = fn tenant, providers ->
+        Tenant.replace!(tenant, providers)
+        channel.(tenant, providers)
+      end
+
+      assert timed_out_read(["first", "second", "untried"], swap) ==
+               {{-32_007, "Request timeout", [1, 1, 0]}, :republished}
     end
   end
 
-  # A current route finds the untried provider before it sees that the deadline has passed.
-  test "a read that times out on two of three providers answers with its timeout only after a swap" do
-    providers = ["first", "second", "untried"]
+  test "range advice from the first provider outlives a swap during the second's timeout" do
+    limit_method("eth_getLogs")
+    logs = [%{"fromBlock" => "0x1", "toBlock" => "0x2"}]
 
-    assert timed_out_read(providers, false) ==
-             {-32_000, "Request deadline exhausted", [1, 1, 0]}
+    with_tenant(["limited", "silent"], fn tenant, [limited, silent] = providers ->
+      token = make_ref()
+      Fleet.script(limited, "eth_getLogs", [], {:error, -32_000, "block range too large"})
+      Fleet.script(silent, "eth_getLogs", [{:hold, token}], {:answer, []})
 
-    assert timed_out_read(providers, true) == {-32_007, "Request timeout", [1, 1, 0]}
+      try do
+        {answer, routes} =
+          Fallback.before_read(
+            tenant,
+            "eth_getLogs",
+            3,
+            fn cursor ->
+              Tenant.replace!(tenant, providers)
+              Fallback.pass_deadline(cursor)
+            end,
+            fn -> Rpc.call(tenant, "eth_getLogs", logs, receive_timeout: 15_000) end
+          )
+
+        assert %{body: %{"error" => %{"code" => -32_005}}} = answer
+        assert routes == :republished
+        assert Enum.map(providers, &wire_calls(&1, "eth_getLogs")) == [1, 1]
+      after
+        Fleet.release(silent, token, {:answer, []})
+      end
+    end)
   end
 
-  # Swaps, if asked, while the last provider the deadline allows holds the read.
-  defp timed_out_read(names, swap?) do
-    timeouts = Application.get_env(:lasso, :method_timeouts, %{})
-    Application.put_env(:lasso, :method_timeouts, Map.put(timeouts, @method, 1_500))
-    on_exit(fn -> Application.put_env(:lasso, :method_timeouts, timeouts) end)
+  # Every provider but an untried third holds the read. `step` runs before the read looks for
+  # another provider, past its deadline.
+  defp timed_out_read(names, step) do
+    limit_method(@method)
 
     with_tenant(names, fn tenant, providers ->
       token = make_ref()
       hung = Enum.take(providers, 2)
       Enum.each(hung, &Fleet.script(&1, @method, [{:hold, token}], {:answer, "0x1"}))
-      request = Task.async(fn -> Rpc.call(tenant, @method) end)
 
       try do
-        for %{pid: pid} <- hung,
-            do: assert_receive({:fleet, ^pid, %{action: {:hold, ^token}}}, 5_000)
+        {%{body: %{"error" => error}}, routes} =
+          Fallback.before_read(
+            tenant,
+            @method,
+            length(hung) + 1,
+            fn cursor ->
+              step.(tenant, providers)
+              Fallback.pass_deadline(cursor)
+            end,
+            fn -> Rpc.call(tenant, @method, [], receive_timeout: 15_000) end
+          )
 
-        if swap?, do: Tenant.replace!(tenant, providers)
-        assert Task.yield(request, 0) == nil
-
-        assert %{body: %{"error" => %{"code" => code, "message" => message}}} =
-                 Task.await(request)
-
-        {code, message, Enum.map(providers, &wire_calls(&1, @method))}
+        {{error["code"], error["message"], Enum.map(providers, &wire_calls(&1, @method))}, routes}
       after
         Enum.each(hung, &Fleet.release(&1, token, {:answer, "0x1"}))
-        Task.shutdown(request, :brutal_kill)
       end
     end)
+  end
+
+  defp limit_method(method) do
+    timeouts = Application.get_env(:lasso, :method_timeouts, %{})
+    Application.put_env(:lasso, :method_timeouts, Map.put(timeouts, method, 1_500))
+    on_exit(fn -> Application.put_env(:lasso, :method_timeouts, timeouts) end)
+  end
+
+  defp close_last(tenant, providers) do
+    name = List.last(providers).name
+    :ok = TransportRegistry.close_channel_sync(tenant.profile, @chain, name, :http)
+  end
+
+  defp open_last(tenant, providers) do
+    name = List.last(providers).name
+    {:ok, _} = TransportRegistry.get_channel(tenant.profile, @chain, name, :http)
   end
 
   defp assert_second_publication_stops(tenant, [former, peer] = providers, update) do

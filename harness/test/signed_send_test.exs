@@ -2,7 +2,7 @@ defmodule Lasso.Test.Harness.SignedSendTest do
   use ExUnit.Case, async: false
 
   alias Lasso.Core.Transport.UpstreamAdmission
-  alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
+  alias Lasso.Test.Harness.{Fallback, Fleet, Rpc, Settle, Tenant}
 
   @moduletag :harness
   @moduletag feature: ["core-failover-10"]
@@ -62,28 +62,38 @@ defmodule Lasso.Test.Harness.SignedSendTest do
   test "a sync send held past its attempt deadline is sent once and ends indeterminate over a client WebSocket",
     do: sync_held(:ws)
 
-  # The republished answer matches the one without a republish, is never an unsent request's,
-  # and never invites a newly signed transaction.
-  test "a signed send that times out after a republish is sent once and answers as without one" do
-    timeouts = Application.fetch_env!(:lasso, :method_timeouts)
+  test "a signed send that timed out answers the same after a republish while time remains" do
+    # The attempt ends at 60% of this, which leaves the republish 2 seconds.
+    limit_method(@send, 5_000)
 
-    Application.put_env(
-      :lasso,
-      :method_timeouts,
-      Map.merge(timeouts, %{@send => 3_000, @sync => 3_000})
-    )
-
-    for {method, code, message, advice} <- [
-          {@send, -32_007, "Request timeout",
-           "It is safe to resend the same signed transaction."},
-          {@sync, -32_000, @indeterminate, nil}
-        ] do
-      [control, republished] = for republish? <- [false, true], do: timed_out(method, republish?)
-
-      assert %{"code" => ^code, "message" => ^message} = control
-      assert control["data"]["next_action"] == advice
-      assert republished == control
+    for {step, routes} <- [{fn _, _ -> :ok end, :current}, {&Tenant.replace!/2, :republished}] do
+      {error, ^routes} = timed_out(@send, fn tenant, fleets, _cursor -> step.(tenant, fleets) end)
+      assert %{"code" => -32_007, "message" => "Request timeout", "data" => data} = error
+      assert data["next_action"] == "It is safe to resend the same signed transaction."
     end
+  end
+
+  # Only sent reads answer past the deadline as the fallback would without a republish.
+  test "a signed send past its deadline is sent once and keeps its own answers" do
+    late = fn step ->
+      timed_out(@send, fn tenant, fleets, cursor ->
+        step.(tenant, fleets)
+        Fallback.pass_deadline(cursor)
+      end)
+    end
+
+    {current, :current} = late.(fn _, _ -> :ok end)
+    assert %{"code" => -32_007, "message" => "Request timeout"} = current
+    assert current["data"]["next_action"] =~ "safe to resend the same signed transaction"
+
+    {republished, :republished} = late.(&Tenant.replace!/2)
+    assert %{"code" => -32_000, "message" => "Request deadline exhausted"} = republished
+    assert republished["data"]["next_action"] =~ "Check this transaction's hash"
+  end
+
+  test "a sync send that timed out looks for no other provider" do
+    assert {%{"code" => -32_000, "message" => @indeterminate}, :not_read} =
+             timed_out(@sync, fn _, _, _ -> :ok end)
   end
 
   test "a signed send whose connection closes is sent once and ends indeterminate over HTTP",
@@ -318,27 +328,31 @@ defmodule Lasso.Test.Harness.SignedSendTest do
     end)
   end
 
-  defp timed_out(method, republish?) do
-    journey(1, fn tenant, [upstream] ->
+  # The error of a send its only upstream receives and never answers, sent once. `step` runs
+  # before the send looks for another provider.
+  defp timed_out(method, step) do
+    journey(1, fn tenant, [upstream] = fleets ->
       token = make_ref()
-      cursors = cursors([upstream])
+      cursors = cursors(fleets)
       Fleet.script(upstream, method, [{:hold, token}], {:answer, hash()})
-      request = Task.async(fn -> Rpc.call(tenant, method, [@raw], receive_timeout: 10_000) end)
 
       try do
-        assert_receive {:fleet, _, %{action: {:hold, ^token}}}, 5_000
-        if republish?, do: Tenant.replace!(tenant, [upstream])
-        assert Task.yield(request, 0) == nil
+        {%{body: %{"error" => error}}, routes} =
+          Fallback.before_read(tenant, method, 2, &step.(tenant, fleets, &1), fn ->
+            Rpc.call(tenant, method, [@raw], receive_timeout: 15_000)
+          end)
 
-        error = Task.await(request, 10_000).body["error"]
-        assert arrivals([upstream], cursors) == [{upstream.name, method}]
-        refute get_in(error, ["data", "upstream_attempts"]) == 0
-        if error["data"], do: update_in(error["data"], &Map.delete(&1, "request_id")), else: error
+        assert arrivals(fleets, cursors) == [{upstream.name, method}]
+        {error, routes}
       after
         Fleet.release(upstream, token, {:answer, hash()})
-        Task.shutdown(request, :brutal_kill)
       end
     end)
+  end
+
+  defp limit_method(method, timeout_ms) do
+    timeouts = Application.fetch_env!(:lasso, :method_timeouts)
+    Application.put_env(:lasso, :method_timeouts, Map.put(timeouts, method, timeout_ms))
   end
 
   defp connection_closed(ingress) do
