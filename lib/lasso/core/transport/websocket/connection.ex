@@ -16,7 +16,9 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   Remote closes retain bounded, redacted `last_close` evidence in connection and
   instance WS status across recovery. Connection recovery is separate from RPC
-  retry eligibility: protocol/authentication refusals park; code 1013 and
+  retry eligibility: protocol/authentication refusals park; an upgrade refused
+  with HTTP 403, or a 1003/1008 close whose reason Lasso doesn't recognize, is
+  dialled again after five minutes; code 1013 and
   capacity-marked codes 1003/1008 use existing rate-limit backoff, except that a
   1013 idle timeout on a stable socket with nothing pending uses the ordinary
   reconnect backoff. Code 4429 and
@@ -26,9 +28,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   mark is redialled 11 to 12 times a minute. A lone provider that refuses before
   the mark leaves its subscribers with nothing to resubscribe to, so they are
   closed with 1011 when subscription recovery gives up after 30 seconds. An
-  oversized message does not park unrelated future requests. Generic policy
-  refusal remains terminal unless the peer explicitly identifies a recoverable
-  capacity limit.
+  oversized message does not park unrelated future requests.
 
   ## Telemetry Events
 
@@ -42,7 +42,9 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   * `[:lasso, :websocket, :disconnected]` - Connection lost or closed
     * Measurements: `%{}`
-    * Metadata: `%{provider_id, chain, reason, unexpected, pending_request_count}`
+    * Metadata: `%{provider_id, chain, reason, unexpected, pending_request_count}`; a remote
+      close adds `code` and `matched`, the list of wordings its reason is on (`:auth`,
+      `:capacity` or `:unmatched`)
 
   * `[:lasso, :websocket, :connection_failed]` - Connection attempt failed
     * Measurements: `%{}`
@@ -52,7 +54,8 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   * `[:lasso, :websocket, :reconnect_scheduled]` - Reconnection scheduled
     * Measurements: `%{delay_ms}`: the scheduled wait
-    * Metadata: `%{provider_id, attempt, max_attempts}`
+    * Metadata: `%{provider_id, attempt, max_attempts}`, with a `reason` of `:rate_limited`,
+      `:refused` or `:idle_timeout` when the wait isn't the ordinary backoff
 
   * `[:lasso, :websocket, :reconnect_exhausted]` - Max reconnection attempts reached
     * Measurements: `%{}`
@@ -423,6 +426,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   @default_rate_limit_delay_ms 60_000
   @min_rate_limit_delay_ms 30_000
   @max_rate_limit_delay_ms 300_000
+  @refusal_retry_ms 300_000
 
   defp do_connect(%{connection: connection} = state) when is_pid(connection),
     do: {:noreply, state}
@@ -446,8 +450,11 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
         end
 
         case ProviderCapacity.acquire(:connection, facts) do
-          {:ok, lease} -> connect_with_lease(state, lease)
-          {:deny, retry, _reason} -> {:noreply, schedule_reconnect_rate_limited(state, retry)}
+          {:ok, lease} ->
+            connect_with_lease(state, lease)
+
+          {:deny, retry, _reason} ->
+            {:noreply, schedule_reconnect_after(state, retry, :rate_limited)}
         end
 
       :unpublished ->
@@ -518,7 +525,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
         error_code: jerr.code,
         error_message: detail,
         retriable: jerr.retriable?,
-        will_reconnect: jerr.retriable?
+        will_reconnect: jerr.retriable? or jerr.code == 403
       }
     )
 
@@ -1333,7 +1340,8 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   end
 
   def handle_info({:ws_disconnect, :close_frame, code, reason}, state) do
-    recovery = close_recovery(code, reason, state.connection_stable)
+    matched = close_match(reason)
+    recovery = close_recovery(code, matched, state.connection_stable)
 
     safe_reason =
       reason |> ConfiguredValues.mask(state.configured_values) |> diagnostic_close_reason()
@@ -1404,6 +1412,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
         chain_id: state.endpoint.chain_id,
         reason: safe_reason,
         code: code,
+        matched: matched,
         had_active_traffic: had_pending,
         was_stable: was_stable,
         unexpected: not is_graceful,
@@ -1442,6 +1451,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       | last_close: %{
           code: code,
           reason: safe_reason,
+          matched: matched,
           recovery: if(idle_timeout, do: :idle_timeout, else: recovery),
           reconnect_scheduled?: is_reference(state.reconnect_ref),
           observed_at_ms: System.system_time(:millisecond)
@@ -1449,11 +1459,12 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     }
 
     Logger.log(
-      if(recovery == :terminal, do: :warning, else: :info),
+      if(recovery in [:terminal, :slow_retry], do: :warning, else: :info),
       "WebSocket close recovery",
       provider_id: state.endpoint.id,
       code: code,
       reason: safe_reason,
+      matched: matched,
       recovery: state.last_close.recovery,
       reconnect_scheduled: state.last_close.reconnect_scheduled?
     )
@@ -2068,7 +2079,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     end
   end
 
-  defp schedule_reconnect_rate_limited(state, delay) do
+  defp schedule_reconnect_after(state, delay, reason) do
     state = cancel_pending_reconnect(state)
 
     :telemetry.execute(
@@ -2078,7 +2089,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
         provider_id: state.endpoint.id,
         attempt: state.reconnect_attempts,
         max_attempts: state.endpoint.max_reconnect_attempts,
-        reason: :rate_limited
+        reason: reason
       }
     )
 
@@ -2087,50 +2098,67 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     %{state | reconnect_ref: ref}
   end
 
+  # A 403 can be a provider's bot check or IP rule, which can lift with nothing changed here.
+  # The slow pace keeps a refusal that never lifts to about 11 dials an hour.
+  defp schedule_connect_error_recovery(state, %JError{code: 403}),
+    do: schedule_refusal_retry(state)
+
   defp schedule_connect_error_recovery(state, %JError{retriable?: false}), do: state
 
   defp schedule_connect_error_recovery(state, %JError{category: :rate_limit} = error) do
-    schedule_reconnect_rate_limited(state, rate_limit_delay(error))
+    schedule_reconnect_after(state, rate_limit_delay(error), :rate_limited)
   end
 
   defp schedule_connect_error_recovery(state, %JError{retriable?: true}),
     do: schedule_reconnect(state)
+
+  defp schedule_refusal_retry(state) do
+    base = Application.get_env(:lasso, :ws_refusal_retry_ms, @refusal_retry_ms)
+    delay = base + :rand.uniform(max(div(base, 10), 1))
+    schedule_reconnect_after(state, delay, :refused)
+  end
 
   # Connection recovery is distinct from whether a failed RPC may be retried.
   # A too-large message, for example, must not permanently park future WS traffic.
   defp schedule_close_recovery(state, :terminal), do: state
 
   defp schedule_close_recovery(state, :rate_limited),
-    do: schedule_reconnect_rate_limited(state, @default_rate_limit_delay_ms)
+    do: schedule_reconnect_after(state, @default_rate_limit_delay_ms, :rate_limited)
+
+  defp schedule_close_recovery(state, :slow_retry), do: schedule_refusal_retry(state)
 
   defp schedule_close_recovery(state, :reconnect),
     do: schedule_reconnect(state)
 
   # 1013 is the provider asking for a later try, so it waits even when its reason names a key.
   # The caller reconnects without this wait when `idle_timeout_close?/4` matches.
-  defp close_recovery(1013, _reason, _stable), do: :rate_limited
-
-  defp close_recovery(code, reason, _stable) when code in [1003, 1008] do
-    cond do
-      authentication_close?(reason) -> :terminal
-      capacity_close?(reason) -> :rate_limited
-      true -> :terminal
-    end
-  end
-
-  defp close_recovery(code, _reason, _stable) when code in [1002, 1007, 1010], do: :terminal
+  defp close_recovery(1013, _matched, _stable), do: :rate_limited
+  defp close_recovery(code, :auth, _stable) when code in [1003, 1008], do: :terminal
+  defp close_recovery(code, :capacity, _stable) when code in [1003, 1008], do: :rate_limited
+  defp close_recovery(code, :unmatched, _stable) when code in [1003, 1008], do: :slow_retry
+  defp close_recovery(code, _matched, _stable) when code in [1002, 1007, 1010], do: :terminal
 
   # An application-code slow-down waits only when the socket never passed the stability
   # mark; after it, reconnecting at once keeps subscriptions on a lone provider alive.
-  defp close_recovery(code, reason, stable) when code >= 3000 do
+  defp close_recovery(code, matched, stable) when code >= 3000 do
     cond do
-      authentication_close?(reason) -> :terminal
-      not stable and (code == 4429 or capacity_close?(reason)) -> :rate_limited
+      matched == :auth -> :terminal
+      not stable and (code == 4429 or matched == :capacity) -> :rate_limited
       true -> :reconnect
     end
   end
 
-  defp close_recovery(_code, _reason, _stable), do: :reconnect
+  defp close_recovery(_code, _matched, _stable), do: :reconnect
+
+  # Which list of provider wordings a close reason is on. A credential refusal wins when the
+  # reason also names a limit.
+  defp close_match(reason) do
+    cond do
+      authentication_close?(reason) -> :auth
+      capacity_close?(reason) -> :capacity
+      true -> :unmatched
+    end
+  end
 
   defp capacity_close?(reason) when is_binary(reason) and byte_size(reason) <= 123 do
     Regex.match?(
@@ -2157,15 +2185,10 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
              ~r/key|token|auth|bearer|basic|pass|secret|credential/iu,
              reason
            ) do
-          cond do
-            authentication_close?(reason) ->
-              "Authentication refusal (credential details redacted)"
-
-            capacity_close?(reason) ->
-              "Capacity refusal (credential details redacted)"
-
-            true ->
-              "Credential-bearing close reason redacted"
+          case close_match(reason) do
+            :auth -> "Authentication refusal (credential details redacted)"
+            :capacity -> "Capacity refusal (credential details redacted)"
+            :unmatched -> "Credential-bearing close reason redacted"
           end
         else
           reason
