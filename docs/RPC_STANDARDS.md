@@ -43,7 +43,12 @@ nothing, leaves upstream health/circuits/cooldowns unchanged, and permits anothe
 eligible route even for methods that cannot replay after dispatch. Transaction
 provider restrictions still apply. If every eligible route is budget-refused,
 return `-32005` with `data.reason: "upstream_request_budget_exhausted"` and
-`data.retry_after_ms` for the earliest refill. Mixed failures follow ordinary
+`data.retry_after_ms` for the earliest refill. The exception is a transaction
+send under a [`sends` route](CONFIGURATION.md#routes-and-reserved-providers), raw,
+private or bundle, that was sent to no upstream: return `-32000` with
+`data.reason: "transaction_providers_unavailable"`, `data.retryable: true`,
+`data.upstream_attempts: 0` and the same `data.retry_after_ms`; see
+[route errors](API_REFERENCE.md#route-errors-and-metadata). Mixed failures follow ordinary
 exhaustion rules; existing `eth_getLogs` range advice retains precedence.
 
 ## Log range exhaustion
@@ -103,7 +108,7 @@ for this block; history may not be retained" and no advice data. Upstream
 narrowing instructions are not forwarded for these one-block refusals. A query
 from block N through N+1 selects two blocks and can still be narrowed.
 
-Rate limits and exhausted request budgets also return `-32005`; the range
+Rate limits and exhausted request budgets can also return `-32005`; the range
 error is told apart by `data.reason` and its message, and waiting does not
 resolve it.
 
@@ -213,10 +218,12 @@ See [Configuration](CONFIGURATION.md) and [Deployment](DEPLOYMENT.md).
 
 ## HTTP batches
 
-HTTP endpoints accept arrays with up to 50 items by default (`max_batch_requests`).
+HTTP endpoints accept arrays with up to 100 items by default (`LASSO_MAX_BATCH_REQUESTS`).
 Items are validated and routed independently. At most four items run inside
 their deadlines at once. An item past its deadline frees its slot and still
-returns an answer that arrived in time. A batch is not an atomic state snapshot
+returns an answer that arrived in time. An item's deadline starts when the item
+does; an item still waiting 8 seconds after the batch arrived gets a retryable
+`-32005` error, unless its method allows longer. A batch is not an atomic state snapshot
 and does not pin every item to one provider.
 Response items retain request order. Valid notifications produce no response;
 an all-notification batch returns HTTP 204. Use unique IDs for correlation.

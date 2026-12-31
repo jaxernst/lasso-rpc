@@ -5,14 +5,19 @@ defmodule LassoCore.Classify.RetryAfter do
   so callers keep their default cooldown.
   """
 
+  alias LassoCore.Classify
+
+  @doc "The first wait above zero in an error's data or wording, else zero if one states zero."
   @spec from_body(term()) :: non_neg_integer() | nil
   def from_body(%{error_data: data, error_message: message}) do
     milliseconds = if is_map(data), do: Map.get(data, "retry_after_ms")
     seconds = if is_map(data), do: Map.get(data, "retry_after")
 
-    bounded(milliseconds) ||
-      body_retry_after_seconds(seconds) ||
+    first_wait([
+      bounded(milliseconds),
+      body_retry_after_seconds(seconds),
       parse_retry_from_message(message)
+    ])
   end
 
   def from_body(_error), do: nil
@@ -25,6 +30,34 @@ defmodule LassoCore.Classify.RetryAfter do
   end
 
   defp body_retry_after_seconds(_value), do: nil
+
+  defp first_wait([]), do: nil
+  defp first_wait([none | rest]) when none in [nil, 0], do: first_wait(rest) || none
+  defp first_wait([wait | _rest]), do: wait
+
+  @spent_rest_ms 3_600_000
+
+  @doc """
+  The rest a capacity refusal asks for, for a read, a signed send, a head check or a probe on
+  any transport: a header's wait, else the body's, each capped at ten minutes, else an hour
+  when the allowance is spent. A wait of zero is no wait. Other categories ask for none.
+  """
+  @spec asked_rest(atom(), non_neg_integer() | nil, term(), term(), term()) ::
+          pos_integer() | nil
+  def asked_rest(category, header_wait_ms, status, data, message)
+      when category in [:rate_limit, :quota] do
+    from_body = from_body(%{error_data: data, error_message: message})
+
+    case first_wait([bounded(header_wait_ms), from_body]) do
+      none when none in [nil, 0] ->
+        if Classify.plan_spent?(status) or Classify.plan_spent?(message), do: @spent_rest_ms
+
+      wait ->
+        wait
+    end
+  end
+
+  def asked_rest(_category, _header_wait_ms, _status, _data, _message), do: nil
 
   @spec bounded(term()) :: non_neg_integer() | nil
   def bounded(delay) when is_integer(delay) and delay >= 0,

@@ -33,9 +33,10 @@ defmodule LassoCore.Attempt.Reply do
     do: {:terminal, :transport_failure, %{reason: :timeout, certainty: :dispatched}}
 
   @doc """
-  What a kept reply reports: a success, or an upstream error response in its control category.
+  What a kept reply reports: a success, or an upstream error response in its control category,
+  with the wait a capacity refusal asks for.
   """
-  @spec retained_report(:success | {:error, integer(), atom()}, non_neg_integer()) :: report()
+  @spec retained_report(:success | tuple(), non_neg_integer()) :: report()
   def retained_report(:success, io_duration_us),
     do: {:terminal, :response, %{response_kind: :success, io_duration_us: io_duration_us}}
 
@@ -47,6 +48,14 @@ defmodule LassoCore.Attempt.Reply do
        error_category: category,
        io_duration_us: io_duration_us
      }}
+  end
+
+  def retained_report({:error, code, category, nil}, io_duration_us),
+    do: retained_report({:error, code, category}, io_duration_us)
+
+  def retained_report({:error, code, category, retry_after_ms}, io_duration_us) do
+    {:terminal, :response, fields} = retained_report({:error, code, category}, io_duration_us)
+    {:terminal, :response, Map.put(fields, :retry_after_ms, retry_after_ms)}
   end
 
   @doc "What a reply over its capacity limit reports: a local capacity refusal."
