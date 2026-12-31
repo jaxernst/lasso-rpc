@@ -1438,7 +1438,7 @@ defmodule Lasso.RPC.RequestPipeline do
     do: ChainIdentity.check(channel.instance_id, channel.transport)
 
   defp fallback_availability(rest, ctx, channel) do
-    if Budget.fallback_counts?(ctx.request.budget) and
+    if RequestContext.fallback_counts?(ctx) and
          fallback_channel_available?(rest, ctx, channel),
        do: :fallback_available,
        else: :no_fallback
