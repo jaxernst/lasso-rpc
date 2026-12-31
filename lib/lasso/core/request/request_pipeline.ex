@@ -828,7 +828,8 @@ defmodule Lasso.RPC.RequestPipeline do
           outcome.fact,
           channel.provider_id,
           ctx.method,
-          routing_qualification(qualification, ctx)
+          routing_qualification(qualification, ctx),
+          Integer.floor_div(ctx.start_time, 1_000)
         ),
         Lasso.ExecutionProjectionDispatcher,
         channel.instance_id
@@ -840,7 +841,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
     marked = SiblingLast.mark(ctx, outcome, channel, options)
 
-    if not client_cut?(outcome.fact, ctx),
+    if not cut_short?(outcome.fact, ctx),
       do: ProviderKnowledge.record_attempt(channel, ctx, outcome.fact, qualification, options)
 
     ctx = ShadowAgreement.observe(ctx, channel, outcome, qualification, options)
@@ -865,19 +866,19 @@ defmodule Lasso.RPC.RequestPipeline do
      }, %{walk | ctx: ctx, attempt: %{attempt | decision: decision, projection: projection}}}
   end
 
-  defp routing_qualification(:accepted, %{opts: %{client_deadline?: true}}), do: :client_deadline
+  defp routing_qualification(:accepted, %{opts: %{short_deadline?: true}}), do: :short_deadline
   defp routing_qualification(qualification, _ctx), do: qualification
 
-  # A timeout under a deadline the client shortened says nothing about the upstream.
-  defp client_cut?(%AttemptTerminal.Deadline{}, %{opts: %{client_deadline?: true}}), do: true
+  # A timeout under a shortened deadline says nothing about the upstream.
+  defp cut_short?(%AttemptTerminal.Deadline{}, %{opts: %{short_deadline?: true}}), do: true
 
-  defp client_cut?(
+  defp cut_short?(
          %AttemptTerminal.TransportFailure{reason: :timeout},
-         %{opts: %{client_deadline?: true}}
+         %{opts: %{short_deadline?: true}}
        ),
        do: true
 
-  defp client_cut?(_fact, _ctx), do: false
+  defp cut_short?(_fact, _ctx), do: false
 
   # A log evidence read checks another request's answer. Its outcome says nothing the breaker
   # should act on, so it neither opens nor closes the route's breaker and asks for no probe.

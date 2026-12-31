@@ -19,6 +19,6 @@ Follow the [Uphill rules](.agents/uphill/rules.md): @.agents/uphill/rules.md
 
 ## Design and tests
 
-- **Prefer the change that removes code.** Before adding a retry, timeout, flag, coordinator or abstraction, ask whether the protocol requires it or a simpler shape removes the need.
+- **Simplify by subtraction. The best requirement is no requirement.** Prefer the change that removes code. Before adding a retry, timeout, flag, coordinator or abstraction, name the request, the observed failure or the protocol rule that needs it. Cut the rest, starting with the requirement itself.
 - **Test through the seam.** Pure decisions are tested as data, as vectors over inputs and outputs. Shell behavior is tested through Lasso's surfaces (HTTP, WebSocket, telemetry), never internal state. A test that passes when behavior breaks, or fails when only internals change, gets fixed or deleted.
 - **Act with high agency inside the seams.** Internal shapes can change freely as long as the laws, frozen seams and surfaces hold. Raise a frozen-seam change or a judgment call in the pull request instead of guessing.

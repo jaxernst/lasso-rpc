@@ -159,11 +159,11 @@ POST /rpc/ethereum?timeout_ms=800
 ```
 
 - **It only shortens.** Each method has its own timeout, and the smaller of the two applies. It covers the whole request, failover included, and when it runs out the client gets a `-32007` timeout error.
-- **In a batch**, it applies to each item, counted from when the batch arrives, so items still waiting their turn can run out of time. Those get the same timeout error and aren't sent to a provider. The items already answered keep their answers.
+- **In a batch**, it applies to each item, counted from when the batch arrives, not from when the item starts. An item that waited 700 ms under an 800 ms timeout has 100 ms left. One still waiting when the time runs out is not sent and gets the same timeout error. The items already answered keep their answers.
 - **On a WebSocket**, put `timeout_ms` in the connection URL. It covers every request on that connection, including `eth_subscribe` and `eth_unsubscribe`, but not how long a subscription lasts. The header isn't read there.
 - **If both are sent**, the query parameter is used. A value that isn't a positive whole number is ignored.
 - **Browsers** should use the query parameter on cross-origin requests, because the header isn't in the default [CORS](#cors) list.
-- **It doesn't lower a provider's ranking.** When the client's timeout is the shorter one, a provider that runs out of time isn't counted as failing or slow, and nothing is learned about it from that timeout. Its other errors still count.
+- **It doesn't lower a provider's ranking.** When the client's timeout is the shorter one, a provider that runs out of time isn't counted as failing or slow, and nothing is learned about it from that timeout. Its other errors still count. The same goes for a [batch](#batch-requests) item that waited so long that the batch's 8-second limit left it less than 90% of its method's timeout.
 
 ---
 
@@ -282,7 +282,7 @@ cannot be combined with `fromBlock` or `toBlock`. These errors are local
 `["newHeads"]`, `["logs"]`, or `["logs", filter_object]`;
 `eth_unsubscribe` accepts one string subscription ID.
 
-HTTP endpoints support JSON-RPC batch requests (arrays). Maximum 50 requests per batch (configurable).
+HTTP endpoints support JSON-RPC batch requests (arrays). A batch holds at most 100 items by default (`LASSO_MAX_BATCH_REQUESTS`). A larger one gets HTTP status 400 and one `-32600` error that gives the limit, also in `data.max_batch_size`.
 
 ```bash
 curl -X POST http://localhost:4000/rpc/ethereum \
@@ -295,17 +295,20 @@ curl -X POST http://localhost:4000/rpc/ethereum \
 
 Response preserves request order as a JSON array.
 
-Each item is validated and routed independently with its own execution deadline. At most four items run inside their deadlines at once. An item past its deadline frees its slot and still returns an answer that arrived in time. A batch holds at most `max_batch_requests` items (50 by default). A batch does not imply one provider or an atomic state snapshot. Valid notifications produce no response item; an all-notification batch returns HTTP 204.
+Each item is validated and routed independently with its own execution deadline, which starts when the item starts running. At most four items run inside their deadlines at once. An item past its deadline frees its slot and still returns an answer that arrived in time. No deadline is later than 8 seconds after the batch arrived, or than its method's own timeout from then if that is longer, and none passes a [client timeout](#client-timeout). An item still waiting at that point is not sent and gets a retryable `-32005` error with `data.reason` `deadline_expired`; the finished answers are returned with it. A batch does not imply one provider or an atomic state snapshot. Valid notifications produce no response item; an all-notification batch returns HTTP 204.
 
 ### WebSocket batches
 
-Send a JSON-RPC array in one text frame. The same configurable limit applies
-(50 items by default). Lasso returns one array in request order and omits
+Send a JSON-RPC array in one text frame. The same limit and deadlines
+apply, and a batch over the limit gets the same error in one frame. Lasso
+returns one array in request order and omits
 notification entries. A batch of only notifications produces no reply frame.
 `eth_subscribe` and `eth_unsubscribe` require unary messages and return a
 per-item error inside a batch. WebSocket runs one item at a time per batch
 and stays available for other messages while the batch runs. HTTP runs up
-to four items at a time per batch.
+to four items at a time per batch. A large WebSocket batch at a slow provider
+can therefore lose its last calls to the 8-second limit: 100 calls at 100 ms
+each need 10 seconds. Send smaller batches, or single messages, there.
 
 ```json
 [{"jsonrpc":"2.0","method":"eth_chainId","id":1},{"jsonrpc":"2.0","method":"eth_blockNumber","id":2}]

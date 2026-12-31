@@ -28,7 +28,9 @@ defmodule LassoWeb.RPCController do
 
   alias Lasso.Config.ConfigStore
   alias Lasso.Config.MethodConstraints
+  alias Lasso.Config.MethodPolicy
   alias Lasso.Config.ProfileValidator
+  alias Lasso.Core.Request.ExecutionScope
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.JSONRPC.RequestValidator
   alias Lasso.RPC.RequestOptions.Builder, as: RequestOptionsBuilder
@@ -229,11 +231,11 @@ defmodule LassoWeb.RPCController do
         Helpers.reject_http_body(conn, error, chain)
         json(conn, JError.to_response(error, nil))
 
+      # Under status 200, ethers reports a missing response for each call. viem retries a 413.
       length(requests) > Helpers.max_batch_requests() ->
-        error = JError.new(-32_600, "Invalid Request: batch too large")
-
-        Helpers.reject_http_body(conn, %{error | category: :invalid_request}, chain)
-
+        error = Helpers.batch_too_large(length(requests))
+        conn = put_status(conn, 400)
+        Helpers.reject_http_body(conn, error, chain)
         json(conn, JError.to_response(error, nil))
 
       true ->
@@ -258,6 +260,9 @@ defmodule LassoWeb.RPCController do
       end)
 
     forwarded = Enum.reverse(forwarded)
+
+    if forwarded != [],
+      do: keep_open(conn, forwarded |> Enum.map(& &1.opts.timeout_ms) |> Enum.max())
 
     executed =
       case forwarded do
@@ -367,13 +372,16 @@ defmodule LassoWeb.RPCController do
 
       true ->
         opts =
-          build_request_options(conn, method, item.request_id, jsonrpc_id_present?: item.respond?)
+          build_request_options(conn, chain, method, item.request_id,
+            jsonrpc_id_present?: item.respond?
+          )
 
         {:forward,
          Map.merge(item, %{
            chain: chain,
-           deadline_us: started_at_us + opts.timeout_ms * 1_000,
-           client_deadline?: opts.client_deadline?,
+           arrived_us: started_at_us,
+           timeout_ms: method_timeout_ms(conn, chain, method),
+           client_timeout_ms: client_timeout_ms(conn),
            method: method,
            opts: %{opts | batch_item?: true, batch_position: item.index},
            params: params
@@ -381,13 +389,22 @@ defmodule LassoWeb.RPCController do
     end
   end
 
+  # The pipeline counts its timeout from the batch's arrival. Rounded up, since the scope's
+  # deadline is the exact one.
   defp execute_batch_item(item, scope) do
+    timeout_ms = div(ExecutionScope.deadline_us(scope) - item.arrived_us + 999, 1_000)
+
     RequestPipeline.execute_owned(
       scope,
       item.chain,
       item.method,
       item.params,
-      item.opts
+      %{
+        item.opts
+        | timeout_ms: timeout_ms,
+          client_deadline?: item.client_deadline?,
+          short_deadline?: item.short_deadline?
+      }
     )
   end
 
@@ -557,14 +574,28 @@ defmodule LassoWeb.RPCController do
   defp forward_rpc_request(chain, method, params, opts) when is_list(opts) do
     conn = Keyword.get(opts, :conn)
     jsonrpc_id = Keyword.get(opts, :jsonrpc_id)
-    request_options = build_request_options(conn, method, jsonrpc_id, opts)
+    request_options = build_request_options(conn, chain, method, jsonrpc_id, opts)
+    keep_open(conn, request_options.timeout_ms)
 
     RequestPipeline.execute_via_channels(chain, method, params, request_options)
   end
 
-  defp build_request_options(conn, method, jsonrpc_id, opts) do
+  # Cowboy closes an HTTP/1.1 connection that receives nothing for 60 s, even while a request
+  # runs. A request allowed close to that or longer raises the limit for its own stream once
+  # its body is read; Cowboy restores the limit when the stream ends. HTTP/2 ignores this.
+  @idle_timeout_ms 60_000
+  @idle_margin_ms 5_000
+  defp keep_open(%Plug.Conn{adapter: {Plug.Cowboy.Conn, req}}, timeout_ms)
+       when timeout_ms + @idle_margin_ms > @idle_timeout_ms,
+       do: :cowboy_req.cast({:set_options, %{idle_timeout: timeout_ms + @idle_margin_ms}}, req)
+
+  defp keep_open(_conn, _timeout_ms), do: :ok
+
+  defp build_request_options(conn, chain, method, jsonrpc_id, opts) do
     transport_override = extract_transport_override(conn, method)
-    {timeout_ms, client_deadline?} = Helpers.request_timeout(method, client_timeout_ms(conn))
+
+    {timeout_ms, client_deadline?} =
+      Helpers.request_timeout(method_timeout_ms(conn, chain, method), client_timeout_ms(conn))
 
     RequestOptionsBuilder.from_conn(conn, method,
       strategy: extract_strategy(Keyword.put_new(opts, :conn, conn)),
@@ -573,10 +604,14 @@ defmodule LassoWeb.RPCController do
       transport: transport_override,
       timeout_ms: timeout_ms,
       client_deadline?: client_deadline?,
+      short_deadline?: client_deadline?,
       jsonrpc_id: jsonrpc_id,
       jsonrpc_id_present?: Keyword.get(opts, :jsonrpc_id_present?, true)
     )
   end
+
+  defp method_timeout_ms(conn, chain, method),
+    do: MethodPolicy.timeout_for(method, routing_profile(conn), chain)
 
   # `conn.params` holds the JSON-RPC body too, so the parameter is read from the query alone.
   defp client_timeout_ms(conn) do

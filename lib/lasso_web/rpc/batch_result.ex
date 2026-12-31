@@ -118,6 +118,11 @@ defmodule LassoWeb.RPC.BatchResult do
     {-32_000, "Request outcome unavailable after owner exit", :server_error, false}
   end
 
+  defp batch_owner_error_fields(:deadline_expired) do
+    {-32_005, "This call waited too long behind the others in its batch. Send smaller batches.",
+     :local_capacity_rejection, true}
+  end
+
   defp batch_owner_error_fields(_reason) do
     {-32_005, "Local request capacity unavailable", :local_capacity_rejection, true}
   end

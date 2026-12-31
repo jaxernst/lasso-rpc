@@ -110,8 +110,8 @@ under `only`, or pass on to the general pool once they are exhausted under
 
 Default deadlines range from one second for simple identity/head methods to
 longer budgets for proofs and trace/debug calls; unknown methods default to ten
-seconds. Operators running from source can override `:method_timeouts` in
-application configuration. Validate overrides against observed workloads rather
+seconds. A chain's [`timeouts`](CONFIGURATION.md#timeouts) in the profile change a
+method's deadline on that chain, up to 300 s. Validate overrides against observed workloads rather
 than increasing all deadlines together.
 
 Set the client or edge timeout slightly above Core's applicable deadline so the

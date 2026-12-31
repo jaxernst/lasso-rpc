@@ -1,6 +1,7 @@
 defmodule LassoWeb.RPCSocket.ItemOwner do
   @moduledoc false
 
+  alias Lasso.Config.MethodPolicy
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Streaming.SubscriptionRouter
   alias Lasso.Core.Transport.UpstreamAdmission
@@ -34,7 +35,8 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
     ]
     defstruct @enforce_keys ++
                 [:provider_id, :jsonrpc_id, :op_id, :batch_position, :profile_admission] ++
-                [actor_scope: nil, client_timeout_ms: nil, subscription_known?: false]
+                [actor_scope: nil, client_timeout_ms: nil, client_deadline?: false] ++
+                [short_deadline?: false, subscription_known?: false]
 
     @type t :: %__MODULE__{
             chain_id: pos_integer(),
@@ -48,6 +50,8 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
             strategy: atom(),
             provider_id: String.t() | nil,
             client_timeout_ms: pos_integer() | nil,
+            client_deadline?: boolean(),
+            short_deadline?: boolean(),
             jsonrpc_id: integer() | String.t() | nil,
             jsonrpc_id_present?: boolean(),
             subscription_known?: boolean(),
@@ -95,19 +99,22 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
   end
 
   defp execute_item(work, socket) do
-    scope = ExecutionScope.monitored(self(), socket, deadline(work))
-    execute_item(work, socket, scope)
-  end
-
-  def deadline(work) do
-    {timeout_ms, _client_deadline?} = Helpers.request_timeout(work.method, work.client_timeout_ms)
-    work.started_at_us + timeout_ms * 1_000
+    {timeout_ms, client_deadline?} = request_timeout(work)
+    scope = ExecutionScope.monitored(self(), socket, work.started_at_us + timeout_ms * 1_000)
+    flags = %{client_deadline?: client_deadline?, short_deadline?: client_deadline?}
+    execute_item(struct!(work, flags), socket, scope)
   end
 
   @doc "Whether the client's timeout is what sets the request's deadline."
   def client_deadline?(work) do
-    {_ms, client_deadline?} = Helpers.request_timeout(work.method, work.client_timeout_ms)
+    {_ms, client_deadline?} = request_timeout(work)
     client_deadline?
+  end
+
+  defp request_timeout(work) do
+    work.method
+    |> MethodPolicy.timeout_for(work.profile, work.chain_id)
+    |> Helpers.request_timeout(work.client_timeout_ms)
   end
 
   defp execute_batch_item(item, socket, scope, settlement),
@@ -120,7 +127,10 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
   defp run_batch_item(%{work: %{method: "eth_chainId", params: []} = work}, _socket, _scope),
     do: local_chain_id(work.profile, work.chain_id, work.profile_admission)
 
-  defp run_batch_item(%{work: work}, socket, scope), do: execute_item(work, socket, scope)
+  defp run_batch_item(%{work: work} = item, socket, scope) do
+    flags = Map.take(item, [:client_deadline?, :short_deadline?])
+    execute_item(struct!(work, flags), socket, scope)
+  end
 
   @doc false
   @spec local_chain_id(
@@ -204,14 +214,15 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
         plug_start_time: work.started_at_us
       )
 
-    timeout_ms = div(ExecutionScope.deadline_us(scope) - work.started_at_us, 1_000)
+    timeout_ms = div(ExecutionScope.deadline_us(scope) - work.started_at_us + 999, 1_000)
 
     opts = %RequestOptions{
       profile: work.profile,
       profile_admission: work.profile_admission,
       strategy: work.strategy,
       timeout_ms: timeout_ms,
-      client_deadline?: client_deadline?(work),
+      client_deadline?: work.client_deadline?,
+      short_deadline?: work.short_deadline?,
       ingress_transport: :ws,
       batch_position: work.batch_position,
       batch_item?: work.batch_position != nil,

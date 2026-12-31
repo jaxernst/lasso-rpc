@@ -48,7 +48,7 @@ defmodule Lasso.RPC.AttemptProjection do
                                do: {strategy, workload}
 
   @enforce_keys [:version, :fact, :provider_id, :method, :emitted_at_us]
-  defstruct @enforce_keys ++ [qualification: :accepted]
+  defstruct @enforce_keys ++ [qualification: :accepted, sent_ms: nil]
 
   @type t :: %__MODULE__{
           version: 1,
@@ -56,10 +56,11 @@ defmodule Lasso.RPC.AttemptProjection do
           provider_id: binary(),
           method: binary(),
           emitted_at_us: integer(),
-          qualification: qualification()
+          qualification: qualification(),
+          sent_ms: integer() | nil
         }
 
-  @type qualification :: :accepted | :policy_rejected | :client_deadline
+  @type qualification :: :accepted | :policy_rejected | :short_deadline
 
   @type scope_state :: %{
           profile: binary(),
@@ -77,12 +78,14 @@ defmodule Lasso.RPC.AttemptProjection do
           availability_degradations: map()
         }
 
-  @spec new(AttemptTerminal.t(), binary(), binary(), qualification()) :: t()
-  def new(fact, provider_id, method, qualification \\ :accepted) do
+  @doc "`sent_ms` is the monotonic millisecond the attempt's request started, when known."
+  @spec new(AttemptTerminal.t(), binary(), binary(), qualification(), integer() | nil) :: t()
+  def new(fact, provider_id, method, qualification \\ :accepted, sent_ms \\ nil) do
     %__MODULE__{
       version: @version,
       fact: fact,
       qualification: qualification,
+      sent_ms: sent_ms,
       provider_id: bounded(provider_id),
       method: bounded(method),
       emitted_at_us: System.monotonic_time(:microsecond)
@@ -117,17 +120,8 @@ defmodule Lasso.RPC.AttemptProjection do
     workload = Workload.decode(identity.workload_key)
     delta = control_delta(event)
 
-    # Quota is a physical-instance fact, not replacement-generation learning.
-    # Record it before the generation fence, including a concurrent config flip.
-    if delta.kind == :rate_limit and workload != :unknown and
-         identity.route_generation <= generation do
-      InstanceState.record_rate_limit(
-        instance_id || identity.upstream_instance_id,
-        identity.transport,
-        max(delta.retry_after_ms, 1),
-        identity.circuit_epoch
-      )
-    end
+    if workload != :unknown,
+      do: rest(delta, identity, instance_id || identity.upstream_instance_id, event.sent_ms)
 
     cond do
       identity.route_generation != generation ->
@@ -175,6 +169,24 @@ defmodule Lasso.RPC.AttemptProjection do
   rescue
     ArgumentError -> :degraded
   end
+
+  # A rest is a physical-instance fact, applied before the generation fence. An answer whose
+  # send time is unknown ends nothing.
+  defp rest(%{kind: :rate_limit, retry_after_ms: asked_ms}, identity, instance_id, sent_ms) do
+    InstanceState.note_refusal(identity.profile, identity.chain_id)
+
+    InstanceState.rest(
+      instance_id,
+      identity.transport,
+      {:refused, asked_ms},
+      sent_ms || System.monotonic_time(:millisecond)
+    )
+  end
+
+  defp rest(%{kind: :success}, identity, instance_id, sent_ms) when is_integer(sent_ms),
+    do: InstanceState.rest(instance_id, identity.transport, :answered, sent_ms)
+
+  defp rest(_delta, _identity, _instance_id, _sent_ms), do: :ok
 
   @spec enqueue_diagnostic(t(), atom()) :: term()
   def enqueue_diagnostic(%__MODULE__{} = event, dispatcher \\ @dispatcher)
@@ -686,14 +698,12 @@ defmodule Lasso.RPC.AttemptProjection do
     current
     |> Map.put(:revision, increment(current.revision))
     |> Map.put(:system, observe(current.system, event.emitted_at_us, delta))
-    |> apply_shared_admission(Map.put(delta, :observed_at_us, event.emitted_at_us))
   end
 
   defp apply_delta(%{family_workload: _} = current, event, delta, _workload),
     do: apply_system_prior_delta(current, event, delta)
 
-  defp apply_delta(current, event, delta, _workload),
-    do: apply_shared_admission(current, Map.put(delta, :observed_at_us, event.emitted_at_us))
+  defp apply_delta(current, _event, _delta, _workload), do: current
 
   defp observe(partition, emitted_at_us, delta) do
     delta = Map.put(delta, :observed_at_us, emitted_at_us)
@@ -720,22 +730,6 @@ defmodule Lasso.RPC.AttemptProjection do
   end
 
   defp renew_stale_estimate(partition, _emitted_at_us), do: partition
-
-  defp apply_shared_admission(row, %{kind: :rate_limit, retry_after_ms: retry_after_ms} = delta) do
-    observed_at_us = Map.fetch!(delta, :observed_at_us)
-    expiry_ms = div(observed_at_us, 1_000) + retry_after_ms
-    replace_expiry? = row.rate_limit_expiry_ms == 0 or expiry_ms >= row.rate_limit_expiry_ms
-
-    %{
-      row
-      | rate_limit_expiry_ms: if(replace_expiry?, do: expiry_ms, else: row.rate_limit_expiry_ms),
-        rate_limit_retry_after_ms:
-          if(replace_expiry?, do: retry_after_ms, else: row.rate_limit_retry_after_ms),
-        rate_limit_observed_at_us: max_floor(row.rate_limit_observed_at_us, observed_at_us)
-    }
-  end
-
-  defp apply_shared_admission(row, _delta), do: row
 
   defp apply_aggregate(
          row,
@@ -774,30 +768,8 @@ defmodule Lasso.RPC.AttemptProjection do
     end
   end
 
-  defp apply_aggregate(row, %{kind: :rate_limit, retry_after_ms: retry_after_ms} = delta) do
-    observed_at_us = Map.fetch!(delta, :observed_at_us)
-    expiry_ms = div(observed_at_us, 1_000) + retry_after_ms
-    replace_expiry? = row.rate_limit_expiry_ms == 0 or expiry_ms >= row.rate_limit_expiry_ms
-
-    updated = %{
-      row
-      | rate_limit_expiry_ms: if(replace_expiry?, do: expiry_ms, else: row.rate_limit_expiry_ms),
-        rate_limit_retry_after_ms:
-          if(replace_expiry?, do: retry_after_ms, else: row.rate_limit_retry_after_ms),
-        rate_limit_observed_at_us: max_floor(row.rate_limit_observed_at_us, observed_at_us),
-        total_rate_limits: increment(row.total_rate_limits)
-    }
-
-    if observed_at_us >= row.observed_at_us do
-      %{
-        updated
-        | recent_success_probability:
-            recent_success_probability(row.recent_success_probability, 0.0)
-      }
-    else
-      updated
-    end
-  end
+  defp apply_aggregate(row, %{kind: :rate_limit}),
+    do: %{row | total_rate_limits: increment(row.total_rate_limits)}
 
   defp apply_aggregate(row, %{kind: :neutral}), do: row
 
@@ -859,8 +831,8 @@ defmodule Lasso.RPC.AttemptProjection do
 
   defp control_delta(%__MODULE__{qualification: :policy_rejected}), do: %{kind: :neutral}
 
-  # Under a deadline the client shortened, a timeout measures the client's patience.
-  defp control_delta(%__MODULE__{qualification: :client_deadline, fact: fact}) do
+  # Under a shortened deadline, a timeout measures the time left, not the upstream.
+  defp control_delta(%__MODULE__{qualification: :short_deadline, fact: fact}) do
     case control_delta(fact) do
       %{category: :timeout} -> %{kind: :neutral}
       delta -> delta
@@ -873,7 +845,7 @@ defmodule Lasso.RPC.AttemptProjection do
     do: %{kind: :success, latency_ms: us / 1_000}
 
   defp control_delta(%AttemptTerminal.Response{error_category: :quota} = fact),
-    do: %{kind: :rate_limit, retry_after_ms: fact.retry_after_ms || 30_000}
+    do: %{kind: :rate_limit, retry_after_ms: fact.retry_after_ms}
 
   defp control_delta(%AttemptTerminal.Response{error_category: :provider_failure}),
     do: %{kind: :failure, category: :server_error}
@@ -1262,9 +1234,6 @@ defmodule Lasso.RPC.AttemptProjection do
       consecutive_failures: 0,
       consecutive_successes: 0,
       last_error_category: nil,
-      rate_limit_expiry_ms: 0,
-      rate_limit_retry_after_ms: nil,
-      rate_limit_observed_at_us: nil,
       comparable_attempts: 0,
       usable_successes: 0,
       total_failures: 0,
@@ -1400,12 +1369,9 @@ defmodule Lasso.RPC.AttemptProjection do
   defp visible_route_record(%{recovery_floor_us: nil}, row), do: row
 
   defp visible_route_record(%{recovery_floor_us: floor_us}, row) do
-    visible =
-      row
-      |> maybe_clear_partition(:client, floor_us)
-      |> maybe_clear_partition(:system, floor_us)
-
-    preserve_shared_rate_limit(visible, row, floor_us)
+    row
+    |> maybe_clear_partition(:client, floor_us)
+    |> maybe_clear_partition(:system, floor_us)
   end
 
   defp maybe_clear_partition(row, workload, floor_us) do
@@ -1418,25 +1384,6 @@ defmodule Lasso.RPC.AttemptProjection do
         :client -> Map.merge(row, default_partition())
         :system -> Map.put(row, :system, default_partition())
       end
-    end
-  end
-
-  defp preserve_shared_rate_limit(visible, original, floor_us) do
-    if is_integer(original.rate_limit_observed_at_us) and
-         original.rate_limit_observed_at_us > floor_us do
-      %{
-        visible
-        | rate_limit_expiry_ms: original.rate_limit_expiry_ms,
-          rate_limit_retry_after_ms: original.rate_limit_retry_after_ms,
-          rate_limit_observed_at_us: original.rate_limit_observed_at_us
-      }
-    else
-      %{
-        visible
-        | rate_limit_expiry_ms: 0,
-          rate_limit_retry_after_ms: nil,
-          rate_limit_observed_at_us: nil
-      }
     end
   end
 
@@ -1880,7 +1827,8 @@ defmodule Lasso.RPC.AttemptProjection do
         event.provider_id == bounded(event.provider_id) and
         event.method == bounded(event.method) and
         is_integer(event.emitted_at_us) and is_struct(event.fact) and
-        (event.qualification in [:accepted, :client_deadline] or
+        (is_nil(event.sent_ms) or is_integer(event.sent_ms)) and
+        (event.qualification in [:accepted, :short_deadline] or
            (event.qualification == :policy_rejected and
               match?(%AttemptTerminal.Response{kind: :success}, event.fact)))
 

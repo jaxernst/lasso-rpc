@@ -33,7 +33,8 @@ defmodule Lasso.ClientDeadlineTest do
             Process.sleep(opts[:delay_ms])
             "0xba1"
 
-          _other ->
+          method ->
+            Process.sleep(Map.get(opts[:slow], method, 0))
             "0x0"
         end
 
@@ -98,6 +99,66 @@ defmodule Lasso.ClientDeadlineTest do
              chain |> post(batch, "?timeout_ms=400") |> Enum.sort_by(& &1["id"])
   end
 
+  test "waiting in a batch uses up the client's time, over HTTP and WebSocket", %{chain: chain} do
+    add_upstream(chain, 500)
+    wire = wire(chain, "?timeout_ms=800")
+
+    over_ws = fn batch ->
+      Client.cast(wire.pid, {:send, batch})
+      reply(wire)
+    end
+
+    # The first wave answers after 500 ms, the second has 300 ms left and the third is never sent.
+    for {wave, run} <- [{4, &post(chain, &1, "?timeout_ms=800")}, {1, over_ws}] do
+      batch = Enum.map(1..(wave * 3), &balance/1)
+      {elapsed, replies} = timed(fn -> run.(batch) end)
+
+      assert Enum.map(replies, & &1["id"]) == Enum.to_list(1..(wave * 3))
+      {served, late} = Enum.split(replies, wave)
+      {cut, unsent} = Enum.split(late, wave)
+      assert Enum.all?(served, &(&1["result"] == "0xba1"))
+      assert Enum.all?(cut, &(&1["error"]["code"] == -32_007))
+      assert Enum.all?(unsent, &(&1["error"]["code"] == -32_007))
+      assert elapsed in 700..1_600, "answered after #{elapsed} ms"
+
+      for _ <- 1..(wave * 2), do: assert_received({:upstream_balance, _address})
+      refute_receive {:upstream_balance, _address}, 200
+    end
+  end
+
+  test "a client's timeout longer than the method's still counts from when the batch arrives",
+       %{chain: chain} do
+    :ok =
+      ChainHelper.put_chain("public", chain, %{
+        display_name: "Client deadline",
+        providers: [],
+        timeouts: %{"eth_getBalance" => 1_000}
+      })
+
+    add_upstream(chain, 700)
+    wire = wire(chain, "?timeout_ms=1200")
+
+    over_ws = fn batch ->
+      Client.cast(wire.pid, {:send, batch})
+      reply(wire)
+    end
+
+    # The first wave answers after 700 ms. The second then has its own 1,000 ms, but only 500 ms
+    # of the client's, and the third is never sent.
+    for {wave, run} <- [{4, &post(chain, &1, "?timeout_ms=1200")}, {1, over_ws}] do
+      batch = for id <- 1..(wave * 3), do: balance(id, address(id))
+      {elapsed, replies} = timed(fn -> run.(batch) end)
+
+      {served, late} = replies |> Enum.sort_by(& &1["id"]) |> Enum.split(wave)
+      assert Enum.all?(served, &(&1["result"] == "0xba1"))
+      assert codes(late) == List.duplicate(-32_007, wave * 2)
+      assert elapsed in 1_100..2_000, "answered after #{elapsed} ms"
+
+      Process.sleep(1_000)
+      assert sent() == Enum.map(1..(wave * 2), &address/1)
+    end
+  end
+
   # HTTP runs four items of a batch at once and a WebSocket runs one.
   test "batch items still queued when the client's timeout ends get its error and aren't sent",
        %{chain: chain} do
@@ -114,28 +175,8 @@ defmodule Lasso.ClientDeadlineTest do
     assert sent() == [address(1)]
   end
 
-  test "batch items that the method's own timeout ends in the queue report local capacity",
-       %{chain: chain} do
-    add_upstream(chain, 4_000)
-    batch = for id <- 1..6, do: balance(id, address(id))
-
-    assert [_, _, _, _, -32_005, -32_005] = codes(post(chain, batch, "?timeout_ms=60000"))
-    assert sent() == Enum.map(1..4, &address/1)
-  end
-
   test "a timeout the client shortened leaves no provider knowledge", %{chain: chain} do
-    previous = Application.get_env(:lasso, :provider_knowledge_persistence)
-    :persistent_term.put(Knowledge, self())
-    Application.put_env(:lasso, :provider_knowledge_persistence, Knowledge)
-
-    on_exit(fn ->
-      if previous,
-        do: Application.put_env(:lasso, :provider_knowledge_persistence, previous),
-        else: Application.delete_env(:lasso, :provider_knowledge_persistence)
-
-      :persistent_term.erase(Knowledge)
-    end)
-
+    watch_knowledge()
     add_upstream(chain, 600)
 
     assert %{"error" => %{"code" => -32_007}} = post(chain, balance(1), "?timeout_ms=200")
@@ -144,6 +185,66 @@ defmodule Lasso.ClientDeadlineTest do
     # Evidence for one provider arrives in order, so the timeout's would have come first.
     assert_receive {:evidence, "eth_getBalance", outcome}, 2_000
     assert outcome == :success
+  end
+
+  test "a timeout the batch's cap cut short isn't held against the upstream, and a full one is",
+       %{chain: chain} do
+    :ok =
+      ChainHelper.put_chain("public", chain, %{
+        display_name: "Client deadline",
+        providers: [],
+        timeouts: %{"eth_gasPrice" => 10_000}
+      })
+
+    watch_knowledge()
+
+    provider =
+      add_upstream(chain, 1_200, %{"eth_gasPrice" => 7_500, "eth_getCode" => 4_000})
+
+    assert %{"result" => "0xba1"} = post(chain, balance(1))
+    assert_receive {:evidence, "eth_getBalance", :success}, 2_000
+    assert sent() == [@address]
+    before = row(chain, provider)
+
+    # The balance read waits 7.5 s of the batch's 8 behind the slow reads, so an upstream that
+    # answers it in 1.2 s, well inside its own 2 s, gets under 500 ms.
+    wire = wire(chain, "")
+
+    queued = fn slots ->
+      slow =
+        for id <- 1..slots, do: %{jsonrpc: "2.0", id: id, method: "eth_gasPrice", params: []}
+
+      slow ++ [balance(slots + 1, address(slots))]
+    end
+
+    over_http = Task.async(fn -> post(chain, queued.(4)) end)
+    Client.cast(wire.pid, {:send, queued.(1)})
+
+    for replies <- [reply(wire, 12_000), Task.await(over_http, 12_000)] do
+      {slow, [cut]} = replies |> Enum.sort_by(& &1["id"]) |> Enum.split(-1)
+      assert Enum.all?(slow, &(&1["result"] == "0x0"))
+      assert %{"error" => %{"code" => -32_007}} = cut
+    end
+
+    assert sent() == [address(1), address(4)]
+    after_cut = row(chain, provider)
+    assert after_cut.total_failures == before.total_failures
+    assert after_cut.consecutive_failures == before.consecutive_failures
+    assert after_cut.mean_latency_ms == before.mean_latency_ms
+
+    # The same upstream, hanging through a batch item's whole timeout.
+    code = [%{jsonrpc: "2.0", id: 1, method: "eth_getCode", params: [@address, "0x1"]}]
+    assert [%{"error" => %{"code" => -32_007}}] = post(chain, code)
+    Client.cast(wire.pid, {:send, code})
+    assert [%{"error" => %{"code" => -32_007}}] = reply(wire)
+
+    for _ <- 1..2 do
+      assert_receive {:evidence, "eth_getCode", outcome}, 2_000
+      assert outcome != :success
+    end
+
+    refute_received {:evidence, "eth_getBalance", _outcome}
+    assert row(chain, provider).total_failures == before.total_failures + 2
   end
 
   test "a WebSocket URL's timeout covers every request on the connection", %{chain: chain} do
@@ -187,14 +288,59 @@ defmodule Lasso.ClientDeadlineTest do
     assert failures(chain, provider) == 1
   end
 
-  defp failures(chain, provider) do
-    instance = Providers.Catalog.lookup_instance_id("public", chain, provider)
-    scope = AttemptProjection.scope_state("public", chain)
+  test "a client's timeout still ends a request early under a longer \"*\" timeout", %{
+    chain: chain
+  } do
+    :ok =
+      ChainHelper.put_chain("public", chain, %{
+        display_name: "Client deadline",
+        providers: [],
+        timeouts: %{"*" => 60_000}
+      })
 
-    case AttemptProjection.route_state(scope, instance, :http, "client_state") do
+    add_upstream(chain, 2_500)
+    assert %{"result" => "0xba1"} = post(chain, balance(1))
+
+    short = wire(chain, "?timeout_ms=400")
+
+    over_ws = fn request ->
+      Client.cast(short.pid, {:send, request})
+      reply(short)
+    end
+
+    for run <- [&post(chain, &1, "?timeout_ms=400"), over_ws],
+        request <- [balance(1), [balance(1)]] do
+      {elapsed, response} = timed(fn -> run.(request) end)
+      assert [%{"id" => 1, "error" => %{"code" => -32_007}}] = List.wrap(response)
+      assert elapsed in 350..1_500, "answered after #{elapsed} ms"
+    end
+  end
+
+  defp failures(chain, provider) do
+    case row(chain, provider) do
       nil -> 0
       row -> row.total_failures
     end
+  end
+
+  defp row(chain, provider) do
+    instance = Providers.Catalog.lookup_instance_id("public", chain, provider)
+    scope = AttemptProjection.scope_state("public", chain)
+    AttemptProjection.route_state(scope, instance, :http, "client_state")
+  end
+
+  defp watch_knowledge do
+    previous = Application.get_env(:lasso, :provider_knowledge_persistence)
+    :persistent_term.put(Knowledge, self())
+    Application.put_env(:lasso, :provider_knowledge_persistence, Knowledge)
+
+    on_exit(fn ->
+      if previous,
+        do: Application.put_env(:lasso, :provider_knowledge_persistence, previous),
+        else: Application.delete_env(:lasso, :provider_knowledge_persistence)
+
+      :persistent_term.erase(Knowledge)
+    end)
   end
 
   defp balance(id, address \\ @address),
@@ -226,17 +372,19 @@ defmodule Lasso.ClientDeadlineTest do
     wire
   end
 
-  defp reply(%{reference: reference}) do
-    assert_receive {:rpc_frame, ^reference, {:text, raw}}, 5_000
+  defp reply(%{reference: reference}, wait_ms \\ 5_000) do
+    assert_receive {:rpc_frame, ^reference, {:text, raw}}, wait_ms
     Jason.decode!(raw)
   end
 
-  defp add_upstream(chain, delay_ms) do
+  defp add_upstream(chain, delay_ms, slow \\ %{}) do
     id = "slow-#{chain}"
     ref = {__MODULE__, chain}
 
     {:ok, _} =
-      Plug.Cowboy.http(Upstream, [chain: chain, delay_ms: delay_ms, test_pid: self()],
+      Plug.Cowboy.http(
+        Upstream,
+        [chain: chain, delay_ms: delay_ms, slow: slow, test_pid: self()],
         ref: ref,
         port: 0
       )

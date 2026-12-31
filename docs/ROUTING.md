@@ -291,7 +291,9 @@ provider error or transport failure counts as a failure and a rate limit does
 not. A timeout under a [client timeout](API_REFERENCE.md#client-timeout) shorter
 than the method's own is left out too, here and in the latency and reliability
 that strategies rank on, because it shows how long that client would wait rather
-than how the upstream performs. A route whose rate is above both twice the
+than how the upstream performs. So is a timeout of a
+[batch](API_REFERENCE.md#batch-requests) item that the batch's 8-second limit
+left less than 90% of its method's timeout. A route whose rate is above both twice the
 lower median of the physical
 instances with current evidence, each counted once at its best route, and 1/32
 (about two failures in 64 attempts) is deferred: its weight is the square of
@@ -366,6 +368,7 @@ Orders reliable upstreams by a weighted random permutation over each upstream's 
   weight = (best_mean / candidate_mean)^beta
   ```
   The mean covers successes and timeouts, each at the time it took, so a timeout counts the wait it spent before failing over. Errors that return without a timeout, rate limits and neutral answers leave it alone: an upstream whose failures are timeouts pays for them in its weight, while failing fast cannot lower an upstream's mean
+- For 10 seconds after an upstream of this profile and chain refuses for capacity, upstreams within four times the quickest mean weigh the same instead. See [Provider Selection](ARCHITECTURE.md#provider-selection)
 - Generates the permutation with exponential-race keys: `-log(U) / weight`
 - Places upstreams in this order: (1) a weighted permutation of the upstreams with current latency evidence; (2) the upstreams without it, none yet or only expired evidence, shuffled; (3) upstreams whose evidence is unreliable (three consecutive failures, or recent success probability below 0.75), ordered among themselves the same way
 - Applies reliability as a boundary, not a weight multiplier

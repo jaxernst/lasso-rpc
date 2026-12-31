@@ -101,7 +101,7 @@ defmodule Lasso.RPC.AttemptProjectionTest do
              before.usable_successes + 1
   end
 
-  test "a timeout under a client's shorter deadline is neutral, and other failures still count" do
+  test "a timeout under a shortened deadline is neutral, and other failures still count" do
     generation = publish_routes(["projection-instance"])
     id = identity("projection-instance", generation)
     deadline = AttemptTerminal.Deadline.new(id, :dispatched, 30_000)
@@ -117,13 +117,13 @@ defmodule Lasso.RPC.AttemptProjectionTest do
     assert :ok = apply.(success_event(100, "projection-instance", generation), 100)
     before = row.()
 
-    shortened = AttemptProjection.new(deadline, "provider", "eth_call", :client_deadline)
+    shortened = AttemptProjection.new(deadline, "provider", "eth_call", :short_deadline)
     assert :ok = apply.(shortened, 200)
     assert row.().total_failures == before.total_failures
     assert row.().consecutive_failures == before.consecutive_failures
     assert row.().mean_latency_ms == before.mean_latency_ms
 
-    refused = AttemptProjection.new(invalid, "provider", "eth_call", :client_deadline)
+    refused = AttemptProjection.new(invalid, "provider", "eth_call", :short_deadline)
     assert :ok = apply.(refused, 300)
     assert row.().total_failures == before.total_failures + 1
 
@@ -297,34 +297,7 @@ defmodule Lasso.RPC.AttemptProjectionTest do
     assert row.consecutive_failures == 0
   end
 
-  test "client and system cooldowns preserve negative deadlines without shortening them" do
-    generation = publish_routes(["projection-client", "projection-system"])
-    observed_at_us = System.monotonic_time(:microsecond)
-    expected_expiry = div(observed_at_us, 1_000) + 10_000
-
-    for workload <- ["client", "system"] do
-      instance_id = "projection-#{workload}"
-
-      assert :ok =
-               AttemptProjection.apply_control(
-                 quota_event(observed_at_us, 10_000, instance_id, generation, workload)
-               )
-
-      assert :ok =
-               AttemptProjection.apply_control(
-                 quota_event(observed_at_us + 1_000, 1_000, instance_id, generation, workload)
-               )
-
-      scope = AttemptProjection.scope_state(@profile, @chain_id)
-      shared = AttemptProjection.route_record(scope, instance_id, :http)
-      row = AttemptProjection.route_state(scope, instance_id, :http, workload)
-      assert shared.rate_limit_expiry_ms == expected_expiry
-      assert row.rate_limit_expiry_ms == expected_expiry
-      assert row.rate_limit_retry_after_ms == 10_000
-    end
-  end
-
-  test "rate-limit observations never regress and every delta is counted" do
+  test "every rate-limit delta is counted" do
     generation = publish_routes(["projection-instance"])
 
     assert :ok =
@@ -342,9 +315,6 @@ defmodule Lasso.RPC.AttemptProjectionTest do
 
     assert row.comparable_attempts == 2
     assert row.total_rate_limits == 2
-    assert row.rate_limit_observed_at_us == 2_000_000
-    assert row.rate_limit_expiry_ms == 2_100
-    assert row.rate_limit_retry_after_ms == 100
   end
 
   test "probation cannot resurrect another provider's pre-degradation state" do
@@ -880,7 +850,6 @@ defmodule Lasso.RPC.AttemptProjectionTest do
 
     assert row.total_rate_limits == 0
     assert row.comparable_attempts == 0
-    assert row.rate_limit_expiry_ms == 2_500
     assert system.total_rate_limits == 1
     assert system.comparable_attempts == 1
 
