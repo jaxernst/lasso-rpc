@@ -346,6 +346,8 @@ defmodule Lasso.ReadStepBackTest do
 
     Process.put(:fleets, fleets)
     configure(ctx, for({fleet, n} <- Enum.with_index(fleets, 1), do: {fleet, n, %{}}))
+    # The first read after a boot starts its try late, and a try cut short is no hang.
+    assert %{"result" => _} = read("eth_gasPrice")
     fleets
   end
 
