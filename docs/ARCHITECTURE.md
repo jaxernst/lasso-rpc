@@ -1324,9 +1324,11 @@ candidate's circuit is open, the request is refused with the shortest remaining
 cooldown; the next request after it expires makes the half-open attempt, so the
 next eligible request after the cooldown can test recovery. An open that
 interrupts a half-open attempt, such as a probe timeout, drops that attempt's
-report as stale, and its lease gives way to the next half-open attempt. The
-interrupted attempt still runs to its own deadline, so the upstream can see more
-than one attempt in flight for that long, and only the newest one's report counts.
+report as stale, and its lease gives way to the next half-open attempt. A breaker
+process that restarts during one does the same, so the route does not wait for an
+attempt whose result it would drop. The interrupted attempt still runs to its own
+deadline, so the upstream can see more than one attempt in flight for that long,
+and only the newest one's report counts.
 
 Proven pre-send HTTP connection failures, a connect timeout included, open the
 circuit after three failures. While a connection-class circuit is half-open with
