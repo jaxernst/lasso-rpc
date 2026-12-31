@@ -431,17 +431,21 @@ defmodule Lasso.Providers.ProbeCoordinator do
 
   # The request's timeout was the first in a row, so one silent probe opens the circuit. A probe
   # closes it only after a silent one, and only once, so a socket that answers probes but holds
-  # reads cannot make it flap. An answer older than the circuit's last change is no news of it.
+  # reads cannot make it flap. A result older than the circuit's last change neither closes it nor
+  # opens it again once a read has closed it.
   defp handle_ws_probe_result(state, socket_id, probe, result) do
     circuit = ws_circuit(socket_id)
 
     recovering? =
-      case result do
-        :silent ->
+      case {result, circuit} do
+        {:silent, {:closed, _, _}} when circuit != probe.circuit ->
+          false
+
+        {:silent, _circuit} ->
           unless match?({:open, _, _}, circuit), do: CircuitBreaker.open({socket_id, :ws})
           true
 
-        :no_verdict ->
+        {:no_verdict, _circuit} ->
           probe.recovering?
 
         _outdated when circuit != probe.circuit ->

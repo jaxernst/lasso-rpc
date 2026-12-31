@@ -331,6 +331,24 @@ defmodule Lasso.WsProbeHangTest do
     assert await(fn -> ws_circuit(ctx) == :closed end, 5_000)
   end
 
+  test "a silent probe older than the read that closed the circuit does not reopen it", ctx do
+    assert opened_after_timed_out_reads?(ctx, :silent, 1)
+    flush_main_ws()
+    assert_receive {:main_ws, "eth_chainId"}, 4_000
+
+    # The probe's silence waits, unread, while a read closes the circuit.
+    [{coordinator, _}] = Registry.lookup(Lasso.Registry, {:probe_coordinator, ctx.chain})
+    :sys.suspend(coordinator)
+    Process.sleep(5_600)
+    Agent.update(ctx.modes, &Map.put(&1, "main", :hold_probe))
+    closed? = await(fn -> rpc(ctx.chain, "ws") && ws_circuit(ctx) == :closed end, 5_000)
+    :sys.resume(coordinator)
+
+    assert closed?
+    refute await(fn -> ws_circuit(ctx) != :closed end, 3_000)
+    refute_received {:main_ws, "eth_chainId"}
+  end
+
   test "upstreams that share a socket share its probe", ctx do
     twin = %{
       id: "ws-probe-#{ctx.chain}-twin",

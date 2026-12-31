@@ -1431,8 +1431,9 @@ error is a reply. So is a refusal for capacity, which rests the route as well. A
 closes a circuit only after a silent one, and only once, so a socket that answers probes
 but holds reads does not open and close over and over. An answer to a probe sent before the
 circuit's last change closes nothing, and the probes go on. They end once reads have closed
-the circuit. A silent socket gets at most 9 of these probes a minute while it stays
-connected, and about 13 if it also keeps dropping its connection.
+the circuit, and a silent probe sent before that does not open it again. A silent socket
+gets at most 9 of these probes a minute while it stays connected. If it also keeps dropping
+its connection it gets about 13 with the default reconnect settings, and never more than 30.
 
 A provider that recovers from a hang on both addresses takes reads over its WebSocket again
 once a probe is answered: within about 2 seconds, or about 7 if a probe was waiting that is

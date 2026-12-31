@@ -1349,9 +1349,10 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
       assert Task.await(probe) == :no_verdict
     end
 
+    # Written 400 ms late, so the provider never had its full second.
     @tag send_mode: :pause_before_write
     test "a probe written late or never is no verdict", context do
-      late = probe_task(context)
+      late = probe_task(context, 1_000)
       assert_receive {:protocol_ws_accepted_before_write, ws_pid, _probe_id, _payload}
       Process.sleep(400)
       send(ws_pid, :resume_protocol_ws_write)
@@ -1395,8 +1396,8 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
                Connection.request(id, id, "eth_chainId", [], @probe_ms)
     end
 
-    defp probe_task(%{instance_id: id}),
-      do: Task.async(fn -> Connection.probe(id, id, @probe_ms) end)
+    defp probe_task(%{instance_id: id}, timeout_ms \\ @probe_ms),
+      do: Task.async(fn -> Connection.probe(id, id, timeout_ms) end)
 
     defp result_frame(id), do: Jason.encode!(%{jsonrpc: "2.0", id: id, result: "0x1"})
   end
