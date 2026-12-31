@@ -1,5 +1,6 @@
 defmodule Lasso.Harness.HangingUpstreamTest do
   use ExUnit.Case, async: false
+  alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
   @moduletag :harness
   @moduletag feature: ["core-failover-5"]
@@ -38,12 +39,11 @@ defmodule Lasso.Harness.HangingUpstreamTest do
     end)
   end
 
-  test "the default route reaches the third upstream when the two it prefers hang" do
-    journey(3, fn tenant, [hung_a, hung_b, healthy] = fleets ->
-      # Fifty milliseconds beside a loopback answer all but rules out the paced upstream going first.
-      Fleet.pace(healthy, 50)
-      default = %{rpc_url: String.replace(tenant.rpc_url, "/priority/", "/balanced-fast/")}
+  test "the default route reaches the third upstream when the first two it asks hang" do
+    journey(3, fn tenant, fleets ->
+      default = %{rpc_url: String.replace(tenant.rpc_url, "/priority/", "/")}
 
+      # Every upstream has a measured latency, so none is ranked last for lack of one.
       for fleet <- fleets, n <- 1..3 do
         only = %{rpc_url: default.rpc_url <> "?provider_override=" <> fleet.name}
         assert {"0x10", [fleet.name]} == sends(fleets, fn -> balance(only, n) end)
@@ -52,10 +52,25 @@ defmodule Lasso.Harness.HangingUpstreamTest do
       # Control: while every upstream answers, a read costs one send.
       assert {"0x10", [_one]} = sends(fleets, fn -> balance(default, 4) end)
 
-      for fleet <- [hung_a, hung_b], do: hang(fleet, "eth_getBalance")
-      {answer, sent} = sends(fleets, fn -> balance(default, 5) end)
-      assert answer == "0x10"
-      assert Enum.sort(sent) == Enum.sort([hung_a.name, hung_b.name, healthy.name])
+      # The default order is a weighted draw, so whichever two are asked first hang.
+      asked = :atomics.new(1, [])
+
+      for fleet <- fleets do
+        Fleet.script(
+          fleet,
+          "eth_getBalance",
+          [],
+          {:respond,
+           fn _ ->
+             if :atomics.add_get(asked, 1, 1) <= 2,
+               do: {:hold, make_ref()},
+               else: {:answer, "0x20"}
+           end}
+        )
+      end
+
+      assert {"0x20", Enum.map(fleets, & &1.name)} ==
+               sends(fleets, fn -> balance(default, 5) end)
     end)
   end
 
@@ -64,12 +79,40 @@ defmodule Lasso.Harness.HangingUpstreamTest do
       credentials = Tenant.credentials(tenant)
       assert {"0x10", [limited.name]} == sends(fleets, fn -> balance(credentials, 1) end)
 
-      refusal = %{error: %{code: -32_005, message: "Too many requests"}}
-      Fleet.script(limited, "eth_getBalance", [], {:status, 429, [], refusal})
+      Fleet.script(limited, "eth_getBalance", [], too_many_requests([]))
       hang(hung, "eth_getBalance")
 
       assert {"0x10", [limited.name, hung.name, healthy.name]} ==
                sends(fleets, fn -> balance(credentials, 2) end)
+    end)
+  end
+
+  test "a slow second upstream answers a refused read when the third's circuit is open" do
+    slow_second(fn tenant, third ->
+      instance = Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, 31_337, third.name)
+      CircuitBreaker.open({instance, :http})
+
+      Settle.await("third upstream's circuit open", fn ->
+        if CircuitBreaker.get_state({instance, :http}).state == :open,
+          do: {:ok, :open},
+          else: :pending
+      end)
+    end)
+  end
+
+  test "a slow second upstream answers a refused read while the third rests" do
+    slow_second(fn tenant, third ->
+      Fleet.script(third, "eth_getBalance", [], too_many_requests([{"retry-after", "30"}]))
+      only = %{rpc_url: tenant.rpc_url <> "?provider_override=" <> third.name}
+      assert {_refusal, [_ | _]} = sends([third], fn -> balance(only, 9) end)
+      instance = Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, 31_337, third.name)
+
+      Settle.await("third upstream rests", fn ->
+        case Lasso.Providers.InstanceState.read_rate_limit(instance, :http) do
+          %{rate_limited: true} -> {:ok, :resting}
+          other -> other
+        end
+      end)
     end)
   end
 
@@ -116,6 +159,25 @@ defmodule Lasso.Harness.HangingUpstreamTest do
       end
     end)
   end
+
+  # The first upstream refuses at once and the second needs longer than 60% of the read's two
+  # seconds, so it answers only if nothing is kept back for the third.
+  defp slow_second(make_unavailable) do
+    journey(3, fn tenant, [limited, slow, third] = fleets ->
+      credentials = Tenant.credentials(tenant)
+      assert {"0x10", [limited.name]} == sends(fleets, fn -> balance(credentials, 1) end)
+
+      make_unavailable.(tenant, third)
+      Fleet.script(limited, "eth_getBalance", [], too_many_requests([]))
+      Fleet.pace(slow, 1_500)
+
+      assert {"0x10", [limited.name, slow.name]} ==
+               sends(fleets, fn -> balance(credentials, 2) end)
+    end)
+  end
+
+  defp too_many_requests(headers),
+    do: {:status, 429, headers, %{error: %{code: -32_005, message: "Too many requests"}}}
 
   defp journey(count, fun) do
     unique = Lasso.Test.Harness.Unique.integer()
