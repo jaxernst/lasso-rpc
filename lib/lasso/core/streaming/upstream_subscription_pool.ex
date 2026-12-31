@@ -453,10 +453,10 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
     end
   end
 
-  # A chain whose configured providers offer no WebSocket transport can never hold an
-  # upstream subscription, so it is refused at once. The check reads configuration only:
-  # a configured WebSocket provider that is down or still connecting keeps the retry
-  # window, and an unavailable plan, such as one mid-reload, is not refused here.
+  # When no provider the eth_subscribe route allows has a WebSocket transport, the chain can
+  # never hold an upstream subscription, so it is refused at once. The check reads
+  # configuration only: an allowed WebSocket provider that is down or still connecting keeps
+  # the retry window, and an unavailable plan, such as one mid-reload, is not refused here.
   defp validate_websocket_configured(state, nil) do
     case subscription_capture(state) do
       {:ok, _, %{providers: providers}} ->
@@ -474,7 +474,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
   defp no_websocket_provider_error do
     JError.new(
       -32_000,
-      "No provider on this chain has a WebSocket URL, so subscriptions aren't available.",
+      "No provider this chain uses for eth_subscribe has a WebSocket URL, so subscriptions aren't available.",
       category: :no_websocket_provider,
       retriable?: false,
       breaker_penalty?: false,

@@ -7,7 +7,7 @@ defmodule Lasso.SubscriptionWithoutWebSocketTest do
   alias Lasso.Test.Harness.{Fleet, Rpc}
   alias Lasso.Testing.ChainHelper
 
-  @refusal "No provider on this chain has a WebSocket URL, so subscriptions aren't available."
+  @refusal "No provider this chain uses for eth_subscribe has a WebSocket URL, so subscriptions aren't available."
 
   setup %{chain: chain} do
     original_http = Application.get_env(:lasso, :http_client)
@@ -45,18 +45,31 @@ defmodule Lasso.SubscriptionWithoutWebSocketTest do
     replies = for _ <- 1..3, into: %{}, do: then(frame!(wire), &{&1["id"], &1})
     elapsed = System.monotonic_time(:millisecond) - started
 
-    for id <- [1, 2] do
-      assert %{"error" => %{"code" => -32_000, "message" => @refusal, "data" => data}} =
-               replies[id]
-
-      assert data["reason"] == "no_websocket_provider"
-      refute Jason.encode!(replies[id]) =~ http.name
-      refute Jason.encode!(replies[id]) =~ "127.0.0.1"
-    end
-
+    for id <- [1, 2], do: assert_refused(replies[id], [http])
     assert elapsed < 1_000
     assert %{"result" => "0x66"} = replies[3]
     refute Enum.any?(Fleet.drain(http), &(&1.transport == :ws))
+  end
+
+  test "a chain whose eth_subscribe route leaves out its WebSocket provider refuses at once",
+       %{chain: chain} do
+    http = fleet!(chain, "routed-http-#{chain}")
+    ws = fleet!(chain, "left-out-ws-#{chain}")
+    add_provider!(chain, http, 1, ws?: false)
+    add_provider!(chain, ws, 2, ws?: true)
+    route!(chain, %{"eth_subscribe" => %{"only" => [http.name]}})
+    await_connected!(chain, ws)
+
+    wire = wire!("/ws/rpc/profile/public/priority/#{chain}")
+    started = System.monotonic_time(:millisecond)
+
+    for params <- [["newHeads"], ["logs", %{}]] do
+      Rpc.send!(wire, "eth_subscribe", params, 1)
+      assert_refused(frame!(wire), [http, ws])
+    end
+
+    assert System.monotonic_time(:millisecond) - started < 1_000
+    refute Enum.any?(Fleet.drain(ws), &(&1.request["method"] == "eth_subscribe"))
   end
 
   test "a subscription pinned to a provider without a WebSocket URL is refused at once",
@@ -121,6 +134,46 @@ defmodule Lasso.SubscriptionWithoutWebSocketTest do
     await_coordinator_exit(chain)
   end
 
+  test "a WebSocket provider that closed its socket with 1008 keeps the retry window",
+       %{chain: chain} do
+    ws = fleet!(chain, "refused-#{chain}")
+    Fleet.script(ws, "fixture_connected", [], {:answer, true})
+    add_provider!(chain, ws, 1, ws?: true)
+    await_connected!(chain, ws)
+
+    ws_pid = ws.pid
+
+    assert_receive {:fleet, ^ws_pid,
+                    %{request: %{"method" => "fixture_connected"}, connection: connection}},
+                   5_000
+
+    send(connection, {:fixture_disconnect, 1008, "Policy violation"})
+    instance = Lasso.Providers.Catalog.lookup_instance_id("public", chain, ws.name)
+
+    Lasso.Test.Eventually.assert_eventually(fn ->
+      status = Lasso.Providers.InstanceState.read_socket_status(instance)
+      match?(%{last_close: %{code: 1008}}, status) and status.status != :connected
+    end)
+
+    wire = wire!("/ws/rpc/profile/public/priority/#{chain}")
+    ref = wire.reference
+    Rpc.send!(wire, "eth_subscribe", ["newHeads"], 1)
+
+    refute_receive {:rpc_frame, ^ref, _}, 1_000
+
+    assert %{"id" => 1, "error" => %{"code" => -32_000, "data" => data}} = frame!(wire)
+    assert data["reason"] == "timeout"
+    await_coordinator_exit(chain)
+  end
+
+  defp assert_refused(reply, fleets) do
+    assert %{"error" => %{"code" => -32_000, "message" => @refusal, "data" => data}} = reply
+    assert data["reason"] == "no_websocket_provider"
+
+    for text <- ["127.0.0.1" | Enum.map(fleets, & &1.name)],
+        do: refute(Jason.encode!(reply) =~ text)
+  end
+
   defp fleet!(chain, name) do
     fleet = Fleet.start!(self(), name)
 
@@ -147,6 +200,15 @@ defmodule Lasso.SubscriptionWithoutWebSocketTest do
 
     assert :ok = ConfigStore.register_provider_runtime("public", chain, config)
     assert :ok = Lasso.RPC.ChainSupervisor.ensure_provider("public", chain, config)
+  end
+
+  defp route!(chain, routes) do
+    {:ok, config} = ConfigStore.get_chain("public", chain)
+    providers = Enum.map(config.providers, &Map.from_struct/1)
+    attrs = config |> Map.from_struct() |> Map.merge(%{providers: providers, routes: routes})
+
+    assert :ok = ChainHelper.put_chain("public", chain, attrs)
+    Lasso.Providers.Catalog.build_from_config()
   end
 
   defp await_connected!(chain, fleet) do
