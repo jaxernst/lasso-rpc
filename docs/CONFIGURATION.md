@@ -240,10 +240,11 @@ and `eth_getFilterLogs`; 10 s for `eth_getProof` and any other method; 30 s for
   the limit only has to exceed what the read takes.
 - A longer timeout also lets a provider that hangs hold a read for longer: 36 s of a
   60 s limit. The given-up try doesn't count against its circuit breaker.
-- A provider doesn't count as another channel when what it declares rules the read out,
-  because Lasso would never send it that read. That covers `supported_methods`,
-  `unsupported_methods`, `unsupported_categories` and a `max_block_range` too small for
-  an `eth_getLogs`.
+- Under the built-in strategies, a provider doesn't count as another channel when what it
+  declares rules the read out: `supported_methods`, `unsupported_methods`,
+  `unsupported_categories`, or a `max_block_range` too small for an `eth_getLogs`. A range
+  that ends at `latest` is measured to the newest block Lasso knows when it sends the
+  first try.
 - Each try of an `eth_sendRawTransaction` waits at most 60% of the time left, even
   when there is no other provider to try.
 - A read or an `eth_sendRawTransaction` that was sent and got no answer in time

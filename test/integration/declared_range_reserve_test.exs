@@ -11,7 +11,7 @@ defmodule Lasso.DeclaredRangeReserveTest do
 
   # A 2 s deadline, so a first try that keeps time back stops at 1.2 s.
   @deadline_ms 2_000
-  @slow {:after, 1_600, {:answer, []}}
+  @slow {:after, 1_400, {:answer, []}}
   @prompt {:answer, []}
   @hung {:hold, :never_released}
   @logs_only %{supported_methods: ["eth_getLogs"]}
