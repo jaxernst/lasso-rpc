@@ -28,7 +28,6 @@ defmodule LassoWeb.RPCController do
 
   alias Lasso.Config.ConfigStore
   alias Lasso.Config.MethodConstraints
-  alias Lasso.Config.MethodPolicy
   alias Lasso.Config.ProfileValidator
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.JSONRPC.RequestValidator
@@ -564,16 +563,27 @@ defmodule LassoWeb.RPCController do
 
   defp build_request_options(conn, method, jsonrpc_id, opts) do
     transport_override = extract_transport_override(conn, method)
+    {timeout_ms, client_deadline?} = Helpers.request_timeout(method, client_timeout_ms(conn))
 
     RequestOptionsBuilder.from_conn(conn, method,
       strategy: extract_strategy(Keyword.put_new(opts, :conn, conn)),
       provider_override: extract_provider_override(conn, opts),
       failover_on_override: Keyword.get(opts, :failover_on_override, false),
       transport: transport_override,
-      timeout_ms: MethodPolicy.timeout_for(method),
+      timeout_ms: timeout_ms,
+      client_deadline?: client_deadline?,
       jsonrpc_id: jsonrpc_id,
       jsonrpc_id_present?: Keyword.get(opts, :jsonrpc_id_present?, true)
     )
+  end
+
+  # `conn.params` holds the JSON-RPC body too, so the parameter is read from the query alone.
+  defp client_timeout_ms(conn) do
+    Helpers.parse_timeout_ms(conn.query_params["timeout_ms"]) ||
+      conn
+      |> get_req_header("x-lasso-timeout-ms")
+      |> List.first()
+      |> Helpers.parse_timeout_ms()
   end
 
   defp extract_strategy(opts) do

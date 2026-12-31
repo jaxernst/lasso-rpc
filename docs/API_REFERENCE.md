@@ -137,6 +137,7 @@ Lasso OSS does not provide client authentication. Put it behind reverse-proxy au
 | `X-Lasso-Provider` | Override provider selection (same as `/provider/:id` route) |
 | `X-Lasso-Transport` | Force transport: `http` or `ws` |
 | `X-Lasso-Include-Meta` | Request observability metadata: `headers` or `body` |
+| `X-Lasso-Timeout-Ms` | Shorten the request's timeout, in whole milliseconds. See [Client timeout](#client-timeout) |
 
 ---
 
@@ -147,6 +148,22 @@ Lasso OSS does not provide client authentication. Put it behind reverse-proxy au
 | `include_meta` | `headers`, `body` | Return routing metadata with response |
 | `transport` | `http`, `ws` | Force transport selection |
 | `provider_override` or `provider_id` | provider ID | Override provider selection |
+| `timeout_ms` | whole milliseconds | Shorten the request's timeout. See [Client timeout](#client-timeout) |
+
+### Client timeout
+
+A client that won't wait as long as Lasso does can say so with the `timeout_ms` query parameter or the `X-Lasso-Timeout-Ms` header:
+
+```
+POST /rpc/ethereum?timeout_ms=800
+```
+
+- **It only shortens.** Each method has its own timeout, and the smaller of the two applies. It covers the whole request, failover included, and when it runs out the client gets the same timeout error as without it.
+- **In a batch**, it applies to each item, counted from when the batch arrives, so items still waiting their turn can run out of time. The items already answered keep their answers.
+- **On a WebSocket**, put `timeout_ms` in the connection URL. It covers every request on that connection, including `eth_subscribe` and `eth_unsubscribe`, but not how long a subscription lasts. The header isn't read there.
+- **If both are sent**, the query parameter is used. A value that isn't a positive whole number is ignored.
+- **Browsers** should use the query parameter on cross-origin requests, because the header isn't in the default [CORS](#cors) list.
+- **It doesn't lower a provider's ranking.** When the client's timeout is the shorter one, a provider that runs out of time isn't counted as failing or slow. Its other errors still count.
 
 ---
 

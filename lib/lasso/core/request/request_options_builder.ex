@@ -22,6 +22,7 @@ defmodule Lasso.RPC.RequestOptions.Builder do
           transport: :http | :ws | :both,
           failover_on_override: boolean(),
           timeout_ms: non_neg_integer(),
+          client_deadline?: boolean(),
           request_id: String.t(),
           jsonrpc_id: integer() | String.t() | nil,
           jsonrpc_id_present?: boolean(),
@@ -59,6 +60,7 @@ defmodule Lasso.RPC.RequestOptions.Builder do
         actor_scope: conn.private[:lasso_actor_scope],
         failover_on_override: overrides[:failover_on_override] || false,
         timeout_ms: overrides[:timeout_ms] || MethodPolicy.timeout_for(method),
+        client_deadline?: overrides[:client_deadline?] || false,
         request_id:
           overrides[:request_id] || conn.assigns[:outcome_op_id] || Logger.metadata()[:request_id],
         jsonrpc_id: overrides[:jsonrpc_id],

@@ -824,7 +824,12 @@ defmodule Lasso.RPC.RequestPipeline do
 
     _projection_result =
       AttemptProjection.process(
-        AttemptProjection.new(outcome.fact, channel.provider_id, ctx.method, qualification),
+        AttemptProjection.new(
+          outcome.fact,
+          channel.provider_id,
+          ctx.method,
+          routing_qualification(qualification, ctx)
+        ),
         Lasso.ExecutionProjectionDispatcher,
         channel.instance_id
       )
@@ -859,6 +864,9 @@ defmodule Lasso.RPC.RequestPipeline do
        refusal: observe_refusal(outcome, ctx)
      }, %{walk | ctx: ctx, attempt: %{attempt | decision: decision, projection: projection}}}
   end
+
+  defp routing_qualification(:accepted, %{opts: %{client_deadline?: true}}), do: :client_deadline
+  defp routing_qualification(qualification, _ctx), do: qualification
 
   # A log evidence read checks another request's answer. Its outcome says nothing the breaker
   # should act on, so it neither opens nor closes the route's breaker and asks for no probe.

@@ -31,6 +31,8 @@ defmodule Lasso.RPC.RequestOptions do
             ingress_transport: :unavailable,
             failover_on_override: false,
             timeout_ms: 30_000,
+            # The client shortened timeout_ms below the method's own.
+            client_deadline?: false,
             request_id: nil,
             jsonrpc_id: nil,
             jsonrpc_id_present?: false,
@@ -58,6 +60,7 @@ defmodule Lasso.RPC.RequestOptions do
           ingress_transport: ingress_transport(),
           failover_on_override: boolean,
           timeout_ms: non_neg_integer,
+          client_deadline?: boolean(),
           request_id: String.t() | nil,
           jsonrpc_id: number() | String.t() | nil,
           jsonrpc_id_present?: boolean(),

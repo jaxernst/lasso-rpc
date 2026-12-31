@@ -1,7 +1,6 @@
 defmodule LassoWeb.RPCSocket.ItemOwner do
   @moduledoc false
 
-  alias Lasso.Config.MethodPolicy
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Streaming.SubscriptionRouter
   alias Lasso.Core.Transport.UpstreamAdmission
@@ -18,7 +17,7 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
   }
 
   alias Lasso.RPC.Response.Capacity
-  alias LassoWeb.RPC.BatchResult
+  alias LassoWeb.RPC.{BatchResult, Helpers}
   alias LassoWeb.RPCController.BatchExecutor
 
   defmodule Work do
@@ -35,7 +34,7 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
     ]
     defstruct @enforce_keys ++
                 [:provider_id, :jsonrpc_id, :op_id, :batch_position, :profile_admission] ++
-                [actor_scope: nil, subscription_known?: false]
+                [actor_scope: nil, client_timeout_ms: nil, subscription_known?: false]
 
     @type t :: %__MODULE__{
             chain_id: pos_integer(),
@@ -48,6 +47,7 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
             profile_admission: Lasso.Config.ConfigStore.profile_admission() | nil,
             strategy: atom(),
             provider_id: String.t() | nil,
+            client_timeout_ms: pos_integer() | nil,
             jsonrpc_id: integer() | String.t() | nil,
             jsonrpc_id_present?: boolean(),
             subscription_known?: boolean(),
@@ -99,7 +99,10 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
     execute_item(work, socket, scope)
   end
 
-  def deadline(work), do: work.started_at_us + MethodPolicy.timeout_for(work.method) * 1_000
+  def deadline(work) do
+    {timeout_ms, _client_deadline?} = Helpers.request_timeout(work.method, work.client_timeout_ms)
+    work.started_at_us + timeout_ms * 1_000
+  end
 
   defp execute_batch_item(item, socket, scope, settlement),
     do: finish_notification(item, run_batch_item(item, socket, scope), settlement)
@@ -196,12 +199,14 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
       )
 
     timeout_ms = div(ExecutionScope.deadline_us(scope) - work.started_at_us, 1_000)
+    {_ms, client_deadline?} = Helpers.request_timeout(work.method, work.client_timeout_ms)
 
     opts = %RequestOptions{
       profile: work.profile,
       profile_admission: work.profile_admission,
       strategy: work.strategy,
       timeout_ms: timeout_ms,
+      client_deadline?: client_deadline?,
       ingress_transport: :ws,
       batch_position: work.batch_position,
       batch_item?: work.batch_position != nil,

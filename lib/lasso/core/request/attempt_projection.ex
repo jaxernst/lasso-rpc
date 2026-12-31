@@ -59,7 +59,7 @@ defmodule Lasso.RPC.AttemptProjection do
           qualification: qualification()
         }
 
-  @type qualification :: :accepted | :policy_rejected
+  @type qualification :: :accepted | :policy_rejected | :client_deadline
 
   @type scope_state :: %{
           profile: binary(),
@@ -858,6 +858,15 @@ defmodule Lasso.RPC.AttemptProjection do
   defp apply_latest_outcome(row, %{kind: :neutral}), do: row
 
   defp control_delta(%__MODULE__{qualification: :policy_rejected}), do: %{kind: :neutral}
+
+  # Under a deadline the client shortened, a timeout measures the client's patience.
+  defp control_delta(%__MODULE__{qualification: :client_deadline, fact: fact}) do
+    case control_delta(fact) do
+      %{category: :timeout} -> %{kind: :neutral}
+      delta -> delta
+    end
+  end
+
   defp control_delta(%__MODULE__{fact: fact}), do: control_delta(fact)
 
   defp control_delta(%AttemptTerminal.Response{kind: :success, io_duration_us: us}),
@@ -1871,7 +1880,7 @@ defmodule Lasso.RPC.AttemptProjection do
         event.provider_id == bounded(event.provider_id) and
         event.method == bounded(event.method) and
         is_integer(event.emitted_at_us) and is_struct(event.fact) and
-        (event.qualification == :accepted or
+        (event.qualification in [:accepted, :client_deadline] or
            (event.qualification == :policy_rejected and
               match?(%AttemptTerminal.Response{kind: :success}, event.fact)))
 

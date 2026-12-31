@@ -7,7 +7,7 @@ defmodule LassoWeb.RPC.Helpers do
   across transport layers.
   """
 
-  alias Lasso.Config.ConfigStore
+  alias Lasso.Config.{ConfigStore, MethodPolicy}
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.RPC.{BoundedIdentifier, RequestOutcome}
 
@@ -114,6 +114,30 @@ defmodule LassoWeb.RPC.Helpers do
   def normalize_strategy_token("latency_weighted"), do: :balanced_fast
   def normalize_strategy_token("priority"), do: :priority
   def normalize_strategy_token(_), do: nil
+
+  @doc "Reads a client's timeout in whole milliseconds; anything but a positive integer is ignored."
+  @spec parse_timeout_ms(term()) :: pos_integer() | nil
+  def parse_timeout_ms(value) when is_binary(value) do
+    case Integer.parse(value) do
+      {ms, ""} when ms > 0 -> ms
+      _ -> nil
+    end
+  end
+
+  def parse_timeout_ms(_value), do: nil
+
+  @doc """
+  The timeout a request runs with, and whether the client's shortened it. A client's timeout
+  never extends the method's.
+  """
+  @spec request_timeout(String.t(), pos_integer() | nil) :: {non_neg_integer(), boolean()}
+  def request_timeout(method, client_ms) do
+    policy_ms = MethodPolicy.timeout_for(method)
+
+    if is_integer(client_ms) and client_ms < policy_ms,
+      do: {client_ms, true},
+      else: {policy_ms, false}
+  end
 
   @doc """
   Gets the hexadecimal chain ID for a given chain name.
