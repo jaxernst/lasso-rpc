@@ -143,7 +143,7 @@ defmodule Lasso.Config.InstanceReloadTeardownTest do
     assert_serving(slug, chain)
   end
 
-  test "asynchronous handshake failures preserve network recovery classification" do
+  test "an asynchronous origin refusal is local and still reconnects" do
     id = "rejected-#{System.unique_integer([:positive])}"
     observer = self()
     handler = {:connect_failure, id}
@@ -178,7 +178,7 @@ defmodule Lasso.Config.InstanceReloadTeardownTest do
     owner = start_supervised!({Connection, endpoint})
 
     assert_receive {:connect_failed,
-                    %{retriable: true, will_reconnect: true, error_code: -32_004}},
+                    %{retriable: true, will_reconnect: true, error_code: -32_008}},
                    1_000
 
     state = :sys.get_state(owner)

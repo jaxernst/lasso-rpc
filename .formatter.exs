@@ -7,7 +7,9 @@
   inputs: [
     "*.{heex,ex,exs}",
     "priv/*/seeds.exs",
-    "{config,lib,test,harness,fixtures,tools}/**/*.{heex,ex,exs}",
+    "{config,lib,test,harness,fixtures}/**/*.{heex,ex,exs}",
+    "lasso_core/mix.exs",
+    "lasso_core/{lib,tools}/**/*.ex",
     "scripts/request_cost/*.exs"
   ]
 ]

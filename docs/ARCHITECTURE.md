@@ -603,7 +603,7 @@ application or revert error, finishes the request at once with its own error. A
 fallback-eligible failure is held and the next candidate is tried. When the request runs out
 of candidates, sends or time, `choose_error` in the Engine picks, in order:
 
-1. a held `eth_getLogs` range-limit error, keeping the one with the tightest range cap;
+1. a held `eth_getLogs` range-limit error, keeping the one with the widest stated range cap;
 2. for candidate or send exhaustion, a held typed head-policy rejection;
 3. the latest held error in a definitive client or revert category (`:execution_revert`,
    `:invalid_params`, `:invalid_request`, `:parse_error`, `:client_error` or `:user_error`);
@@ -687,18 +687,15 @@ reply that is served. A successful `eth_getLogs` Outcome records it as `log_filt
 such as a tag bound, was not, and `:unverified` when none was, also for an answer no check
 reached. Other methods, errors and answers replaced by a delivered error carry no such fact.
 Client metadata projects it as `log_check`, with `filter_match` set to the verdict.
-`completeness` and `log_contents` are `verified` only when the served answer matched verified
-block evidence (see [Log evidence check](#log-evidence-check)). `verify_logs` names the level
+`completeness` and `log_contents` say whether the served answer is verified, `checked_blocks`
+lists the checked blocks' hashes, and `evidence_basis` says whose operator key their evidence is
+credited to, `same_source` or `independent`. [Log verification](LOG_VERIFICATION.md) says when
+each holds, what it claims and how operator keys are inferred (`SiblingLast.operator/1`).
+`verify_logs` names the level
 of a request the check started for, and is absent otherwise, so a request at `off` gets the same
 `log_check` as without the check. A request at `full` can still return an unverified answer. At
-`off`, the ordinary row filter check still runs. `completeness`
-and `log_contents` concern the matching logs committed by the checked blocks' receipts.
-`transactionHash` is outside that commitment.
-`checked_blocks` lists those blocks' hashes and `evidence_basis` says to whom their evidence is
-credited. `same_source` means the answering upstream instance was credited with evidence for at
-least one checked block. `independent` means every checked block was credited to a different
-instance from the one that answered. Those instances may share an operator or backend. Both
-verdicts apply to the checked hashes; `canonicality` stays `unverified`. Any other answer,
+`off`, the ordinary row filter check still runs.
+`canonicality` stays `unverified`. Any other answer,
 including a held answer served after its alternates failed, keeps all three `unverified`. A
 matched empty result shows only that no returned row broke the filter, not that the range has
 none. The projection names no address, topic, log or rejected attempt. When the
@@ -781,9 +778,11 @@ answer is compared only after passing it, and one that fails it is a failed atte
 
 ### Log evidence check
 
-In v0.16.0, `verify_logs` defaults to `off`. Loading or publishing a profile with
-`verify_logs: full` fails validation. The rest of this section describes the evidence check
-retained in the code. With it off, a logs request
+The check is opt-in per chain of a profile: it runs only when the chain of the profile a
+request is routed under sets `verify_logs: full`, read once, by `LogEvidence.level/1`, from the
+routing plan captured when the request sends its first logs attempt, so a reload after that
+changes neither the check nor the level its metadata names.
+`off` is the default, and no bundled profile sets another level. With it off, a logs request
 makes no evidence read, starts no fetch, writes no cache or ETS entry, waits for nothing and
 emits no evidence telemetry; it is served as before, and its Outcome and client metadata omit
 `verify_logs`. The ordinary row filter check still runs, and `log_check` keeps its usual fields.
@@ -817,7 +816,7 @@ three candidates instead, so a strict pin reads only its provider. The attempt's
 added when the narrowed capture still holds its instance, one route per upstream instance,
 opening a channel no request has used yet for at most 500 ms, and the fetch reads the other
 instances in the selection's order, then the answering route, and last, in the same order, every
-instance whose reads failed in the profile within five minutes
+instance whose reads failed in the profile within ten seconds
 (`LassoCore.LogEvidence.source_order/3`). Reads fail when the upstream answers with an error (an
 HTTP error, a 429 or a method refusal among them), with something unreadable, with a header for
 another block, or with evidence that does not hash to what it claims, when they run out of the
@@ -838,8 +837,9 @@ The fetch skips a route that refuses `eth_getBlockByNumber`, `eth_getBlockByHash
 learned for system reads, and any provider with a declared `request_budget` in every role, the
 answering one included, whether its spec spells the key as an atom or a string. With no route left the answer is served unverified with `no_evidence_route`. It
 reads from the first route, and from the second only when the first lacks the block, fails,
-runs out of time or returns evidence that does not verify. A numbered block above the chain's
-consensus height gets no second route, so polling for a block that does not exist yet costs one
+runs out of time or returns evidence that does not verify, and a request it serves is still
+running. Once they have all ended, the first route's reads finish for the cache and no other route
+is read. A numbered block above the chain's consensus height gets no second route, so polling for a block that does not exist yet costs one
 header read. One route's reads get at most 2 s together, so a fetch holds its slot for about
 4 s at worst, and reads still out on the first route are stopped when the fetch moves on. The
 fetch reads the header first, as a system request pinned to its route, outside the request's
@@ -852,7 +852,9 @@ that they are that block's even if the upstream moves to another at its height, 
 shows that any waiting filter's bloom admits the block, unless the node already holds a verified block
 under the header's hash, which is then used and credited to the route that named the hash.
 Evidence is credited to the route that supplied it when it arrives. A node runs at most 32
-fetches. Verified headers and blocks are cached by hash, shared by the chain's profiles, and
+fetches, and each header read made for one answer, to name, cross-check or back its block, counts
+as one until it ends. With none free the read is not made: the header is missing, as if it had
+not come in time, but its provider is not marked as failed. Verified headers and blocks are cached by hash, shared by the chain's profiles, and
 evicted oldest first past 64 MB for the node. A header is kept only when nothing is cached
 under its hash, so polls of one block neither rewrite nor recount it. An entry is found only by hash, since a header
 proves only its own hash: a numbered block always reads its header from a route, and a verified
@@ -861,12 +863,13 @@ by hash is credited to the instance whose bytes the cache holds, since the calle
 upstream, chose the hash. The cache lives in
 `Lasso.RPC.LogEvidence.Cache`, which stores each entry encoded with `term_to_binary` and counts
 its size, so the bound covers the memory held; decoded, a response's strings can be slices of
-the whole response. A match on a block the answering upstream supplied, for this request or an
-earlier attempt of it, stands as `same_source`. For each numbered block credited to the
-answering instance, Lasso attempts a header read from another eligible instance within the
-remaining wait. A different verified hash at that height records `sources_disagree`. If no
-confirming header arrives, the match stays `same_source`. The headers for both blocks of a
-range are read at once, and a route whose reads failed in the last five minutes is not asked,
+the whole response. A match on a block the caller named by hash stands whoever supplied it. A
+match on a numbered block credited to the answering upstream's operator, for this request or an
+earlier attempt of it, is served as a match but unverified (`own_evidence`): it needs no extra
+send, starts no failover and is never held. For each such block, Lasso attempts a header read
+from another eligible instance of another known operator within the remaining wait, and a
+different verified hash at that height records `sources_disagree`. The headers for both blocks of a
+range are read at once, and a route whose reads failed in the last ten seconds is not asked,
 since every such match would wait on it. The basis records which instance the evidence is
 credited to, not every one that agreed with it. Requests share a fetch only within one routing
 scope: the same pin, failover setting, upstream transport (HTTP unless the request names one)
@@ -875,100 +878,106 @@ only within its scope, and joins only requests that have the same one.
 
 An accepted answer waits for missing evidence at most 500 ms per request, and never closer
 than 50 ms to the request deadline. A bloom that rules the filter out proves an empty answer
-for its block without receipts, but never judges rows: when rows name a block whose only
+for its block without receipts, but never judges rows. A header's hash binds its bloom but not
+the bloom to its receipts, so an all-zero bloom rules the filter out only when the receipts root
+is the empty one, and otherwise the receipts are read. A bloom with some bits set is trusted to
+hold every log's bits, so on a chain whose blooms leave some logs out, a matching log can still
+hide behind a bloom that rules the filter out. Rows are never judged by a bloom: when rows name a block whose only
 evidence is its bloom, the block is fetched again within the same wait with a filter that
 admits every log, an empty bloom included, so its receipts judge the rows, and without them in
 time the answer is unverified (`bloom_only`). Rows naming a verified block at a transaction
 index past its last receipt are not committed by its receipts root, as with logs some chains add
 outside their receipts, and leave the answer unverified (`beyond_receipts`) unless the rest of
-the answer contradicts the evidence. Otherwise `LogProof.compare` judges the whole answer
-against every requested block. Evidence for a numbered block never convicts an answer on its
-source's word alone when the answer names no row in that block, or names another block there.
-At any height, such an answer is convicted only when one header read during the request reports
-the evidence's hash. That header comes from the answering upstream, whose own block then shows
-its answer wrong, or, when its route cannot be used, from the first route, as evidence reads
-order them, that is neither the answering upstream nor the evidence's source. The read gets
-the rest of the answer's wait. A header naming another hash leaves the answer unverified
-(`sources_disagree`); no header in time leaves it `unconfirmed`, as with a provider that has not
-reached the block yet.
+the answer contradicts the evidence. Otherwise `LogProof.compare` judges the answer. In a range
+of two blocks each block gets its own verdict, from its own evidence and the rows at its number,
+and the range takes the first in this order: a contradiction, rows naming another block, a log
+missing where the answer has no row, a row Lasso can't read, missing evidence, a match. When both
+blocks' evidence is in hand the whole answer is judged too, for its order across the blocks and
+for rows outside them. So while the other block's evidence is missing, a conflict at one block
+opens a dispute, a contradiction there refuses the answer, and a row Lasso can't read there holds
+it. A row whose block number `LogProof` does not read, or that has a miscased `blockNumber` or
+`blockHash` key, may be in either block, unless its numbers, or its hashes, all name the other block
+and nothing in it names this one: a log is not called missing while such a row may be it, unless the
+rows there that do read, up to the last receipt, are altered or extra. While the other block's
+evidence is missing, rows past the last receipt, or whose transaction hashes the receipts disagree
+with, do not hold the answer: it is served unverified. A match on another operator's evidence still
+needs the answering
+upstream to name each numbered block its rows leave out, since an empty answer names no block:
+its own header, read within the remaining wait, must report the evidence's hash. Another hash, a
+null block, a late or failed read, or a route that cannot serve headers leaves the match served
+as it is and unverified (`unnamed`). That header is not read from a route whose reads failed in
+the last ten seconds, and a header read that errs or runs late marks the route so, as an
+evidence fetch does. Rows in a block name its hash, so a block with a returned row needs no such
+read. Only receipts refuse rows. Rows at a numbered height that name another hash than
+the evidence's are judged by that block's receipts, read by hash within the same wait; the
+header hash commits the receipts root, so any route may serve them, and the instance whose header
+named the evidence's block is asked last. An answer with no row in a numbered block whose
+receipts hold a log the filter selects is `omitted`. It names no block there, and a header read
+separately, even from its own upstream, does not say which block it came from: near the tip the
+answer can be right and the logs an abandoned block's. So neither is served and no other
+candidate is tried when it is the request's first answer: the request ends in the dispute error, whatever `on_dispute/0` says and
+whatever the rows at a range's other height show, unless rows contradict the receipts of the
+block they name. As an alternate it is only refused. This gives up replacing an answer that left out a whole block's logs. A block
+the caller named by hash has no such doubt, so a log missing there refuses the answer. What
+refuses, backs or holds an answer once upstreams name different blocks is described in
+[When providers disagree](LOG_VERIFICATION.md#when-providers-disagree); a backed answer is served
+unverified (`sources_disagree`), and an unbacked one is held as `sources_disagree`.
 A contradiction (an omitted, altered, extra or
 reordered row) releases the answer and fails over like a typed head-policy rejection, within the
 request's pins, deadline and send budget, and exhaustion answers
-`-32000 Upstream logs contradict block evidence`, also when every upstream's own header names a
-block whose logs each one left out. An
-`unconfirmed`, `sources_disagree` or `transaction_hash_mismatch` answer is held, unreleased, and the request's other
+`-32000 Upstream logs contradict block evidence`. A `sources_disagree` or
+`transaction_hash_mismatch` answer is held, unreleased, and the request's other
 candidates are tried within its pins, deadline and send budget. So is a `malformed_answer`: its
-blocks are proven, but a row the proof cannot read cannot be shown to match them. While an
-answer is held, a history refusal spends one of those sends, so a caller who already has an
+blocks are proven, but a row the proof cannot read cannot be shown to match them. A held answer
+with no row in a numbered block whose evidence has not come tries no alternate, since that
+evidence could come later and show logs there. When it has none at a height where an alternate has
+rows, and the alternate's blocks stay in dispute at either height, the request ends in the dispute
+error, even if a header backs those rows: an abandoned block's logs would otherwise replace a
+right silence there.
+While an answer is held, a history refusal spends one of those sends, so a caller who already has an
 answer does not wait on every provider that pruned the block. An answer with
 rows past the last receipt (`beyond_receipts`) is held too, since one provider can add such a
 row. It gives way only to an alternate that matches the same blocks' evidence, whoever supplied
 that evidence: the rows name the block's hash and the evidence is bound to it, so a matched
-alternate holds exactly the logs that block commits to. A verified answer covers only what the
-block's header commits to, so on a chain whose nodes return logs outside the receipts, an answer
-without those logs still counts as complete. An alternate with such rows as well
+alternate holds exactly the logs that block commits to. It is served unverified
+(`beyond_receipts`), since the rows it lacks may be logs the chain keeps outside its receipts.
+Completeness covers only what the block's header commits to, so on a chain whose nodes return
+logs outside the receipts, a first answer without those logs still counts as complete, and Lasso
+cannot tell they are missing. An alternate with such rows as well
 ends the walk and the held answer is served, so such a chain pays one extra logs call for such
 an answer rather than a walk over every candidate. Any other alternate is released and the walk
 goes on. For an answer held for another reason, the first alternate that
 matches the evidence is served, as is one that holds every log the evidence has
 (`beyond_receipts`, `bloom_only`) or that no check judged (`disabled`); any other is released
-and the walk goes on. A checked alternate replaces a `sources_disagree` or `transaction_hash_mismatch` hold only when another
-upstream instance supplied its evidence, so a provider whose answer matches a block it invented
-itself never does. The runner retains the provisional answer and its evidence, and the Engine
+and the walk goes on. A checked alternate replaces a `transaction_hash_mismatch`
+hold only when its evidence is `independent`, so a provider, or another endpoint of its operator,
+whose answer matches a block it invented itself never does. Such a replacement, and any
+alternate served after a header in the request named another block, is served unverified (`sources_disagree`): the held answer's upstream was never
+shown to hold the same block, and a block that hashes correctly is not shown to be on the chain.
+The runner retains the provisional answer and its evidence, and the Engine
 drives the alternate client sends through the existing retry path. If no eligible alternate
-replaces the held answer, the runner serves it unverified to a live caller, so a provider that is
-behind and answers `[]` is replaced when an honest one is available. A held `sources_disagree`
-answer is the exception: upstreams name different blocks at one height and none of the others
+replaces the held answer, the runner serves it unverified to a live caller. A held
+`sources_disagree` answer is the exception: upstreams name different blocks at one height and none of the others
 settled it, so the caller gets the retryable `-32000 Upstreams disagree about this block, retry`
 instead, its Outcome carries `log_dispute: true`, and `[:lasso, :rpc, :log_evidence, :dispute]`
-counts it. Before that, a dispute has two sides: the original evidence, and the evidence of the
-instance whose header named the other block, which is the answering upstream, or the third
-route that confirmed or cross-checked for it. The first instance is kept when headers conflict
-at two heights. Each alternate is judged on the original evidence first. While the dispute is
-open, an alternate settles nothing unless it names its own block at every numbered height,
-through its rows there or its own upstream's header: for each numbered height where it has no
-row, a match included, that header is read from the alternate's own route within the remaining
-wait, never from a third one. When every such header names the original evidence's hash, the
-first verdict stands: a match on evidence another instance supplied is served, `verified`
-included, and a contradiction is refused. When one names another hash, or a row names another
-block (`different_block`), the alternate is judged on the other side: every block of the
-request read afresh from that instance, once per request, within the request's 500 ms, by
-fetches of the request's own that read no other instance, use no cached block another instance
-supplied, and leave a cached block credited to the instance that supplied it. A full match there
-is served unverified as `sources_disagree`, never verified. When the alternate
-supplied the second side's evidence, Lasso serves it unverified only if its returned logs also
-matched the original evidence at every height and other instances supplied all of that evidence. Each side is used whole: for each numbered height, the hash
-identified by the alternate's rows or its own header must match the corresponding block on the
-same side used to check all returned logs, so an alternate naming a third block, or one block of
-each side, is not served. When any of its headers is missing,
-late, failed, or its upstream cannot serve headers, the alternate is refused, so an empty answer
-from an upstream that is behind matches neither side. With no such instance, one no longer
-eligible in the request's scope, or that side's reads failed or late, the dispute stands. Once
-any header in a request has named another block, a match on the
-alternate's own evidence alone cannot replace a held answer for the rest of that request, even one
-held only as
-`unconfirmed`. During a dispute, such a match that names the original evidence's block at every
-height is served unverified (`sources_disagree`) when, for each height whose evidence the
-alternate supplied, a verified header from a third instance names the same hash. The third
-instance is neither the alternate nor the dispute's other side, is a route the profile allows
-whose reads have not failed lately, and is read within the request's 500 ms, both heights at
-once. Another hash, or no header in time, refuses the match. A full match on original evidence
-supplied entirely by other instances needs no third header and stays `verified`. `LassoCore.LogEvidence.on_dispute/0` holds the choice of the error;
-`:serve_marked` serves the answer unverified as for any other hold. A check that could not
-finish never becomes this error. The check has these limits. Two upstreams that name the same
-wrong block outweigh one honest one. With no dispute, an empty answer from an upstream that is
-behind passes as verified if the evidence source invented a block without matching logs. A
-same-source match stands when its cross-check gets no header.
+counts it. Before that, the other candidates are tried, and only one that backs the disputed
+blocks settles it, by its rows or, where the held answer has no rows either, by its own header.
+`LassoCore.LogEvidence.on_dispute/0` holds the choice of the error;
+`:serve_marked` serves the answer unverified as for any other hold. Missing evidence alone leaves
+an answer unverified. Once the providers have named conflicting blocks, an unfinished check can
+leave that dispute unresolved. With the default policy, the caller then receives the retryable
+dispute error. The check's limits are listed in [Log verification](LOG_VERIFICATION.md#limits).
 If the caller has gone, the runner releases the answer. Outside a hold, late, failed or unreadable evidence, a crash, or a full
-node leaves the answer's bytes unchanged and unverified. A matched answer skips missing-block
-recovery. Neither the check nor a gap in evidence reports to the answering upstream's breaker.
+node leaves the answer's bytes unchanged and unverified. `own_evidence` and `unnamed` are
+matches for serving. Both leave `completeness` and `log_contents` unverified and do not themselves
+start failover. A matched answer skips missing-block recovery, one of these included. Neither the check nor a gap in evidence reports to the answering upstream's breaker.
 Setting `:lasso, :log_evidence` to `false` also leaves a request already running unverified
 (`disabled`); its fetches finish for the cache. Each check emits `[:lasso, :rpc, :log_evidence]`
 with its verdict, reason, evidence basis and wait, and each evidence read emits
 `[:lasso, :rpc, :log_evidence, :read]` once, with its method and provider. The basis is
 `:same_source` when any block's evidence, fetched or cached, is credited to the answering
-upstream instance, `:independent` when it is all credited to others, and `:none` without
-evidence. `:independent` does not mean the block is canonical: two upstreams that invent the same
+upstream's operator or to an unknown one, `:independent` when it is all credited to other known
+operators, and `:none` without evidence. `:independent` does not mean the block is canonical: two upstreams that invent the same
 block vouch for each other.
 The request keeps the verdict, basis and verified block hashes for client log metadata.
 
@@ -1701,8 +1710,8 @@ connection uses it, so a refusal takes effect for a hostname as its connections
 are replaced, and for a literal origin on its next send. Identity probes and
 head polls count a refusal as local, so it leaves provider health and readiness
 unchanged; a failed connect or TLS handshake still counts against the upstream.
-A WebSocket connection treats the same result as a failed connection and follows
-its reconnect handling.
+When the resolver refuses a WebSocket connection, no circuit records a failure
+either, and the connection retries on its reconnect schedule.
 
 ### Shared provider capacity
 
@@ -1934,17 +1943,19 @@ WebSocket batches run one item at a time in a socket-owned batch worker using th
 
 ### Purity
 
-The request core lives in `lib/lasso_core/`, under the `LassoCore.` namespace, in the same
-application as the OTP shell. `LassoCore.Purity` (`tools/core_purity.ex`) is a compiler
-tracer, enabled in `mix.exs`, that lets a core module call only other core modules and a
-fixed list of functions. Clocks, processes, ETS, persistent terms, configuration, logging,
-telemetry, randomness, atom creation, term-order sorting and open protocol conversion are not
-on the list, so a clock reaches the core only as an integer argument. A core module may not
+The request core lives in `lasso_core/lib/lasso_core/`, under the `LassoCore.` namespace, in
+the `lasso_core` Mix project that the OTP shell takes as a path dependency.
+`LassoCore.Purity` (`lasso_core/tools/core_purity.ex`) is a compiler tracer, enabled in
+`lasso_core/mix.exs` and the root `mix.exs`, that lets a core module call only other core
+modules and a fixed list of functions. Clocks, processes, ETS, persistent terms,
+configuration, logging, telemetry, randomness, atom creation, term-order sorting and open
+protocol conversion are not on the list, so a clock reaches the core only as an integer
+argument. A core module may not
 call a function value, call a module known only at runtime, or dispatch on a protocol, so it
 can neither call nor dispatch on its inputs. `Mix.Tasks.Compile.CorePurity` checks the compiled
-modules as well, and requires each file in `lib/lasso_core/` to hold one module. A violation
-fails the build; `test/lasso_core/purity_test.exs` plants each kind and checks the build
-refuses it.
+modules as well, and requires each file in `lasso_core/lib/lasso_core/` to hold one module. A
+violation fails the build; `test/lasso_core/purity_test.exs` plants each kind and checks the
+build refuses it.
 
 ### Engine evidence
 
@@ -1964,7 +1975,7 @@ refuses it.
 
 `scripts/check` is the local and CI gate. It runs the
 format check, the test compile with warnings as errors, a check that no compile-connected
-cycle runs through `lib/lasso_core/`, Credo, the `test/lasso_core` suite and
+cycle runs through `lasso_core/`, Credo, the `test/lasso_core` suite and
 `scripts/request-cost --check`. `--full` adds the dev compile, Dialyzer, the full and tagged
 suites, the harness and the distribution tests. CI runs each part of `--full`
 (`--part static|suite|tagged|harness`) as its own job and splits the tagged suites and the
