@@ -242,6 +242,7 @@ defmodule Lasso.Core.Support.ConfiguredValuesTest do
 
     assert ConfiguredValues.mask("0x" <> upper, [key]) == "0x<redacted>"
     assert ConfiguredValues.mask("key " <> upper, [key]) == "key <redacted>"
+    assert ConfiguredValues.mask("key 0X" <> upper, ["0x" <> key]) == "key <redacted>"
     assert ConfiguredValues.mask("key " <> mixed <> "!", [key]) == "key <redacted>!"
     assert ConfiguredValues.mask(hash, [key]) == hash
     assert ConfiguredValues.mask(String.upcase(word), [word]) == String.upcase(word)
@@ -289,14 +290,14 @@ defmodule Lasso.Core.Support.ConfiguredValuesTest do
              ~s(["a " | "<redacted>"])
   end
 
-  test "a configured value that can't become a pattern never crashes the caller" do
+  test "long and invalid UTF-8 values do not expose credentials" do
     invalid_utf8 = <<"plantKEY", 0xFF, 0xFE, "0123456789abcdef">>
     result = ConfiguredValues.mask("bad key " <> invalid_utf8, [invalid_utf8])
     assert result == "<unprintable>" or not String.contains?(result, invalid_utf8)
 
-    too_long = String.duplicate("k1k2k3k4k5", 20_000)
-    assert ConfiguredValues.mask("bad key " <> too_long, [too_long]) == "<unprintable>"
-    assert ConfiguredValues.inspect_masked({:k, too_long}, [too_long]) == "<unprintable>"
+    long = String.duplicate("k1k2k3k4k5", 20_000)
+    assert ConfiguredValues.mask("bad key " <> long, [long]) == "bad key <redacted>"
+    assert ConfiguredValues.inspect_masked({:k, long}, [long]) == ~s({:k, "<redacted>"})
   end
 
   test "replace/2 with no values returns the error as it is" do

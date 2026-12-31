@@ -20,7 +20,7 @@ defmodule Lasso.Core.Support.ConfiguredValues do
   @plain_word ~r/^[A-Za-z]{1,15}(?:[-_.][A-Za-z]{1,15})*$/
   @hex ~r/^0x[0-9a-fA-F]*$/
   @address ~r/^0x[0-9a-fA-F]{40}$/
-  @hex_digits ~r/^[0-9a-fA-F]+$/
+  @hex_digits ~r/^(?:0[xX])?[0-9a-fA-F]+$/
   @percent_escape ~r/%[0-9a-fA-F]{2}/
 
   @doc """
@@ -240,7 +240,7 @@ defmodule Lasso.Core.Support.ConfiguredValues do
   defp compile_literals(forms, normalize),
     do: forms |> Enum.map(normalize) |> Enum.uniq() |> :binary.compile_pattern()
 
-  defp fold_hex(string), do: Regex.replace(~r/[A-F]/, string, &String.downcase/1)
+  defp fold_hex(string), do: String.downcase(string, :ascii)
 
   defp fold_escapes(string) do
     if :binary.match(string, "%") == :nomatch,
