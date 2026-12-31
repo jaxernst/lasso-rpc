@@ -28,9 +28,11 @@ defmodule Lasso.Integration.WebSocketFailureScenarioTest do
     # Configure test to use MockWSClient
     original_ws_client = Application.fetch_env!(:lasso, :ws_client_module)
     Application.put_env(:lasso, :ws_client_module, TestSupport.MockWSClient)
+    Application.put_env(:lasso, :ws_refusal_retry_ms, 1_000)
 
     on_exit(fn ->
       Application.put_env(:lasso, :ws_client_module, original_ws_client)
+      Application.delete_env(:lasso, :ws_refusal_retry_ms)
     end)
 
     :ok
@@ -53,6 +55,8 @@ defmodule Lasso.Integration.WebSocketFailureScenarioTest do
           {1008, "Invalid api key: limit exceeded", :auth, :terminal},
           {1008, "Missing API key: limit exceeded", :auth, :terminal},
           {1008, "API key is required: limit exceeded", :auth, :terminal},
+          {1008, "Policy violation", :unmatched, :slow_retry},
+          {1003, "Unsupported data", :unmatched, :slow_retry},
           {4008, "Too many connections", :capacity, :reconnect},
           {4008, "Limit exceeded", :capacity, :reconnect},
           {4429, "Rate limit exceeded", :capacity, :reconnect},
@@ -129,6 +133,13 @@ defmodule Lasso.Integration.WebSocketFailureScenarioTest do
       for secret <- ["fixture_secret_0123456789", "abc123", "two words"] do
         refute log =~ secret
         refute status.last_close.reason =~ secret
+      end
+
+      if recovery == :slow_retry do
+        assert {:ok, %{delay_ms: delay}, %{reason: :refused}} =
+                 TelemetrySync.await_event(scheduled, timeout: 2_000)
+
+        assert delay in 1_000..1_100
       end
 
       cond do

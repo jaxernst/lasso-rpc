@@ -17,7 +17,8 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   Remote closes retain bounded, redacted `last_close` evidence in connection and
   instance WS status across recovery. Connection recovery is separate from RPC
   retry eligibility: protocol/authentication refusals park; an upgrade refused
-  with HTTP 403 is dialled again after five minutes; code 1013 and
+  with HTTP 403, or a 1003/1008 close whose reason Lasso doesn't recognize, is
+  dialled again after five minutes; code 1013 and
   capacity-marked codes 1003/1008 use existing rate-limit backoff. Code 4429 and
   capacity-marked codes 3000 or above use it only when the socket closes before
   the stability mark, and reconnect at once after it; an authentication reason on
@@ -25,9 +26,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   mark is redialled 11 to 12 times a minute. A lone provider that refuses before
   the mark leaves its subscribers with nothing to resubscribe to, so they are
   closed with 1011 when subscription recovery gives up after 30 seconds. An
-  oversized message does not park unrelated future requests. Generic policy
-  refusal remains terminal unless the peer explicitly identifies a recoverable
-  capacity limit.
+  oversized message does not park unrelated future requests.
 
   ## Telemetry Events
 
@@ -1460,7 +1459,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     }
 
     Logger.log(
-      if(recovery == :terminal, do: :warning, else: :info),
+      if(recovery in [:terminal, :slow_retry], do: :warning, else: :info),
       "WebSocket close recovery",
       provider_id: state.endpoint.id,
       code: code,
@@ -2127,14 +2126,16 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   defp schedule_close_recovery(state, :rate_limited),
     do: schedule_reconnect_after(state, @default_rate_limit_delay_ms, :rate_limited)
 
+  defp schedule_close_recovery(state, :slow_retry), do: schedule_refusal_retry(state)
+
   defp schedule_close_recovery(state, :reconnect),
     do: schedule_reconnect(state)
 
   defp close_recovery(1013, _matched, _stable), do: :rate_limited
+  defp close_recovery(code, :auth, _stable) when code in [1003, 1008], do: :terminal
   defp close_recovery(code, :capacity, _stable) when code in [1003, 1008], do: :rate_limited
-
-  defp close_recovery(code, _matched, _stable) when code in [1002, 1003, 1007, 1008, 1010],
-    do: :terminal
+  defp close_recovery(code, :unmatched, _stable) when code in [1003, 1008], do: :slow_retry
+  defp close_recovery(code, _matched, _stable) when code in [1002, 1007, 1010], do: :terminal
 
   # An application-code slow-down waits only when the socket never passed the stability
   # mark; after it, reconnecting at once keeps subscriptions on a lone provider alive.
