@@ -2,7 +2,7 @@ defmodule Lasso.Providers.ObservationPolicy do
   @moduledoc "Resolves file-profile observation demand before coalescing physical provider work."
 
   alias Lasso.Config.{ChainConfig, ConfigStore, ObservationConfig}
-  alias Lasso.Providers.Catalog
+  alias Lasso.Providers.{Catalog, ChainSleep}
   alias Lasso.RPC.Providers.Capabilities
 
   @type policy :: %{
@@ -42,7 +42,7 @@ defmodule Lasso.Providers.ObservationPolicy do
 
     chain.providers
     |> Enum.filter(&(&1.id in provider_ids))
-    |> Enum.map(&policy(chain, &1))
+    |> Enum.map(&(chain |> policy(&1) |> ChainSleep.gate(profile, chain)))
   end
 
   @doc "Whether one provider entry asks for HTTP head polls and its declarations allow them."

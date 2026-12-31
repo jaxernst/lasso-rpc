@@ -46,7 +46,11 @@ defmodule LassoWeb.Dashboard.ProviderConnection do
     instance_config = profile_provider.instance
 
     url = Map.get(instance_config, :url)
-    ws_url = Map.get(instance_config, :ws_url)
+    # An asleep chain holds no socket by design, so its WebSocket isn't shown as down.
+    ws_url =
+      if Lasso.Providers.ChainSleep.awake?(profile, chain_id),
+        do: Map.get(instance_config, :ws_url)
+
     provider_name = profile_provider[:name] || provider_id
 
     provider_type =
