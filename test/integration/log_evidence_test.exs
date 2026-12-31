@@ -2865,7 +2865,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
     chain: chain
   } do
     forked = Enum.map(expected(), &Map.put(&1, "blockHash", @fork))
-    add_upstreams(chain, [{"a", forked, block()}, {"b", expected(), block()}])
+    slow_header = {:parts, {:slow, 100, block()}, block()}
+    add_upstreams(chain, [{"a", forked, block()}, {"b", expected(), slow_header}])
 
     assert_dispute(get_logs(chain, %{"address" => @wanted}))
     refute_received {:verdict, _, %{provider_id: "a", verdict: :contradicted}}
