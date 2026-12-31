@@ -992,16 +992,17 @@ The request keeps the verdict, basis and verified block hashes for client log me
 
 At `verify_logs: after` the runner makes no check. `LogEvidence.decide/1` also draws one request in
 `verify_logs_sample`. Where the pipeline ends a drawn request with an upstream's answer, restored or
-not, `LogEvidence.check_after/3` hands it to a task and returns, so the answer waits for no evidence.
-The task gets only what the check reads of the request, never the routing plan it captured, since the
-answer waits while that is copied. It runs the check described above, from its first evidence read to
-its verdict, with the request's own time limit counted from then and the same fetches, cache and 32
-fetch slots. `Lasso.LogCheckSupervisor` runs at most 8 of them, and a reply over 2 MB gets none, so
-they hold at most 16 MB of replies. An answer past either limit, or one that comes while that
-supervisor is down, is dropped from checking and `[:lasso, :rpc, :log_evidence, :dropped]` counts it,
-since a queue would hold memory that grows with load. A request pinned to a provider isn't checked. Client metadata names the level and stays
-unverified. The verdict isn't kept for the client to ask for: that would hold a result per request, and
-an answer not drawn or dropped has none.
+not, `LogEvidence.check_after/3` starts a task for it and returns, so the answer waits for that
+start, but for no evidence. The task gets only what the check reads of the request, never the
+routing plan it captured, since the answer waits while that is copied. It runs the check described
+above, from its first evidence read to its verdict, with the request's own time limit counted from
+then and the same fetches, cache and 32 fetch slots. `Lasso.LogCheckSupervisor` runs at most 8 of
+them, and a reply over 2 MB gets none, so they hold at most 16 MB of replies. An answer past either
+limit, or one that comes while that supervisor is down, is dropped from checking and
+`[:lasso, :rpc, :log_evidence, :dropped]` counts it, since a queue would hold memory that grows with
+load. A request pinned to a provider isn't checked. Client metadata names the level and stays unverified. The
+verdict isn't kept for the client to ask for: that would hold a result per request, and an answer
+not drawn or dropped has none.
 
 Only a contradiction, which receipts prove, is logged, with the blocks that prove it and whose evidence
 that was. Every other verdict says nothing about the provider, and none changes a route or reports to the

@@ -132,8 +132,9 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   @doc """
-  Checks a client's logs answer behind it, when `decide/1` settled that: returns at once, while a
-  task makes the check `full` makes, with the request's own time limit counted from now.
+  Checks a client's logs answer behind it, when `decide/1` settled that. A task makes the check
+  `full` makes, with the request's own time limit counted from now, and the answer waits only while
+  that task is started.
   `Lasso.LogCheckSupervisor` runs at most 8 of these checks, each holding a reply of at most 2 MB;
   any other answer, and one that comes while that supervisor is down, is dropped from checking,
   never queued, and counted as `[:lasso, :rpc, :log_evidence, :dropped]`. Only a contradiction is
