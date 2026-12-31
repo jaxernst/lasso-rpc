@@ -15,7 +15,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   that Lasso refused before sending, because the origin resolver refused its dial,
   admission refused its only route or its own request limits were full, writes nothing and
   counts as no failure, unless its deadline had passed by then. An error that says nothing
-  about the upstream's health, such as a rate limit or a route that leaves this provider
+  about the upstream's health, such as a rate limit or config that leaves this provider
   out of `eth_blockNumber`, writes `:healthy`. This key is exclusively owned by
   HttpStrategy; ProbeCoordinator writes to `{:health_probe, instance_id}` separately.
 
@@ -468,10 +468,12 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
 
   defp dispatched_to_plan?(_ctx, _plan), do: false
 
-  # A route that leaves this provider out of `eth_blockNumber` refuses every poll, so keeping
-  # its health row would leave an unhealthy provider no way to recover.
-  defp refused_before_send?(%JError{category: :invalid_params}, %{terminal_attempt_fact: nil}),
-    do: false
+  # Config that leaves this provider out of `eth_blockNumber`, by its route or the provider's
+  # `unsupported_methods`, refuses every poll, so keeping its health row would leave an
+  # unhealthy provider no way to recover.
+  defp refused_before_send?(%JError{category: category}, %{terminal_attempt_fact: nil})
+       when category in [:invalid_params, :method_not_found],
+       do: false
 
   # Admission (an open or busy circuit, chain identity, provider capacity) refused the only
   # route, so nothing reached the upstream. A deadline spent before sending still counts.

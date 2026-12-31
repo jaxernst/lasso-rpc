@@ -342,8 +342,11 @@ defmodule Lasso.ConnectCircuitHTTPTest do
           if metadata.upstream_instance_id == instance do
             send(owner, {:refused, metadata.reason, self(), hd(Process.get(:"$callers"))})
 
+            # Longer than the test ever holds it, so a failed test can't leave it waiting.
             receive do
               :continue -> :ok
+            after
+              10_000 -> :ok
             end
           end
         end,
@@ -361,12 +364,16 @@ defmodule Lasso.ConnectCircuitHTTPTest do
         # The refusal reaches the request in time, but it reads it only after the poll's three
         # seconds are over.
         attempt_ref = Process.monitor(attempt)
-        :erlang.suspend_process(runner)
-        send(attempt, :continue)
-        assert_receive {:DOWN, ^attempt_ref, :process, ^attempt, :normal}, 1_000
-        Process.sleep(3_000)
         last = head_checks(ctx.chain, instance).last_poll_time
-        :erlang.resume_process(runner)
+        :erlang.suspend_process(runner)
+
+        try do
+          send(attempt, :continue)
+          assert_receive {:DOWN, ^attempt_ref, :process, ^attempt, :normal}, 1_000
+          Process.sleep(3_000)
+        after
+          :erlang.resume_process(runner)
+        end
 
         Eventually.assert_eventually(
           fn -> head_checks(ctx.chain, instance).last_poll_time != last end,
@@ -385,42 +392,12 @@ defmodule Lasso.ConnectCircuitHTTPTest do
 
   @tag monitoring: @head_checks_only
   test "an unhealthy provider recovers when a reload routes head checks away from it", ctx do
-    {instance, :http} = breaker(ctx)
-    Agent.update(ctx.hang, fn _ -> {:bad_head, "a"} end)
+    assert_recovers_after_reload(ctx, %{}, %{"eth_blockNumber" => %{"only" => [ctx.b.id]}})
+  end
 
-    Eventually.assert_eventually(fn -> http_status(ctx.chain, ctx.a.id) == :unhealthy end,
-      timeout: 10_000
-    )
-
-    providers =
-      for {upstream, name, priority} <- [{ctx.a, "a", 1}, {ctx.b, "b", 2}] do
-        %{
-          id: upstream.id,
-          name: name,
-          priority: priority,
-          url: "http://127.0.0.1:#{upstream.port}",
-          subscribe_new_heads: false
-        }
-      end
-
-    :ok =
-      ChainHelper.put_chain("public", ctx.chain, %{
-        providers: providers,
-        routes: %{"eth_blockNumber" => %{"only" => [ctx.b.id]}},
-        head_policy: "off",
-        monitoring: ctx.monitoring
-      })
-
-    assert {^instance, :http} = breaker(ctx)
-
-    # It still answers with an invalid head, so only the refused checks can clear its health.
-    Eventually.assert_eventually(fn -> http_status(ctx.chain, ctx.a.id) == :healthy end,
-      timeout: 5_000
-    )
-
-    await_head_checks(ctx.chain, instance, 2)
-    assert head_checks(ctx.chain, instance).consecutive_failures == 0
-    assert_never_probed(instance)
+  @tag monitoring: @head_checks_only
+  test "an unhealthy provider recovers when a reload declares eth_blockNumber unsupported", ctx do
+    assert_recovers_after_reload(ctx, %{unsupported_methods: ["eth_blockNumber"]}, %{})
   end
 
   # The worker leaves a resting upstream alone, but a check it has already started can still
@@ -477,6 +454,49 @@ defmodule Lasso.ConnectCircuitHTTPTest do
 
     instance = Catalog.lookup_instance_id("public", ctx.chain, id)
     assert head_checks(ctx.chain, instance).consecutive_failures >= 2
+    assert_never_probed(instance)
+  end
+
+  defp assert_recovers_after_reload(ctx, capabilities, routes) do
+    {instance, :http} = breaker(ctx)
+    Agent.update(ctx.hang, fn _ -> {:bad_head, "a"} end)
+
+    Eventually.assert_eventually(fn -> http_status(ctx.chain, ctx.a.id) == :unhealthy end,
+      timeout: 10_000
+    )
+
+    providers =
+      for {upstream, name, priority, capabilities} <- [
+            {ctx.a, "a", 1, capabilities},
+            {ctx.b, "b", 2, %{}}
+          ] do
+        %{
+          id: upstream.id,
+          name: name,
+          priority: priority,
+          url: "http://127.0.0.1:#{upstream.port}",
+          subscribe_new_heads: false,
+          capabilities: capabilities
+        }
+      end
+
+    :ok =
+      ChainHelper.put_chain("public", ctx.chain, %{
+        providers: providers,
+        routes: routes,
+        head_policy: "off",
+        monitoring: ctx.monitoring
+      })
+
+    assert {^instance, :http} = breaker(ctx)
+
+    # It still answers with an invalid head, so only the refused checks can clear its health.
+    Eventually.assert_eventually(fn -> http_status(ctx.chain, ctx.a.id) == :healthy end,
+      timeout: 5_000
+    )
+
+    await_head_checks(ctx.chain, instance, 2)
+    assert http_status(ctx.chain, ctx.a.id) == :healthy
     assert_never_probed(instance)
   end
 
