@@ -517,14 +517,28 @@ capabilities:
   refused entry gets its own error and the rest are served.
 - **Subscriptions.** `eth_subscribe` must be in the list for a provider to carry
   client subscriptions. If no WebSocket provider may, a new subscription is refused
-  with `-32601`. Taking it off a list on reload doesn't end subscriptions already
-  open on that provider, unless a [route](ROUTING.md) covers `eth_subscribe`.
-- **Lasso's own reads.** Head polls, the reads behind `verify_logs` and transaction
-  lookups after a failed send follow the list too. A provider whose list leaves out
+  with `-32601`. When a [route](ROUTING.md) covers `eth_subscribe`, only a
+  subscription pinned to one of those providers gets `-32601`. An unpinned one gets
+  `-32000` with `no_websocket_provider`, as described under
+  [subscription errors](API_REFERENCE.md#subscription-errors). Taking `eth_subscribe`
+  off a list on reload doesn't end subscriptions already open on that provider, unless
+  a route covers it.
+- **Lasso's own reads.** Head polls, Lasso's own `newHeads` subscription and the reads
+  behind `verify_logs` follow the list too. A provider whose list leaves out
   `eth_blockNumber` is not polled for its head. One whose list leaves out
   `eth_subscribe` gets no background `newHeads` subscription, and its head polls keep
-  their normal interval. When profiles share an upstream, the subscription stays while
-  any of them allows and wants it. Chain identity probes ignore the list.
+  their normal interval. When profiles share an upstream, its head polls and its
+  subscription each continue while any of them allows and wants it.
+- **Calls the list doesn't stop.** Lasso can still send a provider these methods when
+  its list leaves them out:
+  - `eth_chainId`, for chain identity probes.
+  - `eth_getBlockByNumber`, in place of an `eth_blockNumber` or latest-block request
+    pinned to the provider, when `head_policy` is `local`.
+  - `eth_getTransactionByHash`, to check whether a failed send reached the provider
+    that got it.
+  - `eth_blockNumber` and the block or log reads that fill a gap in a client's
+    subscription.
+  - `eth_unsubscribe`, to close a subscription Lasso opened before a reload.
 - **`eth_chainId`.** Lasso answers it from its configuration, so a list doesn't refuse
   it. The one exception is an HTTP request pinned to a provider, which asks that
   provider and follows its list.

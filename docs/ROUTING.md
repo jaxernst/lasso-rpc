@@ -575,7 +575,10 @@ Listed providers are tried in the order written, ahead of the pool, which the UR
 strategy orders. Availability tiers and learned effects still move a degraded or
 refusing provider back, and a learned refuser's last-resort reach stays inside
 the set: it never crosses an `only` route and never reaches a reserved provider.
-A provider whose declared capabilities refuse the routed method is left out.
+A provider whose declared capabilities refuse the routed method is left out. When
+that leaves no provider on the route, the request returns `-32601` with no send; it
+never moves to a provider outside the route. An unpinned subscription returns
+[`no_websocket_provider`](API_REFERENCE.md#subscription-errors) instead.
 Sends ignore head lag because a send-only provider may report a stale head;
 circuits, transport admission and budgets still apply.
 

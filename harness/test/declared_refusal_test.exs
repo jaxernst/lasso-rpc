@@ -320,16 +320,22 @@ defmodule Lasso.Test.Harness.DeclaredRefusalTest do
         chain: @observing
       )
 
-      Enum.each(fleets.ordered, &Rpc.await_upstream_websocket(tenant, &1))
+      instance = Catalog.lookup_instance_id(tenant.profile, @chain_id, "listed")
+
       await_sends(rest, "eth_subscribe", 1)
-      await_background_reads(listed)
+      settle_socket(tenant, listed, instance)
+      await_feed(instance, false)
       assert sends(listed, "eth_subscribe") == []
 
       before = length(sends(rest, "eth_subscribe"))
       Enum.each(fleets.ordered, &reconnect!/1)
       await_sends(rest, "eth_subscribe", before + 1)
-      await_background_reads(listed)
+      settle_socket(tenant, listed, instance)
+      await_feed(instance, false)
       assert sends(listed, "eth_subscribe") == []
+
+      # With its socket up and no feed, the head comes from polls at the normal interval.
+      assert %{poll_interval_ms: 1_000} = await_polled_head(instance)
     end)
   end
 
@@ -357,8 +363,10 @@ defmodule Lasso.Test.Harness.DeclaredRefusalTest do
         assert %{poll_interval_ms: 1_000} = await_feed(instance, false)
         before = length(sends(shared, "eth_subscribe"))
         reconnect!(shared)
-        await_background_reads(shared)
+        settle_socket(other, shared, instance)
+        await_feed(instance, false)
         assert length(sends(shared, "eth_subscribe")) == before
+        assert %{poll_interval_ms: 1_000} = await_polled_head(instance)
 
         Tenant.replace!(other, fleets.ordered, configure.(%{}))
         await_feed(instance, true)
@@ -366,6 +374,129 @@ defmodule Lasso.Test.Harness.DeclaredRefusalTest do
       after
         Tenant.close!(other)
       end
+    end)
+  end
+
+  test "a shared upstream's head polls use a profile that asks for them and allows them" do
+    world(~w(shared), %{}, fn one, %{"shared" => shared} = fleets ->
+      other = Tenant.open!(fleets.ordered)
+      polling = observed(shared, @no_subscribe)
+      denying = observed(shared, %{"supported_methods" => ["eth_gasPrice"]})
+      silent = %{polling | "background_observations" => false}
+
+      replace! =
+        &Tenant.replace!(&1, fleets.ordered, providers: %{"shared" => &2}, chain: @observing)
+
+      try do
+        # The profile that must not carry the poll sorts first in one of the two orders.
+        for refused <- [denying, silent], {quiet, eligible} <- [{one, other}, {other, one}] do
+          replace!.(quiet, refused)
+          replace!.(eligible, polling)
+          instance = Catalog.lookup_instance_id(eligible.profile, @chain_id, "shared")
+          assert Catalog.lookup_instance_id(quiet.profile, @chain_id, "shared") == instance
+          settle_socket(eligible, shared, instance)
+          await_feed(instance, false)
+          polls = Settle.listen([:lasso, :block_sync, :poll, :completed])
+
+          assert {_event, _measurements, %{outcome: :success, height: 1_000}} =
+                   Settle.event(
+                     polls,
+                     &(&1.instance_id == instance and &1.profile == eligible.profile),
+                     15_000
+                   )
+
+          Settle.unlisten(polls)
+          assert %{poll_interval_ms: 1_000} = await_polled_head(instance)
+        end
+
+        # Once no profile allows the poll, nothing asks for one.
+        Enum.each([one, other], &replace!.(&1, denying))
+        instance = Catalog.lookup_instance_id(one.profile, @chain_id, "shared")
+
+        Settle.await("head polls stopped", fn ->
+          case Worker.get_status(@chain_id, instance) do
+            {:ok, %{mode: :standby, http_status: nil}} -> {:ok, :stopped}
+            status -> {:waiting, status}
+          end
+        end)
+      after
+        Tenant.close!(other)
+      end
+    end)
+  end
+
+  test "a private send no routed provider allows is refused and never leaves the route" do
+    listed = %{"capabilities" => %{"supported_methods" => ["eth_sendRawTransaction"]}}
+    raw = "0x02f86c0180843b9aca0082520894111111111111111111111111111111111180c0"
+
+    world(~w(relay open), %{}, fn tenant, %{"relay" => relay} = fleets ->
+      Fleet.script(
+        relay,
+        "eth_sendRawTransaction",
+        [],
+        {:answer, "0x" <> String.duplicate("ab", 32)}
+      )
+
+      Tenant.replace!(tenant, fleets.ordered,
+        providers: %{"relay" => listed},
+        chain: %{"routes" => %{"sends" => %{"only" => ["relay"]}}}
+      )
+
+      pinned = %{tenant | rpc_url: tenant.rpc_url <> "?provider=relay"}
+
+      for target <- [tenant, pinned] do
+        assert {%{"error" => error}, []} =
+                 call(target, fleets, "eth_sendPrivateTransaction", [%{"tx" => raw}])
+
+        assert %{"code" => -32_601, "message" => "Method not supported by proxy"} = error
+        refute error["data"]["retryable"]
+      end
+
+      # The pool still can't be reached by naming it.
+      outside = %{tenant | rpc_url: tenant.rpc_url <> "?provider=open"}
+
+      assert {%{"error" => %{"code" => -32_602}}, []} =
+               call(outside, fleets, "eth_sendPrivateTransaction", [%{"tx" => raw}])
+
+      assert {%{"result" => _}, ["relay"]} =
+               call(tenant, fleets, "eth_sendRawTransaction", [raw])
+    end)
+  end
+
+  test "a subscription route left with no WebSocket provider refuses, and says why to a pin" do
+    world(~w(http ws), %{}, fn tenant, %{"ws" => ws} = fleets ->
+      Tenant.replace!(tenant, fleets.ordered,
+        providers: %{
+          "ws" => %{
+            "ws_url" => ws.ws_url,
+            "capabilities" => %{"supported_methods" => ["eth_gasPrice"]}
+          }
+        },
+        chain: %{"routes" => %{"eth_subscribe" => %{"prefer" => ["http"]}}}
+      )
+
+      Rpc.await_upstream_websocket(tenant, ws)
+      pinned = &%{tenant | rpc_url: tenant.rpc_url <> "?provider=" <> &1}
+
+      for {target, code, reason} <- [
+            {tenant, -32_000, "no_websocket_provider"},
+            {pinned.("ws"), -32_601, "unsupported_method"},
+            {pinned.("http"), -32_602, nil}
+          ] do
+        wire = wire!(target)
+
+        try do
+          for params <- [["newHeads"], ["logs", %{}]] do
+            Rpc.send!(wire, "eth_subscribe", params, "sub")
+            assert %{"id" => "sub", "error" => %{"code" => ^code} = error} = ws_reply(wire)
+            if reason, do: assert(error["data"]["reason"] == reason)
+          end
+        after
+          Rpc.close!(wire)
+        end
+      end
+
+      for fleet <- fleets.ordered, do: assert(sends(fleet, "eth_subscribe") == [])
     end)
   end
 
@@ -439,10 +570,29 @@ defmodule Lasso.Test.Harness.DeclaredRefusalTest do
     )
   end
 
-  # Two more of each: long enough for a subscription to have followed a connect.
-  defp await_background_reads(fleet) do
-    for method <- ["eth_blockNumber", "eth_chainId"],
-        do: await_sends(fleet, method, length(sends(fleet, method)) + 2)
+  # The connection announces itself before it reports connected, so the worker has
+  # acted on it once it answers here. The read then crosses the same socket behind any
+  # eth_subscribe the worker asked for.
+  defp settle_socket(tenant, fleet, instance) do
+    Tenant.connected!(tenant, fleet)
+    assert {:ok, _status} = Worker.get_status(@chain_id, instance)
+    Rpc.await_upstream_websocket(tenant, fleet)
+  end
+
+  defp await_polled_head(instance) do
+    Settle.await(
+      "a head from an HTTP poll",
+      fn ->
+        case Worker.get_status(@chain_id, instance) do
+          {:ok, %{mode: :http_only, http_status: %{last_height: 1_000, healthy: true} = polls}} ->
+            {:ok, polls}
+
+          status ->
+            {:waiting, status}
+        end
+      end,
+      15_000
+    )
   end
 
   defp await_feed(instance, on?) do
@@ -450,20 +600,22 @@ defmodule Lasso.Test.Harness.DeclaredRefusalTest do
       "background newHeads #{if on?, do: "on", else: "off"}",
       fn ->
         case Worker.get_status(@chain_id, instance) do
-          {:ok, %{config: %{subscribe_new_heads: ^on?} = config, ws_status: ws}}
-          when is_nil(ws) != on? ->
+          {:ok, %{mode: mode, config: %{subscribe_new_heads: ^on?} = config, ws_status: ws}}
+          when mode != nil and is_nil(ws) != on? ->
             {:ok, config}
 
           other ->
-            other
+            {:waiting, other}
         end
       end,
       15_000
     )
   end
 
+  # WebSocket URLs name a pinned provider in the path, not in the query.
   defp wire!(tenant) do
     tenant.rpc_url
+    |> String.replace(~r"/[^/]+/(\d+)\?provider=(.+)$", "/provider/\\2/\\1")
     |> String.replace("http://", "ws://")
     |> String.replace("/rpc/", "/ws/rpc/")
     |> Rpc.wire!()
