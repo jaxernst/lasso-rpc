@@ -10,13 +10,18 @@ defmodule Lasso.ReadStepBackTest do
     directory = Application.fetch_env!(:lasso, :backend_config)[:config][:profiles_dir]
     path = Path.join(directory, "public.yml")
     contents = File.read!(path)
-    client = Application.fetch_env!(:lasso, :http_client)
+
+    clients =
+      for key <- [:http_client, :ws_client_module],
+          do: {key, Application.fetch_env!(:lasso, key)}
+
     Application.put_env(:lasso, :http_client, Lasso.RPC.Transport.HTTP.Client.Finch)
+    Application.put_env(:lasso, :ws_client_module, Lasso.RPC.Transport.WebSocket.Client)
 
     on_exit(fn ->
       File.write!(path, contents)
       assert :ok = Commands.reload()
-      Application.put_env(:lasso, :http_client, client)
+      Application.put_all_env(lasso: clients)
     end)
 
     {:ok, path: path}
@@ -224,14 +229,22 @@ defmodule Lasso.ReadStepBackTest do
     assert Enum.any?(1..50, fn _ -> connected?.() or Process.sleep(100) != :ok end)
 
     for _ <- 1..3, do: assert(%{"result" => "0x10"} = read())
-    calls = for %{request: %{"method" => "eth_getBalance"}} = c <- Fleet.drain(p1), do: c.transport
+
+    calls =
+      for %{request: %{"method" => "eth_getBalance"}} = c <- Fleet.drain(p1), do: c.transport
+
     assert calls == [:http, :ws, :http, :ws, :ws]
   end
 
   defp hang_on_http(_request, :http), do: {:hold, :hang}
   defp hang_on_http(_request, :ws), do: {:answer, "0x10"}
 
-  defp read(method \\ "eth_getBalance", query \\ "", strategy \\ "priority", path \\ "public/31337") do
+  defp read(
+         method \\ "eth_getBalance",
+         query \\ "",
+         strategy \\ "priority",
+         path \\ "public/31337"
+       ) do
     [profile, chain] = String.split(path, "/")
     port = LassoWeb.Endpoint.config(:http)[:port]
 
