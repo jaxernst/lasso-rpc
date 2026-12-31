@@ -257,8 +257,9 @@ defmodule Lasso.Integration.LogEvidenceTest do
         {"b", expected(), block()}
       ])
 
-      assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
-      assert result == expected()
+      response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
+      assert response["result"] == expected()
+      assert response["lasso_meta"]["retries"] == 1
       assert_verdict({:contradicted, unquote(reason)}, :independent)
       assert_verdict({:unverified, :own_evidence}, :same_source)
 
@@ -279,7 +280,9 @@ defmodule Lasso.Integration.LogEvidenceTest do
   } do
     add_upstreams(chain, [{"a", [], block()}, {"b", expected(), block()}], number() + 2)
 
-    assert_omitted(get_logs(chain, %{"address" => @wanted}))
+    response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
+    assert_omitted(response)
+    assert response["lasso_meta"]["retries"] == 0
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
@@ -3038,8 +3041,9 @@ defmodule Lasso.Integration.LogEvidenceTest do
         pair_head()
       )
 
-      response = get_logs(chain, pair_filter(), nil, false)
+      response = get_logs(chain, pair_filter(), meta_path(chain), false)
       assert_verdict({:unverified, :malformed_answer}, :independent)
+      assert response["lasso_meta"]["retries"] == 1
 
       case unquote(outcome) do
         :served ->
