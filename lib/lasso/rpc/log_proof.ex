@@ -7,7 +7,7 @@ defmodule Lasso.RPC.LogProof do
   passes the hashes back. It holds no state and performs no I/O.
   """
 
-  alias LassoCore.LogProof
+  alias LassoCore.{LogBloom, LogProof}
 
   @type receipts :: {<<_::256>>, [LogProof.log()], non_neg_integer()}
 
@@ -50,13 +50,19 @@ defmodule Lasso.RPC.LogProof do
   @spec bloom(LogProof.header(), term()) ::
           :ruled_out | :possible | {:unverified, LogProof.filter_reason()}
   def bloom(header, filter) do
+    with {:ok, compiled} <- compile_bloom(filter), do: LogProof.bloom(header, compiled)
+  end
+
+  @doc "A filter's bloom bits, for `LassoCore.LogBloom.match/2` to test against any block's bloom."
+  @spec compile_bloom(term()) ::
+          {:ok, LogBloom.compiled()} | {:unverified, LogProof.filter_reason()}
+  def compile_bloom(filter) do
     with {:ok, groups} <- LogProof.bloom_values(filter) do
-      LogProof.bloom(
-        header,
-        Enum.map(groups, fn group -> group |> Map.keys() |> Enum.map(&ExKeccak.hash_256/1) end)
-      )
+      {:ok, LogBloom.compile(Enum.map(groups, &hashes/1))}
     end
   end
+
+  defp hashes(group), do: group |> Map.keys() |> Enum.map(&ExKeccak.hash_256/1)
 
   defp root(plan) do
     [root] = Enum.reduce(plan, [], &hash_node/2)

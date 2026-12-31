@@ -22,6 +22,7 @@ defmodule Lasso.BlockSync.Strategies.WsStrategy do
 
   require Logger
 
+  alias Lasso.BlockSync.HeldHeaders
   alias Lasso.Core.Streaming.{InstanceSubscriptionManager, InstanceSubscriptionRegistry}
   alias Lasso.Observations.HeadObservation
 
@@ -203,6 +204,7 @@ defmodule Lasso.BlockSync.Strategies.WsStrategy do
     case HeadObservation.new_head(state.chain_id, state.instance_id, payload, observed_at_ms) do
       {:ok, observation} ->
         send(state.parent, {:head_observation, observation})
+        HeldHeaders.put(state.chain_id, state.instance_id, payload)
 
         first_block = state.last_block_time == nil
 

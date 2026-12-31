@@ -337,6 +337,7 @@ defmodule Lasso.Fleet.Runtime do
           |> track_runtime_reconcile_result(:block_sync_stop)
 
         Lasso.BlockSync.Registry.remove_instance(chain_id, instance_id)
+        Lasso.BlockSync.HeldHeaders.remove_instance(chain_id, instance_id)
         Lasso.Providers.RestartCounter.clear({:block_sync, instance_id})
         result
       end

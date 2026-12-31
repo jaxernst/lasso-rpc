@@ -9,7 +9,7 @@ defmodule LassoCore.LogProofTest do
   require LassoCore.LogProof
 
   alias Lasso.RPC.LogProof, as: Shell
-  alias LassoCore.LogProof
+  alias LassoCore.{LogBloom, LogProof}
 
   @dir Path.expand("log_proof", __DIR__)
   @foreign "0x" <> String.duplicate("fd", 20)
@@ -572,7 +572,7 @@ defmodule LassoCore.LogProofTest do
       test label do
         root = if unquote(root) == :empty, do: @empty_root, else: <<7::256>>
         header = %{bloom: <<0::2048>>, receipts_root: root}
-        assert LogProof.bloom(header, unquote(filter_groups)) == unquote(expected)
+        assert LogProof.bloom(header, LogBloom.compile(unquote(filter_groups))) == unquote(expected)
       end
     end
   end
