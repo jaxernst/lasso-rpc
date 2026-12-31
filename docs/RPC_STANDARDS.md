@@ -85,13 +85,25 @@ the widest cap a refusing upstream stated in its own refusal, so a client keeps
 the largest reads some provider serves. A stated block-range limit such as
 `exceed maximum block range 10000` sets it. A limit stated as a number of blocks,
 such as `only 10000 are allowed`, counts both ends, so it gives a cap one lower.
-A suggested range adds only the `Try with this block range` suffix. No cap is
-read from a message that mentions history, historical, retain or prune, from a
-result count such as `logs matched by query exceeds limit of N`, or from a
-number written in another form, such as `10K`, `1.5M` or `10 000`. Lasso names a
-cap only when both request bounds are numbers and the cap is narrower than the
-request, so following it never repeats the request. A cap is a span limit, not a guarantee that every filter or
-upstream will serve that range. A successful fallback still returns its result.
+So does a plan's limit: `requests with up to a 10 block range` gives 9.
+`eth_getLogs is limited to a 5 range` does not say how it counts, so it takes the
+lower reading, 4. `ranges over 100 blocks are not supported on free plan`
+gives 100; with another ending it gives no cap. A plan of one block gives no cap.
+A suggested range adds only the `Try with this block range` suffix, and is left
+out when it is wider than the stated cap. No cap is read from a message that
+mentions history, historical, retain or prune, from a result count such as
+`logs matched by query exceeds limit of N`, or from a number written in another
+form, such as `10K`, `1.5M` or `10 000`. Lasso names a cap only when both request
+bounds are numbers and the cap is narrower than the request, so following it
+never repeats the request. A cap is a span limit, not a guarantee that every
+filter or upstream will serve that range. A successful fallback still returns its result.
+
+Some upstreams send a plan's range limit as `-32600` with their own text and
+data. When none serves a wider read, the client gets the `-32005` error and data
+above instead, without the plan's text or data. A plan refusal keeps the
+upstream's code, message and data when the read selects one block, under
+`-32600` or another code such as `35`, `-32000` or `-32602`, or when it names no
+range, such as a method the plan excludes. Lasso tries the remaining providers first.
 
 A read selects one block when its resolved `fromBlock` and `toBlock` are equal,
 with an omitted bound read as `latest`, or when the filter specifies `blockHash`.
@@ -99,11 +111,11 @@ Its range cannot be narrowed. When Lasso's own response-size cap refuses one, th
 error has `data.action: "narrow_filter"`, no `max_block_range` key, and
 `data.next_action` asking for a narrower address or topics filter.
 
-An upstream refusal of such a read is treated as a per-provider capability
+Any other upstream refusal of such a read is treated as a per-provider capability
 failure instead. Narrowing cannot resolve those refusals (for example, missing
 retained history). Lasso tries the remaining providers, and these refusals
-contribute no range advice at exhaustion. If every reached provider refuses, candidate or dispatch exhaustion returns `-32006`
-(`capability_violation`) with the message "This provider cannot serve eth_getLogs
+contribute no range advice at exhaustion. If every reached provider refuses,
+candidate or dispatch exhaustion returns `-32006` (`capability_violation`) with the message "This provider cannot serve eth_getLogs
 for this block; history may not be retained" and no advice data. Upstream
 narrowing instructions are not forwarded for these one-block refusals. A query
 from block N through N+1 selects two blocks and can still be narrowed.
