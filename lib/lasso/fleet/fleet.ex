@@ -5,7 +5,7 @@ defmodule Lasso.Fleet do
   Budget counters and publication generations are attached by the Publisher.
   """
 
-  alias Lasso.Config.{ChainConfig, ConfigValidator, ObservationConfig}
+  alias Lasso.Config.{ChainConfig, ConfigValidator, FileSchema, ObservationConfig}
   alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.Fleet.{Instance, Socket}
   alias Lasso.Providers.{HeadEvidence, InstanceId, ProviderHeaders}
@@ -345,6 +345,7 @@ defmodule Lasso.Fleet do
       providers: providers,
       routing: chain_config.routing,
       verify_logs: Map.get(chain_config, :verify_logs, "off"),
+      retry_null_latest: Map.get(chain_config, :retry_null_latest, false),
       provider_priorities: Map.new(providers, &{&1.id, &1.priority}),
       head_scope: head_scope
     }
@@ -446,6 +447,11 @@ defmodule Lasso.Fleet do
         Map.get(chain, :verify_logs, "off") not in ChainConfig.log_check_levels()
       end) ->
         {:error, :invalid_verify_logs}
+
+      not Enum.all?(chains, fn {_, chain} ->
+        FileSchema.timeouts?(Map.get(chain, :timeouts, %{}))
+      end) ->
+        {:error, :invalid_timeouts}
 
       Enum.any?(chains, fn {_, chain} -> Map.get(chain, :head_policy) == "global" end) and
           not global_publication? ->
