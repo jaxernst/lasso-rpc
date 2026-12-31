@@ -116,7 +116,7 @@ defmodule Lasso.Harness.WebSocketBatchTest do
 
       refute_receive {:outcome, _}
 
-      oversize = List.duplicate(%{jsonrpc: "2.0", method: "eth_chainId", id: 1}, 51)
+      oversize = List.duplicate(%{jsonrpc: "2.0", method: "eth_chainId", id: 1}, 101)
 
       for batch <- [[], oversize] do
         Client.cast(wire.pid, {:send, batch})

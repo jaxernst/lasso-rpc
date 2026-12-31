@@ -30,6 +30,7 @@ defmodule Lasso.RPC.Transports.WebSocket do
   alias Lasso.RPC.{ExecutionEnvelope, PreparedRequest, Response}
   alias Lasso.RPC.Transport.WebSocket.Connection, as: WSConnection
   alias LassoCore.Attempt.{Reply, Websocket}
+  alias LassoCore.Classify.RetryAfter
 
   # Channel represents a WebSocket connection
   @type channel :: %{
@@ -525,7 +526,14 @@ defmodule Lasso.RPC.Transports.WebSocket do
             report_at(
               context,
               Reply.retained_report(
-                {:error, error.code, resolution.control_category},
+                {:error, error.code, resolution.control_category,
+                 RetryAfter.asked_rest(
+                   resolution.control_category,
+                   nil,
+                   nil,
+                   error.data,
+                   error.message
+                 )},
                 io_duration_us
               ),
               validated_at_us
