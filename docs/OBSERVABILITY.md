@@ -207,8 +207,12 @@ credential value is retained in the alert.
 `Lasso.RPC.Transport.WebSocket.Connection.status/1` and
 `Lasso.Providers.InstanceState.read_ws_status/1` retain one bounded `last_close`
 fact: code, redacted reason, recovery disposition, observation time, and whether
-reconnection was scheduled at that close. It survives reconnection and resets
-when the connection owner is replaced.
+reconnection was scheduled at that close. Its `matched` field says which of the
+wordings below the reason used: `auth`, `capacity`, or `unmatched` when Lasso
+didn't recognize it. The `[:lasso, :websocket, :disconnected]` event and the
+"WebSocket close recovery" log carry it too, so a provider whose wording Lasso
+doesn't know can be found before it matters. The fact survives reconnection and
+resets when the connection owner is replaced.
 
 Protocol and authentication refusals park the connection. Code 1013, and codes
 1003 and 1008 whose reason mentions a rate limit, "limit exceeded", "too
