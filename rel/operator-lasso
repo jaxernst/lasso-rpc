@@ -23,7 +23,7 @@ esac
 if [ -z "${RELEASE_COOKIE:-}" ]; then
   case "${1:-}" in
     stop)
-      echo "lasso: to stop this node, press Ctrl-C twice in the terminal running it, or send its process SIGTERM. 'stop' can't reach it, because RELEASE_COOKIE is not set and Erlang distribution is off. To use 'stop', start the node with RELEASE_COOKIE set to a secret (openssl rand -hex 32) and run 'stop' with the same value." >&2
+      echo "lasso: to stop this node, press Ctrl-C twice in the terminal running it, or send its process SIGTERM. 'stop' needs the node's RELEASE_COOKIE, and RELEASE_COOKIE is not set here. If the node was started with RELEASE_COOKIE, run 'stop' with the same value. Otherwise 'stop' can't reach it; to use 'stop' next time, start the node with RELEASE_COOKIE, LASSO_NODE_ID and SECRET_KEY_BASE set." >&2
       exit 1
       ;;
     rpc | remote | restart | pid | reload)
