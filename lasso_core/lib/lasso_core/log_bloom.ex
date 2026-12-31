@@ -32,7 +32,7 @@ defmodule LassoCore.LogBloom do
     shortest =
       case groups do
         [] -> nil
-        _some -> :lists.min(:lists.map(&length/1, groups))
+        _some -> :lists.min(:lists.map(fn group -> length(group) end, groups))
       end
 
     %{groups: :lists.map(&group/1, groups), shortest: shortest}
