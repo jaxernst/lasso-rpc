@@ -48,17 +48,7 @@ defmodule Lasso.Observability.Tracing do
 
   def attempt(channel, ctx, fun) do
     if enabled?() do
-      attributes = %{
-        "rpc.system" => "jsonrpc",
-        "rpc.method" => method_name(ctx.method),
-        "lasso.chain_id" => ctx.chain_id,
-        "lasso.profile" => identity(ctx.opts.profile),
-        "lasso.provider" => identity(channel.provider_id),
-        "lasso.transport" => to_string(channel.transport),
-        "lasso.origin" => to_string(ctx.opts.request_origin)
-      }
-
-      span("lasso.upstream", :client, attributes, fn ->
+      span("lasso.upstream", :client, attempt_attributes(channel, ctx), fn ->
         outcome = fun.()
         diagnostic = Atom.to_string(outcome.projection.diagnostic)
         Tracer.set_attribute("lasso.outcome", diagnostic)
@@ -68,6 +58,42 @@ defmodule Lasso.Observability.Tracing do
     else
       fun.()
     end
+  end
+
+  @doc "Starts an attempt whose outcome arrives later. `end_attempt/2` ends the returned span."
+  def start_attempt(channel, ctx, fun) do
+    if enabled?() do
+      options = %{kind: :client, attributes: attempt_attributes(channel, ctx)}
+      span = Tracer.start_span("lasso.upstream", options)
+      {with_context(Tracer.set_current_span(Ctx.get_current(), span), fun), span}
+    else
+      {fun.(), nil}
+    end
+  end
+
+  def end_attempt(_outcome, nil), do: :ok
+
+  def end_attempt(outcome, span) do
+    diagnostic = Atom.to_string(outcome.projection.diagnostic)
+    Span.set_attribute(span, "lasso.outcome", diagnostic)
+
+    if diagnostic != "upstream_success",
+      do: Span.set_status(span, OpenTelemetry.status(:error, diagnostic))
+
+    Span.end_span(span)
+    :ok
+  end
+
+  defp attempt_attributes(channel, ctx) do
+    %{
+      "rpc.system" => "jsonrpc",
+      "rpc.method" => method_name(ctx.method),
+      "lasso.chain_id" => ctx.chain_id,
+      "lasso.profile" => identity(ctx.opts.profile),
+      "lasso.provider" => identity(channel.provider_id),
+      "lasso.transport" => to_string(channel.transport),
+      "lasso.origin" => to_string(ctx.opts.request_origin)
+    }
   end
 
   @doc "Captures context before spawning; restores both context and log metadata afterward."

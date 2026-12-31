@@ -28,6 +28,7 @@ defmodule Lasso.RPC.RequestPipeline do
   alias Lasso.Core.Support.CircuitBreaker.AdmissionReceipt
   alias Lasso.Core.Support.{ConfiguredValues, CredentialHealth, LogRangeLimit}
   alias Lasso.JSONRPC.Error, as: JError
+  alias Lasso.Observability.Tracing
   alias Lasso.Providers.{CandidateListing, Catalog, ChainIdentity, ProbeCoordinator}
 
   alias Lasso.RPC.{
@@ -39,6 +40,7 @@ defmodule Lasso.RPC.RequestPipeline do
     ExecutionEnding,
     ExecutionProjector,
     HeadPolicy,
+    HedgePolicy,
     HistoryFrom,
     MissingBlock,
     NullRecovery,
@@ -793,15 +795,40 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
+  @doc "Sends the activated attempt, waits for it and reports its outcome."
+  def send_candidate(%{channel: channel, ctx: ctx, attempt: {timeout_ms, _}} = walk) do
+    %{identity: identity, attempt_deadline_us: deadline_us, guard: guard} = walk
+
+    outcome =
+      Tracing.attempt(channel, ctx, fn ->
+        task = attempt_task(channel, ctx, identity, timeout_ms)
+        RequestOwner.execute(identity, deadline_us, task, caller_guard_options(guard))
+      end)
+
+    report_candidate(walk, outcome)
+  end
+
+  @doc "Starts the activated attempt inside `RequestOwner.trapping/1` without waiting for it."
+  def start_candidate(walk, previous_trap_exit) do
+    %{channel: channel, ctx: ctx, attempt: {timeout_ms, _}, identity: identity} = walk
+    %{attempt_deadline_us: deadline_us, guard: guard} = walk
+
+    Tracing.start_attempt(channel, ctx, fn ->
+      task = attempt_task(channel, ctx, identity, timeout_ms)
+      opts = caller_guard_options(guard)
+      RequestOwner.start(identity, deadline_us, task, opts, previous_trap_exit)
+    end)
+  end
+
   @doc """
-  Sends the activated attempt and reports its outcome to the breaker, projections and
-  knowledge. An attempt whose projected breaker effect is a failure and that timed out or
-  ran into its deadline asks for a probe.
+  Reports an attempt's outcome to the breaker, projections and knowledge. An attempt whose
+  projected breaker effect is a failure and that timed out or ran into its deadline asks for a
+  probe.
   """
-  def send_candidate(
-        %{channel: channel, ctx: ctx, attempt: {timeout_ms, knowledge_dispatch}} = walk
+  def report_candidate(
+        %{channel: channel, ctx: ctx, attempt: {_timeout_ms, knowledge_dispatch}} = walk,
+        outcome
       ) do
-    outcome = run_owned_attempt(channel, ctx, walk, timeout_ms)
     {:attempted, observed} = observe_attempt(outcome, channel, ctx)
     observed = breaker_neutral(observed, ctx)
     attempt = new_attempt(outcome, channel, knowledge_dispatch)
@@ -865,6 +892,45 @@ defmodule Lasso.RPC.RequestPipeline do
        refusal: observe_refusal(outcome, ctx)
      }, %{walk | ctx: ctx, attempt: %{attempt | decision: decision, projection: projection}}}
   end
+
+  @doc "The next candidate a second attempt may go to now, left where it is in the walk's source."
+  def peek_candidate(%{rest: rest, channel: channel, ctx: ctx}) do
+    untried =
+      for next <- upcoming(rest, 8),
+          next.instance_id != channel.instance_id,
+          not RequestContext.attempted_instance?(ctx, next.instance_id, next.transport),
+          do: next
+
+    HedgePolicy.target(ctx, channel, untried)
+  end
+
+  @doc "Whether a provider other than the walk's and the second attempt's is ready to be sent to."
+  def third_ready?(%{rest: rest, channel: channel, ctx: ctx}, second) do
+    rest
+    |> exclude_provider(channel)
+    |> exclude_provider(second)
+    |> fallback_channel_available?(ctx)
+  end
+
+  @doc "Makes the walk's candidates on `routes` its next."
+  def prefer(%{source: source} = walk, routes) do
+    named =
+      for next <- upcoming(source, 8), {next.instance_id, next.transport} in routes, do: next
+
+    source = prepend(source, named)
+    %{walk | source: source, rest: source}
+  end
+
+  defp upcoming(_source, 0), do: []
+
+  defp upcoming(%CandidateCursor{} = cursor, count) do
+    case CandidateCursor.next_cached(cursor) do
+      {:ok, channel, rest} -> [channel | upcoming(rest, count - 1)]
+      {_done, _cursor} -> []
+    end
+  end
+
+  defp upcoming(channels, count), do: Enum.take(channels, count)
 
   # A log evidence read checks another request's answer. Its outcome says nothing the breaker
   # should act on, so it neither opens nor closes the route's breaker and asks for no probe.
@@ -1452,23 +1518,14 @@ defmodule Lasso.RPC.RequestPipeline do
     {timeout_ms, knowledge_dispatch}
   end
 
-  defp run_owned_attempt(channel, ctx, walk, timeout_ms) do
-    %{identity: identity, attempt_deadline_us: attempt_deadline_us, guard: caller_guard} = walk
-    prepared_request = ctx.prepared_request
-
-    Lasso.Observability.Tracing.attempt(channel, ctx, fn ->
-      RequestOwner.execute(
-        identity,
-        attempt_deadline_us,
-        build_transport_task(channel, prepared_request, timeout_ms, ctx.opts)
-        |> Lasso.BlockSync.ClientObservation.wrap(
-          prepared_request,
-          identity,
-          ctx.opts.request_origin
-        ),
-        caller_guard_options(caller_guard)
-      )
-    end)
+  defp attempt_task(channel, ctx, identity, timeout_ms) do
+    channel
+    |> build_transport_task(ctx.prepared_request, timeout_ms, ctx.opts)
+    |> Lasso.BlockSync.ClientObservation.wrap(
+      ctx.prepared_request,
+      identity,
+      ctx.opts.request_origin
+    )
   end
 
   defp observe_attempt(outcome, channel, ctx) do

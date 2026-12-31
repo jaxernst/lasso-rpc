@@ -47,13 +47,24 @@ defmodule LassoCore.Engine do
   eligibility. The finish's send count includes a reservation if cancellation wins the race with its report.
 
   The start policy is what the request runner sends: `settle: :first_accepted`,
-  a positive `max_sends`, `hedge_after_us: :none` and an optional
-  `dispatched_error`. The start event is `{:start, %{}, scope, beliefs}`, so every
-  request runs one attempt at a time and every dispatch is a `:request`. Any
-  other policy or start fails its clause. The `:timer` command and the
-  `:timeout` event stay in the vocabulary; the runner delivers its own deadline
-  as `:timeout`. A later budgeted hedge design widens the policy again with its
-  own transcripts.
+  a positive `max_sends`, `hedge_after_us` and an optional `dispatched_error`. The start
+  event is `{:start, %{}, scope, beliefs}` and every dispatch is a `:request`. Any other
+  policy or start fails its clause. With `hedge_after_us: :none` a request runs one attempt at
+  a time, and the only `:timeout` is the runner's own deadline.
+
+  A positive `hedge_after_us` puts `{:timer, at_us}` ahead of a dispatch that leaves two sends
+  after it. If the attempt is still out when the runner delivers `:timeout`, the Engine
+  dispatches one hedge for the request: `{:dispatch, id, :hedge, :peek, :request, deadline}`,
+  counted in `sends`. `:peek` binds the candidate `LassoCore.Engine.Hedge.target/2` picks and
+  leaves it in the runner's cursor. The first usable answer finishes the request and cancels
+  the other attempt, which is then neither a failure nor a success for its route. A hedge that
+  ends without one never ends the request. `LassoCore.Engine.Hedge.ended/1` says what becomes
+  of it. `{:cancel, id, :ask_again}` drops the result and the cursor offers its route as before;
+  `{:cancel, id, {:spent, routes}}` drops it, its route takes no other send and one of `routes`
+  goes next. Any other result is kept, and when the walk next needs a candidate the Engine takes
+  it up as that try with `{:take, id}` instead of sending again; the runner then reports the full
+  result under the same ID. A walk whose own attempt failed waits for a hedge that is still out.
+  A `{:cancel, id, reason}` for a kept result releases it.
 
   A `settle: {:log_quorum, settings}` policy settles a numeric `eth_getLogs` range of at least
   three blocks, named by `{:start, %{log_range: {from, to}}, scope, beliefs}`, through two
@@ -77,7 +88,7 @@ defmodule LassoCore.Engine do
   """
 
   alias LassoCore.Budget
-  alias LassoCore.Engine.Quorum
+  alias LassoCore.Engine.{Hedge, Quorum}
   alias LassoCore.Request.Recovery
 
   @recovery_margin_us 25_000
@@ -96,12 +107,12 @@ defmodule LassoCore.Engine do
   @type policy :: %{
           optional(:dispatched_error) => :replay_safe | :broadcast | :captured_broadcast,
           max_sends: pos_integer(),
-          hedge_after_us: :none,
+          hedge_after_us: :none | pos_integer(),
           settle: :first_accepted | {:log_quorum, Quorum.settings()}
         }
 
   @spec new(policy(), %{deadline_us: integer()}) :: map()
-  def new(%{settle: {:log_quorum, settings}} = policy, clock) do
+  def new(%{settle: {:log_quorum, settings}, hedge_after_us: :none} = policy, clock) do
     state = new(%{policy | settle: :first_accepted}, clock)
 
     %{state | quorum: Quorum.new(settings)}
@@ -111,15 +122,18 @@ defmodule LassoCore.Engine do
   end
 
   def new(
-        %{settle: :first_accepted, max_sends: max_sends, hedge_after_us: :none} = policy,
+        %{settle: :first_accepted, max_sends: max_sends, hedge_after_us: wait} = policy,
         %{deadline_us: deadline_us}
       )
-      when is_integer(max_sends) and max_sends > 0 do
+      when is_integer(max_sends) and max_sends > 0 and
+             (wait == :none or (is_integer(wait) and wait > 0)) do
     %{
       phase: :new,
       dispatched_error: Map.get(policy, :dispatched_error, :replay_safe),
       deadline_us: deadline_us,
       max_sends: max_sends,
+      hedge_after_us: wait,
+      kept: [],
       pending: [],
       next_id: 1,
       sends: 0,
@@ -166,6 +180,9 @@ defmodule LassoCore.Engine do
   def step(%{pending: [id]} = state, {:result, id, result}, now_us, _now_ms),
     do: record(%{state | pending: []}, id, result, now_us)
 
+  def step(%{side: [{id, :hedge}]} = state, {:result, id, result}, now_us, _now_ms),
+    do: hedged(%{state | side: []}, id, result, now_us)
+
   def step(%{phase: :running, quorum: %{}} = state, {:result, id, result}, now_us, _now_ms),
     do: side_result(state, id, result, now_us)
 
@@ -182,7 +199,16 @@ defmodule LassoCore.Engine do
   def step(%{phase: :running, quorum: %{}} = state, :timeout, now_us, _now_ms),
     do: settle_quorum(%{state | now_us: now_us, timer_at: :none}, now_us)
 
-  # The runner delivers a timeout only at or after the deadline.
+  def step(
+        %{phase: :running, hedge_after_us: wait, deadline_us: deadline} = state,
+        :timeout,
+        now_us,
+        _now_ms
+      )
+      when is_integer(wait) and now_us < deadline,
+      do: hedge(state)
+
+  # Without a timer the runner delivers a timeout only at or after the deadline.
   def step(%{phase: :running} = state, :timeout, now_us, _now_ms),
     do: advance(state, now_us)
 
@@ -382,10 +408,17 @@ defmodule LassoCore.Engine do
         finish(state, {:attempt, id}, {:recovery_declined, :deadline_denied})
 
       true ->
+        {state, cancels} = cancel_others(state, :winner)
         state = %{state | original: {:attempt, id}, deadline_us: deadline}
-        advance(%{state | binding: {:next, {:recover, routes}}}, now_us)
+        {state, commands} = advance(%{state | binding: {:next, {:recover, routes}}}, now_us)
+        {state, cancels ++ commands}
     end
   end
+
+  defp advance(%{pending: [], side: [{_id, :hedge}]} = state, _now_us), do: {state, []}
+
+  defp advance(%{pending: [], kept: [id]} = state, _now_us),
+    do: {%{state | pending: [id], kept: [], binding: :next}, [{:take, id}]}
 
   defp advance(%{original: original, pending: [], stop_dispatch: {:local, _}} = state, _now_us)
        when original != :none,
@@ -414,7 +447,7 @@ defmodule LassoCore.Engine do
          now_us
        )
        when now_us >= deadline,
-       do: dispatch(state, :retry)
+       do: dispatch(state, :retry, now_us)
 
   # A mixed method rejection walks on once more after fallback finds no candidate.
   defp advance(
@@ -451,17 +484,53 @@ defmodule LassoCore.Engine do
   defp advance(%{pending: [], sends: sends, max_sends: sends} = state, _now_us),
     do: settle(state, {:local, :dispatch_budget_exhausted})
 
-  defp advance(%{pending: [], next_id: 1} = state, _now_us),
-    do: dispatch(state, :primary)
+  defp advance(%{pending: [], next_id: 1} = state, now_us),
+    do: dispatch(state, :primary, now_us)
 
-  defp advance(%{pending: []} = state, _now_us), do: dispatch(state, :retry)
+  defp advance(%{pending: []} = state, now_us), do: dispatch(state, :retry, now_us)
 
   defp dispatch(
          %{next_id: id, sends: sends, binding: binding, deadline_us: deadline} = state,
-         role
+         role,
+         now_us
        ) do
     state = %{state | next_id: id + 1, pending: [id], sends: sends + 1, binding: :next}
-    {state, [{:dispatch, id, role, binding, :request, deadline}]}
+    {state, hedge_timer(state, now_us) ++ [{:dispatch, id, role, binding, :request, deadline}]}
+  end
+
+  # A hedge leaves the request at least one send, and only a request still walking takes one.
+  defp hedge_timer(
+         %{hedge_after_us: wait, original: :none, sends: sends, max_sends: max, deadline_us: at},
+         now_us
+       )
+       when is_integer(wait) and sends + 1 < max and now_us + wait < at,
+       do: [{:timer, now_us + wait}]
+
+  defp hedge_timer(_state, _now_us), do: []
+
+  defp hedge(%{original: :none, pending: [_], sends: sends, max_sends: max} = state)
+       when sends + 1 < max do
+    %{deadline_us: deadline} = state
+    state = %{state | hedge_after_us: :none, sends: sends + 1}
+    {state, command} = dispatch_side(state, :hedge, :peek, :request, deadline)
+    {state, [command]}
+  end
+
+  defp hedge(state), do: {state, []}
+
+  defp hedged(state, id, {:ok, _route}, _now_us), do: finish(state, {:attempt, id}, :winner)
+
+  defp hedged(%{pending: pending, sends: sends} = state, id, result, now_us) do
+    state = if released?(result), do: %{state | sends: sends - 1}, else: state
+
+    {state, dropped} =
+      case Hedge.ended(result) do
+        :keep -> {%{state | kept: [id]}, []}
+        reason -> {state, [{:cancel, id, reason}]}
+      end
+
+    {state, commands} = if pending == [], do: advance(state, now_us), else: {state, []}
+    {state, dropped ++ commands}
   end
 
   defp settle(state, {:local, reason}),
@@ -617,15 +686,21 @@ defmodule LassoCore.Engine do
     end
   end
 
-  # The only finish. It cancels every pending attempt and counts the peer's reservation.
+  # The only finish. It cancels every other attempt and counts the peer's reservation.
   defp close(state, reply, cancel, ending, verdict) do
-    %{pending: pending, side: side, sends: sends, reserved: reserved, quorum: quorum} = state
-    ids = pending ++ :lists.map(fn {id, _role} -> id end, side)
-    cancels = :lists.map(fn id -> {:cancel, id, cancel} end, ids)
+    %{sends: sends, reserved: reserved, quorum: quorum} = state
+    {state, cancels} = cancel_others(state, cancel)
     outcome = %{v: 1, reply: reply, sends: sends + reserved, ending: ending}
     outcome = if quorum == :none, do: outcome, else: Map.put(outcome, :log_quorum, verdict)
 
-    {%{state | phase: :done, pending: [], side: []}, cancels ++ [{:finish, outcome}]}
+    {%{state | phase: :done}, cancels ++ [{:finish, outcome}]}
+  end
+
+  defp cancel_others(%{pending: pending, side: side, kept: kept} = state, reason) do
+    ids = pending ++ :lists.map(fn {id, _role} -> id end, side) ++ kept
+
+    {%{state | pending: [], side: [], kept: []},
+     :lists.map(fn id -> {:cancel, id, reason} end, ids)}
   end
 
   defp dispatch_peer(%{deadline_us: deadline, quorum: quorum} = state, commands) do

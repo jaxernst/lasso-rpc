@@ -6,8 +6,10 @@ defmodule LassoCore.EngineTest do
 
   @transcripts Path.join(__DIR__, "vectors/engine.transcripts")
   @quorum_transcripts Path.join(__DIR__, "vectors/engine_quorum.transcripts")
+  @hedge_transcripts Path.join(__DIR__, "vectors/engine_hedge.transcripts")
   @external_resource @transcripts
   @external_resource @quorum_transcripts
+  @external_resource @hedge_transcripts
   @deadline 1_000
   @law_seeds 4_000
   @quorum_deadline 1_000_000
@@ -35,8 +37,9 @@ defmodule LassoCore.EngineTest do
   test "transcripts emit exact commands" do
     {:ok, serial} = :file.consult(@transcripts)
     {:ok, quorum} = :file.consult(@quorum_transcripts)
+    {:ok, hedge} = :file.consult(@hedge_transcripts)
 
-    for {name, policy, deadline, steps} <- serial ++ quorum do
+    for {name, policy, deadline, steps} <- serial ++ quorum ++ hedge do
       Enum.reduce(steps, Engine.new(policy, %{deadline_us: deadline}), fn
         {now, event, expected}, state ->
           {state, commands} = Engine.step(state, event, now, div(now, 1_000))
@@ -127,7 +130,7 @@ defmodule LassoCore.EngineTest do
     policy = %{settle: :first_accepted, max_sends: 3, hedge_after_us: :none}
     deadline = %{deadline_us: 100}
 
-    for outside <- [%{policy | max_sends: 0}, %{policy | hedge_after_us: 10}] do
+    for outside <- [%{policy | max_sends: 0}, %{policy | hedge_after_us: 0}] do
       assert_raise FunctionClauseError, fn -> Engine.new(outside, deadline) end
     end
 

@@ -69,12 +69,13 @@ Declared limits always win and refuse locally before dispatch. No learned belief
 
 ### 4.2 `Lasso.Engine`
 
-The request core is a pure stepper with four commands and four events.
+The request core is a pure stepper with five commands and four events.
 
 ```elixir
 @type cmd ::
         {:dispatch, att(), role(), Selector.route_binding(), wire_spec(), deadline_us :: integer()}
-        | {:cancel, att(), reason :: :winner | :deadline | :caller | :revoked}
+        | {:cancel, att(), reason :: :winner | :deadline | :caller | :revoked | :ask_again | {:spent, [route()]}}
+        | {:take, att()}
         | {:timer, at_us :: integer()}
         | {:finish, Outcome.t()}
 
@@ -87,7 +88,9 @@ The request core is a pure stepper with four commands and four events.
 @spec step(t(), event(), now_us :: integer(), now_ms :: integer()) :: {t(), [cmd()]}
 ```
 
-`LassoCore.Engine` ships these commands and events with a serial first-accepted policy and narrower payloads, run inline by `Lasso.RPC.RequestRunner` behind live gates; [ARCHITECTURE.md](ARCHITECTURE.md#request-engine) records it. The payload types above are the target. Hedging, quorum and fan-out run an evented loop with monitored attempts and one coalesced timer.
+`LassoCore.Engine` ships these commands and events with a first-accepted policy, serial but for one optional hedge, and narrower payloads, run inline by `Lasso.RPC.RequestRunner` behind live gates; [ARCHITECTURE.md](ARCHITECTURE.md#request-engine) records it. The payload types above are the target. Hedging runs an evented loop with monitored attempts and one timer today; quorum and fan-out will use the same one.
+
+`{:take, id}` exists because a second attempt can fail while the first is still out. The Engine keeps that result and, when the walk next needs a candidate, takes it up as that try instead of asking the provider again.
 
 `LassoCore.Engine` also carries a pure `settle: {:log_quorum, settings}` policy that no runner uses yet. Its start carries `%{log_range: {from, to}}`. Beside the first dispatch it reserves one send beyond the lane's allowance and dispatches a `:quorum` peer that repeats the client's request. Answers carry their block digests only inside a filter check that matched, so an unchecked answer is never compared, and one that fails the check is a failed attempt. Missing-block recovery runs under quorum as it does alone, and the answer it serves is the one compared. A cancelled attempt is never compared; an original answer it restores still is. It emits `{:timer, at_us}` while it waits, and on a difference it sends one `:evidence` dispatch with a `{:log_proof, blocks}` wire spec that spends no send. The finish adds the verdict. `Engine.step/4` owns attempt IDs, pending roles, send reservations, the timer, cancellation and the only finish; `LassoCore.Engine.Quorum` keeps the held answers, the comparison and the proof results, and decides whether to wait, ask for proof or choose a reply. Whether an unresolved disagreement returns an error or serves the primary walk's answer marked is a policy setting, and an answer proven wrong is never served outside observation. Under observation the reply and its time are the primary walk's, except for the wait after an accepted answer: a primary error ends the request at once.
 

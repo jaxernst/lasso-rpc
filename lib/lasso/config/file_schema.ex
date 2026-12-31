@@ -12,6 +12,7 @@ defmodule Lasso.Config.FileSchema do
     "default_rps_limit" => :positive,
     "burst_limit" => :positive,
     "default_burst_limit" => :positive,
+    "hedge_after_ms" => :positive,
     "unlisted" => :boolean
   }
   @failover %{
@@ -68,6 +69,7 @@ defmodule Lasso.Config.FileSchema do
     },
     "request_budget" => %{"requests_per_second" => :budget_rate, "burst" => :budget_burst},
     "archival" => :boolean,
+    "hedge" => :boolean,
     "sharing_mode" => {:enum, ["auto", "isolated"]},
     "role" => {:enum, ["reserved"]},
     "api_key" => :secret,
@@ -83,6 +85,7 @@ defmodule Lasso.Config.FileSchema do
     "block_time_ms" => :positive,
     "head_policy" => {:enum, ["off", "local", "global"]},
     "verify_logs" => :log_check_level,
+    "hedge_after_ms" => :positive_or_false,
     "routes" => @routes,
     "providers" => {:list, @provider},
     "monitoring" => @monitoring,
@@ -239,6 +242,8 @@ defmodule Lasso.Config.FileSchema do
   # loader warns that it has no effect.
   defp validate!(_value, :retired, _), do: :ok
   defp validate!(value, :positive, _) when is_integer(value) and value > 0, do: :ok
+  defp validate!(false, :positive_or_false, _), do: :ok
+  defp validate!(value, :positive_or_false, _) when is_integer(value) and value > 0, do: :ok
   defp validate!(value, :nonnegative, _) when is_integer(value) and value >= 0, do: :ok
 
   defp validate!(value, :observation_positive, path) do
@@ -404,6 +409,7 @@ defmodule Lasso.Config.FileSchema do
   defp provider_path(path, _item, index), do: path <> "[#{index}]"
 
   defp expected(:positive), do: "positive integer (> 0)"
+  defp expected(:positive_or_false), do: "positive integer (> 0) or false"
   defp expected(:nonnegative), do: "nonnegative integer (>= 0)"
   defp expected(:http_url), do: "HTTP URL string (http or https with host)"
   defp expected(:ws_url), do: "WebSocket URL string (ws or wss with host)"

@@ -887,6 +887,62 @@ defmodule Lasso.Core.Request.RequestOwnerTest do
     end
   end
 
+  describe "two attempts at the same time" do
+    test "the first to end is returned, and stopping the other cancels only it" do
+      RequestOwner.trapping(fn trap ->
+        slow = start_attempt(trap, fn -> Process.sleep(:infinity) end)
+        quick = start_attempt(trap, &answer/0)
+
+        assert {:quick, outcome} = RequestOwner.await(%{slow: slow, quick: quick}, :infinity)
+        assert outcome.result == {:ok, :response}
+        assert Process.alive?(slow.task.pid)
+
+        stopped = RequestOwner.stop(%{slow: slow}, :slow, :superseded)
+        assert %AttemptTerminal.Cancelled{reason: :superseded} = stopped.fact
+        refute Process.alive?(slow.task.pid)
+      end)
+
+      assert Process.info(self(), :messages) == {:messages, []}
+    end
+
+    test "a wake time ends the wait and leaves the attempts running" do
+      RequestOwner.trapping(fn trap ->
+        slow = start_attempt(trap, fn -> Process.sleep(:infinity) end)
+        wake_at_us = deadline_after(5)
+
+        assert RequestOwner.await(%{slow: slow}, wake_at_us) == :wake
+        assert System.monotonic_time(:microsecond) >= wake_at_us
+        assert Process.alive?(slow.task.pid)
+        RequestOwner.stop(%{slow: slow}, :slow, :superseded)
+      end)
+    end
+
+    test "stopping one attempt leaves the other's crash for the next wait" do
+      RequestOwner.trapping(fn trap ->
+        slow = start_attempt(trap, fn -> Process.sleep(:infinity) end)
+        crashed = start_attempt(trap, fn -> exit(:broken) end)
+        await_down(crashed.task.pid)
+
+        both = %{slow: slow, crashed: crashed}
+        assert %AttemptTerminal.Cancelled{} = RequestOwner.stop(both, :slow, :superseded).fact
+        assert {:crashed, outcome} = RequestOwner.await(%{crashed: crashed}, :infinity)
+        assert {:error, _reason} = outcome.result
+      end)
+    end
+
+    defp start_attempt(trap, fun) do
+      assert {:running, attempt} =
+               RequestOwner.start(identity(), deadline_after(1_000), fun, [], trap)
+
+      attempt
+    end
+
+    defp answer do
+      success_terminal(AttemptProtocol.context())
+      {:ok, :response}
+    end
+  end
+
   test "deadline expiry terminates an unfinished transport" do
     assert_deadline_expiry()
   end

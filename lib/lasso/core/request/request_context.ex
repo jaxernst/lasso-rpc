@@ -36,7 +36,7 @@ defmodule Lasso.RPC.RequestContext do
   @type channel_attempt :: %{
           optional(:exhaustion_category) => atom(),
           channel: channel_identity(),
-          outcome: :success | :error,
+          outcome: :success | :error | :cancelled,
           category: atom() | nil,
           code: integer() | nil
         }

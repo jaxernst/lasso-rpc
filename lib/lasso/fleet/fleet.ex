@@ -153,6 +153,7 @@ defmodule Lasso.Fleet do
           name: provider.name,
           priority: provider.priority,
           capabilities: provider.capabilities,
+          hedge: provider.hedge,
           subscribe_new_heads: ChainConfig.should_subscribe_new_heads?(chain, provider),
           observes_heads?: ObservationConfig.resolve(chain, provider).background_observations
         }
@@ -321,6 +322,7 @@ defmodule Lasso.Fleet do
           config: config,
           priority: provider.priority,
           capabilities: provider.capabilities,
+          hedge: provider.hedge,
           history_from: Lasso.RPC.HistoryFrom.of_capabilities(provider.capabilities),
           subscribe_new_heads: provider.subscribe_new_heads,
           observes_heads?: provider.observes_heads?,
@@ -345,6 +347,7 @@ defmodule Lasso.Fleet do
       providers: providers,
       routing: chain_config.routing,
       verify_logs: Map.get(chain_config, :verify_logs, "off"),
+      hedge_after_ms: Map.get(chain_config, :hedge_after_ms),
       provider_priorities: Map.new(providers, &{&1.id, &1.priority}),
       head_scope: head_scope
     }

@@ -241,7 +241,7 @@ defmodule Lasso.Config.Backend.File do
              {:ok, chains_data} <- YamlElixir.read_from_string(chains_yaml),
              :ok <- FileSchema.validate_metadata!(meta),
              :ok <- FileSchema.validate_body!(chains_data),
-             {:ok, chains} <- parse_chains_data(chains_data, meta["slug"]) do
+             {:ok, chains} <- parse_chains_data(chains_data, meta["slug"], meta["hedge_after_ms"]) do
           {:ok,
            %{
              scope: :system,
@@ -282,19 +282,22 @@ defmodule Lasso.Config.Backend.File do
     end
   end
 
-  defp parse_chains_data(%{"chains" => chains_data}, slug) when is_map(chains_data) do
+  defp parse_chains_data(chains, slug, hedge_after_ms \\ nil)
+
+  defp parse_chains_data(%{"chains" => chains_data}, slug, hedge_after_ms)
+       when is_map(chains_data) do
     FileSchema.validate_chains!(chains_data)
     warn_retired_lag_limit(chains_data, slug)
 
     chains =
       Map.new(chains_data, fn {chain_name, chain_data} ->
-        {chain_name, parse_chain_config(chain_name, chain_data)}
+        {chain_name, parse_chain_config(chain_name, chain_data, hedge_after_ms)}
       end)
 
     {:ok, chains}
   end
 
-  defp parse_chains_data(_, _slug), do: {:error, :invalid_chains_format}
+  defp parse_chains_data(_, _slug, _hedge_after_ms), do: {:error, :invalid_chains_format}
 
   defp warn_retired_lag_limit(chains_data, slug) do
     case for({name, %{"selection" => %{"max_lag_blocks" => _}}} <- chains_data, do: name) do
@@ -310,7 +313,7 @@ defmodule Lasso.Config.Backend.File do
     end
   end
 
-  defp parse_chain_config(chain_name, chain_data) do
+  defp parse_chain_config(chain_name, chain_data, hedge_after_ms) do
     providers =
       Enum.map(chain_data["providers"] || [], &parse_provider(&1, chain_data["selection"]))
 
@@ -322,6 +325,7 @@ defmodule Lasso.Config.Backend.File do
       block_time_ms: chain_data["block_time_ms"],
       head_policy: Map.get(chain_data, "head_policy", "off"),
       verify_logs: Map.get(chain_data, "verify_logs", "off"),
+      hedge_after_ms: Map.get(chain_data, "hedge_after_ms", hedge_after_ms) || nil,
       providers: providers,
       routing: parse_routing!(chain_name, chain_data, providers),
       monitoring:

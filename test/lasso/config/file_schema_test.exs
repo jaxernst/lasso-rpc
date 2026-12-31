@@ -64,6 +64,47 @@ defmodule Lasso.Config.FileSchemaTest do
     assert {:error, :invalid_verify_logs} = Lasso.Fleet.validate_profile_spec(published, false)
   end
 
+  test "a hedge wait comes from the profile unless the chain sets its own or turns it off", ctx do
+    public = "name: Public\nslug: public"
+    url = "url: https://rpc.example.com"
+
+    for {profile, chain, wait} <- [
+          {"", "", nil},
+          {"", "hedge_after_ms: 300", 300},
+          {"\nhedge_after_ms: 5000", "", 5_000},
+          {"\nhedge_after_ms: 5000", "hedge_after_ms: 1", 1},
+          {"\nhedge_after_ms: 5000", "hedge_after_ms: false", nil}
+        ] do
+      write_profile(ctx, body(url, chain), public <> profile)
+      assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
+      assert spec.chains["local"].hedge_after_ms == wait
+    end
+
+    for {profile, chain} <- [
+          {"", "hedge_after_ms: 0"},
+          {"", "hedge_after_ms: -1"},
+          {"", "hedge_after_ms: true"},
+          {"", "hedge_after_ms: '300'"},
+          {"\nhedge_after_ms: 0", ""},
+          {"\nhedge_after_ms: false", ""}
+        ] do
+      write_profile(ctx, body(url, chain), public <> profile)
+
+      assert {:error, {:invalid_profile_config, path, _}} =
+               FileBackend.load(ctx.backend, "public")
+
+      assert path =~ "hedge_after_ms"
+    end
+  end
+
+  test "a provider takes hedges unless it opts out", ctx do
+    for {field, hedge?} <- [{"", true}, {"hedge: true", true}, {"hedge: false", false}] do
+      write_profile(ctx, body("url: https://rpc.example.com\n        #{field}"))
+      assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
+      assert [%{hedge: ^hedge?}] = spec.chains["local"].providers
+    end
+  end
+
   test "shipped profiles pass strict validation", _ctx do
     assert {:ok, profiles} = FileBackend.load_all(%{profiles_dir: "config/profiles"})
     assert Enum.any?(profiles, &(&1.slug == "public"))

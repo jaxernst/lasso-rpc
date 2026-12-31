@@ -32,6 +32,7 @@ chains:
 | `slug` | string | Yes | URL-safe identifier. Must be unique across profiles |
 | `rps_limit` | integer | No | Maximum RPS offered by dashboard tester controls (default: 100) |
 | `burst_limit` | integer | No | Profile metadata (default: 500); no OSS ingress enforcement |
+| `hedge_after_ms` | integer | No | Default `hedge_after_ms` for every chain in the profile (default: no hedged reads). See [Hedged reads](#hedged-reads). |
 
 OSS does not authenticate clients or enforce per-client request quotas. Configure authentication and inbound rate limiting at your reverse proxy. Provider quota and circuit-breaker backoff are separate routing controls.
 
@@ -79,7 +80,42 @@ chains:
 | `name` | string | No | Display name (defaults to chain key) |
 | `head_policy` | string | No | `off` (default), `local` (one running instance), or `global` ([durable fleet setup](BLOCK_CONTINUITY_OPERATIONS.md)). Covers block choice, not automatic pinning of state reads. |
 | `verify_logs` | string | No | `off` (default) or `full`, which checks `eth_getLogs` answers against block evidence. See [Log verification](#log-verification). |
+| `hedge_after_ms` | integer or `false` | No | How many milliseconds a read's provider gets before Lasso also asks one other provider. Any whole number above zero. Omitted, the chain uses the profile's value; `false` turns hedged reads off for the chain. See [Hedged reads](#hedged-reads). |
 | `block_time_ms` | integer | No | Average block time in milliseconds. Head comparison uses it to credit observations and size the head band and reference window, and with `head_policy` on it sets the floor lifetime (2 s plus one block time). Without it, all of these use the value for the chain ID in the copy of `config/profiles/public.yml` that Lasso was built with (a `public.yml` edited or mounted later does not change it), or 12000 for a chain Lasso does not ship. In that last case a chain with at least two upstreams gets a warning, logged when the node first publishes the chain and again after its configuration changes or the node restarts. An explicit value always wins. Head-poll intervals and observation freshness read only this field, never the shipped value. See [Head freshness](ROUTING.md#head-freshness). |
+
+### Hedged reads
+
+```yaml
+name: "My profile"
+slug: "my-profile"
+hedge_after_ms: 300          # every chain in the profile
+
+chains:
+  ethereum:
+    chain_id: 1
+    providers:
+      - id: "first"
+        url: "https://first.example"
+      - id: "second"
+        url: "https://second.example"
+      - id: "metered"
+        url: "https://metered.example"
+        hedge: false         # never sent a read's extra request
+  base:
+    chain_id: 8453
+    hedge_after_ms: false    # no hedged reads on this chain
+    providers:
+      - id: "base_first"
+        url: "https://base.example"
+```
+
+With `hedge_after_ms` set, a read that has waited that long for its provider also asks one other provider, returns the first usable answer and cancels the other request. A read sends at most one extra request, and it counts toward the read's three sends. The setting is off unless you add it, and 300 above is only an example: set it above the time your providers normally take, because every read slower than the wait costs an extra request.
+
+While a provider hangs, each read that starts there still waits `hedge_after_ms` and costs one extra request, until the provider's circuit opens or ranking moves reads away from it.
+
+An extra log search or block-receipts read can use up a provider's quota twice as fast, so set `hedge: false` on a provider with a tight quota to keep extra requests off it. That provider still serves ordinary reads and failover.
+
+[Hedged reads](ROUTING.md#hedged-reads) lists which reads are hedged, which providers can take the extra request, and the known limits.
 
 ### Log verification
 
@@ -357,6 +393,7 @@ providers:
 | `request_budget` | map | No | Per-node outbound JSON-RPC token bucket: `requests_per_second` is a number from 1/86400 (one request a day) to 1000000, such as `5` or `0.0833` (one request every 12 s); optional `burst` is an integer from 1 to 1000000 and defaults to the rate rounded up. Values outside these bounds fail the load or reload with an error naming the field. Shared by HTTP, WebSocket, client attempts and background work; omitted means unlimited unless another reference to the same upstream declares a budget. Below one request per second, this reference gets no background observations by default; see [Small request budgets](#small-request-budgets) |
 | `background_observations` | boolean | No | `false` removes this provider reference's periodic identity checks, block-height polls, and `newHeads` demand (default: true). Shared upstreams may still observe for another enabled reference; client requests and subscriptions remain available, and a routed request that times out still schedules one probe of that upstream |
 | `observation_overrides` | map | No | Sparse per-provider overrides for `background_observations`, `subscribe_new_heads`, and the HTTP head, backup, and chain-identity intervals |
+| `hedge` | boolean | No | `false` keeps the extra request of a [hedged read](#hedged-reads) off this provider (default: true). It still serves ordinary reads and failover |
 | `capabilities` | map | No | Provider capabilities (see Capabilities below) |
 | `sharing_mode` | string | No | `auto` shares identical upstream runtime; `isolated` separates it by profile |
 | `api_key` | string | No | Sends `Authorization: Bearer <value>` |

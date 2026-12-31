@@ -207,6 +207,41 @@ defmodule Lasso.Observability.TracingTest do
     assert Logger.metadata() == state.metadata
   end
 
+  test "an attempt that ends later closes its span with its outcome", state do
+    Tracing.request(1, "eth_call", opts(), fn ->
+      ctx = %{chain_id: 1, method: "eth_call", opts: opts()}
+      request = {Ctx.get_current(), Logger.metadata()}
+
+      started =
+        for diagnostic <- [:transport_failure, :upstream_success] do
+          channel = %{provider_id: "provider", transport: :http}
+          {header, span} = Tracing.start_attempt(channel, ctx, fn -> Tracing.inject([]) end)
+          assert [{"traceparent", parent}] = header
+          assert String.contains?(parent, Span.hex_span_id(span))
+          {diagnostic, span}
+        end
+
+      assert {Ctx.get_current(), Logger.metadata()} == request
+
+      for {diagnostic, span} <- started,
+          do: assert(:ok = Tracing.end_attempt(%{projection: %{diagnostic: diagnostic}}, span))
+
+      result()
+    end)
+
+    records = completed(3)
+    request = Enum.find(records, &(span(&1, :name) == "lasso.rpc"))
+    attempts = Enum.filter(records, &(span(&1, :name) == "lasso.upstream"))
+    assert Enum.all?(attempts, &(span(&1, :parent_span_id) == span(request, :span_id)))
+
+    status = Map.new(attempts, &{attributes(&1)["lasso.outcome"], span(&1, :status)})
+    assert status["transport_failure"] == {:status, :error, "transport_failure"}
+    assert Map.has_key?(status, "upstream_success")
+    refute match?({:status, :error, _}, status["upstream_success"])
+
+    assert {Ctx.get_current(), Logger.metadata()} == {state.context, state.metadata}
+  end
+
   test "SDK sweeper reclaims request and attempt spans after batch owner is killed" do
     parent = self()
     deadline = System.monotonic_time(:microsecond) + 500_000
