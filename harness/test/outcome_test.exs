@@ -400,28 +400,20 @@ defmodule Lasso.Harness.OutcomeTest do
     end)
   end
 
-  test "an expired queued batch item keeps the capacity wire error and records its deadline" do
+  test "an item still queued at the batch cap keeps the capacity wire error and records its deadline" do
     with_fleet(fn fleet, credentials ->
       previous = Application.get_env(:lasso, :method_timeouts, %{})
 
       Application.put_env(
         :lasso,
         :method_timeouts,
-        Map.merge(previous, %{@method => 70, "eth_getLogs" => 2_000})
+        Map.merge(previous, %{@method => 70, "eth_getLogs" => 20_000})
       )
 
       on_exit(fn -> Application.put_env(:lasso, :method_timeouts, previous) end)
 
-      Fleet.script(
-        fleet,
-        "eth_getLogs",
-        [],
-        {:respond,
-         fn _ ->
-           Process.sleep(180)
-           {:answer, []}
-         end}
-      )
+      Fleet.script(fleet, "eth_getLogs", [], {:answer, []})
+      Fleet.pace(fleet, 8_200)
 
       items =
         for index <- 0..3,
@@ -436,7 +428,11 @@ defmodule Lasso.Harness.OutcomeTest do
       items = items ++ [%{jsonrpc: "2.0", method: @method, params: ["0x1", "latest"], id: 4}]
 
       assert %{status: 200, body: body} = post(credentials, id, Jason.encode!(items))
-      assert %{"id" => 4, "error" => %{"code" => -32_005}} = List.last(Jason.decode!(body))
+      assert {finished, [expired]} = Enum.split(Jason.decode!(body), 4)
+      assert Enum.map(finished, & &1["result"]) == [[], [], [], []]
+
+      assert %{"id" => 4, "error" => %{"code" => -32_005, "message" => message}} = expired
+      assert message =~ "waited too long behind the others in its batch"
 
       assert_receive {:outcome,
                       %{
@@ -454,8 +450,8 @@ defmodule Lasso.Harness.OutcomeTest do
   test "a batch over the limit emits one envelope before expanding items" do
     with_fleet(fn _fleet, credentials ->
       id = "oversized-batch-envelope"
-      requests = for n <- 0..50, do: %{jsonrpc: "2.0", method: "eth_chainId", params: [], id: n}
-      assert %{status: 200, body: body} = post(credentials, id, Jason.encode!(requests))
+      requests = for n <- 0..100, do: %{jsonrpc: "2.0", method: "eth_chainId", params: [], id: n}
+      assert %{status: 400, body: body} = post(credentials, id, Jason.encode!(requests))
       assert %{"error" => %{"code" => -32_600}, "id" => nil} = Jason.decode!(body)
 
       assert_receive {:outcome,
@@ -467,6 +463,7 @@ defmodule Lasso.Harness.OutcomeTest do
                         batch_position: nil,
                         attempts: nil,
                         error_code: -32_600,
+                        http_status: 400,
                         billable?: false
                       }},
                      1_000

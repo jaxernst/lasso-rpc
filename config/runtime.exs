@@ -168,6 +168,10 @@ positive_integer_env = fn name, default ->
   end
 end
 
+if System.get_env("LASSO_MAX_BATCH_REQUESTS") do
+  config :lasso, :max_batch_requests, positive_integer_env.("LASSO_MAX_BATCH_REQUESTS", nil)
+end
+
 config :lasso, :http_pool,
   size: positive_integer_env.("LASSO_HTTP_POOL_SIZE", 256),
   count: positive_integer_env.("LASSO_HTTP_POOL_COUNT", 1)
@@ -225,6 +229,13 @@ end
 # Allows running multiple instances locally: PORT=4001 iex -S mix phx.server
 if port = System.get_env("PORT") do
   config :lasso, LassoWeb.Endpoint, http: [port: String.to_integer(port)]
+end
+
+# Gzip HTTP RPC answers for clients that ask with Accept-Encoding
+case System.get_env("LASSO_HTTP_COMPRESSION", "false") do
+  value when value in ["true", "1"] -> config :lasso, LassoWeb.Endpoint, http: [compress: true]
+  value when value in ["false", "0"] -> :ok
+  _ -> raise "LASSO_HTTP_COMPRESSION must be true, false, 1, or 0"
 end
 
 # Node identity label

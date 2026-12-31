@@ -565,7 +565,13 @@ curl --fail-with-body 'http://localhost:4000/api/ready?profile=my-app&chain=ethe
 
 The scoped check reads recent local routing state and makes no upstream request
 of its own. It can remain unavailable during startup until head monitoring
-observes a block. Protect both endpoints at the deployment boundary, and keep a
+observes a block. On a chain with a single provider it can stay HTTP 503
+for up to 10 minutes after the latest of repeated refusals, or for an hour after
+the latest HTTP 402 or reply that says the plan's allowance is used up, when it
+names no wait. Each new refusal can extend it. Don't
+take a node out of rotation on this check alone when its chain has one provider:
+without reads, the node can't notice that the provider is answering again until
+the rest runs out. Protect both endpoints at the deployment boundary, and keep a
 separate upstream-backed application probe for the exact method and workload
 you serve.
 
@@ -753,7 +759,9 @@ The dashboard aggregates data across all nodes for unified observability with re
 | `LASSO_SNAPSHOTS_DIR` | No | Snapshot directory, selected at runtime | `$RELEASE_TMP/benchmark_snapshots` for a release outside Docker |
 | `LASSO_VM_METRICS_ENABLED` | No | Set to `true` to enable VM metrics | `false` |
 | `LASSO_OTEL_ENABLED` | No | Enable optional tracing (`true`, `false`, `1`, or `0`); invalid values fail startup. See [Tracing](TRACING.md). | `false` |
+| `LASSO_HTTP_COMPRESSION` | No | Gzip HTTP RPC answers for clients that ask (`true`, `false`, `1`, or `0`). See [Compressed answers](CONFIGURATION.md#compressed-answers) | `false` |
 | `LASSO_HTTP_RESPONSE_HEAP_TUNING_ENABLED` | No | Use a larger short-lived heap while validating completed HTTP upstream responses; benchmark before enabling for latency-bound traffic | `false` |
+| `LASSO_MAX_BATCH_REQUESTS` | No | Most items in one HTTP or WebSocket JSON-RPC batch | `100` |
 | `LASSO_HTTP_POOL_SIZE` | No | Maximum HTTP/1 connections per upstream host and pool | `256` |
 | `LASSO_HTTP_POOL_COUNT` | No | Independent Finch pools per upstream host | `1` |
 | `LASSO_CORS_ORIGINS` | No | Browser sites whose pages may read HTTP answers. See [Browser origins](CONFIGURATION.md#browser-origins) | Any site |

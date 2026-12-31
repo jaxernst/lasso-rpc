@@ -1074,12 +1074,12 @@ defmodule Lasso.RPC.SelectionTest do
 
       :ets.insert(
         :lasso_instance_state,
-        {{:rate_limit, first_instance, :http},
-         %{expiry_ms: System.monotonic_time(:millisecond) + 60_000}}
+        {{:rest, first_instance, :http},
+         {System.monotonic_time(:millisecond), System.monotonic_time(:millisecond) + 60_000, 1}}
       )
 
       on_exit(fn ->
-        :ets.delete(:lasso_instance_state, {:rate_limit, first_instance, :http})
+        :ets.delete(:lasso_instance_state, {:rest, first_instance, :http})
       end)
 
       assert {:ok, %{provider_id: selected_provider}, cursor} = CandidateCursor.next(cursor)
