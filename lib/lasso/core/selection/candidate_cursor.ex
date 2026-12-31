@@ -240,29 +240,64 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
 
   @doc """
   Whether an untried route could be sent to now: its circuit and rest allow a first-tier send,
-  nothing recorded says it refuses the method, and `accepts?` takes its channel. `pending?/1` also
-  counts routes that would be passed over or kept for last. This only reads: a route with no open
-  channel is judged from the plan, so `accepts?` must not send on the channel it is given.
+  nothing recorded says it refuses the method, and `accepts?` takes its channel. Routes are
+  judged in the order they would be tried, and only as many as the cursor's limit still allows.
+  `pending?/1` also counts routes that would be passed over or kept for last. This only reads: a
+  route with no open channel is judged from the plan, so `accepts?` must not send on the channel
+  it is given.
   """
   @spec ready?(t(), (Channel.t() -> boolean())) :: boolean()
   def ready?(%__MODULE__{returned: returned, limit: limit}, _accepts?) when returned >= limit,
     do: false
 
   def ready?(%__MODULE__{} = cursor, accepts?) do
-    listed =
-      cursor.pinned ++
-        Map.get(cursor.effect_context, :steer_preview, []) ++
-        :queue.to_list(cursor.supported_deferred[{1, :ordinary}])
-
-    Enum.any?(listed, accepts?) or
-      Enum.any?(cursor.descriptors, &ready_route?(cursor, &1, accepts?))
+    Enum.any?(cursor.pinned, accepts?) or
+      ready_in_turn?(%{cursor | pinned: [], channel_lookup: :describe}, accepts?)
   end
 
-  defp ready_route?(cursor, descriptor, accepts?) do
-    case materialize(%{cursor | channel_lookup: :describe}, descriptor) do
-      {:ok, channel, 1, nil} -> bucket(cursor, descriptor) == :ordinary and accepts?.(channel)
-      _unavailable -> false
+  # Takes routes in the order `scan/1` does, up to the end of the ordinary first tier.
+  defp ready_in_turn?(%{returned: returned, limit: limit}, _accepts?) when returned >= limit,
+    do: false
+
+  defp ready_in_turn?(
+         %{effect_context: %{steer_preview: [channel | rest]} = context} = cursor,
+         accepts?
+       ),
+       do:
+         ready_turn?(
+           channel,
+           %{cursor | effect_context: %{context | steer_preview: rest}},
+           accepts?
+         )
+
+  defp ready_in_turn?(%{descriptors: [descriptor | rest]} = cursor, accepts?) do
+    cursor = %{cursor | descriptors: rest}
+
+    with {:ok, channel, 1, nil} <- materialize(cursor, descriptor),
+         :ordinary <- bucket(cursor, descriptor) do
+      if defer_alternate?(cursor, channel),
+        do:
+          cursor
+          |> defer(:supported_deferred, {1, :ordinary}, channel)
+          |> ready_in_turn?(accepts?),
+        else: ready_turn?(channel, cursor, accepts?)
+    else
+      _passed_over -> ready_in_turn?(cursor, accepts?)
     end
+  end
+
+  defp ready_in_turn?(cursor, accepts?) do
+    case pop_queue(cursor, :supported_deferred, {1, :ordinary}) do
+      {channel, cursor} -> ready_turn?(channel, cursor, accepts?)
+      nil -> false
+    end
+  end
+
+  # A learned refusal passes a route over without using up one of the turns left.
+  defp ready_turn?(channel, cursor, accepts?) do
+    if learned_refusal?(channel, cursor),
+      do: ready_in_turn?(cursor, accepts?),
+      else: accepts?.(channel) or ready_in_turn?(take_turn(cursor, channel), accepts?)
   end
 
   @doc "Explains static exclusions from the captured selection plan without probing providers."
@@ -605,16 +640,22 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   defp pop_deferred(cursor, _field, []), do: {:done, cursor}
 
   defp pop_deferred(cursor, field, [key | rest]) do
-    cursor = order_deferred(cursor, field, key)
-    cursor = order_refusal_queue(cursor, field, key)
+    case pop_queue(cursor, field, key) do
+      {channel, cursor} -> return(channel, cursor)
+      nil -> pop_deferred(cursor, field, rest)
+    end
+  end
+
+  defp pop_queue(cursor, field, key) do
+    cursor = cursor |> order_deferred(field, key) |> order_refusal_queue(field, key)
     queues = Map.fetch!(cursor, field)
 
     case :queue.out(Map.fetch!(queues, key)) do
       {{:value, channel}, queue} ->
-        return(channel, Map.put(cursor, field, Map.put(queues, key, queue)))
+        {channel, Map.put(cursor, field, Map.put(queues, key, queue))}
 
       {:empty, _queue} ->
-        pop_deferred(cursor, field, rest)
+        nil
     end
   end
 
@@ -630,27 +671,28 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   defp order_refusal_queue(cursor, _field, _key), do: cursor
 
   defp return(channel, cursor) do
-    provider = Enum.find(cursor.plan.providers, &(&1.instance_id == channel.instance_id))
-
-    refused? =
-      ReplayProbe.read {:learned_refusal, ReplayProbe.route(channel)} do
-        provider &&
-          Effects.method_refused?(
-            provider,
-            channel,
-            cursor.plan,
-            cursor.method,
-            cursor.effect_context
-          )
-      end
-
-    if refused? do
+    if learned_refusal?(channel, cursor) do
       scan(%{
         cursor
         | excluded_fallback: cursor.excluded_fallback || channel
       })
     else
       return_allowed(channel, cursor)
+    end
+  end
+
+  defp learned_refusal?(channel, cursor) do
+    provider = Enum.find(cursor.plan.providers, &(&1.instance_id == channel.instance_id))
+
+    ReplayProbe.read {:learned_refusal, ReplayProbe.route(channel)} do
+      provider &&
+        Effects.method_refused?(
+          provider,
+          channel,
+          cursor.plan,
+          cursor.method,
+          cursor.effect_context
+        )
     end
   end
 
@@ -722,13 +764,15 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   end
 
   defp return_allowed(channel, cursor) do
-    if current?(cursor) do
-      cursor = %{cursor | effect_context: Map.delete(cursor.effect_context, :sibling_last)}
-      seen = cursor.diversity_seen && MapSet.put(cursor.diversity_seen, channel.instance_id)
-      {:ok, channel, %{cursor | returned: cursor.returned + 1, diversity_seen: seen}}
-    else
-      {:stale, cursor}
-    end
+    if current?(cursor),
+      do: {:ok, channel, take_turn(cursor, channel)},
+      else: {:stale, cursor}
+  end
+
+  defp take_turn(cursor, channel) do
+    cursor = %{cursor | effect_context: Map.delete(cursor.effect_context, :sibling_last)}
+    seen = cursor.diversity_seen && MapSet.put(cursor.diversity_seen, channel.instance_id)
+    %{cursor | returned: cursor.returned + 1, diversity_seen: seen}
   end
 
   @doc "Materializes the hedge route when its gates admit a first-tier attempt and the catalog is unchanged since the cursor was built."

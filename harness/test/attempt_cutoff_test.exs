@@ -107,6 +107,42 @@ defmodule Lasso.Test.Harness.AttemptCutoffTest do
     end
   end
 
+  # A 62 ms deadline leaves the second send under 61 ms, too little to share: 60 percent of it
+  # would leave less than the 25 ms a third send needs. The second needs 38 ms, more than its
+  # share would be. A busy machine can use up a read's time before its second send, so the read
+  # repeats until one is answered.
+  test "a second read send gets all the time left when too little would remain for a third" do
+    with_upstreams(["cutoff-1", "cutoff-2", "cutoff-3"], fn [first, second, third], tenant ->
+      Fleet.script(first, @read, [], {:error, -32_000, "header not found"})
+      Fleet.script(second, @read, [], {:after, 38, {:answer, "0x2"}})
+      Fleet.script(third, @read, [], {:respond, fn _ -> {:hold, make_ref()} end})
+
+      assert Enum.any?(1..40, fn _ ->
+               deadline_us = System.monotonic_time(:microsecond) + 62_000
+               scope = ExecutionScope.local(self(), deadline_us)
+
+               result =
+                 RequestPipeline.execute_owned(
+                   scope,
+                   31_337,
+                   @read,
+                   @read_params,
+                   options(tenant)
+                 )
+
+               for {_entered_us, cutoff_us} <- Enum.drop(sends(), 1),
+                   do: assert(cutoff_us == deadline_us)
+
+               with {:ok, %Success{} = response, _ctx} <- result do
+                 Capacity.release(response, :test_complete)
+                 true
+               else
+                 _late -> false
+               end
+             end)
+    end)
+  end
+
   # A share is 60 percent of the whole milliseconds left at the send's reservation, and never
   # less than 25, counted from the reservation's exact microsecond. The reservation is not
   # visible here, so a share is a cutoff that some reservation shortly before entering the

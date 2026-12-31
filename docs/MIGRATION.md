@@ -101,8 +101,13 @@ reads may dispatch to as many as three distinct eligible channels within that
 deadline. HTTP and WebSocket on one provider can be two of those channels. While
 another dispatch and an untried channel remain, an attempt receives at most 60% of
 the time left, so two channels that never answer still leave time for a third;
-otherwise it receives all of it. After the first dispatch, a channel whose circuit
-is open or that is resting after a rate limit does not count as untried. Filter creation and consumption,
+otherwise it receives all of it. For the first dispatch, any other listed channel
+counts, including one whose circuit is open, so a fallback that is down still limits
+the first attempt to 60%. After it, only a channel that could be sent to now counts:
+not one whose circuit is open or half-open, that is resting after a rate limit, whose
+request budget is spent or whose head is behind. An attempt needs at least 25 ms, so
+after the first dispatch an attempt also receives all the time left when its share
+would leave the next one less than that. Filter creation and consumption,
 subscriptions, and unknown methods receive one dispatch. A registered
 transaction send may send the same signed bytes up to three times, one provider
 at a time, within the deadline; a quota refusal, or a `-32601` to

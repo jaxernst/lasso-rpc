@@ -198,7 +198,9 @@ defmodule Lasso.Harness.MissingBlockSteerTest do
     end)
   end
 
-  test "a passed-over route whose circuit opens takes no time from the slow supporter" do
+  # The passed-over route's circuit reads half-open by the second send, so no time is kept for it,
+  # though it might have admitted a trial send. This does not show a circuit refusing a send.
+  test "a passed-over route whose circuit is no longer closed takes no time from the slow supporter" do
     timeouts = Application.get_env(:lasso, :method_timeouts, %{})
     Application.put_env(:lasso, :method_timeouts, Map.put(timeouts, "eth_getBalance", 4_000))
     on_exit(fn -> Application.put_env(:lasso, :method_timeouts, timeouts) end)

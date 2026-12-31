@@ -231,13 +231,26 @@ and `eth_getFilterLogs`; 10 s for `eth_getProof` and any other method; 30 s for
   A channel is one provider over one transport, so a provider with both HTTP and
   WebSocket can be two. While another try and an untried channel remain, a try waits
   at most 60% of the time left, then Lasso gives up on it and tries the next channel.
-  Otherwise it gets all the time left. After the first try, a channel whose circuit is
-  open or that is resting after a rate limit doesn't count as untried.
-- So when a read has more than one eligible channel, even on one provider, set the
+  Otherwise it gets all the time left.
+- For the first try, any other listed channel counts as untried, even one that couldn't
+  answer: its circuit is open, it's resting, its request budget is spent, or the read's
+  block range is wider than its `max_block_range`. So a second provider that is down
+  still limits the first try to 60%.
+- After the first try, only a channel that could be sent to now counts. These don't: a
+  circuit that isn't closed, a rest after a rate limit, a spent request budget, a failed
+  chain check, parameters the channel refuses, an upstream this read already asked, and a
+  channel kept for last because its head is behind. One past the ten channels a read may
+  consider doesn't count either. A channel whose circuit is half-open, or whose head is
+  behind, can still be tried if time is left, but no time is kept for it.
+- A try needs at least 25 ms. A first try gets at least that even when 60% is less. After
+  the first try, if keeping 40% back would leave the next try under 25 ms, which happens
+  with about 60 ms left or less, the try gets all the time left instead.
+- So when a read has more than one listed channel, even on one provider, set the
   limit to at least 1.7 times what the read takes. Under a 60 s limit, a read that
   takes 40 s on every channel fails, because the first try gets 36 s and later tries
-  share the other 24 s; under 70 s the first try has 42 s and answers. With only one
-  eligible channel, the limit only has to exceed what the read takes.
+  share the other 24 s; under 70 s the first try has 42 s and answers. The limit
+  only has to exceed what the read takes when just one channel is listed. A second
+  listed channel still makes two when it is down.
 - A longer timeout also lets a provider that hangs hold a read for longer: 36 s of a
   60 s limit. The given-up try doesn't count against its circuit breaker.
 - Each try of an `eth_sendRawTransaction` waits at most 60% of the time left, even

@@ -8,6 +8,9 @@ defmodule Lasso.Harness.HangingUpstreamTest do
   # Lets a test script what the upstream's own chain-identity probe learns.
   @probed %{"background_observations" => true, "chain_identity_interval_ms" => 1_000}
 
+  # One request, and no other for a day.
+  @one_request %{"request_budget" => %{"requests_per_second" => 1 / 86_400, "burst" => 1}}
+
   defmodule ByName do
     @moduledoc false
     defdelegate prepare_context(profile, chain, method, timeout), to: Lasso.RPC.Strategies.Fastest
@@ -146,6 +149,44 @@ defmodule Lasso.Harness.HangingUpstreamTest do
     same_upstream_third("custom")
   end
 
+  test "under priority a slow second upstream answers when the third's request budget is spent" do
+    spent_budget_third("priority")
+  end
+
+  test "under custom a slow second upstream answers when the third's request budget is spent" do
+    spent_budget_third("custom")
+  end
+
+  test "keeping time back for a third upstream spends none of its request budget" do
+    journey(3, [nil, nil, @one_request], fn tenant, [refusing, second, third] = fleets ->
+      Fleet.script(refusing, "eth_getBalance", [], {:status, 503, [], "unavailable"})
+
+      assert {"0x10", [refusing.name, second.name]} ==
+               sends(fleets, fn -> balance(Tenant.credentials(tenant), 1) end)
+
+      # Its one request is still there to spend, and then it is gone.
+      assert {"0x10", [third.name]} ==
+               sends(fleets, fn -> balance(pinned(tenant, third), 2) end)
+
+      assert {_refusal, []} = sends(fleets, fn -> balance(pinned(tenant, third), 3) end)
+    end)
+  end
+
+  test "a slow ninth upstream answers when only an eleventh, past the limit of ten, could" do
+    log_read_of_eleven([1, 9, 11], fn read, fleets ->
+      # Longer than 60% of a log read's five seconds.
+      Fleet.script(Enum.at(fleets, 8), "eth_getLogs", [], {:after, 3_600, {:answer, []}})
+      assert {[], [1, 9]} == read.()
+    end)
+  end
+
+  test "a tenth upstream, the last within the limit, answers when the ninth hangs" do
+    log_read_of_eleven([1, 9, 10], fn read, fleets ->
+      hang(Enum.at(fleets, 8), "eth_getLogs")
+      assert {[], [1, 9, 10]} == read.()
+    end)
+  end
+
   test "on the default route a slow second upstream answers while a third never read rests" do
     journey(3, [@probed], fn tenant, [third | others] = fleets ->
       default = %{rpc_url: String.replace(tenant.rpc_url, "/priority/", "/")}
@@ -256,6 +297,51 @@ defmodule Lasso.Harness.HangingUpstreamTest do
     refused_then_slow(strategy, fn _tenant, _third -> :ok end, fn read, fleets ->
       Fleet.script(List.last(fleets), "eth_getBalance", [], {:answer, "0x30"})
       assert {"0x30", Enum.map(fleets, & &1.name)} == read.()
+    end)
+  end
+
+  defp spent_budget_third(strategy) do
+    journey(3, [nil, nil, @one_request], fn tenant, [limited, slow, third] = fleets ->
+      credentials = credentials(tenant, strategy)
+      assert balance(pinned(tenant, third), 1) == "0x10"
+      assert {_refusal, []} = sends(fleets, fn -> balance(pinned(tenant, third), 2) end)
+
+      Fleet.script(limited, "eth_getBalance", [], too_many_requests([]))
+      # Longer than 60% of the read's two seconds.
+      Fleet.pace(slow, 1_500)
+      rejected = Settle.listen([:lasso, :upstream_admission, :rejected])
+
+      assert {"0x10", [limited.name, slow.name]} ==
+               sends(fleets, fn -> balance(credentials, 3) end)
+
+      # Looking ahead at the third reports no refusal, because the read never reached it.
+      Settle.unlisten(rejected)
+      refute_received {:surface, _, [:lasso, :upstream_admission, :rejected], _, _}
+    end)
+  end
+
+  # Eleven upstreams in priority order. The first answers a log read with a 429, and every one
+  # not listed in `accepting` refuses its range before a send. `read` returns the read's result
+  # and the positions it was sent to.
+  defp log_read_of_eleven(accepting, check) do
+    narrow = %{"limits" => %{"logs_span" => 10}}
+    fields = for n <- 1..11, do: if(n in accepting, do: nil, else: narrow)
+
+    journey(11, fields, fn tenant, fleets ->
+      Fleet.script(hd(fleets), "eth_getLogs", [], too_many_requests([]))
+      for fleet <- tl(fleets), do: Fleet.script(fleet, "eth_getLogs", [], {:answer, []})
+
+      read = fn ->
+        logs = [%{"fromBlock" => "0x1", "toBlock" => "0x65"}]
+        response = Rpc.call(tenant, "eth_getLogs", logs, receive_timeout: 8_000)
+
+        asked =
+          for {fleet, n} <- Enum.with_index(fleets, 1), _ <- reads(fleet, "eth_getLogs"), do: n
+
+        {response.body["result"], asked}
+      end
+
+      check.(read, fleets)
     end)
   end
 

@@ -146,6 +146,16 @@ defmodule Lasso.Core.Transport.UpstreamAdmission do
     })
   end
 
+  @doc "Whether the budget would admit a send now. It spends nothing and counts nothing."
+  @spec budget_ready?(budget() | nil) :: boolean()
+  def budget_ready?(nil), do: true
+
+  def budget_ready?(bucket) do
+    now = System.monotonic_time(:microsecond)
+    {_next, excess} = next_token(bucket.config, :atomics.get(bucket.counters, 1), now)
+    excess <= 0
+  end
+
   # The bucket is a virtual schedule: it holds when the next token is due, which is continuous
   # refill capped at `burst` with a send admitted once a whole token has accrued. A send moves
   # the schedule one interval later and is refused when that would run more than `burst`
@@ -153,9 +163,7 @@ defmodule Lasso.Core.Transport.UpstreamAdmission do
   defp debit_budget(bucket) do
     now = System.monotonic_time(:microsecond)
     previous = :atomics.get(bucket.counters, 1)
-    interval = ceil(1_000_000 / bucket.config.requests_per_second)
-    next = max(previous, now) + interval
-    excess = next - now - bucket.config.burst * interval
+    {next, excess} = next_token(bucket.config, previous, now)
 
     if excess > 0 do
       {:error, {:upstream_request_budget_exhausted, div(excess + 999, 1_000)}}
@@ -165,6 +173,13 @@ defmodule Lasso.Core.Transport.UpstreamAdmission do
         _changed -> debit_budget(bucket)
       end
     end
+  end
+
+  # The schedule after one more send, and how far that runs past the burst.
+  defp next_token(config, previous, now) do
+    interval = ceil(1_000_000 / config.requests_per_second)
+    next = max(previous, now) + interval
+    {next, next - now - config.burst * interval}
   end
 
   @spec child_spec(keyword()) :: Supervisor.child_spec()

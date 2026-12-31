@@ -27,6 +27,7 @@ defmodule Lasso.RPC.RequestPipeline do
   alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Core.Support.CircuitBreaker.AdmissionReceipt
   alias Lasso.Core.Support.{ConfiguredValues, CredentialHealth, LogRangeLimit}
+  alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.JSONRPC.Error, as: JError
 
   alias Lasso.Providers.{
@@ -1437,9 +1438,10 @@ defmodule Lasso.RPC.RequestPipeline do
     do: ChainIdentity.check(channel.instance_id, channel.transport)
 
   defp fallback_availability(rest, ctx, channel) do
-    if fallback_channel_available?(rest, ctx, channel),
-      do: :fallback_available,
-      else: :no_fallback
+    if Budget.fallback_counts?(ctx.request.budget) and
+         fallback_channel_available?(rest, ctx, channel),
+       do: :fallback_available,
+       else: :no_fallback
   end
 
   # A read's first send keeps time back for any listed route. A later one does so only for a route
@@ -1470,14 +1472,21 @@ defmodule Lasso.RPC.RequestPipeline do
         {:closed, false}
 
   # The refusals a route meets after selection that can be read without admitting it: an upstream
-  # this request already asks, its parameters and its chain identity.
+  # this request already asks, its parameters, its chain identity and a spent request budget.
   defp sendable?(route, ctx, channel) do
     %{"method" => method, "params" => params} = ctx.rpc_request
 
     {route.instance_id, route.transport} != {channel.instance_id, channel.transport} and
       not RequestContext.attempted_instance?(ctx, route.instance_id, route.transport) and
       AdapterFilter.params_accepted?(route, method, params) and
-      check_chain_identity(route, ctx) == :ok
+      check_chain_identity(route, ctx) == :ok and request_budget_ready?(route.instance_id)
+  end
+
+  defp request_budget_ready?(instance_id) do
+    case Catalog.get_instance(instance_id) do
+      {:ok, config} -> UpstreamAdmission.budget_ready?(Map.get(config, :request_budget_handle))
+      _missing -> true
+    end
   end
 
   defp send_parameters(channel, %{
