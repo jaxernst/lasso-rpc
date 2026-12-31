@@ -222,7 +222,7 @@ To set every other method at once, use `"*"`, in quotes because YAML reads a bar
 A method's own value wins, then `"*"`, then its default. `"*"` replaces every
 default, shorter or longer: here `debug_traceBlock` drops from 45 s to 20 s and
 `eth_blockNumber` rises from 1 s, so a provider that hangs can hold a head read for
-12 s instead of 0.6 s before Lasso asks the next one. It covers transaction sends
+12 s instead of 0.6 s before Lasso tries another channel. It covers transaction sends
 and WebSocket subscribes too. `default` is not a fallback: it's read as a method
 name.
 
@@ -234,19 +234,28 @@ Without a value or a `"*"`, a method keeps its default: 1 s for `eth_blockNumber
 code, gas price, blocks, transactions by hash and `eth_newFilter`; 3 s for
 `eth_getTransactionReceipt`; 5 s for `eth_call`, `eth_estimateGas`, `eth_getLogs`
 and `eth_getFilterLogs`; 10 s for `eth_getProof` and any other method; 30 s for
-`debug_traceTransaction` and 45 s for `debug_traceBlock`. Over HTTP and WebSocket a
-request past its deadline gets `-32007`.
+`debug_traceTransaction` and 45 s for `debug_traceBlock`.
 
-- A read can try up to three providers inside its deadline. When another provider
-  could answer, the first try waits at most 60% of the deadline, then Lasso gives up
-  on it and asks the next provider with the time left. A longer timeout therefore
-  also lets a provider that hangs hold a read for longer: 36 s of a 60 s limit. The
-  given-up try doesn't count against its circuit breaker. Each try of an
-  `eth_sendRawTransaction` waits at most 60% of the time left.
-- So with more than one provider, set the limit to at least 1.7 times what the read
-  takes. Under a 60 s limit, a read that takes 40 s on every provider fails with
-  `-32007`; under 70 s the first provider has 42 s and answers. With one provider,
-  the limit itself is enough.
+- A read can make up to three tries inside its deadline, each on a different channel.
+  A channel is one provider over one transport, so a provider with both HTTP and
+  WebSocket can be two. When another eligible channel is left, the first try waits at
+  most 60% of the deadline, then Lasso gives up on it and tries the next channel with
+  the time left. With no other channel, the first try gets the whole deadline.
+- So when a read has more than one eligible channel, even on one provider, set the
+  limit to at least 1.7 times what the read takes. Under a 60 s limit, a read that
+  takes 40 s on every channel fails, because the first try gets 36 s and the second
+  24 s; under 70 s the first try has 42 s and answers. With only one eligible channel,
+  the limit only has to exceed what the read takes.
+- A longer timeout also lets a provider that hangs hold a read for longer: 36 s of a
+  60 s limit. The given-up try doesn't count against its circuit breaker.
+- Each try of an `eth_sendRawTransaction` waits at most 60% of the time left, even
+  when there is no other provider to try.
+- A read or an `eth_sendRawTransaction` that was sent and got no answer in time
+  normally fails with `-32007`. Don't rely on that code for every expired deadline:
+  an `eth_subscribe` or `eth_unsubscribe` can get `-32000` with the message
+  `Request outcome unavailable after owner exit`, other sends and unknown methods can
+  get the [indeterminate error](API_REFERENCE.md#route-errors-and-metadata),
+  and a request that was never sent gets a different code.
 - Set your client's own timeout above the deadline, or it hangs up first. A load
   balancer or proxy in front of Lasso with a 60 s idle limit cuts a longer request
   whatever Lasso allows, so raise its limit too. Over HTTP/2, Lasso can't raise
