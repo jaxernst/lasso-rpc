@@ -205,15 +205,16 @@ if cors_origins != "" do
            {:ok, %URI{path: nil, query: nil, fragment: nil, userinfo: nil} = uri} <-
              URI.new(String.downcase(entry)),
            true <- is_binary(uri.scheme) and is_binary(uri.host),
-           true <- uri.host =~ ~r/\A(\*\.)?[^*]+\z/ do
+           true <- uri.host =~ ~r/\A(\*\.)?[^*]+\z/,
+           true <- is_nil(uri.port) or uri.port in 1..65_535 do
         {uri.scheme, uri.host, uri.port}
       else
         true ->
           :any
 
         _invalid ->
-          raise "LASSO_CORS_ORIGINS entry #{inspect(entry)} must be * or an origin without a " <>
-                  "path, such as https://app.example.com or https://*.example.com"
+          raise "LASSO_CORS_ORIGINS entry #{inspect(entry)} must be * or an origin with a " <>
+                  "valid port and no path, such as https://app.example.com or https://*.example.com"
       end
     end
 

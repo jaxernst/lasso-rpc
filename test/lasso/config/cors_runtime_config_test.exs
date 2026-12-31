@@ -36,6 +36,8 @@ defmodule Lasso.Config.CorsRuntimeConfigTest do
           "https://app.example.com/",
           "https://app.example.com?a=1",
           "https://user@app.example.com",
+          "https://app.example.com:0",
+          "https://app.example.com:65536",
           "https://app.*.com",
           "https://*",
           "https://*example.com",

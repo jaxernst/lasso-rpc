@@ -37,7 +37,10 @@ defmodule Lasso.CorsOriginsTest do
   end
 
   test "without a list, any site gets a CORS answer", %{chain: chain} do
-    assert allow_origin(preflight(chain, "https://evil.example")) == "*"
+    preflight = preflight(chain, "https://evil.example")
+    assert allow_origin(preflight) == "*"
+    assert header(preflight, "access-control-allow-methods") == "GET,POST,OPTIONS"
+    assert header(preflight, "vary") == nil
     assert allow_origin(post(chain, "https://evil.example", @single)) == "*"
     assert allow_origin(post(chain, "https://evil.example", @batch)) == "*"
   end
@@ -46,7 +49,10 @@ defmodule Lasso.CorsOriginsTest do
     Application.put_env(:lasso, :cors_origins, @origins)
 
     for origin <- ["https://app.example.com", "https://x.example.org", "https://a.b.example.org"] do
-      assert allow_origin(preflight(chain, origin)) == origin, origin
+      preflight = preflight(chain, origin)
+      assert allow_origin(preflight) == origin, origin
+      assert header(preflight, "access-control-allow-methods") == "GET,POST,OPTIONS"
+      assert header(preflight, "vary") == "Origin"
     end
 
     for origin <- [
@@ -59,13 +65,25 @@ defmodule Lasso.CorsOriginsTest do
           "null",
           "https://["
         ] do
-      assert allow_origin(preflight(chain, origin)) == nil, origin
+      preflight = preflight(chain, origin)
+      assert preflight.status == 204, origin
+      assert for({"access-control-" <> _ = key, _} <- preflight.headers, do: key) == [], origin
+      assert header(preflight, "vary") == "Origin", origin
+    end
+  end
+
+  test "with a list, every answer varies by origin", %{chain: chain} do
+    Application.put_env(:lasso, :cors_origins, @origins)
+
+    for origin <- ["https://app.example.com", "https://evil.example", nil],
+        body <- [@single, @batch] do
+      assert header(post(chain, origin, body), "vary") == "Origin", inspect(origin)
     end
   end
 
   test "a request from an unlisted site is served without a CORS answer", %{chain: chain} do
     Application.put_env(:lasso, :cors_origins, @origins)
-    chain_id = "0x" <> Integer.to_string(chain, 16)
+    chain_id = "0x" <> String.downcase(Integer.to_string(chain, 16))
 
     listed = post(chain, "https://app.example.com", @single)
     assert allow_origin(listed) == "https://app.example.com"
@@ -105,7 +123,8 @@ defmodule Lasso.CorsOriginsTest do
   end
 
   defp post(chain, origin, body) do
-    request(chain, :post, [{"origin", origin}, {"content-type", "application/json"}], body)
+    origin = if origin, do: [{"origin", origin}], else: []
+    request(chain, :post, origin ++ [{"content-type", "application/json"}], body)
   end
 
   defp request(chain, method, headers, body \\ nil) do
@@ -118,10 +137,10 @@ defmodule Lasso.CorsOriginsTest do
     response
   end
 
-  defp allow_origin(response) do
-    Enum.find_value(response.headers, fn {key, value} ->
-      if key == "access-control-allow-origin", do: value
-    end)
+  defp allow_origin(response), do: header(response, "access-control-allow-origin")
+
+  defp header(response, name) do
+    Enum.find_value(response.headers, fn {key, value} -> if key == name, do: value end)
   end
 
   # The status of a WebSocket upgrade sent with this Origin, or none.
