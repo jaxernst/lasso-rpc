@@ -1,7 +1,7 @@
 defmodule Lasso.Harness.UpstreamIdleConnectionTest do
   @moduledoc """
   An upstream closes a connection that sat idle past its keep-alive. When that close crosses
-  Lasso's next request on the wire, the request is lost, so Lasso must not send on a
+  Lasso's next request on the wire, the request is lost, so Lasso must not pick a
   connection that has been idle that long.
   """
   use ExUnit.Case, async: false
@@ -11,7 +11,8 @@ defmodule Lasso.Harness.UpstreamIdleConnectionTest do
   @moduletag :harness
   @moduletag timeout: 60_000
 
-  # Just past Lasso's 2 s idle limit, so a limit of 3 s fails the test.
+  # Just past Lasso's 2 s idle limit. The test shows that a connection idle past 2.2 s isn't
+  # reused here, not that the limit is exactly 2 s: a slow runner can stretch the 2.4 s gap.
   @keep_alive_ms 2_200
   @address "0x" <> String.duplicate("11", 20)
 

@@ -1,6 +1,6 @@
 # core-idle-connection-1
 
-- `core-idle-connection-1` Requests to an HTTP upstream reuse its open connections while each has been idle for no more than 2 seconds. Lasso sends nothing on a connection that has been idle longer: it closes that one and sends the request on a new connection, so an upstream that drops connections idle past 2 seconds does not lose the request.
+- `core-idle-connection-1` Requests to an HTTP upstream reuse its open connections. When a request takes a connection from the pool, Lasso doesn't pick one that has been idle for more than 2 seconds: it closes it and uses another, opening a new one if none is fresh.
 
 [Area and shared preconditions](README.md).
 

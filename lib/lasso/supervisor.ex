@@ -164,8 +164,8 @@ defmodule Lasso.Supervisor do
       # - size: max connections per pool (per unique host)
       # - count: number of independent pools
       # - pool_max_idle_time: keep pools alive longer to reduce TLS handshake overhead
-      # - conn_max_idle_time: open a new connection rather than send on one the upstream may be
-      #   closing for idleness; servers commonly do that after 5 s
+      # - conn_max_idle_time: checked when a request takes a connection; one idle for longer is
+      #   closed and another used, since servers commonly close idle connections after 5 s
       # - transport_opts: TLS session reuse to reduce handshake CPU cost
       {Finch,
        name: Lasso.Finch,
