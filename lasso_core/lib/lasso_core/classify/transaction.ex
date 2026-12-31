@@ -131,10 +131,24 @@ defmodule LassoCore.Classify.Transaction do
     {:capacity, :failover, ["rate limit", "compute units per second", "request rate exceeded"]}
   ]
 
-  @spec classify(integer() | nil, binary() | nil) :: {:stop | :failover, atom()}
-  def classify(code, message) do
+  @doc """
+  The action for a rejection and the rule it matched. A contract's revert is never a capacity
+  refusal, whatever its wording or code.
+  """
+  @spec classify(integer() | nil, binary() | nil, term()) :: {:stop | :failover, atom()}
+  def classify(code, message, data \\ nil) do
     message = String.downcase(message || "")
 
+    case rejection(code, message) do
+      {:failover, :capacity} = capacity ->
+        if Classify.reverted?(code, message, data), do: {:failover, :other}, else: capacity
+
+      rejection ->
+        rejection
+    end
+  end
+
+  defp rejection(code, message) do
     cond do
       Regex.match?(~r/\bknown transaction\b/, message) ->
         {:stop, :already_known}
@@ -161,9 +175,9 @@ defmodule LassoCore.Classify.Transaction do
   def category(:failover, _reason), do: :ambiguous
 
   @doc "A transaction rejection's attempt control properties, without the caller's scope."
-  @spec resolution(integer() | nil, binary() | nil) :: map()
-  def resolution(code, message) do
-    {action, reason} = classify(code, message)
+  @spec resolution(integer() | nil, binary() | nil, term()) :: map()
+  def resolution(code, message, data \\ nil) do
+    {action, reason} = classify(code, message, data)
     category = category(action, reason)
 
     %{
@@ -202,5 +216,6 @@ defmodule LassoCore.Classify.Transaction do
   def reason(%{resolution: %{classification_path: :transaction_outcome, baseline_path: reason}}),
     do: reason
 
-  def reason(%{code: code, message: message}), do: elem(classify(code, message), 1)
+  def reason(%{code: code, message: message} = error),
+    do: elem(classify(code, message, Map.get(error, :data)), 1)
 end

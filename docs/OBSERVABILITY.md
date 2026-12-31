@@ -222,27 +222,49 @@ credential value is retained in the alert.
 `Lasso.RPC.Transport.WebSocket.Connection.status/1` and
 `Lasso.Providers.InstanceState.read_ws_status/1` retain one bounded `last_close`
 fact: code, redacted reason, recovery disposition, observation time, and whether
-reconnection was scheduled at that close. It survives reconnection and resets
-when the connection owner is replaced.
+reconnection was scheduled at that close. Its `matched` field says which of the
+wordings below the reason used: `auth`, `capacity`, or `unmatched` when Lasso
+didn't recognize it. The `[:lasso, :websocket, :disconnected]` event and the
+"WebSocket close recovery" log carry it too, so a provider whose wording Lasso
+doesn't know can be found before it matters. The fact survives reconnection and
+resets when the connection owner is replaced.
 
-Protocol and authentication refusals park the connection. Code 1013, and codes
-1003 and 1008 whose reason mentions a rate limit, "too many", a connection
-limit, capacity, overload or throttling, in any case, wait the existing
-60-second delay before reconnecting. Codes 3000 and above with such a reason,
+Protocol and authentication refusals park the connection. Code 1013, with the
+idle-timeout exception below, and codes
+1003 and 1008 whose reason mentions a rate limit, "limit exceeded", "too
+many", a connection limit, capacity, overload or throttling, in any case, wait
+the existing 60-second delay before reconnecting. A 1003 or 1008 whose reason
+Lasso doesn't recognize, such as "Policy violation", is retried every 5 to 5.5
+minutes with recovery `slow_retry`, since it may be a passing limit in words
+Lasso doesn't know. Codes 3000 and above that name a limit,
 and code 4429 with any reason, an empty one included, wait that delay only when
 the socket closes before its 5-second stability mark: the provider is refusing
 the connection. A close after the mark reconnects at once, so a subscription on
 a lone provider usually survives it. An authentication refusal parks the
-connection on any of these codes, before the mark or after, even when the
-reason also names a capacity limit, such as 4008 "Unauthorized: too many
-connections". It is a reason that says unauthorized, forbidden, authentication,
-authorization or auth failed, denied, rejected or required, an invalid or
-expired API key or token, or access denied. Other recoverable closes use the
-ordinary reconnect backoff, whose first reconnect is immediate, the same whether
-or not the circuit is open. A provider that accepts each connection and closes
-it just after the 5-second mark is redialled 11 to 12 times a minute. An
-oversized message remains nonretryable as an RPC but allows future WebSocket
-traffic to reconnect. Logs and telemetry use the same bounded, redacted reason.
+connection on any of these codes except 1013, before the mark or after, even
+when the reason also names a capacity limit, such as 4008 "Unauthorized: too
+many connections". Code 1013 asks for a later try, so it waits the
+60-second delay, even with a reason such as "Missing API token". The one
+exception is an idle timeout: when the reason contains "connection timeout
+exceeded", in any case, and the socket is past its stability mark with no request
+waiting on it, Lasso reconnects with the ordinary backoff and records the
+recovery as `idle_timeout`. An
+authentication refusal is a reason that says unauthorized, forbidden, authentication,
+authorization or auth failed, denied, rejected or required, an invalid,
+expired, missing or required API key, API token or token, or access denied. Other
+recoverable closes use the ordinary reconnect backoff, whose first reconnect is
+immediate, the same whether or not the circuit is open. A provider that accepts
+each connection and closes it just after the 5-second mark is redialled 11 to 12
+times a minute. An oversized message remains nonretryable as an RPC but allows
+future WebSocket traffic to reconnect. Logs and telemetry use the same bounded,
+redacted reason.
+
+A provider can also refuse the WebSocket upgrade itself, before there is a close.
+After HTTP 403, which a bot check or an IP rule can answer and later lift, Lasso
+dials again every 5 to 5.5 minutes. Publishing a configuration doesn't shorten
+that wait, but one that changes the provider's WebSocket URL or credentials
+opens a new socket, which dials at once. After 401 and most other 4xx answers
+Lasso waits for a new configuration. A 408, a 429 or a 5xx is retried sooner.
 
 A socket waiting out a slow-down close comes back after about 60 seconds. Until
 then, Lasso moves each subscription on it to another WebSocket provider for the

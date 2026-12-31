@@ -356,7 +356,13 @@ defmodule Lasso.Harness.FleetSourceTest do
         end)
 
       source = make_ref()
+      generation = ConfigStore.route_generation()
       assert {:error, :timeout} = Source.push({source, 1, docs}, 400)
+
+      # The caller can give up before the Publisher commits.
+      Settle.await("first revision committed", fn ->
+        if ConfigStore.route_generation() > generation, do: {:ok, :committed}, else: :waiting
+      end)
 
       for _ <- 1..2 do
         assert %{status: 200, body: %{"result" => "0x22"}} = Rpc.call(tenant, @method)
