@@ -778,8 +778,9 @@ defmodule LassoWeb.RPCSocket do
     }
   end
 
-  # Clients that ask for the same subscription share one upstream attempt, which ends at the
-  # shortest deadline among them, so one client's timeout must not set it.
+  # Both subscription operations keep their normal limits. Clients setting up the same
+  # subscription can share one upstream attempt, which ends at the shortest deadline among them,
+  # so one client's timeout must not set it.
   defp client_timeout_ms(_state, method) when method in ["eth_subscribe", "eth_unsubscribe"],
     do: nil
 
