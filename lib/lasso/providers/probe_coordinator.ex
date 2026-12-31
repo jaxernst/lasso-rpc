@@ -202,8 +202,8 @@ defmodule Lasso.Providers.ProbeCoordinator do
 
   @impl true
   def handle_info({:probe_ws, socket_id}, state) do
-    case {ws_circuit(socket_id), state.ws_probes} do
-      {{:closed, _generation, _epoch}, %{^socket_id => probe}} ->
+    case {Snapshot.lookup({socket_id, :ws}), state.ws_probes} do
+      {{:ok, %{state: :closed}}, %{^socket_id => probe}} ->
         {:noreply, put_in(state.ws_probes[socket_id], %{probe | recovering?: false})}
 
       _still_recovering ->
@@ -276,7 +276,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
         }
 
         if updated.timeouts >= @timeouts_to_open and timeout?(result),
-          do: open_circuit({instance_id, :http})
+          do: open_circuit(Snapshot.lookup({instance_id, :http}))
 
         state =
           state
@@ -292,15 +292,10 @@ defmodule Lasso.Providers.ProbeCoordinator do
   # routing while it stays open with its recovery deadline. A transition since the snapshot wins
   # over the open. With no snapshot there is no state to judge, and no request is admitted either.
   # The streak stands in both cases, so the next timeout asks again from a fresh snapshot.
-  defp open_circuit(breaker_id) do
-    case Snapshot.lookup(breaker_id) do
-      {:ok, %{state: state} = snapshot} when state != :open ->
-        CircuitBreaker.open_if_unchanged(snapshot)
+  defp open_circuit({:ok, %{state: state} = snapshot}) when state != :open,
+    do: CircuitBreaker.open_if_unchanged(snapshot)
 
-      _open_or_missing ->
-        :ok
-    end
-  end
+  defp open_circuit(_open_or_missing), do: :ok
 
   # A request timeout never counts against a circuit and asks for a probe instead, because a
   # probe's budget is the same for every profile sharing the route. The timeout streak
@@ -402,7 +397,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
         state
 
       instance_id ->
-        circuit = ws_circuit(socket_id)
+        circuit = Snapshot.lookup({socket_id, :ws})
 
         task =
           Task.Supervisor.async_nolink(Lasso.TaskSupervisor, fn ->
@@ -434,21 +429,22 @@ defmodule Lasso.Providers.ProbeCoordinator do
   # reads cannot make it flap. A result older than the circuit's last change neither closes it nor
   # opens it again once a read has closed it.
   defp handle_ws_probe_result(state, socket_id, probe, result) do
-    circuit = ws_circuit(socket_id)
+    circuit = Snapshot.lookup({socket_id, :ws})
+    changed? = transition(circuit) != transition(probe.circuit)
 
     recovering? =
       case {result, circuit} do
-        {:silent, {:closed, _, _}} when circuit != probe.circuit ->
+        {:silent, {:ok, %{state: :closed}}} when changed? ->
           false
 
         {:silent, _circuit} ->
-          unless match?({:open, _, _}, circuit), do: CircuitBreaker.open({socket_id, :ws})
+          open_circuit(circuit)
           true
 
         {:no_verdict, _circuit} ->
           probe.recovering?
 
-        _outdated when circuit != probe.circuit ->
+        _outdated when changed? ->
           probe.recovering?
 
         _answered_or_refused ->
@@ -473,10 +469,8 @@ defmodule Lasso.Providers.ProbeCoordinator do
     put_in(state.ws_probes[socket_id], %{probe | ref: nil, quiet_until: quiet_until})
   end
 
-  defp ws_circuit(socket_id) do
-    with {:ok, snapshot} <- Snapshot.lookup({socket_id, :ws}),
-         do: {snapshot.state, snapshot.generation, snapshot.epoch}
-  end
+  defp transition({:ok, snapshot}), do: {snapshot.generation, snapshot.epoch}
+  defp transition(missing), do: missing
 
   # A due probe never takes the scheduled visit's place, so a provider whose reads keep timing out
   # cannot hold back the chain's other probes.

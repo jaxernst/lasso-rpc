@@ -1413,8 +1413,9 @@ Over a WebSocket, silence is judged for the whole socket. While the probe waits,
 on that socket keeps the circuit closed, a late one or an error too. A subscription event
 is not a reply, so a socket that sends blocks and holds every request still opens. If the
 probe was never written, or so late that the provider had less than 5 seconds, or Lasso's
-own connection process is too busy to say, nothing opens. A socket that answers `eth_chainId` but holds reads keeps its circuit closed, as on
-HTTP. An open circuit does not cut the socket's subscriptions.
+own connection process is too busy to say, nothing opens. A socket that answers
+`eth_chainId` but holds reads keeps its circuit closed, as on HTTP. An open circuit does
+not cut the socket's subscriptions.
 
 A provider that answers one request at a time, in order, loses its circuit when one slow
 read holds the socket for the probe's whole 5 seconds, although it is working. This is
@@ -1438,8 +1439,7 @@ its connection it gets about 13 with the default reconnect settings, and never m
 A provider that recovers from a hang on both addresses takes reads over its WebSocket again
 once a probe is answered: within about 2 seconds, or about 7 if a probe was waiting that is
 never answered. Its HTTP circuit closes when a head check succeeds, up to one
-`http_heads_interval_ms` later, or one `http_backup_interval_ms`, by default three times as
-long, while its socket sends blocks.
+`http_heads_interval_ms` later, even while its socket sends blocks.
 
 A request can reach a half-open provider with little time left after trying a
 closed peer. Counting that timeout previously let short-budget callers repeatedly
