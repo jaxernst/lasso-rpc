@@ -15,8 +15,9 @@ defmodule Lasso.BlockSync.HeldHeaders do
   identity is rejected has none.
 
   Rows are `{{chain_id, number, instance_id, hash}, order, parent_hash, header}` in an ordered
-  table owned by the engine supervisor, plus `{{chain_id}}` for a chain someone asked about. Only
-  the instance's own Worker writes its rows.
+  table owned by the engine supervisor, plus `{{chain_id, instance_id}, number, hash}` for the
+  header an instance sent last and `{{chain_id}}` for a chain someone asked about. Only the
+  instance's own Worker writes its rows.
   """
 
   alias Lasso.Providers.ChainIdentity
@@ -56,7 +57,8 @@ defmodule Lasso.BlockSync.HeldHeaders do
   def at(chain_id, number) do
     if not asked?(chain_id), do: :ets.insert(@table, {{chain_id}})
 
-    for header <- :ets.select(@table, [{{{chain_id, number, :_, :_}, :_, :_, :"$1"}, [], [:"$1"]}]),
+    for header <-
+          :ets.select(@table, [{{{chain_id, number, :_, :_}, :_, :_, :"$1"}, [], [:"$1"]}]),
         admitted?(header.instance_id),
         do: header
   end
@@ -72,20 +74,18 @@ defmodule Lasso.BlockSync.HeldHeaders do
   """
   @spec on_chain?(pos_integer(), <<_::256>>) :: boolean()
   def on_chain?(chain_id, hash) do
-    row = {{chain_id, :"$1", :"$2", :"$3"}, :"$4", :"$5", :_}
-    rows = :ets.select(@table, [{row, [], [{{:"$1", :"$2", :"$3", :"$4", :"$5"}}]}])
-    rows = for row <- rows, admitted?(elem(row, 1)), do: row
-    parents = Map.new(rows, fn {_number, _instance, hash, _order, parent} -> {hash, parent} end)
+    sent = {{{chain_id, :"$1"}, :"$2", :"$3"}, [], [{{:"$1", :"$2", :"$3"}}]}
 
     latest =
-      rows
-      |> Enum.group_by(&elem(&1, 1))
-      |> Enum.map(fn {_instance, sent} -> Enum.max_by(sent, &elem(&1, 3)) end)
+      for {instance_id, number, tip} <- :ets.select(@table, [sent]),
+          admitted?(instance_id),
+          uniq: true,
+          do: {number, tip}
 
     newest = latest |> Enum.map(&elem(&1, 0)) |> Enum.max(fn -> nil end)
 
-    Enum.any?(latest, fn {number, _instance, tip, _order, _parent} ->
-      number == newest and leads_to?(tip, hash, parents)
+    Enum.any?(latest, fn {number, tip} ->
+      number == newest and leads_to?(chain_id, number, tip, hash)
     end)
   end
 
@@ -98,7 +98,12 @@ defmodule Lasso.BlockSync.HeldHeaders do
       key = {chain_id, number, instance_id, header.hash}
       order = System.unique_integer([:monotonic])
       header = Map.put(header, :instance_id, instance_id)
-      :ets.insert(@table, {key, order, header.parent_hash, header})
+
+      :ets.insert(@table, [
+        {key, order, header.parent_hash, header},
+        {{chain_id, instance_id}, number, header.hash}
+      ])
+
       drop_oldest(chain_id, instance_id)
     end
 
@@ -109,6 +114,7 @@ defmodule Lasso.BlockSync.HeldHeaders do
   @spec remove_instance(pos_integer(), String.t()) :: :ok
   def remove_instance(chain_id, instance_id) do
     :ets.match_delete(@table, {{chain_id, :_, instance_id, :_}, :_, :_, :_})
+    :ets.delete(@table, {chain_id, instance_id})
     :ok
   end
 
@@ -116,12 +122,15 @@ defmodule Lasso.BlockSync.HeldHeaders do
 
   defp admitted?(instance_id), do: ChainIdentity.check(instance_id, :ws) == :ok
 
-  defp leads_to?(hash, hash, _parents), do: true
+  defp leads_to?(_chain_id, _number, hash, hash), do: true
 
-  defp leads_to?(from, hash, parents) do
-    case parents do
-      %{^from => parent} -> leads_to?(parent, hash, parents)
-      _gap -> false
+  # A held header hashes to its own hash, so any instance's copy names the same parent.
+  defp leads_to?(chain_id, number, from, hash) do
+    held = {{{chain_id, number, :_, from}, :_, :"$1", :_}, [], [:"$1"]}
+
+    case :ets.select(@table, [held], 1) do
+      {[parent], _more} -> leads_to?(chain_id, number - 1, parent, hash)
+      :"$end_of_table" -> false
     end
   end
 
