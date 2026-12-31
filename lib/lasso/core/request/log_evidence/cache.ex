@@ -62,6 +62,30 @@ defmodule Lasso.RPC.LogEvidence.Cache do
 
   def put_block(_chain_id, _evidence, _source), do: :ok
 
+  @doc """
+  Keeps only the timestamp of a verified header read to name a block. The header itself would
+  become evidence credited to its instance.
+  """
+  @spec put_timestamp(pos_integer(), map()) :: :ok
+  def put_timestamp(chain_id, %{hash: hash, timestamp: timestamp}) do
+    if timestamp(chain_id, hash) == nil,
+      do: put({chain_id, :timestamp, hash}, timestamp),
+      else: :ok
+  end
+
+  @doc "The timestamp of the block under a hash, from any verified header read of it."
+  @spec timestamp(pos_integer(), binary()) :: non_neg_integer() | nil
+  def timestamp(chain_id, hash) do
+    with :none <- lookup({chain_id, :timestamp, hash}),
+         :none <- lookup({chain_id, :header, hash}),
+         :none <- lookup({chain_id, :block, hash}) do
+      nil
+    else
+      {:ok, {_source, %{timestamp: timestamp}}} -> timestamp
+      {:ok, timestamp} -> timestamp
+    end
+  end
+
   defp lookup(key) do
     case :ets.lookup(@table, key) do
       [{^key, _seq, stored}] -> {:ok, :erlang.binary_to_term(stored)}

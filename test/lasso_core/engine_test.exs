@@ -28,6 +28,12 @@ defmodule LassoCore.EngineTest do
     ],
     [{100, "0xaa", 1_700_000_100, 1, :unreadable}],
     [{100, "0xaa", 1_700_000_100, 1, "d1"}, {150, "0xbb", 1_700_000_150, 2, :unreadable}],
+    [{100, "0xaa", 1_700_000_100, 1, "d1"}, {150, "0xbb", :unreadable, 2, "d2"}],
+    [
+      {100, "0xaa", 1_700_000_100, 1, "d1"},
+      {150, "0xbb", 1_700_000_150, 2, "d2"},
+      {190, :unreadable, 1_700_000_190, 1, "d4"}
+    ],
     [],
     :unreadable
   ]
@@ -86,9 +92,7 @@ defmodule LassoCore.EngineTest do
       settings = %{
         wait_us: pick([50_000, 200_000, 2_000_000, 2_000_000]),
         proof_us: pick([100_000, 300_000]),
-        prove_max: pick([1, 2, 8]),
-        on_dispute: pick([:error, :serve_marked]),
-        observe: pick([false, false, true])
+        prove_max: pick([1, 2, 8])
       }
 
       policy = %{
@@ -119,7 +123,6 @@ defmodule LassoCore.EngineTest do
 
       context = "seed #{seed} #{inspect(policy)}\n#{inspect(run.log, limit: :infinity)}"
       check_quorum_laws(run, policy, context)
-      if settings.observe, do: check_observed_walk(run, policy, fleet, abort_at, context)
     end
   end
 
@@ -137,10 +140,10 @@ defmodule LassoCore.EngineTest do
       Engine.step(Engine.new(policy, deadline), signed, 0, 0)
     end
 
-    settings = %{wait_us: 1, proof_us: 1, prove_max: 1, on_dispute: :error, observe: false}
+    settings = %{wait_us: 1, proof_us: 1, prove_max: 1}
     quorum = %{policy | settle: {:log_quorum, settings}}
 
-    for outside <- [%{settings | prove_max: 0}, %{settings | on_dispute: :serve}] do
+    for outside <- [%{settings | prove_max: 0}, %{settings | proof_us: 0}] do
       assert_raise FunctionClauseError, fn ->
         Engine.new(%{quorum | settle: {:log_quorum, outside}}, deadline)
       end
@@ -274,8 +277,6 @@ defmodule LassoCore.EngineTest do
   defp pick(options), do: Enum.at(options, :rand.uniform(length(options)) - 1)
 
   defp check_quorum_laws(run, policy, context) do
-    {:log_quorum, settings} = policy.settle
-
     {before, rest} =
       Enum.split_while(run.log, fn {_, entry} -> not match?({:finish, _}, entry) end)
 
@@ -315,69 +316,9 @@ defmodule LassoCore.EngineTest do
            context
 
     check_quorum_sends(run, policy, roles, cancels, outcome, context)
-    check_quorum_reply(settings, roles, reports, outcome, context)
-    check_quorum_evidence(settings, roles, reports, outcome, context)
+    check_quorum_reply(roles, reports, outcome, context)
+    check_quorum_evidence(roles, reports, outcome, context)
     check_no_dispatch_after_abort(before, context)
-  end
-
-  # Under observation the reply and its time are the lane's walk alone, but for the wait after an
-  # accepted answer, or the caller leaving during that wait.
-  defp check_observed_walk(run, policy, fleet, abort_at, context) do
-    {:log_quorum, %{wait_us: wait, proof_us: proof}} = policy.settle
-    plain_policy = %{settle: :first_accepted, max_sends: policy.max_sends, hedge_after_us: :none}
-    lane_fleet = Enum.map(fleet, &Map.delete(&1, :facts))
-    plain = EngineSimulation.run(plain_policy, @quorum_deadline, lane_fleet, abort_at: abort_at)
-    {observed_at, observed, answered?} = lane_finish(run.log)
-    {plain_at, plain_reply, plain_answered?} = lane_finish(plain.log)
-    context = context <> "\nplain #{inspect(plain.log, limit: :infinity)}"
-
-    case {observed, plain_reply} do
-      {same, same} when answered? ->
-        assert observed_at >= plain_at and observed_at <= plain_at + wait + proof, context
-
-      {same, same} ->
-        assert observed_at == plain_at, context
-
-      {{:stopped, :caller_gone}, {:attempt, _}} ->
-        assert plain_answered?, context
-        assert observed_at == abort_at and abort_at >= plain_at, context
-
-      _different ->
-        flunk(context)
-    end
-  end
-
-  # The finish time and reply, with attempt IDs counted among the lane's dispatches only, and
-  # whether the reply is an attempt that answered.
-  defp lane_finish(log) do
-    lane =
-      for {_, {:dispatch, id, role, _, :request, _}} <- log,
-          role not in [:quorum, :evidence],
-          do: id
-
-    index = lane |> Enum.with_index() |> Map.new()
-    [{at, %{reply: reply}}] = for {at, {:finish, outcome}} <- log, do: {at, outcome}
-
-    answered? = match?({:attempt, _}, reply) and answered_in?(log, reply)
-
-    reply =
-      case reply do
-        {:attempt, id} -> {:attempt, index[id]}
-        {:held, id, kind} -> {:held, index[id], kind}
-        other -> other
-      end
-
-    {at, reply, answered?}
-  end
-
-  defp answered_in?(log, {:attempt, id}) do
-    Enum.any?(log, fn
-      {_, {:event, {:result, ^id, result}}} when is_tuple(result) ->
-        elem(result, 0) in [:ok, :missing_block]
-
-      _entry ->
-        false
-    end)
   end
 
   defp check_quorum_sends(run, policy, roles, cancels, outcome, context) do
@@ -390,7 +331,7 @@ defmodule LassoCore.EngineTest do
     assert outcome.sends <= policy.max_sends + 1, context
   end
 
-  defp check_quorum_reply(settings, roles, reports, %{log_quorum: verdict} = outcome, context) do
+  defp check_quorum_reply(roles, reports, %{log_quorum: verdict} = outcome, context) do
     accepted = for {id, result} <- reports, is_tuple(result), elem(result, 0) == :ok, do: id
     cancelled = for {id, :cancelled} <- reports, do: id
     peer = Enum.find_value(roles, fn {id, role} -> if role == :quorum, do: id end)
@@ -402,34 +343,26 @@ defmodule LassoCore.EngineTest do
       _ -> :ok
     end
 
-    # A held answer is served unless a known disagreement refuses it. Observation serves only
-    # the lane's.
-    servable = if settings.observe, do: accepted -- [peer], else: accepted
+    # A terminal lane error is returned as it would be without a peer.
+    terminal =
+      Enum.any?(reports, fn {id, result} ->
+        roles[id] != :quorum and match?({:failure, _, _, :terminal, _}, result)
+      end)
 
-    if servable != [] and not aborted do
+    # A held answer is served unless a known disagreement refuses it, and a dispute is never served.
+    if accepted != [] and not aborted and not terminal do
       disputed = match?({:disputed, _}, verdict)
-
-      assert match?({:attempt, _}, outcome.reply) or
-               (outcome.reply == {:local, :log_disputed} and disputed and not settings.observe and
-                  (settings.on_dispute == :error or verdict == {:disputed, :both_disproven})),
-             context
+      assert disputed == (outcome.reply == {:local, :log_disputed}), context
+      assert disputed or match?({:attempt, _}, outcome.reply), context
     end
 
     if verdict == {:unavailable, :peer_late} do
       refute Enum.any?(reports, fn {id, _} -> id == peer end), context
     end
-
-    if settings.observe, do: refute(outcome.reply == {:attempt, peer}, context)
   end
 
-  defp check_quorum_evidence(settings, roles, reports, %{log_quorum: verdict} = outcome, context) do
-    answers =
-      for {id, result} <- reports, is_tuple(result), elem(result, 0) == :ok do
-        facts = if tuple_size(result) == 3, do: elem(result, 2), else: %{}
-        {if(roles[id] == :quorum, do: :peer, else: :lane), facts}
-      end
-      |> Map.new()
-
+  defp check_quorum_evidence(roles, reports, %{log_quorum: verdict} = outcome, context) do
+    answers = answers(roles, reports)
     operators = Enum.map(Map.values(answers), &Map.get(&1, :operator))
 
     # Agreement needs two known, distinct operators.
@@ -439,23 +372,63 @@ defmodule LassoCore.EngineTest do
              context
     end
 
-    # An answer proven wrong is served only under observation.
+    # An answer proven wrong is never served.
     proofs = for {_, {:log_proof, %{lane: lane, peer: peer}}} <- reports, do: {lane, peer}
 
-    with {:attempt, id} <- outcome.reply, [{lane, peer}] <- proofs, false <- settings.observe do
-      refute :contradicted in if(roles[id] == :quorum, do: peer, else: lane), context
+    with {:attempt, id} <- outcome.reply, [{lane, peer}] <- proofs do
+      peer? = roles[id] == :quorum
+      refute :contradicted in if(peer?, do: peer, else: lane), context
+      # The peer is served only over a lane receipts disprove: leaving rows out is no proof.
+      if peer?, do: assert(:contradicted in lane, context)
+    end
+
+    # One whole answer wins: receipts match it at every block the answers differ on, and disprove
+    # the other wherever the difference is known. A proof lists the known differences first.
+    with :other_disproven <- verdict, {:attempt, id} <- outcome.reply, [{lane, peer}] <- proofs do
+      {winner, loser} = if roles[id] == :quorum, do: {peer, lane}, else: {lane, peer}
+      {unread, known} = Enum.split_with(differences(answers), &(elem(&1, 1) == :unread))
+      assert Enum.all?(known, &(elem(&1, 1) == :content)), context
+      assert :contradicted in loser, context
+      assert length(winner) == length(known ++ unread), context
+      assert Enum.all?(winner, &(&1 == :matched)), context
+      assert Enum.all?(Enum.take(loser, length(known)), &(&1 == :contradicted)), context
+    end
+
+    # Evidence is read only where it can decide: differences every answer has rows of one block at,
+    # or a tail one answer lacks.
+    if :evidence in Map.values(roles) do
+      kinds = Enum.map(differences(answers), &elem(&1, 1))
+
+      assert Enum.all?(kinds, &(&1 in [:content, :unread])) or
+               match?([{:only, _}], Enum.uniq(kinds)),
+             context
     end
 
     # Unread blocks alone end in a dispute error only when a proof contradicts an answer.
     contradicted = Enum.any?(proofs, fn {lane, peer} -> :contradicted in (lane ++ peer) end)
 
-    with %{lane: %{log_check: {:matched, lane}}, peer: %{log_check: {:matched, peer}}} <- answers,
-         {:differ, differences, _} <- LassoCore.LogCompare.compare(lane, peer, {100, 199}),
+    with [_ | _] = differences <- differences(answers),
          true <- Enum.all?(differences, &(elem(&1, 1) == :unread)),
          false <- contradicted do
       refute outcome.reply == {:local, :log_disputed}, context
     end
   end
+
+  defp answers(roles, reports) do
+    for {id, result} <- reports, is_tuple(result), elem(result, 0) == :ok, into: %{} do
+      facts = if tuple_size(result) == 3, do: elem(result, 2), else: %{}
+      {if(roles[id] == :quorum, do: :peer, else: :lane), facts}
+    end
+  end
+
+  defp differences(%{lane: %{log_check: {_, lane}}, peer: %{log_check: {_, peer}}}) do
+    case LassoCore.LogCompare.compare(lane, peer, {100, 199}) do
+      {:differ, differences, _cut} -> differences
+      _other -> []
+    end
+  end
+
+  defp differences(_answers), do: []
 
   defp check_laws(run, policy, context) do
     {before, rest} =

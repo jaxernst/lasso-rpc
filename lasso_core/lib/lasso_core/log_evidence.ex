@@ -271,26 +271,59 @@ defmodule LassoCore.LogEvidence do
   @doc """
   One side's verdict on one block named inside a wide answer, given the block's evidence under
   `selector` and the side's rows in that block, or `:unreadable`. The answer's block bounds
-  count as met. A contradiction stands on the receipts alone only when every one of the side's
-  rows names the evidence's hash. Then a row's `blockTimestamp` contradicts too unless
+  count as met. Rows naming two blocks at one height are contradicted without any evidence: no
+  chain holds both. Otherwise a contradiction stands on the receipts alone only when the side's
+  rows name the evidence's hash. Then a row's `blockTimestamp` contradicts too unless
   `LassoCore.LogCompare.seconds/1` reads it as the header's timestamp, and one that cannot be
-  read leaves the block `:unproven`. A side with no rows there, or rows naming another
-  hash, is `:confirm`: contradicted only once its own upstream's header read now by number names
-  that hash. Late, missing or unreadable evidence, rows past the receipts or proven only by a
-  bloom, and transaction hashes the receipts disagree with are `:unproven`.
+  read leaves the block `:unproven` when nothing else is wrong; a row that spells the key in
+  another case too is held to every value it gives. Where no row
+  names another hash, a row with a field the proof cannot read contradicts verified receipts,
+  unless its hash and transaction index read and put it past them: no log there has such a
+  field, and a row passed over could hide one altered or missing. A side with
+  no rows there, or rows naming another hash, is `:confirm`: these receipts
+  are of a block it never named, so they disprove nothing. Late, missing or unreadable evidence,
+  rows past the receipts or proven only by a bloom, and transaction hashes the receipts disagree
+  with are `:unproven`.
   """
   @spec proven(selector(), evidence() | nil, map(), [map()] | :unreadable) ::
           :matched | :contradicted | :confirm | :unproven
   def proven(_selector, _evidence, _filter, :unreadable), do: :unproven
 
   def proven(selector, evidence, filter, rows) do
-    hash = evidence_hash(evidence)
-    named? = hash != nil and named_hash(rows) == hash
+    case block_hashes(rows) do
+      [_, _ | _] -> :contradicted
+      _one_or_none -> proven_block(selector, evidence, filter, rows)
+    end
+  end
 
-    case named? and timestamps(rows, evidence_timestamp(evidence)) do
-      :unreadable -> :unproven
-      :other -> :contradicted
-      _same -> proven_receipts(selector, evidence, filter, rows, named?)
+  @doc "The different blocks these rows of one height name; an unreadable hash names none."
+  @spec block_hashes([map()]) :: [<<_::256>>]
+  def block_hashes(rows), do: :lists.uniq(:lists.flatmap(&readable_hash/1, rows))
+
+  defp readable_hash(row) do
+    case row_hash(row) do
+      {:ok, hash} -> [hash]
+      :error -> []
+    end
+  end
+
+  @doc "Whether a row naming the block under `hash` gives a time other than its header's."
+  @spec misdated?([map()], <<_::256>>, non_neg_integer()) :: boolean()
+  def misdated?(rows, hash, timestamp) do
+    timestamps(naming(rows, hash), timestamp) == :other
+  end
+
+  defp naming(rows, hash), do: :lists.filter(fn row -> row_hash(row) == {:ok, hash} end, rows)
+
+  defp proven_block(selector, evidence, filter, rows) do
+    named = naming(rows, evidence_hash(evidence))
+    named? = rows != [] and length(named) == length(rows)
+    dated = timestamps(named, evidence_timestamp(evidence))
+
+    case dated != :other and proven_receipts(selector, evidence, filter, rows, named?) do
+      false -> :contradicted
+      :matched when dated == :unreadable -> :unproven
+      verdict -> verdict
     end
   end
 
@@ -305,32 +338,50 @@ defmodule LassoCore.LogEvidence do
       {:unverified, :different_block} ->
         :confirm
 
+      {:unverified, :malformed_answer} ->
+        if held_to?(evidence, rows), do: :contradicted, else: :unproven
+
       _unproven ->
         :unproven
     end
   end
 
+  # Whether a row that does not read is judged by these receipts, as it is when none names a block
+  # other than theirs.
+  defp held_to?({:verified, %{hash: hash}}, rows),
+    do: :lists.all(fn row -> row_hash(row) in [{:ok, hash}, :error] end, rows)
+
+  defp held_to?(_evidence, _rows), do: false
+
   # Rows naming the evidence's block are held to its header's timestamp; a row without one says
-  # nothing about it.
+  # nothing about it, and one that can't be read hides no false one beside it.
   defp timestamps(rows, timestamp) when is_integer(timestamp),
     do: :lists.foldl(&row_timestamp(&1, &2, timestamp), :same, rows)
 
   defp timestamps(_rows, _timestamp), do: :same
 
-  defp row_timestamp(_row, :unreadable, _timestamp), do: :unreadable
+  defp row_timestamp(_row, :other, _timestamp), do: :other
 
   defp row_timestamp(row, acc, timestamp) do
     case Map.get(row, "blockTimestamp") do
-      nil ->
-        acc
-
-      value ->
-        case quantity(value) do
-          {:ok, value} -> if LogCompare.seconds(value) == timestamp, do: acc, else: :other
-          :error -> :unreadable
-        end
+      {:spelled, values} -> :lists.foldl(&held_time(&1, &2, timestamp), acc, values)
+      value -> held_time(value, acc, timestamp)
     end
   end
+
+  defp held_time(_value, :other, _timestamp), do: :other
+  defp held_time(nil, acc, _timestamp), do: acc
+
+  defp held_time(value, acc, timestamp) do
+    case quantity(value) do
+      {:ok, value} -> if same_time?(value, timestamp), do: acc, else: :other
+      :error -> :unreadable
+    end
+  end
+
+  # Both are read alike, so a chain whose own headers count milliseconds convicts no honest row.
+  defp same_time?(value, timestamp),
+    do: LogCompare.seconds(value) == LogCompare.seconds(timestamp)
 
   defp evidence_timestamp({kind, %{timestamp: timestamp}}) when kind in [:verified, :ruled_out],
     do: timestamp

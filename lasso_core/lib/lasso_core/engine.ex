@@ -60,17 +60,23 @@ defmodule LassoCore.Engine do
   distinct operators. The lane is the serial walk above, unchanged. Beside its first dispatch
   the Engine reserves one send outside the lane's `max_sends` and dispatches the peer:
   `{:dispatch, id, :quorum, :peer, :request, deadline}`. The runner resolves `:peer` and
-  reports an accepted answer as `{:ok, route, %{log_check: {:matched, blocks}, operator: operator}}`:
+  reports an accepted answer as `{:ok, route, %{log_check: {:matched, blocks}, operator: operator}}`,
+  with the answering provider's tracked head as `head` when known:
   its block digests travel only inside a filter check that matched, so an answer that was not
-  checked carries none and reads as unreadable, and one that failed the check is a failure. A
+  checked carries none and reads as unreadable, which is a dispute when only the lane's does.
+  One too large to read reports `log_check: :too_large` and is served at once, and one that
+  failed the check is a failure. A
   lane answer that missing-block recovery may replace carries the same facts as a fifth element,
   `{:missing_block, route, answer, evidence, facts}`, and recovery runs as it does alone; the
   answer settled is the one recovery serves, with the ending it would have had. A cancelled lane
   attempt is never an answer to settle: the lane ends with the reply it would have had alone,
   unless it restores an original answer, which is still settled. A peer refused before sending
-  returns its reservation. `LassoCore.Engine.Quorum` decides settlement from the held answers, and a
-  difference sends one proof, `{:dispatch, id, :evidence, :none, {:log_proof, blocks}, until}`,
-  which spends no send and reports `{:log_proof, %{lane: [verdict], peer: [verdict]}}`. A wait
+  returns its reservation, and one that ended without reporting is `:lost`: its send counts, and
+  it leaves no error to answer with. `LassoCore.Engine.Quorum` decides settlement from the held
+  answers, and a difference sends one proof,
+  `{:dispatch, id, :evidence, :none, {:log_proof, blocks}, until}`,
+  which spends no send and reports `{:log_proof, %{lane: [verdict], peer: [verdict], facts: facts}}`;
+  one reported at or after `until` is late. A wait
   emits `{:timer, at_us}`, which replaces any earlier timer; the runner delivers `:timeout` at
   the earlier of the timer and the deadline. The finish adds `log_quorum: verdict`; at the
   finish the shell releases every accepted answer except the one the reply names.
@@ -82,6 +88,7 @@ defmodule LassoCore.Engine do
 
   @recovery_margin_us 25_000
   @range_priority 3
+  @exhausted [:no_candidate, :fallback_exhausted, :dispatch_budget_exhausted]
   @result_evidence %{
     missing_block: [:recovery],
     block_not_available: [:head_window, :exhaustion],
@@ -262,8 +269,12 @@ defmodule LassoCore.Engine do
        do: finish(state, original, :winner)
 
   # A terminal failure answers with its own error. Range advice replaces it only at the deadline.
-  defp record(state, id, {:failure, _, category, :terminal, _}, _now_us),
-    do: finish(state, terminal_error(hold_error(state, id, category)), :winner)
+  # Under quorum a terminal lane error ends the request at once, as it would without a peer.
+  defp record(%{quorum: %{lane: :open}} = state, id, {:failure, _, _, :terminal, _}, _),
+    do: unanswered(state, {:held, id, :as_is}, :winner, true)
+
+  defp record(state, id, {:failure, _, _, :terminal, _}, _now_us),
+    do: finish(state, {:held, id, :as_is}, :winner)
 
   defp record(
          state,
@@ -275,10 +286,8 @@ defmodule LassoCore.Engine do
     fallback(hold_error(state, id, category), {:steered, order, decision}, now_us)
   end
 
-  defp record(state, id, {:failure, _, category, :fallback, evidence}, now_us) do
-    cap = if category == :log_range_limit, do: Map.get(evidence, :range_cap)
-    fallback(hold_error(state, id, category, cap), [], now_us)
-  end
+  defp record(state, id, {:failure, _, category, :fallback, evidence}, now_us),
+    do: fallback(hold_error(state, id, category, evidence), [], now_us)
 
   # Under quorum an accepted lane answer goes to settlement before the request finishes.
   defp record(%{quorum: %{}} = state, id, {:ok, _route, facts}, now_us),
@@ -467,19 +476,23 @@ defmodule LassoCore.Engine do
   defp settle(state, {:local, reason}),
     do: finish(state, choose_error(state, reason), {:settled, reason})
 
-  defp hold_error(state, id, category, cap \\ nil) do
-    priority = error_priority(category)
-    %{preferred_error: preferred, method_rejected: rejected} = state
+  # Range refusals rank first; between two, the wider cap wins, and on equal caps the earlier
+  # send, so a compared request's two concurrent first sends hold the same error whichever
+  # arrives first.
+  defp hold_error(state, id, category, evidence \\ %{}) do
+    priority = error_priority(state, category, evidence)
+    cap = if category == :log_range_limit, do: Map.get(evidence, :range_cap)
+    %{preferred_error: preferred, method_rejected: rejected, last_failure: last} = state
 
     preferred =
       case preferred do
         {rank, _, _} when rank > priority ->
           preferred
 
-        {@range_priority, _, old_cap}
-        when priority == @range_priority and
-               (cap == nil or (is_integer(old_cap) and cap <= old_cap)) ->
-          preferred
+        {@range_priority, held, old_cap} when priority == @range_priority ->
+          if wider?(cap, old_cap) or (cap == old_cap and id < held),
+            do: {priority, id, cap},
+            else: preferred
 
         _ when priority > 0 ->
           {priority, id, cap}
@@ -489,8 +502,27 @@ defmodule LassoCore.Engine do
       end
 
     rejected = category == :method_not_found and rejected != false
-    %{state | last_failure: {id, category}, preferred_error: preferred, method_rejected: rejected}
+
+    %{
+      state
+      | last_failure: later(last, {id, category}),
+        preferred_error: preferred,
+        method_rejected: rejected
+    }
   end
+
+  # The last failure is the one from the latest send, whichever arrives last.
+  defp later({held, _} = last, {id, _}) when held > id, do: last
+  defp later(_last, failure), do: failure
+
+  defp wider?(cap, old_cap), do: is_integer(cap) and (old_cap == nil or cap > old_cap)
+
+  # In a compared request, a refusal of the range's width or of its result's size ranks with range
+  # advice, so the comparison's extra send never puts another provider's error in its place.
+  defp error_priority(%{quorum: %{settings: _}}, _category, %{refusal: true}),
+    do: @range_priority
+
+  defp error_priority(_state, category, _evidence), do: error_priority(category)
 
   # A profile rule can make a shared instance's error definitive for that profile
   # while the shared classification still allows fallback.
@@ -508,8 +540,6 @@ defmodule LassoCore.Engine do
   defp error_priority(:log_range_limit), do: @range_priority
 
   defp error_priority(_category), do: 0
-
-  defp terminal_error(%{last_failure: {id, _}}), do: {:held, id, :as_is}
 
   defp choose_error(_state, {:request, :caller_abandoned} = reason), do: {:local, reason}
 
@@ -567,6 +597,15 @@ defmodule LassoCore.Engine do
 
   defp choose_error(state, :fallback_exhausted), do: choose_error(state, :no_candidate)
 
+  # A compared request's peer leaves the lane's walk, so the lane can run out of candidates
+  # after a failure the walk without comparison would have answered with.
+  defp choose_error(
+         %{quorum: %{settings: _}, sends: sends, last_failure: {id, category}},
+         :no_candidate
+       )
+       when sends > 0 and category != :method_not_found,
+       do: {:held, id, :as_is}
+
   defp choose_error(%{sends: 0, budget_retry_at_us: at}, :no_candidate) when is_integer(at),
     do: {:local, {:upstream_request_budget_exhausted, at}}
 
@@ -592,9 +631,9 @@ defmodule LassoCore.Engine do
   end
 
   # A lane that ends without an answer to compare goes to settlement with its own reply.
-  defp unanswered(%{now_us: now_us, sends: sends} = state, reply, reason) do
+  defp unanswered(%{now_us: now_us, sends: sends} = state, reply, reason, terminal \\ false) do
     {cancel, ending} = ending(state, reply, reason)
-    failed = %{reply: reply, cancel: cancel, ending: ending, sent: sends > 0}
+    failed = %{reply: reply, cancel: cancel, ending: ending, sent: sends > 0, terminal: terminal}
     conclude(state, {:failed, failed}, ending, now_us)
   end
 
@@ -647,12 +686,31 @@ defmodule LassoCore.Engine do
     case role do
       :quorum ->
         state = %{state | reserved: if(released?(result), do: 0, else: 1)}
+        %{quorum: quorum} = state = peer_error(state, id, result)
         settle_quorum(%{state | quorum: Quorum.peer(quorum, peer(id, result))}, now_us)
 
       :evidence ->
-        settle_quorum(%{state | quorum: Quorum.proven(quorum, result)}, now_us)
+        settle_quorum(%{state | quorum: Quorum.proven(quorum, result, now_us)}, now_us)
     end
   end
+
+  # A peer's failure ranks in the lane's error choice as another candidate's would, so a lane
+  # that ran out of candidates answers with the error the whole walk would have chosen.
+  defp peer_error(state, id, {:failure, _, category, _, evidence}) do
+    state = hold_error(state, id, category, evidence)
+
+    case state do
+      %{quorum: %{lane: {:failed, %{terminal: false, ending: ending} = failed}} = quorum}
+      when ending in @exhausted ->
+        failed = %{failed | reply: choose_error(state, ending)}
+        %{state | quorum: %{quorum | lane: {:failed, failed}}}
+
+      _lane ->
+        state
+    end
+  end
+
+  defp peer_error(state, _id, _result), do: state
 
   defp released?({:predispatch, _, _, _}), do: true
   defp released?({:failure, _, _, _, %{budget_effect: :release}}), do: true
@@ -663,12 +721,14 @@ defmodule LassoCore.Engine do
   defp peer(_id, {:predispatch, _, reason, _}), do: {:unavailable, {:peer_refused, reason}}
   defp peer(_id, {:failure, _, :log_range_limit, _, _}), do: {:unavailable, :peer_range}
   defp peer(id, {:failure, _, _, _, _}), do: {:failed, id}
+  defp peer(_id, :lost), do: {:unavailable, :peer_failed}
   defp peer(_id, _no_answer), do: {:unavailable, :peer_no_answer}
 
   defp answer(id, facts) do
     blocks =
       case facts do
         %{log_check: {:matched, blocks}} -> blocks
+        %{log_check: :too_large} -> :too_large
         _unchecked -> :unreadable
       end
 
@@ -678,7 +738,13 @@ defmodule LassoCore.Engine do
         _unnamed -> :unknown
       end
 
-    {:answer, id, blocks, operator}
+    head =
+      case facts do
+        %{head: head} when is_integer(head) -> head
+        _untracked -> :unknown
+      end
+
+    {:answer, id, blocks, operator, head}
   end
 
   defp conclude(

@@ -3468,8 +3468,13 @@ defmodule Lasso.Integration.LogEvidenceTest do
     refute Map.has_key?(check, "evidence_basis")
   end
 
-  test "a wide range is served unchanged as unverified", %{chain: chain} do
-    add_upstreams(chain, [{"a", bad(:omitted), block()}, {"b", expected(), block()}])
+  test "a wide range from one operator is served unchanged as unverified", %{chain: chain} do
+    one_host = %{host: "127.0.0.1"}
+
+    add_upstreams(chain, [
+      {"a", bad(:omitted), block(), one_host},
+      {"b", expected(), block(), one_host}
+    ])
 
     filter = %{"address" => @wanted, "fromBlock" => hex(number() - 4), "toBlock" => hex(number())}
     assert %{"result" => result} = get_logs(chain, filter, nil, false)
@@ -3525,24 +3530,26 @@ defmodule Lasso.Integration.LogEvidenceTest do
   end
 
   describe "the named blocks of two wide answers" do
-    # In each case a's rows name a block that b, answering honestly from another fork, left out,
-    # and c alone serves that block's receipts.
+    # In each case a's rows name a block where b has none. Each upstream is its own operator, and
+    # a proof reads its evidence from the answering operators last.
 
-    test "a side whose own header names another block leaves both sides unproven there", %{
-      chain: chain
-    } do
+    test "receipts match the rows, and each side's own header is only a fact", %{chain: chain} do
       add_upstreams(chain, [
         {"a", [], block()},
         {"b", [], invented(:empty_bloom)},
         {"c", [], block()}
       ])
 
-      assert {%{lane: [:unproven], peer: [:unproven]}, _ms} =
+      assert {%{lane: [:matched], peer: [:unproven], facts: facts}, _ms} =
                prove(chain, [{number(), {:only, :lane}}])
 
+      none = %{lane: [], peer: []}
+      reached = %{lane: [number()], peer: [number()]}
+      assert facts == %{missing: none, reached: reached, forked: none, cut: false}
+
       calls = calls()
+      assert calls[{"a", "eth_getBlockByNumber"}] == 1
       assert calls[{"b", "eth_getBlockByNumber"}] == 1
-      refute Map.has_key?(calls, {"a", "eth_getBlockByNumber"})
       refute Map.has_key?(calls, {"c", "eth_getBlockByNumber"})
     end
 
@@ -3555,7 +3562,9 @@ defmodule Lasso.Integration.LogEvidenceTest do
         {"c", [], block()}
       ])
 
-      assert {%{peer: [:unproven]}, ms} = prove(chain, [{number(), {:only, :lane}}], 400)
+      assert {%{peer: [:unproven], facts: %{cut: true}}, ms} =
+               prove(chain, [{number(), {:only, :lane}}], 400)
+
       assert ms >= 390 and ms < 900
     end
 
@@ -3564,7 +3573,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
       slow = {:slow_at, other_block()["header"]["hash"], 1_000, blocks}
       add_upstreams(chain, [{"a", [], blocks}, {"b", [], blocks}, {"c", [], slow}])
 
-      assert {%{peer: [:contradicted]}, _ms} = prove(chain, [{number(), {:only, :lane}}])
+      assert {%{lane: [:matched]}, _ms} = prove(chain, [{number(), {:only, :lane}}])
       assert calls()[{"b", "eth_getBlockByNumber"}] == 1
 
       handler = "late-header-#{chain}"
@@ -3581,51 +3590,16 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
       on_exit(fn -> :telemetry.detach(handler) end)
 
-      # The first block's evidence is cached; the second's is still out at the deadline.
+      # The first block's evidence is cached; the second's is still out at the deadline. Own
+      # headers are read at the start, beside the evidence, so the cached block still counts.
       both = [{other_number(), {:only, :lane}}, {number(), {:only, :lane}}]
       lane = other_block()["logs"] ++ all_logs()
 
-      assert {%{peer: [:unproven, :unproven]}, ms} = prove(chain, both, 150, lane)
+      assert {%{lane: [:unproven, :matched]}, ms} = prove(chain, both, 150, lane)
       # Each wait rounds down to whole milliseconds, so it can end just before the deadline.
       assert ms >= 140
+      flush_reads()
       refute_receive {:read, "eth_getBlockByNumber"}, 150
-    end
-
-    test "a third upstream's header naming another hash leaves a side unproven", %{
-      chain: chain
-    } do
-      split = {:blocks, [{hex(number()), invented(:empty_bloom)}, {"0x0", block()}]}
-
-      add_upstreams(chain, [
-        {"a", [], block()},
-        {"b", [], block()},
-        {"c", [], split},
-        {"d", [], split}
-      ])
-
-      assert {%{lane: [:matched], peer: [:unproven]}, _ms} =
-               prove(chain, [{number(), {:only, :lane}}])
-    end
-
-    for {third, wait_ms} <- [
-          {quote(do: block()), 3_000},
-          {quote(do: {:slow, 1_000, block()}), 400}
-        ] do
-      test "a third upstream's header that is #{if wait_ms == 400, do: "late", else: "the same"} lets the own header convict",
-           %{chain: chain} do
-        add_upstreams(chain, [
-          {"a", [], block()},
-          {"b", [], block()},
-          {"c", [], block()},
-          {"d", [], unquote(third)}
-        ])
-
-        assert {%{lane: [:matched], peer: [:contradicted]}, ms} =
-                 prove(chain, [{number(), {:only, :lane}}], unquote(wait_ms))
-
-        assert ms < unquote(wait_ms) + 500
-        assert calls()[{"d", "eth_getBlockByNumber"}] == 1
-      end
     end
 
     test "a side whose rows are not read by the deadline is unproven", %{chain: chain} do
@@ -3651,39 +3625,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
                prove(chain, [{number(), {:only, :lane}}], 3_000, all_logs(), nested)
     end
 
-    test "only the evidence's supplier confirming the block leaves an honest side unproven", %{
-      chain: chain
-    } do
-      add_upstreams(chain, [{"a", [], :error}, {"b", [], :error}, {"c", [], block()}])
-
-      assert {%{lane: [:matched], peer: [:unproven]}, _ms} =
-               prove(chain, [{number(), {:only, :lane}}])
-
-      refute Map.has_key?(calls(), {"c", "eth_getBlockByNumber"})
-    end
-
-    test "the side whose rows named the block never confirms it against the other", %{
-      chain: chain
-    } do
-      add_upstreams(chain, [{"a", [], block()}, {"b", [], :error}, {"c", [], block()}])
-
-      assert {%{lane: [:matched], peer: [:unproven]}, _ms} =
-               prove(chain, [{number(), {:only, :lane}}])
-
-      refute Map.has_key?(calls(), {"a", "eth_getBlockByNumber"})
-    end
-
-    test "a side whose own header names the block it left out is contradicted", %{chain: chain} do
-      add_upstreams(chain, [{"a", [], block()}, {"b", [], block()}, {"c", [], block()}])
-
-      assert {%{lane: [:matched], peer: [:contradicted], facts: %{own_source: own}}, _ms} =
-               prove(chain, [{number(), {:only, :lane}}])
-
-      assert own == %{lane: [], peer: []}
-      assert calls()[{"b", "eth_getBlockByNumber"}] == 1
-    end
-
-    test "two blocks to confirm take about as long as one", %{chain: chain} do
+    test "two blocks take about as long as one", %{chain: chain} do
       blocks = {:blocks, [{hex(number()), block()}, {hex(other_number()), other_block()}]}
 
       add_upstreams(chain, [{"a", [], blocks}, {"b", [], {:slow, 400, blocks}}, {"c", [], blocks}])
@@ -3691,22 +3633,15 @@ defmodule Lasso.Integration.LogEvidenceTest do
       both = [{other_number(), {:only, :lane}}, {number(), {:only, :lane}}]
       lane = other_block()["logs"] ++ all_logs()
 
-      assert {%{lane: [:matched, :matched], peer: [:contradicted, :contradicted]}, ms} =
+      assert {%{lane: [:matched, :matched], facts: %{reached: reached}}, ms} =
                prove(chain, both, 3_000, lane)
+
+      assert Enum.sort(reached.peer) == Enum.sort([other_number(), number()])
 
       assert ms < 700
     end
 
-    test "evidence from a side's own upstream is named in the facts", %{chain: chain} do
-      add_upstreams(chain, [{"a", [], block()}, {"b", [], :error}])
-
-      assert {%{lane: [:matched], peer: [:unproven], facts: %{own_source: own}}, _ms} =
-               prove(chain, [{number(), {:only, :lane}}])
-
-      assert own == %{lane: [number()], peer: []}
-    end
-
-    test "a side whose own header read fails is never convicted by another upstream's", %{
+    test "a side whose own header read fails is neither missing the block nor at it", %{
       chain: chain
     } do
       add_upstreams(chain, [
@@ -3716,37 +3651,10 @@ defmodule Lasso.Integration.LogEvidenceTest do
         {"d", [], block()}
       ])
 
-      assert {%{lane: [:matched], peer: [:unproven]}, _ms} =
+      assert {%{lane: [:matched], peer: [:unproven], facts: facts}, _ms} =
                prove(chain, [{number(), {:only, :lane}}])
-    end
 
-    test "forked rows with the lane's own header failing leave the lane unproven", %{
-      chain: chain
-    } do
-      forged = invented(:absent_log)
-
-      add_upstreams(chain, [
-        {"a", [], :error},
-        {"b", [], forged},
-        {"c", [], forged},
-        {"d", [], forged}
-      ])
-
-      assert {%{lane: [:unproven]}, _ms} =
-               prove(chain, [{number(), :fork}], 3_000, all_logs(), all_rows(forged))
-    end
-
-    for {liar, honest, expected} <- [
-          {:peer, :lane, quote(do: %{lane: [:matched], peer: [:contradicted]})},
-          {:lane, :peer, quote(do: %{lane: [:contradicted], peer: [:matched]})}
-        ] do
-      test "a #{liar} on another fork is contradicted by its own header", %{chain: chain} do
-        add_upstreams(chain, [{"a", [], block()}, {"b", [], block()}, {"c", [], block()}])
-        rows = %{unquote(honest) => all_logs(), unquote(liar) => all_rows(invented(:absent_log))}
-
-        assert {unquote(expected), _ms} =
-                 prove(chain, [{number(), :fork}], 3_000, rows.lane, rows.peer)
-      end
+      assert facts.missing.peer == [] and facts.reached.peer == []
     end
 
     test "with verify_logs off nothing is read", %{chain: chain} do
@@ -4020,11 +3928,6 @@ defmodule Lasso.Integration.LogEvidenceTest do
   # The rows a provider would answer for @absent from the block `invented(:absent_log)` describes.
   defp forged_rows, do: rows_of(invented(:absent_log), @absent)
 
-  # Every row a provider would answer from `block`.
-  defp all_rows(%{"header" => header, "receipts" => receipts}) do
-    for receipt <- receipts, log <- receipt["logs"], do: Map.put(log, "blockHash", header["hash"])
-  end
-
   # The rows a provider would answer for `address` from `block`.
   defp rows_of(%{"header" => header, "receipts" => receipts}, address) do
     for receipt <- receipts,
@@ -4230,5 +4133,13 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     assert response.status == 200
     Jason.decode!(response.body)
+  end
+
+  defp flush_reads do
+    receive do
+      {:read, _method} -> flush_reads()
+    after
+      0 -> :ok
+    end
   end
 end

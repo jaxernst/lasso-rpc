@@ -353,6 +353,20 @@ defmodule Lasso.Core.Transport.UpstreamAdmissionTest do
     end
   end
 
+  test "concurrent sends that leave half the burst spend at most half of it" do
+    bucket = UpstreamAdmission.new_budget(%{requests_per_second: 1, burst: 10}, "budgeted")
+
+    admitted =
+      1..40
+      |> Task.async_stream(fn _ -> UpstreamAdmission.admit_budget(bucket, :http, :half) end,
+        max_concurrency: 40
+      )
+      |> Enum.count(&(&1 == {:ok, :ok}))
+
+    assert admitted == 5
+    assert UpstreamAdmission.admit_budget(bucket, :http) == :ok
+  end
+
   defp await_stat(key, value, attempts \\ 100)
 
   defp await_stat(_key, _value, 0), do: flunk("admission statistic did not converge")

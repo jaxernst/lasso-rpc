@@ -9,6 +9,7 @@ defmodule Lasso.RPC.RequestRunner do
     Channel,
     ExecutionEnding,
     LogEvidence,
+    LogQuorum,
     MissingBlock,
     NullRecovery,
     ProviderCapacity,
@@ -65,11 +66,13 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp selected({:selected, :some, :ok}, %{source: {_, remaining}, ctx: ctx} = walk) do
     ctx = RequestContext.mark_upstream_start(ctx)
+    range = LogQuorum.engaged(ctx)
+    ctx = if range, do: LogQuorum.digest_on_read(ctx), else: ctx
 
     policy = %{
       max_sends: ctx.request.budget.dispatch_limit,
       hedge_after_us: :none,
-      settle: :first_accepted,
+      settle: if(range, do: {:log_quorum, LogQuorum.settings()}, else: :first_accepted),
       dispatched_error: SignedSend.dispatched_error(ctx)
     }
 
@@ -78,6 +81,7 @@ defmodule Lasso.RPC.RequestRunner do
     state = %{
       walk: %{walk | ctx: ctx},
       engine: engine,
+      quorum: if(range, do: %{peer: :none, lane: nil, timer: :none}),
       attempts: %{},
       capacity_adapter: ProviderCapacity.configured(),
       fallback: nil,
@@ -88,7 +92,7 @@ defmodule Lasso.RPC.RequestRunner do
       bypass?: false
     }
 
-    result = step(state, {:start, %{}, [], %{}})
+    result = step(state, {:start, if(range, do: %{log_range: range}, else: %{}), [], %{}})
     StaleHedge.maybe_start(remaining, result)
     result
   end
@@ -96,11 +100,40 @@ defmodule Lasso.RPC.RequestRunner do
   defp selected(observation, walk), do: Shell.finish(observation, walk)
 
   defp step(state, event) do
+    {state, waiting} = read_peer(state, event)
     now = System.monotonic_time(:microsecond)
-    {engine, commands} = Engine.step(state.engine, event, now, div(now, 1_000))
+
+    {engine, commands} =
+      Enum.reduce(waiting ++ [event], {state.engine, []}, fn event, {engine, _held} ->
+        Engine.step(engine, event, now, div(now, 1_000))
+      end)
+
     execute_commands(commands, %{state | engine: engine})
   end
 
+  # A peer report already waiting reaches the Engine before the lane's result, so a lane that
+  # fails late is settled against the peer's answer instead of a pending peer. While the lane is
+  # open the Engine only holds on a peer result, so it leaves nothing to run.
+  defp read_peer(
+         %{
+           engine: %{quorum: %{lane: :open}},
+           quorum: %{peer: {:running, id, %{ref: ref} = peer}}
+         } = state,
+         {:result, lane, _result}
+       )
+       when lane != id do
+    receive do
+      {^ref, outcome} ->
+        {state, peer_event} = peer_report(state, id, peer, outcome)
+        {state, [peer_event]}
+    after
+      0 -> {state, []}
+    end
+  end
+
+  defp read_peer(state, _event), do: {state, []}
+
+  defp execute_commands(commands, %{quorum: %{}} = state), do: quorum(commands, state)
   defp execute_commands([command], state), do: execute(command, state)
 
   # The owner has already completed the attempt whose result the guard suppressed.
@@ -124,6 +157,7 @@ defmodule Lasso.RPC.RequestRunner do
 
       {:refused, refusal, walk} ->
         :ok = LogEvidence.close(state.evidence)
+        _state = drop_quorum(state)
         walk = Shell.effect({:release_answer, :held, :profile_not_found}, walk)
         Shell.finish({:capture_refused, refusal}, walk)
 
@@ -158,7 +192,9 @@ defmodule Lasso.RPC.RequestRunner do
       :telemetry.execute([:lasso, :rpc, :runner_send_mismatch], %{count: 1}, metadata)
     end
 
-    finish(reply, ending, state)
+    result = finish(reply, ending, state)
+    :ok = release_replaced(state, reply, result)
+    result
   end
 
   defp action(%{walk: walk} = state, {:next, :demote}),
@@ -199,6 +235,8 @@ defmodule Lasso.RPC.RequestRunner do
             fallback: nil
         }
 
+        state = start_peer(state)
+
         case Shell.caller_and_deadline(ctx, walk.guard) do
           :caller_abandoned -> refuse(state, id, binding, {:request, :caller_abandoned})
           :deadline_exhausted -> refuse(state, id, binding, {:request, :deadline_exhausted})
@@ -209,6 +247,7 @@ defmodule Lasso.RPC.RequestRunner do
         case Shell.caller_and_deadline(ctx, walk.guard) do
           :ok ->
             :ok = LogEvidence.close(state.evidence)
+            state = drop_quorum(state)
             {walk, _attempts} = retire_runner_error(%{walk | ctx: ctx}, state.attempts)
             Shell.finish({:capture_refused, refusal}, walk)
 
@@ -326,7 +365,9 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp send_attempt(state, id, binding, lease) do
     %{walk: walk} = state = start_evidence(state)
+    head = state.quorum && LogQuorum.sent_head(walk.ctx.chain_id, walk.channel)
     {observed, report, walk} = dispatch(walk, lease)
+    report = Map.put(report, :sent_head, head)
     ctx = RequestContext.runner_report(walk.ctx, observed.certainty, report.refused_vendor_groups)
 
     ctx =
@@ -437,10 +478,16 @@ defmodule Lasso.RPC.RequestRunner do
       walk = Shell.effect({:release_answer, :qualified, :caller_abandoned}, state.walk)
       step(%{state | walk: walk}, {:abort, :caller_gone})
     else
+      facts = state.quorum && LogQuorum.facts(walk.attempt, Map.get(report, :sent_head))
+      state = if state.quorum, do: put_in(state.quorum.lane, id), else: state
+
       result =
-        if report.recovery,
-          do: {:missing_block, route, report.answer, report.recovery},
-          else: {:ok, route}
+        case {report.recovery, facts} do
+          {nil, nil} -> {:ok, route}
+          {nil, facts} -> {:ok, route, facts}
+          {recovery, nil} -> {:missing_block, route, report.answer, recovery}
+          {recovery, facts} -> {:missing_block, route, report.answer, recovery, facts}
+        end
 
       step(alternate_null(state, report.answer), {:result, id, result})
     end
@@ -709,8 +756,16 @@ defmodule Lasso.RPC.RequestRunner do
           {attempt, error, failure_kind(walk.ctx, observed), %{}}
       end
 
-    {Map.merge(attempt, %{error: error, kind: kind}), evidence}
+    {Map.merge(attempt, %{error: error, kind: kind}), Map.merge(evidence, refusal(error))}
   end
+
+  # A refusal of the range's width or of its result's size that isn't translated into range
+  # advice, named for the Engine's error choice.
+  defp refusal(%{category: :capability_violation, resolution: %{constraint_claim: claim}})
+       when claim in [:block_span, :result_volume],
+       do: %{refusal: true}
+
+  defp refusal(_error), do: %{}
 
   defp history_refusal?(
          %{request: %{budget: %{execution_safety: :replay_safe}}} = ctx,
@@ -830,6 +885,8 @@ defmodule Lasso.RPC.RequestRunner do
     do: %{state | walk: %{walk | ctx: %{ctx | request: request}}}
 
   defp refuse(state, id, binding, reason, retry \\ nil) do
+    state = peer_unsent(state, :lane_unsent)
+
     state =
       case reason do
         {:request, :caller_abandoned} -> recovered(state, :caller_gone)
@@ -859,6 +916,11 @@ defmodule Lasso.RPC.RequestRunner do
       )
 
   defp alternate_failed(state, _attempt), do: state
+
+  defp discard_recovery(reply, ending, %{walk: walk} = state) do
+    walk = Shell.effect({:release_answer, :held, :null_recovery_discarded}, walk)
+    finish(reply, ending, %{state | recovery: nil, walk: walk})
+  end
 
   # A held logs answer is released when an alternate that matched the evidence replaces it.
   # However else the request ends, a live caller gets it unverified, or the dispute error when
@@ -892,6 +954,15 @@ defmodule Lasso.RPC.RequestRunner do
     Shell.finish(:alternate_replaced, %{walk | attempt: Map.fetch!(attempts, id)})
   end
 
+  # A compared range may serve its peer's answer over a held one the recovery could not replace.
+  defp finish(
+         {:attempt, id} = reply,
+         ending,
+         %{recovery: {alternate, _}, quorum: %{peer: {_tag, id, _peer}}} = state
+       )
+       when alternate != id,
+       do: discard_recovery(reply, ending, state)
+
   # The original is served with its own log evidence finding, not an alternate's.
   defp finish({:attempt, _}, _, %{recovery: {_, decision}, walk: walk} = state),
     do: restore(decision, put_in(walk.ctx.log_evidence, state.recovery_evidence))
@@ -899,10 +970,8 @@ defmodule Lasso.RPC.RequestRunner do
   defp finish({:stopped, :caller_gone}, _, %{recovery: {_, _}, walk: walk}),
     do: restore(:caller_gone, walk)
 
-  defp finish(reply, ending, %{recovery: {_, _}, walk: walk} = state) do
-    walk = Shell.effect({:release_answer, :held, :null_recovery_discarded}, walk)
-    finish(reply, ending, %{state | recovery: nil, walk: walk})
-  end
+  defp finish(reply, ending, %{recovery: {_, _}} = state),
+    do: discard_recovery(reply, ending, state)
 
   defp finish({:attempt, id}, {:recovery_declined, reason}, %{walk: walk, attempts: attempts}),
     do: decline(reason, %{walk | attempt: Map.fetch!(attempts, id)})
@@ -924,6 +993,19 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp finish({:stopped, :caller_gone}, _, %{walk: walk}),
     do: Shell.finish({:stop, :caller_abandoned}, walk)
+
+  defp finish({:local, :log_disputed}, _, %{walk: walk}) do
+    %{ctx: ctx} = Shell.effect(:log_exhaustion, walk)
+
+    ctx =
+      RequestContext.put_terminal_reason(
+        ctx,
+        RequestContext.terminal_reason(ctx) || :providers_exhausted
+      )
+
+    :ok = LogEvidence.disputed(walk.channel, ctx.chain_id)
+    Shell.finish({:return_local_error, :as_is}, %{ctx: ctx, local: LogQuorum.dispute_error()})
+  end
 
   defp finish({:local, reason}, _, %{walk: walk, attempts: attempts, fallback: fallback}) do
     ctx = if fallback, do: note_failure(walk.ctx, Map.fetch!(attempts, fallback)), else: walk.ctx
@@ -1120,4 +1202,221 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp retire_runner_error(walk, attempts), do: {walk, attempts}
+
+  # Under quorum the Engine also dispatches a peer beside the lane's first attempt, a proof and
+  # timers. The lane's attempts run inline as above; the peer's transport runs in a helper whose
+  # report waits in the mailbox until the runner reads it after the lane's answer, at a timer
+  # or at the deadline. The peer's effects all run here, in event order.
+  defp quorum(
+         [{:dispatch, _, :primary, _, _, _} = lane, {:dispatch, id, :quorum, :peer, _, _}],
+         state
+       ),
+       do: execute(lane, put_in(state.quorum.peer, {:due, id}))
+
+  defp quorum([{:dispatch, id, :evidence, :none, {:log_proof, blocks}, until} | timer], state) do
+    state =
+      Enum.reduce(timer, state, fn {:timer, at}, state -> put_in(state.quorum.timer, at) end)
+
+    step(state, {:result, id, prove(state, blocks, until)})
+  end
+
+  defp quorum([{:timer, at}], state), do: await(put_in(state.quorum.timer, at))
+
+  defp quorum([], %{quorum: %{peer: {:refusing, id, reason}}} = state),
+    do: put_in(state.quorum.peer, {:refused, id, reason})
+
+  defp quorum([], state), do: await(state)
+  defp quorum([{:dispatch, _, _, _, :request, _} = lane], state), do: execute(lane, state)
+
+  defp quorum(commands, state) do
+    {[{:finish, %{reply: reply, log_quorum: verdict}} = finish], cancels} =
+      Enum.split_with(commands, &match?({:finish, _}, &1))
+
+    state = Enum.reduce(cancels, state, &cancel/2)
+    state = release_unserved(state, reply)
+
+    outcome = LogQuorum.outcome(verdict, state.engine.quorum, state.quorum)
+    :ok = LogQuorum.report_outcome(state.walk.ctx.chain_id, outcome)
+    ctx = %{state.walk.ctx | log_quorum: outcome}
+
+    execute(finish, %{state | walk: %{state.walk | ctx: ctx}})
+  end
+
+  defp cancel({:cancel, id, _reason}, %{quorum: %{peer: {:running, id, peer}}} = state) do
+    :ok = LogQuorum.stop_peer(peer)
+    put_in(state.quorum.peer, {:cut, id, peer.walk.channel})
+  end
+
+  defp cancel(_cancel, state), do: state
+
+  # A refusal that ends the request without the Engine's finish leaves its comparison to be let
+  # go here.
+  defp drop_quorum(%{quorum: %{peer: peer}} = state),
+    do: {:cancel, peer_id(peer), :capture_refused} |> cancel(state) |> release_unserved(nil)
+
+  defp drop_quorum(state), do: state
+
+  # Every accepted answer the reply does not name is let go once, and so are the error bytes of
+  # every attempt, lane or peer, whose error is not the reply.
+  defp release_unserved(%{attempts: attempts, walk: walk, quorum: quorum} = state, reply) do
+    served =
+      case reply do
+        {:attempt, id} -> id
+        {:held, id, _retry} -> id
+        _other -> nil
+      end
+
+    for id <- [quorum.lane, peer_id(quorum.peer)],
+        id != nil and id != served,
+        %{decision: {:ok, _}} = attempt <- [Map.get(attempts, id)] do
+      Shell.effect({:release_answer, :qualified, :log_quorum_unserved}, %{walk | attempt: attempt})
+    end
+
+    for {id, %{error: %{}, outcome: outcome}} <- attempts,
+        id != served,
+        do: Capacity.release(outcome, :log_quorum_unserved)
+
+    state
+  end
+
+  # A compared request's served error, such as the peer's, need not be the last one its context
+  # holds, so its bytes are let go here unless the reply still carries them.
+  defp release_replaced(%{quorum: %{}, attempts: attempts}, {:held, id, _retry}, result) do
+    with %{error: %{}, outcome: outcome} <- Map.get(attempts, id),
+         true <- Capacity.lease(outcome) != Capacity.lease(result) do
+      Capacity.release(outcome, :translated_or_replaced)
+    else
+      _carried -> :ok
+    end
+  end
+
+  defp release_replaced(_state, _reply, _result), do: :ok
+
+  defp peer_id({_tag, id, _peer}), do: id
+  defp peer_id(_peer), do: nil
+
+  defp start_peer(%{quorum: %{peer: {:due, id}}, walk: walk} = state) do
+    case LogQuorum.start_peer(walk, state.capacity_adapter) do
+      {:ok, peer, ctx} ->
+        %{put_in(state.quorum.peer, {:running, id, peer}) | walk: %{walk | ctx: ctx}}
+
+      {:refused, reason, _ctx} ->
+        peer_refused(state, id, reason)
+    end
+  end
+
+  defp start_peer(state), do: state
+
+  # A peer the lane never reached a candidate for is refused first, so its reservation returns.
+  defp peer_unsent(%{quorum: %{peer: {:due, id}}} = state, reason),
+    do: peer_refused(state, id, reason)
+
+  defp peer_unsent(state, _reason), do: state
+
+  # The Engine answers a peer refused before its send with no command, and the lane goes on.
+  defp peer_refused(state, id, reason) do
+    state = put_in(state.quorum.peer, {:refusing, id, reason})
+    step(state, {:result, id, {:predispatch, :peer, reason, nil}})
+  end
+
+  defp await(%{quorum: %{peer: {:running, id, %{ref: ref, monitor: monitor} = peer}}} = state) do
+    receive do
+      {^ref, outcome} ->
+        {state, event} = peer_report(state, id, peer, outcome)
+        step(state, event)
+
+      {:DOWN, ^monitor, :process, _pid, _reason} ->
+        {state, event} = peer_lost(state, id, peer)
+        step(state, event)
+    after
+      wait_ms(state) -> timeout(state)
+    end
+  end
+
+  defp await(state) do
+    Process.sleep(wait_ms(state))
+    timeout(state)
+  end
+
+  defp wait_ms(%{quorum: %{timer: timer}, walk: %{ctx: ctx}}) do
+    until = min(timer, RequestContext.deadline_us(ctx))
+    max(div(until - System.monotonic_time(:microsecond) + 999, 1_000), 0)
+  end
+
+  defp timeout(%{walk: walk} = state) do
+    state = put_in(state.quorum.timer, :none)
+
+    if Shell.caller_and_deadline(walk.ctx, walk.guard) == :caller_abandoned,
+      do: step(state, {:abort, :caller_gone}),
+      else: step(state, :timeout)
+  end
+
+  defp peer_lost(state, id, peer) do
+    :ok = LogQuorum.lose_peer(peer)
+    {put_in(state.quorum.peer, {:lost, id, peer.walk.channel}), {:result, id, :lost}}
+  end
+
+  defp peer_report(state, id, peer, outcome) do
+    Process.demonitor(peer.monitor, [:flush])
+
+    case LogQuorum.take_peer(outcome, peer) do
+      :ok -> peer_settled(state, id, peer, outcome)
+      {:error, _released} -> peer_lost(state, id, peer)
+    end
+  end
+
+  defp peer_settled(%{walk: walk} = state, id, peer, outcome) do
+    {observed, report, peer_walk} = LogQuorum.settle_peer(outcome, peer, walk.ctx)
+    state = %{state | walk: %{walk | ctx: peer_walk.ctx}}
+    state = put_in(state.quorum.peer, {:settled, id, peer_walk.channel})
+
+    cond do
+      report.disposition == :ok ->
+        state = record(state, observed, %{outcome: :success, category: nil, code: nil})
+        state = %{state | attempts: Map.put(state.attempts, id, peer_walk.attempt)}
+        facts = LogQuorum.facts(peer_walk.attempt, peer.sent_head)
+        {state, {:result, id, {:ok, observed.route, facts}}}
+
+      Ending.authoritative_not_dispatched?(observed.ending) ->
+        %{channel: channel} = peer_walk
+
+        budget =
+          Budget.release_peer_dispatch(
+            state.walk.ctx.request.budget,
+            channel.instance_id,
+            channel.transport
+          )
+
+        state = request(state, %{state.walk.ctx.request | budget: budget})
+
+        {state, {:result, id, {:predispatch, :peer, {:route, {:attempt_refused, :unsent}}, nil}}}
+
+      true ->
+        {attempt, translation} = failure(peer_walk, observed, report.details)
+        state = record_failure(state, observed, attempt, translation)
+        state = %{state | attempts: Map.put(state.attempts, id, attempt)}
+
+        {state,
+         {:result, id, {:failure, observed.route, attempt.error.category, :fallback, translation}}}
+    end
+  end
+
+  # The proof reads the answers the Engine compared, which recovery may have restored.
+  defp prove(
+         %{
+           engine: %{quorum: %{lane: {:answer, lane, _, _, _}, peer: {:answer, peer, _, _, _}}},
+           attempts: attempts,
+           walk: walk
+         },
+         blocks,
+         until
+       ) do
+    sides =
+      for {side, id} <- [lane: lane, peer: peer], into: %{} do
+        %{channel: channel, decision: {:ok, answer}} = Map.fetch!(attempts, id)
+        {side, {channel, answer.raw_bytes}}
+      end
+
+    LogEvidence.prove(walk.ctx, sides, hd(walk.ctx.params), blocks, until)
+  end
 end

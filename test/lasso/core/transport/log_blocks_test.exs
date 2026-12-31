@@ -5,12 +5,13 @@ defmodule Lasso.Core.Transport.LogBlocksTest do
   `UpstreamResponse.parse_unary/3` and compared by `LassoCore.LogCompare.compare/3`.
 
   Spellings the digest reads as equal: extra keys, no `blockTimestamp`, key order, hex case,
-  `removed: false` beside no `removed`, JSON whitespace and string escapes. Spellings that cost
-  a proof of their block, never a verdict of agreement: a case variant of a known key, a key
-  given twice, a quantity that is not a hex string or has leading zeros, upper-case hex that is
-  not valid hex, null or nested topics, more than four topics and a `removed` that is not a
-  boolean. A `blockNumber` the digest cannot read, a pending log among them, leaves the whole
-  answer unreadable.
+  `removed: false` beside no `removed` or a null one, JSON whitespace and string escapes.
+  Spellings that count as a difference, since they can hide one: a case variant of a known key, a
+  key given twice, a quantity that is not a hex string or has leading zeros, upper-case hex that
+  is not valid hex, null or nested topics, more than four topics and a `removed` that is not a
+  boolean. An odd `blockTimestamp` leaves its block unread, and its rows compared all the same. A
+  `blockNumber` the digest cannot read, a pending log among them, leaves the whole answer
+  unreadable.
   """
   use ExUnit.Case, async: true
 
@@ -44,6 +45,7 @@ defmodule Lasso.Core.Transport.LogBlocksTest do
       {"an upper-case 0X prefix", :upper_prefix},
       {"key order", :key_order},
       {"no removed: false", :no_removed},
+      {"a null removed", :null_removed},
       {"JSON whitespace", :whitespace},
       {"string escapes", :escapes}
     ]
@@ -108,13 +110,13 @@ defmodule Lasso.Core.Transport.LogBlocksTest do
 
     test "one row of a block with another blockTimestamp", %{rows: rows, range: range} do
       {faulty, n} = at(rows, 21, &put(&1, "blockTimestamp", "0x1"))
-      assert compare(rows, faulty, range) == {:differ, [{n, :unread}], :none}
+      assert compare(rows, faulty, range) == {:differ, [{n, :content}], :none}
     end
 
     test "one row of a block with another blockHash", %{rows: rows, range: range} do
       other = "0x" <> String.duplicate("ab", 32)
       {faulty, n} = at(rows, 21, &put(&1, "blockHash", other))
-      assert compare(rows, faulty, range) == {:differ, [{n, :unread}], :none}
+      assert compare(rows, faulty, range) == {:differ, [{n, :unbound}], :none}
     end
 
     test "removed: true", %{rows: rows, range: range} do
@@ -184,31 +186,74 @@ defmodule Lasso.Core.Transport.LogBlocksTest do
     end
   end
 
-  describe "spellings that cost a proof" do
-    @costly [
-      {"a case variant of a known key", &__MODULE__.recase_data/1},
-      {"a key given twice", &__MODULE__.twice/1},
-      {"a quantity as a JSON number", &__MODULE__.json_number/1},
-      {"leading zeros in a quantity", &__MODULE__.leading_zeros/1},
-      {"null topics", &__MODULE__.null_topics/1},
-      {"nested topics", &__MODULE__.nested_topics/1},
-      {"a recased blockHash", &__MODULE__.recase_hash/1},
-      {"a block hash that is not 32 bytes", &__MODULE__.short_hash/1},
-      {"upper-case hex that is not valid hex", &__MODULE__.odd_upper/1},
-      {"five topics", &__MODULE__.five_topics/1},
-      {"removed as a string", &__MODULE__.removed_string/1}
+  describe "spellings that don't read" do
+    @unreadable [
+      {"a case variant of a known key", &__MODULE__.recase_data/1, :content},
+      {"a key given twice", &__MODULE__.twice/1, :content},
+      {"a quantity as a JSON number", &__MODULE__.json_number/1, :content},
+      {"leading zeros in a quantity", &__MODULE__.leading_zeros/1, :content},
+      {"null topics", &__MODULE__.null_topics/1, :content},
+      {"nested topics", &__MODULE__.nested_topics/1, :content},
+      {"a recased blockHash", &__MODULE__.recase_hash/1, :unbound},
+      {"a block hash that is not 32 bytes", &__MODULE__.short_hash/1, :unbound},
+      {"upper-case hex that is not valid hex", &__MODULE__.odd_upper/1, :content},
+      {"five topics", &__MODULE__.five_topics/1, :content},
+      {"removed as a string", &__MODULE__.removed_string/1, :content},
+      {"two blockTimestamps that disagree", &__MODULE__.two_timestamps/1, :content}
     ]
 
-    for {name, spell} <- @costly do
+    for {name, spell, kind} <- @unreadable do
       @spell spell
-      test "#{name} is unread, even spelled the same on both sides", %{
+      @kind kind
+      test "#{name} counts as a difference, even spelled the same on both sides", %{
         rows: rows,
         range: range
       } do
         {spelled, n} = at(rows, 7, @spell)
+        assert compare(rows, spelled, range) == {:differ, [{n, @kind}], :none}
+        assert compare(spelled, spelled, range) == {:differ, [{n, @kind}], :none}
+      end
+    end
+
+    @odd_timestamps [
+      {"an unreadable blockTimestamp", &__MODULE__.odd_timestamp/1},
+      {"a null blockTimestamp", &__MODULE__.null_timestamp/1},
+      {"a recased blockTimestamp", &__MODULE__.recase_timestamp/1},
+      {"a recased blockTimestamp beside the exact one", &__MODULE__.second_timestamp/1},
+      {"the same blockTimestamp twice", &__MODULE__.twice_timestamp/1},
+      {"a blockTimestamp one row leaves out", &__MODULE__.no_timestamp/1}
+    ]
+
+    for {name, spell} <- @odd_timestamps do
+      @spell spell
+      test "#{name} is unread, and hides no altered log", %{rows: rows, range: range} do
+        {spelled, n} = at(rows, 7, @spell)
         assert compare(rows, spelled, range) == {:differ, [{n, :unread}], :none}
         assert compare(spelled, spelled, range) == {:differ, [{n, :unread}], :none}
+
+        altered = &put(&1, "data", flip(get(&1, "data")))
+        {beside, ^n} = at(rows, 7, &altered.(@spell.(&1)))
+        assert compare(rows, beside, range) == {:differ, [{n, :content}], :none}
+        assert compare(beside, rows, range) == {:differ, [{n, :content}], :none}
       end
+    end
+
+    test "a blockTimestamp one row gives in milliseconds is no difference", %{
+      rows: rows,
+      range: range
+    } do
+      {spelled, n} = at(rows, 7, &put(&1, "blockTimestamp", milliseconds(&1)))
+      assert compare(rows, spelled, range) == :agree
+      assert compare(spelled, spelled, range) == :agree
+
+      {beside, ^n} = at(rows, 7, &(&1 ++ [{"blockTimestamp", milliseconds(&1)}]))
+      assert compare(rows, beside, range) == {:differ, [{n, :unread}], :none}
+    end
+
+    test "a false BlockTimestamp counts as a difference", %{rows: rows, range: range} do
+      spell = &rename(put(&1, "blockTimestamp", "0x1"), "blockTimestamp", "BlockTimestamp")
+      {spelled, n} = at(rows, 7, spell)
+      assert compare(rows, spelled, range) == {:differ, [{n, :content}], :none}
     end
 
     test "a blockNumber that is no hex string leaves the answer unreadable", %{
@@ -321,7 +366,17 @@ defmodule Lasso.Core.Transport.LogBlocksTest do
   def null_topics(row), do: put(row, "topics", nil)
   def nested_topics(row), do: put(row, "topics", [get(row, "topics")])
   def recase_hash(row), do: rename(row, "blockHash", "BlockHash")
+  def recase_timestamp(row), do: rename(row, "blockTimestamp", "BlockTimestamp")
+  def second_timestamp(row), do: row ++ [{"BlockTimestamp", get(row, "blockTimestamp")}]
+  def twice_timestamp(row), do: row ++ [{"blockTimestamp", get(row, "blockTimestamp")}]
+  def two_timestamps(row), do: row ++ [{"blockTimestamp", "0x1"}]
+  def odd_timestamp(row), do: put(row, "blockTimestamp", "0xzz")
+  def null_timestamp(row), do: put(row, "blockTimestamp", nil)
+  def no_timestamp(row), do: List.keydelete(row, "blockTimestamp", 0)
   def short_hash(row), do: put(row, "blockHash", "0x" <> String.duplicate("ab", 31))
+
+  defp milliseconds(row),
+    do: "0x" <> Integer.to_string(quantity(get(row, "blockTimestamp")) * 1_000, 16)
 
   def json_number(row),
     do: put(row, "logIndex", {:raw, Integer.to_string(quantity(get(row, "logIndex")))})
@@ -356,6 +411,12 @@ defmodule Lasso.Core.Transport.LogBlocksTest do
   defp honest(rows, :key_order), do: Enum.map(rows, &Enum.reverse/1)
 
   defp honest(rows, :no_removed), do: Enum.map(rows, &List.delete(&1, {"removed", false}))
+
+  defp honest(rows, :null_removed) do
+    Enum.map(rows, fn row ->
+      if {"removed", true} in row, do: row, else: put(row, "removed", nil)
+    end)
+  end
 
   defp honest(rows, :whitespace), do: Enum.map(rows, &[:spaced | &1])
 

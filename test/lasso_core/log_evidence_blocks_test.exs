@@ -81,10 +81,111 @@ defmodule LassoCore.LogEvidenceBlocksTest do
         assert verdict(ctx, stamped.(hex(ctx.block.timestamp * 1_000 + 999))) == :matched
         assert verdict(ctx, stamped.(hex(ctx.block.timestamp * 1_000_000))) == :contradicted
         assert verdict(ctx, [wrong | rest]) == :contradicted
-        assert verdict(ctx, [wrong, Map.put(first, "blockHash", @fork)]) == :confirm
         assert verdict(ctx, Enum.map(ctx.logs, &Map.delete(&1, "blockTimestamp"))) == :matched
         assert verdict(ctx, stamped.("0xzz")) == :unproven
         assert verdict(ctx, forked) == :confirm
+      end
+
+      test "a blockTimestamp in another case is held to the header's, beside any other", ctx do
+        right = hex(ctx.block.timestamp)
+        wrong = hex(ctx.block.timestamp + 1)
+        bare = Enum.map(ctx.logs, &Map.delete(&1, "blockTimestamp"))
+        stamped = fn stamps -> Enum.map(bare, &Map.merge(&1, stamps)) end
+
+        for name <- ["BlockTimestamp", "blocktimestamp", "bloc\u212Atimestamp"] do
+          assert verdict(ctx, stamped.(%{name => right})) == :matched
+          assert verdict(ctx, stamped.(%{name => nil})) == :matched
+          assert verdict(ctx, stamped.(%{name => wrong})) == :contradicted
+          assert verdict(ctx, stamped.(%{name => "0xzz"})) == :unproven
+
+          for {exact, other, expected} <- [
+                {right, right, :matched},
+                {right, wrong, :contradicted},
+                {wrong, right, :contradicted},
+                {wrong, "0xzz", :contradicted},
+                {"0xzz", wrong, :contradicted},
+                {right, "0xzz", :unproven}
+              ] do
+            rows = stamped.(%{"blockTimestamp" => exact, name => other})
+            assert verdict(ctx, rows) == expected
+          end
+        end
+      end
+
+      test "a header dates each row that names its block, whatever the rows beside it", ctx do
+        [first | _rest] = ctx.logs
+        stamped = fn value -> Map.put(first, "blockTimestamp", value) end
+        wrong = stamped.(hex(ctx.block.timestamp + 1))
+        misdated? = &LogEvidence.misdated?(&1, ctx.block.hash, ctx.block.timestamp)
+
+        assert misdated?.([wrong])
+        assert misdated?.([wrong, stamped.("0xzz")])
+        assert misdated?.([stamped.("0xzz"), wrong])
+        assert misdated?.([wrong, Map.put(first, "blockHash", "0x")])
+        refute misdated?.([stamped.(hex(ctx.block.timestamp)), stamped.("0xzz")])
+        refute misdated?.([Map.put(wrong, "blockHash", @fork)])
+        refute misdated?.([first])
+        assert verdict(ctx, [wrong, stamped.("0xzz")]) == :contradicted
+      end
+
+      test "a row with a field that does not read contradicts verified receipts", ctx do
+        [first | rest] = ctx.logs
+        altered = Map.put(first, "data", "0x" <> String.duplicate("ab", 32))
+        past = %{"transactionIndex" => hex(ctx.block.receipts), "logIndex" => nil}
+        beyond = Map.merge(first, past)
+        unnamed = Map.put(beyond, "blockHash", "0x")
+        unsupported = Map.put(ctx.filter, "extra", true)
+
+        for {field, value} <- [
+              {"blockHash", "0x"},
+              {"transactionIndex", nil},
+              {"transactionIndex", "0X" <> String.slice(first["transactionIndex"], 2..-1//1)},
+              {"logIndex", nil},
+              {"address", "0x"},
+              {"topics", ["0x" | tl(first["topics"])]},
+              {"topics", nil},
+              {"topics", first["topics"] ++ [%{"blockNumber" => "0x1"}]},
+              {"data", nil},
+              {"removed", "no"}
+            ] do
+          unread = Map.put(first, field, value)
+
+          assert verdict(ctx, [unread | rest]) == :contradicted
+          assert verdict(ctx, [first, unread | rest]) == :contradicted
+          assert verdict(ctx, [unread | rest], nil) == :unproven
+        end
+
+        assert verdict(ctx, ctx.logs ++ [beyond]) == :unproven
+        assert verdict(ctx, [altered | rest] ++ [beyond]) == :contradicted
+        assert verdict(ctx, [altered | rest] ++ [unnamed]) == :contradicted
+        assert verdict(ctx, rest ++ [unnamed]) == :contradicted
+
+        for field <- ["removed", "blockTimestamp"] do
+          assert verdict(ctx, Enum.map(ctx.logs, &Map.put(&1, field, nil))) == :matched
+        end
+
+        forked = Map.merge(first, %{"blockHash" => @fork, "topics" => nil})
+        assert verdict(ctx, [forked]) == :unproven
+
+        unread = Map.put(first, "logIndex", nil)
+        assert verdict(%{ctx | filter: unsupported}, [unread | rest]) == :unproven
+      end
+
+      test "a header that counts milliseconds dates rows that do too", ctx do
+        [first | _rest] = ctx.logs
+        timestamp = ctx.block.timestamp * 1_000
+        row = &Map.put(first, "blockTimestamp", hex(&1))
+
+        refute LogEvidence.misdated?([row.(timestamp)], ctx.block.hash, timestamp)
+        assert LogEvidence.misdated?([row.(timestamp + 1_000)], ctx.block.hash, timestamp)
+      end
+
+      test "rows naming two blocks at one height contradict, whatever the evidence", ctx do
+        [first | rest] = ctx.logs
+        rows = [Map.put(first, "blockHash", @fork), first | rest]
+
+        assert verdict(ctx, rows) == :contradicted
+        assert verdict(ctx, rows, nil) == :contradicted
       end
 
       test "a 0X-spelled block hash is read as its hash", ctx do
@@ -112,7 +213,7 @@ defmodule LassoCore.LogEvidenceBlocksTest do
         assert verdict(ctx, digits) == :contradicted
       end
 
-      test "a repeated or re-cased key leaves the whole side unreadable", ctx do
+      test "a repeated or re-cased key contradicts its own block and leaves the others", ctx do
         [first | rest] = ctx.logs
 
         repeated =
@@ -120,9 +221,18 @@ defmodule LassoCore.LogEvidenceBlocksTest do
 
         recased = String.replace(encode(first), ~s("data":), ~s("Data":), global: false)
 
-        for raw_row <- [repeated, recased] do
-          raw = reply([raw_row | Enum.map(rest, &encode/1)])
-          assert LogBlocks.rows(raw, [ctx.block.number]) == :unreadable
+        two_hashes =
+          String.replace_prefix(encode(first), "{", ~s({"transactionHash":"#{@fork}",))
+
+        elsewhere =
+          Map.merge(first, %{"blockNumber" => hex(ctx.block.number + 1), "blockHash" => @fork})
+
+        for raw_row <- [repeated, recased, two_hashes] do
+          raw = reply([raw_row | Enum.map(rest ++ [elsewhere], &encode/1)])
+          rows = LogBlocks.rows(raw, [ctx.block.number, ctx.block.number + 1])
+
+          assert proven(ctx, rows[ctx.block.number]) == :contradicted
+          assert [%{"blockHash" => @fork}] = rows[ctx.block.number + 1]
         end
       end
 
@@ -191,12 +301,49 @@ defmodule LassoCore.LogEvidenceBlocksTest do
     assert LogBlocks.rows(wide(block, nested), [block.number])[block.number] == logs
   end
 
+  test "a row keeps every blockTimestamp it gives, a key given twice included", ctx do
+    ctx = ctx.blocks["arbitrum_535543687"]
+    number = ctx.block.number
+
+    read = fn stamps ->
+      members = for {key, value} <- stamps, do: ~s(,"#{key}":"#{value}")
+
+      logs =
+        for log <- ctx.logs do
+          json = log |> Map.delete("blockTimestamp") |> Jason.encode!()
+          String.trim_trailing(json, "}") <> Enum.join(members) <> "}"
+        end
+
+      raw = ~s({"jsonrpc":"2.0","id":1,"result":[#{Enum.join(logs, ",")}]})
+      %{^number => rows} = LogBlocks.rows(raw, [number])
+      proven(ctx, rows)
+    end
+
+    right = {"blockTimestamp", hex(ctx.block.timestamp)}
+    wrong = {"blockTimestamp", hex(ctx.block.timestamp + 1)}
+    other = {"BlockTimestamp", hex(ctx.block.timestamp)}
+
+    assert read.([right]) == :matched
+    assert read.([right, right]) == :matched
+    assert read.([right, right, other]) == :matched
+
+    for stamps <- [[wrong, right], [right, wrong]] do
+      assert read.(stamps) == :contradicted
+      assert read.(stamps ++ [other]) == :contradicted
+      assert read.([other | stamps]) == :contradicted
+    end
+  end
+
   defp verdict(ctx, rows, evidence \\ :proof) do
     evidence = if evidence == :proof, do: {:verified, ctx.block}, else: evidence
     %{} = by_block = LogBlocks.rows(wide(ctx.block, rows), [ctx.block.number])
-    in_block = Map.get(by_block, ctx.block.number, [])
-    LogEvidence.proven({:hash, ctx.block.hash}, evidence, ctx.filter, in_block)
+    proven(ctx, Map.get(by_block, ctx.block.number, []), evidence)
   end
+
+  defp proven(ctx, in_block), do: proven(ctx, in_block, {:verified, ctx.block})
+
+  defp proven(ctx, in_block, evidence),
+    do: LogEvidence.proven({:hash, ctx.block.hash}, evidence, ctx.filter, in_block)
 
   # The block's rows between rows of the blocks around it, which name other hashes.
   defp wide(block, rows) do

@@ -526,20 +526,29 @@ dispatch, cancel, timer and finish, and its events are start, result, timeout an
   against the new catalog and skips attempts already in the request ledger. Its deadline
   and remaining dispatch budget still apply.
 - `{:cancel, id, reason}` gives `:winner`, `:deadline`, `:caller` or `:revoked`.
-- `{:timer, at_us}` stays in the vocabulary; the Engine never emits it.
+- `{:timer, at_us}` sets the next wait under the log quorum policy. The serial policy never
+  emits it.
 - `{:finish, %{v: 1, reply: reply, sends: sends, ending: ending}}` names the answer (an
   attempt to serve, a held error, a stop or a local error), the number of sends and why the
   request ended.
 - The events are `{:start, %{}, scope, beliefs}`, `{:result, id, result}`, `:timeout` and
   `{:abort, :caller_gone | {:revoked, binding}}`.
 
-`start` accepts only the policy the runner sends: `settle: :first_accepted`, a positive
-`max_sends` (the request's dispatch limit), `hedge_after_us: :none` and an optional
-`dispatched_error` (`:replay_safe`, `:broadcast` or `:captured_broadcast`), with an empty
-request map in the start event. A request therefore runs one attempt at a time, every dispatch
-is a plain request, and the runner delivers the deadline as `:timeout`; the Engine emits no
-timer. Any other policy or start fails its function clause. A later budgeted hedge design
-widens the policy again with its own transcripts.
+The runner sends one of two policies, and any other policy or start fails its function clause.
+Both carry a positive `max_sends` (the request's dispatch limit), `hedge_after_us: :none` and an
+optional `dispatched_error` (`:replay_safe`, `:broadcast` or `:captured_broadcast`). A later
+budgeted hedge design widens the policy again with its own transcripts.
+
+- `settle: :first_accepted` is the default, with an empty request map in the start event. The
+  request runs one attempt at a time, every dispatch is a plain request, and the runner delivers
+  the deadline as `:timeout`.
+- `settle: {:log_quorum, settings}` serves only wide `eth_getLogs` ranges under
+  `verify_logs: full`, with `%{log_range: {from, to}}` in the start event. The serial walk above
+  is its lane. Beside the lane's first send the Engine dispatches one `:quorum` attempt with
+  binding `:peer`, on a send beyond `max_sends`. A difference sends one `:evidence` dispatch
+  whose request is `{:log_proof, blocks}`, which spends no send. The runner delivers `:timeout`
+  at the earlier of the timer and the deadline, and the finish adds `log_quorum: verdict`.
+  [Wide log answer settlement](#wide-log-answer-settlement) describes the rest.
 
 A plain read takes two steps: `:start` dispatches the first attempt as `:primary`, or
 finishes at once when the deadline has already passed, and its `{:ok, route}` result finishes
@@ -748,14 +757,15 @@ a key that a case-insensitive reader could take for a field the proof reads (`ad
 a JSON number or a nested topic, leaves the answer unverified as `malformed_answer`, unless its
 rows name another block, which is then `different_block`. Extra
 keys, upper-case hex digits and leading zeros in quantities read alike everywhere and are
-judged as written. A row marked `removed: true` is altered, since an `eth_getLogs` answer never
+judged as written, and a missing or null `removed` reads as false. A row marked `removed: true` is altered, since an `eth_getLogs` answer never
 holds a log reorganized away.
 
 ### Log answer comparison
 
 `LassoCore.LogCompare` says where two `eth_getLogs` answers to the same numeric range differ,
-block by block, without either answer's rows. Nothing on the request path calls it yet. Asked
-for it, the envelope decoder's pass that folds rows into the filter summary also folds them
+block by block, without either answer's rows. [Settlement](#wide-log-answer-settlement) calls
+it inside the request. Asked for it, the envelope decoder's pass that
+folds rows into the filter summary also folds them
 into one entry per block (`Lasso.Core.Transport.LogBlocks`): its number, the 32 bytes of its
 hash, its `blockTimestamp`, its row count and a SHA-256 over its rows in order. A row
 contributes `logIndex` and `transactionIndex` as integers, `address`, `topics`, `data` and
@@ -764,17 +774,146 @@ left out. For otherwise comparable entries with the same block hash, different t
 as a content difference when both sides supply one. Each is read as seconds first: a value
 above 99,999,999,999 is in milliseconds and keeps its whole seconds. A timestamp omitted by one
 side does not by itself make the entries differ. Unasked, the pass computes nothing more than
-before.
+before. Settlement asks for it on the HTTP transport's own pass over each answer, so the
+digests cost no second read.
 
 `compare/3` takes both lists and the range the request named. Within it, a block is
-`:content` (same hash, other rows), `:fork` (another hash), `{:only, side}`, `:order` (out of
-ascending order or given twice) or `:unread`. A row spelling the digest does not read, such as
-a case variant of a field name, a repeated key, a quantity that is no hex string or has
-leading zeros, or more than four topics, makes its block `:unread`, never equal, so it can cost a proof of that block but
-cannot hide a difference. A side is cut short when it is a per-block prefix of the other. The
-comparison never says which side is right; proving the differing blocks
-([Log proofs](#log-proofs)) does. Rows outside the range are the filter check's to catch: an
+`:content` (same hash and a known difference: another count of rows, digest or timestamp, or a
+digest that doesn't read), `:unbound` (a known difference where the sides name no one block, or
+where a hash doesn't read or is on one side only), `:fork` (another hash),
+`{:only, side}`, `:order` (out of ascending order or given twice), `{:order, side}` (the same
+where the other side has no rows, so that disorder does not hide a one-sided block) or `:unread`
+(the same rows, and only a timestamp that doesn't read or was given oddly). A row spelling the
+digest does not read, such as a case variant of a field name, a repeated key, a quantity that is
+no hex string or has leading zeros, or more than four topics, is a known difference even when
+both sides share it, because it may hide one: without receipts nothing can say it doesn't. A
+timestamp is kept apart from the digest. One that doesn't read, is given twice or is spelled in
+another case still counts as a difference when its value reads and the other side's differs, and
+otherwise leaves the block `:unread`, never equal. A side is cut short when it is a
+per-block prefix of the other. The comparison never says which side is right; proving the
+differing blocks ([Log proofs](#log-proofs)) does. Rows outside the range are the filter check's to catch: an
 answer is compared only after passing it, and one that fails it is a failed attempt.
+
+### Wide log answer settlement
+
+What each wide answer gets, and when the peer is served, is in
+[Wide ranges](LOG_VERIFICATION.md#wide-ranges). This section says how.
+
+On a chain whose profile sets `verify_logs: full`, a client's unpinned, non-batch numeric
+`eth_getLogs` range of three or more blocks gets an attempted comparison with a provider that
+has a different inferred operator key before it is served, unless `:lasso, :log_evidence` is
+`false`. The runner runs `LassoCore.Engine` with its `{:log_quorum, settings}` policy: beside
+the lane's first send it starts a peer that repeats the client's request in a monitored helper,
+on a send reserved beyond the lane's allowance, and waits for both answers in the request
+process. The peer's send is counted apart from the lane's, so the lane's first attempt keeps the
+60% share of the remaining time that leaves room to fail over.
+
+The peer is the next candidate `LassoCore.Engine.Quorum.eligible?/2` admits: another provider
+of a known operator other than the lane's, over HTTP. An operator is inferred from a known
+vendor or the endpoint's host, and separate hostnames alone don't establish separate operators.
+A lane of unknown operator gets no peer, and its accepted answer is served at once as not
+compared with reason `operator_unknown`. A provider with a declared request budget may be the
+peer when it can take a call now and at least half its burst stays free, a floor its send's
+debit enforces atomically on the shared bucket. A candidate whose tracked head is below the
+range's end is taken only when no other is. The request process takes that debit before the
+lane's send, so a provider it refuses stays free for the lane to fail over to; a peer that then
+never sends has still spent it. The peer must pass the same circuit, history and block
+range limits ordinary routing applies, and get a send reservation and provider capacity; a
+candidate that fails one is passed over for the next, up to 16 candidates, and only the one
+chosen is sent to. Peer selection runs before the lane's send and reads only stored state: a
+candidate's circuit counts as closed only when its breaker has published it closed, so a
+breaker that is half-open or busy passes the candidate over and never delays the lane. Digests
+come from the HTTP transport's own read; `:lasso, :log_quorum_max_bytes` does not apply to an
+answer whose digests the HTTP decoder supplied, and limits only the fallback parse of one
+without them (default 4 MiB). A lane that answered over a WebSocket has no transport digests,
+so its answer is
+read again in the request's process, never in the process that owns the socket; one over the
+limit is not read and is served at once as not compared with reason `too_large`. The
+ordinary response limit and the half-of-in-flight-bytes gate bound the peer's
+held answer. No peer is sent while the node's attempts or response bytes in flight are over half
+its limits.
+
+The lane keeps its failover, except to the provider the peer holds, and a lane that fails over is compared on the provider that
+answered. A peer gets up to 500 ms after the lane's answer, and waits and proofs end 50 ms
+before the request deadline. A difference is proven for up to eight blocks by
+`LogEvidence.prove/5`, whose fetches hold at most 8 of the node's 32 evidence slots and wait
+for a free one until the proof's own deadline, while its header reads take up to 16 slots of
+their own; the pure `LassoCore.Engine.Quorum` decides from
+its findings. The dispute error is a retryable `-32000` with reason `sources_disagree`. A lane error that Lasso returns at once without a comparison,
+such as invalid params, is returned at once and the peer is cancelled; when the lane fails in a
+way failover covers and runs out of candidates, the peer's answer is awaited until the
+request's wait ends and served. A peer report that has already arrived is read before any lane
+result, so a lane that ends at the deadline is settled against the peer's answer. A peer's failure ranks in the lane's error choice as another
+candidate's would. When every provider refuses, a range or size refusal from any of them,
+whether translated range advice or the provider's own message refusing the range's width or
+its result's size, wins over every other error, so a compared request never answers a 500
+over it. Between two such refusals the wider declared cap wins, and on equal caps the
+earlier send. Otherwise the preferred error is chosen as without a comparison, else the
+failure from the latest send by dispatch ID, whichever arrives last. The peer is sent second,
+but it need not be the candidate the walk alone would try second: the walk may try a sibling
+of the lane's operator, a candidate with a declared budget or one whose head is below the
+range there first, so the latest send can name another provider's error than the check off
+would, and where the walk alone skips its last candidate on a declared limit and reports
+`upstream_attempts_exhausted`, a compared request answers with the failure it holds. A
+terminal error from the primary walk ends the request immediately. A terminal error from the
+peer enters error selection, so a held range error wins over invalid params from the peer.
+
+A proof is asked for only when it can settle the answers: every differing block is one both
+sides name, up to eight of them, or none has a known difference, or the peer's only difference is
+a missing tail, where the first eight blocks are read. Any other difference ends in the dispute
+error at once, without a read. Within its fetch slots and deadline the proof makes two kinds of
+read, all beside each other:
+
+- evidence for each block, its header and then its receipts, by the hash a side's rows name when
+  there is one and by height otherwise. Every instance of either answering operator is asked last;
+- for a missing tail, each side's own header by number, from the provider that answered.
+
+Receipts judge only rows that name their block. An answer without rows in a block names none, so
+receipts neither match nor disprove it, and a header read by number is reported as a fact and
+disproves no one. `LassoCore.Engine.Quorum` then serves an answer over the other only when, at
+every known difference, receipts match it and disprove the other.
+
+This is deliberately narrow. Near the newest block, both providers' headers and a third
+operator's can all name an abandoned block, so asking more providers cannot show which answer is
+right, and each rule for weighing such witnesses had a reorg that made it replace a right answer.
+The price is more retryable errors, listed in
+[Wide ranges](LOG_VERIFICATION.md#wide-ranges).
+
+Two findings need no receipts: rows naming two blocks at one height disprove their own answer,
+since no chain holds both, and a checked header disproves a false `blockTimestamp` on rows that
+name its block, whichever read brought it and whether or not the receipts came. A
+`blockTimestamp` spelled in another case or given twice is held to the header as well. The
+comparison leaves its block unread, so two answers that share one go to the proof instead of
+agreeing. A header disproves only the timestamp: the answer served instead still needs receipts
+that match its rows, and any timestamp it gives must agree with that header.
+
+Each answer keeps the tracked head snapshot of the instance that answered, recorded with its
+observation time when the attempt was sent, across failover and missing-block recovery. Only a
+finished proof clears a known difference; an `:unread` block is none.
+When a read did not come back by the deadline, or the result is handed over at or after it, a
+request with such a difference ends in the dispute error as `proof_late`, and when the proof
+failed, as `unsettled`, whatever it had already found. A finding taken within 20 ms of the
+proof's deadline counts as cut. It and one that arrives after the proof's end can still turn an
+answer that would be served unverified into the error, but never pick a winner, clear a
+difference or extend the request's deadline. Lasso infers an operator key from the
+known vendor or endpoint host ([Operator keys](LOG_VERIFICATION.md#operator-keys)).
+
+Each compared request emits one `[:lasso, :rpc, :log_quorum, :outcome]` event with the chain,
+the `status` as `outcome` and the `reason`, which `lasso_rpc_log_comparisons_total` counts; it
+names no provider, host or filter. Each peer dispatch counts one
+`[:lasso, :rpc, :log_quorum, :send]` as it starts. A reply the host
+rewrites carries no `comparison`, though the
+event still counts it. The runner settles a completed peer as a client attempt and records its
+normal routing effects. A cancelled peer contributes no breaker outcome, and a peer whose helper
+ends without reporting releases its capacity. Every lease, slot and response byte either side
+held is released when the request ends. The proof reads the answers the Engine compared,
+including a lane answer missing-block recovery restored.
+
+An evidence fetch the proof has started isn't cancelled when the request ends or the client
+leaves. It fills the cache for the next request. Its first route may run its full 2 s, and a second
+is asked only if a request is still waiting when the first ends, so with no other request waiting
+the fetch ends within about 2.5 s. Until then it holds its fetch slot, and its
+reads count against each provider's rate allowance. A proof's own header reads stop at its deadline.
 
 ### Log evidence check
 
@@ -856,13 +995,14 @@ fetches, and each header read made for one answer, to name, cross-check or back 
 as one until it ends. With none free the read is not made: the header is missing, as if it had
 not come in time, but its provider is not marked as failed. Verified headers and blocks are cached by hash, shared by the chain's profiles, and
 evicted oldest first past 64 MB for the node. A header is kept only when nothing is cached
-under its hash, so polls of one block neither rewrite nor recount it. An entry is found only by hash, since a header
+under its hash, so polls of one block neither rewrite nor recount it. A header read only to name a block leaves just its
+timestamp there, so it is never evidence itself. An entry is found only by hash, since a header
 proves only its own hash: a numbered block always reads its header from a route, and a verified
 block already held under that hash is then used and credited to the route that named it. A read
 by hash is credited to the instance whose bytes the cache holds, since the caller, not an
 upstream, chose the hash. The cache lives in
 `Lasso.RPC.LogEvidence.Cache`, which stores each entry encoded with `term_to_binary` and counts
-its size, so the bound covers the memory held; decoded, a response's strings can be slices of
+its size, so the bound covers the entries, not the tables' own overhead; decoded, a response's strings can be slices of
 the whole response. A match on a block the caller named by hash stands whoever supplied it. A
 match on a numbered block credited to the answering upstream's operator, for this request or an
 earlier attempt of it, is served as a match but unverified (`own_evidence`): it needs no extra

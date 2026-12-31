@@ -4,18 +4,23 @@ defmodule Lasso.Core.Transport.LogBlocks do
   decoded, the input of `LassoCore.LogCompare.compare/3`. Rows are read as they arrive and
   never kept.
 
-  A block's digest is a SHA-256 over its rows in arrival order. Each row contributes
-  `logIndex` and `transactionIndex` as integers; `address`, `topics`, `data` and
-  `transactionHash` as hex, lower-cased when it holds an upper-case letter and is valid hex;
-  and `removed` only when true. Every other key is left out, and so is the order of keys. The
-  block keeps its hash as its 32 bytes and its `blockTimestamp` as an integer, `:missing` when
-  its rows carry none and `:unreadable` when they disagree. A row whose spelling the digest
-  does not read (a case variant of a known key, a key given twice, a value of the wrong type,
-  odd hex in upper case, a quantity that is not hex or has leading zeros, a block hash that is
-  not 32 bytes of hex, more than four topics, a `removed` that is not a boolean) makes its
-  block's digest `:unreadable`, so the comparison sends it to a proof instead of calling it
-  equal. A row without a readable `blockNumber`, or an element of the result that is no
-  object, makes the whole fold `:unreadable`. Nothing kept refers to the reply's bytes.
+  A block's digest is a SHA-256 over its rows in arrival order. Each row contributes `logIndex`
+  and `transactionIndex` as integers; `address`, `topics`, `data` and `transactionHash` as hex,
+  lower-cased when it holds an upper-case letter and is valid hex; and `removed` only when true.
+  Every other key is left out, and so is the order of keys. The block keeps its hash as its 32
+  bytes. A row whose spelling the digest does not read (a case variant of a known key, a key
+  given twice, a value of the wrong type, odd hex in upper case, a quantity that is not hex or
+  has leading zeros, a block hash that is not 32 bytes of hex, more than four topics, a
+  `removed` that is neither a boolean nor null) makes its block's digest `:unreadable`, which
+  the comparison counts as a difference.
+
+  The block's `blockTimestamp` is kept apart from the digest, so one that doesn't read hides no
+  other difference. It is in whole seconds, `:missing` when no row carries one, `:unreadable` when
+  none reads, and `{:partial, n}` when `n` is the one value that reads but a row leaves it out,
+  gives it twice, under a case variant of the key or in a way that doesn't read. Two values that
+  read and differ make the digest `:unreadable`. A row without a readable `blockNumber`, or an
+  element of the result that is no object, makes the whole fold `:unreadable`. Nothing kept
+  refers to the reply's bytes.
   """
 
   # The row array accumulator in `UpstreamResponse` keeps this many values.
@@ -57,7 +62,7 @@ defmodule Lasso.Core.Transport.LogBlocks do
   @spec field(row(), term(), term()) :: row()
   def field(row, "blockNumber", value), do: put(row, :number, quantity(value))
   def field(row, "blockHash", value), do: put(row, :hash, block_hash(value))
-  def field(row, "blockTimestamp", value), do: put(row, :timestamp, quantity(value))
+  def field(row, "blockTimestamp", value), do: dated(row, time(value))
   def field(row, "logIndex", value), do: put(row, :log_index, quantity(value))
   def field(row, "transactionIndex", value), do: put(row, :transaction_index, quantity(value))
   def field(row, "address", value), do: put(row, :address, hex(value))
@@ -66,9 +71,22 @@ defmodule Lasso.Core.Transport.LogBlocks do
   def field(row, "transactionHash", value), do: put(row, :transaction_hash, hex(value))
   def field(row, "removed", value), do: put(row, :removed, removed(value))
 
-  def field(row, key, _value) do
-    if LassoCore.LogFilter.alias_of(key) == nil, do: row, else: %{row | readable: false}
+  def field(row, key, value) do
+    cond do
+      timestamp_alias?(key) -> dated(row, odd(time(value)))
+      LassoCore.LogFilter.alias_of(key) != nil -> %{row | readable: false}
+      true -> row
+    end
   end
+
+  # The filter check and the one-block proof don't read a row's timestamp, so `alias_of/1` doesn't
+  # name it.
+  defp timestamp_alias?("blockTimestamp"), do: false
+
+  defp timestamp_alias?(<<first, _::binary>> = key) when first in [?b, ?B],
+    do: byte_size(key) in 14..17 and :string.casefold(key) == "blocktimestamp"
+
+  defp timestamp_alias?(_key), do: false
 
   defp put(row, key, value) do
     case {Map.fetch!(row, key), value} do
@@ -78,6 +96,41 @@ defmodule Lasso.Core.Transport.LogBlocks do
     end
   end
 
+  defp time(value) do
+    case quantity(value) do
+      :error -> :unreadable
+      n -> LassoCore.LogCompare.seconds(n)
+    end
+  end
+
+  defp odd(n) when is_integer(n), do: {:partial, n}
+  defp odd(time), do: time
+
+  # Clients differ on which of two `blockTimestamp` keys they read.
+  defp dated(%{timestamp: :missing} = row, time), do: %{row | timestamp: time}
+
+  defp dated(%{timestamp: given} = row, time) do
+    case merge(given, odd(time)) do
+      :conflict -> %{row | timestamp: :unreadable, readable: false}
+      merged -> %{row | timestamp: merged}
+    end
+  end
+
+  defp merge(time, time), do: time
+
+  defp merge(a, b) do
+    case {read(a), read(b)} do
+      {n, n} when is_integer(n) -> {:partial, n}
+      {n, m} when is_integer(n) and is_integer(m) -> :conflict
+      {n, _none} when is_integer(n) -> {:partial, n}
+      {_none, n} when is_integer(n) -> {:partial, n}
+      _neither -> :unreadable
+    end
+  end
+
+  defp read({:partial, n}), do: n
+  defp read(time), do: time
+
   @doc "Adds a finished row to its block."
   @spec add(t(), row()) :: t()
   def add(:unreadable, _row), do: :unreadable
@@ -85,8 +138,11 @@ defmodule Lasso.Core.Transport.LogBlocks do
 
   def add({closed, {number, hash, timestamp, count, context}}, %{number: number} = row) do
     hash = if hash == row.hash, do: hash, else: :unreadable
-    timestamp = if timestamp == row.timestamp, do: timestamp, else: :unreadable
-    {closed, {number, hash, timestamp, count + 1, update(context, row)}}
+
+    case merge(timestamp, row.timestamp) do
+      :conflict -> {closed, {number, hash, :unreadable, count + 1, :unreadable}}
+      timestamp -> {closed, {number, hash, timestamp, count + 1, update(context, row)}}
+    end
   end
 
   def add({closed, open}, %{number: number, hash: hash, timestamp: timestamp} = row) do
@@ -103,14 +159,16 @@ defmodule Lasso.Core.Transport.LogBlocks do
   The rows of a raw `eth_getLogs` reply that fall in the named blocks, by block number, in
   arrival order. One pass reads the reply and drops every other row as soon as it is read, so
   only rows in those blocks are ever kept. A row whose `blockNumber` cannot be read makes the
-  whole reply `:unreadable`, and so does one that repeats a key or spells a log field in another
-  case, since clients differ on which block and values it holds.
+  whole reply `:unreadable`. A log field a row repeats or spells in another case, `blockNumber`
+  among them, has the value `:unreadable`, since clients differ on what it holds. A
+  `blockTimestamp` given twice or spelled in another case has the value `{:spelled, values}`,
+  every value the row gives under any spelling, so that a false one is seen beside a true one.
   """
   @spec rows(iodata(), [non_neg_integer()]) ::
           %{optional(non_neg_integer()) => [map()]} | :unreadable
   def rows(raw, numbers) do
     named = :maps.from_list(:lists.map(&{&1, true}, numbers))
-    decoders = %{array_push: &named_row(&1, &2, named), object_finish: &object/2}
+    decoders = %{null: nil, array_push: &named_row(&1, &2, named), object_finish: &object/2}
 
     case :json.decode(IO.iodata_to_binary(raw), :ok, decoders) do
       {%{"result" => result}, :ok, _rest} when is_list(result) -> by_block(result)
@@ -125,26 +183,54 @@ defmodule Lasso.Core.Transport.LogBlocks do
   defp object(pairs, outer) do
     object = :maps.from_list(pairs)
     spelled? = :lists.all(&(LassoCore.LogFilter.alias_of(&1) == nil), :maps.keys(object))
-    readable? = map_size(object) == length(pairs) and spelled?
     kept = :maps.with(@kept, object)
-    {if(readable?, do: kept, else: Map.put(kept, :unreadable, true)), outer}
+
+    kept =
+      if spelled? and map_size(object) == length(pairs), do: kept, else: ambiguous(kept, pairs)
+
+    {timestamp(kept, pairs), outer}
   end
 
-  defp named_row(%{unreadable: true}, acc, _named), do: [:unreadable | acc]
+  defp timestamp(kept, pairs) do
+    given =
+      for {key, value} <- pairs,
+          key == "blockTimestamp" or timestamp_alias?(key),
+          do: {key, value}
 
+    case given do
+      [] -> kept
+      [{"blockTimestamp", _value}] -> kept
+      _spelled -> Map.put(kept, "blockTimestamp", {:spelled, :lists.map(&elem(&1, 1), given)})
+    end
+  end
+
+  defp ambiguous(kept, pairs) do
+    keys = :lists.map(&elem(&1, 0), pairs)
+    respelled = for key <- keys, name = LassoCore.LogFilter.alias_of(key), do: name
+
+    for name <- respelled ++ (keys -- Enum.uniq(keys)),
+        name in @kept,
+        into: kept,
+        do: {name, :unreadable}
+  end
+
+  # An object pushed here may sit inside a log's own field, so one that is dropped leaves a mark:
+  # the field then doesn't read, instead of reading as if the object weren't there.
   defp named_row(%{} = row, acc, named) do
     case quantity(Map.get(row, "blockNumber")) do
       :error -> [:unreadable | acc]
       number when is_map_key(named, number) -> [{number, row} | acc]
-      _other -> acc
+      _other -> [:elsewhere | acc]
     end
   end
 
   defp named_row(value, acc, _named), do: [value | acc]
 
   defp by_block(result) do
-    if :lists.all(&match?({_number, _row}, &1), result),
-      do: Enum.group_by(result, &elem(&1, 0), &elem(&1, 1)),
+    named = :lists.filter(&(&1 != :elsewhere), result)
+
+    if :lists.all(&match?({_number, _row}, &1), named),
+      do: Enum.group_by(named, &elem(&1, 0), &elem(&1, 1)),
       else: :unreadable
   end
 
@@ -235,6 +321,8 @@ defmodule Lasso.Core.Transport.LogBlocks do
 
   defp topics(_value), do: :error
 
+  # A null is read as no `removed`, as the proof reads it.
+  defp removed(nil), do: false
   defp removed(value) when is_boolean(value), do: value
   defp removed(_value), do: :error
 end

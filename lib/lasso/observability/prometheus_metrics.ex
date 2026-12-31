@@ -48,7 +48,12 @@ defmodule Lasso.Observability.PrometheusMetrics do
     breaker_admission_timeout breaker_unavailable
     no_providers_configured providers_excluded
     transport_unavailable archive_required no_eligible_providers
-    recovery_deadline boundary_unreached)
+    recovery_deadline boundary_unreached
+    compared settled other_disproven not_compared disputed none
+    behind node_busy too_large no_peer peer_circuit peer_params peer_budget
+    provider_capacity lane_unsent unsent peer_late peer_failed peer_range peer_refused
+    lane_failed deadline unread unsettled proof_late both_disproven header_gap no_answer
+    same_operator operator_unknown unreadable not_sent)
 
   @route_labels [:profile, :chain, :provider, :method, :transport, :origin, :outcome]
   @definitions [
@@ -81,7 +86,9 @@ defmodule Lasso.Observability.PrometheusMetrics do
     {"lasso_credential_health_events_total", :counter,
      "Managed upstream credential health transitions"},
     {"lasso_rpc_runner_send_mismatch_total", :counter,
-     "Requests whose Engine send count differed from the dispatch ledger"}
+     "Requests whose Engine send count differed from the dispatch ledger"},
+    {"lasso_rpc_log_comparisons_total", :counter,
+     "Wide eth_getLogs settlement outcomes, including disagreements and requests where a comparison was unavailable"}
   ]
   @events [
     [:lasso, :rpc, :request, :terminal],
@@ -111,7 +118,8 @@ defmodule Lasso.Observability.PrometheusMetrics do
     [:lasso, :stream, :ingress, :snapshot],
     [:lasso, :stream, :memory, :snapshot],
     [:lasso, :provider, :credential_health],
-    [:lasso, :rpc, :runner_send_mismatch]
+    [:lasso, :rpc, :runner_send_mismatch],
+    [:lasso, :rpc, :log_quorum, :outcome]
   ]
 
   @doc "Telemetry events the exporter observes."
@@ -292,6 +300,14 @@ defmodule Lasso.Observability.PrometheusMetrics do
 
   defp observe([:lasso, :rpc, :runner_send_mismatch], _ms, meta),
     do: counter("lasso_rpc_runner_send_mismatch_total", method: method(meta[:method]))
+
+  defp observe([:lasso, :rpc, :log_quorum, :outcome], _ms, meta),
+    do:
+      counter("lasso_rpc_log_comparisons_total",
+        chain: chain(meta),
+        outcome: enum(meta[:outcome]),
+        reason: enum(meta[:reason] || :none)
+      )
 
   defp observe(_event, _ms, _meta), do: :ok
 

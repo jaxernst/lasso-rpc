@@ -86,7 +86,10 @@ chains:
 `verify_logs` is `off` by default. Each profile sets the level per chain, and no bundled profile
 turns it on. With `full`, Lasso checks client `eth_getLogs` requests whose filter names one block hash,
 or an inclusive numeric range of one or two blocks, against those blocks' headers and receipts.
-Wider ranges and Lasso's own reads are never checked.
+A numeric range of three or more blocks is instead compared with an answer from a provider of
+another operator, as [Wide ranges](LOG_VERIFICATION.md#wide-ranges) describes, and
+`log_check.comparison` in client metadata says how it was compared. Lasso's own reads are never
+checked.
 
 `verified` means the logs match the block's receipts and two providers run by different operators, as far as their addresses show, named that block, or the caller named it by hash. It doesn't mean every provider was asked, or that the block is final: near the tip, two providers can both be on a block that is later replaced.
 
@@ -97,8 +100,9 @@ none, and the two can't be settled. A retry can give the same error.
 
 Evidence reads count against your provider plans, and an answer can wait up to 500 ms for them.
 [Log verification](LOG_VERIFICATION.md) says what each verdict means, how Lasso tells operators
-apart, and the limits; [Log evidence check](ARCHITECTURE.md#log-evidence-check) says how evidence
-is read.
+apart, and the limits; [Log evidence check](ARCHITECTURE.md#log-evidence-check) and
+[Wide log answer settlement](ARCHITECTURE.md#wide-log-answer-settlement) say how evidence is read
+and answers compared.
 
 ### HTTP chain identity
 

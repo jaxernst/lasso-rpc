@@ -742,7 +742,7 @@ defmodule Lasso.RPC.RequestPipeline do
       | null_recovery: %NullRecovery.State{
           original: result,
           original_channel: channel,
-          original_fact: ctx.terminal_attempt_fact
+          original_fact: fact
         }
     }
 
@@ -793,15 +793,22 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
+  @doc "Sends the activated attempt, then settles its outcome."
+  def send_candidate(walk), do: settle_attempt(run_attempt(walk), walk)
+
+  @doc "Runs the activated attempt's transport under its owner and returns the outcome."
+  def run_attempt(%{channel: channel, ctx: ctx, attempt: {timeout_ms, _}} = walk),
+    do: run_owned_attempt(channel, ctx, walk, timeout_ms)
+
   @doc """
-  Sends the activated attempt and reports its outcome to the breaker, projections and
-  knowledge. An attempt whose projected breaker effect is a failure and that timed out or
-  ran into its deadline asks for a probe.
+  Reports an attempt's outcome to the breaker, projections and knowledge. An attempt whose
+  projected breaker effect is a failure and that timed out or ran into its deadline asks for
+  a probe.
   """
-  def send_candidate(
-        %{channel: channel, ctx: ctx, attempt: {timeout_ms, knowledge_dispatch}} = walk
+  def settle_attempt(
+        outcome,
+        %{channel: channel, ctx: ctx, attempt: {_timeout_ms, knowledge_dispatch}} = walk
       ) do
-    outcome = run_owned_attempt(channel, ctx, walk, timeout_ms)
     {:attempted, observed} = observe_attempt(outcome, channel, ctx)
     observed = breaker_neutral(observed, ctx)
     attempt = new_attempt(outcome, channel, knowledge_dispatch)
@@ -915,6 +922,29 @@ defmodule Lasso.RPC.RequestPipeline do
     {:error, :unidentified}
   end
 
+  @doc """
+  Admits a quorum peer's channel: its parameters, then a circuit its published state shows
+  closed, never waiting on its breaker.
+  """
+  def admit_peer(%{ctx: ctx, channel: %Channel{instance_id: instance_id} = channel} = walk)
+      when is_binary(instance_id) do
+    %{"method" => method, "params" => params} = ctx.rpc_request
+
+    with {:params, :ok} <- {:params, AdapterFilter.validate_params(channel, method, params)},
+         {:ok, receipt} <-
+           CircuitBreaker.admit_published_closed(
+             breaker_id(channel),
+             RequestContext.deadline_us(ctx)
+           ) do
+      {:ok, %{walk | receipt: receipt}}
+    else
+      {:params, {:error, reason}} -> {:rejected, reason}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  def admit_peer(_walk), do: {:error, :unidentified}
+
   # A log evidence read reports as neutral, so it cannot settle a half-open circuit; that trial
   # stays free for a request that can.
   defp admit_circuit(id, %{opts: %{observation_activity: :log_evidence}} = ctx),
@@ -978,7 +1008,7 @@ defmodule Lasso.RPC.RequestPipeline do
     io_ms = fact_latency_ms(fact)
     ReplayProbe.note({:success, ReplayProbe.route(channel), io_ms})
     log_slow_request_if_needed(io_ms, ctx.method, channel, ctx)
-    render_success(result, io_ms, channel, ctx)
+    render_success(result, fact, io_ms, channel, ctx)
   end
 
   defp complete({:ok, _, _} = result), do: result
@@ -1926,15 +1956,15 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  defp render_success(result, io_ms, channel, ctx) do
-    # Update context with success info
+  # The served attempt answers for the request, and another may have settled after it.
+  defp render_success(result, fact, io_ms, channel, ctx) do
     ctx =
       ctx
       |> RequestContext.add_upstream_latency(io_ms)
       |> RequestContext.set_executed_channel(channel)
       |> RequestContext.mark_upstream_end()
       |> RequestContext.record_success(result)
-      |> Map.put(:public_response_attempt, ctx.terminal_attempt_fact)
+      |> Map.put(:public_response_attempt, fact)
 
     {:ok, result, ctx}
   end
@@ -2284,6 +2314,7 @@ defmodule Lasso.RPC.RequestPipeline do
     account_id = ctx.account_id
     log_evidence = ctx.log_evidence
     verify_logs = ctx.verify_logs
+    log_quorum = ctx.log_quorum
     ctx = release_execution_payloads(ctx)
 
     outcome =
@@ -2291,6 +2322,7 @@ defmodule Lasso.RPC.RequestPipeline do
       |> RequestOutcome.finish(terminal, request_terminal.elapsed_us)
       |> RequestOutcome.put_log_filter_check(status, value)
       |> RequestOutcome.put_log_evidence(status, log_evidence, verify_logs)
+      |> RequestOutcome.put_log_quorum(log_quorum)
 
     RequestProjection.record_and_enqueue(
       request_terminal,
@@ -2409,12 +2441,21 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp terminal_value(_value), do: :none
 
+  # An attempt sent beside a comparison peer counts the peer's reservation, which returns when the
+  # peer's send never left, so the attempt can then count more sends than the request made.
   defp build_upstream_request_terminal(ctx, attempt) do
+    sent = RequestContext.dispatch_count(ctx)
+
+    attempt =
+      if attempt.identity.dispatch_count > sent,
+        do: put_in(attempt.identity.dispatch_count, sent),
+        else: attempt
+
     RequestTerminal.UpstreamResponse.new_runtime(
       attempt,
       request_elapsed_us(ctx),
       RequestContext.candidate_admission_count(ctx),
-      RequestContext.dispatch_count(ctx),
+      sent,
       nil
     )
   end

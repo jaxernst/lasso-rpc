@@ -718,10 +718,9 @@ defmodule LassoCore.LogProof do
          {:ok, address} <- sized(Map.get(row, "address"), 20),
          {:ok, topics} <- row_topics(Map.get(row, "topics"), []),
          {:ok, data} <- data(Map.get(row, "data")),
-         {:ok, removed} <- removed(Map.get(row, "removed", false)) do
-      {:ok,
-       {{hash, index}, number, {number, position, address, topics, data, removed},
-        label(Map.get(row, "transactionHash"))}}
+         {:ok, removed} <- removed(Map.get(row, "removed")),
+         {:ok, label} <- row_label(Map.get(row, "transactionHash")) do
+      {:ok, {{hash, index}, number, {number, position, address, topics, data, removed}, label}}
     end
   end
 
@@ -745,8 +744,14 @@ defmodule LassoCore.LogProof do
   defp row_topics([], acc), do: {:ok, :lists.reverse(acc, [])}
   defp row_topics(_topics, _acc), do: :error
 
+  defp removed(nil), do: {:ok, false}
   defp removed(value) when value in [true, false], do: {:ok, value}
   defp removed(_value), do: :error
+
+  # No receipt commits a transaction hash, so one of the wrong form is only a missing label. The
+  # shell marks one given twice `:unreadable`: no one can say which hash the row gave.
+  defp row_label(:unreadable), do: :error
+  defp row_label(value), do: {:ok, label(value)}
 
   # Judgment
 
