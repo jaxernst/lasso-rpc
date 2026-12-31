@@ -78,7 +78,9 @@ chains:
 | `chain_id` | integer | Yes | EIP-155 chain ID |
 | `name` | string | No | Display name (defaults to chain key) |
 | `head_policy` | string | No | `off` (default), `local` (one running instance), or `global` ([durable fleet setup](BLOCK_CONTINUITY_OPERATIONS.md)). Covers block choice, not automatic pinning of state reads. |
-| `verify_logs` | string | No | `off` (default) or `full`, which checks `eth_getLogs` answers against block evidence. See [Log verification](#log-verification). |
+| `verify_logs` | string | No | `off` (default), `full`, which checks `eth_getLogs` answers against block evidence before sending them, or `after`, which sends them first and checks them afterwards. See [Log verification](#log-verification). |
+| `verify_logs_sample` | integer | No | With `verify_logs: after`, checks one answer in this many, drawn at random. Default `1`, every answer. |
+| `verify_logs_defer_s` | integer | No | With `verify_logs: after`, how many seconds a provider goes last for `eth_getLogs` after an answer its block's receipts prove wrong. Default `0`, never. |
 | `block_time_ms` | integer | No | Average block time in milliseconds. Head comparison uses it to credit observations and size the head band and reference window, and with `head_policy` on it sets the floor lifetime (2 s plus one block time). Without it, all of these use the value for the chain ID in the copy of `config/profiles/public.yml` that Lasso was built with (a `public.yml` edited or mounted later does not change it), or 12000 for a chain Lasso does not ship. In that last case a chain with at least two upstreams gets a warning, logged when the node first publishes the chain and again after its configuration changes or the node restarts. An explicit value always wins. Head-poll intervals and observation freshness read only this field, never the shipped value. See [Head freshness](ROUTING.md#head-freshness). |
 
 ### Log verification
@@ -95,7 +97,11 @@ retryable error, since Lasso can't tell whether the answer left them out or the 
 The same error ends a request when a later provider has logs for a block where the answer being held has
 none, and the two can't be settled. A retry can give the same error.
 
-Evidence reads count against your provider plans, and an answer can wait up to 500 ms for them.
+With `after`, the client gets its answer without that wait, marked unverified, and a wrong answer is
+still served: the check only tells you which provider sent it, in metrics and one log line, and, with
+`verify_logs_defer_s`, asks that provider last for a while.
+
+Evidence reads count against your provider plans, and under `full` an answer can wait up to 500 ms for them.
 [Log verification](LOG_VERIFICATION.md) says what each verdict means, how Lasso tells operators
 apart, and the limits; [Log evidence check](ARCHITECTURE.md#log-evidence-check) says how evidence
 is read.

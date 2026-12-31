@@ -16,6 +16,8 @@ defmodule Lasso.Config.ChainConfig do
           block_time_ms: non_neg_integer() | nil,
           head_policy: String.t(),
           verify_logs: String.t(),
+          verify_logs_sample: pos_integer(),
+          verify_logs_defer_s: non_neg_integer(),
           providers: [__MODULE__.Provider.t()],
           routing: __MODULE__.Routing.t() | nil,
           monitoring: __MODULE__.Monitoring.t(),
@@ -35,6 +37,8 @@ defmodule Lasso.Config.ChainConfig do
     :topology,
     head_policy: "off",
     verify_logs: "off",
+    verify_logs_sample: 1,
+    verify_logs_defer_s: 0,
     url_aliases: []
   ]
 
@@ -187,11 +191,21 @@ defmodule Lasso.Config.ChainConfig do
               size: :md
   end
 
-  @log_check_levels ["off", "full"]
+  @log_check_levels ["off", "after", "full"]
 
   @doc "The `eth_getLogs` check levels a chain's `verify_logs` can name; `off` is the default."
   @spec log_check_levels() :: [String.t()]
   def log_check_levels, do: @log_check_levels
+
+  @doc "Whether a chain's `verify_logs` settings are ones a routing plan can carry."
+  @spec valid_log_check?(map()) :: boolean()
+  def valid_log_check?(chain) do
+    sample = Map.get(chain, :verify_logs_sample, 1)
+    defer_s = Map.get(chain, :verify_logs_defer_s, 0)
+
+    Map.get(chain, :verify_logs, "off") in @log_check_levels and
+      is_integer(sample) and sample > 0 and is_integer(defer_s) and defer_s >= 0
+  end
 
   @doc """
   Gets a specific provider by ID.

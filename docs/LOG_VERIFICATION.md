@@ -1,6 +1,6 @@
 # Log verification
 
-`verify_logs` is set per chain of a profile and is `off` by default; no bundled profile sets `full`.
+`verify_logs` is set per chain of a profile and is `off` by default; no bundled profile sets another level. This page describes `full`, where an answer is checked before it's sent. [`after`](#answer-first-check-afterwards) sends the answer first.
 
 With `verify_logs: full`, Lasso checks a client `eth_getLogs` answer for one block, or a numbered range of one or two blocks, against those blocks' evidence. Wider ranges are never checked. The verdict is reported in `lasso_meta.log_check`.
 
@@ -31,6 +31,18 @@ Only receipts prove logs wrong; a header never does. When an answer names a diff
 - **No rows where the evidence has logs.** An answer with no rows at a numbered height names no block there. If that height's receipts hold a matching log, either the answer left out the whole block, or it's right and the receipts belong to a block that was replaced. No header can tell the two apart, because it's read apart from the logs and may come from a node on another block. So when the first answer does this, Lasso serves neither side, asks no other provider for the logs, and ends the request in the retryable dispute error, even when other providers agree with either side. A later answer that does it, tried while another is held or in place of a `null`, is only refused, and the first is kept. In a range of two blocks this applies to each height by itself. An empty answer without such a conflict isn't an error. It doesn't apply to a request by block hash, where a missing log refuses the answer and another provider is tried, nor to a log missing from a block the answer has other rows in. It also applies to an answer held for another reason: if a later answer has rows at a height where the held one has none, and the two stay in dispute, the request ends in the same error. Rows the receipts prove wrong start no such conflict: that answer is refused and the next provider is tried. If the later answer's rows name two blocks at that height, though, it isn't refused, and the request ends in the error. One case is outside this rule. When the first provider isn't known to have reached the requested block and another provider has, an empty answer whose evidence is late or missing is asked again under the missing-block rule, as it is with the check off, and that provider's logs can then be served.
 - **Backing by header.** For each disputed height, Lasso can seek a matching header by number from an eligible operator outside the answering and conflicting sources. Different heights can use different witnesses. A provider whose reads failed in the last ten seconds isn't asked.
 - **Backing by another answer.** If the answer is held, a later logs answer from a known operator different from the held answer's can back it by naming every disputed hash, through its rows or, at a height where neither answer has any, its own header, unless the receipts in hand contradict it. Lasso serves that alternate unverified.
+
+## Answer first, check afterwards
+
+With `verify_logs: after`, the client gets its answer at once and Lasso makes the same check behind it. The answer waits for no evidence and is never replaced or refused, so **a wrong answer is still served**. What the check finds goes to you, not to the client: `log_check` says `verify_logs: "after"` with `completeness` and `log_contents` `unverified`, whether or not the answer is checked later.
+
+- **What it reports.** `lasso_log_checks_total` counts verdicts per provider. An answer the receipts prove wrong also gets one warning in the log, with the provider, chain, profile, what's wrong (`missing`, `altered`, `extra` or `order`), whose evidence it was, the block hashes and, where the log format prints it, the request ID. The filter is left out, since it can name your users' addresses.
+- **What counts as proof.** Only receipts of the block the answer's rows name, or of the block the caller named by hash. Missing or late evidence, a replaced block, two providers on different blocks and an empty answer at a numbered block that has logs are all `unverified`: none is logged as wrong or changes routing. So a provider that leaves out a numbered block's logs entirely isn't caught.
+- **`verify_logs_sample: N`** checks one answer in N, drawn at random. It is 1 by default, which checks every answer. It applies only to `after`.
+- **`verify_logs_defer_s: S`** puts a provider last for `eth_getLogs`, in that profile and chain on that node, for S seconds after an answer proven wrong. It is 0 by default, which changes no route. The provider still answers when no other can, or when a request is pinned to it. Then it's tried again as before, and nothing remembers the earlier proof. It applies only to `after`.
+- **Limits.** A node runs at most 8 of these checks at once and keeps at most 16 MB of answers for them. An answer that finds no room isn't checked and isn't queued; `lasso_log_checks_dropped_total` counts it. These checks share the 32 evidence fetches with `full`.
+
+If a chain returns logs its receipts don't hold, an honest provider's answers can be proven "wrong" this way. Look at the verdicts before you set `verify_logs_defer_s`.
 
 ## Operator keys
 

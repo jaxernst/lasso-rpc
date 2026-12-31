@@ -34,6 +34,9 @@ defmodule Lasso.RPC.LogEvidence do
   neither it nor those logs are served: the request ends in the dispute error.
   Only a contradiction rejects the answer, which then fails over like a typed head-policy
   rejection.
+
+  Under `verify_logs: after` the answer leaves first and the same check runs behind it, in a
+  process of its own: see `check_after/3`.
   """
 
   require Logger
@@ -42,7 +45,7 @@ defmodule Lasso.RPC.LogEvidence do
   alias Lasso.Core.Transport.LogBlocks
   alias Lasso.Providers.Catalog
   alias Lasso.RPC.{ChainState, Channel, LogProof, RequestContext, RequestOptions}
-  alias Lasso.RPC.LogEvidence.Cache
+  alias Lasso.RPC.LogEvidence.{Cache, Proofs}
   alias Lasso.RPC.ProviderKnowledge.{Effects, Evidence}
   alias Lasso.RPC.Providers.AdapterFilter
   alias Lasso.RPC.RequestPipeline
@@ -58,6 +61,8 @@ defmodule Lasso.RPC.LogEvidence do
   @route_ms 2_000
   @delivery_reserve_us 50_000
   @max_fetches 32
+  @max_checks_after 8
+  @max_bytes_after 16 * 1_024 * 1_024
   @lookahead 3
   @decoders %{null: nil, object_finish: &__MODULE__.__object_finish__/2}
   @receipts_heap_words 262_144
@@ -69,6 +74,7 @@ defmodule Lasso.RPC.LogEvidence do
   @spec create_table!() :: atom()
   def create_table! do
     Cache.create_tables!()
+    Proofs.create_table!()
     :ets.new(@table, [:named_table, :public, :set, write_concurrency: true])
   end
 
@@ -87,19 +93,22 @@ defmodule Lasso.RPC.LogEvidence do
 
   @doc """
   Starts the evidence for a client's logs request as it sends its first attempt, when the
-  captured routing plan's `verify_logs` level is `full` and the operator has not stopped the
-  check. Otherwise the check is `:off` for the whole request, so a profile reloaded between two
+  captured routing plan's `verify_logs` level is the given one and the operator has not stopped
+  the check. Otherwise the check is `:off` for the whole request, so a profile reloaded between two
   attempts changes nothing. Any other request, a system read among them, has no plan.
   """
-  @spec start(nil, map()) :: plan()
+  @spec start(nil, map(), String.t()) :: plan()
+  def start(plan, walk, level \\ "full")
+
   def start(
         nil,
         %{
           ctx: %{method: "eth_getLogs", opts: %{request_origin: :client}} = ctx,
           channel: %Channel{} = channel
-        } = walk
+        } = walk,
+        level
       ) do
-    case enabled?() && level(ctx) == "full" && LogEvidence.coverage(ctx.params) do
+    case enabled?() && level(ctx) == level && LogEvidence.coverage(ctx.params) do
       {:covered, selectors, filter} ->
         candidates = {channel, evidence_routes(ctx, walk.rest)}
         begin({ctx.chain_id, channel.profile}, selectors, filter, candidates, share(ctx))
@@ -116,7 +125,113 @@ defmodule Lasso.RPC.LogEvidence do
       {:uncovered, :evidence_failed}
   end
 
-  def start(nil, _walk), do: nil
+  def start(nil, _walk, _level), do: nil
+
+  @doc """
+  Checks a client's logs answer behind it, under `verify_logs: after`: returns the request's
+  context at once, naming the level, while a process of its own makes the check `full` makes, with
+  the request's own time limit counted from now. One answer in `verify_logs_sample` is checked. A
+  node runs at most 8 of these checks and keeps at most 16 MB of answers for them; an answer with
+  no room is dropped from checking, never queued, and counted as
+  `[:lasso, :rpc, :log_evidence, :dropped]`. Only a contradiction is logged and kept as a proof
+  against its provider; every other verdict says nothing about it.
+  """
+  @spec check_after(RequestContext.t(), Success.t(), map()) :: RequestContext.t()
+  def check_after(
+        %{method: "eth_getLogs", opts: %{request_origin: :client}} = ctx,
+        %Success{} = answer,
+        %{channel: channel} = walk
+      ) do
+    if level(ctx) == "after" and enabled?() do
+      {:ok, _snapshot, routing} = ctx.routing_capture
+
+      if :rand.uniform(routing.verify_logs_sample) == 1 do
+        case LogEvidence.coverage(ctx.params) do
+          {:covered, _selectors, _filter} ->
+            spawn_check(ctx, answer, channel, if(ctx.opts.provider_override, do: walk.rest))
+
+          {:uncovered, _reason} = plan ->
+            check(plan, %{ctx: ctx, channel: channel})
+        end
+      end
+
+      %{ctx | verify_logs: "after"}
+    else
+      ctx
+    end
+  end
+
+  def check_after(ctx, _answer, _walk), do: ctx
+
+  # The answer may be a slice of a larger reply, and holding it holds all of that.
+  defp spawn_check(ctx, answer, channel, rest) do
+    bytes = :binary.referenced_byte_size(answer.raw_bytes)
+
+    case claim_check(bytes) do
+      :ok ->
+        attempt = %{decision: {:ok, %{answer | capacity_lease: nil}}}
+        ctx = %{ctx | started_at_us: now_us()}
+        walk = %{ctx: ctx, channel: channel, rest: rest, attempt: attempt}
+        metadata = Logger.metadata()
+
+        spawn(fn ->
+          Logger.metadata(metadata)
+
+          try do
+            run_check(walk)
+          after
+            release_check(bytes)
+          end
+        end)
+
+      {:full, reason} ->
+        :telemetry.execute(@event ++ [:dropped], %{count: 1}, %{
+          chain_id: ctx.chain_id,
+          provider_id: channel.provider_id,
+          reason: reason
+        })
+    end
+  end
+
+  defp run_check(walk) do
+    case start(nil, walk, "after") do
+      :off ->
+        :ok
+
+      plan ->
+        {finding, plan} = check(plan, walk)
+        close(plan)
+        proven(finding, walk)
+    end
+  end
+
+  defp proven(%{verdict: {:contradicted, reason}} = finding, %{ctx: ctx, channel: channel}) do
+    Proofs.record({channel.profile, ctx.chain_id, channel.instance_id})
+
+    Logger.warning(
+      "Served eth_getLogs answer contradicts its block's receipts: " <>
+        "provider=#{channel.provider_id} chain=#{ctx.chain_id} profile=#{channel.profile} " <>
+        "reason=#{reason} evidence=#{finding.basis} " <>
+        "blocks=#{Enum.map_join(finding.blocks, ",", &hex/1)}"
+    )
+  end
+
+  defp proven(_finding, _walk), do: :ok
+
+  defp claim_check(bytes) do
+    [checks, held] =
+      :ets.update_counter(@table, :checks_after, [{2, 1}, {3, bytes}], {:checks_after, 0, 0})
+
+    if checks <= @max_checks_after and held <= @max_bytes_after do
+      :ok
+    else
+      release_check(bytes)
+      {:full, if(checks > @max_checks_after, do: :checks, else: :bytes)}
+    end
+  end
+
+  defp release_check(bytes),
+    do: :ets.update_counter(@table, :checks_after, [{2, -1}, {3, -bytes}])
 
   @doc """
   The `verify_logs` level of the chain in the profile the request is routed under, from the
@@ -1517,7 +1632,8 @@ defmodule Lasso.RPC.LogEvidence do
       provider_id: walk.channel.provider_id,
       verdict: tag,
       reason: reason,
-      basis: basis
+      basis: basis,
+      level: level(walk.ctx)
     })
   end
 

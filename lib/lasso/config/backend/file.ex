@@ -322,6 +322,8 @@ defmodule Lasso.Config.Backend.File do
       block_time_ms: chain_data["block_time_ms"],
       head_policy: Map.get(chain_data, "head_policy", "off"),
       verify_logs: Map.get(chain_data, "verify_logs", "off"),
+      verify_logs_sample: Map.get(chain_data, "verify_logs_sample", 1),
+      verify_logs_defer_s: Map.get(chain_data, "verify_logs_defer_s", 0),
       providers: providers,
       routing: parse_routing!(chain_name, chain_data, providers),
       monitoring:

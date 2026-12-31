@@ -617,6 +617,26 @@ defmodule Lasso.Observability.PrometheusMetricsTest do
     end
   end
 
+  test "log checks count by level, provider and verdict, and drops by reason" do
+    check = %{chain_id: 1, provider_id: "alchemy", level: "after", reason: :none}
+
+    for verdict <- [:matched, :unverified, :contradicted, :contradicted] do
+      meta = Map.put(check, :verdict, verdict)
+      :telemetry.execute([:lasso, :rpc, :log_evidence], %{wait_us: 5}, meta)
+    end
+
+    dropped = %{chain_id: 1, provider_id: "alchemy", reason: :checks}
+    :telemetry.execute([:lasso, :rpc, :log_evidence, :dropped], %{count: 1}, dropped)
+
+    labels = ~s(chain="1",provider="alchemy",level="after")
+    assert output() =~ ~s(lasso_log_checks_total{#{labels},verdict="matched"} 1)
+    assert output() =~ ~s(lasso_log_checks_total{#{labels},verdict="unverified"} 1)
+    assert output() =~ ~s(lasso_log_checks_total{#{labels},verdict="contradicted"} 2)
+
+    assert output() =~
+             ~s(lasso_log_checks_dropped_total{chain="1",provider="alchemy",reason="checks"} 1)
+  end
+
   test "scrape contains one TYPE per family and VM metrics do not require a dashboard" do
     assert PrometheusRuntime.scrape() |> Enum.join("\n") =~ "lasso_vm_processes "
     body = Prometheus.scrape()

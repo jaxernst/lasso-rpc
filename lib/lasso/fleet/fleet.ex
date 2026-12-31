@@ -345,6 +345,8 @@ defmodule Lasso.Fleet do
       providers: providers,
       routing: chain_config.routing,
       verify_logs: Map.get(chain_config, :verify_logs, "off"),
+      verify_logs_sample: Map.get(chain_config, :verify_logs_sample, 1),
+      verify_logs_defer_s: Map.get(chain_config, :verify_logs_defer_s, 0),
       provider_priorities: Map.new(providers, &{&1.id, &1.priority}),
       head_scope: head_scope
     }
@@ -442,9 +444,7 @@ defmodule Lasso.Fleet do
       end) ->
         {:error, :invalid_head_policy}
 
-      Enum.any?(chains, fn {_, chain} ->
-        Map.get(chain, :verify_logs, "off") not in ChainConfig.log_check_levels()
-      end) ->
+      Enum.any?(chains, fn {_, chain} -> not ChainConfig.valid_log_check?(chain) end) ->
         {:error, :invalid_verify_logs}
 
       Enum.any?(chains, fn {_, chain} -> Map.get(chain, :head_policy) == "global" end) and

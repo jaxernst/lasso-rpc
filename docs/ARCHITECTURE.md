@@ -779,7 +779,7 @@ answer is compared only after passing it, and one that fails it is a failed atte
 ### Log evidence check
 
 The check is opt-in per chain of a profile: it runs only when the chain of the profile a
-request is routed under sets `verify_logs: full`, read once, by `LogEvidence.level/1`, from the
+request is routed under sets `verify_logs` to `full` or `after`, read once, by `LogEvidence.level/1`, from the
 routing plan captured when the request sends its first logs attempt, so a reload after that
 changes neither the check nor the level its metadata names.
 `off` is the default, and no bundled profile sets another level. With it off, a logs request
@@ -980,6 +980,25 @@ upstream's operator or to an unknown one, `:independent` when it is all credited
 operators, and `:none` without evidence. `:independent` does not mean the block is canonical: two upstreams that invent the same
 block vouch for each other.
 The request keeps the verdict, basis and verified block hashes for client log metadata.
+
+At `verify_logs: after` the runner makes no check. Where the pipeline renders a served success,
+`LogEvidence.check_after/3` draws one answer in `verify_logs_sample`, hands it to a process of its
+own and returns, so the answer waits for no evidence. That process runs the check `full` runs, from
+its first evidence read to its verdict, with the request's own time limit counted from then and the
+same fetches, cache and 32 fetch slots. A pinned request's check keeps the candidates its pin
+allows. The process monitors and links nothing: a crash loses one check. A node counts the running checks and the
+bytes of the replies they hold in one ETS row, claimed before the process starts and given back when
+it ends; past 8 checks or 16 MB the answer is dropped from checking and
+`[:lasso, :rpc, :log_evidence, :dropped]` counts it, since a queue would hold memory that grows with
+load. Client metadata names the level and stays unverified. The verdict isn't kept for the client to
+ask for: that would hold a result per request, and an answer not drawn or dropped has none.
+
+Only a contradiction, which receipts prove, is logged and recorded in `LogEvidence.Proofs`, one row
+per profile, chain and instance. Every other verdict says nothing about the provider. With
+`verify_logs_defer_s` set, `Effects.order_with_decision/7` puts an instance with a proof younger than
+that last for `eth_getLogs`, as it does a learned refuser, so it is never removed. The proof doesn't
+report to the breaker, which weighs failures against successes: a provider wrong once in a hundred
+answers never opens it. `full` reads and writes no proofs.
 
 ### Transport Implementations
 
