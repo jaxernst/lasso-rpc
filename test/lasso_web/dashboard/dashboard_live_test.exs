@@ -112,6 +112,35 @@ defmodule LassoWeb.DashboardLiveTest do
     end
   end
 
+  test "strategy captions describe what each strategy ranks on" do
+    system = %{
+      profile_id: "strategy-captions",
+      slug: "public",
+      scope: :system,
+      name: "Strategy captions",
+      chains: %{"fixture" => %ChainConfig{chain_id: 31_337, providers: []}}
+    }
+
+    try do
+      assert :ok = Source.push({make_ref(), 1, [system]})
+      {:ok, view, _html} = live(build_conn(), "/dashboard/public")
+      render_click(view, "select_chain", %{"chain" => "31337"})
+
+      for {strategy, caption} <- [
+            {"fastest", "lowest recent average latency, timeouts included"},
+            {"balanced-fast", "Spreads requests while favoring faster providers"},
+            {"load-balanced", "Randomizes provider order for each request"}
+          ] do
+        assert has_element?(
+                 view,
+                 ~s(button[data-strategy="#{strategy}"][data-description*="#{caption}"])
+               )
+      end
+    after
+      assert :ok = ConfigStore.reload()
+    end
+  end
+
   test "unknown tabs and chain parameters preserve a working dashboard" do
     {:ok, view, _} = live(build_conn(), "/dashboard/public?tab=invalid&chain=not-a-chain")
     assert has_element?(view, "#network-topology")
