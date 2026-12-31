@@ -11,18 +11,31 @@ defmodule LassoWeb.RPC.Helpers do
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.RPC.{BoundedIdentifier, RequestOutcome}
 
-  @max_batch_requests Application.compile_env(:lasso, :max_batch_requests, 50)
-
   @spec max_batch_requests() :: pos_integer()
-  def max_batch_requests, do: @max_batch_requests
+  def max_batch_requests, do: Application.get_env(:lasso, :max_batch_requests, 100)
+
+  @doc "The error for a batch of `count` items, more than `max_batch_requests/0` allows."
+  @spec batch_too_large(pos_integer()) :: JError.t()
+  def batch_too_large(count) do
+    limit = max_batch_requests()
+
+    JError.new(
+      -32_600,
+      "This batch has #{count} calls; the limit is #{limit}. Send at most #{limit} calls " <>
+        "per batch (ethers: batchMaxCount, viem: batchSize).",
+      data: %{max_batch_size: limit},
+      category: :invalid_request
+    )
+  end
 
   @spec reject_http_body(Plug.Conn.t(), JError.t(), pos_integer() | nil) :: :ok
   def reject_http_body(conn, error, chain_id \\ nil) do
     if RequestOutcome.configured?() do
       facts = http_outcome_context(conn, chain_id)
+      limit = max_batch_requests()
 
       case Map.get(conn.params, "_json", conn.params) do
-        batch when is_list(batch) and (batch == [] or length(batch) > @max_batch_requests) ->
+        batch when is_list(batch) and (batch == [] or length(batch) > limit) ->
           publish_envelope(facts, conn.status || 200, error.code, error.category)
 
         [_ | _] = batch ->
