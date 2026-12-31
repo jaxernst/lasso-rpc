@@ -719,34 +719,32 @@ defmodule Lasso.Harness.HedgedReadTest do
       end
     end
 
-    test "head checks and identity probes" do
-      {today, hedged} =
-        both(
-          2,
-          [
-            chain: %{"monitoring" => %{"http_heads_interval_ms" => 600_000}},
-            providers: List.duplicate(%{"background_observations" => true}, 2)
-          ],
-          fn world ->
-            [first, second] = world.fleets
+    # Identity probes skip the request path, so only head checks could be hedged.
+    test "head checks" do
+      requests = Settle.listen([:lasso, :rpc, :request, :terminal])
+      slow_head = {:respond, fn _request -> {:after, 500, {:answer, "0x3e8"}} end}
 
-            Settle.await("both heads polled", fn ->
-              if Enum.all?([first, second], &(system_calls(&1) != [])), do: {:ok, :polled}
-            end)
+      opts = [
+        after: 100,
+        chain: %{"monitoring" => %{"http_heads_interval_ms" => 1_000}},
+        prepare: fn fleets ->
+          for fleet <- fleets, do: Fleet.script(fleet, "eth_blockNumber", [], slow_head)
+        end
+      ]
 
-            # Slow system reads from here on: a second copy would land inside this window.
-            for fleet <- world.fleets, method <- ["eth_blockNumber", "eth_chainId"] do
-              value = if method == "eth_chainId", do: "0x7a69", else: "0x3e8"
-              behave(world, fleet, method, {:slow, 700, {:answer, value}})
-            end
+      world(2, opts, fn world ->
+        for fleet <- world.fleets, _ <- 1..3 do
+          prefix = "block-sync:#{instance(world, fleet)}:"
 
-            before = Enum.map(world.fleets, &length(system_calls(&1)))
-            Process.sleep(3_000)
-            Enum.zip_with(world.fleets, before, &(length(system_calls(&1)) - &2))
-          end
-        )
+          {_, %{elapsed_us: elapsed_us}, check} =
+            Settle.event(requests, &String.starts_with?(&1.request_id, prefix))
 
-      assert hedged == today
+          assert elapsed_us >= 500_000
+          assert {check.candidate_admission_count, check.dispatch_count} == {1, 1}
+        end
+      end)
+
+      Settle.unlisten(requests)
     end
   end
 
@@ -911,13 +909,6 @@ defmodule Lasso.Harness.HedgedReadTest do
 
   defp fresh("eth_getLogs", number), do: [%{@entry | "blockNumber" => number}]
   defp fresh(_method, number), do: number
-
-  defp system_calls(fleet),
-    do:
-      Enum.filter(
-        Fleet.drain(fleet),
-        &(&1.request["method"] in ["eth_blockNumber", "eth_chainId"])
-      )
 
   defp params, do: elem(balance(), 1)
   defp total(reads), do: reads |> Enum.flat_map(& &1.calls) |> Enum.sum()
