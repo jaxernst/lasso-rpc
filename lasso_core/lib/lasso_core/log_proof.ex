@@ -74,6 +74,16 @@ defmodule LassoCore.LogProof do
           bloom: binary()
         }
   @type plan :: [[binary() | :hash]]
+  @typedoc "A row's block hash and log index, which name it in any answer."
+  @type row_key :: {<<_::256>>, non_neg_integer()}
+  @typedoc """
+  An answer's row: its key, block number, content (number, transaction index, address, topics,
+  data and whether it is marked removed) and transaction hash.
+  """
+  @type row ::
+          {row_key(), non_neg_integer(),
+           {non_neg_integer(), non_neg_integer(), binary(), [binary()], binary(), boolean()},
+           <<_::256>> | nil}
   @type reason ::
           :malformed_header
           | :unknown_header_layout
@@ -214,6 +224,30 @@ defmodule LassoCore.LogProof do
     with {:ok, filter} <- read_filter(criteria),
          {:ok, addresses, topics} <- selection(filter) do
       :lists.any(fn found -> selected(found, addresses, topics) == :required end, logs)
+    else
+      _unread -> false
+    end
+  end
+
+  @doc "An answer's decoded rows as bytes and integers."
+  @spec rows(term()) :: {:ok, [row()]} | {:unverified, :malformed_answer}
+  def rows(rows), do: read_rows(rows, [])
+
+  @doc """
+  Whether every row is one the filter's address and topics require. Its block bounds are not
+  read, and a row marked removed is never required.
+  """
+  @spec selects_rows?([row()], term()) :: boolean()
+  def selects_rows?(rows, criteria) do
+    with {:ok, filter} <- read_filter(criteria),
+         {:ok, addresses, topics} <- selection(filter) do
+      :lists.all(
+        fn {_key, _number, {_, _, address, have, _, removed}, _label} ->
+          not removed and
+            selected(log(address: address, topics: have), addresses, topics) == :required
+        end,
+        rows
+      )
     else
       _unread -> false
     end
