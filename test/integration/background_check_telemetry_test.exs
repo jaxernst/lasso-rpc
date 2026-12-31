@@ -8,6 +8,7 @@ defmodule Lasso.BackgroundCheckTelemetryTest do
 
   use ExUnit.Case, async: false
 
+  alias Lasso.Core.Transport.HTTP.DispatchTracker
   alias Lasso.Providers
   alias Lasso.Providers.Catalog
   alias Lasso.Testing.ChainHelper
@@ -100,7 +101,7 @@ defmodule Lasso.BackgroundCheckTelemetryTest do
     shared = add_upstream(ctx, "shared", ["public", @other_profile])
     failing = add_upstream(ctx, "failing", ["public"])
     limited = add_upstream(ctx, "limited", ["public"])
-    silent = add_upstream(ctx, "silent", ["public"])
+    silent = add_upstream(ctx, "silent", ["public", @other_profile])
 
     # One token a day: the first check is sent and every later one is refused on this node.
     budgeted =
@@ -120,6 +121,10 @@ defmodule Lasso.BackgroundCheckTelemetryTest do
       closed => "closed"
     }
 
+    # The second silent probe starts with both profiles and outlives one's reference.
+    assert eventually(fn -> received(ctx)[{"silent", "eth_chainId"}] == 2 end)
+    :ok = Providers.remove_provider(@other_profile, ctx.chain, provider_id(ctx.chain, "silent"))
+
     assert eventually(fn ->
              received = received(ctx)
 
@@ -127,7 +132,7 @@ defmodule Lasso.BackgroundCheckTelemetryTest do
                Map.get(received, {"shared", "eth_chainId"}, 0) >= 5 and
                Map.has_key?(received, {"failing", "eth_blockNumber"}) and
                Map.has_key?(received, {"failing", "eth_chainId"}) and
-               Enum.any?(events(ctx, @probe, silent))
+               length(events(ctx, @probe, silent)) >= 2
            end),
            "the upstreams were not checked: #{inspect(received(ctx))}"
 
@@ -160,10 +165,32 @@ defmodule Lasso.BackgroundCheckTelemetryTest do
       assert System.convert_time_unit(duration, :native, :millisecond) >= 4_900
     end
 
+    {_measurements, second_silent} = ctx |> events(@probe, silent) |> Enum.at(-2)
+    assert second_silent.profiles == Enum.sort(["public", @other_profile])
+
     text = ctx.events |> Agent.get(& &1) |> inspect(limit: :infinity, printable_limit: :infinity)
     refute text =~ @provider_text
     refute text =~ @url_key
     refute text =~ "http://"
+  end
+
+  test "an answered probe has its event while the dispatch tracker is down", ctx do
+    :ok = Supervisor.terminate_child(Lasso.Supervisor, DispatchTracker)
+    on_exit(fn -> {:ok, _pid} = Supervisor.restart_child(Lasso.Supervisor, DispatchTracker) end)
+
+    for handler <- :telemetry.list_handlers([:finch, :send]),
+        handler.function == (&DispatchTracker.handle_event/4),
+        do: :telemetry.detach(handler.id)
+
+    names = %{add_upstream(ctx, "shared", ["public"]) => "shared"}
+
+    assert eventually(fn ->
+             received = received(ctx)
+
+             Map.get(received, {"shared", "eth_chainId"}, 0) >= 3 and
+               counted(ctx, names) == received
+           end),
+           "events: #{inspect(counted(ctx, names))}, received: #{inspect(received(ctx))}"
   end
 
   defp add_upstream(ctx, name, profiles, attrs \\ %{}) do
@@ -175,7 +202,7 @@ defmodule Lasso.BackgroundCheckTelemetryTest do
   end
 
   defp add_provider(chain, name, port, profiles, attrs \\ %{}) do
-    id = "background-check-#{chain}-#{name}"
+    id = provider_id(chain, name)
 
     provider =
       Map.merge(
@@ -195,6 +222,8 @@ defmodule Lasso.BackgroundCheckTelemetryTest do
 
     Catalog.lookup_instance_id(hd(profiles), chain, id)
   end
+
+  defp provider_id(chain, name), do: "background-check-#{chain}-#{name}"
 
   defp closed_port do
     {:ok, socket} = :gen_tcp.listen(0, ip: {127, 0, 0, 1})

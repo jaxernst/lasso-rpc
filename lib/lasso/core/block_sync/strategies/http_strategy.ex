@@ -131,7 +131,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
           poll_plan: PollPlan.t() | nil,
           poll_runner: (PollPlan.t() -> {:ok, non_neg_integer()} | {:error, term()}),
           route_resolver: (String.t(), pos_integer() ->
-                             {:ok, String.t(), String.t()} | {:error, term()}),
+                             {:ok, String.t(), String.t(), [String.t()]} | {:error, term()}),
           head_reference_resolver: (String.t(), pos_integer(), integer() ->
                                       [HeadReference.t()]),
           consecutive_failures: non_neg_integer(),
@@ -297,12 +297,12 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   defp build_poll_plan(state, caller_pid, answer_to, started_at_us) do
     started_at_ms = System.system_time(:millisecond)
 
-    with {:ok, profile, provider_id} <-
+    with {:ok, profile, provider_id, profiles} <-
            state.route_resolver.(state.instance_id, state.chain_id) do
       {:ok,
        %PollPlan{
          profile: profile,
-         profiles: state.instance_id |> Catalog.get_instance_refs() |> Enum.sort(),
+         profiles: profiles,
          provider_id: provider_id,
          instance_id: state.instance_id,
          chain_id: state.chain_id,
@@ -638,12 +638,10 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
 
   defp resolve_route(instance_id, chain_id) do
     snapshot = Catalog.snapshot()
+    profiles = instance_id |> Catalog.get_instance_refs() |> Enum.sort()
 
     route =
-      instance_id
-      |> Catalog.get_instance_refs()
-      |> Enum.sort()
-      |> Enum.find_value(fn profile ->
+      Enum.find_value(profiles, fn profile ->
         case Catalog.reverse_lookup_provider_id(profile, chain_id, instance_id) do
           provider_id when is_binary(provider_id) -> {profile, provider_id}
           _missing -> nil
@@ -654,7 +652,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
       {profile, provider_id}
       when not is_nil(snapshot) ->
         if Catalog.snapshot() == snapshot,
-          do: {:ok, profile, provider_id},
+          do: {:ok, profile, provider_id, profiles},
           else: {:error, :route_changed}
 
       nil ->

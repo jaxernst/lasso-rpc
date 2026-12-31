@@ -285,7 +285,7 @@ defmodule Lasso.Providers.HeadEvidenceTest do
       HttpStrategy.start(chain_id, shared,
         parent: self(),
         poll_interval_ms: 10_000,
-        route_resolver: fn ^shared, ^chain_id -> {:ok, profile_a, "shared"} end,
+        route_resolver: fn ^shared, ^chain_id -> {:ok, profile_a, "shared", [profile_a]} end,
         poll_runner: fn plan ->
           send(test_pid, {:poll_started, self(), plan})
           receive do: (:release -> {:ok, 99})

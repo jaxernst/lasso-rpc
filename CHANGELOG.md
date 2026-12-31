@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Compressed RPC answers over HTTP.** `LASSO_HTTP_COMPRESSION=true` gzips HTTP RPC answers over 300 bytes for clients that send `Accept-Encoding: gzip`, so large answers such as logs use less bandwidth and more CPU. WebSocket frames are unchanged. Off by default. See [Compressed answers](docs/CONFIGURATION.md#compressed-answers).
 - **Browser access rules.** `LASSO_CORS_ORIGINS` names the sites whose pages may read Lasso's HTTP answers, such as `https://app.example.com` or `https://*.example.com`. Other sites get no CORS headers. Unset, or set to `*`, every site is allowed as before. WebSockets are not affected. See [Browser origins](docs/CONFIGURATION.md#browser-origins).
-- **An event for each identity probe sent.** `[:lasso, :provider, :health_probe, :stop]` reports each `eth_chainId` probe confirmed written to an upstream, with its duration, outcome and a bounded error category; a probe that was skipped, refused locally or never connected emits nothing. It and `[:lasso, :block_sync, :poll, :completed]` now carry `profiles`, every profile that references the upstream, so a handler can leave out the ones it doesn't report. See [Observability](docs/OBSERVABILITY.md).
+- **An event for each identity probe sent.** `[:lasso, :provider, :health_probe, :stop]` reports each `eth_chainId` probe sent to an upstream, with its duration, outcome and a bounded error category; a probe that was skipped, refused locally or never connected emits nothing. It and `[:lasso, :block_sync, :poll, :completed]` now carry `profiles`, every profile that references the upstream, so a handler can leave out the ones it doesn't report. See [Observability](docs/OBSERVABILITY.md).
 
 ### Changed
 
