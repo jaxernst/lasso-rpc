@@ -375,11 +375,12 @@ Orders reliable upstreams by a weighted random permutation over each upstream's 
   weight = (best_mean / candidate_mean)^beta
   ```
   The mean covers successes and timeouts, each at the time it took, so a timeout counts the wait it spent before failing over. Errors that return without a timeout, rate limits and neutral answers leave it alone: an upstream whose failures are timeouts pays for them in its weight, while failing fast cannot lower an upstream's mean
+- For 10 seconds after an upstream of this profile and chain refuses for capacity, upstreams within four times the quickest mean weigh the same instead. See [Provider Selection](ARCHITECTURE.md#provider-selection)
 - Generates the permutation with exponential-race keys: `-log(U) / weight`
 - Places upstreams in this order: (1) a weighted permutation of the upstreams with current latency evidence; (2) the upstreams without it, none yet or only expired evidence, shuffled; (3) upstreams whose evidence is unreliable (three consecutive failures, or recent success probability below 0.75), ordered among themselves the same way
 - Applies reliability as a boundary, not a weight multiplier
 - Bounds the ranking, not every dispatch order: among upstreams that are not unreliable, none without current latency evidence ranks ahead of one with it, but health tiering runs afterwards and can move a measured upstream with a half-open circuit behind unmeasured ones. A [stale-route hedge](#stale-route-hedge) measures the unmeasured ones
-- Uses no latency floor or weight floor
+- Uses no latency floor or weight floor in ordinary ranking; only the 10 seconds of even weights above use a floor
 - When no candidate qualifies, emits an availability degradation; the ordering is unchanged
 
 **Configuration**:

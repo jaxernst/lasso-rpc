@@ -694,7 +694,9 @@ each holds, what it claims and how operator keys are inferred (`SiblingLast.oper
 `verify_logs` names the level
 of a request the check started for, and is absent otherwise, so a request at `off` gets the same
 `log_check` as without the check. A request at `full` can still return an unverified answer. At
-`off`, the ordinary row filter check still runs.
+`off`, the ordinary row filter check still runs. This release accepts only `off`, so
+`completeness` and `log_contents` are always `unverified`, and `checked_blocks` and
+`evidence_basis` are absent.
 `canonicality` stays `unverified`. Any other answer,
 including a held answer served after its alternates failed, keeps all three `unverified`. A
 matched empty result shows only that no returned row broke the filter, not that the range has
@@ -777,6 +779,9 @@ comparison never says which side is right; proving the differing blocks
 answer is compared only after passing it, and one that fails it is a failed attempt.
 
 ### Log evidence check
+
+This release refuses a profile that sets `verify_logs: full` when it loads or is published, so the
+check never runs; the rest of this section describes the code kept for it.
 
 The check is opt-in per chain of a profile: it runs only when the chain of the profile a
 request is routed under sets `verify_logs: full`, read once, by `LogEvidence.level/1`, from the
@@ -1278,6 +1283,7 @@ ProbeCoordinator implements exponential backoff for degraded instances to reduce
 
 - Scale-free relative latency weights with exponential-race permutation
 - Reliable upstreams are weighted on their mean latency, timeouts included; unmeasured ones follow, then unreliable ones
+- For 10 seconds after a capacity refusal to a request sent through the request pipeline on this profile and chain, measured routes within four times the quickest mean of those not resting get equal latency weights. A route at five times that mean gets about a ninth of that weight, and one at eight times gets about a thousandth. The quickest mean is taken over routes that aren't resting, or over all of them when every one rests. This spreads reads among quick routes so the fastest one is less likely to hit its limit next.
 
 **:priority**
 
@@ -1324,9 +1330,11 @@ candidate's circuit is open, the request is refused with the shortest remaining
 cooldown; the next request after it expires makes the half-open attempt, so the
 next eligible request after the cooldown can test recovery. An open that
 interrupts a half-open attempt, such as a probe timeout, drops that attempt's
-report as stale, and its lease gives way to the next half-open attempt. The
-interrupted attempt still runs to its own deadline, so the upstream can see more
-than one attempt in flight for that long, and only the newest one's report counts.
+report as stale, and its lease gives way to the next half-open attempt. A breaker
+process that restarts during one does the same, so the route does not wait for an
+attempt whose result it would drop. The interrupted attempt still runs to its own
+deadline, so the upstream can see more than one attempt in flight for that long,
+and only the newest one's report counts.
 
 Proven pre-send HTTP connection failures, a connect timeout included, open the
 circuit after three failures. While a connection-class circuit is half-open with
@@ -1338,16 +1346,59 @@ it did when that timeout reopened the circuit. The route then ranks like any
 other half-open route, behind closed peers, until a success closes the circuit or
 refused connections reopen it. An open the probe coordinator requests keeps the
 mark, so gap filling still retries that provider for a backfill it refused. Rate
-limits never open a circuit. Until its `Retry-After` expires, a rate-limited
-provider ranks after every provider that is not rate-limited, and it still serves
-when no other route remains.
+limits never open a circuit, and they leave the success score alone. The rules a
+rest keeps, and the faults they rule out, are in [Rests](RESTS.md). A refused
+transport rests for the wait the reply states, up to 10 minutes, else for 250 ms. Each refusal after
+that rest ends, with no answer in between, rests for the longer of its stated wait and
+a doubling rest of 500 ms, then 1 s, 2 s and so on up to 10 minutes. A refusal to a
+request that was already out when the newest refusal arrived rests at the current step and
+does not double, so one burst counts once. A refusal's stated wait is the first above zero
+from the `Retry-After` header, a body field or the message, whatever the HTTP status, for
+reads, signed sends, head checks and probes alike. [Rests](RESTS.md) lists the gaps. A server error whose body is not a
+refusal keeps counting against the circuit, `Retry-After` or not. Stated waits are capped
+at 10 minutes.
+HTTP 402, or wording that plainly says a day's, a month's or a plan's allowance or the
+credits are spent, rests it for an hour when it states no wait, even if it also names a
+plan tier. A per-second or per-minute capacity refusal other than HTTP 402, or a quota
+refusal with no clear sign that the plan is spent, uses the ordinary rest schedule. A
+limit on one request's size, range or result count alone leaves the route available.
+A refusal during a rest can extend it, including when a spent plan calls for an
+hour. It does not advance the doubling schedule. An answer on the same instance and
+transport, to any request sent through the request pipeline (client requests, head checks,
+backfills and Lasso's other own reads), ends the rest and resets the schedule if its
+request started after the newest refusal arrived. The start is taken before the request
+checks whether its provider rests: when a client request arrives, for a head check just
+before its schedule looks for a rest, and for Lasso's other own reads when each one starts. So an answer already in flight when a refusal lands
+never ends that rest, and neither does a later attempt of a request that began before it. A chain identity probe's refusal, HTTP 402
+included, rests the provider by the same rule, also while the instance's circuit breaker is
+restarting or not yet started, and a probe's answer ends nothing. A rest carries no breaker
+epoch: a breaker restart or a socket reconnect leaves it as it was, and removing the
+instance deletes it. A reply to a request sent before the instance was added, or one that
+arrives after it was removed, writes no rest. `LassoCore.Rest.next/4` decides each change, and
+`InstanceState.rest/4` keeps the result in one row per instance and transport on each
+node, which every profile, route, head check, probe schedule and dashboard reads. While it
+rests, the provider ranks after every provider that is not resting, and it still serves
+when no other route remains. The rest covers that transport of that instance only, so the
+provider's other transport and its other chains keep serving. A WebSocket circuit that went
+half-open stays half-open until a WebSocket read succeeds, because head checks and probes are
+HTTP only, so that transport may serve only one read at a time after its rest. Scheduled HTTP head checks and probes requested after a timeout skip a resting
+HTTP route. Periodic chain-identity probes can still run during the rest. A refusal the
+probe reads as capacity (HTTP 402, 403 or 429, or a JSON-RPC error or 5xx body the shared
+classifier calls a rate limit) makes those probes back off for at least 30 seconds. A
+successful identity probe alone does not clear the routing rest.
+
+A brief rest gives a busy provider time to recover. Repeated refusals space out later
+attempts, and an exhausted plan can need much longer to refill. Keeping the route
+available as a last resort lets a read discover a top-up before the rest expires.
 
 A closed-state request timeout is neutral to the circuit, because it shows only
 that a provider was slower than that attempt's share of one request's budget. It
 asks the probe coordinator to probe the instance instead. The coordinator runs one
 probe of an instance at a time and counts consecutive probe timeouts; at two it
 opens the HTTP circuit, so an upstream that accepts requests and never answers
-still has its circuit opened. A probe success resets only that count. Probes
+still has its circuit opened. The breaker drops that open if it has changed state
+or restarted since the coordinator read its snapshot, and the next probe timeout
+reads it again. A probe success resets only that count. Probes
 never close a circuit or count toward its recovery, and no other probe outcome
 reaches the breaker. Routed request outcomes drive circuit recovery, and those
 include head polls and the other system requests sent through the request
@@ -1924,12 +1975,13 @@ Drop-in replacement for existing RPC URLs.
 - `eth_subscribe("logs", filter)`
 - `eth_unsubscribe(subscription_id)`
 
-WebSocket batches run one item at a time in a socket-owned batch worker using the same bounded executor as HTTP.
+WebSocket batches run one item at a time in a socket-owned batch worker using the same bounded executor, deadlines and 8-second cap as HTTP, so a large batch at a slow provider can lose its last items.
 
 **Batch Requests** (HTTP):
 
-- JSON-RPC batch arrays supported (up to 50 requests per batch, configurable)
-- A single provider is selected upfront for the whole batch for consistency; all items prefer that provider but can failover independently per-item
+- JSON-RPC batch arrays supported, up to 100 items per batch by default (`LASSO_MAX_BATCH_REQUESTS`); a larger batch gets HTTP 400 and one error
+- Each item is routed, and fails over, on its own; up to four run at once
+- An item's deadline starts when the item starts, so waiting behind other items doesn't use it up. It is never later than 8 seconds after the batch arrived, or than the method's own timeout from arrival if that is longer. Answers go out together, so a batch without that cap could outlast its client's timeout or Cowboy's idle timeout and lose every answer
 - Responses preserve request order
 
 **Transactions**:

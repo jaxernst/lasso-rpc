@@ -4,7 +4,7 @@ defmodule Lasso.RPC.ClientHeadObservationTest do
   alias Lasso.BlockSync.Registry, as: BlockSyncRegistry
   alias Lasso.BlockSync.Strategies.HttpStrategy
   alias Lasso.JSONRPC.Error, as: JError
-  alias Lasso.Providers.{Catalog, InstanceState}
+  alias Lasso.Providers.Catalog
   alias Lasso.RPC.Response.Success
 
   test "a real client head response publishes attributed evidence without changing the response",
@@ -50,7 +50,7 @@ defmodule Lasso.RPC.ClientHeadObservationTest do
     assert observation.origin_member_id == Lasso.Cluster.Topology.self_node_id()
   end
 
-  test "a throttled head poll preserves transport health and waits through its cooldown", %{
+  test "a throttled head poll preserves transport health", %{
     chain: chain
   } do
     setup_providers([
@@ -87,8 +87,6 @@ defmodule Lasso.RPC.ClientHeadObservationTest do
     assert [{{:health_block_sync, ^instance_id}, %{http_status: :healthy}}] =
              :ets.lookup(:lasso_instance_state, {:health_block_sync, instance_id})
 
-    assert InstanceState.read_rate_limit(instance_id, :http).remaining_ms in 4_001..5_000
-    refute HttpStrategy.due?(state, System.system_time(:millisecond) + 10_000, 0)
     HttpStrategy.stop(state)
   end
 

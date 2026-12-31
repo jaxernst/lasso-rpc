@@ -24,6 +24,7 @@ defmodule Lasso.RPC.Transports.HTTP do
   alias Lasso.RPC.Response.Capacity
   alias Lasso.RPC.Transport.HTTP.Client, as: HttpClient
   alias LassoCore.Attempt.{Http, Reply}
+  alias LassoCore.Classify.RetryAfter
 
   @response_heap_tuning_key {__MODULE__, :response_heap_tuning_enabled}
   @response_validation_min_heap_size 4_185
@@ -155,7 +156,7 @@ defmodule Lasso.RPC.Transports.HTTP do
             io_start_us
           )
 
-        {:ok, {:raw, raw_bytes, lease, status}} ->
+        {:ok, {:raw, raw_bytes, lease, status, stated_ms}} ->
           validate_received_response(
             raw_bytes,
             lease,
@@ -164,7 +165,7 @@ defmodule Lasso.RPC.Transports.HTTP do
             dispatch_context,
             deadline_us,
             io_start_us,
-            status
+            {status, stated_ms}
           )
 
         {:error, reason} ->
@@ -204,7 +205,7 @@ defmodule Lasso.RPC.Transports.HTTP do
          dispatch_context,
          deadline_us,
          io_start_us,
-         http_status \\ nil
+         {http_status, header_wait_ms} \\ {nil, nil}
        ) do
     received_at_us = System.monotonic_time(:microsecond)
     tune_response_heap()
@@ -233,6 +234,7 @@ defmodule Lasso.RPC.Transports.HTTP do
     settle_raw_response(%{
       validation: validation,
       http_status: http_status,
+      header_wait_ms: header_wait_ms,
       raw_bytes: raw_bytes,
       response_lease: lease,
       method: Map.get(channel, :method),
@@ -263,19 +265,19 @@ defmodule Lasso.RPC.Transports.HTTP do
         error.code,
         error.category,
         max(System.monotonic_time(:microsecond) - started, 0),
-        retry_after(error)
+        asked_rest(error)
       )
     )
   end
 
-  defp retry_after(%JError{} = error) do
-    case TransactionOutcome.retry_after(error) do
-      delay when is_integer(delay) and delay >= 0 -> {:some, delay}
-      _none -> :none
+  defp asked_rest(%JError{data: data, message: message} = error) do
+    stated = TransactionOutcome.retry_after(error)
+
+    case RetryAfter.asked_rest(error.category, stated, error.http_status, data, message) do
+      nil -> :none
+      rest_ms -> {:some, rest_ms}
     end
   end
-
-  defp retry_after(_error), do: :none
 
   defp report(context, {:terminal, kind, fields}),
     do: AttemptProtocol.terminal(context, kind, fields)
@@ -416,7 +418,14 @@ defmodule Lasso.RPC.Transports.HTTP do
         report_at(
           input.dispatch_context,
           Reply.retained_report(
-            {:error, jerr.code, resolution.control_category},
+            {:error, jerr.code, resolution.control_category,
+             RetryAfter.asked_rest(
+               resolution.control_category,
+               Map.get(input, :header_wait_ms),
+               jerr.http_status,
+               jerr.data,
+               jerr.message
+             )},
             input.io_duration_us
           ),
           input.validated_at_us

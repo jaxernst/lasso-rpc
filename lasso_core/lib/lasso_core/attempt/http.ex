@@ -140,8 +140,6 @@ defmodule LassoCore.Attempt.Http do
 
   def start_refusal(:owner_down), do: {:local, {:local_capacity_rejection, :dispatch_cancelled}}
 
-  @retry_after_cap_ms 600_000
-
   @doc """
   Who commits a rejected answer's terminal: a raw transaction broadcast commits its own
   answer once normalized; every other class reports it where the answer arrives.
@@ -156,7 +154,7 @@ defmodule LassoCore.Attempt.Http do
 
   @doc """
   The terminal a normalized rejection commits: an upstream error response in its category,
-  with its retry hint capped at ten minutes.
+  with the rest it asks for.
   """
   @spec normalized_report(
           integer(),
@@ -175,8 +173,7 @@ defmodule LassoCore.Attempt.Http do
 
     case retry_after do
       {:some, delay_ms} ->
-        {:terminal, :response,
-         Map.put(fields, :retry_after_ms, min(delay_ms, @retry_after_cap_ms))}
+        {:terminal, :response, Map.put(fields, :retry_after_ms, delay_ms)}
 
       :none ->
         {:terminal, :response, fields}
