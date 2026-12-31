@@ -21,6 +21,8 @@ const scratch = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), "live-tr
 test.after(() => { for (const d of scratchDirs) fs.rmSync(d, { recursive: true, force: true }); });
 const missingArchive = () => path.join(scratch(), "missing.tar.gz");
 const run = (args, env = {}) => spawnSync(process.execPath, [LIVE, ...args], { encoding: "utf8", env: { ...process.env, LIVE_HOLD_FILE: "", ...env }, timeout: 120_000 });
+// Node can wake a timer early. This makes every timer in a run wake 10 ms early.
+const EARLY_TIMERS = `--import=data:text/javascript,${encodeURIComponent("const set = globalThis.setTimeout; globalThis.setTimeout = (f, ms, ...a) => set(f, Math.max(0, ms - 10), ...a);")}`;
 
 test("encodes calldata the way the ABI does", () => {
   assert.equal(encode("balanceOf(address)", "0".repeat(64)), "0x70a08231" + "0".repeat(64));
@@ -541,7 +543,7 @@ test("schema validation rejects outcomes that do not add up", () => {
 test("a completed mock run exits 0 with a valid summary and never writes ROUTING_PROOF_OUTPUT", () => {
   const out = path.join(scratch(), "run");
   const target = path.join(scratch(), "proof/summary.json");
-  const r = run(["--mock", "--rounds", "2", "--gap-ms", "5", "--out", out], { ROUTING_PROOF_OUTPUT: target });
+  const r = run(["--mock", "--rounds", "2", "--gap-ms", "5", "--out", out], { ROUTING_PROOF_OUTPUT: target, NODE_OPTIONS: EARLY_TIMERS });
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /run directory <run>\n/, "a run directory outside the repository stays redacted");
   assert.ok(!r.stdout.includes(out));
