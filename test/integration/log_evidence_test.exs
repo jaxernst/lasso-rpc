@@ -2112,19 +2112,19 @@ defmodule Lasso.Integration.LogEvidenceTest do
     end
   end
 
-  test "rows by hash from an upstream of an unknown operator are never verified", %{
-    chain: chain
-  } do
-    add_upstreams(chain, [
-      {"m", expected(), block(), %{ws_host: "127.0.0.1"}},
-      {"b", expected(), block()}
-    ])
+  for {label, order} <- [{"answered by", ["m", "b"]}, {"read from", ["b", "m"]}] do
+    test "rows by hash #{label} an upstream of an unknown operator are never verified", %{
+      chain: chain
+    } do
+      urls = %{"m" => %{ws_host: "127.0.0.1"}, "b" => %{}}
+      add_upstreams(chain, for(id <- unquote(order), do: {id, expected(), block(), urls[id]}))
 
-    by_hash = %{"address" => @wanted, "blockHash" => block()["header"]["hash"]}
-    response = get_logs(chain, by_hash, meta_path(chain), false)
-    assert response["result"] == expected()
-    assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
-    assert_verdict({:unverified, :own_evidence}, :same_source)
+      by_hash = %{"address" => @wanted, "blockHash" => block()["header"]["hash"]}
+      response = get_logs(chain, by_hash, meta_path(chain), false)
+      assert response["result"] == expected()
+      assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+      assert_verdict({:unverified, :own_evidence}, :same_source)
+    end
   end
 
   test "an empty answer by hash is verified on its own upstream's evidence", %{chain: chain} do
