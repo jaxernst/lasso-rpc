@@ -102,7 +102,7 @@ defmodule Lasso.RPC.LogEvidence do
     case enabled?() && level(ctx) == "full" && LogEvidence.coverage(ctx.params) do
       {:covered, selectors, filter} ->
         candidates = {channel, evidence_routes(ctx, walk.rest)}
-        begin({ctx.chain_id, channel.profile}, selectors, filter, candidates, ctx)
+        begin({ctx.chain_id, channel.profile}, selectors, filter, candidates, share(ctx))
 
       {:uncovered, _reason} = uncovered ->
         uncovered
@@ -172,7 +172,7 @@ defmodule Lasso.RPC.LogEvidence do
     {verdict, plan} =
       case rows(answer) do
         {:ok, rows} ->
-          until_us = wait_until(plan, ctx, started_us)
+          {until_us, plan} = wait_until(plan, ctx, started_us)
           plan = await(plan, until_us)
           verdict = LogEvidence.judge(plan.selectors, plan.results, plan.filter, rows)
           {verdict, plan} = prove_rows(verdict, plan, rows, until_us)
@@ -307,7 +307,7 @@ defmodule Lasso.RPC.LogEvidence do
     candidates = {lane, evidence_routes(ctx, [])}
     scope = {ctx.chain_id, lane.profile}
     selected = Enum.uniq(Map.values(selectors))
-    plan = begin(scope, selected, criteria, candidates, ctx, Map.values(owners))
+    plan = begin(scope, selected, criteria, candidates, share(ctx), Map.values(owners))
 
     plan =
       try do
@@ -455,8 +455,8 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   # A header read outside any fetch holds one of the node's fetch slots until it ends; with none
-  # free it is not read. It has only what is left of its request's deadline, so when that was
-  # shortened, running out of time says nothing about the upstream.
+  # free it is not read. It has only what is left of the answer's wait, so when a shortened
+  # deadline ends that, running out of time says nothing about the upstream.
   defp counted_header(route, plan, selector, until_us) do
     if claim_fetch() do
       timeout_ms = max(div(until_us - now_us(), 1_000), 1)
@@ -498,11 +498,11 @@ defmodule Lasso.RPC.LogEvidence do
       {opts.provider_override, opts.failover_on_override, opts.transport || :http,
        Enum.sort(opts.exclude_providers || [])}
 
-  defp begin({chain_id, _profile} = scope, selectors, filter, candidates, ctx, last \\ []) do
+  defp begin({chain_id, _profile} = scope, selectors, filter, candidates, share, last \\ []) do
     plan = %{
       scope: scope,
-      share: share(ctx),
-      short_deadline?: ctx.opts.short_deadline?,
+      share: share,
+      short_deadline?: false,
       disagreed: false,
       disputed: nil,
       backed: false,
@@ -1036,9 +1036,13 @@ defmodule Lasso.RPC.LogEvidence do
     end
   end
 
+  # When the wait ends, with the plan noting whether a shortened deadline, not the wait's own
+  # budget, ends it.
   defp wait_until(plan, ctx, started_us) do
-    budget_us = max(@wait_ms * 1_000 - plan.waited_us, 0)
-    min(started_us + budget_us, RequestContext.deadline_us(ctx) - @delivery_reserve_us)
+    budget_end_us = started_us + max(@wait_ms * 1_000 - plan.waited_us, 0)
+    deadline_us = RequestContext.deadline_us(ctx) - @delivery_reserve_us
+    short? = ctx.opts.short_deadline? and deadline_us < budget_end_us
+    {min(budget_end_us, deadline_us), %{plan | short_deadline?: short?}}
   end
 
   # A block the answer and its evidence disagree about is judged by the receipts of the block the

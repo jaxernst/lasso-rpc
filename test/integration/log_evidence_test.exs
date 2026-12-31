@@ -2048,6 +2048,21 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert system_failures(chain, "a") == 1
   end
 
+  test "a header read that had its whole wait counts under a client's longer timeout", %{
+    chain: chain
+  } do
+    add_upstreams(chain, [{"a", [], {:slow, 1_500, block()}}, {"b", [], block()}])
+    path = "/rpc/priority/#{chain}?timeout_ms=4000"
+
+    assert get_logs(chain, %{"address" => @absent}, path)["result"] == []
+    assert calls()[{"a", "eth_getBlockByNumber"}] == 1
+    assert system_failures(chain, "a") == 1
+
+    assert get_logs(chain, %{"address" => @absent}, path)["result"] == []
+    refute Map.has_key?(calls(), {"a", "eth_getBlockByNumber"})
+    assert system_failures(chain, "a") == 1
+  end
+
   test "slow evidence leaves the answer intact, and a later read never waits on that fetch", %{
     chain: chain
   } do
