@@ -249,18 +249,18 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
       do: false
 
   def pending?(%__MODULE__{} = cursor, params, channel) do
-    last_resorts = last_resorts(cursor, channel)
-
-    counts? = fn route ->
-      Decision.route(route) not in last_resorts and declared_accepts?(cursor, route, params)
-    end
-
+    counts? = but_last_resorts(cursor, channel, &declared_accepts?(cursor, &1, params))
     Enum.any?(cursor.descriptors, counts?) or Enum.any?(held_channels(cursor), counts?)
   end
 
-  # The routes a send to `channel` keeps no time for.
-  defp last_resorts(%{stepped_back: routes}, channel),
-    do: if(Decision.route(channel) in routes, do: [], else: routes)
+  # Leaves out the routes a send to `channel` keeps no time for.
+  defp but_last_resorts(%{stepped_back: []}, _channel, accepts?), do: accepts?
+
+  defp but_last_resorts(%{stepped_back: routes}, channel, accepts?) do
+    if Decision.route(channel) in routes,
+      do: accepts?,
+      else: &(Decision.route(&1) not in routes and accepts?.(&1))
+  end
 
   defp held_channels(cursor) do
     queues = Map.values(cursor.supported_deferred) ++ Map.values(cursor.unsupported_deferred)

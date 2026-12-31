@@ -51,7 +51,7 @@ It applies to every chain in the profile. It also overrides the order of a `pref
 
 **When it doesn't help.** Lasso tries a provider's HTTP endpoint, then its WebSocket, before a provider with a higher `priority` number. If both hang on a method, the WebSocket try uses up the read's timeout and no other provider is asked, so the read fails and nothing counts. That happens to every read of the method, with the setting on or off, unless Lasso skips the WebSocket because it is disconnected, rate limited or has an open circuit. Providers with the same `priority` number aren't affected: Lasso tries all their HTTP endpoints first.
 
-**Reloads.** Reads that start after a reload use the new setting. One already under way may switch to it for its remaining tries. Lasso keeps what it had counted, so a provider still in its 10 seconds when the setting is turned on again is held back for the rest of them.
+**Reloads.** Reads that start after a reload use the new setting. One already under way may switch to it for its remaining tries, and when the setting is turned off it may still count a hang it saw before. Lasso keeps what it had counted, so a provider still in its 10 seconds when the setting is turned on again is held back for the rest of them.
 
 **Profiles that share an endpoint.** Those with the setting on share what they count, as they share the endpoint's circuit. A profile with it off neither follows that nor adds to it, and its answers don't bring the provider back for the others.
 

@@ -7,7 +7,9 @@ defmodule Lasso.RPC.ReadStepBack do
 
   A route that stepped back is a last resort: a send to any other route keeps no time for it.
 
-  Only reads whose routing plan has `try_hung_providers_last` count, clear or follow any of this.
+  A read counts, clears and follows this only while its routing plan has
+  `try_hung_providers_last`. One under way when that is turned off may still count a hang it saw
+  before.
 
   An answer outweighs every hang whose try began before it, so each row keeps the time of the
   last one.
