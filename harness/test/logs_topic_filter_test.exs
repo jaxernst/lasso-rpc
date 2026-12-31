@@ -6,6 +6,7 @@ defmodule Lasso.Harness.LogsTopicFilterTest do
 
   @first "0x" <> String.duplicate("a1", 32)
   @second "0x" <> String.duplicate("b2", 32)
+  @unprefixed String.duplicate("a1", 32)
   @unlisted "0x" <> String.duplicate("c3", 32)
 
   # What a client sends in the first topic position, and what the upstream must receive there.
@@ -13,6 +14,10 @@ defmodule Lasso.Harness.LogsTopicFilterTest do
     {["0xzz", nil], ["0xzz", nil]},
     {[nil, "0xzz"], ["0xzz", nil]},
     {[nil, @first, "0xabcd"], [@first, "0xabcd", nil]},
+    {[@unprefixed, nil], [@unprefixed, nil]},
+    {[nil, @unprefixed], [@unprefixed, nil]},
+    {[false, nil], [false, nil]},
+    {[nil, false], [false, nil]},
     {[nil, 1], [1, nil]},
     {[[nil]], [[nil]]}
   ]
@@ -77,7 +82,10 @@ defmodule Lasso.Harness.LogsTopicFilterTest do
   defp subscribe_answer(_request), do: {:answer, "harness-sub"}
 
   defp decodes?(nil), do: true
-  defp decodes?(list) when is_list(list), do: list |> Enum.take_while(& &1) |> Enum.all?(&hash?/1)
+
+  defp decodes?(list) when is_list(list),
+    do: list |> Enum.take_while(&(not is_nil(&1))) |> Enum.all?(&hash?/1)
+
   defp decodes?(topic), do: hash?(topic)
 
   defp hash?(topic), do: is_binary(topic) and topic =~ ~r/\A0x[0-9a-fA-F]{64}\z/

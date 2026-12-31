@@ -837,19 +837,33 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPoolTest do
              ]
     end
 
-    test "keeps a malformed topic ahead of the null for the upstream to refuse", %{
+    test "sends a malformed topic as written, ahead of the null, for the upstream to refuse", %{
       chain_id: chain_id,
       provider: provider,
       profile: profile
     } do
-      for list <- [["0xZZ", nil], [nil, "0xzz"], [nil, topic("a"), "0xabcd"], [nil, 1], [[nil]]] do
+      unprefixed = String.duplicate("a", 64)
+
+      for list <- [
+            ["0xzz", nil],
+            [nil, "0xzz"],
+            [unprefixed, nil],
+            [nil, unprefixed],
+            [nil, topic("a"), "0xabcd"],
+            [false, nil],
+            [nil, false],
+            [nil, 1],
+            [[nil]]
+          ] do
         {:ok, _sub_id} =
           SubscriptionRouter.subscribe(profile, chain_id, {:logs, %{"topics" => [list]}})
       end
 
       assert MockWSProvider.logs_subscription_filters(chain_id, provider) == [
                %{"topics" => [["0xzz", nil]]},
+               %{"topics" => [[unprefixed, nil]]},
                %{"topics" => [[topic("a"), "0xabcd", nil]]},
+               %{"topics" => [[false, nil]]},
                %{"topics" => [[1, nil]]},
                %{"topics" => [[[nil]]]}
              ]
