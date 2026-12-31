@@ -5,7 +5,7 @@ defmodule DownstreamHost.Application do
   def start(_type, _args) do
     {:ok, _} = Application.ensure_all_started(Application.spec(:lasso, :applications))
 
-    port = String.to_integer(System.get_env("PORT_BASE", "38200"))
+    port = String.to_integer(System.get_env("PORT_BASE", "28200"))
     System.put_env("DOWNSTREAM_UPSTREAM_URL", "http://127.0.0.1:#{port}")
 
     children = [

@@ -198,6 +198,33 @@ if value = System.get_env("BALANCED_FAST_BETA") do
   end
 end
 
+# Browser sites allowed to read HTTP answers: `*`, or origins such as
+# https://app.example.com and https://*.example.com. Unset or blank allows any site.
+cors_origins = String.trim(System.get_env("LASSO_CORS_ORIGINS", ""))
+
+if cors_origins != "" do
+  parsed =
+    for entry <- String.split(cors_origins, ","), entry = String.trim(entry) do
+      with false <- entry == "*",
+           {:ok, %URI{path: nil, query: nil, fragment: nil, userinfo: nil} = uri} <-
+             URI.new(String.downcase(entry)),
+           true <- is_binary(uri.scheme) and is_binary(uri.host),
+           true <- uri.host =~ ~r/\A(\*\.)?[^*]+\z/,
+           true <- is_nil(uri.port) or uri.port in 1..65_535 do
+        {uri.scheme, uri.host, uri.port}
+      else
+        true ->
+          :any
+
+        _invalid ->
+          raise "LASSO_CORS_ORIGINS entry #{inspect(entry)} must be * or an origin with a " <>
+                  "valid port and no path, such as https://app.example.com or https://*.example.com"
+      end
+    end
+
+  if :any not in parsed, do: config(:lasso, :cors_origins, parsed)
+end
+
 # Port configuration (runtime override for all environments)
 # Allows running multiple instances locally: PORT=4001 iex -S mix phx.server
 if port = System.get_env("PORT") do
@@ -260,6 +287,19 @@ if config_env() == :prod do
   # Get port from environment variable (internal port the app listens on)
   port = String.to_integer(System.get_env("PORT") || "4000")
 
+  # The address the listener binds; every IPv4 address unless one is set
+  bind_address =
+    case System.get_env("LASSO_BIND_ADDRESS", "") do
+      "" ->
+        {0, 0, 0, 0}
+
+      value ->
+        case :inet.parse_strict_address(String.to_charlist(value)) do
+          {:ok, address} -> address
+          _ -> raise "LASSO_BIND_ADDRESS must be an IPv4 or IPv6 address, got: #{inspect(value)}"
+        end
+    end
+
   # Get host from environment variable, defaulting to localhost for development
   host = System.get_env("PHX_HOST") || "localhost"
 
@@ -282,7 +322,7 @@ if config_env() == :prod do
     end
 
   config :lasso, LassoWeb.Endpoint,
-    http: [ip: {0, 0, 0, 0}, port: port],
+    http: [ip: bind_address, port: port],
     # URL config is for external access - use HTTPS and standard port (443 is omitted from URLs)
     url: [host: host, scheme: scheme],
     secret_key_base: secret_key_base

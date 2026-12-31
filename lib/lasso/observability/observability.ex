@@ -60,9 +60,11 @@ defmodule Lasso.RPC.Observability do
 
   # Completeness and log contents are verified only when the answer matched block evidence,
   # with whose headers that evidence came from and the hashes of the blocks it covered.
-  # `verify_logs` names the level of a request the check started for, so an unverified answer
-  # under it reads as not checkable; without it, the answer was not checked. Canonicality is
-  # never shown: a verified header binds logs to its hash, not to the chain.
+  # `verify_logs` names the level the request was sent under, so an unverified answer under `full`
+  # reads as not checkable. Under `after` it says nothing about the check: the answer left before
+  # one, and may not have been drawn for it or may have been dropped from it. Without it, the
+  # answer was not checked. Canonicality is never shown: a verified header binds logs to its hash,
+  # not to the chain.
   defp log_check(nil, _evidence, _verify_logs), do: nil
 
   defp log_check(filter_match, evidence, verify_logs) do

@@ -27,56 +27,90 @@ defmodule Lasso.RPC.RequestPipelineIntegrationTest do
   describe "provider limits reported as Invalid Request" do
     @translated_limit "Free tier max block range is 10. Upgrade your plan."
     @alchemy_limit "Under the Free tier plan, you can make eth_getLogs requests with up to a 10 block range. Upgrade to PAYG for expanded block range."
+    @five_block_limit "eth_getLogs is limited to a 5 range, upgrade your plan to increase the limit"
 
-    test "normalizes the upstream envelope and serves the same log window on a peer", %{
-      chain: chain
-    } do
-      filter = %{"fromBlock" => "0x100", "toBlock" => "0x1ff"}
-      logs = [%{"blockNumber" => "0x180", "data" => "0x01"}]
-      observer = self()
+    for message <- [@translated_limit, @five_block_limit] do
+      test "serves the same log window on a peer after #{inspect(message)}", %{chain: chain} do
+        message = unquote(message)
+        filter = %{"fromBlock" => "0x100", "toBlock" => "0x1ff"}
+        logs = [%{"blockNumber" => "0x180", "data" => "0x01"}]
+        observer = self()
 
-      setup_providers([
-        %{
-          id: "plan_limited",
-          priority: 10,
-          background_observations: false,
-          behavior:
-            {:conditional,
-             fn method, params, _state ->
-               send(observer, {:limit_attempt, "plan_limited", method, params})
-               {:error, JError.new(-32_600, @translated_limit)}
-             end}
-        },
-        %{
-          id: "log_peer",
-          priority: 20,
-          background_observations: false,
-          behavior:
-            {:conditional,
-             fn method, params, _state ->
-               send(observer, {:limit_attempt, "log_peer", method, params})
-               {:ok, logs}
-             end}
-        }
-      ])
+        setup_providers([
+          %{
+            id: "plan_limited",
+            priority: 10,
+            background_observations: false,
+            behavior:
+              {:conditional,
+               fn method, params, _state ->
+                 send(observer, {:limit_attempt, "plan_limited", method, params})
+                 {:error, JError.new(-32_600, message)}
+               end}
+          },
+          %{
+            id: "log_peer",
+            priority: 20,
+            background_observations: false,
+            behavior:
+              {:conditional,
+               fn method, params, _state ->
+                 send(observer, {:limit_attempt, "log_peer", method, params})
+                 {:ok, logs}
+               end}
+          }
+        ])
 
-      assert {:ok, response, ctx} =
-               RequestPipeline.execute_via_channels(
-                 chain,
-                 "eth_getLogs",
-                 [filter],
-                 %RequestOptions{profile: "public", strategy: :priority, timeout_ms: 5_000}
-               )
+        assert {:ok, response, ctx} =
+                 RequestPipeline.execute_via_channels(
+                   chain,
+                   "eth_getLogs",
+                   [filter],
+                   %RequestOptions{profile: "public", strategy: :priority, timeout_ms: 5_000}
+                 )
 
-      assert {:ok, ^logs} = Response.Success.decode_result(response)
-      assert_receive {:limit_attempt, "plan_limited", "eth_getLogs", [^filter]}
-      assert_receive {:limit_attempt, "log_peer", "eth_getLogs", [^filter]}
-      assert ctx.request.retries == 1
-      assert [limited, peer] = ctx.request.attempted_channels
-      assert limited.category == :capability_violation
-      assert limited.code == -32_600
-      assert peer.outcome == :success
-      assert ctx.executed_channel.provider_id == "log_peer"
+        assert {:ok, ^logs} = Response.Success.decode_result(response)
+        assert_receive {:limit_attempt, "plan_limited", "eth_getLogs", [^filter]}
+        assert_receive {:limit_attempt, "log_peer", "eth_getLogs", [^filter]}
+        assert ctx.request.retries == 1
+        assert [limited, peer] = ctx.request.attempted_channels
+        assert limited.category == :capability_violation
+        assert limited.code == -32_600
+        assert peer.outcome == :success
+        assert ctx.executed_channel.provider_id == "log_peer"
+      end
+    end
+
+    for {label, message, to_block} <- [
+          {"refusal of a one-block read", @alchemy_limit, "0x100"},
+          {"exclusion of the method",
+           "eth_getLogs is not available on the free tier. Upgrade your plan to use it.", "0x1ff"}
+        ] do
+      test "a sole upstream's plan #{label} keeps its code, message and data", %{chain: chain} do
+        message = unquote(message)
+        data = %{"plan" => "free"}
+
+        setup_providers([
+          %{
+            id: "sole_plan_limited",
+            priority: 10,
+            background_observations: false,
+            behavior: {:error, JError.new(-32_600, message, data: data)}
+          }
+        ])
+
+        assert {:error, error, ctx} =
+                 RequestPipeline.execute_via_channels(
+                   chain,
+                   "eth_getLogs",
+                   [%{"fromBlock" => "0x100", "toBlock" => unquote(to_block)}],
+                   %RequestOptions{profile: "public", strategy: :priority, timeout_ms: 5_000}
+                 )
+
+        assert error.category == :capability_violation
+        assert JError.to_map(error) == %{"code" => -32_600, "message" => message, "data" => data}
+        assert length(ctx.request.attempted_channels) == 1
+      end
     end
 
     test "keeps invalid requests and structural reverts terminal with their original response", %{
@@ -139,8 +173,11 @@ defmodule Lasso.RPC.RequestPipelineIntegrationTest do
       end
     end
 
-    for {label, message} <- [{"Alchemy", @alchemy_limit}, {"translated", @translated_limit}] do
-      test "a sole #{label} range-capped upstream preserves its code, message and data", %{
+    for {label, message, cap} <- [
+          {"Alchemy", @alchemy_limit, 9},
+          {"translated", @translated_limit, nil}
+        ] do
+      test "a sole #{label} range-capped upstream answers with range advice", %{
         chain: chain
       } do
         message = unquote(message)
@@ -163,13 +200,18 @@ defmodule Lasso.RPC.RequestPipelineIntegrationTest do
                    %RequestOptions{profile: "public", strategy: :priority, timeout_ms: 5_000}
                  )
 
-        assert {error.code, error.message, error.data} == {-32_600, message, data}
-        assert error.category == :capability_violation
-        assert error.resolution.category == :capability_violation
-        assert error.resolution.baseline_path == :message_pattern
-        assert JError.to_map(error) == %{"code" => -32_600, "message" => message, "data" => data}
-        refute Map.has_key?(Jason.decode!(Jason.encode!(error)), "resolution")
-        assert length(ctx.request.attempted_channels) == 1
+        assert %JError{code: -32_005, category: :log_range_limit, retriable?: false} = error
+
+        assert error.data == %{
+                 reason: :log_range_too_large,
+                 action: :reduce_block_range,
+                 max_block_range: unquote(cap)
+               }
+
+        refute error.message =~ ~r/tier|upgrade/i
+
+        assert [%{category: :capability_violation, code: -32_600}] =
+                 ctx.request.attempted_channels
       end
     end
   end

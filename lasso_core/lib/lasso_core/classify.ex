@@ -323,6 +323,7 @@ defmodule LassoCore.Classify do
     "invalid block range",
     {"max is 1k blocks", :block_span},
     {"eth_getlogs requests with up to", :block_span},
+    {"getlogs request exceeded max allowed range", :block_span},
     "range is too large",
     "blocks are not supported",
     "ranges over",
@@ -393,6 +394,7 @@ defmodule LassoCore.Classify do
     :method_not_allowed,
     :namespace_disabled,
     "you can make eth_getlogs requests with up to",
+    :getlogs_limited_block_range,
     "free tier max block range is",
     "free tier maximum block range is",
     "free tier only allows",
@@ -490,19 +492,11 @@ defmodule LassoCore.Classify do
   # claim.
   @spec categorize_with_claim(integer(), String.t() | nil, term()) ::
           {atom(), atom(), constraint_claim()}
-  defp categorize_with_claim(code, message, data) when is_binary(data) do
+  defp categorize_with_claim(code, message, data) do
     if revert_data?(data),
       do: {:execution_revert, :data_selector, :unknown},
       else: refusal_claim(code, message, data)
   end
-
-  defp categorize_with_claim(code, message, %{"data" => inner} = data) when is_binary(inner) do
-    if revert_data?(inner),
-      do: {:execution_revert, :data_selector, :unknown},
-      else: refusal_claim(code, message, data)
-  end
-
-  defp categorize_with_claim(code, message, data), do: refusal_claim(code, message, data)
 
   defp refusal_claim(code, message, data) do
     if history_refusal?(code, message, data),
@@ -550,12 +544,12 @@ defmodule LassoCore.Classify do
   defp do_categorize(code, message) when is_binary(message) do
     {message, complete?} = claim_message(message)
 
-    # A spent allowance is a rest under any code that reaches here, even when its wording also
-    # names a plan tier.
-    spent? = plan_spent?(message) and not contains_any?(message, ["revert"])
+    # A used-up allowance, even one that refills each second, is a rest even when its wording
+    # also names a plan tier. Under -32602 the same wording can describe the request's own cost.
+    used_up? = code != @invalid_params and allowance_used_up?(message)
 
     case classify_message(message) do
-      {category, _claim} when spent? and category in [nil, :capability_violation] ->
+      {category, _claim} when used_up? and category in [nil, :capability_violation] ->
         {:rate_limit, :message_pattern, :unknown}
 
       {nil, _claim} ->
@@ -585,8 +579,8 @@ defmodule LassoCore.Classify do
   Identifies the affirmative plan restrictions admitted under code -32600.
 
   Structural revert data and argument/execution evidence remain protected. A
-  recognized restriction belongs to this upstream's plan, so a log-range
-  translator must not replace it with a terminal instruction to the caller.
+  recognized restriction belongs to this upstream's plan, so another upstream
+  may still serve the request.
   """
   @spec invalid_request_plan_restriction?(integer() | nil, String.t() | nil, term()) :: boolean()
   def invalid_request_plan_restriction?(code, message, data) do
@@ -594,7 +588,11 @@ defmodule LassoCore.Classify do
       categorize_with_path(code, message, data) == {:capability_violation, :message_pattern}
   end
 
-  @per_second_or_minute ~r/\bper[\s-]+(?:second|minute|sec|min)\b|\/\s*(?:second|minute|sec|min)\b|\b(?:rps|rpm)\b/
+  @per_second_or_minute Regex.compile!(
+                          "\\b(?:per|every|each)[\\s-]+(?:\\d+(?:\\.\\d+)?[\\s-]*)?(?:second|minute|sec|min)s?\\b|" <>
+                            "\\/\\s*(?:second|minute|sec|min)\\b|\\b(?:rps|rpm)\\b",
+                          ""
+                        )
 
   @quota_scope ~r/daily|monthly|quota|credits|plan allowance|usage limit for your current plan|billing period/
 
@@ -647,22 +645,39 @@ defmodule LassoCore.Classify do
 
   Anything unclear does not qualify and keeps the ordinary retry cadence: a quota with no
   day, month, plan or credits named, any limit per second or per minute, a plan's limit that
-  doesn't say it counts usage, and any refusal about one request's size, range, age, gas or
-  results.
+  doesn't say it counts usage, any refusal about one request's size, range, age, gas or
+  results, and a contract's revert.
   """
   @spec plan_spent?(integer() | String.t() | nil) :: boolean()
   def plan_spent?(402), do: true
 
   def plan_spent?(message) when is_binary(message) do
     message = message |> bounded_message() |> String.downcase()
-
-    spent_clause?(message, @allowance_scope) and
-      not contains_any?(message, @one_request_patterns) and
-      not Regex.match?(@one_request_scope, message) and
-      not Regex.match?(@per_second_or_minute, message)
+    allowance_used_up?(message) and not Regex.match?(@per_second_or_minute, message)
   end
 
   def plan_spent?(_value), do: false
+
+  defp allowance_used_up?(message) do
+    spent_clause?(message, @allowance_scope) and
+      not revert_wording?(message) and
+      not contains_any?(message, @one_request_patterns) and
+      not Regex.match?(@one_request_scope, message)
+  end
+
+  @doc """
+  Whether an error shows a contract ran and reverted, by its code, its data or its wording. The
+  wording is the contract's own, so it says nothing about the provider's capacity.
+  """
+  @spec reverted?(integer() | nil, String.t(), term()) :: boolean()
+  def reverted?(code, message, data) do
+    code == @evm_execution_error or revert_data?(data) or
+      message |> bounded_message() |> String.downcase() |> revert_wording?()
+  end
+
+  # How nodes word a revert. The bare word also describes an account changing plan.
+  defp revert_wording?(message),
+    do: contains_any?(message, ["execution reverted", "reverted with", "vm exception"])
 
   @doc "Identifies provider billing vocabulary rather than sender-balance wording."
   @spec provider_billing?(binary()) :: boolean()
@@ -951,6 +966,7 @@ defmodule LassoCore.Classify do
   defp revert_data?(<<selector::binary-size(10), _rest::binary>>),
     do: String.downcase(selector) in @revert_selectors
 
+  defp revert_data?(%{"data" => inner}) when is_binary(inner), do: revert_data?(inner)
   defp revert_data?(_), do: false
 
   # ===========================================================================

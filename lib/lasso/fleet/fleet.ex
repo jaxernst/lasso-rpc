@@ -5,11 +5,12 @@ defmodule Lasso.Fleet do
   Budget counters and publication generations are attached by the Publisher.
   """
 
-  alias Lasso.Config.{ChainConfig, ConfigValidator, ObservationConfig}
+  alias Lasso.Config.{ChainConfig, ConfigValidator, FileSchema, ObservationConfig}
   alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.Fleet.{Instance, Socket}
   alias Lasso.Providers.{HeadEvidence, InstanceId, ProviderHeaders}
   alias Lasso.RPC.{BoundedIdentifier, RoutingPlan}
+  alias Lasso.RPC.Providers.Capabilities
 
   @max_scope_bytes BoundedIdentifier.max_bytes()
 
@@ -345,6 +346,8 @@ defmodule Lasso.Fleet do
       providers: providers,
       routing: chain_config.routing,
       verify_logs: Map.get(chain_config, :verify_logs, "off"),
+      retry_null_latest: Map.get(chain_config, :retry_null_latest, false),
+      verify_logs_sample: Map.get(chain_config, :verify_logs_sample, 1),
       provider_priorities: Map.new(providers, &{&1.id, &1.priority}),
       head_scope: head_scope
     }
@@ -442,10 +445,13 @@ defmodule Lasso.Fleet do
       end) ->
         {:error, :invalid_head_policy}
 
-      Enum.any?(chains, fn {_, chain} ->
-        Map.get(chain, :verify_logs, "off") not in ChainConfig.log_check_levels()
-      end) ->
+      Enum.any?(chains, fn {_, chain} -> not ChainConfig.valid_log_check?(chain) end) ->
         {:error, :invalid_verify_logs}
+
+      not Enum.all?(chains, fn {_, chain} ->
+        FileSchema.timeouts?(Map.get(chain, :timeouts, %{}))
+      end) ->
+        {:error, :invalid_timeouts}
 
       Enum.any?(chains, fn {_, chain} -> Map.get(chain, :head_policy) == "global" end) and
           not global_publication? ->
@@ -453,6 +459,7 @@ defmodule Lasso.Fleet do
 
       true ->
         with :ok <- validate_chain_aliases(chains, MapSet.new(ids)),
+             :ok <- validate_profile_allow_lists(chains),
              :ok <- validate_profile_routing(chains),
              :ok <- validate_profile_provider_placeholders(chains),
              :ok <- validate_profile_provider_urls(chains),
@@ -515,6 +522,21 @@ defmodule Lasso.Fleet do
       end
     end)
   end
+
+  # A list under a string key is ignored and `["*"]` allows everything, so either would leave
+  # its provider unrestricted. Routes match methods against these lists, so this runs first.
+  defp validate_profile_allow_lists(chains) do
+    Enum.reduce_while(chains, :ok, fn {chain_name, chain}, :ok ->
+      case Enum.find(chain.providers, &(not allow_list?(&1.capabilities))) do
+        nil -> {:cont, :ok}
+        provider -> {:halt, {:error, {:invalid_supported_methods, chain_name, provider.id}}}
+      end
+    end)
+  end
+
+  defp allow_list?(%{"supported_methods" => _}), do: false
+  defp allow_list?(%{supported_methods: methods}), do: Capabilities.allow_list?(methods)
+  defp allow_list?(_capabilities), do: true
 
   defp validate_chain_aliases(chains, chain_ids) do
     aliases =

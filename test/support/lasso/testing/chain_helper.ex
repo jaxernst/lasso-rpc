@@ -96,9 +96,12 @@ defmodule Lasso.Testing.ChainHelper do
         url_aliases: data["url_aliases"] || [],
         head_policy: data["head_policy"] || "off",
         verify_logs: Map.get(data, "verify_logs", "off"),
+        retry_null_latest: Map.get(data, "retry_null_latest", false),
+        verify_logs_sample: Map.get(data, "verify_logs_sample", 1),
         block_time_ms: data["block_time_ms"],
         providers: providers,
         routing: routing,
+        timeouts: data["timeouts"] || %{},
         websocket: Document.websocket(data["websocket"], data),
         monitoring: Document.monitoring(data["monitoring"] || %{}, data["block_time_ms"])
       }
