@@ -24,6 +24,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPoolTest do
   alias Lasso.Core.Streaming.{
     ClientSubscriptionRegistry,
     InstanceSubscriptionManager,
+    SubscriptionRouter,
     UpstreamSubscriptionPool
   }
 
@@ -776,6 +777,67 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPoolTest do
     end
   end
 
+  describe "null inside a logs topic list" do
+    test "selects any topic in that position", %{
+      chain_id: chain_id,
+      provider: provider,
+      profile: profile
+    } do
+      filter = %{"topics" => [[nil, "0xA"], "0xB"]}
+
+      {:ok, _sub_id} = SubscriptionRouter.subscribe(profile, chain_id, {:logs, filter})
+
+      assert MockWSProvider.logs_subscription_filters(chain_id, provider) == [
+               %{"topics" => [nil, "0xb"]}
+             ]
+    end
+
+    test "delivers a log only the null matches, and not one failing another position", %{
+      chain_id: chain_id,
+      provider: provider,
+      profile: profile
+    } do
+      filter = %{"topics" => [[nil, "0xA"], "0xB"]}
+      {:ok, sub_id} = SubscriptionRouter.subscribe(profile, chain_id, {:logs, filter})
+
+      through_null = log_event(1, "0xaa", ["0xc", "0xb"])
+      wrong_second = log_event(2, "0xaa", ["0xa", "0xc"])
+      through_topic = log_event(3, "0xaa", ["0xa", "0xb"])
+
+      for log <- [through_null, wrong_second, through_topic],
+          do: MockWSProvider.send_log(chain_id, provider, log)
+
+      for log <- [through_null, through_topic] do
+        assert_receive {:subscription_event, %{"params" => params}}, 1000
+        assert params == %{"subscription" => sub_id, "result" => log}
+      end
+
+      refute_receive {:subscription_event, _}, 100
+    end
+
+    test "shares with a bare null, not with a list of topics", %{
+      chain_id: chain_id,
+      provider: provider,
+      profile: profile
+    } do
+      for topics <- [
+            [[nil, "0xA"], "0xB"],
+            [["0xa", nil], "0xb"],
+            [nil, "0xb"],
+            [["0xC", "0xa"], "0xb"],
+            [["0xA", "0xc"], "0xB"]
+          ] do
+        {:ok, _sub_id} =
+          SubscriptionRouter.subscribe(profile, chain_id, {:logs, %{"topics" => topics}})
+      end
+
+      assert MockWSProvider.logs_subscription_filters(chain_id, provider) == [
+               %{"topics" => [nil, "0xb"]},
+               %{"topics" => [["0xa", "0xc"], "0xb"]}
+             ]
+    end
+  end
+
   describe "transitioning_from race condition handling" do
     test "slow replacement establishment does not block active subscription calls", %{
       chain_id: chain_id,
@@ -962,6 +1024,19 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPoolTest do
       :lasso_instance_state,
       {{:ws_status, Lasso.Providers.Catalog.ws_socket_id(instance_id)}, %{status: status}}
     )
+  end
+
+  defp log_event(block, address, topics) do
+    %{
+      "address" => address,
+      "topics" => topics,
+      "data" => "0x",
+      "blockNumber" => "0x" <> Integer.to_string(block, 16),
+      "blockHash" => "0x" <> String.pad_leading(Integer.to_string(block, 16), 64, "0"),
+      "transactionHash" => "0x" <> String.pad_leading(Integer.to_string(block, 16), 64, "0"),
+      "transactionIndex" => "0x0",
+      "logIndex" => "0x0"
+    }
   end
 
   defp get_pool_state(chain_id, profile \\ @default_profile) do
