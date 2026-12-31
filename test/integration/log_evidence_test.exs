@@ -7,7 +7,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
   alias Lasso.Core.Support.CircuitBreaker.Snapshot
   alias Lasso.Providers
-  alias Lasso.RPC.ChainState
+  alias Lasso.RPC.{AttemptProjection, ChainState}
   alias Lasso.Test.CircuitBreakerHelper
   alias Lasso.Testing.ChainHelper
 
@@ -2027,6 +2027,27 @@ defmodule Lasso.Integration.LogEvidenceTest do
            }
   end
 
+  test "a header read cut short by the client's timeout isn't held against its provider", %{
+    chain: chain
+  } do
+    add_upstreams(chain, [{"a", [], {:slow, 1_500, block()}}, {"b", [], block()}])
+    short = "/rpc/priority/#{chain}?timeout_ms=500"
+
+    # The second request asks a for its header again, so the first left no mark on it.
+    for _ <- 1..2 do
+      assert get_logs(chain, %{"address" => @absent}, short)["result"] == []
+      assert_verdict({:unverified, :unnamed}, :independent)
+      assert calls()[{"a", "eth_getBlockByNumber"}] == 1
+    end
+
+    assert system_failures(chain, "a") == 0
+
+    # Without the client's timeout, the same read counts.
+    assert get_logs(chain, %{"address" => @absent})["result"] == []
+    assert calls()[{"a", "eth_getBlockByNumber"}] == 1
+    assert system_failures(chain, "a") == 1
+  end
+
   test "slow evidence leaves the answer intact, and a later read never waits on that fetch", %{
     chain: chain
   } do
@@ -3817,6 +3838,16 @@ defmodule Lasso.Integration.LogEvidenceTest do
         entry <- :ets.tab2list(table),
         inspect(entry) =~ Integer.to_string(chain),
         do: entry
+  end
+
+  defp system_failures(chain, provider) do
+    instance = Providers.Catalog.lookup_instance_id("public", chain, provider)
+    scope = AttemptProjection.scope_state("public", chain)
+
+    case AttemptProjection.route_state(scope, instance, :http, "system") do
+      nil -> 0
+      row -> row.total_failures
+    end
   end
 
   defp calls do

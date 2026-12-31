@@ -102,7 +102,7 @@ defmodule Lasso.RPC.LogEvidence do
     case enabled?() && level(ctx) == "full" && LogEvidence.coverage(ctx.params) do
       {:covered, selectors, filter} ->
         candidates = {channel, evidence_routes(ctx, walk.rest)}
-        begin({ctx.chain_id, channel.profile}, selectors, filter, candidates, share(ctx))
+        begin({ctx.chain_id, channel.profile}, selectors, filter, candidates, ctx)
 
       {:uncovered, _reason} = uncovered ->
         uncovered
@@ -307,7 +307,7 @@ defmodule Lasso.RPC.LogEvidence do
     candidates = {lane, evidence_routes(ctx, [])}
     scope = {ctx.chain_id, lane.profile}
     selected = Enum.uniq(Map.values(selectors))
-    plan = begin(scope, selected, criteria, candidates, share(ctx), Map.values(owners))
+    plan = begin(scope, selected, criteria, candidates, ctx, Map.values(owners))
 
     plan =
       try do
@@ -455,19 +455,24 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   # A header read outside any fetch holds one of the node's fetch slots until it ends; with none
-  # free it is not read.
+  # free it is not read. It has only what is left of its request's deadline, so when that was
+  # shortened, running out of time says nothing about the upstream.
   defp counted_header(route, plan, selector, until_us) do
     if claim_fetch() do
       timeout_ms = max(div(until_us - now_us(), 1_000), 1)
       chain_id = elem(plan.scope, 0)
+      short? = plan.short_deadline?
 
-      read = fn -> exit({:evidence, counted_read(route, chain_id, selector, timeout_ms)}) end
+      read = fn ->
+        exit({:evidence, counted_read(route, chain_id, selector, timeout_ms, short?)})
+      end
+
       :erlang.spawn_opt(read, [:monitor])
     end
   end
 
-  defp counted_read(route, chain_id, selector, timeout_ms) do
-    proven_read(route, chain_id, :header, selector, timeout_ms, nil)
+  defp counted_read(route, chain_id, selector, timeout_ms, short?) do
+    proven_read(route, chain_id, :header, selector, timeout_ms, nil, short?)
   after
     release_fetch()
   end
@@ -493,10 +498,11 @@ defmodule Lasso.RPC.LogEvidence do
       {opts.provider_override, opts.failover_on_override, opts.transport || :http,
        Enum.sort(opts.exclude_providers || [])}
 
-  defp begin({chain_id, _profile} = scope, selectors, filter, candidates, share, last \\ []) do
+  defp begin({chain_id, _profile} = scope, selectors, filter, candidates, ctx, last \\ []) do
     plan = %{
       scope: scope,
-      share: share,
+      share: share(ctx),
+      short_deadline?: ctx.opts.short_deadline?,
       disagreed: false,
       disputed: nil,
       backed: false,
@@ -854,8 +860,8 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   # Each spawned read ends in its own `exit/1`, which hands the result to its monitor.
-  defp proven_read(route, chain_id, kind, selector, timeout_ms, header) do
-    {result, response} = read(route, chain_id, kind, selector, timeout_ms)
+  defp proven_read(route, chain_id, kind, selector, timeout_ms, header, short? \\ false) do
+    {result, response} = read(route, chain_id, kind, selector, timeout_ms, short?)
     if response, do: Success.release_capacity(response, :log_evidence)
     prove(result, kind, header)
   end
@@ -905,7 +911,7 @@ defmodule Lasso.RPC.LogEvidence do
   defp read_result({:evidence, value}), do: value
   defp read_result(_crash), do: {:error, :evidence_failed}
 
-  defp read(route, chain_id, kind, selector, timeout_ms) do
+  defp read(route, chain_id, kind, selector, timeout_ms, short?) do
     {method, params} = evidence_call(kind, selector)
     metadata = %{chain_id: chain_id, provider_id: route.provider_id, method: method}
     :telemetry.execute(@event ++ [:read], %{count: 1}, metadata)
@@ -917,6 +923,7 @@ defmodule Lasso.RPC.LogEvidence do
       request_origin: :system,
       observation_activity: :log_evidence,
       timeout_ms: timeout_ms,
+      short_deadline?: short?,
       request_id: "log-evidence:#{System.unique_integer([:positive, :monotonic])}"
     }
 
@@ -1352,7 +1359,7 @@ defmodule Lasso.RPC.LogEvidence do
   # One header read within the answer's remaining wait; one still out then finishes on its own.
   # An error or a late end marks the route as failed, and an answer clears the mark, as for
   # evidence fetches; Lasso's own refusal, one for want of a fetch slot included, a crash or a
-  # block the upstream lacks changes nothing.
+  # block the upstream lacks changes nothing, and neither does running out of a shortened deadline.
   defp header_at(route, plan, selector, until_us) do
     result =
       case counted_header(route, plan, selector, until_us) do
@@ -1360,7 +1367,8 @@ defmodule Lasso.RPC.LogEvidence do
         read -> await_header(read, until_us)
       end
 
-    note_header({plan.scope, :failed, route.instance_id}, result)
+    cut_short? = plan.short_deadline? and until_us - now_us() < 1_000
+    if not cut_short?, do: note_header({plan.scope, :failed, route.instance_id}, result)
     result
   end
 
