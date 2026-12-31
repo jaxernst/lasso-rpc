@@ -306,7 +306,7 @@ than the method's own is left out too, here and in the latency and reliability
 that strategies rank on, because it shows how long that client would wait rather
 than how the upstream performs. So is a timeout of a
 [batch](API_REFERENCE.md#batch-requests) item that the batch's 8-second limit
-left less than 90% of its method's timeout. A route whose rate is above both twice the
+or a longer client timeout left less than 90% of its method's timeout. A route whose rate is above both twice the
 lower median of the physical
 instances with current evidence, each counted once at its best route, and 1/32
 (about two failures in 64 attempts) is deferred: its weight is the square of

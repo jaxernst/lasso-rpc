@@ -1580,9 +1580,15 @@ upstream across two fifths of the delay. A rate-limited reconnect waits at least
 ### Shortened deadlines
 
 A timeout under a [client's own shorter timeout](API_REFERENCE.md#client-timeout), or in
-a batch item the batch limit left under 90% of its method's timeout, only frees the
-half-open lease. It asks for no probe, and the route keeps the rank it had. So one
-client's short timeout can't move a recovering provider behind its peers for everyone.
+a batch item left under 90% of its method's timeout, only frees the half-open lease. It
+asks for no probe, and the route keeps the rank it had. So one client's short timeout
+can't move a recovering provider behind its peers for everyone.
+
+A client timeout below the method's is always neutral. Otherwise a batch item can still
+be cut short, by the batch's 8-second limit or by a client timeout equal to or above the
+method's, because both count from the batch's arrival. An item that starts with at least
+90% of its method's timeout is treated as a full test of the provider: a timeout counts as
+usual, and a log check that runs out of time marks the route it asked as failed.
 
 The cost falls on clients with short timeouts. If every client uses one, a provider that
 refused connections and now connects but hangs can keep getting first tries, one request
@@ -1593,9 +1599,9 @@ An ordinary request that takes the lease and times out ends the priority. So doe
 poll, if it takes the lease, is sent and times out. Neither is certain: background checks
 can be off, a poll can be skipped, and a client request can hold the lease when the poll
 arrives. Two probe timeouts in a row only rest the provider for one cooldown and keep
-its priority. A provider can also answer head polls and still hang on reads. Its
-answered poll closes the circuit, and short timeouts don't lower its rank after that
-either.
+its priority. A provider can also answer Lasso's identity probes or head polls and still
+hang on the client's method. Those answers don't show the hang, and short timeouts don't
+lower its rank, so it can keep its place while every caller uses a short timeout.
 
 ### Configuration
 
