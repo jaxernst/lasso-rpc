@@ -410,8 +410,13 @@ ordinary routing and transaction-provider boundaries. Background work skips
 that tick. Refusals do not open circuits, create learned cooldowns, or count as
 provider failures. If every eligible route is budget-refused, JSON-RPC returns
 `-32005` with `data.reason: "upstream_request_budget_exhausted"` and
-`data.retry_after_ms` for the earliest refill. Mixed failures retain the ordinary
-error rules, including log-range advice. Opt-in `lasso_meta.budget_refusals`
+`data.retry_after_ms` for the earliest refill. The exception is a transaction
+send under a [`sends` route](#routes-and-reserved-providers), raw, private or
+bundle, that was sent to no upstream: it returns `-32000` with
+`data.reason: "transaction_providers_unavailable"`, `data.retryable: true`,
+`data.upstream_attempts: 0` and the same `data.retry_after_ms`; see
+[route errors](API_REFERENCE.md#route-errors-and-metadata). Mixed failures retain
+the ordinary error rules, including log-range advice. Opt-in `lasso_meta.budget_refusals`
 identifies refused provider/transport routes separately from dispatched attempts.
 Provider details show this node's rate/burst and admitted/refused totals per
 upstream. Counts reset with a fresh bucket.
@@ -655,9 +660,12 @@ Set in `config/runtime.exs` or via environment variables. Application configurat
 | `PORT` | HTTP port | `4000` |
 | `SECRET_KEY_BASE` | Phoenix secret key, required in production when Erlang distribution is on | Generated per boot without distribution |
 | `LASSO_OTEL_ENABLED` | Enable optional tracing (`true`, `false`, `1`, or `0`); invalid values fail startup. See [Tracing](TRACING.md). | `false` |
+| `LASSO_HTTP_COMPRESSION` | Gzip HTTP RPC answers for clients that ask (`true`, `false`, `1`, or `0`); invalid values fail startup. See [Compressed answers](#compressed-answers) | `false` |
 | `LASSO_HTTP_RESPONSE_HEAP_TUNING_ENABLED` | Use a larger short-lived heap while validating completed HTTP upstream responses; useful for CPU-bound, high-concurrency deployments | `false` |
+| `LASSO_MAX_BATCH_REQUESTS` | Most items in one HTTP or WebSocket JSON-RPC batch. A host that embeds Core sets `config :lasso, :max_batch_requests` | `100` |
 | `LASSO_HTTP_POOL_SIZE` | Maximum HTTP/1 connections per upstream host and pool | `256` |
 | `LASSO_HTTP_POOL_COUNT` | Independent Finch pools per upstream host | `1` |
+| `LASSO_CORS_ORIGINS` | Browser sites whose pages may read Lasso's HTTP answers, comma-separated: `*`, or origins such as `https://app.example.com` and `https://*.example.com`. See [Browser origins](#browser-origins) | Any site |
 | `LASSO_UPSTREAM_ADMISSION_SHARDS` | Shards for the upstream admission ledger | `32` |
 | `LASSO_UPSTREAM_INFLIGHT_NODE_LIMIT` | Maximum concurrent upstream HTTP requests on this node | `512` |
 | `LASSO_UPSTREAM_INFLIGHT_ORIGIN_LIMIT` | Maximum concurrent requests to one physical upstream origin | `192` |
@@ -665,6 +673,47 @@ Set in `config/runtime.exs` or via environment variables. Application configurat
 | `LASSO_UPSTREAM_RESPONSE_BYTE_LIMIT` | Maximum upstream HTTP response size, in bytes | `16777216` (16 MiB) |
 
 Upstream HTTP responses are streamed under these limits. The byte budget initially charges twice the received body size to cover a conservative in-memory copy during validation and delivery. Retained JSON-RPC errors also reserve decoded heap and restored response bytes until serialization or discard; a small wire response can therefore exhaust retention capacity if its decoded representation is large. An oversized or compressed response is rejected locally; it does not penalize upstream reliability. The origin limit must be divisible by the shard count, no greater than the node limit or Finch pool capacity. The aggregate byte budget must cover twice the maximum response size. Invalid combinations fail application startup.
+
+### Compressed answers
+
+`LASSO_HTTP_COMPRESSION=true` gzips an HTTP RPC answer over 300 bytes when the
+client sends `Accept-Encoding: gzip`, as browsers and many HTTP libraries do by
+themselves. Large answers such as logs use less bandwidth, at the cost of CPU
+on the node.
+
+- It covers single and batch requests alike. RPC answers then carry
+  `vary: accept-encoding`, compressed or not.
+- WebSocket frames and requests to providers are unchanged.
+- If a proxy in front of Lasso already compresses answers, leave this off.
+
+### Browser origins
+
+`LASSO_CORS_ORIGINS` limits which sites' pages can read Lasso's HTTP answers:
+
+```bash
+LASSO_CORS_ORIGINS="https://app.example.com,https://*.example.com"
+```
+
+- **Matching.** Scheme, host and port must match: `https://app.example.com` doesn't
+  cover `http://app.example.com` or port 8443. `*.` covers every subdomain but not
+  the domain itself. An entry that isn't `*` or an origin with a valid port fails
+  startup.
+- **Listed sites** get CORS headers naming them, including
+  `access-control-allow-credentials: true`, on every HTTP path except static files
+  such as `/favicon.svg`.
+- **Other sites** get no CORS headers, so the browser won't let their pages send a
+  JSON request or read an answer.
+- **Caches.** With a list set, RPC answers carry `Vary: Origin` whether the site is
+  listed or not, so a cache keeps their answers apart. A request refused before the
+  CORS check, such as one with invalid JSON, gets neither header.
+- **CORS binds browsers only.** Clients that send no `Origin` work as before. Any
+  page can still send a form-encoded `POST` without a preflight, and a single call
+  sent that way can reach your providers, though the page can't read the answer. To
+  stop other sites from spending your provider plans, put a proxy or a key in front.
+- **WebSockets** don't follow the list. They keep the endpoint's own origin check:
+  any site in development, only `PHX_HOST` in production.
+
+Unset, blank or `*`, every site is allowed.
 
 ### Circuit Breaker Defaults
 

@@ -26,7 +26,8 @@ defmodule LassoCore.Request.Confirmation do
   `:untyped` for an error that carries no category; the method is `:send_raw` for
   `eth_sendRawTransaction`; the safety is `:broadcast` for a raw transaction broadcast; the
   dispatch count is `:none` when no send left; and the route is `:captured` when the send
-  captured one. A broadcast that reached no upstream through a captured route, an invalid
+  captured one. A broadcast that found no provider or was refused by a local limit, such as a
+  spent request budget, before reaching an upstream through a captured route, an invalid
   `eth_sendRawTransaction` that reached none and an `eth_sendRawTransaction` that reached none
   through a captured route get a hint; any other failed `eth_sendRawTransaction` is confirmed.
   """
@@ -37,7 +38,10 @@ defmodule LassoCore.Request.Confirmation do
           :none | :some,
           :captured | :uncaptured
         ) :: path()
-  def path({:error, :provider_error}, _method, :broadcast, :none, :captured), do: :hint
+  def path({:error, category}, _method, :broadcast, :none, :captured)
+      when category in [:provider_error, :local_capacity_rejection],
+      do: :hint
+
   def path({:error, :invalid_params}, :send_raw, _safety, :none, _route), do: :hint
   def path({:error, _category}, :send_raw, _safety, :none, :captured), do: :hint
   def path({:error, _category}, :send_raw, _safety, _dispatched, _route), do: :confirm

@@ -1,0 +1,46 @@
+%% LassoCore.Rest: each term after the first is {Function, Args, Result}. A rest is nil or
+%% {From, Until, K}; next/4 takes the rest, the event, the request's send time and now, as
+%% docs/RESTS.md states them.
+{module,'Elixir.LassoCore.Rest'}.
+
+%% Rule 1: a refusal with no rest running starts one at step k; step 0 lasts the asked wait,
+%% else 250 ms, and a zero wait is none.
+{next,[nil,{refused,nil},9990,10000],{ok,{10000,10250,1}}}.
+{next,[nil,{refused,700},9990,10000],{ok,{10000,10700,1}}}.
+{next,[nil,{refused,0},9990,10000],{ok,{10000,10250,1}}}.
+{next,[nil,{refused,3600000},9990,10000],{ok,{10000,3610000,1}}}.
+
+%% Rule 1: a fresh refusal after a rest ran out doubles; the asked wait wins when longer.
+{next,[{10000,10250,1},{refused,nil},10300,10400],{ok,{10400,10900,2}}}.
+{next,[{10000,10250,1},{refused,300},10300,10400],{ok,{10400,10900,2}}}.
+{next,[{10000,10250,1},{refused,2000},10300,10400],{ok,{10400,12400,2}}}.
+{next,[{10000,11000,3},{refused,nil},11500,12000],{ok,{12000,14000,4}}}.
+{next,[{10000,11000,11},{refused,nil},11500,12000],{ok,{12000,524000,12}}}.
+{next,[{10000,11000,12},{refused,nil},11500,12000],{ok,{12000,612000,13}}}.
+{next,[{10000,11000,40},{refused,nil},11500,12000],{ok,{12000,612000,41}}}.
+
+%% Rule 1: a stale refusal, sent at or before from, rests at step max(k - 1, 0) and leaves k.
+{next,[{10000,10250,1},{refused,nil},10000,10400],{ok,{10400,10650,1}}}.
+{next,[{10000,10250,1},{refused,nil},9000,10400],{ok,{10400,10650,1}}}.
+{next,[{10000,11000,3},{refused,nil},9000,12000],{ok,{12000,13000,3}}}.
+{next,[{10000,11000,3},{refused,5000},9000,12000],{ok,{12000,17000,3}}}.
+
+%% Rule 2: a refusal during a rest moves from, may lengthen the rest, never shortens it and
+%% never raises k, stale or fresh.
+{next,[{10000,10250,1},{refused,nil},10050,10100],{ok,{10100,10250,1}}}.
+{next,[{10000,10250,1},{refused,1000},10050,10100],{ok,{10100,11100,1}}}.
+{next,[{10000,20000,1},{refused,100},10050,10100],{ok,{10100,20000,1}}}.
+{next,[{10000,10250,2},{refused,1000},9000,10100],{ok,{10100,11100,2}}}.
+
+%% Rules 3 and 4: an answer sent strictly after from ends the rest and resets k; one sent at
+%% or before from changes nothing.
+{next,[{10000,10250,1},answered,10001,10100],{ok,nil}}.
+{next,[{10000,10250,1},answered,10000,10100],{ok,{10000,10250,1}}}.
+{next,[{10000,10250,1},answered,9000,10100],{ok,{10000,10250,1}}}.
+{next,[{10000,10250,3},answered,10500,10600],{ok,nil}}.
+{next,[{10000,10250,3},answered,10000,10600],{ok,{10000,10250,3}}}.
+{next,[nil,answered,10000,10100],{ok,nil}}.
+
+{'resting?',[{10000,10250,1},10249],{ok,true}}.
+{'resting?',[{10000,10250,1},10250],{ok,false}}.
+{'resting?',[nil,10000],{ok,false}}.
