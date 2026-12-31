@@ -919,6 +919,30 @@ defmodule Lasso.Core.Request.RequestOwnerTest do
       end)
     end
 
+    test "an attempt that lost is cancelled, though its transport's timeout is already waiting" do
+      RequestOwner.trapping(fn trap ->
+        slow =
+          start_attempt(trap, fn ->
+            receive do: (:time_out -> :ok)
+
+            AttemptProtocol.terminal(AttemptProtocol.context(), :transport_failure, %{
+              reason: :timeout,
+              certainty: :indeterminate
+            })
+
+            {:error, :timeout}
+          end)
+
+        quick = start_attempt(trap, &answer/0)
+        assert {:quick, _outcome} = RequestOwner.await(%{slow: slow, quick: quick}, :infinity)
+
+        send(slow.task.pid, :time_out)
+        await_down(slow.task.pid)
+        stopped = RequestOwner.stop(%{slow: slow}, :slow, :superseded)
+        assert %AttemptTerminal.Cancelled{reason: :superseded} = stopped.fact
+      end)
+    end
+
     test "a wake time ends the wait and leaves the attempts running" do
       RequestOwner.trapping(fn trap ->
         slow = start_attempt(trap, fn -> Process.sleep(:infinity) end)

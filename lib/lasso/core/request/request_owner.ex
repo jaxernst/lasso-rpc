@@ -3,7 +3,15 @@ defmodule Lasso.Core.Request.RequestOwner do
 
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Transport.{AttemptProtocol, UpstreamAdmission}
-  alias Lasso.RPC.{AttemptIdentity, ExecutionProjector, ExecutionReducer, Response}
+
+  alias Lasso.RPC.{
+    AttemptIdentity,
+    AttemptTerminal,
+    ExecutionProjector,
+    ExecutionReducer,
+    Response
+  }
+
   alias LassoCore.{Attempt, Projection}
 
   defmodule AttemptCompletion do
@@ -277,6 +285,9 @@ defmodule Lasso.Core.Request.RequestOwner do
 
     case drain_until_marker(closed, marker) do
       %{result: {:error, :deadline_expired}} when reason == :superseded ->
+        cancelled(closed, reason)
+
+      %{fact: %AttemptTerminal.TransportFailure{reason: :timeout}} when reason == :superseded ->
         cancelled(closed, reason)
 
       %{committed: _committed} = ended ->
