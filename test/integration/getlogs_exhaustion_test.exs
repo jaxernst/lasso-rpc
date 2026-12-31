@@ -31,6 +31,8 @@ defmodule Lasso.Integration.GetLogsExhaustionTest do
   @unknown_cap "Block range is too large: query exceeds max results or max block range of this profile's providers; reduce the eth_getLogs block range"
   @results "query exceeds max results: eth_getLogs response is too big for one request; reduce the block range"
 
+  @five_block_plan "eth_getLogs is limited to a 5 range, upgrade your plan to increase the limit"
+
   for {label, failures, expected_cap, expected_message} <- [
         {"deadline", [10_000, :always_timeout], 9_999, @stated_cap},
         {"rate limit", [10_000, :rate_limit], 9_999, @stated_cap},
@@ -82,6 +84,20 @@ defmodule Lasso.Integration.GetLogsExhaustionTest do
         {"a suggested range past toBlock",
          [{:narrow, "query exceeds max results 20000, retry with the range 16777216-16842753"}],
          nil, @results},
+        {"a sole provider's 5-block plan", [{:upstream, -32_600, @five_block_plan}], 4,
+         "Block range is too large: query exceeds max block range 4 for this profile's providers; reduce the eth_getLogs block range"},
+        {"a sole provider's 10-block plan",
+         [
+           {:upstream, -32_600,
+            "Under the Free tier plan, you can make eth_getLogs requests with up to a 10 block range. Based on your parameters, this block range should work: [0x1000000, 0x1000009]."}
+         ], 9,
+         "Block range is too large: query exceeds max block range 9 for this profile's providers; reduce the eth_getLogs block range Try with this block range [0x1000000, 0x1000009]"},
+        {"a 5-block plan beside a 100-block plan",
+         [
+           {:upstream, -32_600, @five_block_plan},
+           {:upstream, 35, "ranges over 100 blocks are not supported on free plan"}
+         ], 100,
+         "Block range is too large: query exceeds max block range 100 for this profile's providers; reduce the eth_getLogs block range"},
         {"two wordings with different caps",
          [
            {:narrow, "range 65537 exceeds limit of 20000"},

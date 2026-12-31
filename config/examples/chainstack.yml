@@ -238,7 +238,7 @@ chains:
         subscribe_new_heads: false
         capabilities:
           limits:
-            history_from: {blocks: {age: 6000}, logs: {age: 6000}, state: {age: 6000}}
+            history_from: {blocks: {age: 6000}, logs: {age: 6000}, state: {age: 64}}
             max_block_range: 100
 
       - id: "arbitrum_thirdweb"
