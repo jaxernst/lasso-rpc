@@ -30,8 +30,8 @@ defmodule LassoCore.LogGap do
   @typedoc """
   A header held from a provider's `newHeads`, bound to its hash, with what its bloom says of the
   filter and whether its block is on the newest chain Lasso has heard of. Several providers may have
-  sent one block's. `from` names the provider, or is nil when the request may not learn its name, and `operator` is
-  nil when it isn't known who runs it.
+  sent one block's. `from` names the provider, or is nil when the request may not learn its name,
+  and `operator` is nil when it isn't known who runs it.
   """
   @type header :: %{
           number: non_neg_integer(),
