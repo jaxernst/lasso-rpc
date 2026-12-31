@@ -72,7 +72,7 @@ defmodule Lasso.Test.Harness.AttemptCutoffTest do
       {"a read after a failed first send", @read, @read_params, [@unavailable, {:answer, "0x1"}],
        [:share, :exact]},
       {"a second read send with a fallback left", @read, @read_params,
-       [@unavailable, {:answer, "0x1"}, {:answer, "0x1"}], [:share, :exact]},
+       [@unavailable, {:answer, "0x1"}, {:answer, "0x1"}], [:share, :share]},
       {"a lone raw transaction", @send, [@raw], [{:answer, @hash}], [:share]},
       {"a raw transaction after a failed first send", @send, [@raw],
        [{:status, 429, [], "Too Many Requests"}, {:answer, @hash}], [:share, :share]},
