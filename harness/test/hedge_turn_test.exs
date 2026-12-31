@@ -51,6 +51,23 @@ defmodule Lasso.Harness.HedgeTurnTest do
     end)
   end
 
+  # The fresh send goes at the first try's cut, 1.2 s, and is answered at 1.8 s of 2 s.
+  test "the fresh send after a failed hedge gets all the time that is left" do
+    for action <- [@missing, @busy] do
+      {today, hedged} =
+        both(2, fn world ->
+          [first, second] = world.fleets
+          slow = {:slow, 600, @answer}
+          behave(world, first, "eth_getBalance", :hang)
+          behave(world, second, "eth_getBalance", [{1_000, action}, {:infinity, slow}])
+          read(world)
+        end)
+
+      assert {action, today.reply, today.calls} == {action, {:ok, "0x20"}, [1, 1]}
+      assert {action, hedged.reply, hedged.calls} == {action, {:ok, "0x20"}, [1, 2]}
+    end
+  end
+
   test "a hedge that never left costs no try, and its provider keeps its turn" do
     {today, hedged} =
       both(3, fn world ->

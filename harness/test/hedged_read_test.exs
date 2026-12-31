@@ -457,6 +457,86 @@ defmodule Lasso.Harness.HedgedReadTest do
       assert {hedged.reply, hedged.calls} == {{:ok, block}, [1, 1, 0, 1]}
     end
 
+    # Only the first and fourth are known to have the block, and the hedge says null.
+    test "a null from the provider known to have the block is returned as it is today" do
+      gone = List.duplicate({:answer, nil}, 3)
+      today = heads([10_001, nil, nil, 10_001], nil, &block(&1, [:hang | gone]))
+      hedged = heads([10_001, nil, nil, 10_001], &block(&1, [:hang | gone]))
+      assert {today.reply, today.calls} == {{:ok, nil}, [1, 1, 0, 1]}
+      assert {hedged.reply, hedged.calls} == {{:ok, nil}, [1, 1, 0, 1]}
+    end
+
+    test "a failure from the provider known to have the block is an error, never the null" do
+      actions = [:hang, {:answer, nil}, {:answer, nil}, @broken]
+      hedged = heads([10_001, nil, nil, 10_001], &block(&1, actions))
+      assert hedged.calls == [1, 1, 0, 1], inspect(hedged)
+      assert retryable?(hedged.reply), inspect(hedged)
+    end
+
+    test "a null block nobody is known to have leaves the hedge's provider its turn" do
+      block = fresh("eth_getBlockByNumber", "0x2710")
+      late = [{1_000, {:answer, nil}}, {:infinity, {:answer, block}}]
+      today = heads([nil, nil, nil], nil, &block(&1, [:hang, late, {:answer, nil}]))
+      hedged = heads([nil, nil, nil], &block(&1, [:hang, late, {:answer, nil}]))
+      assert {today.reply, today.calls} == {{:ok, block}, [1, 1, 0]}
+      assert {hedged.reply, hedged.calls} == {{:ok, block}, [1, 2, 0]}
+    end
+
+    test "a null block from the hedge leaves the first provider's block to the caller" do
+      block = fresh("eth_getBlockByNumber", "0x2710")
+      actions = [{:slow, 800, {:answer, block}}, {:answer, nil}, {:answer, nil}]
+      hedged = heads([10_001, 10_001, 10_001], &block(&1, actions))
+      assert {hedged.reply, hedged.calls} == {{:ok, block}, [1, 1, 0]}
+    end
+
+    # The first try is cut at 1.2 s of 2 s. Time kept back for the fourth would cut the last send
+    # at 1.68 s, before its answer at 1.8 s.
+    test "the send after a null block gets all the time that is left" do
+      block = fresh("eth_getBlockByNumber", "0x2710")
+      actions = [:hang, {:answer, nil}, {:slow, 600, {:answer, block}}, {:answer, nil}]
+      hedged = heads([10_001, nil, 10_001, 10_001], &block(&1, actions))
+      assert {hedged.reply, hedged.calls} == {{:ok, block}, [1, 1, 1, 0]}
+    end
+
+    test "every read that says null for a block it lacks goes on to a provider that has it" do
+      for {method, answer} <- [
+            {"eth_getBlockReceipts", [%{"transactionHash" => @hash, "blockNumber" => "0x2710"}]},
+            {"eth_getBlockTransactionCountByNumber", "0x7"}
+          ] do
+        hedged =
+          heads([10_001, nil, nil, 10_001], fn world ->
+            actions = [{:slow, 900, @broken}, {:answer, nil}, {:answer, nil}, {:answer, answer}]
+
+            for {fleet, action} <- Enum.zip(world.fleets, actions),
+                do: behave(world, fleet, method, action)
+
+            read(world, {method, ["0x2710"]})
+          end)
+
+        assert {method, hedged.reply, hedged.calls} == {method, {:ok, answer}, [1, 1, 0, 1]}
+      end
+    end
+
+    # The calls each upstream got before hedged reads existed.
+    test "without the setting, a null block is recovered as it always was" do
+      block = fresh("eth_getBlockByNumber", "0x2710")
+      rest = [{:answer, nil}, {:answer, nil}, {:answer, block}]
+
+      seen =
+        for first <- [{:answer, nil}, :hang, @broken] do
+          %{reply: reply, calls: calls} =
+            heads([10_001, nil, nil, 10_001], nil, &block(&1, [first | rest]))
+
+          {reply, calls}
+        end
+
+      assert seen == [
+               {{:ok, block}, [1, 0, 0, 1]},
+               {{:ok, block}, [1, 1, 0, 1]},
+               {{:ok, block}, [1, 1, 0, 1]}
+             ]
+    end
+
     test "a null receipt everyone else gives stays a null, not an error" do
       {today, hedged} =
         both(3, fn world ->
@@ -645,6 +725,14 @@ defmodule Lasso.Harness.HedgedReadTest do
     heights = [10_001, 10_001, 10_001]
     assert heads(heights, nil, run).reply == {:ok, block}
     heads(heights, run)
+  end
+
+  # One read of block 10,000, with an action for each provider in order.
+  defp block(world, actions) do
+    for {fleet, action} <- Enum.zip(world.fleets, actions),
+        do: behave(world, fleet, "eth_getBlockByNumber", action)
+
+    read(world, {"eth_getBlockByNumber", ["0x2710", false]})
   end
 
   # Each provider reports its height before the read; `nil` never reports one.
