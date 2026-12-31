@@ -68,12 +68,9 @@ chains:
     name: "Berachain"
     block_time_ms: 2000
 
-  hyperevm:
-    # Chain id and block time: https://hyperliquid.gitbook.io/hyperliquid-docs
-    # ("Mainnet Chain ID: 999"; "Fast block duration is set to 1 seconds")
-    chain_id: 999
-    name: "HyperEVM"
-    block_time_ms: 1000
+  # HyperEVM (999) is left out: the public chain registry gives 999 to Wanchain Testnet,
+  # and a line matches providers by chain id alone, so a profile's Wanchain Testnet would
+  # be sent to HyperEVM. It can be added once a line can tell the two apart.
 
   etherlink:
     # Chain id and block time: https://docs.etherlink.com ("Chain ID 42793";

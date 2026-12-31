@@ -43,7 +43,7 @@ defmodule Lasso.Config.ProviderLineTest do
       assert Enum.sort(Map.keys(chains)) ==
                Enum.sort(~w(ethereum ethereum-sepolia base base-sepolia arbitrum
                  arbitrum-sepolia optimism bsc unichain world tempo robinhood polygon
-                 avalanche linea monad mantle plasma sonic berachain hyperevm
+                 avalanche linea monad mantle plasma sonic berachain
                  etherlink megaeth arc ronin plume pharos bsc-testnet polygon-amoy
                  avalanche-fuji abstract adi anime apechain bob boba celo citrea flow frax
                  gensyn gnosis ink lens metis mode opbnb rise rootstock sei shape soneium
@@ -76,7 +76,7 @@ defmodule Lasso.Config.ProviderLineTest do
       shipped = shipped_chains()
 
       line_only = ~w(polygon avalanche linea monad mantle plasma sonic berachain
-        hyperevm etherlink megaeth arc ronin plume pharos bsc-testnet polygon-amoy avalanche-fuji
+        etherlink megaeth arc ronin plume pharos bsc-testnet polygon-amoy avalanche-fuji
         abstract adi apechain bob boba celo frax gnosis ink lens metis mode opbnb rootstock sei
         soneium stable story zksync zora astar
         abstract-testnet alpen-testnet arc-testnet berachain-bepolia celo-sepolia ethereum-hoodi
@@ -765,8 +765,6 @@ defmodule Lasso.Config.ProviderLineTest do
              "wss://base-mainnet.core.chainstack.com/K"},
             {"alchemy", "polygon", "https://polygon-mainnet.g.alchemy.com/v2/K",
              "wss://polygon-mainnet.g.alchemy.com/v2/K"},
-            {"alchemy", "hyperevm", "https://hyperliquid-mainnet.g.alchemy.com/v2/K",
-             "wss://hyperliquid-mainnet.g.alchemy.com/v2/K"},
             {"alchemy", "ronin", "https://ronin-mainnet.g.alchemy.com/v2/K",
              "wss://ronin-mainnet.g.alchemy.com/v2/K"},
             {"alchemy", "polygon-amoy", "https://polygon-amoy.g.alchemy.com/v2/K", nil},
@@ -798,11 +796,9 @@ defmodule Lasso.Config.ProviderLineTest do
             {"ankr", "sonic", "https://rpc.ankr.com/sonic_mainnet/K", nil},
             {"drpc", "monad", "https://lb.drpc.live/monad-mainnet/K",
              "wss://lb.drpc.org/monad-mainnet/K"},
-            {"drpc", "hyperevm", "https://lb.drpc.live/hyperliquid/K",
-             "wss://lb.drpc.org/hyperliquid/K"},
             {"tenderly", "monad", "https://monad.gateway.tenderly.co/K",
              "wss://monad.gateway.tenderly.co/K"},
-            {"blockpi", "hyperevm", "https://hyperliquid.blockpi.network/v1/rpc/K", nil},
+            {"blockpi", "monad", "https://monad.blockpi.network/v1/rpc/K", nil},
             {"dwellir", "avalanche",
              "https://api-avalanche-mainnet-archive.n.dwellir.com/K/ext/bc/C/rpc", nil},
             {"dwellir", "etherlink", "https://api-etherlink-mainnet.n.dwellir.com/K",
@@ -810,8 +806,6 @@ defmodule Lasso.Config.ProviderLineTest do
             {"chainstack", "polygon", "https://polygon-mainnet.core.chainstack.com/K", nil},
             {"chainstack", "avalanche",
              "https://avalanche-mainnet.core.chainstack.com/ext/bc/C/rpc/K", nil},
-            {"chainstack", "hyperevm", "https://hyperliquid-mainnet.core.chainstack.com/K/evm",
-             nil},
             {"dwellir", "arbitrum", "https://api-arbitrum-mainnet-archive.n.dwellir.com/K",
              "wss://api-arbitrum-mainnet-archive.n.dwellir.com/K"},
             {"dwellir", "world", "https://api-worldchain-mainnet.n.dwellir.com/K",

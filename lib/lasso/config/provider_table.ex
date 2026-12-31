@@ -115,7 +115,6 @@ defmodule Lasso.Config.ProviderTable do
         "https://www.alchemy.com/rpc/plasma",
         "https://www.alchemy.com/rpc/sonic",
         "https://www.alchemy.com/rpc/berachain",
-        "https://www.alchemy.com/rpc/hyperliquid",
         "https://www.alchemy.com/rpc/megaeth",
         "https://www.alchemy.com/rpc/arc",
         "https://www.alchemy.com/rpc/ronin",
@@ -149,7 +148,6 @@ defmodule Lasso.Config.ProviderTable do
         "plasma" => "plasma-mainnet",
         "sonic" => "sonic-mainnet",
         "berachain" => "berachain-mainnet",
-        "hyperevm" => "hyperliquid-mainnet",
         "megaeth" => "megaeth-mainnet",
         "arc" => "arc-mainnet",
         "ronin" => "ronin-mainnet",
@@ -244,7 +242,6 @@ defmodule Lasso.Config.ProviderTable do
         "avalanche",
         "linea",
         "mantle",
-        "hyperevm",
         "megaeth",
         "arc",
         "polygon-amoy",
@@ -266,7 +263,6 @@ defmodule Lasso.Config.ProviderTable do
         "linea" => "linea-mainnet",
         "monad" => "monad-mainnet",
         "mantle" => "mantle-mainnet",
-        "hyperevm" => "hyperevm-mainnet",
         "megaeth" => "megaeth-mainnet",
         "arc" => "arc-mainnet",
         "bsc-testnet" => "bsc-testnet",
@@ -346,7 +342,6 @@ defmodule Lasso.Config.ProviderTable do
         "plasma" => %{http: "https://lb.drpc.live/plasma/{key}"},
         "sonic" => "sonic",
         "berachain" => "berachain",
-        "hyperevm" => "hyperliquid",
         "etherlink" => %{http: "https://lb.drpc.live/etherlink/{key}"},
         "megaeth" => "megaeth",
         "arc" => "arc",
@@ -472,7 +467,6 @@ defmodule Lasso.Config.ProviderTable do
         "mantle" => "mantle",
         "plasma" => "plasma",
         "berachain" => "berachain",
-        "hyperevm" => "hyperliquid",
         "etherlink" => "etherlink",
         "arc" => "arc",
         "polygon-amoy" => "polygon-amoy"
@@ -503,7 +497,6 @@ defmodule Lasso.Config.ProviderTable do
         "https://www.dwellir.com/networks/plasma",
         "https://www.dwellir.com/networks/sonic",
         "https://www.dwellir.com/networks/berachain",
-        "https://www.dwellir.com/networks/hyperliquid",
         "https://www.dwellir.com/networks/etherlink",
         "https://www.dwellir.com/networks/megaeth",
         "https://www.dwellir.com/networks/arc",
@@ -534,7 +527,6 @@ defmodule Lasso.Config.ProviderTable do
         "plasma" => "api-plasma-mainnet",
         "sonic" => "api-sonic-mainnet-archive",
         "berachain" => "api-berachain-mainnet",
-        "hyperevm" => "api-hyperliquid-mainnet-evm",
         "etherlink" => %{
           http: "https://api-etherlink-mainnet.n.dwellir.com/{key}",
           ws: "wss://api-etherlink-mainnet.n.dwellir.com/{key}/ws"
@@ -578,8 +570,7 @@ defmodule Lasso.Config.ProviderTable do
         "https://docs.chainstack.com/docs/optimism-streaming-transactions-flashblocks",
         "https://docs.chainstack.com/docs/polygon-creating-a-polymarket-trading-openclaw-skill",
         "https://docs.chainstack.com/docs/mesc-and-chainstack",
-        "https://docs.chainstack.com/reference/plasma-getting-started",
-        "https://docs.chainstack.com/docs/hyperliquid-node-configuration"
+        "https://docs.chainstack.com/reference/plasma-getting-started"
       ],
       read_on: ~D[2026-12-26],
       http: "https://{network}.core.chainstack.com/{key}",
@@ -593,8 +584,7 @@ defmodule Lasso.Config.ProviderTable do
         "optimism" => "optimism-mainnet",
         "polygon" => "polygon-mainnet",
         "plasma" => "plasma-mainnet",
-        "avalanche" => %{http: "https://avalanche-mainnet.core.chainstack.com/ext/bc/C/rpc/{key}"},
-        "hyperevm" => %{http: "https://hyperliquid-mainnet.core.chainstack.com/{key}/evm"}
+        "avalanche" => %{http: "https://avalanche-mainnet.core.chainstack.com/ext/bc/C/rpc/{key}"}
       }
     }
   ]
