@@ -1172,9 +1172,7 @@ defmodule Lasso.Benchmarking.BenchmarkStore do
     end)
     |> Stream.take_while(fn {{monotonic_ts, _}, _, _, _, _, _} -> monotonic_ts > lookback end)
     # Keying, window filtering and ordering all use monotonic milliseconds.
-    # Rows sharing a monotonic timestamp keep insertion order.
-    |> Stream.chunk_by(fn {{monotonic_ts, _}, _, _, _, _, _} -> monotonic_ts end)
-    |> Stream.flat_map(&Enum.reverse/1)
+    # Rows sharing a monotonic timestamp come newest first, by the key's unique integer.
     |> Enum.take(limit)
   end
 

@@ -71,6 +71,17 @@ defmodule Lasso.Benchmarking.BenchmarkStoreRetentionTest do
     assert recent_methods(profile, chain, 0) == []
   end
 
+  test "recent calls in the same millisecond come newest first", context do
+    %{profile: profile, chain: chain} = context
+    now = System.monotonic_time(:millisecond)
+    wall = System.system_time(:millisecond)
+
+    record_at(profile, chain, "older", now, wall)
+    record_at(profile, chain, "newer", now, wall)
+
+    assert recent_methods(profile, chain, 1) == ["newer"]
+  end
+
   test "recent calls keep their order and window when the system clock steps", context do
     %{profile: profile, chain: chain} = context
     now = System.monotonic_time(:millisecond)

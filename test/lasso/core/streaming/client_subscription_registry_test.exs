@@ -64,7 +64,7 @@ defmodule Lasso.Core.Streaming.ClientSubscriptionRegistryTest do
     GenServer.stop(registry)
   end
 
-  test "a dispatch reports how many subscriptions received the event" do
+  test "a dispatch reports how many subscriptions had the event handed to their connection" do
     profile = "#{@profile}-delivered-#{System.unique_integer([:positive])}"
     {:ok, registry} = ClientSubscriptionRegistry.start_link({profile, @chain_id})
     {:ok, collector} = TelemetrySync.attach_collector([:lasso, :stream, :delivered])
