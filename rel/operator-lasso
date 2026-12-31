@@ -22,7 +22,11 @@ esac
 # running node over distribution say so instead.
 if [ -z "${RELEASE_COOKIE:-}" ]; then
   case "${1:-}" in
-    rpc | remote | stop | restart | pid | reload)
+    stop)
+      echo "lasso: to stop this node, press Ctrl-C twice in the terminal running it, or send its process SIGTERM. 'stop' can't reach it, because RELEASE_COOKIE is not set and Erlang distribution is off. To use 'stop', start the node with RELEASE_COOKIE set to a secret (openssl rand -hex 32) and run 'stop' with the same value." >&2
+      exit 1
+      ;;
+    rpc | remote | restart | pid | reload)
       echo "lasso: '$1' reaches the running node over Erlang distribution, which is off because RELEASE_COOKIE is not set. Start the node with RELEASE_COOKIE set to a secret (openssl rand -hex 32) and run '$1' with the same value, or stop the node with SIGTERM." >&2
       exit 1
       ;;

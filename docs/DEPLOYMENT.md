@@ -239,7 +239,8 @@ distribution port, uses the node ID `local`, generates a `SECRET_KEY_BASE` on
 each boot, and writes benchmark snapshots under the release's `tmp` directory
 (`RELEASE_TMP` moves it). Commands that reach the running node over
 distribution (`rpc`, `remote`, `stop`, `restart`, `pid` and `reload`) report
-that distribution is off; stop the node with SIGTERM.
+that distribution is off. Stop the node by pressing Ctrl-C twice in its
+terminal, or with SIGTERM.
 
 Setting `RELEASE_COOKIE` turns distribution on, in a release and in the
 container image. Without it a node runs alone, whatever `CLUSTER_DNS_QUERY` or
