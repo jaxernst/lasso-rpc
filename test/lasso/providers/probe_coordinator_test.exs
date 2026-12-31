@@ -370,6 +370,38 @@ defmodule Lasso.Providers.ProbeCoordinatorTest do
       assert recovery_deadline(breaker) == deadline
     end
 
+    test "open a circuit that has since counted a failure below its threshold",
+         %{breaker: breaker, coordinator: coordinator} do
+      pid = start_breaker(breaker, category_thresholds: %{server_error: 2})
+
+      :ok = :sys.suspend(pid)
+      report_closed(breaker, {:error, server_error()})
+      probe_timeout(coordinator, breaker)
+      probe_timeout(coordinator, breaker)
+      :ok = :sys.resume(pid)
+
+      # The breaker drops an outcome that arrives after a transition, so the count shows that
+      # this one came before the open.
+      assert %{state: :open, failure_count: 1} = CircuitBreaker.get_state(breaker)
+      assert_received {:open, :manual_open, _deadline}
+    end
+
+    test "open a circuit whose failures a success has since cleared",
+         %{breaker: breaker, coordinator: coordinator} do
+      pid = start_breaker(breaker, category_thresholds: %{server_error: 2})
+      report_closed(breaker, {:error, server_error()})
+      assert %{state: :closed, failure_count: 1} = CircuitBreaker.get_state(breaker)
+
+      :ok = :sys.suspend(pid)
+      report_closed(breaker, {:ok, "0x1"})
+      probe_timeout(coordinator, breaker)
+      probe_timeout(coordinator, breaker)
+      :ok = :sys.resume(pid)
+
+      assert %{state: :open, failure_count: 0} = CircuitBreaker.get_state(breaker)
+      assert_received {:open, :manual_open, _deadline}
+    end
+
     test "leave a circuit that has since recovered closed until the next timeout",
          %{breaker: breaker, coordinator: coordinator} do
       pid = start_breaker(breaker, recovery_timeout: 1)
@@ -765,6 +797,13 @@ defmodule Lasso.Providers.ProbeCoordinatorTest do
     send(coordinator, {make_ref(), {instance_id, failure}})
     :sys.get_state(coordinator)
     :ok
+  end
+
+  # Reports a request's outcome through a closed circuit.
+  defp report_closed(breaker, result) do
+    deadline_us = System.monotonic_time(:microsecond) + 60_000_000
+    {:ok, %{kind: :closed} = receipt} = CircuitBreaker.admit(breaker, deadline_us)
+    :ok = CircuitBreaker.report_closed(receipt, result)
   end
 
   defp server_error do
