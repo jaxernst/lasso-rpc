@@ -14,7 +14,9 @@ defmodule Lasso.RPC.Strategies.BalancedFast do
   While an upstream of the chain has refused for capacity in the last 10 seconds, upstreams
   within four times the quickest mean weigh the same and slower ones less the slower they are:
   one at five times the quickest mean gets about a ninth of a quick one's share, one at eight
-  times about a thousandth. Reads spread evenly over the quick providers that are not resting.
+  times about a thousandth. The quickest mean is taken over upstreams that are not resting on
+  the channel's transport, unless all of them rest, so reads spread evenly over the quick
+  providers that are not resting.
 
   An upstream is stale when it has no current latency evidence: none yet, or only expired
   evidence. Stale upstreams follow the measured ones in their group in random order, and client
@@ -75,12 +77,21 @@ defmodule Lasso.RPC.Strategies.BalancedFast do
     ReplayProbe.rank(:by_latency, [entries, beta, uniforms(length(channels))])
   end
 
+  # The floor follows the quickest provider that isn't resting, else the quickest of all.
   defp spread(entries, :spread) do
-    floor = 4 * Enum.min(for({_, _, {:measured, mean}} <- entries, do: mean), fn -> 0 end)
+    means = for {channel, _, {:measured, mean}} <- entries, do: {mean, resting?(channel)}
+    awake = for {mean, false} <- means, do: mean
+    measured = if awake == [], do: Enum.map(means, &elem(&1, 0)), else: awake
+    floor = 4 * Enum.min(measured, fn -> 0 end)
     [Enum.map(entries, &level(&1, floor)), @spread_beta]
   end
 
   defp spread(entries, beta), do: [entries, beta]
+
+  defp resting?(%{instance_id: id, transport: transport}) when is_binary(id),
+    do: InstanceState.resting?(id, transport)
+
+  defp resting?(_channel), do: false
 
   defp level({channel, reliability, {:measured, mean}}, floor),
     do: {channel, reliability, {:measured, max(mean, floor)}}

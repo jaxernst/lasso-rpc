@@ -2,8 +2,10 @@ defmodule Lasso.RefusalRestTest do
   use ExUnit.Case, async: false
 
   alias Lasso.Core.Support.CircuitBreaker
+  alias Lasso.Fleet.SystemView
   alias Lasso.Providers
   alias Lasso.Testing.ChainHelper
+  alias LassoWeb.Dashboard.ProviderConnection
 
   @moduletag :integration
 
@@ -512,6 +514,34 @@ defmodule Lasso.RefusalRestTest do
     end
   end
 
+  describe "a refusal on a balanced route by the quickest provider" do
+    test "spreads reads evenly over the quick providers that aren't resting while it rests",
+         ctx do
+      chain = chain(ctx.base, ["first", "second", "third"])
+      set(ctx.modes, "first", {:slow, 5, :ok})
+      set(ctx.modes, "second", {:slow, 15, :ok})
+      set(ctx.modes, "third", {:slow, 40, :ok})
+
+      for name <- ["first", "second", "third"],
+          _ <- 1..10,
+          do: answered_by(chain, "provider/" <> name)
+
+      for _ <- 1..60, do: answered_by(chain, "balanced-fast")
+      before = shares(chain, 100)
+      assert before["first"] > 0.6, inspect(before)
+
+      set(ctx.modes, "first", {:header_wait, "8"})
+      refused_at = refuse_once(chain)
+      set(ctx.modes, "first", {:slow, 5, :ok})
+
+      spread = shares(chain, 60)
+      assert System.monotonic_time(:millisecond) - refused_at < 7_500
+      assert spread["first"] == 0.0, inspect(spread)
+      assert spread["second"] > 0.25 and spread["second"] < 0.75, inspect(spread)
+      assert spread["third"] > 0.25 and spread["third"] < 0.75, inspect(spread)
+    end
+  end
+
   describe "reads in flight when a refusal lands" do
     test "leave the rest as it is and double the next one only once", ctx do
       chain = chain(ctx.base, ["first", "second"])
@@ -587,6 +617,19 @@ defmodule Lasso.RefusalRestTest do
       assert_receive {:chain_id, "first", ^chain_name}, 5_000
       Process.sleep(200)
 
+      for _ <- 1..5, do: assert(answered_by(chain) == "second")
+      assert drain(chain, "first") == []
+    end
+
+    test "that reads a used-up plan in a 200 reply rests the provider for an hour", ctx do
+      chain = chain(ctx.base, ["first", "second"], probing())
+      chain_name = Integer.to_string(chain)
+      set(ctx.modes, {"first", :chain_id}, :spent_in_200)
+      flush_probes("first", chain_name)
+      assert_receive {:chain_id, "first", ^chain_name}, 5_000
+      Process.sleep(200)
+
+      assert rest_remaining_ms(chain, "first") > 3_500_000
       for _ <- 1..5, do: assert(answered_by(chain) == "second")
       assert drain(chain, "first") == []
     end
@@ -687,6 +730,7 @@ defmodule Lasso.RefusalRestTest do
         end
 
         assert [_] = drain(chain, "first")
+        assert rest_remaining_ms(chain, "first") > 3_500_000, inspect(mode)
 
         set(ctx.modes, "first", :ok)
         set(ctx.modes, "second", :busy)
@@ -894,6 +938,19 @@ defmodule Lasso.RefusalRestTest do
   end
 
   defp now_ms, do: System.monotonic_time(:millisecond)
+
+  # The rest left on a provider's HTTP transport, as the dashboard shows it.
+  defp rest_remaining_ms(chain, name) do
+    view = SystemView.current()
+
+    view
+    |> SystemView.entry(SystemView.resolve_slug(view, "public"))
+    |> ProviderConnection.fetch_connections()
+    |> Enum.find_value(fn
+      %{chain: ^chain, id: ^name, rate_limit_remaining: %{http: ms}} when is_integer(ms) -> ms
+      _other -> nil
+    end) || flunk("the dashboard shows no rest for #{name}")
+  end
 
   defp flush_heads(name, chain) do
     receive do

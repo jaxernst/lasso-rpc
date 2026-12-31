@@ -40,9 +40,11 @@ defmodule Lasso.Providers.ProbeCoordinator do
 
   alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Core.Support.CircuitBreaker.Snapshot
+  alias Lasso.Core.Support.ErrorClassifier, as: ClientErrorClassifier
   alias Lasso.Discovery.ErrorClassifier
   alias Lasso.Providers.{Catalog, ChainIdentity, InstanceState, ObservationPolicy, RestartCounter}
   alias Lasso.RPC.Transport.HTTP.Client.Finch, as: BoundedHTTP
+  alias LassoCore.Classify
   alias LassoCore.Classify.RetryAfter
 
   @tick_interval_ms 200
@@ -529,17 +531,25 @@ defmodule Lasso.Providers.ProbeCoordinator do
 
   # A probe's refusal rests the provider by the same rule as a client read's.
   defp probe_rest_ms(%{status: status, body: body} = payload) do
-    payload
-    |> Map.get(:headers)
-    |> ErrorClassifier.parse_retry_after(body)
-    |> RetryAfter.bounded()
-    |> RetryAfter.refusal_rest(status, body)
+    stated =
+      payload
+      |> Map.get(:headers)
+      |> ErrorClassifier.parse_retry_after(body)
+      |> RetryAfter.bounded()
+
+    case json_rpc_error(body) do
+      %{} = error ->
+        RetryAfter.asked_rest(:rate_limit, stated, status, error["data"], message(error))
+
+      nil ->
+        RetryAfter.refusal_rest(stated, status, body)
+    end
   end
 
   defp handle_http_probe_response(response, instance_id, chain_id, observation) do
     case response do
       {:ok, %{status: status, body: resp_body}} when status in 200..299 ->
-        case classify_response_body(resp_body, chain_id) do
+        case classify_response_body(resp_body, status, chain_id) do
           :ok ->
             ChainIdentity.record(observation, :verified)
             write_probe_success(instance_id)
@@ -568,7 +578,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
         {instance_id, {:rate_limited, status}}
 
       {:ok, %{status: status, body: resp_body}} when status in 500..599 ->
-        if rate_limit_in_body?(resp_body) do
+        if refusal_body?(resp_body, status) do
           write_probe_success(instance_id)
           {instance_id, {:rate_limited, status}}
         else
@@ -594,18 +604,11 @@ defmodule Lasso.Providers.ProbeCoordinator do
     :exit, reason -> {:error, {:request_exit, reason}}
   end
 
-  @rate_limit_codes [-32_005, -32_007, -32_029]
-
-  defp classify_response_body(body, chain_id) when is_binary(body) do
+  defp classify_response_body(body, status, chain_id) when is_binary(body) do
     case Jason.decode(body) do
-      {:ok, %{"error" => %{"code" => code, "message" => msg}}} when code in @rate_limit_codes ->
-        {:rate_limited, "#{code}: #{msg}"}
-
-      {:ok, %{"error" => %{"code" => code, "message" => msg}}} ->
-        {:error, "#{code}: #{msg}"}
-
-      {:ok, %{"error" => %{"message" => msg}}} ->
-        {:error, msg}
+      {:ok, %{"error" => %{} = error}} ->
+        reason = error_reason(error)
+        if refusal?(error, status), do: {:rate_limited, reason}, else: {:error, reason}
 
       # Only a readable chain ID can prove the wrong chain; a malformed answer is an ordinary
       # failure, which leaves admission unchanged.
@@ -624,14 +627,46 @@ defmodule Lasso.Providers.ProbeCoordinator do
     end
   end
 
-  defp classify_response_body(_, _chain_id), do: {:error, "empty response body"}
+  defp classify_response_body(_, _status, _chain_id), do: {:error, "empty response body"}
 
-  defp rate_limit_in_body?(body) when is_binary(body) do
-    lower = String.downcase(body)
-    String.contains?(lower, "rate limit") or String.contains?(lower, "too many requests")
+  defp error_reason(%{"code" => code, "message" => msg}), do: "#{code}: #{msg}"
+  defp error_reason(%{"message" => msg}), do: msg
+  defp error_reason(_error), do: "JSON-RPC error"
+
+  # A probe's reply is a refusal by the same classifier as a client read's.
+  defp refusal?(%{"code" => code} = error, status) when is_integer(code) do
+    classification =
+      ClientErrorClassifier.classify(code, message(error),
+        data: error["data"],
+        http_status: status,
+        emit?: false
+      )
+
+    classification.control_category == :rate_limit
   end
 
-  defp rate_limit_in_body?(_), do: false
+  defp refusal?(error, _status), do: Classify.categorize(nil, message(error)) == :rate_limit
+
+  defp message(%{"message" => message}) when is_binary(message), do: message
+  defp message(_error), do: nil
+
+  defp refusal_body?(body, status) when is_binary(body) do
+    case json_rpc_error(body) do
+      %{} = error -> refusal?(error, status)
+      nil -> Classify.categorize(nil, body) == :rate_limit
+    end
+  end
+
+  defp refusal_body?(_body, _status), do: false
+
+  defp json_rpc_error(body) when is_binary(body) do
+    case Jason.decode(body) do
+      {:ok, %{"error" => %{} = error}} -> error
+      _not_json_rpc_error -> nil
+    end
+  end
+
+  defp json_rpc_error(_body), do: nil
 
   defp write_probe_success(instance_id) do
     existing = read_existing_probe(instance_id)

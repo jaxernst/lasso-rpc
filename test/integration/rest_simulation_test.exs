@@ -109,6 +109,9 @@ defmodule Lasso.RestSimulationTest do
      }}
   end
 
+  def reply(:spent_in_200, _name, _chain, _kind),
+    do: {200, [], %{error: %{code: -32_000, message: "daily request limit exceeded"}}}
+
   defp busy(fields), do: Map.merge(%{code: -32_005, message: "Too many requests"}, fields)
 
   defp result(_name, chain, :probe), do: "0x" <> Integer.to_string(String.to_integer(chain), 16)
@@ -372,6 +375,25 @@ defmodule Lasso.RestSimulationTest do
       end
     end
 
+    test "found by a probe answered 200 holds its hour", ctx do
+      for round <- 1..rounds() do
+        start_round(ctx, 13, round)
+        hold_ms = Enum.random(1_000..1_500)
+        note = note(round, watched_ms: hold_ms)
+        chain = chain(ctx, ["first", "second"], probing: true)
+        assert eventually_answered_by(chain, "first", 5_000), "#{note}: never served"
+        # A probe already in flight may read this reply, and its refusal holds off the next
+        # probe for 30 s, so wait out one probe interval rather than for a new ask.
+        set(ctx, "first", :probe, :spent_in_200)
+        Process.sleep(2_500)
+
+        during = reads_until(chain, now_ms() + hold_ms)
+
+        assert Enum.all?(during, &(&1 == "second")),
+               "#{note}: a probe's used-up reply in a 200 left no hour: #{inspect(during)}"
+      end
+    end
+
     test "that refuses every request holds its hour through head checks and probes", ctx do
       for round <- 1..rounds() do
         start_round(ctx, 8, round)
@@ -410,7 +432,7 @@ defmodule Lasso.RestSimulationTest do
     test "inherits no rest from the instance it replaces", ctx do
       inherited =
         for round <- 1..rounds(),
-            source <- [:read, :probe, :stopped_probe],
+            source <- [:read, :probe, :stopped_probe, :paused_read],
             not served_after_reuse?(ctx, round, source),
             do: note(round, refused_by: source)
 
@@ -615,6 +637,36 @@ defmodule Lasso.RestSimulationTest do
     CircuitBreaker.close(breaker)
     %{state: :closed} = CircuitBreaker.get_state(breaker)
     result
+  end
+
+  # Holds a read at the first provider, removes it and adds it again at the same URL, then
+  # lets the old instance's read be refused with a used-up plan.
+  defp served_after_reuse?(ctx, round, :paused_read) do
+    start_round(ctx, 9, round)
+    note = note(round, refused_by: :paused_read)
+    chain = chain(ctx, ["first", "second"])
+    assert eventually_answered_by(chain, "first", 5_000), "#{note}: never served"
+    instance_id = Catalog.lookup_instance_id("public", chain, "first")
+
+    set(ctx, "first", :read, :hold)
+    read = Task.async(fn -> answered_by(chain) end)
+    [paused] = held(chain, "first", 1)
+
+    assert :ok = Providers.remove_provider(chain, "first")
+    assert eventually(fn -> is_nil(Catalog.lookup_instance_id("public", chain, "first")) end)
+    set(ctx, "first", :read, :ok)
+
+    assert {:ok, "first"} =
+             Providers.add_provider(chain, provider(ctx, "first", chain, 1, false),
+               validate: false
+             )
+
+    assert Catalog.lookup_instance_id("public", chain, "first") == instance_id, note
+    send(paused, {:release, :spent})
+    Task.await(read, 10_000)
+    Process.sleep(100)
+
+    eventually_answered_by(chain, "first", 3_000)
   end
 
   # Rests the first provider by one source, removes it and adds it again at the same URL.

@@ -146,9 +146,13 @@ jobs:
 
           bash deployment/proxy/smoke.sh
 
+          listening="$(docker exec lasso-rpc-ci cat /proc/net/tcp /proc/net/tcp6 | awk '$4 == "0A" { split($2, a, ":"); print a[2] }' | sort -u | tr '\n' ' ')"
+          if [ "$listening" != "0FA0 " ]; then
+            echo "Without RELEASE_COOKIE the container should listen only on 4000; listening ports (hex): $listening" >&2
+            exit 1
+          fi
+
           docker exec lasso-rpc-ci /app/bin/lasso check-config
-          docker exec lasso-rpc-ci /app/bin/lasso reload
-          before="$(docker exec lasso-rpc-ci /app/bin/lasso rpc 'IO.puts(Lasso.Config.ConfigStore.route_generation())')"
           docker exec lasso-rpc-ci sh -c 'printf "\nunsupported_field: true\n" >> /data/config/profiles/public.yml'
 
           if docker exec lasso-rpc-ci /app/bin/lasso check-config; then
@@ -156,14 +160,10 @@ jobs:
             exit 1
           fi
 
-          if docker exec lasso-rpc-ci /app/bin/lasso reload; then
-            echo "Invalid profile reloaded" >&2
-            exit 1
-          fi
-
-          after="$(docker exec lasso-rpc-ci /app/bin/lasso rpc 'IO.puts(Lasso.Config.ConfigStore.route_generation())')"
-          test "$before" = "$after"
           curl --fail --silent --show-error http://127.0.0.1:4000/api/health | jq --exit-status '.cluster.enabled == false'
+
+      - name: Run alone when configured to cluster without a distribution cookie
+        run: python3 scripts/distribution/no_cookie.py --image lasso-rpc:ci
 
       - name: Boot with a distribution cookie that starts with a flag character
         shell: bash
@@ -194,7 +194,20 @@ jobs:
           fi
 
           docker exec lasso-rpc-cookie /app/bin/lasso check-config
-          test "$(docker exec lasso-rpc-cookie /app/bin/lasso rpc 'IO.puts(Node.alive?())')" = true
+          test "$(docker exec lasso-rpc-cookie /app/bin/lasso rpc 'IO.puts(node())')" = "lasso@$(docker exec lasso-rpc-cookie hostname)"
+          docker exec lasso-rpc-cookie cat /proc/net/tcp /proc/net/tcp6 | awk '$4 == "0A" { split($2, a, ":"); print a[2] }' | grep --quiet --line-regexp 1111
+
+          docker exec lasso-rpc-cookie /app/bin/lasso reload
+          before="$(docker exec lasso-rpc-cookie /app/bin/lasso rpc 'IO.puts(Lasso.Config.ConfigStore.route_generation())')"
+          docker exec lasso-rpc-cookie sh -c 'printf "\nunsupported_field: true\n" >> /data/config/profiles/public.yml'
+
+          if docker exec lasso-rpc-cookie /app/bin/lasso reload; then
+            echo "Invalid profile reloaded" >&2
+            exit 1
+          fi
+
+          after="$(docker exec lasso-rpc-cookie /app/bin/lasso rpc 'IO.puts(Lasso.Config.ConfigStore.route_generation())')"
+          test "$before" = "$after"
 
       - name: Exercise the candidate distribution with a controlled upstream
         run: |

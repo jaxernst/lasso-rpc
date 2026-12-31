@@ -208,10 +208,15 @@ defmodule Lasso.Providers.InstanceState do
         :unavailable -> :unavailable
       end
 
-    {circuit_state, Rest.resting?(read_rest(instance_id, transport), now_ms())}
+    {circuit_state, resting?(instance_id, transport)}
   rescue
     ArgumentError -> {:unavailable, false}
   end
+
+  @doc "Whether an instance transport rests now."
+  @spec resting?(String.t(), :http | :ws) :: boolean()
+  def resting?(instance_id, transport) when is_binary(instance_id) and transport in [:http, :ws],
+    do: Rest.resting?(read_rest(instance_id, transport), now_ms())
 
   defp live_circuit_snapshot(instance_id, transport) do
     case Snapshot.lookup(CircuitBreaker.owner({instance_id, transport})) do
@@ -245,8 +250,21 @@ defmodule Lasso.Providers.InstanceState do
   end
 
   @doc """
+  Notes the monotonic millisecond an instance was added to the configuration. A restart of
+  an instance still configured keeps the first time.
+  """
+  @spec added(String.t()) :: boolean()
+  def added(instance_id) when is_binary(instance_id) do
+    :ets.insert_new(:lasso_instance_state, {{:added_at, instance_id}, now_ms()})
+  rescue
+    ArgumentError -> false
+  end
+
+  @doc """
   Applies a refusal or an answer to the instance transport's one stored rest by
   `LassoCore.Rest.next/4`. `sent_ms` is the monotonic millisecond its request was sent.
+  A reply to a request sent before the instance was added, or for an instance no longer
+  configured, stores no rest.
   """
   @spec rest(String.t(), :http | :ws, Rest.event(), integer()) :: :ok
   def rest(instance_id, transport, event, sent_ms) when transport in [:http, :ws] do
@@ -258,11 +276,36 @@ defmodule Lasso.Providers.InstanceState do
         [] -> {nil, nil}
       end
 
-    if store(key, row, Rest.next(current, event, sent_ms, now_ms())),
-      do: :ok,
-      else: rest(instance_id, transport, event, sent_ms)
+    stored? =
+      case Rest.next(current, event, sent_ms, now_ms()) do
+        nil -> store(key, row, nil)
+        next -> store_while_added(key, row, next, instance_id, sent_ms)
+      end
+
+    if stored?, do: :ok, else: rest(instance_id, transport, event, sent_ms)
   rescue
     ArgumentError -> :ok
+  end
+
+  # Removal deletes the added time before the rests, so a write that still sees the same
+  # added time after storing is either kept or deleted by that removal.
+  defp store_while_added(key, row, next, instance_id, sent_ms) do
+    case added_at(instance_id) do
+      added_ms when is_integer(added_ms) and sent_ms >= added_ms ->
+        stored? = store(key, row, next)
+        if stored? and added_at(instance_id) != added_ms, do: store(key, {key, next}, nil)
+        stored?
+
+      _not_added ->
+        true
+    end
+  end
+
+  defp added_at(instance_id) do
+    case safe_lookup({:added_at, instance_id}) do
+      [{_key, added_ms}] -> added_ms
+      [] -> nil
+    end
   end
 
   # Each write replaces exactly the row it read, so a concurrent write makes it read again.
@@ -380,6 +423,7 @@ defmodule Lasso.Providers.InstanceState do
   @spec clear(String.t()) :: :ok
   def clear(instance_id) when is_binary(instance_id) do
     keys = [
+      {:added_at, instance_id},
       {:health_probe, instance_id},
       {:chain_identity, instance_id, :http},
       {:health_block_sync, instance_id},

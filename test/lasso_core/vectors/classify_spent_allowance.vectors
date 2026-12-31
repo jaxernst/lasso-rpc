@@ -16,6 +16,22 @@
 {baseline,[-32000,<<"execution reverted: daily quota exceeded">>,
            <<"execution reverted: daily quota exceeded">>,nil,200],
           {ok,{execution_revert,message_pattern,unknown}}}.
+%% A limit on one request's range or age is not a spent plan. A spent plan is one under -32602 too.
+{baseline,[-32602,<<"time range exceeds 30 day limit">>,
+           <<"time range exceeds 30 day limit">>,nil,200],
+          {ok,{invalid_params,code_based,unknown}}}.
+{baseline,[-32602,<<"daily request limit exceeded">>,
+           <<"daily request limit exceeded">>,nil,200],
+          {ok,{rate_limit,message_pattern,unknown}}}.
+{baseline,[-32602,<<"Daily quota exceeded">>,
+           <<"Daily quota exceeded">>,nil,200],
+          {ok,{rate_limit,definitive_capacity_message,unknown}}}.
+{baseline,[-32000,<<"requested range exceeds the limit for your plan">>,
+           <<"requested range exceeds the limit for your plan">>,nil,200],
+          {ok,{unclassified_server_error,code_based,unknown}}}.
+{baseline,[-32000,<<"logs older than 1 day exceed your plan, please upgrade">>,
+           <<"logs older than 1 day exceed your plan, please upgrade">>,nil,200],
+          {ok,{capability_violation,message_pattern,unknown}}}.
 {'plan_spent?',[402],{ok,true}}.
 {'plan_spent?',[<<"Monthly capacity limit exceeded. Visit the provider dashboard to upgrade your scaling policy.">>],{ok,true}}.
 {'plan_spent?',[<<"You have reached the free tier monthly limit, please upgrade your plan">>],{ok,true}}.
@@ -42,6 +58,39 @@
 {'plan_spent?',[<<"query returned too many results; exceeds quota for your current plan">>],{ok,false}}.
 {'plan_spent?',[<<"Request exceeds the compute credits allowed for a single request">>],{ok,false}}.
 {'plan_spent?',[<<"exceeded maximum block range for your monthly plan">>],{ok,false}}.
+{'plan_spent?',[<<"time range exceeds 30 day limit">>],{ok,false}}.
+{'plan_spent?',[<<"query spans 65537 blocks (exceeds allowance for your plan), but only 10000 are allowed for this request">>],{ok,false}}.
+{'plan_spent?',[<<"requested range exceeds the limit for your plan">>],{ok,false}}.
+{'plan_spent?',[<<"logs older than 1 day exceed your plan, please upgrade">>],{ok,false}}.
+{'plan_spent?',[<<"batch size exceeds the monthly plan maximum">>],{ok,false}}.
+{'plan_spent?',[<<"archive depth exceeds the limit of your plan">>],{ok,false}}.
+{'plan_spent?',[<<"gas exceeds the limit on your plan">>],{ok,false}}.
+%% A day's, a month's or a plan's limit on one request, with no usage counted.
+{'plan_spent?',[<<"Batch limit exceeded for your monthly plan">>],{ok,false}}.
+{'plan_spent?',[<<"Batch request limit for your plan exceeded">>],{ok,false}}.
+{'plan_spent?',[<<"Gas exceeds your monthly plan's gas cap">>],{ok,false}}.
+{'plan_spent?',[<<"Maximum simulated calls for your plan exceeded">>],{ok,false}}.
+{'plan_spent?',[<<"Maximum calls for your plan exceeded">>],{ok,false}}.
+{'plan_spent?',[<<"Requested block exceeds the daily plan's 30-day lookback limit">>],{ok,false}}.
+{'plan_spent?',[<<"Request payload size exceeds the limit on your monthly plan">>],{ok,false}}.
+{'plan_spent?',[<<"Trace depth exceeds the maximum for your monthly plan">>],{ok,false}}.
+{'plan_spent?',[<<"Maximum results exceeded for your monthly plan">>],{ok,false}}.
+{'plan_spent?',[<<"Request exceeds the per-request compute credit limit">>],{ok,false}}.
+{'plan_spent?',[<<"exceeded the per-call credit limit">>],{ok,false}}.
+{'plan_spent?',[<<"exceeded the per-query credit limit">>],{ok,false}}.
+{'plan_spent?',[<<"Requested interval exceeds the daily limit of 24 hours">>],{ok,false}}.
+%% An allowance named by what it counts.
+{'plan_spent?',[<<"You have exceeded 100000 requests per day">>],{ok,true}}.
+{'plan_spent?',[<<"Daily quota exceeded">>],{ok,true}}.
+{'plan_spent?',[<<"daily compute unit limit exceeded">>],{ok,true}}.
+{'plan_spent?',[<<"daily API call limit reached">>],{ok,true}}.
+{'plan_spent?',[<<"Daily CU limit exceeded">>],{ok,true}}.
+{'plan_spent?',[<<"Monthly CUs exhausted">>],{ok,true}}.
+{'plan_spent?',[<<"User monthly free request limit has been reached">>],{ok,true}}.
+{'plan_spent?',[<<"exceeded 300M compute units/month">>],{ok,true}}.
+{'plan_spent?',[<<"Request limit for your plan exceeded">>],{ok,true}}.
+{'plan_spent?',[<<"quota for your current plan exceeded">>],{ok,true}}.
+{'plan_spent?',[<<"limit for the month reached">>],{ok,true}}.
 %% Whether a reply reports a spent quota stays broad; only the hour's rest reads a spent plan.
 {'quota_exhausted?',[<<"request quota exceeded">>],{ok,true}}.
 {'quota_exhausted?',[<<"Credits quota per minute exceeded">>],{ok,true}}.

@@ -207,6 +207,7 @@ defmodule LassoCore.Classify do
   @result_size_violation_patterns [
     # Provider-specific result size limits (retriable on premium providers)
     "query returned more than",
+    "query exceeds max results",
     "result set too large",
     "result limit exceeded",
     "too many results",
@@ -308,13 +309,17 @@ defmodule LassoCore.Classify do
     # PublicNode
     "this range of parameters is not supported",
     {"exceeds maximum block range", :block_span},
-    # geth with --rpc.rangelimit: "exceed maximum block range: 10000"
-    {:exceed_maximum_block_range, :block_span},
+    # "exceed maximum block range: 10000" (geth with --rpc.rangelimit), "maximum block range: 10,000 blocks"
+    {:maximum_block_range, :block_span},
     # "eth_getLogs is limited to 5,000 block range" (BlockPI),
     # or "eth_getLogs is limited to a 5,000 range"
     {:getlogs_limited_block_range, :block_span},
     # "block range greater than 1000 max"
     {:block_range_greater_than_max, :block_span},
+    # "query spans 65537 blocks, but only 10000 are allowed for this request"
+    {:block_span_allowance, :block_span},
+    # It also accompanies result-size refusals, so it claims no dimension.
+    :requested_blocks_allowance,
     "invalid block range",
     {"max is 1k blocks", :block_span},
     {"eth_getlogs requests with up to", :block_span},
@@ -545,7 +550,8 @@ defmodule LassoCore.Classify do
   defp do_categorize(code, message) when is_binary(message) do
     {message, complete?} = claim_message(message)
 
-    # A spent allowance is a rest, even when its wording also names a plan tier.
+    # A spent allowance is a rest under any code that reaches here, even when its wording also
+    # names a plan tier.
     spent? = plan_spent?(message) and not contains_any?(message, ["revert"])
 
     case classify_message(message) do
@@ -592,7 +598,27 @@ defmodule LassoCore.Classify do
 
   @quota_scope ~r/daily|monthly|quota|credits|plan allowance|usage limit for your current plan|billing period/
 
-  @allowance_scope ~r/\b(?:day|daily|month|monthly|credits?)\b|\bplan allowance\b|\b(?:limit|quota|allowance) (?:for|of|on) (?:your|the) (?:current )?plan\b/
+  # An allowance is named by the usage it counts. A day, month or plan alone can also bound one
+  # request, such as its batch or gas. When unsure, don't match: a miss costs a short rest that
+  # doubles, a false match costs an hour.
+  @allowance_scope Regex.compile!(
+                     "\\b(?:daily|monthly) (?:free )?(?:compute |api )?" <>
+                       "(?:requests?|calls?|units?|cus?|credits?|usage|capacity|" <>
+                       "quota|allowance|limit)\\b|" <>
+                       "\\bcredits?\\b|\\bplan allowance\\b|" <>
+                       "\\b(?:request limit|usage|usage limit|quota|allowance) " <>
+                       "(?:for|of|on) (?:your|the) (?:current )?plan\\b|" <>
+                       "\\b(?:requests?|calls?|units?|limit|quota|allowance)" <>
+                       "(?: per | this | for the | for this |\\s*/\\s*)(?:day|month)\\b",
+                     ""
+                   )
+
+  @one_request_scope Regex.compile!(
+                       "\\b(?:ranges?|intervals?|blocks|older than|batch(?:es)?|block count|" <>
+                         "size|payload|gas|depth|lookback|simulat\\w*|" <>
+                         "per[\\s-]+(?:request|call|query))\\b",
+                       ""
+                     )
 
   @doc """
   Returns true when a response unambiguously reports an exhausted allowance.
@@ -620,8 +646,9 @@ defmodule LassoCore.Classify do
   used up.
 
   Anything unclear does not qualify and keeps the ordinary retry cadence: a quota with no
-  day, month, plan or credits named, any limit per second or per minute, and any refusal
-  about one request's size, range or results.
+  day, month, plan or credits named, any limit per second or per minute, a plan's limit that
+  doesn't say it counts usage, and any refusal about one request's size, range, age, gas or
+  results.
   """
   @spec plan_spent?(integer() | String.t() | nil) :: boolean()
   def plan_spent?(402), do: true
@@ -631,6 +658,7 @@ defmodule LassoCore.Classify do
 
     spent_clause?(message, @allowance_scope) and
       not contains_any?(message, @one_request_patterns) and
+      not Regex.match?(@one_request_scope, message) and
       not Regex.match?(@per_second_or_minute, message)
   end
 
@@ -1018,8 +1046,8 @@ defmodule LassoCore.Classify do
   defp pattern_matches?(message, :ranges_over),
     do: Regex.match?(~r/\branges over [0-9]+ blocks are not supported\b/, message)
 
-  defp pattern_matches?(message, :exceed_maximum_block_range),
-    do: Regex.match?(~r/\bexceed maximum block range[: =]+\d[\d,]*\b/, message)
+  defp pattern_matches?(message, :maximum_block_range),
+    do: Regex.match?(~r/\bmaximum block range[: =]+\d[\d,]*\b/, message)
 
   defp pattern_matches?(message, :getlogs_limited_block_range),
     do:
@@ -1030,6 +1058,20 @@ defmodule LassoCore.Classify do
 
   defp pattern_matches?(message, :block_range_greater_than_max),
     do: Regex.match?(~r/\bblock range greater than\s+\d[\d,]*\s+max\b/, message)
+
+  defp pattern_matches?(message, :block_span_allowance) do
+    Regex.match?(
+      ~r/\bquery spans\s+\d[\d,]*\s+blocks(?:\s+\([^()\r\n]*\))?,\s*but only\s+\d[\d,]*\s+are allowed for this request\b/,
+      message
+    ) or
+      Regex.match?(
+        ~r/\bblock range\b[^\r\n]*?\bmaximum allowed is\s+\d[\d,]*\s+blocks\b/,
+        message
+      )
+  end
+
+  defp pattern_matches?(message, :requested_blocks_allowance),
+    do: Regex.match?(~r/\bmaximum allowed number of requested blocks is\s+\d[\d,]*\b/, message)
 
   defp pattern_matches?(message, :method_not_allowed),
     do: Regex.match?(~r/\bmethod [a-z][a-z0-9]*_\w+ not allowed\b/, message)

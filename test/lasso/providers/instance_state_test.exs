@@ -9,8 +9,11 @@ defmodule Lasso.Providers.InstanceStateTest do
   @instance_id "test:inst:000000000001"
 
   setup do
+    InstanceState.added(@instance_id)
+
     on_exit(fn ->
       try do
+        :ets.delete(@table, {:added_at, @instance_id})
         :ets.delete(@table, {:health_probe, @instance_id})
         :ets.delete(@table, {:health_block_sync, @instance_id})
         :ets.delete(@table, {:health_routing, @instance_id})
@@ -228,6 +231,15 @@ defmodule Lasso.Providers.InstanceStateTest do
       assert :ok = InstanceState.rest(@instance_id, :http, :answered, from + 1)
       assert %{rate_limited: false} = InstanceState.read_rate_limit(@instance_id, :http)
       assert [] = :ets.lookup(@table, {:rest, @instance_id, :http})
+    end
+
+    test "a refusal sent before the instance was added, or after it was removed, rests nothing" do
+      assert :ok = InstanceState.rest(@instance_id, :http, {:refused, 10_000}, now_ms() - 60_000)
+      assert %{rate_limited: false} = InstanceState.read_rate_limit(@instance_id, :http)
+
+      assert :ok = InstanceState.clear(@instance_id)
+      assert :ok = InstanceState.rest(@instance_id, :http, {:refused, 10_000}, now_ms())
+      assert %{rate_limited: false} = InstanceState.read_rate_limit(@instance_id, :http)
     end
 
     test "clear deletes the instance's rests" do

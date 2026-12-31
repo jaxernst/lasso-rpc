@@ -95,6 +95,12 @@ defmodule Lasso.Test.Harness.SignedSendTest do
     end)
   end
 
+  test "a signed send answered 200 with used-up allowance wording is sent once and returns that refusal over HTTP",
+    do: allowance_refused(200)
+
+  test "a signed send answered 500 with used-up allowance wording is sent once and returns that refusal over HTTP",
+    do: allowance_refused(500)
+
   test "a signed send answered 503 by a shared provider whose rule matches the body is sent once and ends indeterminate" do
     journey(2, fn tenant, [first, _second] = fleets ->
       rule = %{
@@ -295,6 +301,18 @@ defmodule Lasso.Test.Harness.SignedSendTest do
 
       {body, sends} = send_through(tenant, fleets, @signed_only, ingress)
       assert body["error"]["message"] == @indeterminate, inspect(body)
+      assert sends == [{first.name, @signed_only}]
+    end)
+  end
+
+  defp allowance_refused(status) do
+    journey(2, fn tenant, [first, second] = fleets ->
+      spent = %{error: %{code: -32_000, message: "Insufficient credits"}}
+      Fleet.script(first, @signed_only, [], {:status, status, [], spent})
+      Fleet.script(second, @signed_only, [], {:answer, hash()})
+
+      {body, sends} = send_through(tenant, fleets, @signed_only, :http)
+      assert %{"code" => -32_000, "message" => "Insufficient credits"} = body["error"]
       assert sends == [{first.name, @signed_only}]
     end)
   end
