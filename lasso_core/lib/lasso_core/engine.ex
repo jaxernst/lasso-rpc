@@ -53,7 +53,7 @@ defmodule LassoCore.Engine do
   a time, and the only `:timeout` is the runner's own deadline.
 
   A positive `hedge_after_us` puts `{:timer, at_us}` ahead of a dispatch that leaves two sends
-  after it, if 75 ms would be left after the timer. If the attempt is still out when the runner
+  after it, if 100 ms would be left after the timer. If the attempt is still out when the runner
   delivers `:timeout`, the Engine dispatches one hedge for the request:
   `{:dispatch, id, :hedge, :peek, :request, deadline}`,
   counted in `sends`. `:peek` binds the candidate `LassoCore.Engine.Hedge.target/2` picks and
@@ -99,8 +99,9 @@ defmodule LassoCore.Engine do
   @recovery_margin_us 25_000
 
   # What a hedge's timer leaves: 25 ms for the runner to find a provider, during which it handles
-  # no answer, then the least time in which a missing-block recovery can still be sent.
-  @hedge_room_us 25_000 + @recovery_margin_us + Budget.minimum_attempt_ms() * 1_000
+  # no answer, the least time in which a missing-block recovery can still be sent, and 25 ms for a
+  # timer that fires late or a search that runs over.
+  @hedge_room_us 25_000 + @recovery_margin_us + Budget.minimum_attempt_ms() * 1_000 + 25_000
 
   @range_priority 3
   @result_evidence %{

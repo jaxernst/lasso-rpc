@@ -544,7 +544,7 @@ A log search or block-receipts read that doesn't name its blocks by number is ne
 
 If no candidate fits when the wait ends, the read carries on without a hedge and does not look again.
 
-A read is not hedged when too little time would be left for it to matter, which is less than 75 ms between the end of the wait and the read's deadline. That time covers finding a provider and still making the [extra attempt](#missing-block-failover) a null can need. A read with a short timeout, or one that reaches its next provider late, may therefore go without a hedge.
+A read is not hedged when too little time would be left for it to matter, which is less than 100 ms between the end of the wait and the read's deadline. That time covers finding a provider and still making the [extra attempt](#missing-block-failover) a null can need, with 25 ms to spare. A read with a short timeout, or one that reaches its next provider late, may therefore go without a hedge.
 
 **It counts as one of the read's sends.** A hedge never raises the limit a read has without it, normally three, and goes out only while one send would be left after it. It passes the same admission, circuit and capacity checks as any attempt, and appears in telemetry and the read's attempts with its own outcome.
 

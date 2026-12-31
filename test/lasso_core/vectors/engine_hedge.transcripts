@@ -237,20 +237,21 @@
 {two_sends_take_no_hedge, #{max_sends => 2, hedge_after_us => 300, settle => first_accepted}, 200000,
  [{0,{start,#{},#{},#{}},
    [{dispatch,1,primary,next,request,200000}]}]}.
-%% A hedge needs 75 ms after its timer: 25 to find a provider, 50 for a null's recovery to be sent.
-{hedge_with_just_enough_time_left, #{max_sends => 3, hedge_after_us => 300, settle => first_accepted}, 75300,
+%% A hedge needs 100 ms after its timer: 25 to find a provider, 50 for a null's recovery to be sent
+%% and 25 to spare.
+{hedge_with_just_enough_time_left, #{max_sends => 3, hedge_after_us => 300, settle => first_accepted}, 100300,
  [{0,{start,#{},#{},#{}},
    [{timer,300},
-    {dispatch,1,primary,next,request,75300}]}]}.
-{no_hedge_with_too_little_time_left, #{max_sends => 3, hedge_after_us => 300, settle => first_accepted}, 75299,
+    {dispatch,1,primary,next,request,100300}]}]}.
+{no_hedge_with_too_little_time_left, #{max_sends => 3, hedge_after_us => 300, settle => first_accepted}, 100299,
  [{0,{start,#{},#{},#{}},
-   [{dispatch,1,primary,next,request,75299}]}]}.
-{no_timer_for_a_retry_sent_too_late, #{max_sends => 3, hedge_after_us => 300, settle => first_accepted}, 75399,
+   [{dispatch,1,primary,next,request,100299}]}]}.
+{no_timer_for_a_retry_sent_too_late, #{max_sends => 3, hedge_after_us => 300, settle => first_accepted}, 100399,
  [{0,{start,#{},#{},#{}},
    [{timer,300},
-    {dispatch,1,primary,next,request,75399}]},
+    {dispatch,1,primary,next,request,100399}]},
   {100,{result,1,{predispatch,next,{route,circuit_open},nil}},
-   [{dispatch,2,retry,next,request,75399}]}]}.
+   [{dispatch,2,retry,next,request,100399}]}]}.
 {caller_gone_with_both_out, #{max_sends => 3, hedge_after_us => 300, settle => first_accepted}, 200000,
  [{0,{start,#{},#{},#{}},
    [{timer,300},
