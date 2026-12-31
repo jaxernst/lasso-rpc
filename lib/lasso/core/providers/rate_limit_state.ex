@@ -172,37 +172,6 @@ defmodule Lasso.RPC.RateLimitState do
     }
   end
 
-  @doc """
-  Extracts retry_after_ms from a JError's data field if present.
-  """
-  @spec extract_retry_after(map() | nil) :: pos_integer() | nil
-  def extract_retry_after(nil), do: nil
-
-  def extract_retry_after(%{retry_after_ms: ms}) when is_integer(ms) and ms > 0, do: ms
-  def extract_retry_after(%{"retry_after_ms" => ms}) when is_integer(ms) and ms > 0, do: ms
-
-  def extract_retry_after(data) when is_map(data) do
-    # Also check for :retry_after (seconds) and convert to ms
-    cond do
-      Map.has_key?(data, :retry_after) ->
-        case data[:retry_after] do
-          s when is_integer(s) -> s * 1000
-          _ -> nil
-        end
-
-      Map.has_key?(data, "retry_after") ->
-        case data["retry_after"] do
-          s when is_integer(s) -> s * 1000
-          _ -> nil
-        end
-
-      true ->
-        nil
-    end
-  end
-
-  def extract_retry_after(_), do: nil
-
   # Private helpers
 
   defp get_limited_until(state, :http), do: state.http_limited_until

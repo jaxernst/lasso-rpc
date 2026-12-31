@@ -594,7 +594,11 @@ defmodule LassoCore.Classify do
       categorize_with_path(code, message, data) == {:capability_violation, :message_pattern}
   end
 
-  @per_second_or_minute ~r/\bper[\s-]+(?:second|minute|sec|min)\b|\/\s*(?:second|minute|sec|min)\b|\b(?:rps|rpm)\b/
+  @per_second_or_minute Regex.compile!(
+                          "\\b(?:per|every|each)[\\s-]+(?:\\d+[\\s-]*)?(?:second|minute|sec|min)s?\\b|" <>
+                            "\\/\\s*(?:second|minute|sec|min)\\b|\\b(?:rps|rpm)\\b",
+                          ""
+                        )
 
   @quota_scope ~r/daily|monthly|quota|credits|plan allowance|usage limit for your current plan|billing period/
 
@@ -614,7 +618,8 @@ defmodule LassoCore.Classify do
                    )
 
   @one_request_scope Regex.compile!(
-                       "\\b(?:ranges?|intervals?|blocks|older than|batch(?:es)?|block count|" <>
+                       "\\b(?:ranges?|intervals?|older than|batch(?:es)?|block count|" <>
+                         "(?:[0-9,]+k?|many|requested|max(?:imum)?|number of)[\\s-]+blocks|" <>
                          "size|payload|gas|depth|lookback|simulat\\w*|" <>
                          "per[\\s-]+(?:request|call|query))\\b",
                        ""

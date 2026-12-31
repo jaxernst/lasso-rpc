@@ -537,13 +537,13 @@ defmodule Lasso.Providers.ProbeCoordinator do
       |> ErrorClassifier.parse_retry_after(body)
       |> RetryAfter.bounded()
 
-    case json_rpc_error(body) do
-      %{} = error ->
-        RetryAfter.asked_rest(:rate_limit, stated, status, error["data"], message(error))
+    {data, message} =
+      case json_rpc_error(body) do
+        %{} = error -> {error["data"], message(error)}
+        nil -> {nil, body}
+      end
 
-      nil ->
-        RetryAfter.refusal_rest(stated, status, body)
-    end
+    RetryAfter.asked_rest(:rate_limit, stated, status, data, message)
   end
 
   defp handle_http_probe_response(response, instance_id, chain_id, observation) do

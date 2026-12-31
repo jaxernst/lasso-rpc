@@ -1345,11 +1345,11 @@ transport rests for the wait the reply states, up to 10 minutes, else for 250 ms
 that rest ends, with no answer in between, rests for the longer of its stated wait and
 a doubling rest of 500 ms, then 1 s, 2 s and so on up to 10 minutes. A refusal to a
 request that was already out when the newest refusal arrived rests at the current step and
-does not double, so one burst counts once. The stated wait
-comes from a body field or the message whatever the HTTP status, and from a
-`Retry-After` header at 402 or 429, or at 401, 403, 502, 503 or 504 when the body is
-already a refusal. Any other server error keeps counting against the circuit, `Retry-After` or
-not. A stated wait of zero counts as none, and stated waits are capped at 10 minutes.
+does not double, so one burst counts once. A refusal's stated wait is the first above zero
+from the `Retry-After` header, a body field or the message, whatever the HTTP status, for
+reads, signed sends, head checks and probes alike. A server error whose body is not a
+refusal keeps counting against the circuit, `Retry-After` or not. Stated waits are capped
+at 10 minutes.
 HTTP 402, or wording that plainly says a day's, a month's or a plan's allowance or the
 credits are spent, rests it for an hour when it states no wait, even if it also names a
 plan tier. A per-second or per-minute capacity refusal other than HTTP 402, or a quota
