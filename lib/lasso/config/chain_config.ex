@@ -20,7 +20,8 @@ defmodule Lasso.Config.ChainConfig do
           routing: __MODULE__.Routing.t() | nil,
           monitoring: __MODULE__.Monitoring.t(),
           websocket: __MODULE__.Websocket.t(),
-          topology: __MODULE__.Topology.t() | nil
+          topology: __MODULE__.Topology.t() | nil,
+          sleeps: boolean()
         }
 
   defstruct [
@@ -35,7 +36,8 @@ defmodule Lasso.Config.ChainConfig do
     :topology,
     head_policy: "off",
     verify_logs: "off",
-    url_aliases: []
+    url_aliases: [],
+    sleeps: false
   ]
 
   defmodule Provider do
