@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When `:custom_origin_resolver` refuses a WebSocket upstream's host, the connect now fails as a local refusal (`{:local_capacity_rejection, :dial_refused}`), as an HTTP dial through `Dial` already did. It used to fail as a network error, which counted against the upstream's WebSocket circuit, so a host the resolver refuses could open that circuit.
 - A WebSocket frame that arrives in the same read as the upgrade response is no longer lost. Most often it is a close for a rejected key: the close was dropped, the TCP close after it looked like a dropped connection, and the socket dialled again with the same key. Those frames are now read as the connection's first, after it counts as connected.
 - Under a `sends` route, a private transaction or bundle that no provider could take because of a spent `request_budget` or another local limit now gets the documented error: `-32000` with `reason: "transaction_providers_unavailable"`, `retryable: true` and `upstream_attempts: 0`. A spent budget keeps its `retry_after_ms`. It used to return `-32005` with `reason: "upstream_request_budget_exhausted"`; `eth_sendRawTransaction` already returned the documented error.
+- When no provider could take a private transaction, bundle or cancellation under a `sends` route, `next_action` now says it is safe to retry the same request. It used to say to resend the same signed transaction, which a cancellation doesn't contain.
 
 ## [0.16.2] - 2026-12-30
 
