@@ -397,8 +397,9 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
 
   # Finch 0.23 can check a still-open HTTP/1 connection back into its pool after
   # Mint 1.11 reports a receive timeout. Its unfinished response can then be
-  # mistaken for the next request's response. Kill the checkout owner at our
-  # deadline, before Finch's own receive timeout, so the checkout is discarded.
+  # mistaken for the next request's response. So Finch gets no receive timeout, and
+  # only our kill of the checkout owner at the deadline ends a request, however
+  # late that kill runs, which discards the checkout.
   # The wait ends at or after the absolute deadline, so an attempt silent until
   # its cutoff is stamped as ending there, which the attempt owner judges a deadline.
   defp stream_with_deadline(
@@ -411,12 +412,8 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
          context,
          tracker_token
        ) do
-    timeout_ms = Keyword.fetch!(request_options, :receive_timeout)
-
     finch_options =
-      request_options
-      |> Keyword.put(:receive_timeout, timeout_ms + 1_000)
-      |> Keyword.put(:request_timeout, timeout_ms + 1_000)
+      Keyword.merge(request_options, receive_timeout: :infinity, request_timeout: :infinity)
 
     task =
       Task.async(
