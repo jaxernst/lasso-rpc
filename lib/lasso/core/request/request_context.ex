@@ -125,6 +125,8 @@ defmodule Lasso.RPC.RequestContext do
           terminal_attempt_fact: struct() | nil,
           terminal_attempt_channel: channel_identity() | nil,
           terminal_attempt_projection: struct() | nil,
+          # Why Lasso's own capacity refused the terminal attempt, when it did.
+          terminal_attempt_refusal: atom() | nil,
           public_response_attempt: struct() | nil
         }
 
@@ -222,6 +224,7 @@ defmodule Lasso.RPC.RequestContext do
             terminal_attempt_fact: nil,
             terminal_attempt_channel: nil,
             terminal_attempt_projection: nil,
+            terminal_attempt_refusal: nil,
             public_response_attempt: nil
 
   @doc """

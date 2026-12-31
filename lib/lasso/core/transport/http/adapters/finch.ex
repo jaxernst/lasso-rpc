@@ -6,7 +6,6 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
   @behaviour Lasso.RPC.Transport.HTTP.Client
 
   alias Lasso.Core.Support.ErrorNormalizer
-  alias Lasso.RPC.RateLimitState
   alias Lasso.Core.Transport.{AttemptProtocol, UpstreamAdmission, UpstreamResponse}
   alias Lasso.Core.Transport.HTTP.{Dial, DispatchTracker}
   alias Lasso.Providers.ProviderHeaders
@@ -19,14 +18,23 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
   @impl true
   def deferred_dispatch?, do: true
 
-  @doc "Executes and consumes non-routing HTTP work while its response lease remains held."
+  @doc """
+  Executes and consumes non-routing HTTP work while its response lease remains held.
+
+  With an `:attempt_dispatch` context, `AttemptProtocol.dispatch_state/1` reads
+  `:confirmed` once the request was written, unless the dispatch tracker is down.
+  """
   @spec bounded_request(Finch.Request.t(), keyword(), (term() -> term())) :: term()
   def bounded_request(%Finch.Request{} = request, opts, consumer)
       when is_list(opts) and is_function(consumer, 1) do
     timeout_ms = Keyword.get(opts, :timeout, Keyword.get(opts, :receive_timeout, 30_000))
     deadline_us = Keyword.get(opts, :deadline_us) || deadline_from_timeout(timeout_ms)
     finch_name = Keyword.get(opts, :finch_name, Lasso.Finch)
-    request = mark_literal(%{request | headers: put_identity_encoding(request.headers)})
+
+    request =
+      %{request | headers: put_identity_encoding(request.headers)}
+      |> Finch.Request.put_private(:lasso_attempt, Keyword.get(opts, :attempt_dispatch))
+      |> mark_literal()
 
     with {:ok, request_options} <- request_options(deadline_us, nil, opts),
          {:ok, lease} <- acquire_admission(request, nil, opts) do
@@ -398,8 +406,9 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
 
   # Finch 0.23 can check a still-open HTTP/1 connection back into its pool after
   # Mint 1.11 reports a receive timeout. Its unfinished response can then be
-  # mistaken for the next request's response. Kill the checkout owner at our
-  # deadline, before Finch's own receive timeout, so the checkout is discarded.
+  # mistaken for the next request's response. So Finch gets no receive timeout, and
+  # only our kill of the checkout owner at the deadline ends a request, however
+  # late that kill runs, which discards the checkout.
   # The wait ends at or after the absolute deadline, so an attempt silent until
   # its cutoff is stamped as ending there, which the attempt owner judges a deadline.
   defp stream_with_deadline(
@@ -412,12 +421,8 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
          context,
          tracker_token
        ) do
-    timeout_ms = Keyword.fetch!(request_options, :receive_timeout)
-
     finch_options =
-      request_options
-      |> Keyword.put(:receive_timeout, timeout_ms + 1_000)
-      |> Keyword.put(:request_timeout, timeout_ms + 1_000)
+      Keyword.merge(request_options, receive_timeout: :infinity, request_timeout: :infinity)
 
     task =
       Task.async(
@@ -599,7 +604,10 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
             {:ok, {:raw, raw_body, lease, status, ErrorNormalizer.retry_after_ms(headers, nil)}}
 
           :leased ->
-            {:ok, {:raw, raw_body, lease}}
+            case ErrorNormalizer.retry_after_ms(headers, nil) do
+              nil -> {:ok, {:raw, raw_body, lease}}
+              stated_wait_ms -> {:ok, {:raw, raw_body, lease, nil, stated_wait_ms}}
+            end
         end
     end
   end
@@ -685,10 +693,10 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
   defp report(context, {:terminal, kind, fields}),
     do: AttemptProtocol.terminal(context, kind, fields)
 
-  defp failed_answer({:rate_limit, payload} = reason) do
-    stated = RateLimitState.extract_retry_after(ErrorNormalizer.normalize(reason).data)
+  defp failed_answer({:rate_limit, payload}) do
+    stated = Map.get(payload, :retry_after_ms)
 
-    case RetryAfter.refusal_rest(stated, Map.get(payload, :status), Map.get(payload, :message)) do
+    case RetryAfter.asked_rest(:rate_limit, stated, payload[:status], nil, payload[:message]) do
       nil -> {:rate_limit, :none}
       retry_after_ms -> {:rate_limit, {:some, retry_after_ms}}
     end

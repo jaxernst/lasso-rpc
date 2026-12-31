@@ -48,7 +48,7 @@ mix test
 # Run specific test file
 mix test test/lasso/core/request/request_pipeline_test.exs
 
-# Run with coverage of the root application (the report leaves out lasso_core/)
+# Run with coverage of the root application (the report leaves out lasso_core/ and lasso_shared/)
 mix test --cover
 
 # Run local mock-provider integration tests
@@ -219,6 +219,7 @@ end
 
 Key directories:
 - `lib/lasso/core/` - Core RPC routing and provider management
+- `lasso_shared/lib/lasso/` - Runtime modules that need nothing else from the router
 - `lib/lasso_web/` - Phoenix web interface and controllers
 - `config/` - Application configuration
 - `config/profiles/` - Profile-specific chain and provider configs

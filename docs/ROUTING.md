@@ -44,14 +44,27 @@ keep their order. A valid `null` block or empty logs answer can use the
 separate one-send missing-block recovery. An upstream error leaves that
 allowance available.
 
+A `null` for the `latest` block is passed on by default. A provider at the head
+can give one when its backend hasn't stored the block it just announced. A chain
+that sets `retry_null_latest: true` gives `eth_getBlockByNumber`,
+`eth_getBlockReceipts` and `eth_getBlockTransactionCountByNumber` for `latest`
+the same one-send recovery: Lasso asks one other provider whose fresh head is
+within the chain's head band of the highest fresh head among the providers that
+serve the method, inside the request's deadline and dispatch budget. A route
+without a fresh head of its own uses its provider's other transport. If that
+provider also answers `null`, fails or can't be used, the client gets the
+original `null`. Other block tags, transaction and receipt lookups, empty logs
+up to `latest`, requests pinned to one provider and requests under `head_policy`
+keep their first answer.
+
 ## Declared capabilities
 
 An operator's capability declaration is a fact about the provider. A provider
-whose `unsupported_methods`, `unsupported_categories` or declared limits rule out
+whose `unsupported_methods`, `supported_methods`, `unsupported_categories` or declared limits rule out
 a request is never sent it. When they rule out every candidate, Lasso answers the
 request itself, before admission and before any `request_budget` token is spent:
 
-- A method every provider declares unsupported returns `-32601` (`Method not supported by proxy`).
+- A method every provider declares unsupported, or leaves out of its `supported_methods`, returns `-32601` (`Method not supported by proxy`). For `eth_sendRawTransaction` with no route, Lasso may first [look up the transaction's hash](CONFIGURATION.md#provider-capabilities) on a provider that allows `eth_getTransactionByHash`, without sending it.
 - For an `eth_getLogs` request, consider the method-capable providers whose declared history permits the range. If at least one remains and the range exceeds every remaining provider's `max_block_range`, Lasso returns `-32005` with `data.reason: "log_range_too_large"`, `data.action: "reduce_block_range"` and the largest of those caps in `data.max_block_range`.
 - A block known to predate the declared `history_from` of every method-capable candidate returns `-32000` with `data.reason: "archive_required"` and `data.upstream_attempts: 0`.
 
@@ -367,7 +380,7 @@ Orders reliable upstreams by a weighted random permutation over each upstream's 
 - Places upstreams in this order: (1) a weighted permutation of the upstreams with current latency evidence; (2) the upstreams without it, none yet or only expired evidence, shuffled; (3) upstreams whose evidence is unreliable (three consecutive failures, or recent success probability below 0.75), ordered among themselves the same way
 - Applies reliability as a boundary, not a weight multiplier
 - Bounds the ranking, not every dispatch order: among upstreams that are not unreliable, none without current latency evidence ranks ahead of one with it, but health tiering runs afterwards and can move a measured upstream with a half-open circuit behind unmeasured ones. A [stale-route hedge](#stale-route-hedge) measures the unmeasured ones
-- Uses no latency floor or weight floor
+- Uses no latency floor or weight floor in ordinary ranking; only the 10 seconds of even weights above use a floor
 - When no candidate qualifies, emits an availability degradation; the ordering is unchanged
 
 **Configuration**:
@@ -555,7 +568,7 @@ A read is not hedged when too little time would be left for it to matter, which 
 - Any other failed hedge was its provider's turn, and the walk moves past it. If its error is the last result the read has, that is what the client gets.
 - A null block is never returned from a hedge while another provider is known to have reached that block. If one of those providers is ready, the read asks only them next. If none is, the hedge's provider keeps its ordinary turn.
 - When the first provider answers null for a block another provider is known to have, the read makes the [extra attempt](#missing-block-failover) such a null gets, with all the time it would have without hedging. A hedge that is still out is cancelled first, unless its answer has already arrived, which the read then returns. So the same provider can be asked twice, and the time the hedge had already spent is lost.
-- Once the read has looked for a hedge, whether or not it found a provider, that first null is returned only if the extra attempt answers null too. If the attempt fails, times out, finds no provider, can't be made for lack of time or sends, or returns logs that `verify_logs: full` rejects, the read ends in an error the client can retry, because looking may have cost the attempt the block.
+- Once the read has looked for a hedge, whether or not it found a provider, that first null is returned only if the extra attempt answers null too. If the attempt fails, times out, finds no provider or can't be made for lack of time or sends, the read ends in an error the client can retry, because looking may have cost the attempt the block.
 - If the hedge was refused for its rate, its provider rests and that extra attempt goes to another one. The read then ends in the same error even when the attempt answers null, because the resting provider might have had the block.
 
 **The cancelled attempt** counts as neither a failure nor a success for its provider. Its circuit, latency evidence and rate-limit state do not move, and its connection and capacity are released.
@@ -623,7 +636,12 @@ Listed providers are tried in the order written, ahead of the pool, which the UR
 strategy orders. Availability tiers and learned effects still move a degraded or
 refusing provider back, and a learned refuser's last-resort reach stays inside
 the set: it never crosses an `only` route and never reaches a reserved provider.
-A provider whose declared capabilities refuse the routed method is left out.
+A provider whose declared capabilities refuse the routed method is left out. When
+that leaves no provider on the route, the request returns `-32601` with no send; it
+never moves to a provider outside the route. An unpinned subscription returns
+[`no_websocket_provider`](API_REFERENCE.md#subscription-errors) instead.
+A request pinned to a provider left out this way returns `-32601`, or `-32602` when
+the pin allows failover.
 Sends ignore head lag because a send-only provider may report a stale head;
 circuits, transport admission and budgets still apply.
 

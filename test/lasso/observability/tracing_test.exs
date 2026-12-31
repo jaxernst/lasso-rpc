@@ -139,9 +139,9 @@ defmodule Lasso.Observability.TracingTest do
       |> Plug.Conn.put_req_header("tracestate", "vendor=secret-state")
 
     Tracing.http(conn, fn conn ->
-      deadline = System.monotonic_time(:microsecond) + 1_000_000
+      item = %{index: 0, arrived_us: System.monotonic_time(:microsecond), timeout_ms: 1_000}
 
-      BatchExecutor.run([%{index: 0, deadline_us: deadline}], fn _item, _scope ->
+      BatchExecutor.run([item], fn _item, _scope ->
         Tracing.request(1, "eth_getLogs", opts(), fn ->
           ctx = %{chain_id: 1, method: "eth_getLogs", opts: opts()}
 
@@ -244,11 +244,11 @@ defmodule Lasso.Observability.TracingTest do
 
   test "SDK sweeper reclaims request and attempt spans after batch owner is killed" do
     parent = self()
-    deadline = System.monotonic_time(:microsecond) + 500_000
+    item = %{index: 0, arrived_us: System.monotonic_time(:microsecond), timeout_ms: 500}
 
     batch =
       Task.async(fn ->
-        BatchExecutor.run([%{index: 0, deadline_us: deadline}], fn _item, _scope ->
+        BatchExecutor.run([item], fn _item, _scope ->
           Tracing.request(1, "eth_call", opts(), fn ->
             request_id = Span.span_id(Tracer.current_span_ctx())
             ctx = %{chain_id: 1, method: "eth_call", opts: opts()}

@@ -4,7 +4,7 @@ defmodule RequestCost.CertifyTest do
   use ExUnit.Case
   alias RequestCost.Workload
 
-  @apps [:lasso, :lasso_core]
+  @apps [:lasso, :lasso_core, :lasso_shared]
 
   @tag timeout: :timer.minutes(90)
   test "alternating builds meet the CPU bars" do
@@ -103,7 +103,7 @@ defmodule RequestCost.CertifyTest do
       true = :code.soft_purge(module)
     end
 
-    # A baseline from before the core had its own project keeps the core's modules in :lasso.
+    # A baseline from before a project was split out keeps its modules in :lasso.
     dependencies = Keyword.fetch!(app_properties!(path, :lasso), :applications)
 
     for app <- @apps, app == :lasso or app in dependencies do

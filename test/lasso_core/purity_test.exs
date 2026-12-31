@@ -233,7 +233,7 @@ defmodule LassoCore.PurityTest do
 
   test "every core module in the build comes from Elixir source in the core folder" do
     sources =
-      for app <- [:lasso_core, :lasso],
+      for app <- [:lasso_core, :lasso_shared, :lasso],
           module <- Application.spec(app, :modules),
           source = to_string(module.module_info(:compile)[:source]),
           LassoCore.Purity.core?(module) or LassoCore.Purity.core_file?(source),

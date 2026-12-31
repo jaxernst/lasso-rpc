@@ -525,7 +525,10 @@ abort.
   missing-block recovery) to its candidate cursor before it pops the next candidate.
   If a catalog swap invalidates that cursor, the request shell captures the route again
   against the new catalog and skips attempts already in the request ledger. Its deadline
-  and remaining dispatch budget still apply.
+  and remaining dispatch budget still apply. Past the deadline it captures nothing: a read
+  that was sent gets the answer fallback chooses when no provider is left, usually its last
+  attempt's error. That request's internal `terminal_reason` is `providers_exhausted`, while
+  its request terminal is still a deadline when the answer is `-32007 Request timeout`.
   The role `:hedge` always has the binding `:peek`: the runner sends to the candidate
   `LassoCore.Engine.Hedge.target/2` picks and leaves it in the cursor.
 - `{:cancel, id, reason}` gives `:winner`, `:deadline`, `:caller` or `:revoked`. An ended hedge
@@ -728,7 +731,9 @@ each holds, what it claims and how operator keys are inferred (`SiblingLast.oper
 `verify_logs` names the level
 of a request the check started for, and is absent otherwise, so a request at `off` gets the same
 `log_check` as without the check. A request at `full` can still return an unverified answer. At
-`off`, the ordinary row filter check still runs.
+`off`, the ordinary row filter check still runs. This release accepts only `off`, so
+`completeness` and `log_contents` are always `unverified`, and `checked_blocks` and
+`evidence_basis` are absent.
 `canonicality` stays `unverified`. Any other answer,
 including a held answer served after its alternates failed, keeps all three `unverified`. A
 matched empty result shows only that no returned row broke the filter, not that the range has
@@ -811,6 +816,9 @@ comparison never says which side is right; proving the differing blocks
 answer is compared only after passing it, and one that fails it is a failed attempt.
 
 ### Log evidence check
+
+This release refuses a profile that sets `verify_logs: full` when it loads or is published, so the
+check never runs; the rest of this section describes the code kept for it.
 
 The check is opt-in per chain of a profile: it runs only when the chain of the profile a
 request is routed under sets `verify_logs: full`, read once, by `LogEvidence.level/1`, from the
@@ -1359,9 +1367,11 @@ candidate's circuit is open, the request is refused with the shortest remaining
 cooldown; the next request after it expires makes the half-open attempt, so the
 next eligible request after the cooldown can test recovery. An open that
 interrupts a half-open attempt, such as a probe timeout, drops that attempt's
-report as stale, and its lease gives way to the next half-open attempt. The
-interrupted attempt still runs to its own deadline, so the upstream can see more
-than one attempt in flight for that long, and only the newest one's report counts.
+report as stale, and its lease gives way to the next half-open attempt. A breaker
+process that restarts during one does the same, so the route does not wait for an
+attempt whose result it would drop. The interrupted attempt still runs to its own
+deadline, so the upstream can see more than one attempt in flight for that long,
+and only the newest one's report counts.
 
 Proven pre-send HTTP connection failures, a connect timeout included, open the
 circuit after three failures. While a connection-class circuit is half-open with
@@ -1379,11 +1389,11 @@ transport rests for the wait the reply states, up to 10 minutes, else for 250 ms
 that rest ends, with no answer in between, rests for the longer of its stated wait and
 a doubling rest of 500 ms, then 1 s, 2 s and so on up to 10 minutes. A refusal to a
 request that was already out when the newest refusal arrived rests at the current step and
-does not double, so one burst counts once. The stated wait
-comes from a body field or the message whatever the HTTP status, and from a
-`Retry-After` header at 402 or 429, or at 401, 403, 502, 503 or 504 when the body is
-already a refusal. Any other server error keeps counting against the circuit, `Retry-After` or
-not. A stated wait of zero counts as none, and stated waits are capped at 10 minutes.
+does not double, so one burst counts once. A refusal's stated wait is the first above zero
+from the `Retry-After` header, a body field or the message, whatever the HTTP status, for
+reads, signed sends, head checks and probes alike. [Rests](RESTS.md) lists the gaps. A server error whose body is not a
+refusal keeps counting against the circuit, `Retry-After` or not. Stated waits are capped
+at 10 minutes.
 HTTP 402, or wording that plainly says a day's, a month's or a plan's allowance or the
 credits are spent, rests it for an hour when it states no wait, even if it also names a
 plan tier. A per-second or per-minute capacity refusal other than HTTP 402, or a quota
@@ -1423,7 +1433,9 @@ that a provider was slower than that attempt's share of one request's budget. It
 asks the probe coordinator to probe the instance instead. The coordinator runs one
 probe of an instance at a time and counts consecutive probe timeouts; at two it
 opens the HTTP circuit, so an upstream that accepts requests and never answers
-still has its circuit opened. A probe success resets only that count. Probes
+still has its circuit opened. The breaker drops that open if it has changed state
+or restarted since the coordinator read its snapshot, and the next probe timeout
+reads it again. A probe success resets only that count. Probes
 never close a circuit or count toward its recovery, and no other probe outcome
 reaches the breaker. Routed request outcomes drive circuit recovery, and those
 include head polls and the other system requests sent through the request
@@ -1785,7 +1797,8 @@ candidate and no circuit records a failure. A send that finds an idle pooled
 connection uses it, so a refusal takes effect for a hostname as its connections
 are replaced, and for a literal origin on its next send. Identity probes and
 head polls count a refusal as local, so it leaves provider health and readiness
-unchanged; a failed connect or TLS handshake still counts against the upstream.
+unchanged; a failed connect or TLS handshake, or a head poll whose deadline has
+also passed, still counts against the upstream.
 When the resolver refuses a WebSocket connection, no circuit records a failure
 either, and the connection retries on its reconnect schedule.
 
@@ -1888,7 +1901,7 @@ providers:
 When `capabilities` is omitted, defaults to permissive behavior (only `:local_only` methods blocked).
 
 The capabilities engine handles:
-- **Method filtering**: `unsupported_categories` and `unsupported_methods`
+- **Method filtering**: `unsupported_categories`, `unsupported_methods` and the allow list `supported_methods`. In the two method lists, a name ending in `*` matches by prefix
 - **Parameter validation** uses `max_block_range` for `eth_getLogs`.
 - **Declared history** uses `limits.history_from` to exclude requests known to
   predate the resource's depth. Selection captures the block selector and one
@@ -2000,12 +2013,13 @@ Drop-in replacement for existing RPC URLs.
 - `eth_subscribe("logs", filter)`
 - `eth_unsubscribe(subscription_id)`
 
-WebSocket batches run one item at a time in a socket-owned batch worker using the same bounded executor as HTTP.
+WebSocket batches run one item at a time in a socket-owned batch worker using the same bounded executor, deadlines and 8-second cap as HTTP, so a large batch at a slow provider can lose its last items.
 
 **Batch Requests** (HTTP):
 
-- JSON-RPC batch arrays supported (up to 50 requests per batch, configurable)
-- A single provider is selected upfront for the whole batch for consistency; all items prefer that provider but can failover independently per-item
+- JSON-RPC batch arrays supported, up to 100 items per batch by default (`LASSO_MAX_BATCH_REQUESTS`); a larger batch gets HTTP 400 and one error
+- Each item is routed, and fails over, on its own; up to four run at once
+- An item's deadline starts when the item starts, so waiting behind other items doesn't use it up. It is never later than 8 seconds after the batch arrived, or than the method's own timeout from arrival if that is longer. Answers go out together, so a batch without that cap could outlast its client's timeout or Cowboy's idle timeout and lose every answer
 - Responses preserve request order
 
 **Transactions**:
@@ -2033,6 +2047,16 @@ modules as well, and requires each file in `lasso_core/lib/lasso_core/` to hold 
 violation fails the build; `test/lasso_core/purity_test.exs` plants each kind and checks the
 build refuses it.
 
+### Shared runtime modules
+
+`lasso_shared/` is a second Mix project beside `lasso_core/`, taken by the shell the same way.
+It holds the modules that use processes, ETS or a library, or a struct the purity tracer
+refuses, and call nothing in the router: the continuity budget, publication gate, probe engine
+and URL masking among them. They keep their `Lasso.` names, read configuration from the
+`:lasso` application, and are started by the shell. The project starts no processes of its own.
+It depends on Hex packages only, not on `lasso_core`, so another application can take the
+folder as a sparse Git dependency.
+
 ### Engine evidence
 
 - `test/lasso_core/vectors/engine.transcripts` holds Engine transcripts: a policy, a deadline
@@ -2050,8 +2074,8 @@ build refuses it.
 ### scripts/check
 
 `scripts/check` is the local and CI gate. It runs the
-format check, the test compile with warnings as errors, a check that no compile-connected
-cycle runs through `lasso_core/`, Credo, the `test/lasso_core` suite and
+format check, the test, `lasso_core` and `lasso_shared` compiles with warnings as errors, a
+check that no compile-connected cycle runs through `lasso_core/`, Credo, the `test/lasso_core` suite and
 `scripts/request-cost --check`. `--full` adds the dev compile, Dialyzer, the full and tagged
 suites, the harness and the distribution tests. CI runs each part of `--full`
 (`--part static|suite|tagged|harness`) as its own job and splits the tagged suites and the

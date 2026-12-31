@@ -51,6 +51,29 @@ defmodule Lasso.RPC.Providers.CapabilitiesTest do
       assert Capabilities.supports_method?("eth_call", caps) == :ok
     end
 
+    test "a name ending in * covers every method with that start" do
+      caps = %{unsupported_methods: ["debug_*", "eth_getBlockReceipts"]}
+
+      for method <- ["debug_traceCall", "debug_", "eth_getBlockReceipts"],
+          do: assert({:error, :method_unsupported} = Capabilities.supports_method?(method, caps))
+
+      for method <- ["debug", "xdebug_traceCall", "eth_getBlockReceiptsV2"],
+          do: assert(Capabilities.supports_method?(method, caps) == :ok)
+    end
+
+    test "supported_methods allows only what it names, and the other lists still refuse" do
+      caps = %{
+        supported_methods: ["eth_*", "trace_block"],
+        unsupported_methods: ["eth_sign*"],
+        unsupported_categories: [:trace]
+      }
+
+      assert Capabilities.supports_method?("eth_call", caps) == :ok
+
+      for method <- ["net_version", "Eth_call", "eth_signTypedData_v4", "trace_block"],
+          do: assert({:error, :method_unsupported} = Capabilities.supports_method?(method, caps))
+    end
+
     test "allows unknown methods through (fail-open)" do
       caps = %{unsupported_categories: [:local_only], unsupported_methods: []}
       assert Capabilities.supports_method?("some_custom_method", caps) == :ok
@@ -279,6 +302,23 @@ defmodule Lasso.RPC.Providers.CapabilitiesTest do
       }
 
       assert :ok = Capabilities.validate!("test_provider", caps)
+    end
+
+    test "raises on a method name with * anywhere but the end, or with no text before it" do
+      for field <- [:supported_methods, :unsupported_methods],
+          name <- ["debug_*_x", "*", "*_call", "eth_**", ""] do
+        assert_raise RuntimeError, ~r/#{field} entry .* must be a method name/, fn ->
+          Capabilities.validate!("test_provider", %{field => [name]})
+        end
+      end
+    end
+
+    test "raises on an allow list that names nothing" do
+      assert_raise RuntimeError, ~r/supported_methods must name at least one method/, fn ->
+        Capabilities.validate!("test_provider", %{supported_methods: []})
+      end
+
+      assert :ok = Capabilities.validate!("test_provider", %{unsupported_methods: []})
     end
 
     test "raises on invalid unsupported_category" do

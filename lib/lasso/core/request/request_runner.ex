@@ -632,7 +632,9 @@ defmodule Lasso.RPC.RequestRunner do
     walk = Shell.effect({:commit_attempt, credential}, %{walk | ctx: ctx})
 
     {recovery, walk} =
-      if MissingBlock.height(walk.ctx), do: Shell.numeric_missing(walk), else: {nil, walk}
+      if MissingBlock.applies?(walk.ctx, walk.attempt.outcome),
+        do: Shell.numeric_missing(walk),
+        else: {nil, walk}
 
     {%{state | walk: walk}, Map.put(report, :recovery, recovery)}
   end

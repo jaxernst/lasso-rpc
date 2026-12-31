@@ -114,6 +114,40 @@ ws://host/ws/rpc/profile/:profile/provider/:provider_id/:chain
 | `newHeads` | `["newHeads"]` | New block headers |
 | `logs` | `["logs", {"address":"0x...", "topics":["0x..."]}]` | Log events matching filter |
 
+### Subscription Errors
+
+When no provider can start an `eth_subscribe`, Lasso returns `-32000` with one of these reasons:
+
+| `data.reason` | Meaning | Retry |
+|---------------|---------|-------|
+| `no_websocket_provider` | No provider the chain uses for `eth_subscribe` has a WebSocket URL. A provider the [`eth_subscribe` route](ROUTING.md#routes) leaves out doesn't count, nor does a reserved one no such route names. Lasso replies at once. | No. It is permanent until the configuration changes. |
+| `timeout` | No provider started the subscription within about four seconds. | Yes |
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "error": {
+    "code": -32000,
+    "message": "No provider this chain uses for eth_subscribe has a WebSocket URL, so subscriptions aren't available.",
+    "data": {"reason": "no_websocket_provider"}
+  }
+}
+```
+
+`no_websocket_provider` depends on configuration only, never on a provider's
+health. While a WebSocket provider is connecting, refused, resting or behind an
+open circuit, Lasso keeps trying to start the subscription and returns `timeout`
+if none starts in time.
+
+When every WebSocket provider declares `eth_subscribe` unsupported or leaves it
+out of `supported_methods`, Lasso returns `-32601` at once. When a route covers
+`eth_subscribe`, those providers are left out of it, and the reply is
+`no_websocket_provider` if no other one has a WebSocket URL. A subscription pinned
+to one of them still returns `-32601`.
+
+A subscription pinned to a provider without a WebSocket URL returns `-32602`.
+
 ### Unsubscribe
 
 ```json
@@ -265,7 +299,7 @@ cannot be combined with `fromBlock` or `toBlock`. These errors are local
 `["newHeads"]`, `["logs"]`, or `["logs", filter_object]`;
 `eth_unsubscribe` accepts one string subscription ID.
 
-HTTP endpoints support JSON-RPC batch requests (arrays). Maximum 50 requests per batch (configurable).
+HTTP endpoints support JSON-RPC batch requests (arrays). A batch holds at most 100 items by default (`LASSO_MAX_BATCH_REQUESTS`). A larger one gets HTTP status 400 and one `-32600` error that gives the limit, also in `data.max_batch_size`.
 
 ```bash
 curl -X POST http://localhost:4000/rpc/ethereum \
@@ -278,17 +312,20 @@ curl -X POST http://localhost:4000/rpc/ethereum \
 
 Response preserves request order as a JSON array.
 
-Each item is validated and routed independently with its own execution deadline. At most four items run inside their deadlines at once. An item past its deadline frees its slot and still returns an answer that arrived in time. A batch holds at most `max_batch_requests` items (50 by default). A batch does not imply one provider or an atomic state snapshot. Valid notifications produce no response item; an all-notification batch returns HTTP 204.
+Each item is validated and routed independently with its own execution deadline, which starts when the item starts running. At most four items run inside their deadlines at once. An item past its deadline frees its slot and still returns an answer that arrived in time. No deadline is later than 8 seconds after the batch arrived, or than its method's own timeout from then if that is longer. An item still waiting at that point is not sent and gets a retryable `-32005` error with `data.reason` `deadline_expired`; the finished answers are returned with it. A batch does not imply one provider or an atomic state snapshot. Valid notifications produce no response item; an all-notification batch returns HTTP 204.
 
 ### WebSocket batches
 
-Send a JSON-RPC array in one text frame. The same configurable limit applies
-(50 items by default). Lasso returns one array in request order and omits
+Send a JSON-RPC array in one text frame. The same limit and deadlines
+apply, and a batch over the limit gets the same error in one frame. Lasso
+returns one array in request order and omits
 notification entries. A batch of only notifications produces no reply frame.
 `eth_subscribe` and `eth_unsubscribe` require unary messages and return a
 per-item error inside a batch. WebSocket runs one item at a time per batch
 and stays available for other messages while the batch runs. HTTP runs up
-to four items at a time per batch.
+to four items at a time per batch. A large WebSocket batch at a slow provider
+can therefore lose its last calls to the 8-second limit: 100 calls at 100 ms
+each need 10 seconds. Send smaller batches, or single messages, there.
 
 ```json
 [{"jsonrpc":"2.0","method":"eth_chainId","id":1},{"jsonrpc":"2.0","method":"eth_blockNumber","id":2}]
@@ -360,8 +397,8 @@ The `websocket_url` mirrors the HTTP request path — for example, a request to
 | `-32601` | Method not found, not supported on this transport, or rejected by every upstream the request reached |
 | `-32602` | Invalid params (unsupported chain, missing chain_id) |
 | `-32603` | Internal error |
-| `-32000` | Server error (for example, upstream rate limiting or exhausted routing) |
-| `-32005` | All eligible routes exhausted their configured outbound request budgets (`data.reason: "upstream_request_budget_exhausted"`, `data.retry_after_ms` gives the earliest refill), a local response-size/framing limit, or a known `eth_getLogs` range/result limit. The latter returns `data.reason: "log_range_too_large"` and `data.action: "reduce_block_range"`; retry with a narrower range. When Lasso's own response-size cap refuses a one-block or `blockHash` read, the action is `"narrow_filter"`; retry with a narrower address or topics filter. An upstream's refusal of such a read returns `-32006` without this advice. Exhaustion preserves the range advice across later timeouts and rate limits, without their retry delays. `data.max_block_range` is a cap measured as `toBlock - fromBlock`, like `capabilities.limits.max_block_range`, or `null` when none is known; a `narrow_filter` error has no `max_block_range` key. Lasso's own response-size cap adds `data.limit_fired: "response_volume"`. When every provider's declared cap refuses the range and Lasso answers without a send, it is the largest declared cap, the widest range any provider serves. When upstreams refused the range after it was sent, it is the widest cap a refusing upstream stated, named only when narrower than the request; see [log range exhaustion](RPC_STANDARDS.md#log-range-exhaustion). These limits do not penalize upstream reliability. |
+| `-32000` | Server error (for example, upstream rate limiting or exhausted routing), or a transaction send under a `sends` route that was sent to no upstream (`data.reason: "transaction_providers_unavailable"`); see [route errors](#route-errors-and-metadata). For `eth_subscribe`, `data.reason` says whether a retry can help; see [subscription errors](#subscription-errors) |
+| `-32005` | All eligible routes exhausted their configured outbound request budgets (`data.reason: "upstream_request_budget_exhausted"`, `data.retry_after_ms` gives the earliest refill; a raw, private or bundle send under a `sends` route returns `-32000` instead, see [route errors](#route-errors-and-metadata)), a local response-size/framing limit, or a known `eth_getLogs` range/result limit. The latter returns `data.reason: "log_range_too_large"` and `data.action: "reduce_block_range"`; retry with a narrower range. When Lasso's own response-size cap refuses a one-block or `blockHash` read, the action is `"narrow_filter"`; retry with a narrower address or topics filter. An upstream's refusal of such a read returns `-32006` without this advice. Exhaustion preserves the range advice across later timeouts and rate limits, without their retry delays. `data.max_block_range` is a cap measured as `toBlock - fromBlock`, like `capabilities.limits.max_block_range`, or `null` when none is known; a `narrow_filter` error has no `max_block_range` key. Lasso's own response-size cap adds `data.limit_fired: "response_volume"`. When every provider's declared cap refuses the range and Lasso answers without a send, it is the largest declared cap, the widest range any provider serves. When upstreams refused the range after it was sent, it is the widest cap a refusing upstream stated, named only when narrower than the request; see [log range exhaustion](RPC_STANDARDS.md#log-range-exhaustion). These limits do not penalize upstream reliability. |
 | `-32008` | Local transport capacity unavailable before dispatch; eligible routes may be retried |
 
 With `include_meta=body` or WebSocket metadata enabled, `budget_refusals` lists
@@ -458,7 +495,7 @@ The dashboard provides live client traffic counters.
 
 ## CORS
 
-All origins are allowed (`*`). Allowed headers:
+All origins are allowed (`*`) unless [`LASSO_CORS_ORIGINS`](CONFIGURATION.md#browser-origins) names the ones that are. Allowed headers:
 
 - `Content-Type`
 - `Authorization`
@@ -473,7 +510,9 @@ Preflight responses are cached for 24 hours.
 
 Every response to a request under a [route](CONFIGURATION.md#routes-and-reserved-providers) includes `route: {key: "sends", mode: "only", providers: [provider_id]}` in opt-in `lasso_meta`. Send-class error data carries the same object, and selected-provider metadata names the provider that received the send. When a listed provider is missing from the providers captured for the request, because the chain's published configuration does not hold it or its declared capabilities refuse the method, `route` also reports `unavailable_providers: [provider_id]`. The field does not report health: a listed provider with an open circuit or a rate limit stays out of it and is skipped by selection.
 
-When no send could be dispatched under a `sends` route, the request returns JSON-RPC `-32000` with `reason: "transaction_providers_unavailable"`, `error_type: "transaction_provider_unavailable"`, `retryable: true` and `upstream_attempts: 0`. `retry_after_ms`, when present, is the soonest time a provider the route allows on the requested transport may take the send again: a circuit recovering or a `request_budget` refilling. When any budget refused the send, it is the soonest refill among the refusing budgets, even if a circuit would recover sooner.
+When every provider a `sends` route allows declares the method unsupported or leaves it out of `supported_methods`, the request returns `-32601` with no send, and Lasso doesn't try a provider outside the route. For example, a relay whose list has `eth_sendRawTransaction` but not `eth_sendPrivateTransaction` refuses the second one this way.
+
+When no send could be dispatched under a `sends` route for any other reason, the request returns JSON-RPC `-32000` with `reason: "transaction_providers_unavailable"`, `error_type: "transaction_provider_unavailable"`, `retryable: true` and `upstream_attempts: 0`. `retry_after_ms`, when present, is the soonest time a provider the route allows on the requested transport may take the send again: a circuit recovering or a `request_budget` refilling. When any budget refused the send, it is the soonest refill among the refusing budgets, even if a circuit would recover sooner.
 
 When dispatched sends fail and no hash lookup finds the transaction, the request returns the last upstream error, with `route` in its data under a route. After an ambiguous outcome, a send classified only by its signed bytes returns `-32000` with the message `Upstream dispatch outcome is indeterminate` instead, as does an `eth_sendRawTransactionSync` that timed out after dispatch and an `eth_sendRawTransaction` whose earlier send may have broadcast the transaction when a required lookup stayed unknown and none found the hash (`null` from every required lookup keeps the rejection); `data.upstream_message`, when present, is a shortened copy of the upstream message. A pin to a provider an `only` route does not list returns `-32602` with `pin_outside_route`; a pin to a reserved provider the request's route does not name returns `-32602` with `provider_reserved`.
 
