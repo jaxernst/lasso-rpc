@@ -109,6 +109,11 @@ defmodule Lasso.Harness.HedgeTurnTest do
     end)
   end
 
+  test "a failed hedge leaves its provider a fresh send beside an allow list without the method" do
+    listed = %{"capabilities" => %{"supported_methods" => ["eth_blockNumber"]}}
+    third_unavailable(fn _world, _third -> :ok end, [%{}, %{}, listed])
+  end
+
   # eth_getLogs has 5 s, so the first try is cut at 3 s. The hedge can't connect, so it costs no
   # try and the send after it is the read's second. The third provider refuses the range, so that
   # send keeps no time back for it: the answer needs 1.6 s and would be cut at 1.2 s.
@@ -221,9 +226,9 @@ defmodule Lasso.Harness.HedgeTurnTest do
     assert {hedged.reply, hedged.calls} == {{:ok, "0x20"}, [1, 1, 1, 1]}
   end
 
-  defp third_unavailable(prepare) do
+  defp third_unavailable(prepare, providers \\ []) do
     fresh_send([1, 2, 0], fn action ->
-      both(3, fn world ->
+      both(3, [providers: providers], fn world ->
         [first, second, third] = world.fleets
         prepare.(world, third)
         behave(world, first, "eth_getBalance", :hang)

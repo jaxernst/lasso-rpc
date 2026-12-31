@@ -302,6 +302,12 @@ defmodule Lasso.Harness.HedgedReadTest do
     test "is never a provider declared to refuse the method" do
       skips_second(fn _, _ -> :ok end, [%{}, %{"limits" => %{"methods_blocked" => [@balance]}}])
     end
+
+    # It still reports its head, so only the list keeps the hedge off it.
+    test "is never a provider whose allow list leaves the method out" do
+      listed = %{"capabilities" => %{"supported_methods" => ["eth_blockNumber"]}}
+      skips_second(fn _, _ -> :ok end, [%{}, listed])
+    end
   end
 
   describe "a read of a numbered block" do
