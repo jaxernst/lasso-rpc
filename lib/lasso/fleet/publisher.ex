@@ -405,11 +405,11 @@ defmodule Lasso.Fleet.Publisher do
 
     with {:ok, snapshot, routes} <-
            prepare_snapshot(fleet, generation, projection, previous, revisions),
-         :ok <- ChainSleep.carry_over(published_profiles(previous), fleet.profiles),
          {:ok, removed} <- Tables.commit(snapshot) do
       AttemptProjection.commit_routes(generation, routes)
       Lasso.BlockSync.Registry.clear_scoped_head_snapshots()
       Lasso.BlockSync.Registry.publish_head_lags(snapshot.routing_plans)
+      ChainSleep.released(for {{_, chain, _, id}, _, _} <- removed, uniq: true, do: {chain, id})
       announce_websocket_routes(fleet)
       if map_size(stopped) > 0, do: Runtime.physical_retirement_barrier()
 

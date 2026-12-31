@@ -9,8 +9,9 @@ defmodule Lasso.Providers.ChainSleep do
   arriving together wake it once. It goes back to sleep after 30 quiet minutes: no client
   request running or arriving and no client subscription open, counted from the last one.
 
-  When a chain falls asleep, the heights of its upstreams that no awake chain observes are
-  forgotten, so none counts as fresh after it wakes; rests and used-up allowances are
+  When a chain falls asleep, or a reload takes an upstream from the last awake chain that
+  used it, the heights of its upstreams that no awake chain observes are forgotten along with
+  their round lags, so none counts as fresh after it wakes; rests and used-up allowances are
   kept. A head still on its way to the height table then is dropped by `record_head/4`,
   even when it arrives after the next wake. For 15 s after a wake the chain counts as
   settling, which readiness treats as ready. A chain written in a profile never sleeps;
@@ -136,16 +137,21 @@ defmodule Lasso.Providers.ChainSleep do
   def touch(profile, chain_id), do: done(begin(profile, chain_id, :subscription))
 
   @doc """
-  Marks awake each chain that `profiles` lets sleep and `previous` did not. The publisher
-  calls this before it publishes `profiles`, so the sockets of a chain in use never see it
-  asleep. A chain nothing uses then falls asleep after the usual quiet time.
+  Marks awake each chain that `profiles` lets sleep and the `previous` publication did not.
+  The commit calls this as its last step before `profiles` becomes visible, so the sockets of
+  a chain in use never see it asleep and a publication that fails earlier marks nothing. A
+  chain nothing uses then falls asleep after the usual quiet time.
   """
-  @spec carry_over(profiles, profiles) :: :ok
-        when profiles: %{String.t() => %{pos_integer() => ChainConfig.t()}}
+  @spec carry_over(Catalog.snapshot() | nil, %{
+          String.t() => %{pos_integer() => ChainConfig.t()}
+        }) :: :ok
   def carry_over(previous, profiles) do
     for {profile, chains} <- profiles,
         {chain_id, %ChainConfig{sleeps: true}} <- chains,
-        match?(%{^profile => %{^chain_id => %ChainConfig{sleeps: false}}}, previous) do
+        match?(
+          %{fleet: %{profiles: %{^profile => %{^chain_id => %ChainConfig{sleeps: false}}}}},
+          previous
+        ) do
       key = {profile, chain_id}
 
       # It was awake all along, so it isn't settling.
@@ -157,6 +163,14 @@ defmodule Lasso.Providers.ChainSleep do
   rescue
     ArgumentError -> :ok
   end
+
+  @doc """
+  Forgets the heights of upstreams a publication withdrew from a profile, given as
+  `{chain_id, instance_id}`, when only sleeping chains still use them.
+  """
+  @spec released([{pos_integer(), String.t()}]) :: :ok
+  def released([]), do: :ok
+  def released(upstreams), do: GenServer.cast(__MODULE__, {:released, upstreams})
 
   @doc """
   Runs `store`, which records a head of the upstream observed at `observed_at_ms`, unless
@@ -246,6 +260,11 @@ defmodule Lasso.Providers.ChainSleep do
     {:noreply, timer}
   end
 
+  def handle_cast({:released, upstreams}, timer) do
+    if enabled?(), do: forget(upstreams, wall_now() + 1)
+    {:noreply, timer}
+  end
+
   def handle_cast(:reschedule, timer), do: {:noreply, schedule(timer)}
 
   @impl true
@@ -255,13 +274,10 @@ defmodule Lasso.Providers.ChainSleep do
     {:noreply, schedule(timer)}
   end
 
-  # Heads observed from `at_ms` on count, so the waking request's own answer does.
+  # Heads observed from `at_ms` on count. Nothing an unobserved upstream still holds is from
+  # after the wake, since `record_head/4` drops its heads until the row below is in.
   defp wake({profile, chain_id} = key, origin, at_ms) do
-    unless :ets.member(@table, key) do
-      for instance_id <- instances(profile, chain_id),
-          not observed?(chain_id, instance_id),
-          do: :ets.insert(@fences, {{chain_id, instance_id}, at_ms})
-    end
+    unless :ets.member(@table, key), do: forget(upstreams(key), at_ms)
 
     if :ets.insert_new(@table, {key, now(), now()}) do
       reconfigure(profile, chain_id)
@@ -314,7 +330,7 @@ defmodule Lasso.Providers.ChainSleep do
       {:chain_sleep, key, :slept}
     )
 
-    forget(key)
+    forget(upstreams(key), wall_now() + 1)
     emit(:slept, key)
   end
 
@@ -324,6 +340,9 @@ defmodule Lasso.Providers.ChainSleep do
         profile: profile,
         chain_id: chain_id
       })
+
+  defp upstreams({profile, chain_id}),
+    do: for(instance_id <- instances(profile, chain_id), do: {chain_id, instance_id})
 
   defp instances(profile, chain_id),
     do:
@@ -342,12 +361,14 @@ defmodule Lasso.Providers.ChainSleep do
     end
   end
 
-  # Forgets the heights of the chain's upstreams that no awake chain observes. The fence comes
-  # first, so a head written after the removal finds it and is taken back.
-  defp forget({profile, chain_id}) do
-    for instance_id <- instances(profile, chain_id), not observed?(chain_id, instance_id) do
-      :ets.insert(@fences, {{chain_id, instance_id}, wall_now() + 1})
+  # Forgets the heights of the upstreams that no awake chain observes, and the round lags of
+  # the sleeping chains that use them. The fence comes first, so a head written after the
+  # removal finds it and is taken back.
+  defp forget(upstreams, from_ms) do
+    for {chain_id, instance_id} <- upstreams, not observed?(chain_id, instance_id) do
+      :ets.insert(@fences, {{chain_id, instance_id}, from_ms})
       Heights.remove_instance(chain_id, instance_id)
+      Heights.reset_head_lags(chain_id, Catalog.get_instance_refs(instance_id))
     end
   end
 

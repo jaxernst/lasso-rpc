@@ -12,8 +12,8 @@ defmodule Lasso.BlockSync.Registry do
   - `{:height, chain_id, provider_id}` => `{height, timestamp_ms, source, metadata}`
   - `{:head_observation, chain_id, provider_id, transport}` => an observation and its cadence windows
   - `{:block_time, chain_id}` => `%BlockTimeMeasurement{}`
-  - `{:head_lags, chain_id, profile, scope_id}` => the publication that opened the
-    row and the round lag last measured for each of its upstreams
+  - `{:head_lags, chain_id, profile, scope_id}` => the publication or reset that
+    opened the row and the round lag last measured for each of its upstreams
 
   ## Freshness
 
@@ -203,6 +203,22 @@ defmodule Lasso.BlockSync.Registry do
           :ets.match(@table, {{:head_lags, :"$1", :"$2", :"$3"}, :_, :_}),
         not MapSet.member?(current, scope_id),
         do: :ets.delete(@table, {:head_lags, chain_id, profile, scope_id})
+
+    :ok
+  end
+
+  @doc """
+  Empties the chain's lag rows of `profiles` and reopens them, so a round already under way
+  adds nothing to them.
+  """
+  @spec reset_head_lags(pos_integer(), [String.t()]) :: :ok
+  def reset_head_lags(chain_id, profiles) do
+    for [profile, scope_id] <-
+          :ets.match(@table, {{:head_lags, chain_id, :"$1", :"$2"}, :_, :_}),
+        profile in profiles do
+      key = {:head_lags, chain_id, profile, scope_id}
+      :ets.update_element(@table, key, [{2, next_sequence()}, {3, %{}}])
+    end
 
     :ok
   end

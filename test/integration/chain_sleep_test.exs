@@ -264,9 +264,11 @@ defmodule Lasso.ChainSleepIntegrationTest do
     :persistent_term.put({Upstream, :beta}, %{height: 900})
 
     assert poll_until(fn -> newest() == {:ok, 1_000} end)
+    assert poll_until(fn -> Enum.sort(lags()) == [0, 100] end)
     assert_receive {:chain, :slept}, 4 * @sleep_after_ms
     assert newest() == {:error, :no_data}
     assert heights() == [nil, nil]
+    assert lags() == []
 
     # Awake again, both answer a new height, slowly: until a fresh check lands, nothing
     # from before the sleep may stand in for it.
@@ -901,6 +903,52 @@ defmodule Lasso.ChainSleepIntegrationTest do
     assert GenServer.whereis(Lasso.BlockSync.Worker.via(8453, instance)) == worker
   end
 
+  test "a sleeping chain's heights are forgotten when a reload removes the written profile that kept them",
+       %{dir: dir, ports: ports, rows: rows} do
+    ws_upstream!(rows, WSUpstream)
+    typed = Path.join(dir, "typed.yml")
+    File.write!(typed, "---\nname: Typed\nslug: typed\n---\n" <> written_chain(ports))
+
+    start!(dir, "alpha://#{key(:alpha)}")
+    assert poll_until(fn -> heights() |> hd() |> is_integer() end)
+    assert_receive {:chain, :slept}, 4 * @sleep_after_ms
+    assert is_integer(hd(heights()))
+
+    File.rm!(typed)
+    assert :ok = ConfigStore.reload()
+    :sys.get_state(ChainSleep)
+    assert heights() == [nil, nil]
+    assert newest() == {:error, :no_data}
+    refute ChainSleep.awake?("public", 8453)
+  end
+
+  test "a reload that fails to publish doesn't mark a written chain awake as a line chain",
+       %{dir: dir, rows: rows, ports: ports} do
+    ws_upstream!(rows, WSUpstream)
+    written!(dir, ports)
+    {:ok, written} = ConfigStore.get_chain("public", 8453)
+    refute written.sleeps
+
+    pid = GenServer.whereis(Lasso.Fleet.Tables)
+    [supervisor | _] = Process.info(pid, :dictionary) |> elem(1) |> Keyword.fetch!(:"$ancestors")
+    :ok = Supervisor.terminate_child(supervisor, Lasso.Fleet.Tables)
+    on_exit(fn -> Supervisor.restart_child(supervisor, Lasso.Fleet.Tables) end)
+
+    File.write!(
+      Path.join(dir, "public.yml"),
+      "---\nname: Public\nslug: public\n---\nchains: {}\n"
+    )
+
+    System.put_env("LASSO_PROVIDERS", "alpha://#{key(:alpha)}")
+    assert {:error, _} = ConfigStore.reload()
+    assert {:ok, ^written} = ConfigStore.get_chain("public", 8453)
+    refute ChainSleep.awake?("public", %{written | sleeps: true})
+
+    {:ok, _} = Supervisor.restart_child(supervisor, Lasso.Fleet.Tables)
+    assert :ok = ConfigStore.reload()
+    assert ChainSleep.awake?("public", 8453)
+  end
+
   test "a line chain's sleep keeps the heights of an upstream an awake line chain shares", %{
     dir: dir
   } do
@@ -1116,6 +1164,13 @@ defmodule Lasso.ChainSleepIntegrationTest do
         _ -> nil
       end
     end
+  end
+
+  # The round lags held for the public profile's upstreams.
+  defp lags do
+    alias Lasso.Providers.Catalog
+    {:ok, plan} = Catalog.get_routing_plan(Catalog.snapshot(), "public", 8453)
+    for {_id, %{lag: lag}} <- Lasso.BlockSync.Registry.get_head_lags(plan.head_scope), do: lag
   end
 
   defp assert_quiet(name, ms) do
