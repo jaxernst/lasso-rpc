@@ -218,11 +218,13 @@ and code 4429 with any reason, an empty one included, wait that delay only when
 the socket closes before its 5-second stability mark: the provider is refusing
 the connection. A close after the mark reconnects at once, so a subscription on
 a lone provider usually survives it. An authentication refusal parks the
-connection on any of these codes, before the mark or after, even when the
-reason also names a capacity limit, such as 4008 "Unauthorized: too many
-connections". It is a reason that says unauthorized, forbidden, authentication,
+connection on any of these codes except 1013, before the mark or after, even
+when the reason also names a capacity limit, such as 4008 "Unauthorized: too
+many connections". Code 1013 asks for a later try, so it always waits the
+60-second delay, even with a reason such as "Missing API token". An
+authentication refusal is a reason that says unauthorized, forbidden, authentication,
 authorization or auth failed, denied, rejected or required, an invalid,
-expired, missing or required API key or token, or access denied. Other
+expired, missing or required API key, API token or token, or access denied. Other
 recoverable closes use the ordinary reconnect backoff, whose first reconnect is
 immediate, the same whether or not the circuit is open. A provider that accepts each connection and closes
 it just after the 5-second mark is redialled 11 to 12 times a minute. An
