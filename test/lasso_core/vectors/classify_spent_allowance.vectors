@@ -29,6 +29,9 @@
 {baseline,[-32000,<<"requested range exceeds the limit for your plan">>,
            <<"requested range exceeds the limit for your plan">>,nil,200],
           {ok,{unclassified_server_error,code_based,unknown}}}.
+{baseline,[-32000,<<"query spans 65537 blocks (exceeds allowance for your plan), but only 10000 are allowed for this request">>,
+           <<"query spans 65537 blocks (exceeds allowance for your plan), but only 10000 are allowed for this request">>,nil,200],
+          {ok,{capability_violation,message_pattern,block_span}}}.
 {baseline,[-32000,<<"logs older than 1 day exceed your plan, please upgrade">>,
            <<"logs older than 1 day exceed your plan, please upgrade">>,nil,200],
           {ok,{capability_violation,message_pattern,unknown}}}.
@@ -54,12 +57,21 @@
 {'plan_spent?',[<<"Exceeded your plan's credits per second">>],{ok,false}}.
 {'plan_spent?',[<<"Rate limit exceeded: per-second request quota">>],{ok,false}}.
 {'plan_spent?',[<<"You have exceeded your credits per second limit">>],{ok,false}}.
+{'plan_spent?',[<<"API credits limit exceeded (refills every second)">>],{ok,false}}.
+{'plan_spent?',[<<"API credits limit exceeded (refills every minute)">>],{ok,false}}.
+{'plan_spent?',[<<"API credits limit exceeded, refills every 10 seconds">>],{ok,false}}.
+{baseline,[-32000,<<"API credits limit exceeded (refills every second)">>,
+           <<"API credits limit exceeded (refills every second)">>,nil,200],
+          {ok,{unclassified_server_error,code_based,unknown}}}.
 %% A refusal about one request's size, range or results is never a spent allowance.
 {'plan_spent?',[<<"query returned too many results; exceeds quota for your current plan">>],{ok,false}}.
 {'plan_spent?',[<<"Request exceeds the compute credits allowed for a single request">>],{ok,false}}.
 {'plan_spent?',[<<"exceeded maximum block range for your monthly plan">>],{ok,false}}.
 {'plan_spent?',[<<"time range exceeds 30 day limit">>],{ok,false}}.
 {'plan_spent?',[<<"query spans 65537 blocks (exceeds allowance for your plan), but only 10000 are allowed for this request">>],{ok,false}}.
+{'plan_spent?',[<<"Too many blocks requested, exceeds the daily limit">>],{ok,false}}.
+{'plan_spent?',[<<"Number of blocks exceeds the allowance for your plan">>],{ok,false}}.
+{'plan_spent?',[<<"10,000 blocks exceeds the allowance for your plan">>],{ok,false}}.
 {'plan_spent?',[<<"requested range exceeds the limit for your plan">>],{ok,false}}.
 {'plan_spent?',[<<"logs older than 1 day exceed your plan, please upgrade">>],{ok,false}}.
 {'plan_spent?',[<<"batch size exceeds the monthly plan maximum">>],{ok,false}}.
@@ -91,6 +103,11 @@
 {'plan_spent?',[<<"Request limit for your plan exceeded">>],{ok,true}}.
 {'plan_spent?',[<<"quota for your current plan exceeded">>],{ok,true}}.
 {'plan_spent?',[<<"limit for the month reached">>],{ok,true}}.
+%% Blocks named without a number of them say nothing about one request's size.
+{'plan_spent?',[<<"Daily quota exceeded. Blocks will be available after midnight.">>],{ok,true}}.
+{baseline,[-32000,<<"Daily limit exceeded. Blocks will be available after midnight.">>,
+           <<"Daily limit exceeded. Blocks will be available after midnight.">>,nil,200],
+          {ok,{rate_limit,message_pattern,unknown}}}.
 %% Whether a reply reports a spent quota stays broad; only the hour's rest reads a spent plan.
 {'quota_exhausted?',[<<"request quota exceeded">>],{ok,true}}.
 {'quota_exhausted?',[<<"Credits quota per minute exceeded">>],{ok,true}}.

@@ -33,7 +33,7 @@ defmodule Lasso.RefusalRestTest do
               answer(conn, request, name, mode)
           end
 
-        "eth_getBalance" ->
+        method when method in ["eth_getBalance", "eth_sendRawTransaction"] ->
           send(opts[:observer], {:called, name, chain, System.monotonic_time(:millisecond)})
           answer(conn, request, name, Agent.get(opts[:modes], &Map.get(&1, name, :ok)))
 
@@ -93,6 +93,24 @@ defmodule Lasso.RefusalRestTest do
         error: %{code: -32_005, message: "Too many requests", data: %{retry_after: seconds}}
       })
     end
+
+    defp answer(conn, request, name, {:zero_header, status, mode}) do
+      %{conn | status: status}
+      |> put_resp_header("retry-after", "0")
+      |> answer(request, name, mode)
+    end
+
+    defp answer(%{status: status} = conn, request, _name, {:body_wait_at_status, seconds}) do
+      reply(conn, status, request, %{
+        error: %{code: -32_005, message: "Too many requests", data: %{retry_after: seconds}}
+      })
+    end
+
+    defp answer(%{status: status} = conn, _request, _name, {:plain_wait_at_status, seconds}),
+      do: send_resp(conn, status, Jason.encode!(%{retry_after: seconds}))
+
+    defp answer(%{status: status} = conn, _request, _name, {:text, text}),
+      do: send_resp(conn, status, text)
 
     defp answer(conn, request, _name, {:body_wait_ms, milliseconds}) do
       reply(conn, 200, request, %{
@@ -179,8 +197,8 @@ defmodule Lasso.RefusalRestTest do
           "eth_chainId" ->
             %{result: "0x" <> Integer.to_string(String.to_integer(state.chain), 16)}
 
-          "eth_getBalance" ->
-            balance(state)
+          method when method in ["eth_getBalance", "eth_sendRawTransaction"] ->
+            answer(state)
 
           _other ->
             %{result: "0x100"}
@@ -200,7 +218,7 @@ defmodule Lasso.RefusalRestTest do
         data: %{retry_after: seconds}
       }
 
-    defp balance(state) do
+    defp answer(state) do
       send(
         state.observer,
         {:called, state.name, state.chain, System.monotonic_time(:millisecond)}
@@ -448,12 +466,85 @@ defmodule Lasso.RefusalRestTest do
     end
   end
 
+  describe "a refused signed send" do
+    for {transport, mode, at_500, at_1200} <- [
+          {:http, :busy_in_200, "first", "first"},
+          {:http, {:body_wait, 1}, "second", "first"},
+          {:http, :spent_in_200, "second", "second"},
+          {:http, :spent, "second", "second"},
+          {:http, {:header_wait, "1"}, "second", "first"},
+          {:http, {:spent_402, :same}, "second", "second"},
+          {:ws, :busy, "first", "first"},
+          {:ws, {:body_wait, 1}, "second", "first"},
+          {:ws, :spent, "second", "second"}
+        ] do
+      test "over #{transport} rests the provider as a read's would: #{inspect(mode)}", ctx do
+        first = if unquote(transport) == :ws, do: {"first", ctx.ws_base}, else: "first"
+        chain = chain(ctx.base, [first, "second"])
+        assert eventually_answered_by(chain, "first", 5_000)
+        drain(chain, "first")
+        drain(chain, "second")
+        set(ctx.modes, "first", unquote(Macro.escape(mode)))
+        assert %{"result" => "0x2"} = send_raw(chain)
+        assert [_] = drain(chain, "first")
+        assert [_] = drain(chain, "second")
+
+        set(ctx.modes, "first", :ok)
+        Process.sleep(500)
+        assert answered_by(chain) == unquote(at_500)
+        Process.sleep(700)
+        assert answered_by(chain) == unquote(at_1200)
+      end
+    end
+  end
+
   describe "a stated wait of zero" do
     test "is no stated wait", ctx do
       chain = chain(ctx.base, ["first", "second"])
       set(ctx.modes, "first", {:body_wait_ms, 0})
       for _ <- 1..20, do: assert(answered_by(chain) == "second")
       assert [_] = drain(chain, "first")
+    end
+  end
+
+  describe "a Retry-After header of zero" do
+    test "leaves the wait the body states to a read, a head check and a probe", ctx do
+      for status <- [429, 503],
+          {key, settings} <- [
+            {"first", %{}},
+            {{"first", :head}, %{monitoring: %{probe_interval_ms: 1_000}}},
+            {{"first", :chain_id}, probing()}
+          ] do
+        assert zero_header_rest_ms(ctx, key, settings, status, {:body_wait_at_status, 60}) >
+                 50_000,
+               "#{inspect(key)} at #{status}"
+      end
+
+      mode = {:body_wait_ms, 60_000}
+      assert zero_header_rest_ms(ctx, {"first", :chain_id}, probing(), 200, mode) > 50_000
+
+      mode = {:plain_wait_at_status, 60}
+      assert zero_header_rest_ms(ctx, {"first", :chain_id}, probing(), 429, mode) > 50_000
+    end
+  end
+
+  describe "a Retry-After header on a JSON-RPC refusal" do
+    test "sets the rest whatever the HTTP status", ctx do
+      for status <- [200, 500] do
+        chain = chain(ctx.base, ["first", "second"])
+        mode = {:wait_saying, status, "60", "Monthly request quota exceeded"}
+        set(ctx.modes, "first", mode)
+        assert answered_by(chain) == "second"
+        assert rest_remaining_ms(chain, "first") in 50_000..60_000, "at #{status}"
+      end
+    end
+  end
+
+  describe "a probe refused in plain text" do
+    test "rests for the wait its text states", ctx do
+      text = "Monthly quota exceeded. Rate limit reached. Try again in 60 seconds"
+      ms = zero_header_rest_ms(ctx, {"first", :chain_id}, probing(), 503, {:text, text})
+      assert ms in 50_000..60_000
     end
   end
 
@@ -897,6 +988,29 @@ defmodule Lasso.RefusalRestTest do
     end
   end
 
+  defp zero_header_rest_ms(ctx, key, settings, status, mode) do
+    chain = chain(ctx.base, ["first", "second"], settings)
+    chain_name = Integer.to_string(chain)
+    set(ctx.modes, key, {:zero_header, status, mode})
+
+    case key do
+      "first" ->
+        assert answered_by(chain) == "second"
+
+      {name, :head} ->
+        flush_heads(name, chain_name)
+        assert_receive {:head, ^name, ^chain_name}, 15_000
+
+      {name, :chain_id} ->
+        flush_probes(name, chain_name)
+        assert_receive {:chain_id, ^name, ^chain_name}, 5_000
+    end
+
+    Process.sleep(200)
+    Agent.update(ctx.modes, &Map.delete(&1, key))
+    rest_remaining_ms(chain, "first")
+  end
+
   defp probing, do: %{monitoring: %{chain_identity_interval_ms: 1_000}}
 
   defp flush_probes(name, chain) do
@@ -962,6 +1076,8 @@ defmodule Lasso.RefusalRestTest do
 
   defp logs(chain),
     do: call(chain, "priority", "eth_getLogs", [%{fromBlock: "0x1", toBlock: "0x2"}])
+
+  defp send_raw(chain), do: call(chain, "priority", "eth_sendRawTransaction", ["0x02c0"])
 
   defp answered_by(chain, strategy \\ "priority") do
     params = ["0x0000000000000000000000000000000000000001", "latest"]
