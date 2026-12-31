@@ -1447,7 +1447,7 @@ defmodule Lasso.RPC.RequestPipeline do
   defp fallback_channel_available?(%CandidateCursor{} = cursor, ctx, channel) do
     if RequestContext.dispatch_count(ctx) == 0,
       do: CandidateCursor.pending?(cursor),
-      else: CandidateCursor.ready?(cursor, &sendable?(&1, ctx, channel))
+      else: CandidateCursor.ready?(cursor, &(available?(&1) and sendable?(&1, ctx, channel)))
   end
 
   # Without an override a learned-refused channel is only a last resort, so it
@@ -1462,7 +1462,8 @@ defmodule Lasso.RPC.RequestPipeline do
     end)
   end
 
-  # A list keeps the order it was selected in, so its circuits and rests are read again here.
+  # A list, and a channel a cursor already holds, were chosen earlier, so their circuits and rests
+  # are read again here.
   defp available?(route),
     do:
       InstanceState.read_candidate_gate(route.instance_id, route.transport) ==
