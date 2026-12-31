@@ -151,7 +151,7 @@ defmodule Lasso.SubscriptionWithoutWebSocketTest do
     instance = Lasso.Providers.Catalog.lookup_instance_id("public", chain, ws.name)
 
     Lasso.Test.Eventually.assert_eventually(fn ->
-      status = Lasso.Providers.InstanceState.read_socket_status(instance)
+      status = Lasso.Providers.InstanceState.read_ws_status(instance)
       match?(%{last_close: %{code: 1008}}, status) and status.status != :connected
     end)
 
