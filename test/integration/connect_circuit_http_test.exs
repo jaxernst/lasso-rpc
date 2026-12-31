@@ -35,6 +35,21 @@ defmodule Lasso.ConnectCircuitHTTPTest do
         Process.sleep(2_000)
       end
 
+      if body["method"] == "web3_clientVersion" and
+           Agent.get(opts[:hang], & &1) == {:refuse, opts[:name]},
+         do: refuse(conn, body),
+         else: answer(conn, body, opts)
+    end
+
+    defp refuse(conn, body) do
+      error = %{code: -32_005, message: "Too many requests"}
+
+      conn
+      |> put_resp_header("retry-after", "60")
+      |> send_resp(429, Jason.encode!(%{jsonrpc: "2.0", id: body["id"], error: error}))
+    end
+
+    defp answer(conn, body, opts) do
       result =
         case body["method"] do
           "eth_chainId" -> "0x" <> Integer.to_string(opts[:chain], 16)
@@ -59,7 +74,7 @@ defmodule Lasso.ConnectCircuitHTTPTest do
       ChainHelper.put_chain("public", chain, %{
         providers: [],
         head_policy: "off",
-        monitoring: %{background_observations: false}
+        monitoring: ctx[:monitoring] || %{background_observations: false}
       })
 
     upstreams =
@@ -244,51 +259,84 @@ defmodule Lasso.ConnectCircuitHTTPTest do
     end
   end
 
-  @tag cooldown_ms: 60_000
-  test "head polls the upstream refuses count against its health, and ones the circuit refuses don't",
+  @tag cooldown_ms: 60_000, monitoring: %{probe_interval_ms: 1_000}
+  test "head checks the upstream refuses count against its health, and ones the circuit refuses don't",
        ctx do
-    assert %{"result" => "a"} = rpc(ctx.chain)
+    Eventually.assert_eventually(fn -> http_status(ctx.chain, ctx.a.id) == :healthy end,
+      timeout: 5_000
+    )
+
     :ok = Plug.Cowboy.shutdown(ctx.a.ref)
-    {instance, :http} = breaker = breaker(ctx)
-    {:ok, poll} = HttpStrategy.start(ctx.chain, instance, poll_interval_ms: 60_000)
 
-    poll = Enum.reduce(1..2, poll, fn _, poll -> poll!(poll) end)
-    assert poll.consecutive_failures == 2
-    assert %{http_status: :degraded} = health = InstanceState.read_block_sync_health(instance)
+    Eventually.assert_eventually(
+      fn -> CircuitBreaker.get_state(breaker(ctx)).state == :open end,
+      timeout: 8_000
+    )
 
-    CircuitBreaker.open(breaker)
-    Eventually.assert_eventually(fn -> CircuitBreaker.get_state(breaker).state == :open end)
+    assert http_status(ctx.chain, ctx.a.id) == :degraded
 
-    # Three more counted failures would reach the unhealthy mark.
-    poll = Enum.reduce(1..3, poll, fn _, poll -> poll!(poll) end)
-    assert poll.consecutive_failures == 2
-    assert InstanceState.read_block_sync_health(instance) == health
-    HttpStrategy.stop(poll)
+    # Five counted failures would mark it unhealthy, and three opened the circuit.
+    Process.sleep(4_500)
+    assert CircuitBreaker.get_state(breaker(ctx)).state == :open
+    assert http_status(ctx.chain, ctx.a.id) == :degraded
   end
 
-  test "a head poll Lasso's own request limit refuses doesn't count against the upstream", ctx do
+  @tag monitoring: %{probe_interval_ms: 1_000}
+  test "head checks Lasso's own request limit refuses don't count against the upstream", ctx do
     {instance, :http} = breaker = breaker(ctx)
+
+    Eventually.assert_eventually(fn -> http_status(ctx.chain, ctx.a.id) == :healthy end,
+      timeout: 5_000
+    )
+
+    leases = fill_admission({:http, "127.0.0.1", ctx.a.port}, instance)
+    Agent.update(ctx.hold, fn _ -> true end)
+
+    try do
+      refute_receive {:held_head_poll, "a", _held}, 4_500
+      assert http_status(ctx.chain, ctx.a.id) == :healthy
+      assert CircuitBreaker.get_state(breaker).state == :closed
+    after
+      Enum.each(leases, &UpstreamAdmission.release/1)
+    end
+
+    # With room again the next check reaches the upstream.
+    assert_receive {:held_head_poll, "a", held}, 3_000
+    Agent.update(ctx.hold, fn _ -> false end)
+    send(held, :release)
+  end
+
+  # The worker leaves a resting upstream alone, but a check it has already started can still
+  # be refused after a client read's refusal begins the rest.
+  test "a head poll Lasso's own request limit refuses leaves the upstream's rest as it was",
+       ctx do
+    {instance, :http} = breaker(ctx)
+    Agent.update(ctx.hang, fn _ -> {:refuse, "a"} end)
+    assert %{"result" => "b"} = rpc(ctx.chain)
+
+    assert %{rate_limited: true, expiry_ms: expiry_ms} =
+             InstanceState.read_rate_limit(instance, :http)
+
     {:ok, poll} = HttpStrategy.start(ctx.chain, instance, poll_interval_ms: 60_000)
-    poll = poll!(poll, :ok)
-    health = InstanceState.read_block_sync_health(instance)
     leases = fill_admission({:http, "127.0.0.1", ctx.a.port}, instance)
 
     poll =
       try do
-        Enum.reduce(1..3, poll, fn _, poll -> poll!(poll) end)
+        Enum.reduce(1..3, poll, fn _, poll -> poll!(poll, :error) end)
       after
         Enum.each(leases, &UpstreamAdmission.release/1)
       end
 
-    assert poll.consecutive_failures == 0
-    assert InstanceState.read_block_sync_health(instance) == health
-    assert CircuitBreaker.get_state(breaker).state == :closed
-    assert poll!(poll, :ok).consecutive_failures == 0
-    HttpStrategy.stop(poll)
+    assert %{rate_limited: true, expiry_ms: ^expiry_ms} =
+             InstanceState.read_rate_limit(instance, :http)
+
+    # With room again the same poll is answered, so the limit is what refused it above.
+    HttpStrategy.stop(poll!(poll, :ok))
   end
 
   # The attempt's fact calls a failed handshake `:local`, as it does a full request limit.
-  test "a head poll whose TLS handshake fails counts against the upstream", ctx do
+  @tag monitoring: %{probe_interval_ms: 1_000}
+  test "head checks whose TLS handshake fails count against the upstream", ctx do
     id = "connect-#{ctx.chain}-tls"
 
     assert {:ok, ^id} =
@@ -305,13 +353,15 @@ defmodule Lasso.ConnectCircuitHTTPTest do
              )
 
     on_exit(fn -> Providers.remove_provider(ctx.chain, id) end)
-    instance = Catalog.lookup_instance_id("public", ctx.chain, id)
-    {:ok, poll} = HttpStrategy.start(ctx.chain, instance, poll_interval_ms: 60_000)
 
-    poll = Enum.reduce(1..2, poll, fn _, poll -> poll!(poll) end)
-    assert poll.consecutive_failures == 2
-    assert %{http_status: :degraded} = InstanceState.read_block_sync_health(instance)
-    HttpStrategy.stop(poll)
+    Eventually.assert_eventually(fn -> http_status(ctx.chain, id) == :degraded end,
+      timeout: 8_000
+    )
+  end
+
+  defp http_status(chain, provider_id) do
+    {:ok, providers} = Providers.list_providers(chain)
+    Enum.find(providers, &(&1.id == provider_id)).http_status
   end
 
   defp fill_admission(capacity_key, instance) do
@@ -322,7 +372,7 @@ defmodule Lasso.ConnectCircuitHTTPTest do
     end)
   end
 
-  defp poll!(poll, expected \\ :error) do
+  defp poll!(poll, expected) do
     {:polling, poll} = HttpStrategy.poll(poll)
     assert_receive {:http_strategy, :poll_result, _instance, id, pid, outcome}, 5_000
     assert %{result: {^expected, _value}} = outcome
