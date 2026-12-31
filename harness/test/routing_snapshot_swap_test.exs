@@ -362,7 +362,8 @@ defmodule Lasso.Harness.RoutingSnapshotSwapTest do
             fn -> Rpc.call(tenant, "eth_getLogs", logs, receive_timeout: 15_000) end
           )
 
-        assert %{body: %{"error" => %{"code" => -32_005}}} = answer
+        assert %{body: %{"error" => %{"code" => -32_005, "data" => data}}} = answer
+        assert data["reason"] == "log_range_too_large"
         assert routes == :republished
         assert Enum.map(providers, &wire_calls(&1, "eth_getLogs")) == [1, 1]
       after
