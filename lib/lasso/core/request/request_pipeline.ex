@@ -28,7 +28,14 @@ defmodule Lasso.RPC.RequestPipeline do
   alias Lasso.Core.Support.CircuitBreaker.AdmissionReceipt
   alias Lasso.Core.Support.{ConfiguredValues, CredentialHealth, LogRangeLimit}
   alias Lasso.JSONRPC.Error, as: JError
-  alias Lasso.Providers.{CandidateListing, Catalog, ChainIdentity, ProbeCoordinator}
+
+  alias Lasso.Providers.{
+    CandidateListing,
+    Catalog,
+    ChainIdentity,
+    InstanceState,
+    ProbeCoordinator
+  }
 
   alias Lasso.RPC.{
     AttemptIdentity,
@@ -1411,23 +1418,28 @@ defmodule Lasso.RPC.RequestPipeline do
   # A read's first send keeps time back for any listed route. A later one does so only for a route
   # that could be sent to now, so a route that would be refused cannot cut short a slow answer.
   defp fallback_channel_available?(%CandidateCursor{} = cursor, ctx, channel) do
-    if ctx.request.budget.dispatch_count == 0,
+    if RequestContext.dispatch_count(ctx) == 0,
       do: CandidateCursor.pending?(cursor),
       else: CandidateCursor.ready?(cursor, &sendable?(&1, ctx, channel))
   end
 
-  defp fallback_channel_available?([], _ctx, _channel), do: false
-
   # Without an override a learned-refused channel is only a last resort, so it
   # reserves no time.
-  defp fallback_channel_available?(
-         candidates,
-         %{opts: %{provider_override: nil}} = ctx,
-         _channel
-       ),
-       do: Enum.any?(candidates, &(not learned_method_refused?(ctx, &1)))
+  defp fallback_channel_available?(candidates, ctx, channel) when is_list(candidates) do
+    first_send? = RequestContext.dispatch_count(ctx) == 0
+    override? = not is_nil(ctx.opts.provider_override)
 
-  defp fallback_channel_available?(_candidates, _ctx, _channel), do: true
+    Enum.any?(candidates, fn route ->
+      (override? or not learned_method_refused?(ctx, route)) and
+        (first_send? or (available?(route) and sendable?(route, ctx, channel)))
+    end)
+  end
+
+  # A list keeps the order it was selected in, so its circuits and rests are read again here.
+  defp available?(route),
+    do:
+      InstanceState.read_candidate_gate(route.instance_id, route.transport, nil, false) ==
+        {:closed, false}
 
   # The refusals a route meets after selection that can be read without admitting it: an upstream
   # this request already asks, its parameters and its chain identity.
