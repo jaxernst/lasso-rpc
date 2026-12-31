@@ -444,7 +444,7 @@ Selects providers in the order defined by the `priority` field in the profile. L
 
 **Behavior**:
 - Sorts providers by priority field (ascending)
-- No dynamic reordering based on performance
+- No dynamic reordering based on performance, unless the profile sets `try_hung_providers_last: true`, which is off by default. Then a route (a provider over HTTP or WebSocket) that hangs on a method is tried after the others for that method. It takes two reads in a row that time out there and get a result from another route, and lasts 10 seconds; then one read tries the route first again, and any answer restores its place. If that read never reaches the route, or its client leaves, the next try comes 10 seconds later. A stepped-back route is a last resort: a read sent to a route that hasn't stepped back keeps no time for it, so it is asked only if the ones ahead fail with time left. A read sent to a stepped-back route, the one that tries it again included, splits its time as usual. The cost: with two providers, if the stepped-back one has recovered and the one ahead hangs, that read is lost. See [Providers that hang on a method](CONFIGURATION.md#providers-that-hang-on-a-method) for what it can make worse
 - Still subject to health tiering (closed-circuit providers preferred)
 
 **Configuration**:

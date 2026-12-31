@@ -13,6 +13,7 @@ name: "My Profile"           # Display name
 slug: "my-profile"           # URL identifier (used in /rpc/profile/:slug/...)
 rps_limit: 100               # Dashboard tester maximum RPS
 burst_limit: 500             # Metadata; not enforced by OSS
+try_hung_providers_last: false  # Whether a provider that hangs on a method is tried last for it
 ---
 
 # --- Body: Chain configurations ---
@@ -32,12 +33,27 @@ chains:
 | `slug` | string | Yes | URL-safe identifier. Must be unique across profiles |
 | `rps_limit` | integer | No | Maximum RPS offered by dashboard tester controls (default: 100) |
 | `burst_limit` | integer | No | Profile metadata (default: 500); no OSS ingress enforcement |
+| `try_hung_providers_last` | boolean | No | On reads routed by priority, try a provider last for a method it hangs on (default: false). See [Providers that hang on a method](#providers-that-hang-on-a-method) |
 
 OSS does not authenticate clients or enforce per-client request quotas. Configure authentication and inbound rate limiting at your reverse proxy. Provider quota and circuit-breaker backoff are separate routing controls.
 
 Unknown YAML fields and invalid types are rejected. Use booleans (`false`), not quoted strings (`"false"`). A failed reload keeps the previous active configuration. Errors identify the field without printing credential values.
 
 Profile slugs must match their `.yml` filenames. Files beginning with `_` or `.` are skipped. Keep a `public.yml` profile: routes without a profile use `public`, and it is required at startup. `unlisted: true` hides a profile from the selector; its endpoints remain accessible.
+
+### Providers that hang on a method
+
+A provider can accept a method and never answer it while its other methods work, so its circuit stays closed. Under the `priority` strategy, every read of that method then waits out the first provider's share of the timeout before the next provider answers. With `try_hung_providers_last: true`, two such reads in a row put that route after the others for that method for 10 seconds. A route is a provider over one transport, HTTP or WebSocket, and each steps back on its own. Then one read tries the route first again: any answer restores its place, and another hang holds it for 10 more seconds. A hang counts only when another route, which can be the same provider's WebSocket, returns a result for the read. If that route returns an error, such as a revert, the hang isn't counted. The count isn't reset either, so the provider only steps back later. A timeout under a [client's own shorter timeout](API_REFERENCE.md#client-timeout), or in a batch item left under 90% of its method's timeout, isn't counted either. So if every client sends a short timeout, a provider that hangs keeps its place.
+
+It applies to every chain in the profile. It also overrides the order of a `prefer` list in the profile's `routes`, while `only` still limits which providers are used. The route still serves when the others can't. A read pinned to a provider always goes there first, but if it hangs there and another route returns a result, it counts. Only client reads count, bring a provider back or are reordered; Lasso's own requests, such as block polls, do none of these. The other strategies, sends and subscriptions are unaffected.
+
+**What it can make worse.** For those 10 seconds the method's reads go to the next provider, which may be slower, cost more or be a block behind. Two very slow reads, such as wide `eth_getLogs` searches, can do this to a provider that is otherwise fine, if another route returns results for them. A provider that only ever answers after its share of the timeout steps back too, over HTTP or WebSocket, since Lasso never uses those answers. A read keeps no time for a stepped-back route while it asks one that hasn't stepped back, so with two providers the read is lost if the one ahead hangs, even when the other has recovered.
+
+**When it doesn't help.** Lasso tries a provider's HTTP endpoint, then its WebSocket, before a provider with a higher `priority` number. If both hang on a method, the WebSocket try uses up the read's timeout and no other provider is asked, so the read fails and nothing counts. That happens to every read of the method, with the setting on or off, unless Lasso skips the WebSocket because it is disconnected, rate limited or has an open circuit. Providers with the same `priority` number aren't affected: Lasso tries all their HTTP endpoints first.
+
+**Reloads.** Reads that start after a reload use the new setting. One already under way may switch to it for its remaining tries, and when the setting is turned off it may still count a hang it saw before. Lasso keeps what it had counted, so a provider still in its 10 seconds when the setting is turned on again is held back for the rest of them.
+
+**Profiles that share an endpoint.** Those with the setting on share what they count, as they share the endpoint's circuit. A profile with it off neither follows that nor adds to it, and its answers don't bring the provider back for the others.
 
 ## Chain Configuration
 
