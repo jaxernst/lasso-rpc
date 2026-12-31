@@ -1,7 +1,8 @@
 defmodule Lasso.BlockSync.HeldHeadersTest do
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
 
   alias Lasso.BlockSync.HeldHeaders
+  alias Lasso.Providers.{Catalog, ChainIdentity}
 
   setup do
     chain = System.unique_integer([:positive])
@@ -48,15 +49,15 @@ defmodule Lasso.BlockSync.HeldHeadersTest do
     assert HeldHeaders.at(chain, 10) == []
   end
 
-  test "an instance keeps its last 32 headers, whatever heights it claims", %{chain: chain} do
+  test "an instance keeps its last 64 headers, whatever heights it claims", %{chain: chain} do
     HeldHeaders.put(chain, "liar", header(0xFFFFFFFFFFFFFFFF))
-    for number <- 1..40, do: HeldHeaders.put(chain, "a", header(number))
-    for number <- 1..32, do: HeldHeaders.put(chain, "liar", header(number))
+    for number <- 1..80, do: HeldHeaders.put(chain, "a", header(number))
+    for number <- 1..64, do: HeldHeaders.put(chain, "liar", header(number))
 
     held = fn number -> chain |> HeldHeaders.at(number) |> Enum.map(& &1.instance_id) end
-    assert held.(8) == ["liar"]
-    assert held.(9) == ["a", "liar"]
-    assert held.(40) == ["a"]
+    assert held.(16) == ["liar"]
+    assert held.(17) == ["a", "liar"]
+    assert held.(80) == ["a"]
     assert held.(0xFFFFFFFFFFFFFFFF) == []
   end
 
@@ -66,6 +67,21 @@ defmodule Lasso.BlockSync.HeldHeadersTest do
     HeldHeaders.put(chain, "b", header)
     HeldHeaders.remove_instance(chain, "a")
     assert [%{instance_id: "b"}] = HeldHeaders.at(chain, 10)
+  end
+
+  test "an instance found on another chain has no headers", %{chain: chain} do
+    wrong = "wrong-chain-#{chain}"
+    [one, two] = chain_of(1, 2)
+    HeldHeaders.put(chain, "a", one)
+    HeldHeaders.put(chain, wrong, two)
+    assert HeldHeaders.on_chain?(chain, hash(two))
+
+    probe = ChainIdentity.capture(wrong, %{generation: Catalog.active_generation()})
+    ChainIdentity.record(probe, :rejected)
+
+    assert HeldHeaders.at(chain, 2) == []
+    refute HeldHeaders.on_chain?(chain, hash(two))
+    assert HeldHeaders.on_chain?(chain, hash(one))
   end
 
   describe "on_chain?/2" do

@@ -9,8 +9,10 @@ defmodule Lasso.BlockSync.HeldHeaders do
 
   Upstreams may name different blocks at one height, and one upstream may replace its own, so a
   height can hold several headers, each credited to the instance that sent it. An instance keeps
-  its last 32 headers, counted as it sent them, until it leaves the fleet. An instance whose
-  chain identity is rejected has none.
+  its last 64 headers, counted as it sent them, until it leaves the fleet. That covers the newest
+  32 heights of a feed without gaps that replaced up to 32 of those blocks, and counting headers
+  rather than heights means one absurd height can't push the others out. An instance whose chain
+  identity is rejected has none.
 
   Rows are `{{chain_id, number, instance_id, hash}, order, parent_hash, header}` in an ordered
   table owned by the engine supervisor, plus `{{chain_id}}` for a chain someone asked about. Only
@@ -21,7 +23,7 @@ defmodule Lasso.BlockSync.HeldHeaders do
   alias Lasso.RPC.LogProof
 
   @table :lasso_held_headers
-  @per_instance 32
+  @per_instance 64
   @max_number 0xFFFFFFFFFFFFFFFF
 
   @type header :: %{

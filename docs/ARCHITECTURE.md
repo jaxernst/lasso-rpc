@@ -1133,8 +1133,8 @@ retained facts; a profile reload does not leave a removed upstream voting.
 
 **BlockSync.HeldHeaders** (`Lasso.BlockSync.HeldHeaders`)
 
-Keeps the last 32 `newHeads` headers of each upstream whole, so a caller can read a recent
-block's logs bloom without a request. The registry's facts keep only a head's height, hash and
+Keeps the last 64 `newHeads` headers of each upstream whole, enough for the newest 32 heights
+when blocks are replaced, so a caller can read a recent block's logs bloom without a request. The registry's facts keep only a head's height, hash and
 time. Holding a header means hashing it, so a chain's headers are held only from the first time
 someone asks for them, and a header that doesn't hash to its own `hash` is never held. `at/2`
 returns every header held at a height with the upstream that sent it, since upstreams can name
