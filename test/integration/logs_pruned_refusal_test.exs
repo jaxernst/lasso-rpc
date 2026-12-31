@@ -1,7 +1,6 @@
 defmodule Lasso.LogsPrunedRefusalTest do
   use ExUnit.Case, async: false
 
-  alias Lasso.Core.Support.CircuitBreaker.Snapshot
   alias Lasso.Providers
   alias Lasso.Providers.Catalog
   alias Lasso.Testing.ChainHelper
@@ -172,15 +171,25 @@ defmodule Lasso.LogsPrunedRefusalTest do
     await_reference_head(chain)
 
     instance = Catalog.lookup_instance_id("public", chain, first)
-    assert {:ok, before} = Snapshot.lookup({instance, :http})
+    assert is_binary(instance)
+    handler = {__MODULE__, make_ref()}
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:lasso, :circuit_breaker, :failure],
+        fn _event, _measurements, metadata, pid -> send(pid, {:breaker_failure, metadata}) end,
+        self()
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
 
     assert %{"result" => ^proof, "lasso_meta" => %{"attempted_channels" => [_, _]}} =
              rpc(chain, "eth_getProof", params)
 
     assert_receive {:proof_requested, ^first, ^params}
     assert_receive {:proof_requested, ^archive, ^params}
-    assert {:ok, after_snapshot} = Snapshot.lookup({instance, :http})
-    assert after_snapshot.failure_count == before.failure_count
+    refute_receive {:breaker_failure, %{instance_id: ^instance, transport: :http}}, 200
   end
 
   for {client, reply} <- @other_clients do
