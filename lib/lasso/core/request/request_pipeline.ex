@@ -445,6 +445,8 @@ defmodule Lasso.RPC.RequestPipeline do
           HeadPolicy.selection_options(ctx) ++
           [
             strategy: opts.strategy,
+            step_back:
+              if(opts.strategy == :priority and opts.request_origin == :client, do: ctx.method),
             transport: opts.transport || :both,
             exclude: opts.exclude_providers,
             limit: @max_channel_candidates,

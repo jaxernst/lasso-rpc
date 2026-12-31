@@ -1,17 +1,24 @@
 defmodule Lasso.RPC.ReadStepBack do
   @moduledoc """
   Moves a route behind the others on `/priority` for a method it hangs on: two reads in a row that
-  timed out there with the method's whole budget and were then answered elsewhere. A read too
-  heavy for every route is answered nowhere and never counts. After `@hold_ms` one read tries the
-  route first; an answer brings it back and another hang holds it again.
+  timed out there and were then answered by another route. A read too heavy for every route is
+  answered nowhere, so it never counts. After `@hold_ms` one client read tries the route first:
+  any answer brings it back and another hang holds it again.
+
+  A route is an upstream instance and a transport. Profiles that use the same instance share its
+  step back, as they share its circuit and its rest, because it is one endpoint that hangs. Rows
+  exist only for registered methods and leave with their instance.
   """
   @table :lasso_instance_state
   @hold_ms 10_000
 
-  def hung(route, method) do
+  def hung({instance_id, _transport} = route, method) do
     key = {:read_step_back, route, method}
     n = with [{^key, n, _}] <- :ets.lookup(@table, key), do: n, else: (_ -> 0)
     :ets.insert(@table, {key, n + 1, now()})
+
+    # Removal deletes the added time first, so a read that outlives its instance leaves no row.
+    :ets.member(@table, {:added_at, instance_id}) or :ets.delete(@table, key)
   end
 
   def answered(route, method), do: :ets.delete(@table, {:read_step_back, route, method})

@@ -15,6 +15,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
     Channel,
     ExecutionEnvelope,
     HistoryFrom,
+    ReadStepBack,
     RequestAnalysis,
     RequestFacts,
     RoutingPlan,
@@ -193,6 +194,8 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
       if MethodConstraints.disallowed?(method),
         do: [],
         else: order_descriptors(plan, strategy, transport, filters, learned_scope)
+
+    ranked = if hung = opts[:step_back], do: ReadStepBack.order(ranked, hung), else: ranked
 
     {descriptors, {effect_context, {ordered, deferred_routes, decisions}}, nil} =
       Ranking.prepare(plan, {ranked, nil}, nil, fn preferred, precedence ->
@@ -905,7 +908,6 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
               do: {descriptor, provider.priority, protocol}
 
         ReplayProbe.rank(:by_priority, [entries])
-        |> Lasso.RPC.ReadStepBack.order(filters.method)
 
       :load_balanced ->
         now_us = System.monotonic_time(:microsecond)

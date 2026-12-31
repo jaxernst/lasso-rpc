@@ -13,6 +13,7 @@ defmodule Lasso.RPC.RequestRunner do
     MissingBlock,
     NullRecovery,
     ProviderCapacity,
+    ReadStepBack,
     RequestContext,
     SignedSend,
     StaleHedge
@@ -342,6 +343,7 @@ defmodule Lasso.RPC.RequestRunner do
         else: :no_credential_answer
 
     walk = Shell.effect({:commit_attempt, credential}, %{walk | ctx: ctx})
+    state = note_hang(state, observed.ending)
 
     {recovery, walk} =
       if MissingBlock.applies?(walk.ctx, walk.attempt.outcome),
@@ -406,8 +408,6 @@ defmodule Lasso.RPC.RequestRunner do
         {attempt, translation} = failure(walk, observed, report.details)
         refused? = history_refusal?(walk.ctx, observed, report.details)
 
-        state = note_hang(state, observed)
-
         {state, evidence} =
           if match?(Ending.deadline(dispatch_certainty: :not_dispatched), observed.ending) do
             {release(state), %{budget_effect: :release}}
@@ -434,7 +434,7 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp accepted(%{walk: walk} = state, id, route, observed, report) do
-    step_back(walk, state.hung)
+    state = count_hangs(state)
     state = record(state, observed, %{outcome: :success, category: nil, code: nil})
     state = %{state | attempts: Map.put(state.attempts, id, walk.attempt)}
 
@@ -808,18 +808,33 @@ defmodule Lasso.RPC.RequestRunner do
     })
   end
 
-  defp note_hang(%{walk: %{ctx: ctx, channel: channel}} = state, observed) do
-    if match?(Ending.deadline(dispatch_certainty: :dispatched), observed.ending) and
-         RequestContext.execution_safety(ctx) == :replay_safe and
-         ctx.request.budget.deadline_us >= MethodPolicy.timeout_for(ctx.method) * 1_000,
-       do: %{state | hung: [{channel.instance_id, channel.transport} | state.hung]},
-       else: state
+  # On `/priority`, any answer shows the route isn't hung on the method. A timeout suggests it is,
+  # unless the attempt got less than half the method's time: a slow answer needs longer than the
+  # little a late try is left.
+  defp note_hang(%{walk: %{ctx: %{opts: %{strategy: :priority}} = ctx} = walk} = state, ending) do
+    route = {walk.channel.instance_id, walk.channel.transport}
+
+    cond do
+      match?(Ending.response(), ending) ->
+        ReadStepBack.answered(route, ctx.method)
+        state
+
+      match?(Ending.deadline(dispatch_certainty: :dispatched), ending) and
+        RequestContext.execution_safety(ctx) == :replay_safe and
+          Ending.latency_ms(ending) * 2 >= MethodPolicy.timeout_for(ctx.method) ->
+        %{state | hung: [route | state.hung]}
+
+      true ->
+        state
+    end
   end
 
-  defp step_back(%{ctx: %{method: method}, channel: channel}, hung) do
-    route = {channel.instance_id, channel.transport}
-    Lasso.RPC.ReadStepBack.answered(route, method)
-    for other <- hung -- [route], do: Lasso.RPC.ReadStepBack.hung(other, method)
+  defp note_hang(state, _ending), do: state
+
+  # Hangs count once per read, when another route answers it.
+  defp count_hangs(%{walk: %{ctx: ctx}, hung: hung} = state) do
+    Enum.each(hung, &ReadStepBack.hung(&1, ctx.method))
+    %{state | hung: []}
   end
 
   defp record(%{walk: walk} = state, observed, attempt),

@@ -12,7 +12,6 @@ defmodule Lasso.ReadStepBackTest do
     contents = File.read!(path)
     client = Application.fetch_env!(:lasso, :http_client)
     Application.put_env(:lasso, :http_client, Lasso.RPC.Transport.HTTP.Client.Finch)
-    :ets.match_delete(:lasso_instance_state, {{:read_step_back, :_, :_}, :_, :_})
 
     on_exit(fn ->
       File.write!(path, contents)
@@ -72,29 +71,205 @@ defmodule Lasso.ReadStepBackTest do
     assert asked() == [2, 3]
 
     [hung, healthy] = Process.get(:fleets)
-    configure(ctx, [{healthy, 2}])
+    configure(ctx, [{healthy, 2, %{}}])
     Process.sleep(1_000)
     Fleet.script(hung, "eth_getBalance", [], {:answer, "0x10"})
-    configure(ctx, [{hung, 1}, {healthy, 2}])
+    configure(ctx, [{hung, 1, %{}}, {healthy, 2, %{}}])
 
     assert %{"result" => "0x10"} = read()
     assert asked() == [3, 3]
   end
 
-  defp read(method \\ "eth_getBalance") do
+  test "a slow answer that arrives while Lasso still waits is not a hang", ctx do
+    publish(ctx, [%{"eth_getBalance" => @answer}, %{"eth_getBalance" => @answer}])
+    pace(1, 1_000)
+
+    for _ <- 1..3, do: assert(%{"result" => "0x10"} = read())
+    assert asked() == [3, 0]
+  end
+
+  # The first try ends at 1,200 ms, so Lasso never sees these answers and can't tell them from none.
+  test "answers that always come after the try has ended count as hangs", ctx do
+    publish(ctx, [%{"eth_getBalance" => @answer}, %{"eth_getBalance" => @answer}])
+    pace(1, 1_500)
+
+    for _ <- 1..3, do: assert(%{"result" => "0x10"} = read())
+    assert asked() == [2, 3]
+  end
+
+  test "a slow second route cut short after a hung first one keeps its place", ctx do
+    publish(ctx, List.duplicate(%{"eth_getBalance" => @answer}, 3))
+    script(1, "eth_getBalance", [], {:hold, :hang})
+    pace(2, 600)
+
+    for _ <- 1..3, do: assert(%{"result" => "0x10"} = read())
+    assert [2, 3, _] = asked()
+  end
+
+  test "an error answer between two hangs shows the route isn't hung", ctx do
+    refused = {:error, -32_000, "upstream could not serve this request"}
+
+    publish(ctx, [
+      %{"eth_getBalance" => {[{:hold, :hang}, refused, {:hold, :hang}], {:answer, "0x10"}}},
+      %{"eth_getBalance" => @answer}
+    ])
+
+    for _ <- 1..4, do: assert(%{"result" => "0x10"} = read())
+    assert asked() == [4, 3]
+  end
+
+  test "reads whose client left are no evidence of a hang", ctx do
+    publish(ctx, [
+      %{"eth_getBalance" => {[{:hold, :hang}, {:hold, :hang}], {:answer, "0x10"}}},
+      %{"eth_getBalance" => @answer}
+    ])
+
+    for _ <- 1..2, do: leave()
+    Process.sleep(1_500)
+    assert asked() == [2, 0]
+
+    assert %{"result" => "0x10"} = read()
+    assert asked() == [3, 0]
+  end
+
+  test "after ten seconds one read tries the route, and what it finds decides", ctx do
+    publish(ctx, [
+      %{
+        "eth_getBalance" => @hang,
+        "eth_getTransactionCount" => {[{:hold, :hang}, {:hold, :hang}], {:answer, "0x10"}}
+      },
+      %{"eth_getBalance" => @answer, "eth_getTransactionCount" => @answer}
+    ])
+
+    for method <- ["eth_getTransactionCount", "eth_getBalance"], _ <- 1..3, do: read(method)
+    assert asked() == [2, 3]
+    assert asked("eth_getTransactionCount") == [2, 3]
+
+    Process.sleep(10_100)
+
+    tasks = for _ <- 1..8, do: Task.async(fn -> read() end)
+    assert Enum.all?(Task.await_many(tasks), &match?(%{"result" => "0x10"}, &1))
+    assert asked() == [3, 11]
+    assert %{"result" => "0x10"} = read()
+    assert asked() == [3, 12]
+
+    for _ <- 1..2, do: assert(%{"result" => "0x10"} = read("eth_getTransactionCount"))
+    assert asked("eth_getTransactionCount") == [4, 3]
+  end
+
+  test "a route that stepped back still serves when the others can't", ctx do
+    answers_later = {[{:hold, :hang}, {:hold, :hang}], {:answer, "0x20"}}
+    methods = ["eth_getBalance", "eth_getTransactionCount", "eth_getCode"]
+
+    publish(ctx, [Map.new(methods, &{&1, answers_later}), Map.new(methods, &{&1, @answer})])
+    for method <- methods, _ <- 1..2, do: assert(%{"result" => "0x10"} = read(method))
+
+    failing = {:status, 503, [], "{}"}
+    script(2, "eth_getBalance", [], failing)
+    assert %{"result" => "0x20"} = read()
+    assert asked() == [3, 3]
+
+    script(2, "eth_chainId", [], {:status, 429, [{"retry-after", "30"}], "{}"})
+    assert %{"error" => _} = read("eth_chainId", "?provider_override=p2")
+    assert %{"result" => "0x20"} = read("eth_getTransactionCount")
+    assert asked("eth_getTransactionCount") == [3, 2]
+
+    for _ <- 1..10, do: read("eth_getBalance", "?provider_override=p2")
+    assert %{"result" => "0x20"} = read("eth_getCode")
+    assert asked("eth_getCode") == [3, 2]
+  end
+
+  test "a route with no other to answer never steps back", ctx do
+    publish(ctx, [%{"eth_getBalance" => {[{:hold, :hang}, {:hold, :hang}], {:answer, "0x10"}}}])
+
+    for _ <- 1..2, do: assert(%{"error" => _} = read())
+    assert %{"result" => "0x10"} = read()
+    assert asked() == [3]
+  end
+
+  test "pinned and load balanced reads don't follow a step back", ctx do
+    publish(ctx, [%{"eth_getBalance" => @hang}, %{"eth_getBalance" => @answer}])
+    for _ <- 1..3, do: assert(%{"result" => "0x10"} = read())
+    assert asked() == [2, 3]
+
+    script(1, "eth_getBalance", [], {:answer, "0x20"})
+    for _ <- 1..4, do: read("eth_getBalance", "", "load-balanced")
+    assert [first, _] = asked()
+    assert first > 2
+
+    assert %{"result" => "0x10"} = read()
+    assert %{"result" => "0x20"} = read("eth_getBalance", "?provider_override=p1")
+  end
+
+  test "profiles on one endpoint share its step back, and its other chains keep theirs", ctx do
+    publish(ctx, [%{"eth_getBalance" => @hang}, %{"eth_getBalance" => @answer}])
+    for _ <- 1..2, do: assert(%{"result" => "0x10"} = read())
+
+    other = Path.join(Path.dirname(ctx.path), "step-back-other.yml")
+    on_exit(fn -> File.rm!(other) end)
+    [first, second] = Process.get(:fleets)
+    routes = [{first, 1, %{}}, {second, 2, %{}}]
+    write(other, "step-back-other", %{31_337 => routes, 31_338 => routes})
+
+    assert %{"result" => "0x10"} = read("eth_getBalance", "", "priority", "step-back-other/31337")
+    assert asked() == [2, 3]
+    assert %{"result" => "0x10"} = read("eth_getBalance", "", "priority", "step-back-other/31338")
+    assert asked() == [3, 4]
+  end
+
+  test "one transport of a provider steps back while its other keeps serving", ctx do
+    [p1] = publish(ctx, [%{"eth_getBalance" => {[], {:respond, &hang_on_http/2}}}])
+    configure(ctx, [{p1, 1, %{ws_url: p1.ws_url}}])
+    connected? = fn -> match?(%{"result" => _}, read("eth_getCode", "?transport=ws")) end
+    assert Enum.any?(1..50, fn _ -> connected?.() or Process.sleep(100) != :ok end)
+
+    for _ <- 1..3, do: assert(%{"result" => "0x10"} = read())
+    calls = for %{request: %{"method" => "eth_getBalance"}} = c <- Fleet.drain(p1), do: c.transport
+    assert calls == [:http, :ws, :http, :ws, :ws]
+  end
+
+  defp hang_on_http(_request, :http), do: {:hold, :hang}
+  defp hang_on_http(_request, :ws), do: {:answer, "0x10"}
+
+  defp read(method \\ "eth_getBalance", query \\ "", strategy \\ "priority", path \\ "public/31337") do
+    [profile, chain] = String.split(path, "/")
     port = LassoWeb.Endpoint.config(:http)[:port]
 
     {:ok, response} =
       Finch.build(
         :post,
-        "http://127.0.0.1:#{port}/rpc/profile/public/priority/31337",
+        "http://127.0.0.1:#{port}/rpc/profile/#{profile}/#{strategy}/#{chain}#{query}",
         [{"content-type", "application/json"}],
-        Jason.encode!(%{jsonrpc: "2.0", id: 1, method: method, params: []})
+        body(method)
       )
       |> Finch.request(Lasso.Finch, receive_timeout: 5_000)
 
     Jason.decode!(response.body)
   end
+
+  # Closes the client's connection once the first provider has the read.
+  defp leave do
+    port = LassoWeb.Endpoint.config(:http)[:port]
+    {:ok, socket} = :gen_tcp.connect(~c"127.0.0.1", port, [:binary, active: false])
+    body = body("eth_getBalance")
+
+    :ok =
+      :gen_tcp.send(socket, [
+        "POST /rpc/profile/public/priority/31337 HTTP/1.1\r\nhost: localhost\r\n",
+        "content-type: application/json\r\ncontent-length: #{byte_size(body)}\r\n\r\n",
+        body
+      ])
+
+    assert_receive {:fleet, _pid, %{fleet: "p1", action: {:hold, :hang}}}, 1_000
+    :ok = :gen_tcp.close(socket)
+  end
+
+  defp body(method), do: Jason.encode!(%{jsonrpc: "2.0", id: 1, method: method, params: []})
+
+  defp pace(n, delay_ms), do: Fleet.pace(Enum.at(Process.get(:fleets), n - 1), delay_ms)
+
+  defp script(n, method, calls, fallback),
+    do: Fleet.script(Enum.at(Process.get(:fleets), n - 1), method, calls, fallback)
 
   defp asked(method \\ "eth_getBalance") do
     calls = Enum.flat_map(Process.get(:fleets), &Fleet.drain/1)
@@ -111,23 +286,31 @@ defmodule Lasso.ReadStepBackTest do
       end
 
     Process.put(:fleets, fleets)
-    configure(ctx, Enum.with_index(fleets, 1))
+    configure(ctx, for({fleet, n} <- Enum.with_index(fleets, 1), do: {fleet, n, %{}}))
+    fleets
   end
 
-  defp configure(ctx, routes) do
-    providers =
-      for {fleet, n} <- routes do
-        %{
-          id: fleet.name,
-          url: fleet.url,
-          priority: n,
-          background_observations: false,
-          subscribe_new_heads: false
-        }
+  defp configure(ctx, routes), do: write(ctx.path, "public", %{31_337 => routes})
+
+  defp write(path, slug, chains) do
+    chains =
+      for {chain_id, routes} <- chains, into: %{} do
+        providers =
+          for {fleet, n, extra} <- routes do
+            Map.merge(extra, %{
+              id: fleet.name,
+              url: fleet.url,
+              priority: n,
+              background_observations: false,
+              subscribe_new_heads: false
+            })
+          end
+
+        {"chain-#{chain_id}", %{chain_id: chain_id, providers: providers}}
       end
 
-    config = %{chains: %{anvil: %{chain_id: 31_337, providers: providers}}}
-    File.write!(ctx.path, "---\nname: public\nslug: public\n---\n" <> Jason.encode!(config))
+    config = Jason.encode!(%{chains: chains})
+    File.write!(path, "---\nname: #{slug}\nslug: #{slug}\n---\n" <> config)
     assert :ok = Commands.reload()
   end
 end

@@ -1291,6 +1291,7 @@ ProbeCoordinator implements exponential backoff for degraded instances to reduce
 **:priority**
 
 - Tries upstreams in their configured priority order
+- A route that hangs on a method steps back for that method. Two reads in a row that time out there, each after at least half the method's timeout, and are answered by another route put it behind the others for 10 seconds. Then one client read tries it first: any answer, an error included, brings it back, and another hang holds it for 10 more seconds. It still serves when the others can't. Without this, every read of that method would first wait out its share of the timeout, because a circuit opens for a whole route and other methods' answers keep it closed. An upstream whose answers always arrive after its try has ended looks the same as one that hangs. Pinned reads, other strategies, sends and subscriptions are never reordered ([`Lasso.RPC.ReadStepBack`](../lib/lasso/core/selection/read_step_back.ex)).
 
 Each strategy has a URL preset: `/fastest`, `/balanced-fast` (alias `/latency-weighted`),
 `/load-balanced` (alias `/round-robin`) and `/priority`, under both `/rpc/` and
