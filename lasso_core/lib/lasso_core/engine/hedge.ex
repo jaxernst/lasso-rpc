@@ -3,10 +3,10 @@ defmodule LassoCore.Engine.Hedge do
   Where a request's hedge goes, and what its result leaves its route.
 
   A target's facts are the shell's view of one untried candidate, in the walk's order. `head` is
-  the lowest known head that may answer: the first route's own for a read that moves with the
-  head, the highest block of a numbered log search, `:any` for any other read, and `:unknown`
-  when the first route's head is not known, which no target meets. An eth_getLogs target needs a
-  known span that covers the range.
+  the lowest known head that may answer: the first route's own for a read of the latest block, the
+  highest block of a numbered log search or block receipts, `:any` for any other numbered read,
+  and `:unknown` when no known head shows that the answer would be right, which no target meets.
+  An eth_getLogs target needs a known span that covers the range.
   """
 
   alias LassoCore.{Budget, Request}
@@ -44,12 +44,13 @@ defmodule LassoCore.Engine.Hedge do
   @doc """
   What becomes of an ended hedge. `:ask_again` drops it and leaves its route an ordinary turn:
   the request never reached it, or it hung, lacked the block or was rate limited and no other
-  provider is ready, which `alternative` tells. Otherwise the hedge was its route's turn, and
+  provider is ready, which `alternative` tells: for a null that head evidence contradicts, no
+  other provider that has the block. Otherwise the hedge was its route's turn, and
   `:keep` holds the result for the walk to take.
 
   A null is never kept, because the route may have the block by its turn. When head evidence
   shows that other routes have it, `{:spent, routes}` drops the null and the turn, and the walk
-  asks one of those next. Without that evidence the walk would have asked nobody else, so the
+  asks only those next. Without that evidence the walk would have asked nobody else, so the
   route is asked again.
   """
   @spec ended(term()) :: :ask_again | {:spent, [Budget.endpoint_key()]} | :keep

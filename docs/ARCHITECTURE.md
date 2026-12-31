@@ -530,10 +530,12 @@ dispatch, cancel, take, timer and finish, and its events are start, result, time
 - `{:cancel, id, reason}` gives `:winner`, `:deadline`, `:caller` or `:revoked`. An ended hedge
   is dropped with `:ask_again` when its route keeps its ordinary turn, and with
   `{:spent, routes}` when it gave a null for a block that `routes` are known to have. The runner
-  then puts those routes next in its cursor. The command stops an attempt that is out and lets go
+  then leaves only those routes in its cursor. The command stops an attempt that is out and lets go
   of the result of one that has ended.
 - `{:take, id}` makes an ended second attempt the walk's next try. The runner takes its
   candidate off the cursor and reports the full result under the same ID instead of sending.
+- A recovery dispatch is refused with `:already_sent` when the second attempt is out on one of its
+  routes. The Engine then waits for that attempt, as the recovery, until the recovery's deadline.
 - `{:timer, at_us}` asks for a `:timeout` at that time. The Engine emits it only for a request
   that may hedge.
 - `{:finish, %{v: 1, reply: reply, sends: sends, ending: ending}}` names the answer (an

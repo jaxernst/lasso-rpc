@@ -904,22 +904,29 @@ defmodule Lasso.RPC.RequestPipeline do
     HedgePolicy.target(ctx, channel, untried)
   end
 
-  @doc "Whether a provider other than the walk's and the second attempt's is ready to be sent to."
-  def third_ready?(%{rest: rest, channel: channel, ctx: ctx}, second) do
+  @doc """
+  Whether a provider on one of `routes`, other than the walk's and the second attempt's, is ready
+  to be sent to. `:any` stands for every route.
+  """
+  def third_ready?(%{rest: rest, channel: channel, ctx: ctx}, second, routes) do
     rest
+    |> only(routes)
     |> exclude_provider(channel)
     |> exclude_provider(second)
     |> fallback_channel_available?(ctx)
   end
 
-  @doc "Makes the walk's candidates on `routes` its next."
-  def prefer(%{source: source} = walk, routes) do
-    named =
-      for next <- upcoming(source, 8), {next.instance_id, next.transport} in routes, do: next
-
-    source = prepend(source, named)
+  @doc "Leaves the walk its candidates on `routes`."
+  def narrow(%{source: source} = walk, routes) do
+    source = only(source, routes)
     %{walk | source: source, rest: source}
   end
+
+  defp only(candidates, :any), do: candidates
+  defp only(%CandidateCursor{} = cursor, routes), do: CandidateCursor.only(cursor, routes)
+
+  defp only(channels, routes),
+    do: Enum.filter(channels, &({&1.instance_id, &1.transport} in routes))
 
   defp upcoming(_source, 0), do: []
 

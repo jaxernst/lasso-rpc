@@ -109,7 +109,7 @@ chains:
         url: "https://base.example"
 ```
 
-With `hedge_after_ms` set, a read that has waited that long for its provider also asks one other provider, returns the first usable answer and cancels the other request. A read sends at most one extra request, and it counts toward the read's three sends. The setting is off unless you add it, and 300 above is only an example: set it above the time your providers normally take, because every read slower than the wait costs an extra request.
+With `hedge_after_ms` set, a read that has waited that long for its provider also asks one other provider, returns the first usable answer and cancels the other request. A read sends at most one extra request, and it counts toward the limit on sends the read has without this setting. The setting is off unless you add it, and 300 above is only an example: set it above the time your providers normally take, because every read slower than the wait costs an extra request.
 
 While a provider hangs, each read that starts there still waits `hedge_after_ms` and costs one extra request, until the provider's circuit opens or ranking moves reads away from it.
 

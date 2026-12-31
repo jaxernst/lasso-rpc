@@ -153,8 +153,9 @@ defmodule Lasso.Core.Request.RequestOwner do
   defp wake_in_ms(at_us), do: max(div(at_us - now_us() + 999, 1_000), 0)
 
   @doc """
-  Cancels one of the started attempts. One that already ended keeps the outcome it had. The
-  others stay as they are.
+  Cancels one of the started attempts. One that already ended keeps the outcome it had, except
+  that `:superseded`, for an attempt that lost to another, is never a missed deadline. The others
+  stay as they are.
   """
   @spec stop(%{term() => map()}, term(), atom()) :: Outcome.t()
   def stop(attempts, id, reason) do
@@ -272,20 +273,24 @@ defmodule Lasso.Core.Request.RequestOwner do
   defp cancel(state, reason) do
     marker = make_ref()
     send(self(), {:request_owner_drain, state.attempt_ref, marker})
-    state = close_authorization(state)
-    state = drain_until_marker(state, marker)
+    closed = close_authorization(state)
 
-    case Map.fetch(state, :committed) do
-      {:ok, _committed} ->
-        state
+    case drain_until_marker(closed, marker) do
+      %{result: {:error, :deadline_expired}} when reason == :superseded ->
+        cancelled(closed, reason)
 
-      :error ->
-        end_attempt(
-          state,
-          System.monotonic_time(:microsecond),
-          {:cancel, reason, state.gate_snapshot.certainty, state.reducer.started_us}
-        )
+      %{committed: _committed} = ended ->
+        ended
+
+      state ->
+        cancelled(state, reason)
     end
+  end
+
+  # An attempt that lost to another did so before its deadline, however late it is stopped.
+  defp cancelled(%{gate_snapshot: gate, reducer: reducer} = state, reason) do
+    at_us = if reason == :superseded, do: min(now_us(), reducer.deadline_us - 1), else: now_us()
+    end_attempt(state, at_us, {:cancel, reason, gate.certainty, reducer.started_us})
   end
 
   defp drain_until_marker(state, marker) do

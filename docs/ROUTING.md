@@ -536,19 +536,23 @@ Off by default. With [`hedge_after_ms`](CONFIGURATION.md#hedged-reads) set, a re
 - does not set `hedge: false`
 - has a closed circuit and is not resting after a rate limit
 - supports the method and its parameters, and has not refused the method
-- for a read that follows the head, has a known head no older than the first provider's
-- for `eth_getLogs`, has a known block span that covers the range, both ends of which resolve to block numbers, and a known head at or past the range's end. A provider that is behind can answer a log search with an empty list.
+- for a read of `latest`, has a known head no older than the first provider's
+- for `eth_getLogs`, has a known block span that covers the range, both ends of which resolve to block numbers
+- for `eth_getLogs` and `eth_getBlockReceipts`, has a known head at or past the range's end or the block. A provider that is behind can answer either with an empty list.
+
+A log search or block-receipts read that doesn't name its blocks by number is never hedged, since no known height shows which provider can answer it. Neither is a read of `safe`, `finalized` or `pending`: two providers with the same newest block can still differ on those.
 
 If no candidate fits when the wait ends, the read carries on without a hedge and does not look again.
 
-**It counts as one of the read's sends.** A read sends at most three requests, and a hedge goes out only while one send would be left after it. It passes the same admission, circuit and capacity checks as any attempt, and appears in telemetry and the read's attempts with its own outcome.
+**It counts as one of the read's sends.** A hedge never raises the limit a read has without it, normally three, and goes out only while one send would be left after it. It passes the same admission, circuit and capacity checks as any attempt, and appears in telemetry and the read's attempts with its own outcome.
 
 **A failed hedge never ends the read.** The walk goes on with the attempt that is still out, or the next candidate.
 
 - A hedge that never left Lasso costs no send and leaves its provider's ordinary turn in place.
 - A hedge that timed out, found the block missing or was refused for its rate leaves that turn in place only when no other provider is ready to be sent to. The read can then ask the same provider again.
 - Any other failed hedge was its provider's turn, and the walk moves past it. If its error is the last result the read has, that is what the client gets.
-- A null block is never returned from a hedge while another provider that is ready is known to have reached that block. The read then asks that provider next, and returns what it says.
+- A null block is never returned from a hedge while another provider is known to have reached that block. If one of those providers is ready, the read asks only them next. If none is, the hedge's provider keeps its ordinary turn.
+- When the first provider answers null while the hedge is out at a provider known to have the block, the read waits for the hedge, which takes the place of the [extra attempt](#missing-block-failover) such a null gets.
 
 **The cancelled attempt** counts as neither a failure nor a success for its provider. Its circuit, latency evidence and rate-limit state do not move, and its connection and capacity are released.
 
@@ -556,7 +560,7 @@ If no candidate fits when the wait ends, the read carries on without a hedge and
 
 - Because a cancelled attempt is neutral, a hanging provider is not pushed down by the reads hedged away from it. While it hangs and stays first, each read waits `hedge_after_ms` and costs one extra request.
 - With hedging on, a read can fail when the first provider hangs, the extra request fails (it times out, finds the block missing or is rate limited), and the last provider looks ready but is broken, though a second try at the hedged one might have worked. The client gets an error, never an empty answer in its place.
-- A read that follows the head is not hedged to a provider with no known head, nor a log search to one with no known head or no known span.
+- A read of `latest`, a log search or a block-receipts read is not hedged to a provider with no known head, nor a log search to one with no known span.
 
 ## Configuration Reference
 

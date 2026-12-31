@@ -14,6 +14,8 @@ defmodule Lasso.RPC.HedgePolicy do
   alias LassoCore.{Analysis, Request}
   alias LassoCore.Engine.Hedge
 
+  @empty_when_behind ["eth_getLogs", "eth_getBlockReceipts"]
+
   @doc "How long this read's first provider gets before a hedge, or `:none` when it takes none."
   def after_us(
         %{
@@ -82,18 +84,16 @@ defmodule Lasso.RPC.HedgePolicy do
     end
   end
 
-  # A provider that is behind answers a log search with an empty list, but any other read of a
-  # numbered block with an error or a null, which never ends the read.
+  # A provider that is behind answers these with an empty list, so they need a known height. It
+  # answers any other read of a numbered block with an error or a null, which never ends the read.
+  # Equal heads say nothing about which block two providers call safe or finalized.
   defp needed_head(%{method: method, block_facts: facts} = ctx, first) do
-    moving? =
-      Analysis.selector_class(method, facts) == :moving or
-        match?(%{range: {_from, {:tag, _, nil}}}, facts)
-
     case HeadSuitability.requirement(method, facts, nil) do
-      {:request_height, height} when method == "eth_getLogs" -> height
+      {:request_height, height} when method in @empty_when_behind -> height
+      _no_height when method in @empty_when_behind -> :unknown
       {:request_height, _height} -> :any
-      nil when not moving? -> :any
-      _at_head -> head(ctx, first) || :unknown
+      :at_head -> head(ctx, first) || :unknown
+      nil -> if Analysis.selector_class(method, facts) == :moving, do: :unknown, else: :any
     end
   end
 

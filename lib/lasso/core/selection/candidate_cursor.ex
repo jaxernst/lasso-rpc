@@ -375,21 +375,39 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   @spec exclude_provider(t(), String.t()) :: t()
   def exclude_provider(%__MODULE__{} = cursor, provider_id) when is_binary(provider_id) do
     ReplayProbe.operation :exclude_provider, cursor, [provider_id] do
-      %{
-        cursor
-        | excluded_fallback:
-            if(cursor.excluded_fallback && cursor.excluded_fallback.provider_id != provider_id,
-              do: cursor.excluded_fallback
-            ),
-          pinned: Enum.reject(cursor.pinned, &(&1.provider_id == provider_id)),
-          effect_context: exclude_preview(cursor.effect_context, provider_id),
-          descriptors:
-            Enum.reject(cursor.descriptors, &(descriptor_provider_id(&1) == provider_id)),
-          supported_deferred: reject_queued_provider(cursor.supported_deferred, provider_id),
-          unsupported_deferred: reject_queued_provider(cursor.unsupported_deferred, provider_id),
-          excluded_provider_ids: MapSet.put(cursor.excluded_provider_ids, provider_id)
-      }
+      cursor
+      |> reject(fn {id, _instance, _transport} -> id == provider_id end)
+      |> Map.update!(:excluded_provider_ids, &MapSet.put(&1, provider_id))
     end
+  end
+
+  @doc "Keeps only these instance and transport pairs, also once the catalog changes."
+  @spec only(t(), [{String.t(), :http | :ws}]) :: t()
+  def only(%__MODULE__{} = cursor, routes) do
+    others =
+      for %{id: id, instance_id: instance} <- cursor.plan.providers,
+          not List.keymember?(routes, instance, 0),
+          into: cursor.excluded_provider_ids,
+          do: id
+
+    cursor
+    |> reject(fn {_id, instance, transport} -> {instance, transport} not in routes end)
+    |> Map.put(:excluded_provider_ids, others)
+  end
+
+  defp reject(cursor, out?) do
+    channel_out? = &out?.(channel_identity(&1))
+    fallback = cursor.excluded_fallback
+
+    %{
+      cursor
+      | excluded_fallback: if(fallback && not channel_out?.(fallback), do: fallback),
+        pinned: Enum.reject(cursor.pinned, channel_out?),
+        effect_context: reject_preview(cursor.effect_context, channel_out?),
+        descriptors: Enum.reject(cursor.descriptors, &out?.(descriptor_identity(&1))),
+        supported_deferred: reject_queued(cursor.supported_deferred, channel_out?),
+        unsupported_deferred: reject_queued(cursor.unsupported_deferred, channel_out?)
+    }
   end
 
   @doc "Removes dispatched provider and transport pairs from a freshly built cursor."
@@ -455,10 +473,10 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   defp descriptor_identity({:ranked, provider, transport}),
     do: {provider.id, provider.instance_id, transport}
 
-  defp exclude_preview(%{steer_preview: channels} = context, provider_id),
-    do: %{context | steer_preview: Enum.reject(channels, &(&1.provider_id == provider_id))}
+  defp reject_preview(%{steer_preview: channels} = context, out?),
+    do: %{context | steer_preview: Enum.reject(channels, out?)}
 
-  defp exclude_preview(context, _provider_id), do: context
+  defp reject_preview(context, _out?), do: context
 
   defp scan(%__MODULE__{pinned: [channel | rest]} = cursor),
     do: {:ok, channel, %{cursor | pinned: rest}}
@@ -981,10 +999,9 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
     "#{descriptor_provider_id(descriptor)}:#{transport}"
   end
 
-  defp reject_queued_provider(queues, provider_id) do
+  defp reject_queued(queues, out?) do
     Map.new(queues, fn {tier, queue} ->
-      filtered = queue |> :queue.to_list() |> Enum.reject(&(&1.provider_id == provider_id))
-      {tier, :queue.from_list(filtered)}
+      {tier, queue |> :queue.to_list() |> Enum.reject(out?) |> :queue.from_list()}
     end)
   end
 end

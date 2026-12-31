@@ -60,10 +60,12 @@ defmodule LassoCore.Engine do
   the other attempt, which is then neither a failure nor a success for its route. A hedge that
   ends without one never ends the request. `LassoCore.Engine.Hedge.ended/1` says what becomes
   of it. `{:cancel, id, :ask_again}` drops the result and the cursor offers its route as before;
-  `{:cancel, id, {:spent, routes}}` drops it, its route takes no other send and one of `routes`
-  goes next. Any other result is kept, and when the walk next needs a candidate the Engine takes
+  `{:cancel, id, {:spent, routes}}` drops it, its route takes no other send and only `routes` may
+  go next. Any other result is kept, and when the walk next needs a candidate the Engine takes
   it up as that try with `{:take, id}` instead of sending again; the runner then reports the full
   result under the same ID. A walk whose own attempt failed waits for a hedge that is still out.
+  Missing-block recovery sends as it would alone, unless the runner reports `:already_sent`: the
+  hedge is out on one of the recovery's routes, and is then the recovery attempt.
   A `{:cancel, id, reason}` for a kept result releases it.
 
   A `settle: {:log_quorum, settings}` policy settles a numeric `eth_getLogs` range of at least
@@ -342,6 +344,15 @@ defmodule LassoCore.Engine do
     advance(state, now_us)
   end
 
+  # The hedge is already out on a route that has the block, so the null waits for it.
+  defp record(
+         %{sends: sends, deadline_us: deadline} = state,
+         _id,
+         {:predispatch, binding, :already_sent, _},
+         _now_us
+       ),
+       do: {%{state | sends: sends - 1, binding: binding}, [{:timer, deadline}]}
+
   defp record(%{sends: sends} = state, _id, {:predispatch, _, reason, retry_ms}, now_us) do
     state = blocked(%{state | sends: sends - 1}, reason, retry_ms, now_us)
     advance(state, now_us)
@@ -397,7 +408,12 @@ defmodule LassoCore.Engine do
   defp fallback(state, order, now_us),
     do: advance(%{state | binding: {:next, {:fallback, order}}}, now_us)
 
-  defp recover(%{deadline_us: cutoff, sends: sends, max_sends: cap} = state, id, routes, now_us) do
+  defp recover(
+         %{deadline_us: cutoff, sends: sends, max_sends: cap, kept: kept} = state,
+         id,
+         routes,
+         now_us
+       ) do
     deadline = cutoff - @recovery_margin_us
 
     cond do
@@ -408,14 +424,15 @@ defmodule LassoCore.Engine do
         finish(state, {:attempt, id}, {:recovery_declined, :deadline_denied})
 
       true ->
-        {state, cancels} = cancel_others(state, :winner)
-        state = %{state | original: {:attempt, id}, deadline_us: deadline}
+        cancels = :lists.map(fn kept_id -> {:cancel, kept_id, :winner} end, kept)
+        state = %{state | original: {:attempt, id}, deadline_us: deadline, kept: []}
         {state, commands} = advance(%{state | binding: {:next, {:recover, routes}}}, now_us)
         {state, cancels ++ commands}
     end
   end
 
-  defp advance(%{pending: [], side: [{_id, :hedge}]} = state, _now_us), do: {state, []}
+  defp advance(%{pending: [], side: [{_id, :hedge}], original: :none} = state, _now_us),
+    do: {state, []}
 
   defp advance(%{pending: [], kept: [id]} = state, _now_us),
     do: {%{state | pending: [id], kept: [], binding: :next}, [{:take, id}]}
@@ -520,18 +537,36 @@ defmodule LassoCore.Engine do
 
   defp hedged(state, id, {:ok, _route}, _now_us), do: finish(state, {:attempt, id}, :winner)
 
-  defp hedged(%{pending: pending, sends: sends} = state, id, result, now_us) do
+  # A null waited for this hedge, which was the read's try at a route that has the block, unless
+  # it never left Lasso.
+  defp hedged(%{pending: [], original: original} = state, id, result, now_us)
+       when original != :none do
+    if released?(result),
+      do: dropped(state, id, result, now_us),
+      else: finish(%{state | kept: [id]}, original, :winner)
+  end
+
+  defp hedged(state, id, result, now_us), do: dropped(state, id, result, now_us)
+
+  defp dropped(%{pending: pending, sends: sends} = state, id, result, now_us) do
     state = if released?(result), do: %{state | sends: sends - 1}, else: state
 
-    {state, dropped} =
+    {state, cancels} =
       case Hedge.ended(result) do
         :keep -> {%{state | kept: [id]}, []}
+        {:spent, _} = reason -> {unsteered(state), [{:cancel, id, reason}]}
         reason -> {state, [{:cancel, id, reason}]}
       end
 
     {state, commands} = if pending == [], do: advance(state, now_us), else: {state, []}
-    {state, dropped ++ commands}
+    {state, cancels ++ commands}
   end
+
+  # An order made before the walk was left only its named routes would bring the others back.
+  defp unsteered(%{binding: {:next, {:fallback, {:steered, _, _}}}} = state),
+    do: %{state | binding: {:next, {:fallback, []}}}
+
+  defp unsteered(state), do: state
 
   defp settle(state, {:local, reason}),
     do: finish(state, choose_error(state, reason), {:settled, reason})
