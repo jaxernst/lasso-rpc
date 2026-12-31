@@ -114,6 +114,39 @@ ws://host/ws/rpc/profile/:profile/provider/:provider_id/:chain
 | `newHeads` | `["newHeads"]` | New block headers |
 | `logs` | `["logs", {"address":"0x...", "topics":["0x..."]}]` | Log events matching filter |
 
+### Subscription Errors
+
+When no provider can start an `eth_subscribe`, Lasso returns `-32000` with one of these reasons:
+
+| `data.reason` | Meaning | Retry |
+|---------------|---------|-------|
+| `no_websocket_provider` | No provider the chain uses for `eth_subscribe` has a WebSocket URL. A provider the [`eth_subscribe` route](ROUTING.md#routes) leaves out doesn't count, nor does a reserved one no such route names. Lasso replies at once. | No. It is permanent until the configuration changes. |
+| `timeout` | No provider started the subscription within about four seconds. | Yes |
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "error": {
+    "code": -32000,
+    "message": "No provider this chain uses for eth_subscribe has a WebSocket URL, so subscriptions aren't available.",
+    "data": {"reason": "no_websocket_provider"}
+  }
+}
+```
+
+`no_websocket_provider` depends on configuration only, never on a provider's
+health. While a WebSocket provider is connecting, refused, resting or behind an
+open circuit, Lasso keeps trying to start the subscription and returns `timeout`
+if none starts in time.
+
+When every WebSocket provider declares `eth_subscribe` unsupported or leaves it
+out of `supported_methods`, Lasso returns `-32601` at once. When a route covers
+`eth_subscribe`, those providers are left out of it, and the reply is
+`no_websocket_provider` if no other one has a WebSocket URL.
+
+A subscription pinned to a provider without a WebSocket URL returns `-32602`.
+
 ### Unsubscribe
 
 ```json
@@ -360,7 +393,7 @@ The `websocket_url` mirrors the HTTP request path — for example, a request to
 | `-32601` | Method not found, not supported on this transport, or rejected by every upstream the request reached |
 | `-32602` | Invalid params (unsupported chain, missing chain_id) |
 | `-32603` | Internal error |
-| `-32000` | Server error (for example, upstream rate limiting or exhausted routing) |
+| `-32000` | Server error (for example, upstream rate limiting or exhausted routing). For `eth_subscribe`, `data.reason` says whether a retry can help; see [subscription errors](#subscription-errors) |
 | `-32005` | All eligible routes exhausted their configured outbound request budgets (`data.reason: "upstream_request_budget_exhausted"`, `data.retry_after_ms` gives the earliest refill), a local response-size/framing limit, or a known `eth_getLogs` range/result limit. The latter returns `data.reason: "log_range_too_large"` and `data.action: "reduce_block_range"`; retry with a narrower range. When Lasso's own response-size cap refuses a one-block or `blockHash` read, the action is `"narrow_filter"`; retry with a narrower address or topics filter. An upstream's refusal of such a read returns `-32006` without this advice. Exhaustion preserves the range advice across later timeouts and rate limits, without their retry delays. `data.max_block_range` is a cap measured as `toBlock - fromBlock`, like `capabilities.limits.max_block_range`, or `null` when none is known; a `narrow_filter` error has no `max_block_range` key. Lasso's own response-size cap adds `data.limit_fired: "response_volume"`. When every provider's declared cap refuses the range and Lasso answers without a send, it is the largest declared cap, the widest range any provider serves. When upstreams refused the range after it was sent, it is the widest cap a refusing upstream stated, named only when narrower than the request; see [log range exhaustion](RPC_STANDARDS.md#log-range-exhaustion). These limits do not penalize upstream reliability. |
 | `-32008` | Local transport capacity unavailable before dispatch; eligible routes may be retried |
 
