@@ -28,3 +28,16 @@
                   baseline_path => capacity,
                   classification_path => transaction_outcome,
                   'shared_control?' => false,control_category => quota}}}.
+%% A contract's revert fails over as an unlisted rejection, so it rests no provider.
+{classify,[3,<<"execution reverted: daily quota exceeded">>],{ok,{failover,other}}}.
+{classify,[3,<<"daily quota exceeded">>],{ok,{failover,other}}}.
+{classify,[-32000,<<"execution reverted: daily quota exceeded">>],{ok,{failover,other}}}.
+{classify,[-32600,<<"execution reverted: daily quota exceeded">>],{ok,{failover,other}}}.
+{classify,[-32005,<<"execution reverted: rate limit">>],{ok,{failover,other}}}.
+{classify,[-32000,<<"daily quota exceeded">>,<<"0x08c379a000">>],{ok,{failover,other}}}.
+{classify,[-32000,<<"daily quota exceeded">>,#{<<"data">> => <<"0x08c379a000">>}],{ok,{failover,other}}}.
+%% A provider's own quota still counts, and a revert's stop rules still stop.
+{classify,[-32000,<<"daily quota exceeded">>],{ok,{failover,capacity}}}.
+{classify,[-32005,<<"Daily quota exceeded. Your account reverted to the free tier.">>],{ok,{failover,capacity}}}.
+{classify,[-32000,<<"Monthly request quota exceeded">>,#{<<"retry_after">> => 2}],{ok,{failover,capacity}}}.
+{classify,[3,<<"nonce too low">>],{ok,{stop,nonce_low}}}.

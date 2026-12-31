@@ -43,7 +43,12 @@ nothing, leaves upstream health/circuits/cooldowns unchanged, and permits anothe
 eligible route even for methods that cannot replay after dispatch. Transaction
 provider restrictions still apply. If every eligible route is budget-refused,
 return `-32005` with `data.reason: "upstream_request_budget_exhausted"` and
-`data.retry_after_ms` for the earliest refill. Mixed failures follow ordinary
+`data.retry_after_ms` for the earliest refill. The exception is a transaction
+send under a [`sends` route](CONFIGURATION.md#routes-and-reserved-providers), raw,
+private or bundle, that was sent to no upstream: return `-32000` with
+`data.reason: "transaction_providers_unavailable"`, `data.retryable: true`,
+`data.upstream_attempts: 0` and the same `data.retry_after_ms`; see
+[route errors](API_REFERENCE.md#route-errors-and-metadata). Mixed failures follow ordinary
 exhaustion rules; existing `eth_getLogs` range advice retains precedence.
 
 ## Log range exhaustion
@@ -103,7 +108,7 @@ for this block; history may not be retained" and no advice data. Upstream
 narrowing instructions are not forwarded for these one-block refusals. A query
 from block N through N+1 selects two blocks and can still be narrowed.
 
-Rate limits and exhausted request budgets also return `-32005`; the range
+Rate limits and exhausted request budgets can also return `-32005`; the range
 error is told apart by `data.reason` and its message, and waiting does not
 resolve it.
 

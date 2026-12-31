@@ -194,7 +194,7 @@ their upstreams are observed only when clients read the head.
 Rounds run at the shortest HTTP poll interval among the chain's upstreams. For a
 polled upstream that is the head poll interval, twice the block time and at least
 5 s by default; for one that newHeads feeds, it is the backup interval, three
-times the head poll interval. On a 2 s chain the lag passes 2 within two rounds
+times the head poll interval, while its HTTP circuit is closed. On a 2 s chain the lag passes 2 within two rounds
 of a freeze, so the lag rule fires about 20 s after it when any of the chain's
 upstreams is polled, and about 16 to 31 s after it when newHeads feeds every
 upstream and rounds run every 15 s, depending on where the freeze falls between
