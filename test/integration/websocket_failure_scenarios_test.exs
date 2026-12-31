@@ -28,9 +28,11 @@ defmodule Lasso.Integration.WebSocketFailureScenarioTest do
     # Configure test to use MockWSClient
     original_ws_client = Application.fetch_env!(:lasso, :ws_client_module)
     Application.put_env(:lasso, :ws_client_module, TestSupport.MockWSClient)
+    Application.put_env(:lasso, :ws_refusal_retry_ms, 1_000)
 
     on_exit(fn ->
       Application.put_env(:lasso, :ws_client_module, original_ws_client)
+      Application.delete_env(:lasso, :ws_refusal_retry_ms)
     end)
 
     :ok
@@ -39,31 +41,47 @@ defmodule Lasso.Integration.WebSocketFailureScenarioTest do
   # A stable socket passed the stability mark before the close; an unstable one never did.
   for {stability, rows} <- [
         stable: [
-          {1002, "Protocol error", :terminal},
-          {1008, "Authentication failed api_key=fixture_secret_0123456789", :terminal},
-          {4003, "Unauthorized authorization: Bearer abc123 password=\"two words\"", :terminal},
-          {4003, ~s({"error":"Unauthorized","token":"abc123"}), :terminal},
-          {4003, "Unauthorized auth=abc123", :terminal},
-          {1000, "Normal close pass=abc123", :reconnect},
-          {1009, "Message too big", :reconnect},
-          {4000, "Server restarting", :reconnect},
-          {1008, "Too many connections", :rate_limited},
-          {4008, "Too many connections", :reconnect},
-          {4429, "Rate limit exceeded", :reconnect},
-          {4429, "Unauthorized", :terminal}
+          {1002, "Protocol error", :unmatched, :terminal},
+          {1008, "Authentication failed api_key=fixture_secret_0123456789", :auth, :terminal},
+          {4003, "Unauthorized authorization: Bearer abc123 password=\"two words\"", :auth,
+           :terminal},
+          {4003, ~s({"error":"Unauthorized","token":"abc123"}), :auth, :terminal},
+          {4003, "Unauthorized auth=abc123", :auth, :terminal},
+          {1000, "Normal close pass=abc123", :unmatched, :reconnect},
+          {1009, "Message too big", :unmatched, :reconnect},
+          {4000, "Server restarting", :unmatched, :reconnect},
+          {1008, "Too many connections", :capacity, :rate_limited},
+          {1008, "Limit exceeded, try again later", :capacity, :rate_limited},
+          {1008, "Invalid api key: limit exceeded", :auth, :terminal},
+          {1008, "Missing API key: limit exceeded", :auth, :terminal},
+          {1008, "API key is required: limit exceeded", :auth, :terminal},
+          {1008, "Missing API token: limit exceeded", :auth, :terminal},
+          {1008, "Missing API token", :auth, :terminal},
+          {1008, "Missing API key", :auth, :terminal},
+          {1008, "API key limit exceeded", :capacity, :rate_limited},
+          {1008, "API token limit exceeded", :capacity, :rate_limited},
+          {1013, "Missing API token", :auth, :rate_limited},
+          {1008, "Policy violation", :unmatched, :slow_retry},
+          {1003, "Unsupported data", :unmatched, :slow_retry},
+          {4008, "Too many connections", :capacity, :reconnect},
+          {4008, "Limit exceeded", :capacity, :reconnect},
+          {4429, "Rate limit exceeded", :capacity, :reconnect},
+          {4429, "Unauthorized", :auth, :terminal}
         ],
         unstable: [
-          {4008, "Too many connections", :rate_limited},
-          {4008, "Unauthorized: too many connections", :terminal},
-          {4429, "Rate limit exceeded", :rate_limited},
-          {4429, "", :rate_limited}
+          {4008, "Too many connections", :capacity, :rate_limited},
+          {4008, "Unauthorized: too many connections", :auth, :terminal},
+          {4008, "Limit exceeded", :capacity, :rate_limited},
+          {4008, "API key limit exceeded", :capacity, :rate_limited},
+          {4429, "Rate limit exceeded", :capacity, :rate_limited},
+          {4429, "", :unmatched, :rate_limited}
         ]
       ],
-      {code, reason, recovery} <- rows do
-    @tag ws_close: {code, reason, stability, recovery}
+      {code, reason, matched, recovery} <- rows do
+    @tag ws_close: {code, reason, stability, matched, recovery}
     @tag timeout: 90_000
     test "remote close #{code}/#{reason} on a #{stability} socket uses #{recovery}", c do
-      {code, reason, stability, recovery} = c.ws_close
+      {code, reason, stability, matched, recovery} = c.ws_close
       setup_providers([%{id: "close_healthy", profile: "public", behavior: :healthy}])
       assert_rpc_and_health(c.chain)
 
@@ -88,6 +106,12 @@ defmodule Lasso.Integration.WebSocketFailureScenarioTest do
           match: [provider_id: endpoint.id]
         )
 
+      {:ok, disconnected} =
+        TelemetrySync.attach_collector(
+          [:lasso, :websocket, :disconnected],
+          match: [provider_id: endpoint.id]
+        )
+
       log =
         ExUnit.CaptureLog.capture_log(fn ->
           TestSupport.MockWSClient.disconnect(transport, {:remote, code, reason})
@@ -102,6 +126,11 @@ defmodule Lasso.Integration.WebSocketFailureScenarioTest do
 
       status = Lasso.Providers.InstanceState.read_socket_status(instance)
       assert status.last_close.recovery == recovery
+      assert status.last_close.matched == matched
+
+      assert {:ok, _, %{code: ^code, matched: ^matched}} =
+               TelemetrySync.await_event(disconnected, timeout: 2_000)
+
       assert status.last_close.reconnect_scheduled? == (recovery != :terminal)
       assert byte_size(status.last_close.reason) <= 123
       assert is_integer(status.last_close.observed_at_ms)
@@ -110,6 +139,13 @@ defmodule Lasso.Integration.WebSocketFailureScenarioTest do
       for secret <- ["fixture_secret_0123456789", "abc123", "two words"] do
         refute log =~ secret
         refute status.last_close.reason =~ secret
+      end
+
+      if recovery == :slow_retry do
+        assert {:ok, %{delay_ms: delay}, %{reason: :refused}} =
+                 TelemetrySync.await_event(scheduled, timeout: 2_000)
+
+        assert delay in 1_000..1_100
       end
 
       cond do
@@ -158,6 +194,7 @@ defmodule Lasso.Integration.WebSocketFailureScenarioTest do
       end
 
       TelemetrySync.stop_collector(scheduled)
+      TelemetrySync.stop_collector(disconnected)
       assert_rpc_and_health(c.chain)
       for {name, pid} <- owners, do: assert(Process.whereis(name) == pid and Process.alive?(pid))
       assert Process.alive?(connection)

@@ -34,6 +34,7 @@ defmodule Lasso.Config.FileSchema do
   @capabilities %{
     "unsupported_categories" => {:list, :string},
     "unsupported_methods" => {:list, :string},
+    "supported_methods" => {:list, :string},
     "limits" => %{
       "max_block_range" => :nonnegative,
       "history_from" => :history_from,
@@ -48,6 +49,8 @@ defmodule Lasso.Config.FileSchema do
          "category" => :string
        }}
   }
+  # The longest method timeout a chain can set.
+  @max_timeout_ms 300_000
   @routes {:routes, %{"only" => {:list, :string}, "prefer" => {:list, :string}}}
   @provider %{
     "id" => :slug,
@@ -83,7 +86,9 @@ defmodule Lasso.Config.FileSchema do
     "block_time_ms" => :positive,
     "head_policy" => {:enum, ["off", "local", "global"]},
     "verify_logs" => :log_check_level,
+    "retry_null_latest" => :boolean,
     "routes" => @routes,
+    "timeouts" => {:map, :method, :timeout},
     "providers" => {:list, @provider},
     "monitoring" => @monitoring,
     "selection" => %{"max_lag_blocks" => :retired, "archival_threshold" => :nonnegative},
@@ -114,6 +119,13 @@ defmodule Lasso.Config.FileSchema do
   end
 
   def validate_legacy!(_body), do: invalid!("profile", "expected a mapping")
+
+  @doc "Whether a chain's `timeouts` pass the file's rules, for a profile published without a file."
+  @spec timeouts?(term()) :: boolean()
+  def timeouts?(timeouts) when is_map(timeouts),
+    do: Enum.all?(timeouts, fn {key, value} -> timeout_key?(key) and timeout?(value) end)
+
+  def timeouts?(_timeouts), do: false
 
   @spec validate_body!(term()) :: :ok
   def validate_body!(body) do
@@ -218,6 +230,9 @@ defmodule Lasso.Config.FileSchema do
         validate!(item, type, provider_path(path, item, index))
       end)
 
+  defp validate!("full", :log_check_level, path),
+    do: invalid!(path, "`full` isn't available in this release; use `off`")
+
   defp validate!(value, :log_check_level, path),
     do: validate!(value, {:enum, ChainConfig.log_check_levels()}, path)
 
@@ -233,6 +248,28 @@ defmodule Lasso.Config.FileSchema do
       if reason = ChainConfig.Routing.key_error(key), do: invalid!(key_path(path, key), reason)
       validate!(route, entry, key_path(path, key))
     end)
+  end
+
+  defp validate!(value, {:map, key_type, type}, path)
+       when is_map(value) and not is_struct(value) do
+    Enum.each(value, fn {key, field} ->
+      validate!(key, key_type, key_path(path, key))
+      validate!(field, type, key_path(path, key))
+    end)
+  end
+
+  defp validate!(value, :method, path) do
+    unless timeout_key?(value),
+      do: invalid!(path, ~s(expected a JSON-RPC method name, or "*" for every other method))
+  end
+
+  defp validate!(value, :timeout, path) do
+    unless timeout?(value),
+      do:
+        invalid!(
+          path,
+          "expected milliseconds from 1 to #{@max_timeout_ms}; found #{found_number(value)}"
+        )
   end
 
   # A retired field still loads so an upgrade never takes a profile offline; the
@@ -395,6 +432,10 @@ defmodule Lasso.Config.FileSchema do
 
   # Runtime input can key a map with any term, so a key that is not a string is shown
   # as one rather than interpolated.
+  defp timeout_key?(key), do: is_binary(key) and key =~ ~r/^(\*|[A-Za-z][A-Za-z0-9_]*)$/
+
+  defp timeout?(value), do: is_integer(value) and value > 0 and value <= @max_timeout_ms
+
   defp key_path(path, key) when is_binary(key), do: path <> "." <> key
   defp key_path(path, key), do: path <> "." <> inspect(key)
 
@@ -412,6 +453,7 @@ defmodule Lasso.Config.FileSchema do
   defp expected(:slug), do: "URL-safe identifier string"
   defp expected({:list, _}), do: "list"
   defp expected({:routes, _}), do: "mapping keyed by method name or sends"
+  defp expected({:map, :method, _}), do: "mapping keyed by method name"
   defp expected(type) when is_map(type), do: "mapping"
   defp expected(type), do: to_string(type)
 

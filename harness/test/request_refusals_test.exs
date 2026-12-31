@@ -1,5 +1,7 @@
 defmodule Lasso.Test.Harness.RequestRefusalsTest do
   use ExUnit.Case, async: false
+  alias Lasso.JSONRPC.Error, as: JError
+  alias Lasso.RPC.{RequestOptions, RequestPipeline}
   alias Lasso.Test.Harness.{Fleet, Rpc, Tenant}
 
   @moduletag :harness
@@ -24,7 +26,7 @@ defmodule Lasso.Test.Harness.RequestRefusalsTest do
   end
 
   @tag feature: ["core-routing-5"]
-  test "a pin the route's providers leave out is refused as not found" do
+  test "a pin to a provider its route leaves out for declaring the method unsupported is never sent" do
     world(~w(own paid), fn tenant, fleets ->
       Tenant.replace!(tenant, fleets.ordered,
         providers: %{"own" => %{"capabilities" => %{"unsupported_methods" => ["eth_getLogs"]}}},
@@ -33,10 +35,24 @@ defmodule Lasso.Test.Harness.RequestRefusalsTest do
 
       cursors = cursors(fleets)
       pinned = %{rpc_url: tenant.rpc_url <> "?provider=own"}
-      response = Rpc.call(pinned, "eth_getLogs", [%{"fromBlock" => "0x1", "toBlock" => "0x1"}])
+      params = [%{"fromBlock" => "0x1", "toBlock" => "0x1"}]
+      response = Rpc.call(pinned, "eth_getLogs", params)
 
-      assert %{"code" => -32_602, "message" => "Provider 'own' not found"} =
+      assert %{"code" => -32_601, "data" => %{"reason" => "unsupported_method"}} =
                response.body["error"]
+
+      # A URL pin is always strict, so a pin that allows failover goes through the pipeline.
+      options = %RequestOptions{
+        profile: tenant.profile,
+        strategy: :priority,
+        transport: :http,
+        timeout_ms: 2_000,
+        provider_override: "own",
+        failover_on_override: true
+      }
+
+      assert {:error, %JError{code: -32_602, message: "Provider 'own' not found"}, _ctx} =
+               RequestPipeline.execute_via_channels(31_337, "eth_getLogs", params, options)
 
       assert reached(fleets, cursors, "eth_getLogs") == []
     end)

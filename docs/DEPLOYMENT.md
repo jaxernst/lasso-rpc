@@ -239,7 +239,8 @@ distribution port, uses the node ID `local`, generates a `SECRET_KEY_BASE` on
 each boot, and writes benchmark snapshots under the release's `tmp` directory
 (`RELEASE_TMP` moves it). Commands that reach the running node over
 distribution (`rpc`, `remote`, `stop`, `restart`, `pid` and `reload`) report
-that distribution is off; stop the node with SIGTERM.
+that `RELEASE_COOKIE` is not set. Stop the node by pressing Ctrl-C twice in its
+terminal, or with SIGTERM.
 
 Setting `RELEASE_COOKIE` turns distribution on, in a release and in the
 container image. Without it a node runs alone, whatever `CLUSTER_DNS_QUERY` or
@@ -316,6 +317,13 @@ it is, its download returns 404; use the previous release or try again later.
 Download, check and start the Linux archive with the commands in the
 [README Quick Start](../README.md#quick-start). For Linux aarch64, use
 `linux-aarch64` in place of `linux-x86_64`.
+
+To let only this machine call Lasso, start it with
+`LASSO_BIND_ADDRESS=127.0.0.1`. In a systemd service, put
+`Environment=LASSO_BIND_ADDRESS=127.0.0.1` in the unit file. To listen on one
+interface, give that interface's address, and use it for local requests and
+health checks too. Without the setting, Lasso answers on every IPv4 address, and
+it has no login. v0.17.0 and earlier ignore the setting.
 
 The node serves the bundled profiles on port 4000 with no environment variables,
 as described in [Launching a Native Release](#launching-a-native-release). See
@@ -565,7 +573,13 @@ curl --fail-with-body 'http://localhost:4000/api/ready?profile=my-app&chain=ethe
 
 The scoped check reads recent local routing state and makes no upstream request
 of its own. It can remain unavailable during startup until head monitoring
-observes a block. Protect both endpoints at the deployment boundary, and keep a
+observes a block. On a chain with a single provider it can stay HTTP 503
+for up to 10 minutes after the latest of repeated refusals, or for an hour after
+the latest HTTP 402 or reply that says the plan's allowance is used up, when it
+names no wait. Each new refusal can extend it. Don't
+take a node out of rotation on this check alone when its chain has one provider:
+without reads, the node can't notice that the provider is answering again until
+the rest runs out. Protect both endpoints at the deployment boundary, and keep a
 separate upstream-backed application probe for the exact method and workload
 you serve.
 
@@ -747,15 +761,19 @@ The dashboard aggregates data across all nodes for unified observability with re
 | `PHX_SCHEME` | No | External URL scheme | `https` in production |
 | `PHX_SERVER` | No | Starts the HTTP server; production already enables it in `config/prod.exs` | Enabled in production |
 | `PORT` | No | HTTP listener port | `4000` |
+| `LASSO_BIND_ADDRESS` | No | IPv4 or IPv6 address a release's HTTP listener binds, such as `127.0.0.1` or `::1` for a node only this machine calls. A value that is not an address fails startup; an empty value counts as unset. v0.17.0 and earlier ignore the setting. It does not move the EPMD port (4369) and distribution port a node opens when distribution is on; a node started without `RELEASE_COOKIE` opens neither (see [Launching a Native Release](#launching-a-native-release)). In the Docker image, the health check asks `127.0.0.1`, so any address that doesn't accept `127.0.0.1`, such as `::1` or the container's own, reports unhealthy, and `127.0.0.1` leaves the published port unreachable, because Docker forwards it to the container's own address. | Every IPv4 address (`0.0.0.0`) |
 | `LASSO_NODE_ID` | With distribution | Unique node identifier | `"local"` |
 | `LASSO_DATA_DIR` | No | Base directory for profiles and snapshots | `/data` in Docker; unset outside Docker |
 | `LASSO_PROFILES_DIR` | No | Profile YAML directory; overrides the data directory | The release's `config/profiles` outside Docker |
 | `LASSO_SNAPSHOTS_DIR` | No | Snapshot directory, selected at runtime | `$RELEASE_TMP/benchmark_snapshots` for a release outside Docker |
 | `LASSO_VM_METRICS_ENABLED` | No | Set to `true` to enable VM metrics | `false` |
 | `LASSO_OTEL_ENABLED` | No | Enable optional tracing (`true`, `false`, `1`, or `0`); invalid values fail startup. See [Tracing](TRACING.md). | `false` |
+| `LASSO_HTTP_COMPRESSION` | No | Gzip HTTP RPC answers for clients that ask (`true`, `false`, `1`, or `0`). See [Compressed answers](CONFIGURATION.md#compressed-answers) | `false` |
 | `LASSO_HTTP_RESPONSE_HEAP_TUNING_ENABLED` | No | Use a larger short-lived heap while validating completed HTTP upstream responses; benchmark before enabling for latency-bound traffic | `false` |
+| `LASSO_MAX_BATCH_REQUESTS` | No | Most items in one HTTP or WebSocket JSON-RPC batch | `100` |
 | `LASSO_HTTP_POOL_SIZE` | No | Maximum HTTP/1 connections per upstream host and pool | `256` |
 | `LASSO_HTTP_POOL_COUNT` | No | Independent Finch pools per upstream host | `1` |
+| `LASSO_CORS_ORIGINS` | No | Browser sites whose pages may read HTTP answers. See [Browser origins](CONFIGURATION.md#browser-origins) | Any site |
 
 ### Clustering
 

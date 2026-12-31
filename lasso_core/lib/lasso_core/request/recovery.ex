@@ -1,7 +1,8 @@
 defmodule LassoCore.Request.Recovery do
   @moduledoc """
-  A missing numeric answer can use one extra send. A missing-block error can reorder
-  ordinary failover. Both use fresh head evidence from the current phase.
+  A missing numeric answer can use one extra send, and so can a null for the `latest` block on
+  a chain that asks for it. A missing-block error can reorder ordinary failover. All use fresh
+  head evidence from the current phase.
 
   Head evidence arrives as a list of route observations and the head band, with the answering
   route; a route is `{instance_id, transport}`. Of an answer the rules see its kind
@@ -26,6 +27,12 @@ defmodule LassoCore.Request.Recovery do
             height: {:some, integer()} | :none
           )
   @type head :: record(:head, observations: [observation()], band: integer())
+
+  @typedoc """
+  The block a request names: a numeric height, `latest` with whether the chain retries a null
+  for it, or nothing recovery uses.
+  """
+  @type selector :: {:some, integer()} | {:latest, boolean()} | :none
 
   @type steer_evidence :: :below_height | :reached_height | :unknown
   @type steer_decision :: {:proposed, boolean()} | {:no_fresh_evidence, :none}
@@ -113,8 +120,9 @@ defmodule LassoCore.Request.Recovery do
   Whether a client's answer starts a recovery, is declined for lack of evidence, or stands.
   Recovery needs a client request with no head policy and no recovery already running, a
   numeric height and a missing answer; it may use another instance whose fresh head reached
-  the height, or for empty logs only the peers that showed the gap. The answer and evidence
-  are as `missing/5` reads them.
+  the height, or for empty logs only the peers that showed the gap. A null block for `latest`
+  may instead use another instance whose fresh head is within the band of the highest one, when
+  the chain retries it. The answer and evidence are as `missing/5` reads them.
   """
   @spec assess(
           :client | :system,
@@ -122,7 +130,7 @@ defmodule LassoCore.Request.Recovery do
           boolean(),
           atom(),
           binary(),
-          {:some, integer()} | :none,
+          selector(),
           boolean(),
           {:some, {head(), Budget.endpoint_key()}} | :none
         ) ::
@@ -136,11 +144,15 @@ defmodule LassoCore.Request.Recovery do
     end
   end
 
-  def assess(_origin, _head_policy?, _recovering?, _kind, _method, _height, _checked?, _head),
+  def assess(:client, false, false, :success, method, {:latest, true}, true, head)
+      when method in @null_methods,
+      do: recover_latest(head)
+
+  def assess(_origin, _head_policy?, _recovering?, _kind, _method, _selector, _checked?, _head),
     do: :ordinary
 
   @type evidence ::
-          {binary(), :client | :system, boolean(), {:some, non_neg_integer()} | :none,
+          {binary(), :client | :system, boolean(), selector(),
            {:some, {head(), Budget.endpoint_key()}} | :none}
 
   @doc "Assesses a qualified success using its shape and captured head evidence."
@@ -158,6 +170,24 @@ defmodule LassoCore.Request.Recovery do
   defp shape_check(:null), do: :null_result
   defp shape_check(:empty_array), do: :empty_array
   defp shape_check(_shape), do: :other
+
+  # A provider counts as current when its fresh head is within the band of the highest.
+  defp recover_latest({:some, {head(observations: observations, band: band) = head, route}}) do
+    case :lists.foldl(&highest_fresh/2, :none, observations) do
+      {:some, highest} -> recovery(highest - band, fresh_peers(head, route, highest - band))
+      :none -> {:declined, :no_fresh_evidence}
+    end
+  end
+
+  defp recover_latest(:none), do: {:declined, :no_fresh_evidence}
+
+  defp highest_fresh(observation(fresh?: true, height: {:some, height}), {:some, highest}),
+    do: {:some, max(height, highest)}
+
+  defp highest_fresh(observation(fresh?: true, height: {:some, height}), :none),
+    do: {:some, height}
+
+  defp highest_fresh(_observation, highest), do: highest
 
   defp recovery(_height, []), do: {:declined, :no_fresh_evidence}
   defp recovery(height, routes), do: {:recover, height, routes}

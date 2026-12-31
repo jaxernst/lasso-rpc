@@ -11,10 +11,16 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   ## Health Writes
 
   Each successful poll writes `http_status: :healthy` to `{:health_block_sync, instance_id}`
-  in ETS and signals circuit breaker recovery. Failed polls write `http_status` as
-  `:degraded` (2+) or `:unhealthy` (5+). A poll whose dial the origin resolver refused
-  writes nothing and counts as no failure. This key is exclusively owned by HttpStrategy;
-  ProbeCoordinator writes to `{:health_probe, instance_id}` separately.
+  in ETS. Failed polls write `http_status` as `:degraded` (2+) or `:unhealthy` (5+). A poll
+  that Lasso refused before sending, because the origin resolver refused its dial,
+  admission refused its only route or its own request limits were full, writes nothing and
+  counts as no failure, unless its deadline had passed by then. An error that says nothing
+  about the upstream's health, such as a rate limit or a route that leaves this provider
+  out of `eth_blockNumber`, writes `:healthy`. A poll that went to another instance, because
+  a reload repointed its provider ID, writes nothing and counts as no failure. Stopping
+  deletes the key, as a provider that is no longer polled has no poll health. This key is
+  exclusively owned by HttpStrategy; ProbeCoordinator writes to
+  `{:health_probe, instance_id}` separately.
 
   ## Poll Telemetry
 
@@ -23,8 +29,10 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   deadline or transport failure after a certain dispatch. A poll refused
   locally or cancelled emits nothing. Measurements carry `duration_ms`.
   Metadata carries `chain_id`, `instance_id`, `transport`, `method`, `profile`,
-  `provider_id`, `observed_at_ms`, `outcome` (`:success` or `:error`),
-  `error_category` and the decoded `height` on success. `error_category` is
+  `provider_id`, `profiles`, `observed_at_ms`, `outcome` (`:success` or
+  `:error`), `error_category` and the decoded `height` on success. `profile` is
+  the one route the poll used; `profiles` is every profile that referenced the
+  instance when the poll started. `error_category` is
   the JSON-RPC error's category, `:invalid_result` for an answer that is not a
   quantity, `:other` for any other failure and `nil` on success. The event is
   emitted after the poll's head observation is sent, so a slow handler never
@@ -33,35 +41,44 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   ## Circuit Breaker Integration
 
   Goes through the shared HTTP circuit breaker keyed by `{instance_id, :http}`.
-  When the circuit is open, polling is skipped.
+  When the circuit is open, admission refuses the poll before it is sent.
   """
 
   @behaviour Lasso.BlockSync.Strategy
 
   require Logger
 
+  alias Lasso.Config.ConfigStore
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Support.ErrorClassification
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.JSONRPC.Quantity
   alias Lasso.Observations.{HeadObservation, HeadReference, HeadSnapshot}
-  alias Lasso.Providers.{Catalog, HeadEvidence, InstanceState}
+  alias Lasso.Providers.{Catalog, HeadEvidence, InstanceState, ObservationPolicy}
   alias Lasso.RPC.AttemptTerminal
   alias Lasso.RPC.AttemptTerminal.PredispatchFailure
-  alias Lasso.RPC.{RequestOptions, RequestPipeline, Response}
+  alias Lasso.RPC.{RequestContext, RequestOptions, RequestPipeline, Response, Selection}
 
   @default_poll_interval_ms 15_000
   @default_timeout_ms 3_000
   @max_consecutive_failures 3
   @degraded_threshold 2
   @unhealthy_threshold 5
-  @quota_exhaustion_poll_delay_ms :timer.hours(1)
+  # Refusals by the origin resolver and Lasso's own limits, before anything is sent.
+  @local_refusals [
+    :dial_refused,
+    :upstream_capacity,
+    :node_capacity,
+    :admission_unavailable,
+    :dispatch_tracker_unavailable
+  ]
 
   defmodule PollPlan do
     @moduledoc false
 
     @enforce_keys [
       :profile,
+      :profiles,
       :provider_id,
       :instance_id,
       :chain_id,
@@ -74,6 +91,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
 
     @type t :: %__MODULE__{
             profile: String.t(),
+            profiles: [String.t()],
             provider_id: String.t(),
             instance_id: String.t(),
             chain_id: pos_integer(),
@@ -128,7 +146,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
           poll_plan: PollPlan.t() | nil,
           poll_runner: (PollPlan.t() -> {:ok, non_neg_integer()} | {:error, term()}),
           route_resolver: (String.t(), pos_integer() ->
-                             {:ok, String.t(), String.t()} | {:error, term()}),
+                             {:ok, String.t(), String.t(), [String.t()]} | {:error, term()}),
           head_reference_resolver: (String.t(), pos_integer(), integer() ->
                                       [HeadReference.t()]),
           consecutive_failures: non_neg_integer(),
@@ -155,9 +173,10 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   end
 
   @impl true
-  def stop(%__MODULE__{poll_owner_pid: owner_pid, poll_owner_ref: owner_ref}) do
+  def stop(%__MODULE__{poll_owner_pid: owner_pid, poll_owner_ref: owner_ref} = state) do
     if owner_ref, do: Process.demonitor(owner_ref, [:flush])
     if is_pid(owner_pid) and Process.alive?(owner_pid), do: Process.exit(owner_pid, :kill)
+    :ets.delete(:lasso_instance_state, {:health_block_sync, state.instance_id})
     :ok
   end
 
@@ -233,14 +252,17 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   @doc """
   Starts a poll unless one is in flight. When `answer_to` names a round, the
   outcome is sent to it as `{:round_answer, ref, instance_id, interval_ms, result}`.
+  `started_at_us` is the monotonic microsecond the poll began, its send time for rests.
   """
-  @spec poll(t(), {pid(), reference()} | nil) :: {:polling | :busy, t()}
-  def poll(state, answer_to \\ nil)
+  @spec poll(t(), {pid(), reference()} | nil, integer()) :: {:polling | :busy, t()}
+  def poll(state, answer_to \\ nil, started_at_us \\ System.monotonic_time(:microsecond))
 
-  def poll(%__MODULE__{poll_owner_pid: owner_pid} = state, _answer_to) when is_pid(owner_pid),
-    do: {:busy, state}
+  def poll(%__MODULE__{poll_owner_pid: owner_pid} = state, _answer_to, _started_at_us)
+      when is_pid(owner_pid),
+      do: {:busy, state}
 
-  def poll(%__MODULE__{} = state, answer_to), do: {:polling, start_poll_owner(state, answer_to)}
+  def poll(%__MODULE__{} = state, answer_to, started_at_us),
+    do: {:polling, start_poll_owner(state, answer_to, started_at_us)}
 
   @spec set_poll_interval(t(), pos_integer()) :: t()
   def set_poll_interval(%__MODULE__{} = state, interval_ms)
@@ -249,10 +271,10 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
 
   ## Private Functions
 
-  defp start_poll_owner(state, answer_to) do
+  defp start_poll_owner(state, answer_to, started_at_us) do
     state = %{state | last_poll_started_ms: System.system_time(:millisecond)}
 
-    case build_poll_plan(state, state.parent, answer_to) do
+    case build_poll_plan(state, state.parent, answer_to, started_at_us) do
       {:ok, plan} ->
         parent = state.parent
         instance_id = state.instance_id
@@ -288,15 +310,15 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
     kind, reason -> {:error, {kind, reason}}
   end
 
-  defp build_poll_plan(state, caller_pid, answer_to) do
-    started_at_us = System.monotonic_time(:microsecond)
+  defp build_poll_plan(state, caller_pid, answer_to, started_at_us) do
     started_at_ms = System.system_time(:millisecond)
 
-    with {:ok, profile, provider_id} <-
+    with {:ok, profile, provider_id, profiles} <-
            state.route_resolver.(state.instance_id, state.chain_id) do
       {:ok,
        %PollPlan{
          profile: profile,
+         profiles: profiles,
          provider_id: provider_id,
          instance_id: state.instance_id,
          chain_id: state.chain_id,
@@ -434,6 +456,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
         transport: :http,
         method: "eth_blockNumber",
         profile: plan.profile,
+        profiles: plan.profiles,
         provider_id: plan.provider_id,
         observed_at_ms: outcome.observed_at_ms,
         outcome: result,
@@ -456,6 +479,32 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   end
 
   defp dispatched_to_plan?(_ctx, _plan), do: false
+
+  # A route that leaves this provider out of `eth_blockNumber` refuses every poll, so keeping
+  # its health row would leave an unhealthy provider no way to recover.
+  defp refused_before_send?(%JError{category: category}, %{terminal_attempt_fact: nil})
+       when category in [:invalid_params, :method_not_found],
+       do: false
+
+  # Admission (an open or busy circuit, chain identity, provider capacity) refused the only
+  # route, so nothing reached the upstream. A deadline spent before sending still counts.
+  defp refused_before_send?(_reason, %{terminal_attempt_fact: nil} = ctx) do
+    RequestContext.dispatch_count(ctx) == 0 and
+      RequestContext.terminal_reason(ctx) != :deadline_exhausted
+  end
+
+  # The fact's own reason can't tell these from a failed TLS handshake or an unreachable host,
+  # which it also calls `:local` and which count against the upstream. The deadline can pass
+  # after the refusal is recorded.
+  defp refused_before_send?(
+         _reason,
+         %{terminal_attempt_fact: %PredispatchFailure{}, terminal_attempt_refusal: refusal} = ctx
+       ) do
+    refusal in @local_refusals and
+      RequestContext.terminal_reason(ctx) != :deadline_exhausted
+  end
+
+  defp refused_before_send?(_reason, _ctx), do: false
 
   defp dispatched?(%AttemptTerminal.Response{}), do: true
   defp dispatched?(%AttemptTerminal.InvalidResponse{}), do: true
@@ -482,14 +531,6 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
     if ErrorClassification.provider_health_failure?(category) do
       apply_health_failure(state, reason)
     else
-      if category == :rate_limit do
-        InstanceState.record_rate_limit(
-          state.instance_id,
-          :http,
-          rate_limit_ttl_ms(reason)
-        )
-      end
-
       write_health_success(state.instance_id)
       maybe_signal_recovery(state)
       %{state | consecutive_failures: 0}
@@ -522,22 +563,6 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   end
 
   defp maybe_signal_recovery(_state), do: :ok
-
-  defp rate_limit_ttl_ms(%JError{data: data} = error) do
-    retry_after_ms =
-      if is_map(data),
-        do: Map.get(data, :retry_after_ms) || Map.get(data, "retry_after_ms"),
-        else: nil
-
-    ttl_ms = valid_retry_after_ms(retry_after_ms)
-
-    if ErrorClassification.quota_exhausted?(error.message),
-      do: max(ttl_ms, @quota_exhaustion_poll_delay_ms),
-      else: ttl_ms
-  end
-
-  defp valid_retry_after_ms(value) when is_integer(value) and value > 0, do: value
-  defp valid_retry_after_ms(_value), do: 30_000
 
   defp write_health_success(instance_id) do
     :ets.insert(
@@ -581,30 +606,33 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
         failover_on_override: false,
         timeout_ms: timeout_ms,
         request_origin: :system,
-        request_id: "block-sync:#{plan.instance_id}:#{plan.started_at_us}"
+        request_id: "block-sync:#{plan.instance_id}:#{plan.started_at_us}",
+        plug_start_time: plan.started_at_us
       }
 
       case RequestPipeline.execute_owned(scope, plan.chain_id, "eth_blockNumber", [], opts) do
         {:ok, response, ctx} ->
-          %{
-            normalize_poll_outcome(decode_poll_response(response))
-            | dispatched: dispatched_to_plan?(ctx, plan)
-          }
-
-        # A poll whose dial the resolver refused sent nothing and says nothing about the upstream.
-        {:error, reason,
-         %{terminal_attempt_fact: %{__struct__: PredispatchFailure, reason: :dial_refused}}} ->
-          consume_poll_error(reason)
-          {:error, :local_refusal}
+          poll_outcome(decode_poll_response(response), ctx, plan)
 
         {:error, reason, ctx} ->
-          %{
-            normalize_poll_outcome({:error, consume_poll_error(reason)})
-            | dispatched: dispatched_to_plan?(ctx, plan)
-          }
+          if refused_before_send?(reason, ctx) do
+            consume_poll_error(reason)
+            {:error, :local_refusal}
+          else
+            poll_outcome({:error, consume_poll_error(reason)}, ctx, plan)
+          end
       end
     end
   end
+
+  # A reload can point the plan's provider ID at another instance before the request resolves
+  # it. That instance's answer or error says nothing about the planned one.
+  defp poll_outcome(_result, %{terminal_attempt_fact: %{identity: id}}, plan)
+       when id.upstream_instance_id != plan.instance_id,
+       do: {:error, :local_refusal}
+
+  defp poll_outcome(result, ctx, plan),
+    do: %{normalize_poll_outcome(result) | dispatched: dispatched_to_plan?(ctx, plan)}
 
   defp consume_poll_error(%JError{} = error) do
     Lasso.RPC.Response.Capacity.release(error, :poll_consumed)
@@ -654,23 +682,21 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
 
   defp resolve_route(instance_id, chain_id) do
     snapshot = Catalog.snapshot()
+    profiles = instance_id |> Catalog.get_instance_refs() |> Enum.sort()
 
-    route =
-      instance_id
-      |> Catalog.get_instance_refs()
-      |> Enum.sort()
-      |> Enum.find_value(fn profile ->
-        case Catalog.reverse_lookup_provider_id(profile, chain_id, instance_id) do
-          provider_id when is_binary(provider_id) -> {profile, provider_id}
-          _missing -> nil
-        end
-      end)
+    entries =
+      for profile <- profiles,
+          %{instance_id: ^instance_id, provider_id: provider_id} <-
+            Catalog.get_profile_providers(profile, chain_id),
+          do: {profile, provider_id}
+
+    route = Enum.find(entries, List.first(entries), &may_poll?(&1, chain_id))
 
     case route do
       {profile, provider_id}
       when not is_nil(snapshot) ->
         if Catalog.snapshot() == snapshot,
-          do: {:ok, profile, provider_id},
+          do: {:ok, profile, provider_id, profiles},
           else: {:error, :route_changed}
 
       nil ->
@@ -679,6 +705,20 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
       _stale ->
         {:error, :route_changed}
     end
+  end
+
+  # Entries that share an upstream can differ in what they ask for, allow and route, so the
+  # poll goes out under one whose configuration lets it through.
+  defp may_poll?({profile, provider_id}, chain_id) do
+    ObservationPolicy.polls_heads?(profile, chain_id, provider_id) and
+      match?({:ok, _, _, _}, poll_provider(profile, chain_id, provider_id))
+  end
+
+  defp poll_provider(profile, chain_id, provider_id) do
+    profile
+    |> Selection.capture(chain_id, ConfigStore.profile_admission(profile))
+    |> Selection.route("eth_blockNumber")
+    |> Selection.provider(provider_id)
   end
 
   defp remaining_timeout_ms(deadline_us) do

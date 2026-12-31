@@ -2,6 +2,7 @@ defmodule Lasso.Core.Streaming.ClientSubscriptionRegistryTest do
   use ExUnit.Case, async: false
 
   alias Lasso.Core.Streaming.{ClientSubscriptionRegistry, UpstreamSubscriptionPool}
+  alias Lasso.Testing.TelemetrySync
 
   @profile "test-client-registry"
   @chain_id 42_424
@@ -59,6 +60,23 @@ defmodule Lasso.Core.Streaming.ClientSubscriptionRegistryTest do
 
     assert_receive {:subscription_terminated, "sub-1", :continuity_exhausted}
     assert_receive {:subscription_terminated, "sub-2", :continuity_exhausted}
+
+    GenServer.stop(registry)
+  end
+
+  test "a dispatch reports how many subscriptions had the event handed to their connection" do
+    profile = "#{@profile}-delivered-#{System.unique_integer([:positive])}"
+    {:ok, registry} = ClientSubscriptionRegistry.start_link({profile, @chain_id})
+    {:ok, collector} = TelemetrySync.attach_collector([:lasso, :stream, :delivered])
+
+    :ok = ClientSubscriptionRegistry.add_client(profile, @chain_id, "sub-1", self(), @key)
+    :ok = ClientSubscriptionRegistry.add_client(profile, @chain_id, "sub-2", self(), @key)
+
+    ClientSubscriptionRegistry.dispatch(profile, @chain_id, {:logs, %{}}, %{"data" => "0x"})
+    ClientSubscriptionRegistry.dispatch(profile, @chain_id, @key, %{"number" => "0x1"})
+
+    assert {:ok, %{count: 2}, %{profile: ^profile, chain_id: @chain_id, kind: :newHeads}} =
+             TelemetrySync.await_event(collector)
 
     GenServer.stop(registry)
   end
