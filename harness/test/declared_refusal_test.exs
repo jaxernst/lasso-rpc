@@ -220,9 +220,10 @@ defmodule Lasso.Test.Harness.DeclaredRefusalTest do
           assert [
                    %{"id" => 0, "result" => "0x10"},
                    %{"id" => 1, "error" => %{"code" => -32_601}},
-                   %{"id" => 2, "result" => "0x7A69"}
+                   %{"id" => 2, "result" => "0x" <> chain_id}
                  ] = replies
 
+          assert String.to_integer(chain_id, 16) == @chain_id
           assert sends == []
         end
       after
@@ -259,6 +260,45 @@ defmodule Lasso.Test.Harness.DeclaredRefusalTest do
       after
         Rpc.close!(wire)
       end
+    end)
+  end
+
+  test "a subscription every WebSocket provider's allow list leaves out is refused without a send" do
+    world(~w(a b http), %{}, fn tenant, %{"a" => a, "b" => b} = fleets ->
+      listed = %{"supported_methods" => ["eth_blockNumber"]}
+
+      Tenant.replace!(tenant, fleets.ordered,
+        providers: %{
+          "a" => %{"ws_url" => a.ws_url, "capabilities" => listed},
+          "b" => %{"ws_url" => b.ws_url, "capabilities" => listed}
+        }
+      )
+
+      Enum.each([a, b], &Rpc.await_upstream_websocket(tenant, &1))
+
+      for target <- [tenant, %{tenant | rpc_url: tenant.rpc_url <> "?provider=a"}] do
+        wire = wire!(target)
+
+        try do
+          for params <- [["newHeads"], ["logs", %{}]] do
+            Rpc.send!(wire, "eth_subscribe", params, "sub")
+
+            assert %{
+                     "id" => "sub",
+                     "error" => %{"code" => -32_601, "message" => "Method not supported by proxy"}
+                   } = ws_reply(wire)
+          end
+        after
+          Rpc.close!(wire)
+        end
+      end
+
+      assert [] =
+               for(
+                 fleet <- fleets.ordered,
+                 %{request: %{"method" => "eth_subscribe"}} <- Fleet.drain(fleet),
+                 do: fleet.name
+               )
     end)
   end
 

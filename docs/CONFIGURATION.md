@@ -511,7 +511,9 @@ capabilities:
 - **Batches.** Each entry is checked on its own, over HTTP and WebSocket. A
   refused entry gets its own error and the rest are served.
 - **Subscriptions.** `eth_subscribe` must be in the list for a provider to carry
-  client subscriptions.
+  client subscriptions. If no WebSocket provider may, a new subscription is refused
+  with `-32601`. Taking it off a list on reload doesn't end subscriptions already
+  open on that provider, unless a [route](ROUTING.md) covers `eth_subscribe`.
 - **Lasso's own reads.** Head polls, the reads behind `verify_logs` and transaction
   lookups after a failed send follow the list too. A provider whose list leaves out
   `eth_blockNumber` is not polled for its head. Chain identity probes ignore the list.
