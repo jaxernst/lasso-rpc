@@ -371,6 +371,38 @@ defmodule Lasso.Config.ConfigStoreAtomicSwapTest do
     assert :sys.get_state(ConfigStore).retry_timer == original_state.retry_timer
   end
 
+  test "a successful reload cancels the retry a failed one scheduled" do
+    original_state = :sys.get_state(ConfigStore)
+    original_specs = Application.get_env(:lasso, :config_store_invalid_chain_specs)
+
+    on_exit(fn ->
+      TestHelper.restore_config_store_backend(original_state)
+      Application.put_env(:lasso, :config_store_invalid_chain_specs, original_specs)
+    end)
+
+    Application.put_env(:lasso, :config_store_invalid_chain_specs, [invalid_spec(nil)])
+
+    :sys.replace_state(ConfigStore, fn state ->
+      %{
+        state
+        | backend_module: Lasso.Config.ConfigStoreAtomicSwapTest.InvalidChainBackend,
+          backend_state: nil
+      }
+    end)
+
+    assert {:error, :invalid_chain_id} = ConfigStore.reload()
+    retry_timer = :sys.get_state(ConfigStore).retry_timer
+    assert is_integer(Process.read_timer(retry_timer))
+
+    :sys.replace_state(ConfigStore, fn state ->
+      Map.merge(state, Map.take(original_state, [:backend_module, :backend_state]))
+    end)
+
+    assert :ok = ConfigStore.reload()
+    assert Process.read_timer(retry_timer) == false
+    assert %{retry_timer: nil, db_degraded: false} = :sys.get_state(ConfigStore)
+  end
+
   test "invalid chain IDs leave the last good snapshot active" do
     original_state = :sys.get_state(ConfigStore)
     original_specs = Application.get_env(:lasso, :config_store_invalid_chain_specs)
