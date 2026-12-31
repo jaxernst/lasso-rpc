@@ -130,7 +130,8 @@ defmodule Lasso.ReadStepBackTest do
 
   test "a route that hangs steps back even where the method's routes list it first", ctx do
     fleets = publish(ctx, [%{"eth_getBalance" => @hang}, %{"eth_getBalance" => @answer}])
-    routes = for {fleet, n} <- Enum.with_index(fleets, 1), do: {fleet, n, %{}}
+    # The priorities say the opposite, so only the method's routes put the hung one first.
+    routes = for {fleet, n} <- Enum.with_index(fleets, 1), do: {fleet, 3 - n, %{}}
     configure(ctx, routes, %{routes: %{"eth_getBalance" => %{"prefer" => ["p1", "p2"]}}})
 
     for _ <- 1..3, do: assert(%{"result" => "0x10"} = read())
