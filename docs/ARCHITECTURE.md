@@ -1347,7 +1347,7 @@ a doubling rest of 500 ms, then 1 s, 2 s and so on up to 10 minutes. A refusal t
 request that was already out when the newest refusal arrived rests at the current step and
 does not double, so one burst counts once. A refusal's stated wait is the first above zero
 from the `Retry-After` header, a body field or the message, whatever the HTTP status, for
-reads, signed sends, head checks and probes alike. A server error whose body is not a
+reads, signed sends, head checks and probes alike. [Rests](RESTS.md) lists the gaps. A server error whose body is not a
 refusal keeps counting against the circuit, `Retry-After` or not. Stated waits are capped
 at 10 minutes.
 HTTP 402, or wording that plainly says a day's, a month's or a plan's allowance or the
