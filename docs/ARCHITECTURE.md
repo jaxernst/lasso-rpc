@@ -1278,7 +1278,7 @@ ProbeCoordinator implements exponential backoff for degraded instances to reduce
 
 - Scale-free relative latency weights with exponential-race permutation
 - Reliable upstreams are weighted on their mean latency, timeouts included; unmeasured ones follow, then unreliable ones
-- For 10 seconds after a routed attempt records a capacity refusal for this profile and chain, measured routes within four times the quickest mean get equal latency weights. A route at five times the quickest mean gets about a ninth of that weight, and one at eight times gets about a thousandth. This spreads reads among quick routes so the fastest one is less likely to hit its limit next.
+- For 10 seconds after a capacity refusal to a request sent through the request pipeline on this profile and chain, measured routes within four times the quickest mean of those not resting get equal latency weights. A route at five times that mean gets about a ninth of that weight, and one at eight times gets about a thousandth. The quickest mean is taken over routes that aren't resting, or over all of them when every one rests. This spreads reads among quick routes so the fastest one is less likely to hit its limit next.
 
 **:priority**
 
@@ -1357,10 +1357,11 @@ refusal with no clear sign that the plan is spent, uses the ordinary rest schedu
 limit on one request's size, range or result count alone leaves the route available.
 A refusal during a rest can extend it, including when a spent plan calls for an
 hour. It does not advance the doubling schedule. An answer on the same instance and
-transport, to a client read or a head check, ends the rest and resets the schedule if its
+transport, to any request sent through the request pipeline (client requests, head checks,
+backfills and Lasso's other own reads), ends the rest and resets the schedule if its
 request started after the newest refusal arrived. The start is taken before the request
-checks whether its provider rests: when a client read arrives, and for a head check just
-before its schedule looks for a rest. So an answer already in flight when a refusal lands
+checks whether its provider rests: when a client request arrives, for a head check just
+before its schedule looks for a rest, and for Lasso's other own reads when each one starts. So an answer already in flight when a refusal lands
 never ends that rest, and neither does a later attempt of a request that began before it. A chain identity probe's refusal, HTTP 402
 included, rests the provider by the same rule, also while the instance's circuit breaker is
 restarting or not yet started, and a probe's answer ends nothing. A rest carries no breaker
