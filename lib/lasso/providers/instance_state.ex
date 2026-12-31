@@ -475,6 +475,11 @@ defmodule Lasso.Providers.InstanceState do
       :lasso_instance_state,
       {{:routing_control, :_, :_, instance_id, :_, :_}, :_}
     )
+
+    :ets.match_delete(
+      :lasso_instance_state,
+      {{:read_step_back, {instance_id, :_}, :_}, :_, :_}
+    )
   rescue
     ArgumentError -> :ok
   end

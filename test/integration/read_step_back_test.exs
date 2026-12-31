@@ -66,6 +66,21 @@ defmodule Lasso.ReadStepBackTest do
     assert asked() == [3, 2]
   end
 
+  test "a provider that is removed and added again starts without its step back", ctx do
+    publish(ctx, [%{"eth_getBalance" => @hang}, %{"eth_getBalance" => @answer}])
+    for _ <- 1..3, do: assert(%{"result" => "0x10"} = read())
+    assert asked() == [2, 3]
+
+    [hung, healthy] = Process.get(:fleets)
+    configure(ctx, [{healthy, 2}])
+    Process.sleep(1_000)
+    Fleet.script(hung, "eth_getBalance", [], {:answer, "0x10"})
+    configure(ctx, [{hung, 1}, {healthy, 2}])
+
+    assert %{"result" => "0x10"} = read()
+    assert asked() == [3, 3]
+  end
+
   defp read(method \\ "eth_getBalance") do
     port = LassoWeb.Endpoint.config(:http)[:port]
 
@@ -96,9 +111,12 @@ defmodule Lasso.ReadStepBackTest do
       end
 
     Process.put(:fleets, fleets)
+    configure(ctx, Enum.with_index(fleets, 1))
+  end
 
+  defp configure(ctx, routes) do
     providers =
-      for {fleet, n} <- Enum.with_index(fleets, 1) do
+      for {fleet, n} <- routes do
         %{
           id: fleet.name,
           url: fleet.url,
