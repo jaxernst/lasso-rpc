@@ -313,5 +313,7 @@ presented as a latency. An idle histogram follows the same rule.
 - `lasso_provider_knowledge_retractions_total{kind,reason="contradicted"}` counts a published hint withdrawn after an accepted success contradicted its boundary. Expiry and witness eviction do not count.
 
 Both are node-local since startup, with three fixed kinds: `method_refusal`,
-`historical_depth` and `span_limit`. They add six series, with no provider, profile,
-endpoint, request or customer labels. Restarts reset the counters and learned state.
+`historical_depth` and `span_limit`. Deferrals have a fourth, `contradicted_logs`, for a provider
+asked last under [`verify_logs_defer_s`](CONFIGURATION.md#log-verification). They add seven series,
+with no provider, profile, endpoint, request or customer labels. Restarts reset the counters and
+learned state.
