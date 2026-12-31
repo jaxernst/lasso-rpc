@@ -19,7 +19,9 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   retry eligibility: protocol/authentication refusals park; an upgrade refused
   with HTTP 403, or a 1003/1008 close whose reason Lasso doesn't recognize, is
   dialled again after five minutes; code 1013 and
-  capacity-marked codes 1003/1008 use existing rate-limit backoff. Code 4429 and
+  capacity-marked codes 1003/1008 use existing rate-limit backoff, except that a
+  1013 idle timeout on a stable socket with nothing pending uses the ordinary
+  reconnect backoff. Code 4429 and
   capacity-marked codes 3000 or above use it only when the socket closes before
   the stability mark, and reconnect at once after it; an authentication reason on
   them parks either way. A provider that closes each connection just after the
@@ -2128,7 +2130,8 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   defp schedule_close_recovery(state, :reconnect),
     do: schedule_reconnect(state)
 
-  # 1013 is the provider asking for a later try, so it waits whatever its reason says.
+  # 1013 is the provider asking for a later try, so it waits even when its reason names a key.
+  # The caller reconnects without this wait when `idle_timeout_close?/4` matches.
   defp close_recovery(1013, _matched, _stable), do: :rate_limited
   defp close_recovery(code, :auth, _stable) when code in [1003, 1008], do: :terminal
   defp close_recovery(code, :capacity, _stable) when code in [1003, 1008], do: :rate_limited
