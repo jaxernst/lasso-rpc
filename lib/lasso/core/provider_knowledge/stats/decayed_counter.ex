@@ -22,26 +22,32 @@ defmodule Lasso.RPC.ProviderKnowledge.Stats.DecayedCounter do
   @spec observe(t(), number(), non_neg_integer()) :: t()
   def observe(%__MODULE__{} = state, weight, at_ms)
       when is_number(weight) and weight >= 0 and is_integer(at_ms) and at_ms >= 0 do
-    aligned = decay(state, max(at_ms, state.as_of_ms))
-
-    %{
-      aligned
-      | mass: aligned.mass + weight * decay_factor(aligned.half_life_ms, at_ms, aligned.as_of_ms)
-    }
+    if at_ms >= state.as_of_ms do
+      aligned = decay(state, at_ms)
+      %{aligned | mass: aligned.mass + weight}
+    else
+      %{
+        state
+        | mass: state.mass + weight * decay_factor(state.half_life_ms, at_ms, state.as_of_ms)
+      }
+    end
   end
 
   @spec decay(t(), non_neg_integer()) :: t()
-  def decay(%__MODULE__{} = state, at_ms) when is_integer(at_ms) and at_ms >= state.as_of_ms do
-    %{
-      state
-      | as_of_ms: at_ms,
-        mass: state.mass * decay_factor(state.half_life_ms, state.as_of_ms, at_ms)
-    }
-  end
+  def decay(%__MODULE__{as_of_ms: at_ms} = state, at_ms)
+      when is_integer(at_ms) and at_ms >= 0,
+      do: state
+
+  def decay(%__MODULE__{} = state, at_ms) when is_integer(at_ms) and at_ms >= state.as_of_ms,
+    do: %{state | as_of_ms: at_ms, mass: value(state, at_ms)}
 
   @spec value(t(), non_neg_integer()) :: float()
+  def value(%__MODULE__{as_of_ms: at_ms, mass: mass}, at_ms)
+      when is_integer(at_ms) and at_ms >= 0,
+      do: mass
+
   def value(%__MODULE__{} = state, at_ms) when is_integer(at_ms) and at_ms >= state.as_of_ms,
-    do: decay(state, at_ms).mass
+    do: state.mass * decay_factor(state.half_life_ms, state.as_of_ms, at_ms)
 
   @spec merge(t(), t()) :: t()
   def merge(

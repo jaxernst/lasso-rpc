@@ -24,8 +24,11 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
 
   alias Lasso.RPC.{
     Channel,
+    RoutingPlan,
     Selection
   }
+
+  alias Lasso.RPC.Providers.Capabilities
 
   alias Lasso.Core.Streaming.{
     ClientSubscriptionRegistry,
@@ -414,19 +417,34 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
      Keyword.get(opts, :client_pid), Keyword.get(opts, :deadline_us)}
   end
 
-  defp validate_provider_constraint(_state, _subscription_key, nil), do: :ok
+  # When declarations keep eth_subscribe off every WebSocket provider, waiting for one to
+  # become ready can't help.
+  defp validate_provider_constraint(state, _subscription_key, nil) do
+    providers =
+      for provider <- Selection.providers(subscription_capture(state)),
+          :ws in provider.transports,
+          do: provider
+
+    if providers != [] and Enum.all?(providers, &refuses_subscriptions?/1),
+      do: {:error, unsupported_method_error()},
+      else: :ok
+  end
 
   defp validate_provider_constraint(state, subscription_key, provider_id) do
-    case Selection.provider(
-           subscription_capture(state),
-           provider_id
-         ) do
-      {:ok, _, _, provider} ->
-        validate_constrained_provider(state, subscription_key, provider)
+    capture = subscription_capture(state)
+
+    case Selection.provider(capture, provider_id) do
+      {:ok, _, captured, provider} ->
+        if is_binary(provider.ws_url) and refuses_subscriptions?(captured),
+          do: {:error, unsupported_method_error()},
+          else: validate_constrained_provider(state, subscription_key, provider)
 
       {:error, _reason} ->
-        {:error,
-         invalid_provider_error(state, provider_id, "Provider '#{provider_id}' not found")}
+        if route_refuses_subscriptions?(capture, provider_id),
+          do: {:error, unsupported_method_error()},
+          else:
+            {:error,
+             invalid_provider_error(state, provider_id, "Provider '#{provider_id}' not found")}
     end
   end
 
@@ -451,6 +469,28 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
       true ->
         :ok
     end
+  end
+
+  defp refuses_subscriptions?(provider),
+    do: Capabilities.supports_method?("eth_subscribe", provider.capabilities) != :ok
+
+  # A route leaves out a provider that refuses eth_subscribe, so the capture no longer holds it.
+  defp route_refuses_subscriptions?({:ok, _, plan}, provider_id) do
+    case RoutingPlan.refused(plan, provider_id) do
+      %{transports: transports} -> :ws in transports
+      nil -> false
+    end
+  end
+
+  defp route_refuses_subscriptions?(_unavailable, _provider_id), do: false
+
+  defp unsupported_method_error do
+    JError.new(-32_601, "Method not supported by proxy",
+      category: :method_not_found,
+      retriable?: false,
+      breaker_penalty?: false,
+      data: %{reason: :unsupported_method}
+    )
   end
 
   # When no provider the eth_subscribe route allows has a WebSocket transport, the chain can

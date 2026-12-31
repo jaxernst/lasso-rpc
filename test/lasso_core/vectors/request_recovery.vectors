@@ -154,3 +154,67 @@
 {steer,[<<"eth_getBalance">>,[{below_height,0},{unknown,1},{below_height,2}]],{ok,{[],{no_fresh_evidence,none}}}}.
 {steer,[<<"eth_getBlockByNumber">>,[{below_height,0},{reached_height,1}]],
        {ok,{[0,1],{proposed,true}}}}.
+
+%% A null for the latest block uses one extra send only when the chain retries it, on a peer
+%% whose fresh head is within the band of the highest fresh one.
+{assess_answer,[{success,null},
+               {<<"eth_getBlockByNumber">>,client,false,{latest,true},
+                {some,{{head,[{observation,{<<"answering">>,http},true,{some,10}},
+                              {observation,{<<"near">>,http},true,{some,8}},
+                              {observation,{<<"behind">>,http},true,{some,7}},
+                              {observation,{<<"stale">>,http},false,{some,99}}],
+                       2},
+                        {<<"answering">>,http}}}}],
+              {ok,{recover,8,[{<<"near">>,http}]}}}.
+{assess_answer,[{success,null},
+               {<<"eth_getBlockByNumber">>,client,false,{latest,true},
+                {some,{{head,[{observation,{<<"answering">>,http},true,{some,10}},
+                              {observation,{<<"behind">>,http},true,{some,7}}],
+                       2},
+                        {<<"answering">>,http}}}}],
+              {ok,{declined,no_fresh_evidence}}}.
+{assess_answer,[{success,null},
+               {<<"eth_getBlockByNumber">>,client,false,{latest,true},
+                {some,{{head,[{observation,{<<"answering">>,http},false,{some,10}},
+                              {observation,{<<"peer">>,http},true,none}],
+                       2},
+                        {<<"answering">>,http}}}}],
+              {ok,{declined,no_fresh_evidence}}}.
+{assess_answer,[{success,null},
+               {<<"eth_getBlockByNumber">>,client,false,{latest,true},none}],
+              {ok,{declined,no_fresh_evidence}}}.
+{assess_answer,[{success,null},
+               {<<"eth_getBlockByNumber">>,client,false,{latest,false},
+                {some,{{head,[{observation,{<<"answering">>,http},true,{some,10}},
+                              {observation,{<<"peer">>,http},true,{some,10}}],
+                       2},
+                        {<<"answering">>,http}}}}],
+              {ok,ordinary}}.
+{assess_answer,[{success,null},
+               {<<"eth_getBlockByNumber">>,client,true,{latest,true},
+                {some,{{head,[{observation,{<<"answering">>,http},true,{some,10}},
+                              {observation,{<<"peer">>,http},true,{some,10}}],
+                       2},
+                        {<<"answering">>,http}}}}],
+              {ok,ordinary}}.
+{assess_answer,[{success,null},
+               {<<"eth_getBlockByNumber">>,system,false,{latest,true},
+                {some,{{head,[{observation,{<<"answering">>,http},true,{some,10}},
+                              {observation,{<<"peer">>,http},true,{some,10}}],
+                       2},
+                        {<<"answering">>,http}}}}],
+              {ok,ordinary}}.
+{assess_answer,[{success,null},
+               {<<"eth_getTransactionReceipt">>,client,false,{latest,true},
+                {some,{{head,[{observation,{<<"answering">>,http},true,{some,10}},
+                              {observation,{<<"peer">>,http},true,{some,10}}],
+                       2},
+                        {<<"answering">>,http}}}}],
+              {ok,ordinary}}.
+{assess_answer,[{success,other},
+               {<<"eth_getBlockByNumber">>,client,false,{latest,true},
+                {some,{{head,[{observation,{<<"answering">>,http},true,{some,10}},
+                              {observation,{<<"peer">>,http},true,{some,10}}],
+                       2},
+                        {<<"answering">>,http}}}}],
+              {ok,ordinary}}.

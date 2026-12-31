@@ -43,15 +43,16 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
 
   require Logger
 
+  alias Lasso.Config.ConfigStore
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Support.ErrorClassification
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.JSONRPC.Quantity
   alias Lasso.Observations.{HeadObservation, HeadReference, HeadSnapshot}
-  alias Lasso.Providers.{Catalog, HeadEvidence, InstanceState}
+  alias Lasso.Providers.{Catalog, HeadEvidence, InstanceState, ObservationPolicy}
   alias Lasso.RPC.AttemptTerminal
   alias Lasso.RPC.AttemptTerminal.PredispatchFailure
-  alias Lasso.RPC.{RequestContext, RequestOptions, RequestPipeline, Response}
+  alias Lasso.RPC.{RequestContext, RequestOptions, RequestPipeline, Response, Selection}
 
   @default_poll_interval_ms 15_000
   @default_timeout_ms 3_000
@@ -670,16 +671,13 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   defp resolve_route(instance_id, chain_id) do
     snapshot = Catalog.snapshot()
 
-    route =
-      instance_id
-      |> Catalog.get_instance_refs()
-      |> Enum.sort()
-      |> Enum.find_value(fn profile ->
-        case Catalog.reverse_lookup_provider_id(profile, chain_id, instance_id) do
-          provider_id when is_binary(provider_id) -> {profile, provider_id}
-          _missing -> nil
-        end
-      end)
+    entries =
+      for profile <- instance_id |> Catalog.get_instance_refs() |> Enum.sort(),
+          %{instance_id: ^instance_id, provider_id: provider_id} <-
+            Catalog.get_profile_providers(profile, chain_id),
+          do: {profile, provider_id}
+
+    route = Enum.find(entries, List.first(entries), &may_poll?(&1, chain_id))
 
     case route do
       {profile, provider_id}
@@ -694,6 +692,20 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
       _stale ->
         {:error, :route_changed}
     end
+  end
+
+  # Entries that share an upstream can differ in what they ask for, allow and route, so the
+  # poll goes out under one whose configuration lets it through.
+  defp may_poll?({profile, provider_id}, chain_id) do
+    ObservationPolicy.polls_heads?(profile, chain_id, provider_id) and
+      match?({:ok, _, _, _}, poll_provider(profile, chain_id, provider_id))
+  end
+
+  defp poll_provider(profile, chain_id, provider_id) do
+    profile
+    |> Selection.capture(chain_id, ConfigStore.profile_admission(profile))
+    |> Selection.route("eth_blockNumber")
+    |> Selection.provider(provider_id)
   end
 
   defp remaining_timeout_ms(deadline_us) do
