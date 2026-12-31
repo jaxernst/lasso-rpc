@@ -9,6 +9,7 @@ defmodule Lasso.Integration.LogGapTest do
 
   alias Lasso.BlockSync.HeldHeaders
   alias Lasso.BlockSync.Registry, as: BlockSyncRegistry
+  alias Lasso.Config.ConfigStore
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Providers
@@ -154,12 +155,53 @@ defmodule Lasso.Integration.LogGapTest do
       assert asked() == %{"a" => 1}
     end
 
+    # Without head polls, and with a first provider that answers, nothing has opened the others.
+    test "the next provider is opened and asked, and none after it is opened", %{
+      chain: chain,
+      tip: tip
+    } do
+      whole = [row(tip, log())]
+      :ok = put_chain(chain, "light", %{background_observations: false})
+      add_upstreams(chain, [{"a", []}, {"b", whole}, {"c", whole}])
+      hold(chain, "a", tip)
+      unopened(chain, %{"b" => 0, "c" => 0})
+
+      assert get_logs(chain, 1)["result"] == whole
+      assert_looked("a", :replaced, :none, true)
+      assert asked() == %{"a" => 1, "b" => 1, {"b", :lookup} => 1}
+    end
+
+    # Channels belong to a profile, and head polls open a shared provider's in one of them only.
+    test "a provider opened in another profile only is opened and asked", %{
+      chain: chain,
+      tip: tip
+    } do
+      whole = [row(tip, log())]
+      add_upstreams(chain, [{"a", []}, {"b", whole}])
+      {:ok, providers} = ConfigStore.get_providers("public", chain)
+
+      on_exit(fn ->
+        Lasso.ProfileChainSupervisor.stop_profile_chain("shares", chain)
+        ChainHelper.remove_chain("shares", chain)
+      end)
+
+      :ok = put_chain(chain, "light", %{}, "shares", providers)
+      open(chain, ["a", "b"])
+      assert TransportRegistry.list_provider_channels("shares", chain, "b") == []
+      hold(chain, "a", tip)
+
+      assert get_logs(chain, 1, "/rpc/profile/shares/priority/#{chain}")["result"] == whole
+      assert_looked("a", :replaced, :none, true)
+      assert asked() == %{"a" => 1, "b" => 1}
+    end
+
     test "a provider without budget for the question gives way to the next", %{
       chain: chain,
       tip: tip
     } do
       spent = %{request_budget: %{requests_per_second: 1, burst: 1}}
       add_upstreams(chain, [{"a", []}, {"b", [], spent}, {"c", [row(tip, log())]}])
+      open(chain, ["c"])
       get_logs(chain, 1, "/rpc/provider/b/#{chain}")
       hold(chain, "a", tip)
       flush()
@@ -468,20 +510,74 @@ defmodule Lasso.Integration.LogGapTest do
     assert asked() == %{"a" => 1}
   end
 
-  # "d" is asked by nobody, so opening its channel would only use up the wait.
-  test "a provider that won't open takes none of the wait", %{chain: chain, tip: tip} do
+  # "b" is ahead of "c", and opening it first would leave "c" too little of the wait.
+  test "a provider that won't open takes none of the wait while another is open", %{
+    chain: chain,
+    tip: tip
+  } do
     late = fn _filter ->
       Process.sleep(300)
       [row(tip, log())]
     end
 
-    add_upstreams(chain, [{"a", []}, {"b", late}, {"d", []}])
+    add_upstreams(chain, [{"a", []}, {"b", []}, {"c", late}])
+    open(chain, ["c"])
     hold(chain, "a", tip)
-    unopened(chain, %{"d" => 300})
+    unopened(chain, %{"b" => 300})
 
     assert get_logs(chain, 1)["result"] == [row(tip, log())]
     assert_looked("a", :replaced, :none, true)
-    assert asked() == %{"a" => 1, "b" => 1}
+    assert asked() == %{"a" => 1, "c" => 1}
+  end
+
+  test "a provider that won't open gives way to the next", %{chain: chain, tip: tip} do
+    add_upstreams(chain, [{"a", []}, {"b", []}, {"c", [row(tip, log())]}])
+    hold(chain, "a", tip)
+    unopened(chain, %{"b" => 100, "c" => 0})
+
+    assert get_logs(chain, 1)["result"] == [row(tip, log())]
+    assert_looked("a", :replaced, :none, true)
+    assert asked() == %{"a" => 1, "c" => 1, {"b", :lookup} => 1, {"c", :lookup} => 1}
+  end
+
+  # Opening "b" could take 5 s of the request's own 30.
+  test "with none that opens within the wait, the first answer is served then", %{
+    chain: chain,
+    tip: tip
+  } do
+    add_upstreams(chain, [{"a", []}, {"b", [row(tip, log())]}])
+    hold(chain, "a", tip)
+    unopened(chain, %{"b" => 5_000})
+    started = now_us()
+
+    response = get_logs(chain, 1)
+    assert now_us() - started < 1_500_000
+    assert response["result"] == []
+    assert response["lasso_meta"]["selected_provider"]["id"] == "a"
+    assert_looked("a", :gap, :no_candidate, false)
+    assert asked() == %{"a" => 1, {"b", :lookup} => 1}
+  end
+
+  test "a provider reached only over a WebSocket that isn't connected is not waited for", %{
+    chain: chain,
+    tip: tip
+  } do
+    previous = Application.get_env(:lasso, :ws_client_module)
+    Application.put_env(:lasso, :ws_client_module, Lasso.RPC.Transport.WebSocket.Client)
+    on_exit(fn -> Application.put_env(:lasso, :ws_client_module, previous) end)
+
+    # It takes connections and never answers the upgrade.
+    {:ok, silent} = :gen_tcp.listen(0, active: false)
+    {:ok, port} = :inet.port(silent)
+    socket = %{id: "b", name: "b", priority: 2, ws_url: "ws://b.localhost:#{port}"}
+    add_upstreams(chain, [{"a", []}])
+    assert {:ok, "b"} = Providers.add_provider("public", chain, socket, validate: false)
+    hold(chain, "a", tip)
+    started = now_us()
+
+    assert get_logs(chain, 1)["result"] == []
+    assert now_us() - started < 400_000
+    assert_looked("a", :gap, :no_candidate, false)
   end
 
   # The second question never goes to a provider the current configuration may not allow.
@@ -507,6 +603,7 @@ defmodule Lasso.Integration.LogGapTest do
       test = self()
       spent = %{request_budget: %{requests_per_second: 1, burst: 1}}
       add_upstreams(chain, [{"a", []}, {"b", [], spent}, {"c", [row(tip, log())]}])
+      open(chain, ["c"])
       get_logs(chain, 1, "/rpc/provider/b/#{chain}")
       hold(chain, "a", tip)
       flush()
@@ -655,7 +752,7 @@ defmodule Lasso.Integration.LogGapTest do
         end
       end
 
-      # Opening a channel is recovery's to do, so each is looked up as often as at `off`.
+      # Whether recovery asks is settled without opening a channel, so each is looked up as at `off`.
       test "and the one recovery picks has no open channel, at #{level}", %{
         chain: chain,
         tip: tip
@@ -684,8 +781,9 @@ defmodule Lasso.Integration.LogGapTest do
         unopened(chain, %{"c" => 0})
 
         assert get_logs(chain, 1)["result"] == whole
-        assert asked() == %{"a" => 1, "b" => 1, {"c", :lookup} => 1}
-        if unquote(level) == "light", do: assert_looked("a", :gap, :no_candidate, false)
+        served = if unquote(level) == "light", do: "c", else: "b"
+        assert asked() == %{"a" => 1, served => 1, {"c", :lookup} => 1}
+        if unquote(level) == "light", do: assert_looked("a", :replaced, :none, true)
       end
     end
 
@@ -1104,7 +1202,7 @@ defmodule Lasso.Integration.LogGapTest do
     end)
   end
 
-  # Closes these providers' channels and reports each lookup of them. One given a time then takes
+  # Closes these providers' channels and reports each lookup of them for a search. One given a time then takes
   # that long, within the caller's deadline, and doesn't open.
   defp unopened(chain, providers) do
     test = self()
@@ -1121,7 +1219,7 @@ defmodule Lasso.Integration.LogGapTest do
                                                                method,
                                                                opts ->
       ms = providers[id]
-      if ms, do: send(test, {:asked, id, :lookup})
+      if ms && method == "eth_getLogs", do: send(test, {:asked, id, :lookup})
 
       if ms in [nil, 0] do
         :meck.passthrough([plan, candidate, transport, method, opts])
@@ -1152,17 +1250,17 @@ defmodule Lasso.Integration.LogGapTest do
 
   defp now_us, do: System.monotonic_time(:microsecond)
 
-  defp put_chain(chain, level, monitoring \\ %{}) do
-    ChainHelper.put_chain("public", chain, %{
+  defp put_chain(chain, level, monitoring \\ %{}, profile \\ "public", providers \\ []) do
+    ChainHelper.put_chain(profile, chain, %{
       display_name: "Log gap",
-      providers: [],
+      providers: providers,
       monitoring: monitoring,
       verify_logs: level
     })
   end
 
   # Each upstream is its own operator, on a host of its own name, unless its config names a host.
-  # `light` asks only over an open channel, so each is opened.
+  # A provider's channel opens at its first head poll, or its first request.
   # With `reached`, head polls find only those at the block, so none undoes what `behind` says.
   # One that is the `same_as` another shares its URL, and so its instance.
   defp add_upstreams(chain, upstreams, reached \\ nil) do
@@ -1194,10 +1292,11 @@ defmodule Lasso.Integration.LogGapTest do
         })
 
       assert {:ok, ^name} = Providers.add_provider("public", chain, provider, validate: false)
-      name
     end
-    |> Enum.each(&({:ok, _} = TransportRegistry.get_channel("public", chain, &1, :http)))
   end
+
+  defp open(chain, names),
+    do: for(id <- names, do: {:ok, _} = TransportRegistry.get_channel("public", chain, id, :http))
 
   # A listener keeps its options in each of its 100 acceptors, which share a binary but copy a list.
   defp from_binary(logs), do: fn _filter -> :erlang.binary_to_term(logs) end
@@ -1209,9 +1308,12 @@ defmodule Lasso.Integration.LogGapTest do
     if route, do: route.total_failures, else: 0
   end
 
-  # Only "b" has reached the block, and sent its header.
+  # Only "b" has reached the block, and sent its header. The channels are open, since `light` can't
+  # judge recovery's pick over a closed one.
   defp behind(chain, tip, reached \\ ["b"]) do
     hold(chain, "b", tip)
+    {:ok, providers} = ConfigStore.get_providers("public", chain)
+    open(chain, Enum.map(providers, & &1.id))
 
     for {provider, height} <- [{"a", @tip - 1} | Enum.map(reached, &{&1, @tip})] do
       instance = Providers.Catalog.lookup_instance_id("public", chain, provider)

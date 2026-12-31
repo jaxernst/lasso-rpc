@@ -798,15 +798,17 @@ To ask, the runner holds the answer as it holds a `full` one, and the Engine sen
 question as a retry, under the request's send limit and a deadline capped at the 500 ms wait. The
 wait starts with the look at the first answer, so a look that takes all of it asks nobody. The
 runner first narrows the walk to candidates of other operators that could be sent it now
-(`RequestPipeline.ready_candidates/2`), looking only at channels already open; with none, the answer
-is served at once. A candidate refused before its send gives way to the next, and none follows a
-send. If every one is refused, the first answer goes on as if none had been found. A provider
-publication after the request's routing capture ends the search, with no recapture, so the question
-never goes to a provider the current configuration may not allow. The question uses the
-`:log_evidence` observation activity, so it needs a closed circuit and its outcome is neutral to it.
-An attempt its deadline ends also leaves the route's record alone, since the short wait is Lasso's
-own; an error or a rate limit counts as usual. The headers are looked up again for the second
-answer.
+(`RequestPipeline.ready_candidates/3`). It looks first at channels already open, as HTTP head polls
+usually leave them in the profile they go out under. With none, it opens HTTP channels in the
+request's order, within the same 500 ms, until one fits; that sends nothing to the provider. It
+never waits for a WebSocket. With nobody to ask, the answer is served. A candidate refused before
+its send gives way to the next, and none follows a send. If every one is refused, the first answer
+goes on as if none had been found. A provider publication after the request's routing capture ends
+the search, with no recapture, so the question never goes to a provider the current configuration
+may not allow. The question uses the `:log_evidence` observation activity, so it needs a closed
+circuit and its outcome is neutral to it. An attempt its deadline ends also leaves the route's
+record alone, since the short wait is Lasso's own; an error or a rate limit counts as usual. The
+headers are looked up again for the second answer.
 
 When the missing-block rule would ask about the same answer, it does, under its own deadline, and
 `light` only reports, unless `RequestPipeline.recovery_blocked?/2` knows that the provider the rule

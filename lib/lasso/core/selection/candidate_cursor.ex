@@ -328,6 +328,11 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   def next_cached(%__MODULE__{} = cursor),
     do: next_with_evidence(%{cursor | channel_lookup: :cached})
 
+  @doc "Returns the next channel, opening an HTTP one if need be but never a WebSocket."
+  @spec next_opening_http(t()) :: {:ok, Channel.t(), t()} | {:done | :stale, t()}
+  def next_opening_http(%__MODULE__{} = cursor),
+    do: next_with_evidence(%{cursor | channel_lookup: :open_http})
+
   @doc """
   Looks ahead without opening a channel or going around an uncached candidate. `:done` means that
   no candidate is left; `:unavailable` that Lasso can't tell without selecting one.
@@ -845,7 +850,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   defp channel_failure(_), do: :channel_lookup_failed
 
   defp channel(%{channel_lookup: lookup} = cursor, candidate, transport)
-       when lookup in [:cached, :steer] do
+       when lookup in [:cached, :steer] or (lookup == :open_http and transport == :ws) do
     ReplayProbe.read {:channel, lookup, ReplayProbe.route({candidate, transport})} do
       TransportRegistry.get_cached_channel_from_plan(
         cursor.plan,

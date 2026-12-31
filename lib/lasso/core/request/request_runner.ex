@@ -579,7 +579,7 @@ defmodule Lasso.RPC.RequestRunner do
     if state.recovery || recovers?(walk, report) do
       {:serve, %{finding | reason: :recovery}}
     else
-      with [] <- Shell.ready_candidates(walk, &LogGap.may_answer?(gap, &1)),
+      with [] <- Shell.ready_candidates(walk, gap.until_us, &LogGap.may_answer?(gap, &1)),
            do: {:serve, %{finding | reason: :no_candidate}}
     end
   end

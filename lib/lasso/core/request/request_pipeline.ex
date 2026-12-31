@@ -824,13 +824,18 @@ defmodule Lasso.RPC.RequestPipeline do
   defp peek(_none), do: :done
 
   @doc """
-  The next candidates `keep?` admits that could be sent the request now. A route whose circuit isn't
-  closed, that is rate limited, or that has no open channel is left out. None is found once the
-  request's routing capture is stale.
+  The next candidates `keep?` admits that could be sent the request now: those with an open channel,
+  or else the first whose HTTP channel opens by `until_us` (monotonic microseconds). A route whose
+  circuit isn't closed, or that is rate limited, is left out. None is found once the request's routing
+  capture is stale.
   """
-  @spec ready_candidates(map(), (Channel.t() -> boolean())) :: [Channel.t()]
-  def ready_candidates(%{rest: rest, ctx: ctx}, keep?),
-    do: rest |> upcoming() |> Enum.filter(&(keep?.(&1) and ready?(&1, ctx)))
+  @spec ready_candidates(map(), integer(), (Channel.t() -> boolean())) :: [Channel.t()]
+  def ready_candidates(%{rest: rest, ctx: ctx}, until_us, keep?) do
+    fits? = &(keep?.(&1) and ready?(&1, ctx))
+
+    with [] <- rest |> upcoming() |> Enum.filter(fits?),
+         do: rest |> cap_recovery_cursor(until_us) |> first_opened(fits?)
+  end
 
   defp upcoming(%CandidateCursor{} = cursor) do
     case CandidateCursor.next_cached(cursor) do
@@ -841,6 +846,17 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp upcoming(channels) when is_list(channels), do: channels
   defp upcoming(_unavailable), do: []
+
+  # A provider's channel opens when a request first selects it, so one behind a provider that always
+  # answers may never have been opened.
+  defp first_opened(%CandidateCursor{} = cursor, fits?) do
+    case CandidateCursor.next_opening_http(cursor) do
+      {:ok, channel, rest} -> if fits?.(channel), do: [channel], else: first_opened(rest, fits?)
+      {_ended, _rest} -> []
+    end
+  end
+
+  defp first_opened(_no_cursor, _fits?), do: []
 
   @doc "Whether the providers the request was routed among are still the configured ones."
   @spec capture_current?(RequestContext.t()) :: boolean()
