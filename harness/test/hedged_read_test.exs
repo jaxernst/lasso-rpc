@@ -1242,9 +1242,10 @@ defmodule Lasso.Harness.HedgedReadTest do
     assert released == expected
     ref = releases.id
 
-    refute_receive {:surface, ^ref, _, _, %{tracked_attempt?: true, upstream_instance_id: id}}
-                   when is_map_key(expected, id),
-                   100
+    for {id, _use} <- expected do
+      refute_receive {:surface, ^ref, _, _, %{tracked_attempt?: true, upstream_instance_id: ^id}},
+                     100
+    end
   end
 
   # Each provider reports its height before the read; `nil` never reports one. A height may come
