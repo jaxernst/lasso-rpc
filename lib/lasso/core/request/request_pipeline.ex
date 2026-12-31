@@ -34,7 +34,6 @@ defmodule Lasso.RPC.RequestPipeline do
     CandidateListing,
     Catalog,
     ChainIdentity,
-    InstanceState,
     ProbeCoordinator
   }
 

@@ -260,6 +260,7 @@ defmodule Lasso.Harness.HedgeTurnTest do
   defp half_open!(world, fleet) do
     circuit = {instance(world, fleet), :http}
     :ok = Fleet.suspend_listener(fleet)
+    :ok = Fleet.close_connections(fleet)
 
     Settle.await("refused connections open the circuit", fn ->
       pinned(world, fleet, "web3_clientVersion", [], @answer)
