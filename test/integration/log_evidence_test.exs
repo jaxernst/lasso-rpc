@@ -14,7 +14,6 @@ defmodule Lasso.Integration.LogEvidenceTest do
   alias Lasso.Testing.ChainHelper
 
   @moduletag :integration
-  @moduletag skip: "this release refuses verify_logs: full when a profile loads or is published"
 
   @fixtures Path.expand("../lasso_core/log_proof", __DIR__)
   @block_path Path.join(@fixtures, "arbitrum_535543687.json.gz")
@@ -3216,7 +3215,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert_verdict({:contradicted, :missing}, :independent)
   end
 
-  @tag skip: false, verify_logs: "off"
+  @tag verify_logs: "off"
   test "verify_logs off makes no evidence read and keeps nothing", %{chain: chain} do
     previous = Application.fetch_env(:lasso, :outcome_callback)
 
@@ -3260,7 +3259,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
         {"after", "off", "unverified"},
         {"after", "full", "unverified"}
       ] do
-    @tag skip: "full" in [from, to] && "this release refuses full", verify_logs: "off"
+    @tag verify_logs: "off"
     test "a request sent under #{from} keeps it when a reload sets #{to}", %{chain: chain} do
       :ok = put_chain("public", chain, unquote(from))
 
@@ -3288,7 +3287,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     end
   end
 
-  @tag skip: false, verify_logs: "after"
+  @tag verify_logs: "after"
   test "a request drawn for a check keeps it when a reload changes the share", %{chain: chain} do
     add_upstreams(chain, [
       {"a", {:slow, 400, :server_error}, block()},
@@ -3510,7 +3509,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
   end
 
   describe "with verify_logs: after" do
-    @describetag skip: false, verify_logs: "after"
+    @describetag verify_logs: "after"
 
     setup %{chain: chain} do
       test = self()
@@ -4128,7 +4127,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
       end
     end
 
-    @tag skip: false, verify_logs: "off"
+    @tag verify_logs: "off"
     test "with verify_logs off nothing is read", %{chain: chain} do
       add_upstreams(chain, [{"a", [], block()}, {"b", [], block()}, {"c", [], block()}])
 
@@ -4271,11 +4270,34 @@ defmodule Lasso.Integration.LogEvidenceTest do
   end
 
   defp put_chain(profile, chain, level) do
-    ChainHelper.put_chain(profile, chain, %{
-      display_name: "Log evidence",
-      providers: [],
-      verify_logs: level
-    })
+    :ok =
+      ChainHelper.put_chain(profile, chain, %{
+        display_name: "Log evidence",
+        providers: [],
+        verify_logs: publishable(profile, chain, level)
+      })
+
+    raise_to_full()
+  end
+
+  # No profile may set `full`. A chain the test runs at it is published at `off`, and its routing
+  # plan is raised in the published snapshot after each publication.
+  defp publishable(profile, chain, level) do
+    Process.put({:full, profile, chain}, level == "full")
+    if level == "full", do: "off", else: level
+  end
+
+  defp raise_to_full do
+    snapshot = Providers.Catalog.snapshot()
+
+    plans =
+      Map.new(snapshot.routing_plans, fn {{profile, chain}, plan} ->
+        full? = Process.get({:full, profile, chain}, false)
+        {{profile, chain}, if(full?, do: %{plan | verify_logs: "full"}, else: plan)}
+      end)
+
+    key = Providers.Catalog.persistent_term_key()
+    :persistent_term.put(key, %{snapshot | routing_plans: plans})
   end
 
   defp other_profile(chain, level \\ "full") do
@@ -4571,6 +4593,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
                  validate: false
                )
     end
+
+    raise_to_full()
   end
 
   defp route(chain, routes), do: reload(chain, %{routes: routes})
@@ -4580,6 +4604,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
     {:ok, config} = Lasso.Config.ConfigStore.get_chain("public", chain)
     providers = Enum.map(config.providers, &Map.from_struct/1)
 
+    changes = Map.replace_lazy(changes, :verify_logs, &publishable("public", chain, &1))
+
     :ok =
       ChainHelper.put_chain(
         "public",
@@ -4588,6 +4614,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
       )
 
     Providers.Catalog.build_from_config()
+    raise_to_full()
   end
 
   defp get_logs(chain, filter, path \\ nil, range? \\ true) do
