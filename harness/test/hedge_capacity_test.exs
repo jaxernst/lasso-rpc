@@ -44,14 +44,16 @@ defmodule Lasso.Harness.HedgeCapacityTest do
   end
 
   test "a first provider and a hedge that answer together give one answer and leave nothing" do
-    world(2, [after: 20, record_calls?: false], fn world ->
-      [first, second] = world.fleets
-      Fleet.script(second, @balance, [], {:answer, "0x20"})
+    world(2, [after: 20], fn world ->
+      for fleet <- world.fleets, do: Fleet.script(fleet, @balance, [], respond(fn -> :hang end))
       rest = settled()
 
-      for delay <- 15..30 do
-        Fleet.script(first, @balance, [], respond(fn -> delay end))
-        assert many(world, 100) == %{{:ok, "0x20"} => 100}
+      for round <- 1..10 do
+        reads = Task.async(fn -> many(world, @width) end)
+        # Every read is out at both providers before either answers one.
+        for fleet <- world.fleets, do: await_calls(fleet, round * @width)
+        world.fleets |> Enum.map(&Task.async(fn -> answer_held(&1) end)) |> Task.await_many()
+        assert Task.await(reads, 20_000) == %{{:ok, "0x20"} => @width}
       end
 
       assert_settled(rest)
@@ -88,6 +90,12 @@ defmodule Lasso.Harness.HedgeCapacityTest do
          ms -> {:after, ms, {:answer, "0x20"}}
        end
      end}
+  end
+
+  # A request answered in an earlier round is no longer held, and is left alone.
+  defp answer_held(fleet) do
+    for %{action: {:hold, token}} <- Fleet.drain(fleet),
+        do: Fleet.release(fleet, token, {:answer, "0x20"})
   end
 
   defp many(world, count) do
