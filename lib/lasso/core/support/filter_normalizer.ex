@@ -4,7 +4,8 @@ defmodule Lasso.Core.Support.FilterNormalizer do
   - Lowercase hex and ensure 0x prefix where appropriate
   - Sort addresses and topics
   - Remove nil fields
-  - Reduce a topic list containing nil, which matches any topic, to nil
+  - Reduce a topic list containing nil, which matches any topic, to nil when its other topics are
+    well formed
   """
 
   @spec normalize(map()) :: map()
@@ -50,9 +51,20 @@ defmodule Lasso.Core.Support.FilterNormalizer do
 
   defp normalize_topic(topic) when is_binary(topic), do: normalize_hex(topic)
 
+  # Reducing past a malformed topic would widen a filter the upstream refuses. go-ethereum stops
+  # reading a list at a null, so the nulls go last.
   defp normalize_topic(list) when is_list(list) do
-    if nil in list, do: nil, else: list |> Enum.map(&normalize_topic/1) |> Enum.sort()
+    {nulls, topics} = Enum.split_with(list, &is_nil/1)
+    topics = topics |> Enum.map(&normalize_listed_topic/1) |> Enum.sort()
+
+    if nulls != [] and Enum.all?(topics, &well_formed_topic?/1), do: nil, else: topics ++ nulls
   end
+
+  defp normalize_listed_topic(topic) when is_binary(topic), do: normalize_hex(topic)
+  defp normalize_listed_topic(other), do: other
+
+  defp well_formed_topic?(topic),
+    do: is_binary(topic) and String.match?(topic, ~r/\A0x[0-9a-f]{64}\z/)
 
   defp normalize_hex_fields(map, fields) do
     Enum.reduce(fields, map, fn field, acc ->

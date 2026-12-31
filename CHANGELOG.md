@@ -31,7 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - When `:custom_origin_resolver` refuses a WebSocket upstream's host, the connect now fails as a local refusal (`{:local_capacity_rejection, :dial_refused}`), as an HTTP dial through `Dial` already did. It used to fail as a network error, which counted against the upstream's WebSocket circuit, so a host the resolver refuses could open that circuit.
 - A WebSocket frame that arrives in the same read as the upgrade response is no longer lost. Most often it is a close for a rejected key: the close was dropped, the TCP close after it looked like a dropped connection, and the socket dialled again with the same key. Those frames are now read as the connection's first, after it counts as connected.
-- A `null` inside a topic list of a `logs` subscription filter, such as `[null, "0xa..."]`, matches any topic in that position, as it does on nodes such as go-ethereum. Before, Lasso dropped the `null`, so the client silently missed logs.
+- A `null` inside a topic list of a `logs` subscription filter, such as `[null, "0xa..."]`, matches any topic in that position, as it does on nodes such as go-ethereum. Before, Lasso dropped the `null`, so the client silently missed logs. A list that also holds a malformed topic still goes to the upstream to be refused.
 
 ## [0.16.2] - 2026-12-30
 
