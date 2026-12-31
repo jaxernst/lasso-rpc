@@ -107,8 +107,8 @@ defmodule Lasso.Test.Harness.AttemptCutoffTest do
     end
   end
 
-  # A 62 ms deadline leaves the second send under 61 ms, too little to share: 60 percent of it
-  # would leave less than the 25 ms a third send needs. The second needs 38 ms, more than its
+  # Any time the first send takes leaves 60 ms or less of the 61, and a 60 percent share of
+  # that would leave less than the 25 ms a third send needs. The second needs 38 ms, more than its
   # share would be. A busy machine can use up a read's time before its second send, so the read
   # repeats until one is answered.
   test "a second read send gets all the time left when too little would remain for a third" do
@@ -118,7 +118,7 @@ defmodule Lasso.Test.Harness.AttemptCutoffTest do
       Fleet.script(third, @read, [], {:respond, fn _ -> {:hold, make_ref()} end})
 
       assert Enum.any?(1..40, fn _ ->
-               deadline_us = System.monotonic_time(:microsecond) + 62_000
+               deadline_us = System.monotonic_time(:microsecond) + 61_000
                scope = ExecutionScope.local(self(), deadline_us)
 
                result =
