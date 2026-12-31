@@ -524,7 +524,10 @@ dispatch, cancel, timer and finish, and its events are start, result, timeout an
   missing-block recovery) to its candidate cursor before it pops the next candidate.
   If a catalog swap invalidates that cursor, the request shell captures the route again
   against the new catalog and skips attempts already in the request ledger. Its deadline
-  and remaining dispatch budget still apply.
+  and remaining dispatch budget still apply. Past the deadline it captures nothing: a read
+  that was sent gets the answer fallback chooses when no provider is left, usually its last
+  attempt's error. That request's internal `terminal_reason` is `providers_exhausted`, while
+  its request terminal is still a deadline when the answer is `-32007 Request timeout`.
 - `{:cancel, id, reason}` gives `:winner`, `:deadline`, `:caller` or `:revoked`.
 - `{:timer, at_us}` stays in the vocabulary; the Engine never emits it.
 - `{:finish, %{v: 1, reply: reply, sends: sends, ending: ending}}` names the answer (an
@@ -694,7 +697,9 @@ each holds, what it claims and how operator keys are inferred (`SiblingLast.oper
 `verify_logs` names the level
 of a request the check started for, and is absent otherwise, so a request at `off` gets the same
 `log_check` as without the check. A request at `full` can still return an unverified answer. At
-`off`, the ordinary row filter check still runs.
+`off`, the ordinary row filter check still runs. This release accepts only `off`, so
+`completeness` and `log_contents` are always `unverified`, and `checked_blocks` and
+`evidence_basis` are absent.
 `canonicality` stays `unverified`. Any other answer,
 including a held answer served after its alternates failed, keeps all three `unverified`. A
 matched empty result shows only that no returned row broke the filter, not that the range has
@@ -777,6 +782,9 @@ comparison never says which side is right; proving the differing blocks
 answer is compared only after passing it, and one that fails it is a failed attempt.
 
 ### Log evidence check
+
+This release refuses a profile that sets `verify_logs: full` when it loads or is published, so the
+check never runs; the rest of this section describes the code kept for it.
 
 The check is opt-in per chain of a profile: it runs only when the chain of the profile a
 request is routed under sets `verify_logs: full`, read once, by `LogEvidence.level/1`, from the

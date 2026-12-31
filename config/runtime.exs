@@ -287,6 +287,19 @@ if config_env() == :prod do
   # Get port from environment variable (internal port the app listens on)
   port = String.to_integer(System.get_env("PORT") || "4000")
 
+  # The address the listener binds; every IPv4 address unless one is set
+  bind_address =
+    case System.get_env("LASSO_BIND_ADDRESS", "") do
+      "" ->
+        {0, 0, 0, 0}
+
+      value ->
+        case :inet.parse_strict_address(String.to_charlist(value)) do
+          {:ok, address} -> address
+          _ -> raise "LASSO_BIND_ADDRESS must be an IPv4 or IPv6 address, got: #{inspect(value)}"
+        end
+    end
+
   # Get host from environment variable, defaulting to localhost for development
   host = System.get_env("PHX_HOST") || "localhost"
 
@@ -309,7 +322,7 @@ if config_env() == :prod do
     end
 
   config :lasso, LassoWeb.Endpoint,
-    http: [ip: {0, 0, 0, 0}, port: port],
+    http: [ip: bind_address, port: port],
     # URL config is for external access - use HTTPS and standard port (443 is omitted from URLs)
     url: [host: host, scheme: scheme],
     secret_key_base: secret_key_base
