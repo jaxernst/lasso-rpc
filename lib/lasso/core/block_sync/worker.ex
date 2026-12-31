@@ -34,8 +34,8 @@ defmodule Lasso.BlockSync.Worker do
   alias Lasso.BlockSync.Strategies.{HttpStrategy, WsStrategy}
   alias Lasso.Cluster.Topology
   alias Lasso.Config.{ConfigStore, MonitoringDefaults, ObservationConfig}
-  alias Lasso.Core.Support.CircuitBreaker.Snapshot, as: BreakerSnapshot
   alias Lasso.Core.Streaming.InstanceEventBus
+  alias Lasso.Core.Support.CircuitBreaker.Snapshot, as: BreakerSnapshot
   alias Lasso.Events.HeadObserved
   alias Lasso.Observations.HeadObservation
   alias Lasso.Providers.{Catalog, ChainIdentity, HeadEvidence, ObservationPolicy}
