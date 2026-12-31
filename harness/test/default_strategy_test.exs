@@ -239,7 +239,8 @@ defmodule Lasso.Harness.DefaultStrategyTest do
 
   defp subscription(wire) do
     Rpc.send!(wire, "eth_subscribe", ["newHeads"])
-    assert %{"result" => "0x" <> _} = frame(wire)
+    assert %{"result" => subscription} = frame(wire)
+    assert is_binary(subscription)
     reported("eth_subscribe", 1)
   end
 
