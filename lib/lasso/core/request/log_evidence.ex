@@ -135,9 +135,9 @@ defmodule Lasso.RPC.LogEvidence do
   Checks a client's logs answer behind it, when `decide/1` settled that: returns at once, while a
   task makes the check `full` makes, with the request's own time limit counted from now.
   `Lasso.LogCheckSupervisor` runs at most 8 of these checks, each holding a reply of at most 2 MB;
-  any other answer is dropped from checking, never queued, and counted as
-  `[:lasso, :rpc, :log_evidence, :dropped]`. Only a contradiction is logged; every other verdict
-  says nothing about its provider.
+  any other answer, and one that comes while that supervisor is down, is dropped from checking,
+  never queued, and counted as `[:lasso, :rpc, :log_evidence, :dropped]`. Only a contradiction is
+  logged; every other verdict says nothing about its provider.
   """
   @spec check_after(RequestContext.t(), Success.t(), Channel.t()) :: :ok
   def check_after(%{check_after: true} = ctx, %Success{} = answer, channel) do
@@ -156,11 +156,11 @@ defmodule Lasso.RPC.LogEvidence do
       {:ok, _pid} ->
         :ok
 
-      {:error, full} ->
+      {:error, reason} ->
         :telemetry.execute(@event ++ [:dropped], %{count: 1}, %{
           chain_id: ctx.chain_id,
           provider_id: channel.provider_id,
-          reason: if(full == :max_children, do: :checks, else: :bytes)
+          reason: if(reason == :reply_too_large, do: :bytes, else: :checks)
         })
     end
   end
@@ -169,8 +169,7 @@ defmodule Lasso.RPC.LogEvidence do
   defp start_check(ctx, answer, channel) do
     if :binary.referenced_byte_size(answer.raw_bytes) <= @max_reply_after do
       attempt = %{decision: {:ok, %{answer | capacity_lease: nil}}}
-      ctx = %{ctx | started_at_us: now_us()}
-      walk = %{ctx: ctx, channel: channel, rest: nil, attempt: attempt}
+      walk = %{ctx: check_context(ctx), channel: channel, rest: nil, attempt: attempt}
       metadata = Logger.metadata()
 
       Task.Supervisor.start_child(Lasso.LogCheckSupervisor, fn ->
@@ -180,6 +179,23 @@ defmodule Lasso.RPC.LogEvidence do
     else
       {:error, :reply_too_large}
     end
+  catch
+    # The supervisor is down or restarting, and the request already has its answer.
+    :exit, _reason -> {:error, :not_running}
+  end
+
+  # What the check reads of the request, with the time limit counted from now. The request waits
+  # while this is copied to the supervisor, so the routing plan it captured stays behind.
+  defp check_context(ctx) do
+    %RequestContext{
+      chain_id: ctx.chain_id,
+      params: ctx.params,
+      opts: %{ctx.opts | request_context: nil},
+      routing_profile: ctx.routing_profile,
+      request: LassoCore.Request.new(ctx.request.budget, ctx.method),
+      started_at_us: now_us(),
+      verify_logs: ctx.verify_logs
+    }
   end
 
   # The operator may have stopped the check since the request's first send.

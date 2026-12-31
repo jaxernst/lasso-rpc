@@ -3260,6 +3260,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
         {"after", "off", "unverified"},
         {"after", "full", "unverified"}
       ] do
+    @tag skip: "full" in [from, to] && "this release refuses full", verify_logs: "off"
     test "a request sent under #{from} keeps it when a reload sets #{to}", %{chain: chain} do
       :ok = put_chain("public", chain, unquote(from))
 
@@ -3287,9 +3288,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
     end
   end
 
+  @tag skip: false, verify_logs: "after"
   test "a request drawn for a check keeps it when a reload changes the share", %{chain: chain} do
-    :ok = put_chain("public", chain, "after")
-
     add_upstreams(chain, [
       {"a", {:slow, 400, :server_error}, block()},
       {"b", expected(), block()}
@@ -3510,8 +3510,9 @@ defmodule Lasso.Integration.LogEvidenceTest do
   end
 
   describe "with verify_logs: after" do
+    @describetag skip: false, verify_logs: "after"
+
     setup %{chain: chain} do
-      :ok = put_chain("public", chain, "after")
       test = self()
       handler = "log-evidence-dropped-#{chain}"
 
@@ -3668,6 +3669,33 @@ defmodule Lasso.Integration.LogEvidenceTest do
       refute_received {:verdict, _, _}
     end
 
+    test "an answer is served when the supervisor of checks is down", %{chain: chain} do
+      add_upstreams(chain, [{"a", expected(), block()}, {"b", [], block()}])
+      :ok = Supervisor.terminate_child(Lasso.Supervisor, Lasso.LogCheckSupervisor)
+
+      on_exit(fn ->
+        {:ok, _} = Supervisor.restart_child(Lasso.Supervisor, Lasso.LogCheckSupervisor)
+      end)
+
+      assert get_logs(chain, %{"address" => @wanted})["result"] == expected()
+      assert_receive {:dropped, :checks}
+      assert calls() == %{{"a", "eth_getLogs"} => 1}
+      refute_received {:verdict, _, _}
+    end
+
+    # The request waits while what it hands over is copied to the supervisor.
+    test "what a check starts with doesn't grow with the chain's providers", %{chain: chain} do
+      add_upstreams(chain, [{"a", expected(), block()}, {"b", expected(), block()}])
+      few = start_words(chain)
+
+      for n <- 1..20 do
+        provider = %{id: "x#{n}", name: "x#{n}", priority: 9, url: "http://x#{n}.localhost:1"}
+        {:ok, _} = Providers.add_provider("public", chain, provider, validate: false)
+      end
+
+      assert_in_delta start_words(chain), few, 20
+    end
+
     test "a pinned request is marked and not checked", %{chain: chain} do
       add_upstreams(chain, [{"a", bad(:altered), block()}, {"b", expected(), block()}])
       path = "/rpc/provider/a/#{chain}?include_meta=body"
@@ -3757,6 +3785,21 @@ defmodule Lasso.Integration.LogEvidenceTest do
       assert calls() == %{{"a", "eth_getLogs"} => 1}
       refute_received {:verdict, _, _}
     end
+  end
+
+  # The heap words copied to the supervisor of checks to start one.
+  defp start_words(chain) do
+    :ok = :sys.suspend(Lasso.LogCheckSupervisor)
+    on_exit(fn -> :sys.resume(Lasso.LogCheckSupervisor) end)
+    request = Task.async(fn -> served_by(chain) end)
+    await_waiting_check()
+
+    {:messages, [start]} = Process.info(Process.whereis(Lasso.LogCheckSupervisor), :messages)
+    words = :erts_debug.flat_size(start)
+    :ok = :sys.resume(Lasso.LogCheckSupervisor)
+    assert Task.await(request) == "a"
+    await_no_check()
+    words
   end
 
   defp stop_checks do

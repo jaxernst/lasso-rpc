@@ -695,11 +695,11 @@ lists the checked blocks' hashes, and `evidence_basis` says whose operator key t
 credited to, `same_source` or `independent`. [Log verification](LOG_VERIFICATION.md) says when
 each holds, what it claims and how operator keys are inferred (`SiblingLast.operator/1`).
 `verify_logs` names the level
-of a request the check started for, and is absent otherwise, so a request at `off` gets the same
-`log_check` as without the check. A request at `full` can still return an unverified answer. At
-`off`, the ordinary row filter check still runs. This release accepts only `off`, so
-`completeness` and `log_contents` are always `unverified`, and `checked_blocks` and
-`evidence_basis` are absent.
+the request was sent under, and is absent at `off`, so a request there gets the same `log_check`
+as without the check, and the ordinary row filter check still runs. At `after` it doesn't say the
+answer was checked: the answer left first, and may not have been drawn or may have been dropped.
+This release accepts only `off` and `after`, so `completeness` and `log_contents` are always
+`unverified`, and `checked_blocks` and `evidence_basis` are absent.
 `canonicality` stays `unverified`. Any other answer,
 including a held answer served after its alternates failed, keeps all three `unverified`. A
 matched empty result shows only that no returned row broke the filter, not that the range has
@@ -783,11 +783,12 @@ answer is compared only after passing it, and one that fails it is a failed atte
 
 ### Log evidence check
 
-This release refuses a profile that sets `verify_logs: full` when it loads or is published, so the
-check never runs; the rest of this section describes the code kept for it.
+This release refuses a profile that sets `verify_logs: full` when it loads or is published, so no
+answer is checked before it's served. What this section says of `full` describes the code kept for
+it, which `verify_logs: after` runs behind the answer, as the end of the section says.
 
 The check is opt-in per chain of a profile: it runs only when the chain of the profile a
-request is routed under sets `verify_logs` to `full` or `after`, read once, by `LogEvidence.decide/1`, from the
+request is routed under sets `verify_logs`, read once, by `LogEvidence.decide/1`, from the
 routing plan captured when the request sends its first logs attempt, so a reload after that
 changes neither the check nor the level its metadata names.
 `off` is the default, and no bundled profile sets another level. With it off, a logs request
@@ -990,13 +991,15 @@ block vouch for each other.
 The request keeps the verdict, basis and verified block hashes for client log metadata.
 
 At `verify_logs: after` the runner makes no check. `LogEvidence.decide/1` also draws one request in
-`verify_logs_sample`. Where the pipeline ends a drawn request with an upstream's answer, restored or not,
-`LogEvidence.check_after/3` hands it to a task and returns, so the answer waits for no evidence. The task runs the check `full` runs, from its
-first evidence read to its verdict, with the request's own time limit counted from then and the same
-fetches, cache and 32 fetch slots. `Lasso.LogCheckSupervisor` runs at most 8 of them, and a reply over
-2 MB gets none, so they hold at most 16 MB of replies. An answer past either limit is dropped from
-checking and `[:lasso, :rpc, :log_evidence, :dropped]` counts it, since a queue would hold memory that
-grows with load. A request pinned to a provider isn't checked. Client metadata names the level and stays
+`verify_logs_sample`. Where the pipeline ends a drawn request with an upstream's answer, restored or
+not, `LogEvidence.check_after/3` hands it to a task and returns, so the answer waits for no evidence.
+The task gets only what the check reads of the request, never the routing plan it captured, since the
+answer waits while that is copied. It runs the check described above, from its first evidence read to
+its verdict, with the request's own time limit counted from then and the same fetches, cache and 32
+fetch slots. `Lasso.LogCheckSupervisor` runs at most 8 of them, and a reply over 2 MB gets none, so
+they hold at most 16 MB of replies. An answer past either limit, or one that comes while that
+supervisor is down, is dropped from checking and `[:lasso, :rpc, :log_evidence, :dropped]` counts it,
+since a queue would hold memory that grows with load. A request pinned to a provider isn't checked. Client metadata names the level and stays
 unverified. The verdict isn't kept for the client to ask for: that would hold a result per request, and
 an answer not drawn or dropped has none.
 
