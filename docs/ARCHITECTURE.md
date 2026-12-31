@@ -734,8 +734,8 @@ are not committed by the receipts root, so a row's `transactionHash` is compared
 at its `transactionIndex` in the `transactions` list that came with the header, never with the
 receipts' own names. That list is unproven too, so a disagreeing row is counted and never
 convicts; the answer is unverified as `transaction_hash_mismatch`. A missing or malformed list, or one
-of another length than the receipts, leaves an answer with rows unverified as
-`transactions_unlisted`. A bound header is not shown to be canonical. A header's bloom can rule a
+of another length than the receipts, leaves an answer with rows that otherwise matches unverified
+as `transactions_unlisted`; receipts still contradict one that doesn't. A bound header is not shown to be canonical. A header's bloom can rule a
 filter out for its block without receipts; a positive bloom proves nothing.
 A log that satisfies every topic position it has but has fewer topics than the filter has
 positions, short only of trailing null ones, is returned by some clients and not by others,
@@ -962,7 +962,8 @@ an answer rather than a walk over every candidate. Any other alternate is releas
 goes on. For an answer held for another reason, the first alternate that
 matches the evidence is served, as is one that holds every log the evidence has
 (`beyond_receipts`, `bloom_only`) or that no check judged (`disabled`); any other is released
-and the walk goes on. A checked alternate replaces a `transaction_hash_mismatch`
+and the walk goes on. An alternate that is `transactions_unlisted` never replaces a held answer,
+whatever it was held for, since nothing was compared with its transaction hashes. A checked alternate replaces a `transaction_hash_mismatch`
 hold only when its evidence is `independent`, so a provider, or another endpoint of its operator,
 whose answer matches a block it invented itself never does. Such a replacement, and any
 alternate served after a header in the request named another block, is served unverified (`sources_disagree`): the held answer's upstream was never
@@ -981,8 +982,8 @@ an answer unverified. Once the providers have named conflicting blocks, an unfin
 leave that dispute unresolved. With the default policy, the caller then receives the retryable
 dispute error. The check's limits are listed in [Log verification](LOG_VERIFICATION.md#limits).
 If the caller has gone, the runner releases the answer. Outside a hold, late, failed or unreadable evidence, a crash, or a full
-node leaves the answer's bytes unchanged and unverified. `own_evidence`, `unnamed` and
-`transactions_unlisted` are matches for serving. All leave `completeness` and `log_contents` unverified and do not themselves
+node leaves the answer's bytes unchanged and unverified. `own_evidence` and `unnamed`
+are matches for serving. They and `transactions_unlisted` leave `completeness` and `log_contents` unverified and do not themselves
 start failover. A matched answer skips missing-block recovery, one of these included. Neither the check nor a gap in evidence reports to the answering upstream's breaker.
 Setting `:lasso, :log_evidence` to `false` also leaves a request already running unverified
 (`disabled`); its fetches finish for the cache. Each check emits `[:lasso, :rpc, :log_evidence]`

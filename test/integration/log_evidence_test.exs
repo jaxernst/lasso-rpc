@@ -2038,14 +2038,60 @@ defmodule Lasso.Integration.LogEvidenceTest do
     response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
     assert response["result"] == renamed(expected())
     assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
-    assert_verdict({:unverified, :transaction_hash_mismatch}, :independent)
+    assert_verdict({:unverified, :own_evidence}, :same_source)
 
     # The block came from the cache.
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
              {"x", "eth_getLogs"} => 1,
+             {"x", "eth_getBlockByNumber"} => 1,
              {"a", "eth_getBlockByNumber"} => 1
            }
+  end
+
+  # `x`'s block stays cached with its wrong list, so an honest answer differs from it, and `x`
+  # matching its own list settles nothing.
+  test "wrong hashes in a cached block never replace an honest answer by hash", %{chain: chain} do
+    add_upstreams(chain, [
+      {"a", expected(), block()},
+      {"x", renamed(expected()), renamed_block()}
+    ])
+
+    by_hash = %{"address" => @wanted, "blockHash" => block()["header"]["hash"]}
+    get_logs(chain, by_hash, "/rpc/provider/x/#{chain}", false)
+    calls()
+    flush_verdicts()
+
+    response = get_logs(chain, by_hash, meta_path(chain), false)
+    assert response["result"] == expected()
+    assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+    assert_verdict({:unverified, :transaction_hash_mismatch}, :independent)
+    assert_verdict(:matched, :same_source)
+    assert calls() == %{{"a", "eth_getLogs"} => 1, {"x", "eth_getLogs"} => 1}
+  end
+
+  for {label, stray, reason} <- [
+        {"a stray key", quote(do: List.update_at(expected(), -1, &Map.put(&1, "Data", "0x"))),
+         :malformed_answer},
+        {"a row past the last receipt", quote(do: bad(:past)), :beyond_receipts}
+      ] do
+    test "wrong hashes without a list never replace an answer held for #{label}", %{chain: chain} do
+      held = unquote(stray)
+      unlisted = put_in(block(), ["header", "transactions"], nil)
+      add_upstreams(chain, [{"a", held, block()}, {"x", renamed(expected()), unlisted}])
+
+      by_hash = %{"address" => @wanted, "blockHash" => block()["header"]["hash"]}
+      get_logs(chain, by_hash, "/rpc/provider/x/#{chain}", false)
+      calls()
+      flush_verdicts()
+
+      response = get_logs(chain, by_hash, meta_path(chain), false)
+      assert response["result"] == held
+      assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+      assert_verdict({:unverified, unquote(reason)}, :independent)
+      assert_verdict({:unverified, :transactions_unlisted}, :same_source)
+      assert calls() == %{{"a", "eth_getLogs"} => 1, {"x", "eth_getLogs"} => 1}
+    end
   end
 
   test "a cached block keeps its list of transactions for reads by hash", %{chain: chain} do
