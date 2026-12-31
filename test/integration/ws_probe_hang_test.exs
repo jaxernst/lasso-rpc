@@ -5,8 +5,8 @@ defmodule Lasso.WsProbeHangTest do
   after its HTTP route, so once probes open the HTTP circuit, reads go to the socket unless the
   socket's own circuit opens too. A read that times out over the socket asks for a probe over it,
   and that probe's timeout opens the socket's circuit only if the socket replied to nothing else
-  meanwhile, so a provider that answers in order keeps its circuit behind a slow read. With no
-  HTTP route to bring it back, a provider with only a WebSocket is brought back by its probes.
+  meanwhile. No head check runs over a socket, so the probes go on until one is answered, and
+  that one closes the circuit.
   """
 
   use ExUnit.Case, async: false
@@ -179,7 +179,7 @@ defmodule Lasso.WsProbeHangTest do
           if name == "main" and context[:main_ws_only], do: Map.delete(config, :url), else: config
 
         assert {:ok, ^id} = Providers.add_provider(chain, config, validate: false)
-        %{ref: ref, id: id}
+        %{ref: ref, id: id, url: "http://127.0.0.1:#{:ranch.get_port(ref)}"}
       end
 
     on_exit(fn ->
@@ -200,7 +200,13 @@ defmodule Lasso.WsProbeHangTest do
       ChainHelper.remove_chain("public", chain)
     end)
 
-    %{chain: chain, modes: modes, main_id: hd(upstreams).id}
+    %{
+      chain: chain,
+      modes: modes,
+      main_id: hd(upstreams).id,
+      b_url: List.last(upstreams).url,
+      ws_url: "ws://127.0.0.1:#{:ranch.get_port(ws_ref)}/"
+    }
   end
 
   test "a preferred upstream that hangs on HTTP and WebSocket stops taking reads on both", ctx do
@@ -262,19 +268,63 @@ defmodule Lasso.WsProbeHangTest do
     assert ms in 45_000..60_000
   end
 
-  @tag :main_ws_only
-  test "a preferred upstream with only a WebSocket leaves on a hang and returns after it", ctx do
-    await_socket(ctx.chain)
-    Agent.update(ctx.modes, &Map.put(&1, "main", :silent))
-    assert await_reads_from(ctx.chain, "b", 10_000)
+  # Head checks are off here, so only the socket's probes can bring the upstream back.
+  for {name, only_ws?} <- [{"HTTP and WebSocket", false}, {"only a WebSocket", true}] do
+    @tag main_ws_only: only_ws?
+    test "a preferred upstream with #{name} returns after a hang, behind a closed peer", ctx do
+      await_socket(ctx.chain)
+      Agent.update(ctx.modes, &Map.put(&1, "main", :silent))
 
-    # Its circuit is half-open a second later, and ranks behind the closed peer.
-    Process.sleep(3_000)
-    assert for(_ <- 1..5, do: rpc(ctx.chain)["result"]) == List.duplicate("b", 5)
+      # Reads keep timing out on it until its circuit opens.
+      assert await(fn -> rpc(ctx.chain) && ws_circuit(ctx) != :closed end, 15_000)
 
+      # The circuit is half-open a second later, and ranks behind the closed peer.
+      Process.sleep(1_500)
+      assert ws_circuit(ctx) == :half_open
+      assert for(_ <- 1..5, do: rpc(ctx.chain)["result"]) == List.duplicate("b", 5)
+
+      Agent.update(ctx.modes, &Map.put(&1, "main", :ok))
+      assert await(fn -> ws_circuit(ctx) == :closed end, 10_000)
+      assert rpc(ctx.chain)["result"] == "main-ws"
+    end
+  end
+
+  test "a socket no read reaches is brought back by its probes, after any rest", ctx do
+    assert opened_after_timed_out_reads?(ctx, :silent, 1)
+    rested_at = now()
+    :ok = InstanceState.rest(instance_id(ctx), :ws, {:refused, 6_000}, rested_at)
+    flush_main_ws()
     Agent.update(ctx.modes, &Map.put(&1, "main", :ok))
-    assert await_reads_from(ctx.chain, "main-ws", 10_000)
-    assert ws_circuit(ctx) == :closed
+
+    assert_receive {:main_ws, method}, 12_000
+    assert method == "eth_chainId"
+    assert now() - rested_at >= 5_900
+    assert await(fn -> ws_circuit(ctx) == :closed end, 1_000)
+  end
+
+  test "upstreams that share a socket share its probe", ctx do
+    twin = %{
+      id: "ws-probe-#{ctx.chain}-twin",
+      name: "twin",
+      priority: 3,
+      url: ctx.b_url,
+      ws_url: ctx.ws_url,
+      subscribe_new_heads: false
+    }
+
+    assert {:ok, twin_id} = Providers.add_provider(ctx.chain, twin, validate: false)
+    on_exit(fn -> Providers.remove_provider(ctx.chain, twin_id) end)
+    twin_instance = Catalog.lookup_instance_id("public", ctx.chain, twin_id)
+    assert twin_instance != instance_id(ctx)
+    assert Catalog.ws_socket_id(twin_instance) == Catalog.ws_socket_id(instance_id(ctx))
+
+    await_socket(ctx.chain)
+    flush_main_ws()
+    Agent.update(ctx.modes, &Map.put(&1, "main", :silent))
+    for id <- [instance_id(ctx), twin_instance], do: ProbeCoordinator.probe_ws_soon(ctx.chain, id)
+
+    assert_receive {:main_ws, "eth_chainId"}, 2_000
+    refute_receive {:main_ws, "eth_chainId"}, 4_000
   end
 
   test "an HTTP read timeout and one probe timeout open the HTTP circuit", ctx do
@@ -316,11 +366,6 @@ defmodule Lasso.WsProbeHangTest do
       done?.()
     end)
     |> Enum.find(&(&1 or now() >= until))
-  end
-
-  # Five in a row, since one read alone can come from a peer by failover.
-  defp await_reads_from(chain, name, within_ms) do
-    await(fn -> Enum.all?(1..5, fn _ -> rpc(chain)["result"] == name end) end, within_ms)
   end
 
   defp ws_circuit(ctx), do: circuit(ctx, :ws)

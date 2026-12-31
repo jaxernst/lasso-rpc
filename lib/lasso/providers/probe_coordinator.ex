@@ -21,7 +21,8 @@ defmodule Lasso.Providers.ProbeCoordinator do
   - After a successful due probe, the instance's next due probe waits its chain-identity
     interval, at least 2s and at most 60s; a scheduled probe or a failure starts no such wait
   - Two consecutive timeouts open the instance's HTTP circuit: two probes, or an HTTP request
-    and the probe after it. HTTP probes never close a circuit or count toward its probation
+    and a probe that ends after it. HTTP probes never close a circuit or count toward its
+    probation
   - A probe refused locally before it is sent stays due
   - A request that timed out over a WebSocket is probed at once over that socket instead (see
     `probe_ws_soon/2`), and the HTTP route is left to its own probes
@@ -44,7 +45,16 @@ defmodule Lasso.Providers.ProbeCoordinator do
   alias Lasso.Core.Support.CircuitBreaker.Snapshot
   alias Lasso.Core.Support.ErrorClassifier, as: ClientErrorClassifier
   alias Lasso.Discovery.ErrorClassifier
-  alias Lasso.Providers.{Catalog, ChainIdentity, InstanceState, ObservationPolicy, RestartCounter}
+
+  alias Lasso.Providers.{
+    Catalog,
+    ChainIdentity,
+    InstanceState,
+    ObservationPolicy,
+    RestartCounter,
+    SocketSupervisor
+  }
+
   alias Lasso.RPC.Transport.HTTP.Client.Finch, as: BoundedHTTP
   alias Lasso.RPC.Transport.WebSocket.Connection
   alias LassoCore.Classify
@@ -112,13 +122,14 @@ defmodule Lasso.Providers.ProbeCoordinator do
   @doc """
   Probes an instance over its WebSocket after a request to it timed out there: `eth_chainId` on
   the same connection. If the provider replies to nothing on that socket for the probe's five
-  seconds, the socket's circuit opens. One probe of an instance at a time, none within 2s of the
+  seconds, the socket's circuit opens. One probe of a socket at a time, none within 2s of the
   last one's end or while the route rests, and none for 60s after an answer, so a socket that
   answers probes while its reads time out is not probed every few seconds. A timeout inside
   those waits is dropped, and the next one asks again.
 
-  An HTTP route is brought back by head checks. A provider with only a WebSocket has none, so
-  after a probe opens its circuit the probes go on until one is answered, and that one closes it.
+  Head checks bring back an HTTP route, but none runs over a WebSocket, and a half-open route
+  ranks behind every closed one, so no read may ever reach it. After a silent probe the probes
+  therefore go on until one is answered, and that one closes the circuit.
   """
   @spec probe_ws_soon(pos_integer(), String.t()) :: :ok
   def probe_ws_soon(chain_id, instance_id),
@@ -151,7 +162,8 @@ defmodule Lasso.Providers.ProbeCoordinator do
   end
 
   # The request's timeout is the first in a row, however many requests time out, so the circuit
-  # opens if the next probe times out too. A far-ahead head is no timeout.
+  # opens if the next probe to end, which may already be waiting, times out too. A far-ahead head
+  # is no timeout.
   def handle_cast({:probe_soon, instance_id}, state),
     do: {:noreply, mark_due(state, instance_id, &%{&1 | timeouts: max(&1.timeouts, 1)})}
 
@@ -159,7 +171,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
     do: {:noreply, mark_due(state, instance_id, &%{&1 | due_sent_monotonic: nil})}
 
   def handle_cast({:probe_ws_soon, instance_id}, state),
-    do: {:noreply, probe_ws(state, instance_id)}
+    do: {:noreply, probe_ws(state, Catalog.ws_socket_id(instance_id), [instance_id])}
 
   # Due instances wait in arrival order, so a provider that keeps timing out cannot keep another
   # one's probe waiting.
@@ -188,13 +200,20 @@ defmodule Lasso.Providers.ProbeCoordinator do
   end
 
   @impl true
-  def handle_info({:probe_ws, instance_id}, state), do: {:noreply, probe_ws(state, instance_id)}
+  def handle_info({:probe_ws, socket_id}, state),
+    do: {:noreply, probe_ws(state, socket_id, SocketSupervisor.attached(socket_id, []))}
 
   @impl true
-  def handle_info({ref, {:ws_probe, instance_id, socket_id, result}}, state)
-      when is_reference(ref) do
+  def handle_info({ref, {:ws_probe, socket_id, result}}, state) when is_reference(ref) do
     Process.demonitor(ref, [:flush])
-    {:noreply, handle_ws_probe_result(instance_id, socket_id, result, state)}
+
+    case state.ws_probes do
+      %{^socket_id => %{ref: ^ref} = probe} ->
+        {:noreply, handle_ws_probe_result(state, socket_id, probe, result)}
+
+      _removed_since ->
+        {:noreply, state}
+    end
   end
 
   @impl true
@@ -339,7 +358,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
     %{
       state
       | instances: new_instances,
-        ws_probes: Map.take(state.ws_probes, instance_ids),
+        ws_probes: Map.take(state.ws_probes, Enum.map(instance_ids, &Catalog.ws_socket_id/1)),
         probe_order: instance_ids,
         probe_index: 0,
         last_reload_at: now
@@ -362,22 +381,31 @@ defmodule Lasso.Providers.ProbeCoordinator do
     %{state | subscribed_instances: new_instance_ids}
   end
 
-  defp probe_ws(state, instance_id) do
+  # One probe per socket, whichever of its instances asked. A recovery probe due while every
+  # instance on the socket rests is put off.
+  defp probe_ws(state, socket_id, instance_ids) do
     now = System.monotonic_time(:millisecond)
     idle = %{ref: nil, quiet_until: now, recovering?: false}
-    probe = Map.get(state.ws_probes, instance_id, idle)
-    socket_id = Catalog.ws_socket_id(instance_id)
+    probe = Map.get(state.ws_probes, socket_id, idle)
+    instance_id = Enum.find(instance_ids, &(not InstanceState.resting?(&1, :ws)))
 
-    if socket_id && is_nil(probe.ref) && now >= probe.quiet_until &&
-         (probe.recovering? or not InstanceState.resting?(instance_id, :ws)) do
-      task =
-        Task.Supervisor.async_nolink(Lasso.TaskSupervisor, fn ->
-          {:ws_probe, instance_id, socket_id, do_ws_probe(instance_id, socket_id)}
-        end)
+    cond do
+      is_nil(socket_id) or probe.ref != nil or now < probe.quiet_until ->
+        state
 
-      put_in(state.ws_probes[instance_id], %{probe | ref: task.ref})
-    else
-      state
+      instance_id ->
+        task =
+          Task.Supervisor.async_nolink(Lasso.TaskSupervisor, fn ->
+            {:ws_probe, socket_id, do_ws_probe(instance_id, socket_id)}
+          end)
+
+        put_in(state.ws_probes[socket_id], %{probe | ref: task.ref})
+
+      probe.recovering? ->
+        quiet_ws_probe(state, socket_id, probe, @base_backoff_ms)
+
+      true ->
+        state
     end
   end
 
@@ -394,16 +422,16 @@ defmodule Lasso.Providers.ProbeCoordinator do
   # The request's timeout was the first in a row, so one silent probe opens the circuit. A probe
   # closes it only after a silent one, and only once, so a socket that answers probes but holds
   # reads cannot make it flap.
-  defp handle_ws_probe_result(instance_id, socket_id, result, state) do
+  defp handle_ws_probe_result(state, socket_id, probe, result) do
     breaker = {socket_id, :ws}
-    open? = match?({:ok, %{state: :open}}, Snapshot.lookup(breaker))
-    probe = Map.get(state.ws_probes, instance_id, %{recovering?: false})
 
     recovering? =
       case result do
         :silent ->
-          unless open?, do: CircuitBreaker.open(breaker)
-          not http?(instance_id)
+          unless match?({:ok, %{state: :open}}, Snapshot.lookup(breaker)),
+            do: CircuitBreaker.open(breaker)
+
+          true
 
         :no_verdict ->
           probe.recovering?
@@ -414,16 +442,17 @@ defmodule Lasso.Providers.ProbeCoordinator do
       end
 
     quiet_ms = if result == :answered, do: @max_due_spacing_ms, else: @base_backoff_ms
-    quiet_until = System.monotonic_time(:millisecond) + quiet_ms
-
-    if recovering?,
-      do: Process.send_after(self(), {:probe_ws, instance_id}, quiet_until, abs: true)
-
-    probe = %{ref: nil, quiet_until: quiet_until, recovering?: recovering?}
-    put_in(state.ws_probes[instance_id], probe)
+    quiet_ws_probe(state, socket_id, %{probe | recovering?: recovering?}, quiet_ms)
   end
 
-  defp http?(instance_id), do: match?({:ok, %{url: "" <> _}}, Catalog.get_instance(instance_id))
+  defp quiet_ws_probe(state, socket_id, probe, quiet_ms) do
+    quiet_until = System.monotonic_time(:millisecond) + quiet_ms
+
+    if probe.recovering?,
+      do: Process.send_after(self(), {:probe_ws, socket_id}, quiet_until, abs: true)
+
+    put_in(state.ws_probes[socket_id], %{probe | ref: nil, quiet_until: quiet_until})
+  end
 
   # A due probe never takes the scheduled visit's place, so a provider whose reads keep timing out
   # cannot hold back the chain's other probes.

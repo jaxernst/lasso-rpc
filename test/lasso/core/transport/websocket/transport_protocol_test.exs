@@ -1326,6 +1326,37 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
       end
     end
 
+    test "an error reply to the probe is an answer, and to a request still an error", context do
+      error = %{code: -32_601, message: "the method eth_chainId does not exist"}
+      id = context.instance_id
+      request = fn -> Connection.request(id, id, "eth_chainId", [], @probe_ms) end
+
+      for {task, check} <- [
+            {probe_task(context), &(&1 == :answered)},
+            {Task.async(request), &match?({:error, %JError{code: -32_601}}, &1)}
+          ] do
+        assert_receive {:protocol_ws_send, ws_pid, sent_id, _payload}
+        frame = Jason.encode!(%{jsonrpc: "2.0", id: sent_id, error: error})
+        :ok = TestSupport.ProtocolWSClient.emit_raw(ws_pid, frame)
+        assert check.(Task.await(task))
+      end
+    end
+
+    test "a connection lost while the probe waits is no verdict", context do
+      probe = probe_task(context)
+      assert_receive {:protocol_ws_send, ws_pid, _probe_id, _payload}
+      :ok = TestSupport.ProtocolWSClient.disconnect(ws_pid)
+      assert Task.await(probe) == :no_verdict
+    end
+
+    @tag send_mode: :pause_before_write
+    test "a probe the client never wrote is no verdict", context do
+      probe = probe_task(context)
+      assert_receive {:protocol_ws_accepted_before_write, ws_pid, _probe_id, _payload}
+      assert Task.await(probe) == :no_verdict
+      send(ws_pid, :resume_protocol_ws_write)
+    end
+
     test "subscription events do not count as replies", context do
       probe = probe_task(context)
       assert_receive {:protocol_ws_send, ws_pid, _probe_id, _payload}

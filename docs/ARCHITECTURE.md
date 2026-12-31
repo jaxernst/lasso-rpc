@@ -1224,8 +1224,8 @@ Per-chain health probe coordinator (one per unique chain):
 - Exponential backoff on failure (2s base, 30s max, ±20% jitter)
 - Probes an instance on the next tick after a request to it times out, beside the scheduled visit, with at most one probe of an instance in flight
 - After such a probe succeeds, the next one waits the instance's chain-identity interval, at least 2s and at most 60s, so an upstream that answers probes while its reads time out is not probed every few seconds
-- Reports chain identity and probe health; two consecutive timeouts open the HTTP circuit: two probes, or an HTTP request and the probe after it
-- After a request over a WebSocket times out, probes the instance over that socket instead, and opens the socket's circuit if the provider replies to nothing on it for 5 s
+- Reports chain identity and probe health; two consecutive timeouts open the HTTP circuit: two probes, or an HTTP request and a probe that ends after it
+- After a request over a WebSocket times out, probes the instance over that socket instead, and opens the socket's circuit if the provider replies to nothing on it for 5 s. The probes then go on until one is answered, which closes the circuit
 - Probes an instance on the next tick after its BlockSync Worker polls a far head, without the spacing that follows a due probe's success
 - Writes health status to `:lasso_instance_state` ETS
 
@@ -1377,12 +1377,12 @@ rests, the provider ranks after every provider that is not resting, and it still
 when no other route remains. The rest covers that transport of that instance only, so the
 provider's other transport and its other chains keep serving. A WebSocket circuit that went
 half-open stays half-open until a WebSocket read succeeds, because head checks are HTTP only
-and a probe closes a circuit only in the one case below, so that transport may serve only one
-read at a time after its rest. Scheduled HTTP head checks and probes requested after a
-timeout skip a resting route. Periodic chain-identity probes can still run during the rest. A refusal the
-probe reads as capacity (HTTP 402, 403 or 429, or a JSON-RPC error or 5xx body the shared
-classifier calls a rate limit) makes those probes back off for at least 30 seconds. A
-successful identity probe alone does not clear the routing rest.
+and a probe closes a circuit only after a silent one, as described below, so that transport
+may serve only one read at a time after its rest. Scheduled HTTP head checks and probes
+requested after a timeout skip a resting route. Periodic chain-identity probes can still run
+during the rest. A refusal the probe reads as capacity (HTTP 402, 403 or 429, or a JSON-RPC
+error or 5xx body the shared classifier calls a rate limit) makes those probes back off for
+at least 30 seconds. A successful identity probe alone does not clear the routing rest.
 
 A brief rest gives a busy provider time to recover. Repeated refusals space out later
 attempts, and an exhausted plan can need much longer to refill. Keeping the route
@@ -1391,15 +1391,17 @@ available as a last resort lets a read discover a top-up before the rest expires
 A closed-state request timeout is neutral to the circuit, because it shows only
 that a provider was slower than that attempt's share of one request's budget. It
 asks the probe coordinator to probe the instance instead, over the transport the
-request used. The request's timeout is the first in a row and the probe's the second,
+request used. The request's timeout is the first in a row and a probe's the second,
 which opens that transport's circuit, so an upstream that accepts requests and never
-answers still has its circuit opened. A caller with a short budget opens nothing by
-itself, because the probe waits its own 5 seconds. HTTP probes sent on schedule, or for
-a head far ahead, open the HTTP circuit at the second timeout in a row. The breaker drops an open
-if it has changed state or restarted since the coordinator read its snapshot, and the
-next probe timeout reads it again. An answered
-probe resets only that count. Except in the one case below, probes never close a
-circuit or count toward its recovery, and no other probe outcome reaches the breaker.
+answers still has its circuit opened. On HTTP that probe may already have been waiting
+when the request timed out: a read and a probe both went unanswered, which is enough. A
+caller with a short budget opens nothing by itself, because the probe waits its own 5
+seconds. HTTP probes sent on schedule, or for a head far ahead, open the HTTP circuit at
+the second timeout in a row. The breaker drops an open if it has changed state or
+restarted since the coordinator read its snapshot, and the next probe timeout reads it
+again. An answered probe resets only that count. Except on a WebSocket after a silent
+probe, probes never close a circuit or count toward its recovery, and no other probe
+outcome reaches the breaker.
 Routed request outcomes drive circuit recovery, and those include head polls and the
 other system requests sent through the request pipeline.
 
@@ -1407,30 +1409,33 @@ The cost of opening at one probe timeout falls on a slow but working provider: a
 `eth_chainId` over 5 s right after a read timeout now opens the circuit, where it took
 two such probes in a row.
 
-Over a WebSocket, silence is judged for the whole socket. A provider that answers one
-request at a time holds the probe behind a slow read, and that is not a hang, so the
-circuit opens only if the provider replied to no request on that socket while the probe
-waited. A late reply or an error counts as a reply; a subscription event does not, so a
-socket that sends blocks and holds every request still opens. If Lasso's own connection
-process is too busy to say, nothing opens. One read that holds the whole socket for
-those 5 seconds looks the same as a hang and opens the circuit. A socket that answers
-`eth_chainId` but holds reads keeps its circuit closed, as on HTTP. An open circuit does
-not cut the socket's subscriptions.
+Over a WebSocket, silence is judged for the whole socket. While the probe waits, any reply
+on that socket keeps the circuit closed, a late one or an error too. A subscription event
+is not a reply, so a socket that sends blocks and holds every request still opens. If the
+probe was never written, or Lasso's own connection process is too busy to say, nothing
+opens. A socket that answers `eth_chainId` but holds reads keeps its circuit closed, as on
+HTTP. An open circuit does not cut the socket's subscriptions.
 
-Head checks bring back an HTTP route. A provider with only a WebSocket has no head
-check, and once its circuit is half-open it ranks behind every closed peer, so it could
-stay unused long after it recovered. Its socket is therefore probed again 2 seconds after
-each unanswered probe, and the first reply closes the circuit. A refusal for capacity
-counts as a reply here and rests the route as well. A probe closes a circuit only after
-a probe found the socket silent, and only once, so a socket that answers probes but
-holds reads does not open and close over and over.
+A provider that answers one request at a time, in order, loses its circuit when one slow
+read holds the socket for the probe's whole 5 seconds, although it is working. This is
+deliberate: a read had already timed out and then nothing at all came back, so new reads
+on that socket would wait too. If no other route is left, its reads are refused during the
+cooldown, about a second by default, and then admitted one at a time until the circuit
+closes.
 
-A provider with both addresses that hangs on both now has both circuits half-open when it
-recovers, so under `priority` it gets first place back when an HTTP head check succeeds.
-Before, its closed socket took reads again at once. The wait is up to one
-`http_heads_interval_ms`, or one `http_backup_interval_ms`, by default three times as long,
-while its socket sends blocks. Its WebSocket circuit then waits half-open for a read that
-reaches it.
+Head checks bring back an HTTP route. None runs over a WebSocket, and a half-open circuit
+ranks behind every closed peer, so no read might ever reach a recovered socket. After a
+silent probe the socket is therefore probed again 2 seconds after each unanswered probe,
+or once its route no longer rests, and the first reply to a probe closes the circuit. An
+error is a reply. So is a refusal for capacity, which rests the route as well. A probe
+closes a circuit only after a silent one, and only once, so a socket that answers probes
+but holds reads does not open and close over and over.
+
+A provider that recovers from a hang on both addresses takes reads over its WebSocket again
+once a probe is answered: within about 2 seconds, or about 7 if a probe was waiting that is
+never answered. Its HTTP circuit closes when a head check succeeds, up to one
+`http_heads_interval_ms` later, or one `http_backup_interval_ms`, by default three times as
+long, while its socket sends blocks.
 
 A request can reach a half-open provider with little time left after trying a
 closed peer. Counting that timeout previously let short-budget callers repeatedly
@@ -1460,8 +1465,8 @@ timeouts alone leave it closed under either rule.
 Under steady traffic with probes eligible, one unanswered probe can open a fully hung
 provider's circuit about 5 seconds after the first request timeout on that transport.
 The request may already have spent its attempt budget before asking for a probe. Probe
-timing has no fixed worst case. Ordinary failure backoff can delay the next probe by up to 36 seconds, an
-authentication refusal sets a 120-second backoff, and a rate limit can defer
+timing has no fixed worst case. Ordinary failure backoff can delay the next probe by up to
+36 seconds, an authentication refusal sets a 120-second backoff, and a rate limit can defer
 probes until its cooldown expires. Over a WebSocket none of that backoff applies: the
 probe goes out at once unless one ended in the last 2 seconds or was answered in the
 last 60. A successful request-triggered probe can also
@@ -1482,8 +1487,8 @@ the circuit is closed, such a caller spends its attempt's share of the budget
 there and fails unless another provider answers in time, where an open circuit
 would have refused it at once. Closed-state timeouts are neutral, so those callers
 do not reopen the circuit. The probe coordinator's `eth_chainId` success closes no
-circuit but a WebSocket-only provider's after a silent probe, because that answer says
-little about whether the provider can serve reads.
+circuit but a WebSocket's after a silent probe, because that answer says little about
+whether the provider can serve reads.
 
 System requests must still close a circuit. While a peer's circuit is closed and
 not rate-limited, a half-open HTTP route ranks behind it
