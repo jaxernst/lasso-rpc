@@ -7,7 +7,7 @@ With `verify_logs: full`, Lasso checks a client `eth_getLogs` answer for one blo
 ## Words
 
 - **Evidence**: a block's header, read from one provider and checked against the block hash, plus the block's receipts when they're needed, checked against the header's receipts root. When the header's bloom rules out the filter, an empty answer needs no receipts read, for reads by hash and by number alike; that verdict relies on the bloom matching the receipts.
-- **Match**: every returned log is in the receipts, every receipt log the filter selects is returned, and each row names the block's hash. Which rows a filter selects, including for topics with trailing nulls, follows the [log filter check](ARCHITECTURE.md#log-filter-check). `transactionHash` isn't committed by the receipts, so it's outside the completeness claim. It must equal the entry at the row's `transactionIndex` in the `transactions` list that came with the header. When that list is missing, malformed or not as long as the receipts, an answer with rows is served unverified.
+- **Match**: every returned log is in the receipts, every receipt log the filter selects is returned, and each row names the block's hash. Which rows a filter selects, including for topics with trailing nulls, follows the [log filter check](ARCHITECTURE.md#log-filter-check). `transactionHash` isn't committed by the receipts, so it's outside the completeness claim. It must equal the entry at the row's `transactionIndex` in the `transactions` list that came with the header. When that list is missing, malformed or not as long as the receipts, an answer with rows that otherwise matches is unverified, and never replaces an answer already held. One the receipts contradict is still refused.
 - **Names a block**: a provider names the block at a height when its rows there carry that hash, or, for a height where its answer has no rows, its own header at that height has that hash.
 - **Operator key**: Lasso's inference of who runs a provider, from the provider's URLs (below). A provider with no key counts as the answering provider's own operator, never as another.
 
@@ -22,7 +22,7 @@ With `verify_logs: full`, Lasso checks a client `eth_getLogs` answer for one blo
 
 It also doesn't show that the block is on the chain: `canonicality` is always `unverified`. For a read by number, compare `checked_blocks` with a node you trust if that matters. An empty answer may rest on the header's bloom instead of the receipts. `evidence_basis: independent` says who named the block; the receipts may have come from the answering provider, since the block hash proves them. The transaction hashes were compared with the list from the provider that named the block, which nothing proves.
 
-**`same_source` doesn't check `transactionHash`.** A read by block hash can be verified on the answering provider's own evidence. Its logs are then proven by the block hash, but each `transactionHash` is only that provider's word.
+**`same_source` is no independent check of `transactionHash`.** A read by block hash can be verified on the answering provider's own evidence. Its logs are then proven by the block hash, but each `transactionHash` was compared only with that provider's own list, so it's still only that provider's word. That's also true when its answer replaces a held one.
 
 ## When providers disagree
 
