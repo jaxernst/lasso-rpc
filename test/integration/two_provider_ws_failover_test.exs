@@ -67,7 +67,7 @@ defmodule Lasso.TwoProviderWsFailoverTest do
         {-32_000, "eth_getLogs is limited to 10000 block range"},
         {-32_000, "exceed maximum block range: 10000"}
       ] do
-    @tag third_replacement: true, fill_refusal: {code, message}, fill_reads: 3
+    @tag third_replacement: true, fill_refusal: {code, message}, fill_reads: 5
     test "missed logs come in halves from the same source after #{code} #{message}", context do
       assert_continuity(context)
     end

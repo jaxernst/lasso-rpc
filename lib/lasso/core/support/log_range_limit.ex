@@ -51,11 +51,12 @@ defmodule Lasso.Core.Support.LogRangeLimit do
     "eth_getlogs requests with up to"
   ]
   # Range wordings that name a plan under codes other than -32600.
-  @plan_wordings @plan_span_patterns ++ [
-    "eth_getlogs is limited to a",
-    "free plan",
-    "free tier"
-  ]
+  @plan_wordings @plan_span_patterns ++
+                   [
+                     "eth_getlogs is limited to a",
+                     "free plan",
+                     "free tier"
+                   ]
   @history_words ["history", "historical", "retain", "prune"]
   @argument_validation_patterns [
     "invalid argument",
