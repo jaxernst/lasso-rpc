@@ -670,17 +670,18 @@ LASSO_CORS_ORIGINS="https://app.example.com,https://*.example.com"
   cover `http://app.example.com` or port 8443. `*.` covers every subdomain but not
   the domain itself. An entry that isn't `*` or an origin with a valid port fails
   startup.
-- **Listed sites** get CORS headers naming them, on every HTTP path, including
-  `access-control-allow-credentials: true`.
+- **Listed sites** get CORS headers naming them, including
+  `access-control-allow-credentials: true`, on every HTTP path except static files
+  such as `/favicon.svg`.
 - **Other sites** get no CORS headers, so the browser won't let their pages send a
   JSON request or read an answer.
 - **Caches.** With a list set, RPC answers carry `Vary: Origin` whether the site is
   listed or not, so a cache keeps their answers apart. A request refused before the
   CORS check, such as one with invalid JSON, gets neither header.
 - **CORS binds browsers only.** Clients that send no `Origin` work as before. Any
-  page can still send a plain-text `POST` without a preflight. Lasso serves it,
-  single or batch, and the page can't read the answer. To stop other sites from
-  spending your provider plans, put a proxy or a key in front.
+  page can still send a form-encoded `POST` without a preflight, and a single call
+  sent that way can reach your providers, though the page can't read the answer. To
+  stop other sites from spending your provider plans, put a proxy or a key in front.
 - **WebSockets** don't follow the list. They keep the endpoint's own origin check:
   any site in development, only `PHX_HOST` in production.
 
