@@ -36,7 +36,7 @@ defmodule Lasso.Observability.PrometheusMetrics do
     circuit_open deadline_exceeded healthy degraded exhausted admission_rejected
     fast_fail degraded_mode degraded_success exhaustion initiated resubscribe_initiated
     completed stale_head_dropped disconnected connected slow_consumer
-    continuity_resource_exhausted dropped_event orphaned_event rejected
+    continuity_resource_exhausted newHeads logs dropped_event orphaned_event rejected
     stream_bytes delivery_bytes delivery_messages
     node_limit stream_limit client_limit client_message_limit budget_unavailable
     event_buffer_overflow event_too_large invalid_header invalid_log stale_provider
@@ -67,6 +67,7 @@ defmodule Lasso.Observability.PrometheusMetrics do
      "Upstream WebSocket connection lifecycle events"},
     {"lasso_subscription_events_total", :counter,
      "Subscription failover, drops and slow consumer events"},
+    {"lasso_stream_deliveries_total", :counter, "Subscription events sent to client connections"},
     {"lasso_subscription_recovery_duration_seconds", :histogram,
      "Subscription failover or canonical repair duration"},
     {"lasso_stream_budget_bytes", :gauge, "Reserved continuity bytes by kind"},
@@ -105,6 +106,7 @@ defmodule Lasso.Observability.PrometheusMetrics do
     [:lasso, :stream, :dropped_event],
     [:lasso, :stream, :slow_consumer],
     [:lasso, :stream, :continuity_resource_exhausted],
+    [:lasso, :stream, :delivered],
     [:lasso, :upstream_subscriptions, :orphaned_event],
     [:lasso, :stream, :continuity_budget, :snapshot],
     [:lasso, :stream, :continuity_budget, :rejected],
@@ -270,6 +272,14 @@ defmodule Lasso.Observability.PrometheusMetrics do
   defp observe([:lasso, :stream, :memory, :snapshot], ms, _meta) do
     gauge("lasso_stream_memory_bytes", [kind: "used"], ms[:used_bytes])
     gauge("lasso_stream_memory_bytes", [kind: "limit"], ms[:limit_bytes])
+  end
+
+  defp observe([:lasso, :stream, :delivered], ms, meta) do
+    counter(
+      "lasso_stream_deliveries_total",
+      [profile: identity(meta[:profile]), chain: chain(meta), kind: enum(meta[:kind])],
+      ms[:count]
+    )
   end
 
   defp observe([:lasso, :stream, kind], _ms, meta) do

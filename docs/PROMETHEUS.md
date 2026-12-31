@@ -68,6 +68,7 @@ or subscription keys.
 | `lasso_provider_head_lag_blocks` | Blocks behind the latest head round's mark, the lag routing defers moving-head reads by | profile, chain, provider, transport |
 | `lasso_websocket_connections_total` | Physical connection/disconnection events; no active subscription count | chain, instance_id, event; route filters use provider_info |
 | `lasso_subscription_events_total` / `lasso_subscription_recovery_duration_seconds` | Failover, reorg repair, drops and slow-consumer termination | available profile/chain/provider, kind/reason |
+| `lasso_stream_deliveries_total` | Subscription events sent to client connections, counted once per subscription | profile, chain, kind=newHeads/logs |
 | `lasso_stream_budget_bytes` / `_messages` / `_owners` | Continuity reservations and queued deliveries | kind where applicable |
 | `lasso_stream_ingress_bytes` / `_messages` / `_rejections_total` | Internal ingress reservations and cumulative losses | node-local |
 | `lasso_stream_memory_bytes` | Combined used bytes and configured reservation limit | kind=used/limit |
