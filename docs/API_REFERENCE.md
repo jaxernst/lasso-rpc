@@ -265,7 +265,7 @@ cannot be combined with `fromBlock` or `toBlock`. These errors are local
 `["newHeads"]`, `["logs"]`, or `["logs", filter_object]`;
 `eth_unsubscribe` accepts one string subscription ID.
 
-HTTP endpoints support JSON-RPC batch requests (arrays). Maximum 50 requests per batch (configurable).
+HTTP endpoints support JSON-RPC batch requests (arrays). A batch holds at most 100 items by default (`LASSO_MAX_BATCH_REQUESTS`). A larger one gets HTTP status 400 and one `-32600` error that gives the limit, also in `data.max_batch_size`.
 
 ```bash
 curl -X POST http://localhost:4000/rpc/ethereum \
@@ -278,17 +278,20 @@ curl -X POST http://localhost:4000/rpc/ethereum \
 
 Response preserves request order as a JSON array.
 
-Each item is validated and routed independently with its own execution deadline. At most four items run inside their deadlines at once. An item past its deadline frees its slot and still returns an answer that arrived in time. A batch holds at most `max_batch_requests` items (50 by default). A batch does not imply one provider or an atomic state snapshot. Valid notifications produce no response item; an all-notification batch returns HTTP 204.
+Each item is validated and routed independently with its own execution deadline, which starts when the item starts running. At most four items run inside their deadlines at once. An item past its deadline frees its slot and still returns an answer that arrived in time. No deadline is later than 8 seconds after the batch arrived, or than its method's own timeout from then if that is longer. An item still waiting at that point is not sent and gets a retryable `-32005` error with `data.reason` `deadline_expired`; the finished answers are returned with it. A batch does not imply one provider or an atomic state snapshot. Valid notifications produce no response item; an all-notification batch returns HTTP 204.
 
 ### WebSocket batches
 
-Send a JSON-RPC array in one text frame. The same configurable limit applies
-(50 items by default). Lasso returns one array in request order and omits
+Send a JSON-RPC array in one text frame. The same limit and deadlines
+apply, and a batch over the limit gets the same error in one frame. Lasso
+returns one array in request order and omits
 notification entries. A batch of only notifications produces no reply frame.
 `eth_subscribe` and `eth_unsubscribe` require unary messages and return a
 per-item error inside a batch. WebSocket runs one item at a time per batch
 and stays available for other messages while the batch runs. HTTP runs up
-to four items at a time per batch.
+to four items at a time per batch. A large WebSocket batch at a slow provider
+can therefore lose its last calls to the 8-second limit: 100 calls at 100 ms
+each need 10 seconds. Send smaller batches, or single messages, there.
 
 ```json
 [{"jsonrpc":"2.0","method":"eth_chainId","id":1},{"jsonrpc":"2.0","method":"eth_blockNumber","id":2}]
@@ -360,8 +363,8 @@ The `websocket_url` mirrors the HTTP request path — for example, a request to
 | `-32601` | Method not found, not supported on this transport, or rejected by every upstream the request reached |
 | `-32602` | Invalid params (unsupported chain, missing chain_id) |
 | `-32603` | Internal error |
-| `-32000` | Server error (for example, upstream rate limiting or exhausted routing) |
-| `-32005` | All eligible routes exhausted their configured outbound request budgets (`data.reason: "upstream_request_budget_exhausted"`, `data.retry_after_ms` gives the earliest refill), a local response-size/framing limit, or a known `eth_getLogs` range/result limit. The latter returns `data.reason: "log_range_too_large"` and `data.action: "reduce_block_range"`; retry with a narrower range. When Lasso's own response-size cap refuses a one-block or `blockHash` read, the action is `"narrow_filter"`; retry with a narrower address or topics filter. An upstream's refusal of such a read returns `-32006` without this advice. Exhaustion preserves the range advice across later timeouts and rate limits, without their retry delays. `data.max_block_range` is a cap measured as `toBlock - fromBlock`, like `capabilities.limits.max_block_range`, or `null` when none is known; a `narrow_filter` error has no `max_block_range` key. Lasso's own response-size cap adds `data.limit_fired: "response_volume"`. When every provider's declared cap refuses the range and Lasso answers without a send, it is the largest declared cap, the widest range any provider serves. When upstreams refused the range after it was sent, it is the widest cap a refusing upstream stated, named only when narrower than the request; see [log range exhaustion](RPC_STANDARDS.md#log-range-exhaustion). These limits do not penalize upstream reliability. |
+| `-32000` | Server error (for example, upstream rate limiting or exhausted routing), or a transaction send under a `sends` route that was sent to no upstream (`data.reason: "transaction_providers_unavailable"`); see [route errors](#route-errors-and-metadata) |
+| `-32005` | All eligible routes exhausted their configured outbound request budgets (`data.reason: "upstream_request_budget_exhausted"`, `data.retry_after_ms` gives the earliest refill; a raw, private or bundle send under a `sends` route returns `-32000` instead, see [route errors](#route-errors-and-metadata)), a local response-size/framing limit, or a known `eth_getLogs` range/result limit. The latter returns `data.reason: "log_range_too_large"` and `data.action: "reduce_block_range"`; retry with a narrower range. When Lasso's own response-size cap refuses a one-block or `blockHash` read, the action is `"narrow_filter"`; retry with a narrower address or topics filter. An upstream's refusal of such a read returns `-32006` without this advice. Exhaustion preserves the range advice across later timeouts and rate limits, without their retry delays. `data.max_block_range` is a cap measured as `toBlock - fromBlock`, like `capabilities.limits.max_block_range`, or `null` when none is known; a `narrow_filter` error has no `max_block_range` key. Lasso's own response-size cap adds `data.limit_fired: "response_volume"`. When every provider's declared cap refuses the range and Lasso answers without a send, it is the largest declared cap, the widest range any provider serves. When upstreams refused the range after it was sent, it is the widest cap a refusing upstream stated, named only when narrower than the request; see [log range exhaustion](RPC_STANDARDS.md#log-range-exhaustion). These limits do not penalize upstream reliability. |
 | `-32008` | Local transport capacity unavailable before dispatch; eligible routes may be retried |
 
 With `include_meta=body` or WebSocket metadata enabled, `budget_refusals` lists
@@ -458,7 +461,7 @@ The dashboard provides live client traffic counters.
 
 ## CORS
 
-All origins are allowed (`*`). Allowed headers:
+All origins are allowed (`*`) unless [`LASSO_CORS_ORIGINS`](CONFIGURATION.md#browser-origins) names the ones that are. Allowed headers:
 
 - `Content-Type`
 - `Authorization`

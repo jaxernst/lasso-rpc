@@ -1966,12 +1966,13 @@ Drop-in replacement for existing RPC URLs.
 - `eth_subscribe("logs", filter)`
 - `eth_unsubscribe(subscription_id)`
 
-WebSocket batches run one item at a time in a socket-owned batch worker using the same bounded executor as HTTP.
+WebSocket batches run one item at a time in a socket-owned batch worker using the same bounded executor, deadlines and 8-second cap as HTTP, so a large batch at a slow provider can lose its last items.
 
 **Batch Requests** (HTTP):
 
-- JSON-RPC batch arrays supported (up to 50 requests per batch, configurable)
-- A single provider is selected upfront for the whole batch for consistency; all items prefer that provider but can failover independently per-item
+- JSON-RPC batch arrays supported, up to 100 items per batch by default (`LASSO_MAX_BATCH_REQUESTS`); a larger batch gets HTTP 400 and one error
+- Each item is routed, and fails over, on its own; up to four run at once
+- An item's deadline starts when the item starts, so waiting behind other items doesn't use it up. It is never later than 8 seconds after the batch arrived, or than the method's own timeout from arrival if that is longer. Answers go out together, so a batch without that cap could outlast its client's timeout or Cowboy's idle timeout and lose every answer
 - Responses preserve request order
 
 **Transactions**:

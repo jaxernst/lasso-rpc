@@ -204,7 +204,7 @@ defmodule Lasso.Integration.GetLogsExhaustionTest do
         batch_item?: true
       }
 
-      item = %{index: 0, deadline_us: System.monotonic_time(:microsecond) + 5_000_000}
+      item = %{index: 0, arrived_us: System.monotonic_time(:microsecond), timeout_ms: 5_000}
       params = [%{"fromBlock" => "0x1", "toBlock" => "latest"}]
 
       assert %{items: [{%{index: 0}, {:error, error, ctx}}]} =
