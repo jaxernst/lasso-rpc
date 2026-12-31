@@ -646,7 +646,7 @@ Set in `config/runtime.exs` or via environment variables. Application configurat
 | `PORT` | HTTP port | `4000` |
 | `SECRET_KEY_BASE` | Phoenix secret key, required in production when Erlang distribution is on | Generated per boot without distribution |
 | `LASSO_OTEL_ENABLED` | Enable optional tracing (`true`, `false`, `1`, or `0`); invalid values fail startup. See [Tracing](TRACING.md). | `false` |
-| `LASSO_HTTP_COMPRESSION` | Gzip HTTP answers for clients that ask (`true`, `false`, `1`, or `0`); invalid values fail startup. See [Compressed answers](#compressed-answers) | `false` |
+| `LASSO_HTTP_COMPRESSION` | Gzip HTTP RPC answers for clients that ask (`true`, `false`, `1`, or `0`); invalid values fail startup. See [Compressed answers](#compressed-answers) | `false` |
 | `LASSO_HTTP_RESPONSE_HEAP_TUNING_ENABLED` | Use a larger short-lived heap while validating completed HTTP upstream responses; useful for CPU-bound, high-concurrency deployments | `false` |
 | `LASSO_HTTP_POOL_SIZE` | Maximum HTTP/1 connections per upstream host and pool | `256` |
 | `LASSO_HTTP_POOL_COUNT` | Independent Finch pools per upstream host | `1` |
@@ -660,12 +660,13 @@ Upstream HTTP responses are streamed under these limits. The byte budget initial
 
 ### Compressed answers
 
-`LASSO_HTTP_COMPRESSION=true` gzips an HTTP answer over 300 bytes when the client
-sends `Accept-Encoding: gzip`, as browsers and many HTTP libraries do by themselves.
-Large answers such as logs use less bandwidth, at the cost of CPU on the node.
+`LASSO_HTTP_COMPRESSION=true` gzips an HTTP RPC answer over 300 bytes when the
+client sends `Accept-Encoding: gzip`, as browsers and many HTTP libraries do by
+themselves. Large answers such as logs use less bandwidth, at the cost of CPU
+on the node.
 
-- It covers every HTTP path, single and batch requests alike. Every HTTP answer then
-  carries `vary: accept-encoding`.
+- It covers single and batch requests alike. RPC answers then carry
+  `vary: accept-encoding`, compressed or not.
 - WebSocket frames and requests to providers are unchanged.
 - If a proxy in front of Lasso already compresses answers, leave this off.
 

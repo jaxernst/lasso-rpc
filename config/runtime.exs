@@ -200,7 +200,7 @@ if port = System.get_env("PORT") do
   config :lasso, LassoWeb.Endpoint, http: [port: String.to_integer(port)]
 end
 
-# Gzip HTTP answers for clients that ask with Accept-Encoding
+# Gzip HTTP RPC answers for clients that ask with Accept-Encoding
 case System.get_env("LASSO_HTTP_COMPRESSION", "false") do
   value when value in ["true", "1"] -> config :lasso, LassoWeb.Endpoint, http: [compress: true]
   value when value in ["false", "0"] -> :ok

@@ -93,11 +93,18 @@ defmodule Lasso.HttpCompressionTest do
   test "with compression, a large answer is gzipped only for a client that asks", context do
     for request <- [@request, [@request, %{@request | id: 2}]] do
       plain = post(context.gzip_port, context.chain, request, [])
-      assert header(plain, "content-encoding") == nil
-      assert header(plain, "vary") == "accept-encoding"
+      refused = post(context.gzip_port, context.chain, request, [{"accept-encoding", "gzip;q=0"}])
+
+      for response <- [plain, refused] do
+        assert header(response, "content-encoding") == nil
+        assert header(response, "vary") == "accept-encoding"
+      end
+
+      assert Jason.decode!(refused.body) == Jason.decode!(plain.body)
 
       gzipped = post(context.gzip_port, context.chain, request, [{"accept-encoding", "gzip"}])
       assert header(gzipped, "content-encoding") == "gzip"
+      assert header(gzipped, "vary") == "accept-encoding"
       assert byte_size(gzipped.body) * 2 < byte_size(plain.body)
       assert Jason.decode!(:zlib.gunzip(gzipped.body)) == Jason.decode!(plain.body)
     end
