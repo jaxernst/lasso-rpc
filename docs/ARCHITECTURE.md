@@ -793,14 +793,19 @@ To ask, the runner holds the answer as it holds a `full` one, and the Engine sen
 question as a retry, under the request's send limit and a deadline capped at the 500 ms wait. The
 runner first narrows the walk to candidates of other operators that could be sent it now
 (`RequestPipeline.ready_candidates/3`); with none, the answer is served at once. A candidate
-refused before its send gives way to the next, and none follows a send. The question uses the
-`:log_evidence` observation activity, so it needs a closed circuit and its outcome is neutral to
-it. The headers are looked up again for the second answer. When the missing-block rule would ask
-about the same answer, it does, and `light` only reports.
+refused before its send gives way to the next, and none follows a send. A provider publication after
+the request's routing capture ends the search, with no recapture, so the question never goes to a
+provider the current configuration may not allow. The question uses the `:log_evidence` observation
+activity, so it needs a closed circuit and its outcome is neutral to it. An attempt its deadline
+ends also leaves the route's record alone, since the short wait is Lasso's own; an error or a rate
+limit counts as usual. The headers are looked up again for the second answer. When the missing-block
+rule would ask about the same answer, it does, and `light` only reports.
 
 Each answer looked at emits `[:lasso, :rpc, :log_gap]` once, with its result, reason, chain, the
 provider that gave it, whether a second provider was asked, and the wait. A served second answer
-is `replaced`; a question that changed nothing is `gap` with the reason.
+is `replaced`; a question that changed nothing is `gap` with the reason, and the request ends as
+the first answer's, with the other replies released. A question no provider was sent is
+`no_candidate` and doesn't count as asked.
 [Log verification](LOG_VERIFICATION.md#the-light-level) says what the level claims and misses.
 
 ### Log evidence check

@@ -105,8 +105,8 @@ defmodule LassoCore.LogGapTest do
      {:serve, unchecked(:no_header)}},
     {"a header without a usable bloom", request(@one), [header(100, bloom: :unknown)], [],
      {:serve, unchecked(:no_bloom)}},
-    {"a row the bloom rules out is not agreed", request(@one), [header(100, bloom: :no)], [100],
-     {:serve, unchecked(:bloom_disagrees)}},
+    {"a row the bloom rules out is a row all the same", request(@one), [header(100, bloom: :no)],
+     [100], {:serve, not_needed()}},
     {"a bloom at the limit for one value", request(@one), [header(100, fill: 598)], [],
      {:ask, gap([100])}},
     {"a bloom over the limit for one value", request(@one), [header(100, fill: 599)], [],
@@ -340,7 +340,10 @@ defmodule LassoCore.LogGapTest do
     {"a second answer out of order", request(@one), gap([100]), [header(100)], [],
      answer([row(100, 1), row(100)]), {:first, gap([100], :disordered)}},
     {"a second answer that repeats a row", request(@one), gap([100]), [header(100)], [],
-     answer([row(100), row(100)]), {:first, gap([100], :disordered)}}
+     answer([row(100), row(100)]), {:first, gap([100], :disordered)}},
+    {"a second answer that adds a row under the key of one it keeps", request(@wide), gap([100]),
+     [header(100)], [row(99)], answer([put_elem(row(99), 1, 98), row(99), row(100)]),
+     {:first, gap([100], :disordered)}}
   ]
 
   for {name, request, gap, held, first, answer, expected} <- @second do
@@ -371,6 +374,9 @@ defmodule LassoCore.LogGapTest do
     assert LogProof.rows([decoded]) == {:ok, [row(100)]}
 
     assert LogProof.rows([Map.delete(decoded, "logIndex")]) ==
+             {:unverified, :malformed_answer}
+
+    assert LogProof.rows([Map.put(decoded, :repeated, true)]) ==
              {:unverified, :malformed_answer}
 
     assert LogProof.rows(nil) == {:unverified, :malformed_answer}

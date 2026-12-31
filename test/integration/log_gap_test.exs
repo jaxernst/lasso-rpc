@@ -10,6 +10,7 @@ defmodule Lasso.Integration.LogGapTest do
   alias Lasso.BlockSync.HeldHeaders
   alias Lasso.BlockSync.Registry, as: BlockSyncRegistry
   alias Lasso.Providers
+  alias Lasso.RPC.{AttemptProjection, LogEvidence}
   alias Lasso.Testing.{ChainHelper, Headers}
 
   @moduletag :integration
@@ -47,10 +48,12 @@ defmodule Lasso.Integration.LogGapTest do
       body =
         case reply do
           {:error, message} -> %{error: %{code: -32_000, message: message}}
+          {:raw, json} -> %{result: Jason.Fragment.new(json)}
           result -> %{result: result}
         end
 
-      send_resp(conn, 200, Jason.encode!(Map.merge(%{jsonrpc: "2.0", id: id}, body)))
+      status = if reply == :unavailable, do: 503, else: 200
+      send_resp(conn, status, Jason.encode!(Map.merge(%{jsonrpc: "2.0", id: id}, body)))
     end
   end
 
@@ -59,19 +62,16 @@ defmodule Lasso.Integration.LogGapTest do
     previous = Application.get_env(:lasso, :http_client)
     Application.put_env(:lasso, :http_client, Lasso.RPC.Transport.HTTP.Client.Finch)
     test = self()
-    handler = "log-gap-#{chain}"
 
-    :telemetry.attach(
-      handler,
-      [:lasso, :rpc, :log_gap],
-      fn _event, measurements, metadata, _ ->
-        if metadata.chain_id == chain, do: send(test, {:looked, measurements, metadata})
-      end,
-      nil
-    )
+    observe([:lasso, :rpc, :log_gap], fn measurements, metadata ->
+      if metadata.chain_id == chain, do: send(test, {:looked, measurements, metadata})
+    end)
+
+    observe([:lasso, :rpc, :request, :terminal], fn _measurements, metadata ->
+      if metadata.chain_id == chain, do: send(test, {:ended, metadata})
+    end)
 
     on_exit(fn ->
-      :telemetry.detach(handler)
       Application.put_env(:lasso, :http_client, previous)
       Lasso.ProfileChainSupervisor.stop_profile_chain("public", chain)
       ChainHelper.remove_chain("public", chain)
@@ -97,6 +97,7 @@ defmodule Lasso.Integration.LogGapTest do
         response = get_logs(chain, unquote(width))
         assert response["result"] == whole
         assert response["lasso_meta"]["selected_provider"]["id"] == "b"
+        assert response["lasso_meta"]["candidate_providers"] == ["a:http", "b:http"]
 
         # The reply names the block that was added and whose header showed it, and claims no proof.
         assert %{
@@ -256,10 +257,19 @@ defmodule Lasso.Integration.LogGapTest do
       assert ["success", "success"] = for(%{"outcome" => o} <- kept["attempted_channels"], do: o)
     end
 
-    test "the second provider fails", %{chain: chain, tip: tip} do
+    test "the second provider fails, whose reply is then let go of", %{chain: chain, tip: tip} do
+      test = self()
+
+      observe([:lasso, :upstream_admission, :released], fn _measurements, metadata ->
+        send(test, {:released, metadata.upstream_instance_id, metadata.reason})
+      end)
+
       assert_kept(chain, tip, {:error, "header not found"}, :no_answer)
+      instance = Providers.Catalog.lookup_instance_id("public", chain, "b")
+      assert_receive {:released, ^instance, :log_gap_discarded}
     end
 
+    # The short wait is Lasso's own, so ending there is no failure of the provider's route.
     test "the second provider is slow, within the short wait", %{chain: chain, tip: tip} do
       slow = fn _filter ->
         Process.sleep(3_000)
@@ -269,13 +279,34 @@ defmodule Lasso.Integration.LogGapTest do
       started = System.monotonic_time(:millisecond)
       assert_kept(chain, tip, slow, :no_answer)
       assert System.monotonic_time(:millisecond) - started < 1_500
+      assert route_failures(chain, "b") == 0
     end
 
-    # Reading both answers is part of the short wait, so a large one can't hold itself back.
-    test "the answers are too large to read within the short wait", %{chain: chain, tip: tip} do
-      older = header(@tip - 50, [])
-      first = for index <- 1..30_000, do: row(older, log(), index)
-      assert_kept(chain, tip, [row(tip, log())], :unreadable_answer, first: first, width: 100)
+    test "the second provider is unavailable, which its route's record counts", %{
+      chain: chain,
+      tip: tip
+    } do
+      assert_kept(chain, tip, :unavailable, :no_answer)
+      assert route_failures(chain, "b") == 1
+    end
+
+    test "the second provider is over its rate limit, and it is then left to rest", %{
+      chain: chain,
+      tip: tip
+    } do
+      assert_kept(chain, tip, {:error, "rate limit exceeded"}, :no_answer)
+      assert get_logs(chain, 1)["result"] == [row(tip, log())]
+      assert asked() == %{"a" => 1, "c" => 1}
+    end
+
+    # Clients differ on which value of a repeated key they read, so the row has no one meaning.
+    test "a row of the second answer spells a key twice", %{chain: chain, tip: tip} do
+      twice =
+        [row(tip, log())]
+        |> Jason.encode!()
+        |> String.replace(~s("removed":false), ~s("removed":true,"removed":false))
+
+      assert_kept(chain, tip, fn _filter -> {:raw, twice} end, :unreadable_answer)
     end
 
     test "the second provider names another block at the height", %{chain: chain, tip: tip} do
@@ -337,6 +368,61 @@ defmodule Lasso.Integration.LogGapTest do
       assert_looked("a", :gap, :no_candidate, false)
       assert asked() == %{"a" => 1}
     end
+  end
+
+  # The second question never goes to a provider the current configuration may not allow.
+  describe "the providers are reloaded" do
+    test "while the first one answers, and nobody else is asked", %{chain: chain, tip: tip} do
+      reloads = fn _filter ->
+        reload()
+        []
+      end
+
+      add_upstreams(chain, [{"a", reloads}, {"b", [row(tip, log())]}])
+      hold(chain, "a", tip)
+
+      assert get_logs(chain, 1)["result"] == []
+      assert_looked("a", :gap, :no_candidate, false)
+      assert asked() == %{"a" => 1}
+    end
+
+    test "while the second question is on its way, and it goes no further", %{
+      chain: chain,
+      tip: tip
+    } do
+      test = self()
+      spent = %{request_budget: %{requests_per_second: 1, burst: 1}}
+      add_upstreams(chain, [{"a", []}, {"b", [], spent}, {"c", [row(tip, log())]}])
+      get_logs(chain, 1, "/rpc/provider/b/#{chain}")
+      hold(chain, "a", tip)
+      flush()
+
+      # "b" is refused for its spent budget before the send, and "c" would be next.
+      observe([:lasso, :upstream_admission, :rejected], fn _measurements, _metadata ->
+        reload()
+        send(test, :refused)
+      end)
+
+      assert get_logs(chain, 1)["result"] == []
+      assert_received :refused
+      assert_looked("a", :gap, :no_candidate, false)
+      assert asked() == %{"a" => 1}
+    end
+  end
+
+  test "a read not done within the wait is unreadable, and its process ends" do
+    test = self()
+
+    stuck = fn ->
+      send(test, {:reading, self()})
+      Process.sleep(:infinity)
+    end
+
+    reads = Task.async(fn -> LogEvidence.capped(%{stuck: stuck}, now_us() + 300_000) end)
+    assert_receive {:reading, reader}
+    ref = Process.monitor(reader)
+    assert Task.await(reads) == %{stuck: :unreadable}
+    assert_receive {:DOWN, ^ref, :process, ^reader, :killed}
   end
 
   test "missing-block recovery asks about a provider known to be behind, and light only reports",
@@ -471,6 +557,9 @@ defmodule Lasso.Integration.LogGapTest do
     assert named == Atom.to_string(reason)
     assert_looked("a", :gap, reason, true)
     assert asked() == %{"a" => 1, "b" => 1}
+
+    # The request is recorded as answered by the provider whose answer was served.
+    assert_receive {:ended, %{provider_id: "a", result: :success, diagnostic: :request_returned}}
     response["lasso_meta"]
   end
 
@@ -505,6 +594,28 @@ defmodule Lasso.Integration.LogGapTest do
       0 -> acc
     end
   end
+
+  defp observe(event, fun) do
+    handler = {__MODULE__, make_ref()}
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        event,
+        fn _, sizes, metadata, _ -> fun.(sizes, metadata) end,
+        nil
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+  end
+
+  defp reload do
+    before = Providers.Catalog.publication()
+    :ok = Providers.Catalog.build_from_config()
+    true = Providers.Catalog.publication() != before
+  end
+
+  defp now_us, do: System.monotonic_time(:microsecond)
 
   defp put_chain(chain, level) do
     ChainHelper.put_chain("public", chain, %{
@@ -544,6 +655,13 @@ defmodule Lasso.Integration.LogGapTest do
 
   # A listener keeps its options in each of its 100 acceptors, which share a binary but copy a list.
   defp from_binary(logs), do: fn _filter -> :erlang.binary_to_term(logs) end
+
+  defp route_failures(chain, provider) do
+    scope = AttemptProjection.scope_state("public", chain)
+    instance = Providers.Catalog.lookup_instance_id("public", chain, provider)
+    route = AttemptProjection.route_state(scope, instance, :http, "client_logs")
+    if route, do: route.total_failures, else: 0
+  end
 
   defp hold(chain, provider, header) do
     instance = Providers.Catalog.lookup_instance_id("public", chain, provider)

@@ -51,7 +51,7 @@ The second answer is served only when all of this holds. Otherwise, or when it's
 - When it arrives, each of those blocks is still on the newest chain Lasso has heard of, and no other block is held at that height. That isn't proof that the block wasn't replaced.
 - Both providers and the header's have known operators. The second provider's is neither the first's nor the header's.
 
-`light` never turns an answer into an error. The second question uses the request's own send limit, deadline, exclusions, pins and provider budgets, and goes only to a provider whose circuit is closed and that isn't rate limited. A request pinned to a provider is never asked about elsewhere.
+`light` never turns an answer into an error. The second question uses the request's own send limit, deadline, exclusions, pins and provider budgets, and goes only to a provider whose circuit is closed and that isn't rate limited. If the providers are reloaded before it is sent, the first answer is served. A second provider cut off by the wait isn't marked down for it; a rate-limited one is left to rest as usual. A request pinned to a provider is never asked about elsewhere.
 
 ### What the reply says
 
@@ -71,6 +71,7 @@ A `gap` isn't proof of a missing log: the bloom may have matched by chance. `agr
 - **Some of a block's logs missing.** A block the answer has any row in isn't looked at.
 - **A gap with no header held.** Headers come only from `newHeads`, so a chain without a WebSocket provider has none. Lasso starts to keep them at the first answer it looks at, and keeps the last 64 of each provider.
 - **A block whose bloom is too full,** as busy chains' often are.
+- **A height the answer spells somewhere else.** Lasso finds which heights have rows by looking for the block number anywhere in the answer, without decoding it. The same number under another key hides a gap at that height, and an unusual spelling of a block number can cost one second question.
 - **A gap while a provider claims a far higher block.** Until that provider sends another head, no other block counts as on the newest chain, so nothing is asked or replaced.
 - **A gap further back than the newest two heights,** or in a search with a tag such as `latest` as a bound.
 - **A second provider that lies.** One that copies the held block's hash and invents a log the bloom leaves room for has its answer served.

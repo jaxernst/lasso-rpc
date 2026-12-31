@@ -229,9 +229,18 @@ defmodule LassoCore.LogProof do
     end
   end
 
-  @doc "An answer's decoded rows as bytes and integers."
+  @doc """
+  An answer's decoded rows as bytes and integers. A row marked `:repeated` held a key twice, which
+  clients read differently, so an answer with one isn't read.
+  """
   @spec rows(term()) :: {:ok, [row()]} | {:unverified, :malformed_answer}
-  def rows(rows), do: read_rows(rows, [])
+  def rows(rows) do
+    with {:ok, _read} = read <- read_rows(rows, []) do
+      if :lists.any(fn row -> Map.has_key?(row, :repeated) end, rows),
+        do: {:unverified, :malformed_answer},
+        else: read
+    end
+  end
 
   @doc """
   Whether every row is one the filter's address and topics require. Its block bounds are not

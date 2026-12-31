@@ -21,10 +21,6 @@ defmodule Lasso.RPC.LogGap do
 
   @event [:lasso, :rpc, :log_gap]
 
-  # The most heights a second answer can add rows at and still be served, as many as the headers
-  # one provider is held to.
-  @added_heights 64
-
   @typedoc "A question for a second provider, with what is needed to judge its answer."
   @type gap :: %{
           request: LogGap.request(),
@@ -81,8 +77,8 @@ defmodule Lasso.RPC.LogGap do
       {:unverified, reason} -> {:serve, unchecked(reason)}
     end
   rescue
-    error ->
-      Logger.warning("Log gap check failed: #{Exception.message(error)}")
+    _error ->
+      Logger.warning("Log gap check failed")
       {:serve, unchecked(:check_failed)}
   end
 
@@ -216,12 +212,10 @@ defmodule Lasso.RPC.LogGap do
   defp added_heights(first, second) when is_list(first) and is_list(second) do
     present = MapSet.new(first, &elem(&1, 1))
 
-    second
-    |> Stream.map(&elem(&1, 1))
-    |> Stream.dedup()
-    |> Stream.reject(&(&1 in present))
-    |> Enum.take(@added_heights)
-    |> Enum.uniq()
+    for {_key, number, _values, _label} <- second,
+        number not in present,
+        uniq: true,
+        do: number
   end
 
   defp added_heights(_first, _second), do: []

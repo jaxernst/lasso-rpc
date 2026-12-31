@@ -182,7 +182,17 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp action(state, _binding), do: state
 
-  defp candidate(%{walk: walk} = state, id, binding) do
+  # A second question goes only to a provider of the current configuration, so a reload since the
+  # providers for it were found ends the search and the first answer is served.
+  defp candidate(%{held_logs: %{gap: _}, walk: %{source: [_ | _]} = walk} = state, id, binding) do
+    if Shell.capture_current?(walk.ctx),
+      do: take(state, id, binding),
+      else: take(%{state | walk: %{walk | source: [], passed_over: []}}, id, binding)
+  end
+
+  defp candidate(state, id, binding), do: take(state, id, binding)
+
+  defp take(%{walk: walk} = state, id, binding) do
     case Shell.take_candidate(walk.source, walk.ctx, walk.guard, walk.passed_over) do
       {%Channel{} = channel, rest, ctx, held} ->
         ctx = if is_nil(state.fallback), do: ctx, else: moved_on(ctx, state)
@@ -363,8 +373,12 @@ defmodule Lasso.RPC.RequestRunner do
   defp start_evidence(state), do: state
 
   # A `light` check sends one second question. A candidate refused before its send gives way to the
-  # next, and none follows a send.
-  defp ask_once(%{held_logs: %{gap: _}} = state), do: last(state)
+  # next, and none follows a send. The provider asked comes from a list, which names no candidates.
+  defp ask_once(%{held_logs: %{gap: _}} = state) do
+    %{walk: walk} = state = last(state)
+    put_in(state.walk.ctx, Shell.track_materialized_candidate(walk.ctx, walk.channel))
+  end
+
   defp ask_once(state), do: state
 
   defp result(%{walk: walk} = state, id, binding, observed, report) do
@@ -640,7 +654,8 @@ defmodule Lasso.RPC.RequestRunner do
   # question is a check of this answer, so like an evidence read it needs a closed circuit and
   # reports nothing to it: the short wait may end a send the provider would have answered.
   defp ask(%{walk: %{ctx: ctx} = walk} = state, id, observed, gap, others) do
-    held = %{id: id, attempt: walk.attempt, finding: gap.finding, gap: gap}
+    sends = RequestContext.dispatch_count(ctx)
+    held = %{id: id, attempt: walk.attempt, finding: gap.finding, gap: gap, sends: sends}
     budget = Budget.cap_deadline(ctx.request.budget, gap.until_us - ctx.started_at_us)
     opts = %{ctx.opts | observation_activity: :log_evidence}
     ctx = %{ctx | opts: opts, request: %{ctx.request | budget: budget}}
@@ -929,12 +944,31 @@ defmodule Lasso.RPC.RequestRunner do
     finish({:attempt, id}, ending, state)
   end
 
+  defp finish(reply, ending, %{held_logs: %{gap: _, id: id} = held, walk: walk} = state) do
+    %{attempt: original, finding: finding, gap: gap} = held
+    asked? = RequestContext.dispatch_count(walk.ctx) > held.sends
+    finding = if asked?, do: finding, else: %{finding | reason: :no_candidate}
+
+    :ok =
+      LogGap.report(finding, %{walk | channel: original.channel}, if(asked?, do: gap.asked_us))
+
+    for {other, attempt} <- state.attempts,
+        other != id,
+        do: Capacity.release(attempt.outcome, :log_gap_discarded)
+
+    # The request ends as the first answer's, whatever became of the question.
+    ctx =
+      RequestContext.record_terminal_attempt(walk.ctx, original.channel, original.outcome.fact)
+
+    held = %{id: id, attempt: original, finding: finding}
+    finish(reply, ending, %{state | held_logs: held, walk: %{walk | ctx: ctx}})
+  end
+
   defp finish(
          reply,
          _ending,
          %{held_logs: %{attempt: original, finding: finding}, walk: walk} = state
        ) do
-    :ok = report_question(state, finding)
     walk = %{walk | attempt: original, ctx: %{walk.ctx | log_evidence: finding}}
 
     cond do
@@ -1088,7 +1122,7 @@ defmodule Lasso.RPC.RequestRunner do
     Shell.finish({:held, attempt, retry, fallback?}, %{ctx: ctx})
   end
 
-  # Counts a second question once its request has an answer to serve, or its caller has left.
+  # Counts the question whose answer is served.
   defp report_question(%{held_logs: %{gap: gap, attempt: first}, walk: walk}, finding),
     do: LogGap.report(finding, %{walk | channel: first.channel}, gap.asked_us)
 

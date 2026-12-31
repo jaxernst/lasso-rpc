@@ -197,10 +197,8 @@ defmodule LassoCore.LogGap do
   defp covers?({:hash, wanted}, _number, hash), do: hash == wanted
   defp covers?({:range, from, to}, number, _hash), do: number >= from and number <= to
 
-  defp height({:ok, [%{bloom: :no} = header | _]}, _values, present?),
-    do: if(present?, do: {:unchecked, :bloom_disagrees}, else: {:agreed, block(header)})
-
   defp height(_at, _values, true), do: :present
+  defp height({:ok, [%{bloom: :no} = header | _]}, _values, false), do: {:agreed, block(header)}
 
   defp height({:ok, [%{bloom: :maybe, fill: fill} = header | _]}, values, false) do
     if telling?(fill, values),
@@ -234,12 +232,16 @@ defmodule LassoCore.LogGap do
 
   defp ordered(_one_or_none), do: :ok
 
-  # The rows only the second answer has, once it has every row of the first.
+  # The rows only the second answer has, once it has every row of the first. A key it repeats at
+  # two heights could stand for a row of the first and hide an added one, so it adds none.
   defp added(first, second) do
     first_rows = by_key(first)
     second_rows = by_key(second)
 
     cond do
+      length(Map.keys(second_rows)) != length(second) ->
+        :disordered
+
       not :lists.all(fn {key, _, _, _} -> Map.has_key?(second_rows, key) end, first) ->
         :rows_missing
 
