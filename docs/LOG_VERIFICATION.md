@@ -53,6 +53,10 @@ A provider can answer for a block before it has indexed that block's logs, and l
 3. If the bloom rules the filter out, the answer agrees with that header and is served at once. A bloom too full to tell is skipped: when chance alone would match the filter more than 1 time in 40, judged by the bits set and the number of values in the filter's shortest list.
 4. If the bloom leaves room for a match, Lasso asks one provider of another operator for the same logs, once per request. It stops waiting for the second answer, and for the comparison of the two, 500 ms after it began to look at the first, so a very large answer may be served without the comparison. That limit can't interrupt the first look itself: if the look takes longer, the first answer waits until it ends, and is then served without asking anyone.
 
+When the first provider isn't known to have reached the searched block and another has, the missing-block rule asks about an empty answer, as it does with the check off, and `light` only reports. That question has the request's own deadline, so the reply can take longer than those 500 ms.
+
+`light` asks instead only when Lasso already knows that the provider the rule would pick can't be sent the search now: it's rate limited, its circuit isn't closed, or it doesn't take that range. If Lasso can't tell, for example because that provider's channel isn't open yet, the rule asks. If `light` finds nobody, or no provider is sent its question, the rule still runs. Once `light`'s question is sent, the rule doesn't run, so if that provider fails, the first answer is served. With the check off, Lasso would have tried the rate-limited or half-open provider as a last resort, and might have found the logs.
+
 The second answer is served only when all of this holds. Otherwise, or when it's late or fails, the first is.
 
 - It has every row of the first, unchanged.
@@ -61,7 +65,7 @@ The second answer is served only when all of this holds. Otherwise, or when it's
 - When it arrives, each of those blocks is still on the newest chain Lasso has heard of, and no other block is held at that height. That isn't proof that the block wasn't replaced.
 - Both providers and the header's have known operators. The second provider's is neither the first's nor the header's.
 
-`light` never turns an answer into an error. The second question uses the request's own send limit, deadline, exclusions, pins and provider budgets, and goes only to a provider whose circuit is closed and that isn't rate limited. If the providers are reloaded before it is sent, the first answer is served. A second provider cut off by the wait isn't marked down for it; a rate-limited one is left to rest as usual. A request pinned to a provider is never asked about elsewhere.
+`light` never turns an answer into an error. The second question uses the request's own send limit, deadline, exclusions, pins and provider budgets. It goes only to a provider whose channel is already open, whose circuit is closed and that isn't rate limited. The rate limit is checked while Lasso looks for that provider, not again at the send. If the providers are reloaded before it is sent, the first answer is served. A second provider cut off by the wait isn't marked down for it; a rate-limited one is left to rest as usual. A request pinned to a provider is never asked about elsewhere.
 
 ### What the reply says
 
@@ -79,14 +83,14 @@ A `gap` isn't proof of a missing log: the bloom may have matched by chance. `agr
 ### What it doesn't catch
 
 - **Some of a block's logs missing.** A block the answer has any row in isn't looked at.
-- **A gap with no header held.** Headers come only from `newHeads`, so a chain without a WebSocket provider has none. Lasso starts to keep them at the first answer it looks at, and keeps the last 64 of each provider.
+- **A gap with no header held.** Headers come only from `newHeads`, so a chain without a WebSocket provider has none. Lasso starts to keep them at the first answer it looks at, and keeps the last 64 of each provider. It goes on keeping them for that chain until it restarts, even after the level is turned off.
 - **A block whose bloom is too full,** as busy chains' often are.
 - **A height the answer spells somewhere else.** Lasso finds which heights have rows by looking for the block number anywhere in the answer, without decoding it. The same number under another key hides a gap at that height, and an unusual spelling of a block number can cost one second question.
 - **A gap while a provider claims a far higher block.** Until that provider sends another head, no other block counts as on the newest chain, so nothing is asked or replaced.
 - **A gap further back than the newest two heights,** or in a search with a tag such as `latest` as a bound.
 - **A second provider that lies.** One that copies the held block's hash and invents a log the bloom leaves room for has its answer served.
 - **A false header.** If the only header held at a height is of a block that isn't on the chain, `light` can still say `agreed`.
-- **A replaced block Lasso takes for a current one.** The newest chain it has heard of can end in a block that was replaced: when every provider it hears from is behind or disconnected, when one goes back to sending a block it had replaced, or when the newer head can't be read. If the second provider is on that block too, that block's logs replace a right empty answer. Compare the hash in `bloom_blocks` with a node you trust if that matters.
+- **A replaced block Lasso takes for a current one.** The newest chain it has heard of can end in a block that was replaced: when every provider it hears from is behind or disconnected, when one goes back to sending a block it had replaced, or when the newer head can't be read. It can also be wrong when the first provider has only HTTP and is already on the winning block, while every WebSocket feed is still on the old one: only `newHeads` count here, not heights learned over HTTP. If the second provider is on that block too, that block's logs replace a right empty answer. Compare the hash in `bloom_blocks` with a node you trust if that matters.
 
 ## Operator keys
 

@@ -410,7 +410,7 @@ defmodule Lasso.RPC.RequestRunner do
         case verify_logs(state, report) do
           {:contradicted, reason, state} -> contradicted(state, id, observed, reason)
           {:gap, state} -> contradicted(hold(state, id), id, observed, :missing)
-          {:ask, gap, others} -> ask(state, id, observed, gap, others)
+          {:ask, gap, others} -> ask(state, id, observed, report, gap, others)
           {:unproven, state} -> unproven(state, id, route, observed)
           {state, report} -> accepted(state, id, route, observed, report)
         end
@@ -572,24 +572,21 @@ defmodule Lasso.RPC.RequestRunner do
 
   # The providers that may be asked about a gap, or the first answer's finding when none will be.
   defp others(%{walk: walk} = state, report, %{finding: finding} = gap) do
-    if state.recovery || recovery_ready?(walk, report, gap) do
+    if state.recovery || recovers?(walk, report) do
       {:serve, %{finding | reason: :recovery}}
     else
-      with [] <- Shell.ready_candidates(walk, gap.until_us, &LogGap.may_answer?(gap, &1)),
+      with [] <- Shell.ready_candidates(walk, &LogGap.may_answer?(gap, &1)),
            do: {:serve, %{finding | reason: :no_candidate}}
     end
   end
 
-  # Whether missing-block recovery would ask about this answer, and has a provider it could ask now.
-  # Its routes come from block heights alone, so one may not serve logs.
-  defp recovery_ready?(walk, report, gap) do
+  # Whether missing-block recovery would ask about this answer, unless its pick is known to be
+  # unable to take the request now. Its routes come from block heights alone, so one may not serve
+  # logs.
+  defp recovers?(walk, report) do
     case Request.Recovery.assess_answer(report.answer, report.recovery) do
-      {:recover, _height, routes} ->
-        ready? = &({&1.instance_id, &1.transport} in routes)
-        Shell.ready_candidates(walk, gap.until_us, ready?) != []
-
-      _stands ->
-        false
+      {:recover, _height, routes} -> not Shell.recovery_blocked?(routes, walk)
+      _stands -> false
     end
   end
 
@@ -660,9 +657,9 @@ defmodule Lasso.RPC.RequestRunner do
   # The answer waits, unreleased, for one other provider's, within the wait a check may add. The
   # question is a check of this answer, so like an evidence read it needs a closed circuit and
   # reports nothing to it: the short wait may end a send the provider would have answered.
-  defp ask(%{walk: %{ctx: ctx} = walk} = state, id, observed, gap, others) do
-    sends = RequestContext.dispatch_count(ctx)
-    held = %{id: id, attempt: walk.attempt, finding: gap.finding, gap: gap, sends: sends}
+  defp ask(%{walk: %{ctx: ctx} = walk} = state, id, observed, report, gap, others) do
+    unasked = {state, observed, report}
+    held = %{id: id, attempt: walk.attempt, finding: gap.finding, gap: gap, unasked: unasked}
     budget = Budget.cap_deadline(ctx.request.budget, gap.until_us - ctx.started_at_us)
     opts = %{ctx.opts | observation_activity: :log_evidence}
     ctx = %{ctx | opts: opts, request: %{ctx.request | budget: budget}}
@@ -951,24 +948,32 @@ defmodule Lasso.RPC.RequestRunner do
     finish({:attempt, id}, ending, state)
   end
 
-  defp finish(reply, ending, %{held_logs: %{gap: _, id: id} = held, walk: walk} = state) do
-    %{attempt: original, finding: finding, gap: gap} = held
-    asked? = RequestContext.dispatch_count(walk.ctx) > held.sends
+  defp finish(reply, ending, %{held_logs: %{gap: gap, id: id} = held, walk: walk} = state) do
+    %{attempt: original, finding: finding, unasked: {first, observed, report}} = held
+
+    asked? =
+      RequestContext.dispatch_count(walk.ctx) > RequestContext.dispatch_count(first.walk.ctx)
+
     finding = if asked?, do: finding, else: %{finding | reason: :no_candidate}
+    :ok = LogGap.report(finding, first.walk, if(asked?, do: gap.asked_us))
 
-    :ok =
-      LogGap.report(finding, %{walk | channel: original.channel}, if(asked?, do: gap.asked_us))
+    if asked? or reply == {:stopped, :caller_gone} do
+      for {other, attempt} <- state.attempts,
+          other != id,
+          do: Capacity.release(attempt.outcome, :log_gap_discarded)
 
-    for {other, attempt} <- state.attempts,
-        other != id,
-        do: Capacity.release(attempt.outcome, :log_gap_discarded)
+      # The request ends as the first answer's, whatever became of the question.
+      ctx =
+        RequestContext.record_terminal_attempt(walk.ctx, original.channel, original.outcome.fact)
 
-    # The request ends as the first answer's, whatever became of the question.
-    ctx =
-      RequestContext.record_terminal_attempt(walk.ctx, original.channel, original.outcome.fact)
-
-    held = %{id: id, attempt: original, finding: finding}
-    finish(reply, ending, %{state | held_logs: held, walk: %{walk | ctx: ctx}})
+      held = %{id: id, attempt: original, finding: finding}
+      finish(reply, ending, %{state | held_logs: held, walk: %{walk | ctx: ctx}})
+    else
+      # Nobody was sent the question, so the first answer goes on as if none could be asked, and
+      # missing-block recovery may still run.
+      first = put_in(first.walk.ctx.log_evidence, finding)
+      accepted(first, id, observed.route, observed, report)
+    end
   end
 
   defp finish(

@@ -798,19 +798,25 @@ To ask, the runner holds the answer as it holds a `full` one, and the Engine sen
 question as a retry, under the request's send limit and a deadline capped at the 500 ms wait. The
 wait starts with the look at the first answer, so a look that takes all of it asks nobody. The
 runner first narrows the walk to candidates of other operators that could be sent it now
-(`RequestPipeline.ready_candidates/3`); with none, the answer is served at once. A candidate
-refused before its send gives way to the next, and none follows a send. A provider publication after
-the request's routing capture ends the search, with no recapture, so the question never goes to a
-provider the current configuration may not allow. The question uses the `:log_evidence` observation
-activity, so it needs a closed circuit and its outcome is neutral to it. An attempt its deadline
-ends also leaves the route's record alone, since the short wait is Lasso's own; an error or a rate
-limit counts as usual. The headers are looked up again for the second answer.
+(`RequestPipeline.ready_candidates/2`), looking only at channels already open; with none, the answer
+is served at once. A candidate refused before its send gives way to the next, and none follows a
+send. If every one is refused, the first answer goes on as if none had been found. A provider
+publication after the request's routing capture ends the search, with no recapture, so the question
+never goes to a provider the current configuration may not allow. The question uses the
+`:log_evidence` observation activity, so it needs a closed circuit and its outcome is neutral to it.
+An attempt its deadline ends also leaves the route's record alone, since the short wait is Lasso's
+own; an error or a rate limit counts as usual. The headers are looked up again for the second
+answer.
 
-When the missing-block rule would ask about the same answer and one of its providers could be sent
-the request now, it asks, under its own deadline, and `light` only reports. That rule picks
-providers by block height alone, so those it names may not serve logs or may be rate limited. `light`
-then asks its own candidate, and the missing-block rule doesn't run after it. With no candidate for
-`light` either, the rule runs as it does at `off`.
+When the missing-block rule would ask about the same answer, it does, under its own deadline, and
+`light` only reports, unless `RequestPipeline.recovery_blocked?/2` knows that the provider the rule
+would pick can't be sent the request now. That look follows the rule's own order over its own
+routes, opens no channel and takes no circuit trial or budget. If a channel it needs isn't open, it
+can't tell, and the rule keeps its turn. The rule picks by block height and routing order alone, so
+its pick may not serve logs, may refuse the range, or may be rate limited or on a half-open circuit.
+`off` would still try a rate-limited or half-open pick, as a last resort. `light` asks a provider
+that is ready instead of one that probably isn't, and the missing-block rule doesn't run after a
+question that was sent. When none was, the rule runs as it does at `off`.
 
 Each answer looked at emits `[:lasso, :rpc, :log_gap]` once, with its result, reason, chain, the
 provider that gave it, whether a second provider was asked, and the wait. A served second answer

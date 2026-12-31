@@ -788,27 +788,55 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   @doc """
-  The next candidates `keep?` admits that could be sent the request now, found by `until_us`
-  (monotonic microseconds). A route whose circuit isn't closed, or that is rate limited, is left
-  out. None is found once the request's routing capture is stale.
+  Whether missing-block recovery's own pick from `routes` can't be sent the request now: its circuit
+  isn't closed, it is rate limited, or it doesn't take the request. True too when none of `routes`
+  is left. False when that can't be told without opening a channel.
   """
-  @spec ready_candidates(map(), integer(), (Channel.t() -> boolean())) :: [Channel.t()]
-  def ready_candidates(%{rest: rest, ctx: ctx, guard: guard}, until_us, keep?) do
-    rest
-    |> cap_recovery_cursor(until_us)
-    |> upcoming(ctx, guard)
-    |> Enum.filter(&(keep?.(&1) and ready?(&1, ctx)))
+  @spec recovery_blocked?([{String.t(), :http | :ws}], map()) :: boolean()
+  def recovery_blocked?(routes, %{rest: %CandidateCursor{} = cursor, ctx: ctx}) do
+    others = Enum.reject(cursor.plan.providers, &List.keymember?(routes, &1.instance_id, 0))
+
+    others
+    |> Enum.reduce(cursor, &CandidateCursor.exclude_provider(&2, &1.id))
+    |> blocked?(routes, ctx)
   end
 
-  defp upcoming(%CandidateCursor{} = cursor, ctx, guard) do
-    case pop_cursor(cursor, ctx, guard, [], :exhaust) do
-      {%Channel{} = channel, rest, ctx, _held} -> [channel | upcoming(rest, ctx, guard)]
-      {nil, _rest, _ctx, _held} -> []
+  def recovery_blocked?(routes, %{rest: rest, ctx: ctx}), do: blocked?(rest, routes, ctx)
+
+  defp blocked?(source, routes, ctx) do
+    case peek(source) do
+      {:ok, channel, rest} ->
+        if {channel.instance_id, channel.transport} in routes,
+          do: not ready?(channel, ctx),
+          else: blocked?(rest, routes, ctx)
+
+      none ->
+        none == :done
     end
   end
 
-  defp upcoming(channels, _ctx, _guard) when is_list(channels), do: channels
-  defp upcoming(_unavailable, _ctx, _guard), do: []
+  defp peek(%CandidateCursor{} = cursor), do: CandidateCursor.next_for_steer(cursor)
+  defp peek([channel | rest]), do: {:ok, channel, rest}
+  defp peek(_none), do: :done
+
+  @doc """
+  The next candidates `keep?` admits that could be sent the request now. A route whose circuit isn't
+  closed, that is rate limited, or that has no open channel is left out. None is found once the
+  request's routing capture is stale.
+  """
+  @spec ready_candidates(map(), (Channel.t() -> boolean())) :: [Channel.t()]
+  def ready_candidates(%{rest: rest, ctx: ctx}, keep?),
+    do: rest |> upcoming() |> Enum.filter(&(keep?.(&1) and ready?(&1, ctx)))
+
+  defp upcoming(%CandidateCursor{} = cursor) do
+    case CandidateCursor.next_cached(cursor) do
+      {:ok, channel, rest} -> [channel | upcoming(rest)]
+      {_ended, _rest} -> []
+    end
+  end
+
+  defp upcoming(channels) when is_list(channels), do: channels
+  defp upcoming(_unavailable), do: []
 
   @doc "Whether the providers the request was routed among are still the configured ones."
   @spec capture_current?(RequestContext.t()) :: boolean()
@@ -2028,7 +2056,7 @@ defmodule Lasso.RPC.RequestPipeline do
           do: steer_window(rest, ctx, count, channels),
           else: steer_window(rest, ctx, count - 1, [channel | channels])
 
-      :unavailable ->
+      _none ->
         {Enum.reverse(channels), cursor}
     end
   end

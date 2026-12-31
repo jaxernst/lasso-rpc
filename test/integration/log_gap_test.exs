@@ -9,8 +9,10 @@ defmodule Lasso.Integration.LogGapTest do
 
   alias Lasso.BlockSync.HeldHeaders
   alias Lasso.BlockSync.Registry, as: BlockSyncRegistry
+  alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Providers
-  alias Lasso.RPC.{AttemptProjection, LogEvidence}
+  alias Lasso.RPC.{AttemptProjection, LogEvidence, TransportRegistry}
+  alias Lasso.Test.{CircuitBreakerHelper, Eventually}
   alias Lasso.Testing.{ChainHelper, Headers}
 
   @moduletag :integration
@@ -405,6 +407,22 @@ defmodule Lasso.Integration.LogGapTest do
     assert asked() == %{"a" => 1}
   end
 
+  # "d" is asked by nobody, so opening its channel would only use up the wait.
+  test "a provider that won't open takes none of the wait", %{chain: chain, tip: tip} do
+    late = fn _filter ->
+      Process.sleep(300)
+      [row(tip, log())]
+    end
+
+    add_upstreams(chain, [{"a", []}, {"b", late}, {"d", []}])
+    hold(chain, "a", tip)
+    unopened(chain, %{"d" => 300})
+
+    assert get_logs(chain, 1)["result"] == [row(tip, log())]
+    assert_looked("a", :replaced, :none, true)
+    assert asked() == %{"a" => 1, "b" => 1}
+  end
+
   # The second question never goes to a provider the current configuration may not allow.
   describe "the providers are reloaded" do
     test "while the first one answers, and nobody else is asked", %{chain: chain, tip: tip} do
@@ -474,7 +492,7 @@ defmodule Lasso.Integration.LogGapTest do
         end
 
         :ok = put_chain(chain, unquote(level))
-        add_upstreams(chain, [{"a", []}, {"c", [row(tip, log())]}, {"b", late}])
+        add_upstreams(chain, [{"a", []}, {"c", [row(tip, log())]}, {"b", late}], ["b"])
         behind(chain, tip)
 
         response = get_logs(chain, 1)
@@ -497,7 +515,11 @@ defmodule Lasso.Integration.LogGapTest do
           refusal = {:error, "rate limit exceeded, try again in 30 seconds"}
           config = unquote(Macro.escape(config))
           :ok = put_chain(chain, unquote(level))
-          add_upstreams(chain, [{"a", []}, {"b", refusal, config}, {"c", [row(tip, log())]}])
+
+          add_upstreams(chain, [{"a", []}, {"b", refusal, config}, {"c", [row(tip, log())]}], [
+            "b"
+          ])
+
           behind(chain, tip)
           # Its refusal, where it serves logs, leaves it to rest.
           get_logs(chain, 1, "/rpc/provider/b/#{chain}")
@@ -516,12 +538,143 @@ defmodule Lasso.Integration.LogGapTest do
           end
         end
       end
+
+      test "and the one recovery picks refuses a range that another would take, at #{level}", %{
+        chain: chain,
+        tip: tip
+      } do
+        whole = [row(tip, log())]
+        narrow = %{capabilities: %{limits: %{max_block_range: 10}}}
+        :ok = put_chain(chain, unquote(level))
+        add_upstreams(chain, [{"a", []}, {"b", whole, narrow}, {"c", whole}], ["b", "c"])
+        behind(chain, tip, ["b", "c"])
+
+        response = get_logs(chain, 100)
+
+        if unquote(level) == "light" do
+          assert response["result"] == whole
+          assert_looked("a", :replaced, :none, true)
+          assert asked() == %{"a" => 1, "c" => 1}
+        else
+          assert response["result"] == []
+          assert asked() == %{"a" => 1}
+        end
+      end
+
+      # "d" can't be recovery's. Ahead of "b", recovery itself waits for it to open. After "b", nothing
+      # does.
+      for {place, order, limit_ms} <- [
+            {"after", ["a", "b", "d"], 400},
+            {"before", ["a", "d", "b"], 700}
+          ] do
+        test "and one that won't open is #{place} the one recovery picks, at #{level}", %{
+          chain: chain,
+          tip: tip
+        } do
+          late = fn _filter ->
+            Process.sleep(200)
+            [row(tip, log())]
+          end
+
+          logs = %{"a" => [], "b" => late, "d" => []}
+          :ok = put_chain(chain, unquote(level))
+          add_upstreams(chain, for(name <- unquote(order), do: {name, logs[name]}), ["b"])
+          behind(chain, tip)
+          time_out(unquote(limit_ms))
+          unopened(chain, %{"d" => 300})
+
+          assert get_logs(chain, 1)["result"] == [row(tip, log())]
+          assert %{"a" => 1, "b" => 1} = asked()
+        end
+      end
+
+      # Opening a channel is recovery's to do, so each is looked up as often as at `off`.
+      test "and the one recovery picks has no open channel, at #{level}", %{
+        chain: chain,
+        tip: tip
+      } do
+        whole = [row(tip, log())]
+        :ok = put_chain(chain, unquote(level))
+        add_upstreams(chain, [{"a", []}, {"b", whole}, {"c", whole}], ["b"])
+        behind(chain, tip)
+        unopened(chain, %{"b" => 0})
+
+        assert get_logs(chain, 1)["result"] == whole
+        assert asked() == %{"a" => 1, "b" => 1, {"b", :lookup} => 1}
+        if unquote(level) == "light", do: assert_looked("a", :gap, :recovery, false)
+      end
+
+      test "and the one recovery picks rests while no other has an open channel, at #{level}", %{
+        chain: chain,
+        tip: tip
+      } do
+        whole = [row(tip, log())]
+        :ok = put_chain(chain, unquote(level))
+        add_upstreams(chain, [{"a", []}, {"b", rests_once(whole)}, {"c", whole}], ["b"])
+        behind(chain, tip)
+        get_logs(chain, 1, "/rpc/provider/b/#{chain}")
+        flush()
+        unopened(chain, %{"c" => 0})
+
+        assert get_logs(chain, 1)["result"] == whole
+        assert asked() == %{"a" => 1, "b" => 1, {"c", :lookup} => 1}
+        if unquote(level) == "light", do: assert_looked("a", :gap, :no_candidate, false)
+      end
+    end
+
+    test "and recovery still runs when light's question is refused before it is sent", %{
+      chain: chain,
+      tip: tip
+    } do
+      whole = [row(tip, log())]
+      spent = %{request_budget: %{requests_per_second: 1, burst: 1}}
+      add_upstreams(chain, [{"a", []}, {"b", rests_once(whole)}, {"c", whole, spent}], ["b"])
+      behind(chain, tip)
+      get_logs(chain, 1, "/rpc/provider/b/#{chain}")
+      flush()
+      get_logs(chain, 1, "/rpc/provider/c/#{chain}")
+      flush()
+
+      response = get_logs(chain, 1)
+      assert response["result"] == whole
+      assert response["lasso_meta"]["selected_provider"]["id"] == "b"
+      assert_looked("a", :gap, :no_candidate, false)
+      assert asked() == %{"a" => 1, "b" => 1}
+    end
+
+    # A half-open circuit lets one trial through at a time, and "b" may be sent one request.
+    test "and looking at the one recovery picks takes neither its trial nor its budget", %{
+      chain: chain,
+      tip: tip
+    } do
+      whole = [row(tip, log())]
+      CircuitBreakerHelper.put_cooldown(50)
+      :ok = put_chain(chain, "light", %{background_observations: false})
+      one = %{request_budget: %{requests_per_second: 1, burst: 1}}
+      add_upstreams(chain, [{"a", []}, {"b", whole, one}, {"c", whole}])
+      behind(chain, tip)
+      breaker = {Providers.Catalog.lookup_instance_id("public", chain, "b"), :http}
+      CircuitBreaker.open(breaker)
+      half_open = fn -> CircuitBreaker.get_state(breaker).state == :half_open end
+      Eventually.assert_eventually(half_open)
+
+      assert get_logs(chain, 1)["result"] == whole
+      assert_looked("a", :replaced, :none, true)
+      assert half_open.()
+      assert get_logs(chain, 1, "/rpc/provider/b/#{chain}")["result"] == whole
+      assert asked() == %{"a" => 1, "b" => 1, "c" => 1}
     end
 
     test "and recovery does not start after light's question fails", %{chain: chain, tip: tip} do
       no_logs = %{capabilities: %{unsupported_methods: ["eth_getLogs"]}}
       whole = [row(tip, log())]
-      add_upstreams(chain, [{"a", []}, {"b", whole, no_logs}, {"c", :unavailable}, {"d", whole}])
+
+      add_upstreams(
+        chain,
+        [{"a", []}, {"b", whole, no_logs}, {"c", :unavailable}, {"d", whole}],
+        ["b"]
+      )
+
       behind(chain, tip)
 
       assert get_logs(chain, 1)["result"] == []
@@ -731,18 +884,67 @@ defmodule Lasso.Integration.LogGapTest do
     end)
   end
 
+  # Closes these providers' channels and reports each lookup of them. One given a time then takes
+  # that long, within the caller's deadline, and doesn't open.
+  defp unopened(chain, providers) do
+    test = self()
+
+    for {name, _ms} <- providers,
+        do: :ok = TransportRegistry.close_channel_sync("public", chain, name, :http)
+
+    :ok = :meck.new(TransportRegistry, [:passthrough, :no_link])
+    on_exit(fn -> :meck.unload(TransportRegistry) end)
+
+    :meck.expect(TransportRegistry, :get_channel_from_plan, fn plan,
+                                                               %{id: id} = candidate,
+                                                               transport,
+                                                               method,
+                                                               opts ->
+      ms = providers[id]
+      if ms, do: send(test, {:asked, id, :lookup})
+
+      if ms in [nil, 0] do
+        :meck.passthrough([plan, candidate, transport, method, opts])
+      else
+        left_ms = if opts[:deadline_us], do: div(opts[:deadline_us] - now_us(), 1_000), else: ms
+        left_ms |> max(0) |> min(ms) |> Process.sleep()
+        {:error, :registry_timeout}
+      end
+    end)
+  end
+
+  # Refuses the first search, which leaves the provider to rest, and answers those after it.
+  defp rests_once(logs) do
+    refused = :atomics.new(1, [])
+
+    fn _filter ->
+      if :atomics.add_get(refused, 1, 1) == 1,
+        do: {:error, "rate limit exceeded, try again in 30 seconds"},
+        else: logs
+    end
+  end
+
+  defp time_out(ms) do
+    previous = Application.get_env(:lasso, :method_timeouts, %{})
+    Application.put_env(:lasso, :method_timeouts, Map.put(previous, "eth_getLogs", ms))
+    on_exit(fn -> Application.put_env(:lasso, :method_timeouts, previous) end)
+  end
+
   defp now_us, do: System.monotonic_time(:microsecond)
 
-  defp put_chain(chain, level) do
+  defp put_chain(chain, level, monitoring \\ %{}) do
     ChainHelper.put_chain("public", chain, %{
       display_name: "Log gap",
       providers: [],
+      monitoring: monitoring,
       verify_logs: level
     })
   end
 
   # Each upstream is its own operator, on a host of its own name, unless its config names a host.
-  defp add_upstreams(chain, upstreams) do
+  # `light` asks only over an open channel, so each is opened.
+  # With `reached`, head polls find only those at the block, so none undoes what `behind` says.
+  defp add_upstreams(chain, upstreams, reached \\ nil) do
     for {upstream, priority} <- Enum.with_index(upstreams, 1) do
       {name, logs, config} =
         case upstream do
@@ -753,7 +955,8 @@ defmodule Lasso.Integration.LogGapTest do
       {host, config} = Map.pop(config, :host, "#{name}.localhost")
       logs = if is_function(logs), do: logs, else: from_binary(:erlang.term_to_binary(logs))
       ref = {__MODULE__, chain, name}
-      opts = [chain: chain, name: name, logs: logs, head: @tip + 1, observer: self()]
+      head = if reached, do: if(name in reached, do: @tip, else: @tip - 1), else: @tip + 1
+      opts = [chain: chain, name: name, logs: logs, head: head, observer: self()]
       {:ok, _} = Plug.Cowboy.http(Upstream, opts, ref: ref, port: 0)
       on_exit(fn -> Plug.Cowboy.shutdown(ref) end)
 
@@ -766,7 +969,9 @@ defmodule Lasso.Integration.LogGapTest do
         })
 
       assert {:ok, ^name} = Providers.add_provider("public", chain, provider, validate: false)
+      name
     end
+    |> Enum.each(&({:ok, _} = TransportRegistry.get_channel("public", chain, &1, :http)))
   end
 
   # A listener keeps its options in each of its 100 acceptors, which share a binary but copy a list.
@@ -780,10 +985,10 @@ defmodule Lasso.Integration.LogGapTest do
   end
 
   # Only "b" has reached the block, and sent its header.
-  defp behind(chain, tip) do
+  defp behind(chain, tip, reached \\ ["b"]) do
     hold(chain, "b", tip)
 
-    for {provider, height} <- [{"a", @tip - 1}, {"b", @tip}] do
+    for {provider, height} <- [{"a", @tip - 1} | Enum.map(reached, &{&1, @tip})] do
       instance = Providers.Catalog.lookup_instance_id("public", chain, provider)
       :ok = BlockSyncRegistry.put_height(chain, instance, height, :http)
     end
