@@ -755,23 +755,24 @@ defmodule Lasso.Harness.HedgedReadTest do
       [first, second] = world.fleets
       behave(world, first, @balance, :hang)
       behave(world, second, @balance, @answer)
-      attempts = Settle.listen(@attempt)
-      %{reply: {:ok, "0x20"}, meta: meta} = read(world, balance(), query: "?include_meta=body")
-      assert meta
-
       {loser, winner} = {instance(world, first), instance(world, second)}
+      attempts = Settle.listen(@attempt)
+      requests = Settle.listen([:lasso, :rpc, :request, :terminal])
+      assert %{reply: {:ok, "0x20"}} = read(world)
 
-      # The two end in either order.
-      outcomes =
-        for _ <- 1..2, into: %{} do
-          {_, _, seen} = Settle.event(attempts, &(&1.upstream_instance_id in [loser, winner]))
-          {seen.upstream_instance_id, seen.outcome}
-        end
+      {_, _, lost} = Settle.event(attempts, &(&1.upstream_instance_id == loser))
+      {_, _, request} = Settle.event(requests, &(&1.request_id == lost.request_id))
+      assert lost.outcome == :cancelled
 
-      assert outcomes == %{loser => :cancelled, winner => :usable_success}
+      assert {request.instance_id, request.candidate_admission_count, request.dispatch_count} ==
+               {winner, 2, 2}
+
+      # An attempt that succeeds sends no event of its own.
       Process.sleep(300)
       refute_received {:surface, _, @attempt, _, %{upstream_instance_id: ^loser}}
       refute_received {:surface, _, @attempt, _, %{upstream_instance_id: ^winner}}
+      Settle.unlisten(attempts)
+      Settle.unlisten(requests)
     end)
   end
 

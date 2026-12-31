@@ -156,7 +156,7 @@ defmodule Lasso.Test.Harness.Hedged do
         |> Enum.count(&(&1.request["method"] == method and &1.request["params"] == params))
       end
 
-    %{reply: reply(response.body), ms: ms, calls: calls, meta: response.body["lasso_meta"]}
+    %{reply: reply(response.body), ms: ms, calls: calls}
   end
 
   defp reply(%{"error" => error}), do: {:error, error}
