@@ -50,6 +50,8 @@ defmodule Lasso.Integration.WebSocketFailureScenarioTest do
           {1008, "Too many connections", :rate_limited},
           {1008, "Limit exceeded, try again later", :rate_limited},
           {1008, "Invalid api key: limit exceeded", :terminal},
+          {1008, "Missing API key: limit exceeded", :terminal},
+          {1008, "API key is required: limit exceeded", :terminal},
           {4008, "Too many connections", :reconnect},
           {4008, "Limit exceeded", :reconnect},
           {4429, "Rate limit exceeded", :reconnect},
@@ -59,6 +61,7 @@ defmodule Lasso.Integration.WebSocketFailureScenarioTest do
           {4008, "Too many connections", :rate_limited},
           {4008, "Unauthorized: too many connections", :terminal},
           {4008, "Limit exceeded", :rate_limited},
+          {4008, "API key limit exceeded", :rate_limited},
           {4429, "Rate limit exceeded", :rate_limited},
           {4429, "", :rate_limited}
         ]

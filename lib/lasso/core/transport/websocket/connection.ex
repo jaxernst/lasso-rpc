@@ -2139,7 +2139,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   defp authentication_close?(reason) when is_binary(reason) and byte_size(reason) <= 123 do
     Regex.match?(
-      ~r/unauthori[sz]ed|forbidden|(?:authentication|authorization|auth) (?:failed|denied|rejected|required)|invalid (?:api.?key|token)|expired (?:api.?key|token)|access denied/i,
+      ~r/unauthori[sz]ed|forbidden|(?:authentication|authorization|auth) (?:failed|denied|rejected|required)|(?:invalid|expired|missing) (?:api.?key|token)|(?:api.?key|token) (?:is )?(?:missing|required)|access denied/i,
       reason
     )
   end

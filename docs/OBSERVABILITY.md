@@ -221,10 +221,10 @@ a lone provider usually survives it. An authentication refusal parks the
 connection on any of these codes, before the mark or after, even when the
 reason also names a capacity limit, such as 4008 "Unauthorized: too many
 connections". It is a reason that says unauthorized, forbidden, authentication,
-authorization or auth failed, denied, rejected or required, an invalid or
-expired API key or token, or access denied. Other recoverable closes use the
-ordinary reconnect backoff, whose first reconnect is immediate, the same whether
-or not the circuit is open. A provider that accepts each connection and closes
+authorization or auth failed, denied, rejected or required, an invalid,
+expired, missing or required API key or token, or access denied. Other
+recoverable closes use the ordinary reconnect backoff, whose first reconnect is
+immediate, the same whether or not the circuit is open. A provider that accepts each connection and closes
 it just after the 5-second mark is redialled 11 to 12 times a minute. An
 oversized message remains nonretryable as an RPC but allows future WebSocket
 traffic to reconnect. Logs and telemetry use the same bounded, redacted reason.
