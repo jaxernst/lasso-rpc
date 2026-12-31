@@ -472,6 +472,17 @@ defmodule Lasso.Core.Support.CircuitBreaker do
   end
 
   @doc """
+  Opens the circuit breaker only if it has not changed state or restarted since the snapshot.
+  """
+  @spec open_if_unchanged(Snapshot.t()) :: :ok
+  def open_if_unchanged(%Snapshot{} = snapshot) do
+    GenServer.cast(
+      via_name(snapshot.breaker_id),
+      {:open, snapshot.generation, snapshot.epoch}
+    )
+  end
+
+  @doc """
   Manually closes the circuit breaker.
   """
   @spec close(breaker_id()) :: :ok
@@ -793,6 +804,13 @@ defmodule Lasso.Core.Support.CircuitBreaker do
   def handle_cast({:report_external, outcome}, state) do
     new_state = apply_result(outcome, state, :client)
     {:noreply, new_state}
+  end
+
+  @impl true
+  def handle_cast({:open, generation, epoch}, state) do
+    if generation == state.transition_generation and epoch == state.process_epoch,
+      do: handle_cast(:open, state),
+      else: {:noreply, state}
   end
 
   @impl true

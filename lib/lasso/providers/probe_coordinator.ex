@@ -212,11 +212,8 @@ defmodule Lasso.Providers.ProbeCoordinator do
             due_sent_monotonic: due_wait_from(inst, result)
         }
 
-        # The breaker's own state, not the routing view: a restarted breaker reads as half-open
-        # to routing while it stays open with its recovery deadline.
-        if updated.probe_timeouts >= @probe_timeouts_to_open and timeout?(result) and
-             not match?({:ok, %{state: :open}}, Snapshot.lookup({instance_id, :http})),
-           do: CircuitBreaker.open({instance_id, :http})
+        if updated.probe_timeouts >= @probe_timeouts_to_open and timeout?(result),
+          do: open_circuit(instance_id)
 
         state =
           state
@@ -225,6 +222,20 @@ defmodule Lasso.Providers.ProbeCoordinator do
           |> maybe_clear_restart_count(result)
 
         {:noreply, state}
+    end
+  end
+
+  # The breaker's own state, not the routing view: a restarted breaker reads as half-open to
+  # routing while it stays open with its recovery deadline. A transition since the snapshot wins
+  # over the open. With no snapshot there is no state to judge, and no request is admitted either.
+  # The streak stands in both cases, so the next timeout asks again from a fresh snapshot.
+  defp open_circuit(instance_id) do
+    case Snapshot.lookup({instance_id, :http}) do
+      {:ok, %{state: state} = snapshot} when state != :open ->
+        CircuitBreaker.open_if_unchanged(snapshot)
+
+      _open_or_missing ->
+        :ok
     end
   end
 
