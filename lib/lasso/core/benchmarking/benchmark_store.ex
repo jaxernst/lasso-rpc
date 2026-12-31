@@ -320,9 +320,9 @@ defmodule Lasso.Benchmarking.BenchmarkStore do
   @doc """
   Records an RPC call performance metric with dual timestamps.
 
-  Timestamps are captured at the moment this function is called, ensuring
-  monotonic and system timestamps are synchronized. This makes the API
-  simple and impossible to misuse.
+  Both timestamps are captured when this function is called. Monotonic time
+  keys recent-call rows and controls their window and ordering; system time
+  remains available for wall-clock reporting.
 
   ## Parameters
     - `profile`: The routing profile name
@@ -828,17 +828,11 @@ defmodule Lasso.Benchmarking.BenchmarkStore do
     result =
       if Map.has_key?(state.rpc_tables, key) do
         rpc_table = rpc_table(profile, chain_name)
-        current_time = System.system_time(:millisecond)
+        current_time = System.monotonic_time(:millisecond)
         lookback = current_time - 30_000
 
-        match_spec = [
-          {{:"$1", :"$2", :"$3", :"$4", :"$5", :"$6"}, [{:>, :"$2", lookback}], [:"$_"]}
-        ]
-
         try do
-          :ets.select(rpc_table, match_spec)
-          |> Enum.sort_by(fn {_monotonic_ts, system_ts, _, _, _, _} -> system_ts end, :desc)
-          |> Enum.take(limit)
+          recent_rows(rpc_table, lookback, limit)
           |> Enum.map(fn {_monotonic_ts, _system_ts, pid, method, latency, _result} ->
             color =
               cond do
@@ -1169,6 +1163,19 @@ defmodule Lasso.Benchmarking.BenchmarkStore do
 
     schedule_retention_report()
     {:noreply, state}
+  end
+
+  defp recent_rows(table, lookback, limit) do
+    Stream.unfold(:ets.last(table), fn
+      :"$end_of_table" -> nil
+      key -> {hd(:ets.lookup(table, key)), :ets.prev(table, key)}
+    end)
+    |> Stream.take_while(fn {{monotonic_ts, _}, _, _, _, _, _} -> monotonic_ts > lookback end)
+    # Keying, window filtering and ordering all use monotonic milliseconds.
+    # Rows sharing a monotonic timestamp keep insertion order.
+    |> Stream.chunk_by(fn {{monotonic_ts, _}, _, _, _, _, _} -> monotonic_ts end)
+    |> Stream.flat_map(&Enum.reverse/1)
+    |> Enum.take(limit)
   end
 
   defp get_rpc_performance_with_percentiles_data(profile, chain_name, provider_id, method) do
