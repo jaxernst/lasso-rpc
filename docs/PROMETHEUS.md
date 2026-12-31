@@ -201,17 +201,26 @@ rounds. A round that misses an answer keeps the last
 lag, which delays the rule by one round. The lag returns to 0 at the first round
 after the provider catches up.
 
-A provider that stops answering keeps its last lag until that measurement is
-older than its observation's freshness window: over HTTP, the longer of
-`monitoring.evidence_freshness_ms` (at least 30 s by default) and three head poll
-intervals; over WebSocket, the longer of that and `websocket.new_heads_timeout_ms`
-(42 s by default). Then it has no sample and `head_observed` drops to 0 in the
-same scrape, so the two expressions leave no gap, and the `head_observed` alert
-fires after its own `for:`, about 10 s after the lag alert resolves. A provider
-that stops answering over HTTP, or whose WebSocket closes, while in sync reads 0
-until its window passes, so on a polled 2 s chain it alerts about 40 s after it
-stops. On a two-upstream profile its live peer then loses its lag sample at the
-same moment, because a round needs two answers, but keeps `head_observed` at 1.
+A provider that stops answering keeps its last lag until that measurement, or the
+head behind it, is older than its freshness window. Over HTTP that is the longest of
+`monitoring.evidence_freshness_ms` (at least 30 s by default), three times
+`monitoring.probe_interval_ms` and three of the provider's HTTP poll intervals;
+over WebSocket, the longer of `monitoring.evidence_freshness_ms` and
+`websocket.new_heads_timeout_ms` (42 s by default). Then it has no sample.
+`head_observed` drops to 0 once no transport has a head within its window.
+
+The two usually change close together, and the `head_observed` alert then fires
+after its own `for:`, about 10 s after the lag alert resolves. If the provider
+reported a head after the last round that measured its lag, there can be a gap, at
+most about the time between the two, when neither expression is true, and the
+`head_observed` alert fires that much later.
+
+A provider that stops answering over HTTP, or whose WebSocket closes, while in
+sync reads 0 until its window passes, so on a polled 2 s chain it alerts about
+40 s after it stops. On a two-upstream profile its live peer then loses its lag
+sample at the same moment, because a round needs two answers, but keeps
+`head_observed` at 1.
+
 A WebSocket that stays open but sends no heads is measured differently: until
 `websocket.new_heads_timeout_ms` passes, rounds keep reading its last head, so its
 lag grows, the lag rule fires and its peer keeps its lag sample.
