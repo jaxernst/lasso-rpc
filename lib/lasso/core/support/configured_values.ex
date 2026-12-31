@@ -221,8 +221,11 @@ defmodule Lasso.Core.Support.ConfiguredValues do
   1,000 characters. A term it cannot inspect becomes `"<unprintable>"`.
   """
   @spec inspect_masked(term(), [String.t()] | t()) :: String.t()
+  def inspect_masked(term, %__MODULE__{values: values}), do: inspect_masked(term, values)
+
   def inspect_masked(term, values) do
-    text = term |> mask(values) |> inspect(limit: 20, printable_limit: 5_000) |> mask(values)
+    preview = if values == [], do: term, else: redact_term(term, redactor(values, 5_000))
+    text = preview |> inspect(limit: 20, printable_limit: 5_000) |> mask(values)
     if String.length(text) > 1_000, do: String.slice(text, 0, 1_000) <> "...", else: text
   catch
     _kind, _reason -> @unprintable
@@ -251,10 +254,16 @@ defmodule Lasso.Core.Support.ConfiguredValues do
   defp matches(_string, nil, _normalize), do: []
   defp matches(string, pattern, normalize), do: :binary.matches(normalize.(string), pattern)
 
-  defp replace_matches(string, {hex, other}, replacement) do
-    case matches(string, hex, &fold_hex/1) ++ matches(string, other, &fold_escapes/1) do
+  defp replace_matches(string, {hex, other}, replacement, limit \\ nil) do
+    limit = limit || byte_size(string)
+
+    spans =
+      (matches(string, hex, &fold_hex/1) ++ matches(string, other, &fold_escapes/1))
+      |> Enum.filter(fn {start, _length} -> start < limit end)
+
+    case spans do
       [] ->
-        string
+        binary_part(string, 0, limit)
 
       spans ->
         {parts, offset} =
@@ -267,7 +276,8 @@ defmodule Lasso.Core.Support.ConfiguredValues do
              start + length}
           end)
 
-        IO.iodata_to_binary([parts, binary_part(string, offset, byte_size(string) - offset)])
+        tail_offset = min(offset, limit)
+        IO.iodata_to_binary([parts, binary_part(string, tail_offset, limit - tail_offset)])
     end
   end
 
@@ -278,14 +288,24 @@ defmodule Lasso.Core.Support.ConfiguredValues do
 
   # A hex value, such as a hash or balance, has only values of 16 or more characters
   # replaced, such as a hex key it echoes; a shorter one could match by chance.
-  defp redactor(values) do
+  defp redactor(values, preview_limit \\ nil) do
     forms = forms(values)
     all = matcher(forms)
     long = forms |> Enum.filter(&(byte_size(&1) >= 16)) |> matcher()
+    longest = forms |> Enum.map(&byte_size/1) |> Enum.max(fn -> 0 end)
+    replacement = fn _ -> @placeholder end
 
     fn string ->
-      pattern = if string =~ @hex, do: long, else: all
-      replace_matches(string, pattern, fn _ -> @placeholder end)
+      if preview_limit && byte_size(string) > preview_limit do
+        # A credential starting before the cutoff must be fully searchable, but no
+        # bytes beyond the cutoff can become visible after earlier redactions.
+        search_size = min(byte_size(string), preview_limit + max(longest - 1, 0))
+        preview = binary_part(string, 0, search_size)
+        replace_matches(preview, all, replacement, preview_limit)
+      else
+        pattern = if string =~ @hex, do: long, else: all
+        replace_matches(string, pattern, replacement)
+      end
     end
   end
 

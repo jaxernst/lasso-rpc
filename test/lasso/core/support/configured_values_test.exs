@@ -282,6 +282,15 @@ defmodule Lasso.Core.Support.ConfiguredValuesTest do
     refute ConfiguredValues.inspect_masked(deep, values) =~ "k1k2k3k4k5"
   end
 
+  test "inspect_masked covers a credential crossing the preview cutoff" do
+    leading = String.duplicate("a-", 2_495)
+    crossing = "dummy/credential"
+    text = leading <> " next " <> crossing <> " outside the preview"
+
+    assert ConfiguredValues.inspect_masked(text, [leading, crossing]) ==
+             ~s("<redacted> next <redacted>")
+  end
+
   test "mask/2 and inspect_masked/2 return <unprintable> instead of raising" do
     assert ConfiguredValues.mask("bad key k1k2k3k4k5", [:not_a_string]) == "<unprintable>"
     assert ConfiguredValues.inspect_masked({:k, "k1k2k3k4k5"}, [:not_a_string]) == "<unprintable>"
