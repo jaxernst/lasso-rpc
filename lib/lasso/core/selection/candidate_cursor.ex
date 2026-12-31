@@ -226,8 +226,9 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   end
 
   @doc """
-  Whether an untried route remains whose declared limits accept the parameters. A route kept for
-  last, resting or with an open circuit still counts. This opens no channel.
+  Whether an untried route remains whose provider declares that it serves the method with these
+  parameters. A route that is resting, has an open circuit or is refused only by a probe still
+  counts. This opens no channel.
   """
   @spec pending?(t(), term()) :: boolean()
   def pending?(%__MODULE__{returned: returned, limit: limit}, _params) when returned >= limit,
@@ -246,8 +247,11 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   end
 
   defp declared_accepts?(%{plan: plan, method: method}, route, params) do
+    capabilities = declared_capabilities(route)
     ctx = %{profile: plan.profile, chain_id: plan.chain_id}
-    Capabilities.validate_params(method, params, declared_capabilities(route), ctx) == :ok
+
+    Capabilities.supports_method?(method, capabilities) == :ok and
+      Capabilities.validate_params(method, params, capabilities, ctx) == :ok
   end
 
   defp declared_capabilities(%Channel{provider_capabilities: :unbound}), do: nil
