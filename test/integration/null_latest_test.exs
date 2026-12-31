@@ -37,18 +37,41 @@ defmodule Lasso.NullLatestTest do
         else: send_resp(conn, 200, reply(request["id"], result))
     end
 
-    defp reply(id, result), do: Jason.encode!(%{jsonrpc: "2.0", id: id, result: result})
+    def reply(id, result), do: Jason.encode!(%{jsonrpc: "2.0", id: id, result: result})
 
-    defp answer(:fail, _method, _name), do: :fail
-    defp answer(:empty, "eth_getLogs", _name), do: []
-    defp answer(:empty, _method, _name), do: nil
+    def answer(:fail, _method, _name), do: :fail
+    def answer(:empty, "eth_getLogs", _name), do: []
+    def answer(:empty, _method, _name), do: nil
 
-    defp answer(:full, "eth_getBlockByNumber", name),
+    def answer(:full, "eth_getBlockByNumber", name),
       do: %{"number" => "0x1312d00", "miner" => name}
 
-    defp answer(:full, "eth_getBlockTransactionCountByNumber", _name), do: "0x7"
-    defp answer(:full, "eth_getLogs", name), do: [%{"address" => name}]
-    defp answer(:full, _method, name), do: [%{"from" => name}]
+    def answer(:full, "eth_getBlockTransactionCountByNumber", _name), do: "0x7"
+    def answer(:full, "eth_getLogs", name), do: [%{"address" => name}]
+    def answer(:full, _method, name), do: [%{"from" => name}]
+  end
+
+  # Accepts a newHeads subscription and never sends a head, so only HTTP polls observe one.
+  defmodule QuietWSUpstream do
+    def init(req, opts), do: {:cowboy_websocket, req, opts}
+
+    def websocket_handle({:text, raw}, opts) do
+      request = Jason.decode!(raw)
+      {:reply, {:text, Upstream.reply(request["id"], result(request, opts))}, opts}
+    end
+
+    def websocket_handle(_frame, opts), do: {:ok, opts}
+    def websocket_info(_message, opts), do: {:ok, opts}
+
+    defp result(%{"method" => "eth_chainId"}, opts),
+      do: "0x" <> Integer.to_string(opts[:chain], 16)
+
+    defp result(%{"method" => "eth_subscribe"}, _opts), do: "0x1"
+
+    defp result(%{"method" => method, "params" => params}, opts) do
+      send(opts[:observer], {:called, opts[:name] <> ":ws", method, params})
+      Upstream.answer(opts[:answers], method, opts[:name])
+    end
   end
 
   setup context do
@@ -164,6 +187,39 @@ defmodule Lasso.NullLatestTest do
     assert_asked([only], "eth_getBlockByNumber")
   end
 
+  @tag retry_null_latest: true
+  test "a request forced to WebSocket retries on a provider with only an HTTP head", %{
+    chain: chain
+  } do
+    empty = add_upstream(chain, "empty", 1, :empty, ws: true)
+    full = add_upstream(chain, "full", 2, :full, ws: true)
+    await_heads(chain, 2)
+    for provider <- [empty, full], do: await_websocket(chain, provider)
+
+    response = rpc(chain, "eth_getBlockByNumber", ["latest", false], "priority/", "?transport=ws")
+    assert %{"result" => %{"miner" => ^full}} = response, inspect(response)
+    assert_asked([empty <> ":ws", full <> ":ws"], "eth_getBlockByNumber")
+  end
+
+  @tag retry_null_latest: true
+  test "a higher head on a provider that refuses the method does not stop the retry", %{
+    chain: chain
+  } do
+    empty = add_upstream(chain, "empty", 1, :empty)
+    full = add_upstream(chain, "full", 2, :full)
+
+    add_upstream(chain, "refusing", 3, :full,
+      head: @head + 100,
+      capabilities: %{unsupported_methods: ["eth_getBlockByNumber"]}
+    )
+
+    await_heads(chain, 3)
+
+    response = rpc(chain, "eth_getBlockByNumber", ["latest", false])
+    assert %{"result" => %{"miner" => ^full}} = response, inspect(response)
+    assert_asked([empty, full], "eth_getBlockByNumber")
+  end
+
   defp assert_null(response) do
     assert Map.fetch!(response, "result") == nil
     refute Map.has_key?(response, "error")
@@ -186,43 +242,48 @@ defmodule Lasso.NullLatestTest do
     )
   end
 
-  defp add_upstream(chain, name, priority, answers) do
+  defp await_websocket(chain, provider) do
+    Lasso.Test.Eventually.assert_eventually(
+      fn ->
+        rpc(chain, "net_version", [], "provider/#{provider}/", "?transport=ws")
+        |> Map.has_key?("result")
+      end,
+      timeout: 30_000
+    )
+  end
+
+  defp add_upstream(chain, name, priority, answers, opts \\ []) do
     id = "#{name}-#{chain}"
     ref = {__MODULE__, chain, name}
+    head = Keyword.get(opts, :head, @head)
+    upstream = [chain: chain, name: id, answers: answers, head: head, observer: self()]
 
-    {:ok, _} =
-      Plug.Cowboy.http(
-        Upstream,
-        [chain: chain, name: id, answers: answers, head: @head, observer: self()],
-        ref: ref,
-        port: 0
-      )
+    routes = [
+      _: [{"/ws", QuietWSUpstream, upstream}, {:_, Plug.Cowboy.Handler, {Upstream, upstream}}]
+    ]
+
+    {:ok, _} = Plug.Cowboy.http(Upstream, upstream, ref: ref, port: 0, dispatch: routes)
 
     on_exit(fn -> Plug.Cowboy.shutdown(ref) end)
 
-    assert {:ok, ^id} =
-             Providers.add_provider(
-               chain,
-               %{
-                 id: id,
-                 name: name,
-                 priority: priority,
-                 url: "http://127.0.0.1:#{:ranch.get_port(ref)}"
-               },
-               validate: false
-             )
+    address = "127.0.0.1:#{:ranch.get_port(ref)}"
+    provider = %{id: id, name: name, priority: priority, url: "http://#{address}"}
+    provider = Map.merge(provider, Map.new(Keyword.take(opts, [:capabilities])))
+    provider = if opts[:ws], do: Map.put(provider, :ws_url, "ws://#{address}/ws"), else: provider
+
+    assert {:ok, ^id} = Providers.add_provider(chain, provider, validate: false)
 
     id
   end
 
-  defp rpc(chain, method, params, route \\ "priority/") do
+  defp rpc(chain, method, params, route \\ "priority/", query \\ "") do
     port = LassoWeb.Endpoint.config(:http)[:port]
     request = %{jsonrpc: "2.0", id: 1, method: method, params: params}
 
     {:ok, response} =
       Finch.build(
         :post,
-        "http://127.0.0.1:#{port}/rpc/#{route}#{chain}",
+        "http://127.0.0.1:#{port}/rpc/#{route}#{chain}#{query}",
         [{"content-type", "application/json"}],
         Jason.encode!(request)
       )

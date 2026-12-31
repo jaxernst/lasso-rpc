@@ -6,7 +6,7 @@ defmodule Lasso.RPC.MissingBlock do
   alias Lasso.Observations.HeadSnapshot
   alias Lasso.Providers.Catalog
   alias Lasso.RPC.Response.Success
-  alias Lasso.RPC.{RequestContext, RoutingPlan, Selection.CandidateCursor}
+  alias Lasso.RPC.{ProviderKnowledge, RequestContext, RoutingPlan, Selection.CandidateCursor}
   alias Lasso.RPC.Selection.HeadSuitability
   alias LassoCore.Request.Recovery
 
@@ -117,7 +117,14 @@ defmodule Lasso.RPC.MissingBlock do
         _unavailable -> :unavailable
       end
 
+    plan = if height(ctx), do: plan, else: serving(plan, ctx.method)
     HeadSuitability.capture(plan, ctx.method, ctx.block_facts, height(ctx), snapshot)
+  end
+
+  # A provider that can't serve the method doesn't set the head its peers must be near.
+  defp serving(plan, method) do
+    serves? = &(ProviderKnowledge.capability_method_refusal(&1.capabilities, method) == nil)
+    %{plan | providers: Enum.filter(plan.providers, serves?)}
   end
 
   defp answer(%{result: {:ok, result, _latency}}), do: {:ok, result}
@@ -146,7 +153,25 @@ defmodule Lasso.RPC.MissingBlock do
   @spec recovery_evidence(map(), HeadSuitability.t() | nil, map()) ::
           {Recovery.selector(),
            {:some, {Recovery.head(), LassoCore.Budget.endpoint_key()}} | :none}
-  def recovery_evidence(ctx, head, channel), do: {selector(ctx), core_head(head, channel)}
+  def recovery_evidence(ctx, head, channel) do
+    selector = selector(ctx)
+    {selector, selector |> judged(head) |> core_head(channel)}
+  end
+
+  # For `latest`, each route takes the observation selection judges it by, so a route without a
+  # fresh head of its own uses its instance's other transport.
+  defp judged({:latest, _retry?}, %HeadSuitability{evidence: evidence} = head) do
+    judged =
+      for {instance_id, _transport} <- Map.keys(evidence),
+          route <- [{instance_id, :http}, {instance_id, :ws}],
+          {_judged_by, observed} <- [HeadSuitability.judged_observation(head, route)],
+          into: %{},
+          do: {route, observed}
+
+    %{head | evidence: judged}
+  end
+
+  defp judged(_selector, head), do: head
 
   defp kind({:ok, %Success{}}), do: :success
   defp kind({:error, %Error{category: :block_not_available}}), do: :block_not_available

@@ -49,11 +49,13 @@ can give one when its backend hasn't stored the block it just announced. A chain
 that sets `retry_null_latest: true` gives `eth_getBlockByNumber`,
 `eth_getBlockReceipts` and `eth_getBlockTransactionCountByNumber` for `latest`
 the same one-send recovery: Lasso asks one other provider whose fresh head is
-within the chain's head band of the highest fresh head, inside the request's
-deadline and dispatch budget. If that provider also answers `null`, fails or
-can't be used, the client gets the original `null`. Other block tags,
-transaction and receipt lookups, empty logs up to `latest`, requests pinned to
-one provider and requests under `head_policy` keep their first answer.
+within the chain's head band of the highest fresh head among the providers that
+serve the method, inside the request's deadline and dispatch budget. A route
+without a fresh head of its own uses its provider's other transport. If that
+provider also answers `null`, fails or can't be used, the client gets the
+original `null`. Other block tags, transaction and receipt lookups, empty logs
+up to `latest`, requests pinned to one provider and requests under `head_policy`
+keep their first answer.
 
 ## Declared capabilities
 
