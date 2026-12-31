@@ -87,6 +87,21 @@ defmodule LassoCore.LogBloomTest do
     end
   end
 
+  test "a group without values rules nothing out" do
+    logged = ExKeccak.hash_256(:binary.copy(<<0xAA>>, 20))
+    absent = ExKeccak.hash_256(:binary.copy(<<0xA2>>, 20))
+
+    for {groups, expected, shortest} <- [
+          {[[]], :maybe, nil},
+          {[[], [logged]], :maybe, 1},
+          {[[absent], []], :no, 1}
+        ] do
+      compiled = LogBloom.compile(groups)
+      assert LogBloom.match(compiled, bloom(@logged)) == expected
+      assert compiled.shortest == shortest
+    end
+  end
+
   test "fill counts the set bits" do
     assert LogBloom.fill(<<0::2048>>) == 0
     assert LogBloom.fill(<<1::1, 0::2046, 1::1>>) == 2

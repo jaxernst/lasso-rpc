@@ -15,6 +15,9 @@ defmodule Lasso.BlockSync.HeldHeaders do
   rather than heights means one absurd height can't push the others out. An instance whose chain
   identity is rejected has none.
 
+  A head that can't be held still says its instance moved on, so that instance has no newest
+  header until it sends one that can.
+
   Rows are `{{chain_id, number, instance_id, hash}, order, parent_hash, header}` in an ordered
   table owned by the engine supervisor, plus `{{chain_id, instance_id}, number, hash}` for the
   header an instance sent last and `{{chain_id}}` for a chain someone asked about. Only the
@@ -26,14 +29,20 @@ defmodule Lasso.BlockSync.HeldHeaders do
 
   @table :lasso_held_headers
   @per_instance 64
-  @max_number 0xFFFFFFFFFFFFFFFF
+  @max_uint64 0xFFFFFFFFFFFFFFFF
+
+  # A header of any size can hash to its own hash, so every held field has a fixed size or bound.
+  defguardp holdable(header)
+            when byte_size(header.parent_hash) == 32 and byte_size(header.receipts_root) == 32 and
+                   byte_size(header.bloom) == 256 and header.number <= @max_uint64 and
+                   header.timestamp <= @max_uint64
 
   @type header :: %{
           hash: <<_::256>>,
           parent_hash: <<_::256>>,
           number: non_neg_integer(),
           timestamp: non_neg_integer(),
-          receipts_root: binary(),
+          receipts_root: <<_::256>>,
           bloom: <<_::2048>>,
           instance_id: String.t()
         }
@@ -95,22 +104,17 @@ defmodule Lasso.BlockSync.HeldHeaders do
     end)
   end
 
-  @doc "Holds a `newHeads` payload that hashes to its own hash, once someone has asked for the chain."
+  @doc """
+  Holds a `newHeads` payload that hashes to its own hash, once someone has asked for the chain. Any
+  other payload clears the instance's newest header.
+  """
   @spec put(pos_integer(), String.t(), map()) :: :ok
   def put(chain_id, instance_id, payload) do
-    with true <- asked?(chain_id),
-         {:verified, %{parent_hash: <<_::256>>, bloom: <<_::2048>>, number: number} = header}
-         when number <= @max_number <- LogProof.verify_header(payload) do
-      key = {chain_id, number, instance_id, header.hash}
-      order = System.unique_integer([:monotonic])
-      header = Map.put(header, :instance_id, instance_id)
-
-      :ets.insert(@table, [
-        {key, order, header.parent_hash, header},
-        {{chain_id, instance_id}, number, header.hash}
-      ])
-
-      drop_oldest(chain_id, instance_id)
+    if asked?(chain_id) do
+      case LogProof.verify_header(payload) do
+        {:verified, header} when holdable(header) -> hold(chain_id, instance_id, header)
+        _other -> :ets.delete(@table, {chain_id, instance_id})
+      end
     end
 
     :ok
@@ -124,13 +128,27 @@ defmodule Lasso.BlockSync.HeldHeaders do
     :ok
   end
 
+  defp hold(chain_id, instance_id, %{number: number, hash: hash} = header) do
+    order = System.unique_integer([:monotonic])
+    held = Map.put(header, :instance_id, instance_id)
+
+    :ets.insert(@table, [
+      {{chain_id, number, instance_id, hash}, order, header.parent_hash, held},
+      {{chain_id, instance_id}, number, hash}
+    ])
+
+    drop_oldest(chain_id, instance_id)
+  end
+
   defp asked?(chain_id), do: :ets.member(@table, {chain_id})
 
   defp admitted?(instance_id), do: ChainIdentity.check(instance_id, :ws) == :ok
 
   defp leads_to?(_chain_id, _number, hash, hash), do: true
 
-  # A held header hashes to its own hash, so any instance's copy names the same parent.
+  # A held header hashes to its own hash, so any instance's copy names the same parent. The walk
+  # starts from an accepted instance's newest header, and the hash each header names proves the one
+  # below it, so a header from an instance rejected since is as good as any other.
   defp leads_to?(chain_id, number, from, hash) do
     held = {{{chain_id, number, :_, from}, :_, :"$1", :_}, [], [:"$1"]}
 

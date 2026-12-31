@@ -407,7 +407,6 @@ defmodule LassoWeb.Dashboard do
       |> apply_subscription_events(batch.subscription_events)
       |> apply_block_events(batch.block_events)
       |> apply_sync_updates(batch.sync_updates)
-      |> apply_block_cache_updates(batch.block_cache_updates)
       |> apply_heartbeat(batch.heartbeat)
       |> finalize_batch(batch)
 
@@ -1524,8 +1523,6 @@ defmodule LassoWeb.Dashboard do
   defp apply_sync_updates(socket, []), do: socket
   defp apply_sync_updates(socket, _sync_updates), do: socket
 
-  defp apply_block_cache_updates(socket, _block_cache_updates), do: socket
-
   defp apply_heartbeat(socket, false), do: socket
   defp apply_heartbeat(socket, true), do: mark_not_stale(socket)
 
@@ -1533,9 +1530,7 @@ defmodule LassoWeb.Dashboard do
     has_routing = batch.routing_events != []
     has_infrastructure = batch.circuit_events != [] or batch.provider_events != []
 
-    has_provider_data =
-      batch.sync_updates != [] or batch.block_cache_updates != [] or
-        map_size(batch.block_states) > 0
+    has_provider_data = batch.sync_updates != [] or map_size(batch.block_states) > 0
 
     has_connection_changes = has_infrastructure or has_provider_data
     has_circuit_changes = map_size(batch.circuit_states) > 0
@@ -1631,7 +1626,6 @@ defmodule LassoWeb.Dashboard do
     |> collect_values(batch.circuit_events, & &1[:provider_id])
     |> collect_values(batch.provider_events, &Map.get(&1, :provider_id))
     |> collect_values(batch.sync_updates, & &1.provider_id)
-    |> collect_values(batch.block_cache_updates, & &1.provider_id)
   end
 
   defp collect_values(set, events, extractor) do

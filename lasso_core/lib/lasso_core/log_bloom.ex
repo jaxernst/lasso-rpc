@@ -26,9 +26,14 @@ defmodule LassoCore.LogBloom do
 
   @zero <<0::2048>>
 
-  @doc "The bits of a filter, given the hash of each value in each of its groups of alternatives."
+  @doc """
+  The bits of a filter, given the hash of each value in each of its groups of alternatives. A group
+  without values names nothing to look for, so it rules nothing out.
+  """
   @spec compile([[<<_::256>>]]) :: compiled()
   def compile(groups) do
+    groups = :lists.filter(fn group -> group != [] end, groups)
+
     shortest =
       case groups do
         [] -> nil

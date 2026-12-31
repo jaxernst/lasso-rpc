@@ -1159,7 +1159,9 @@ retained facts; a profile reload does not leave a removed upstream voting.
 Keeps the last 64 `newHeads` headers of each upstream whole, enough for the newest 32 heights
 when blocks are replaced, so a caller can read a recent block's logs bloom without a request. The registry's facts keep only a head's height, hash and
 time. Holding a header means hashing it, so a chain's headers are held only from the first time
-someone asks for them, and a header that doesn't hash to its own `hash` is never held. `at/2`
+someone asks for them, and a header that doesn't hash to its own `hash`, or has a field over its
+size, is never held. A head that can't be held still shows its upstream moved on, so that upstream
+has no newest block until it sends one that can. `at/2`
 returns every header held at a height with the upstream that sent it, since upstreams can name
 different blocks there, and `named/2` those of one block. `on_chain?/2` says whether held parent links still lead from the newest
 block back to a given one. Neither shows that a block is canonical.

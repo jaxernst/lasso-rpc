@@ -17,7 +17,6 @@ defmodule LassoWeb.Dashboard.EventStream do
   - `cluster:topology` - cluster membership changes
   - `routing_decision:{profile}` - RPC routing decisions
   - `sync:updates:{profile}` - sync status updates
-  - `block_cache:updates:{profile}` - block cache updates
 
   ## Usage
 
@@ -32,7 +31,7 @@ defmodule LassoWeb.Dashboard.EventStream do
   Batched updates (coalesced per 175ms tick):
   - `{:dashboard_batch, %{health, circuit_states, block_states, cluster, metrics,
      traffic_metrics, node_ids, heartbeat, routing_events, circuit_events, provider_events,
-     subscription_events, block_events, sync_updates, block_cache_updates}}`
+     subscription_events, block_events, sync_updates}}`
 
   All event types are buffered and flushed as a single structured batch per tick.
   Latest-wins coalescing applies to health, circuit_states, block_states, cluster, and metrics.
@@ -121,7 +120,6 @@ defmodule LassoWeb.Dashboard.EventStream do
     pending_block_events: [],
     pending_node_ids: [],
     pending_sync_updates: [],
-    pending_block_cache_updates: [],
     # Flags
     pending_heartbeat: false,
     traffic_metrics: %{},
@@ -254,7 +252,6 @@ defmodule LassoWeb.Dashboard.EventStream do
 
     # Profile-scoped global topics
     Phoenix.PubSub.subscribe(Lasso.PubSub, Lasso.Topics.sync_updates(profile))
-    Phoenix.PubSub.subscribe(Lasso.PubSub, Lasso.Topics.block_cache_updates(profile))
 
     # Don't start tick timer until subscribers join (lazy ticking)
     now = now()
@@ -520,11 +517,6 @@ defmodule LassoWeb.Dashboard.EventStream do
   # Sync updates - buffer for next batch flush
   def handle_info(%{chain_id: _, provider_id: _, block_height: _} = evt, state) do
     {:noreply, %{state | pending_sync_updates: [evt | state.pending_sync_updates]}}
-  end
-
-  # Block cache updates - buffer for next batch flush
-  def handle_info(%{type: :block_update, provider_id: _} = evt, state) do
-    {:noreply, %{state | pending_block_cache_updates: [evt | state.pending_block_cache_updates]}}
   end
 
   # Subscriber died
@@ -1246,8 +1238,7 @@ defmodule LassoWeb.Dashboard.EventStream do
       provider_events: Enum.reverse(state.pending_provider_events),
       subscription_events: Enum.reverse(state.pending_subscription_events),
       block_events: Enum.reverse(state.pending_block_events),
-      sync_updates: Enum.reverse(state.pending_sync_updates),
-      block_cache_updates: Enum.reverse(state.pending_block_cache_updates)
+      sync_updates: Enum.reverse(state.pending_sync_updates)
     }
   end
 
@@ -1265,8 +1256,7 @@ defmodule LassoWeb.Dashboard.EventStream do
       batch.provider_events == [] and
       batch.subscription_events == [] and
       batch.block_events == [] and
-      batch.sync_updates == [] and
-      batch.block_cache_updates == []
+      batch.sync_updates == []
   end
 
   defp filter_batch(batch, scope) do
@@ -1297,7 +1287,6 @@ defmodule LassoWeb.Dashboard.EventStream do
         pending_block_events: [],
         pending_node_ids: [],
         pending_sync_updates: [],
-        pending_block_cache_updates: [],
         pending_heartbeat: false
     }
   end
