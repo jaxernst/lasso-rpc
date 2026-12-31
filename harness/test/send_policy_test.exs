@@ -675,6 +675,56 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
     end)
   end
 
+  test "private and bundle sends whose route's budget is spent report no transaction provider available" do
+    journey(fn tenant, [_public, relay] = fleets ->
+      budget = %{"request_budget" => %{"requests_per_second" => 0.0833, "burst" => 1}}
+      Tenant.replace!(tenant, fleets, routed(relay, false, %{relay.name => budget}))
+      assert submit(tenant, fleets).body["result"] == hash()
+      wire = Rpc.wire!(ws_url(tenant))
+
+      try do
+        for {method, params} <- relay_native() do
+          before = cursors(fleets)
+
+          for error <- [
+                Rpc.call(tenant, method, params).body["error"],
+                ws_call(wire, method, params)["error"]
+              ] do
+            assert %{"code" => -32_000, "message" => message, "data" => data} = error
+            assert message =~ "No transaction provider available"
+            assert data["reason"] == "transaction_providers_unavailable"
+            assert data["error_type"] == "transaction_provider_unavailable"
+            assert data["retryable"] == true
+            assert data["upstream_attempts"] == 0
+            assert data["retry_after_ms"] > 0
+            assert data["route"] == metadata(relay, false)
+          end
+
+          assert ledger(fleets, before, method) == []
+        end
+      after
+        Rpc.close!(wire)
+      end
+    end)
+  end
+
+  test "without a sends route, a bundle refused for a spent budget keeps the budget error" do
+    journey(fn tenant, [_public, provider] = fleets ->
+      budget = %{"request_budget" => %{"requests_per_second" => 0.0833, "burst" => 1}}
+      Tenant.replace!(tenant, fleets, providers: %{provider.name => budget})
+      {method, params} = List.keyfind!(relay_native(), "eth_sendBundle", 0)
+      Fleet.script(provider, method, [], {:answer, %{"accepted" => method}})
+      assert Rpc.call(pinned(tenant, provider), method, params).body["result"]
+
+      before = cursors(fleets)
+      error = Rpc.call(pinned(tenant, provider), method, params).body["error"]
+      assert %{"code" => -32_005, "data" => data} = error
+      assert data["reason"] == "upstream_request_budget_exhausted"
+      assert data["retry_after_ms"] > 0
+      assert ledger(fleets, before, method) == []
+    end)
+  end
+
   test "empty public selection preserves the relay rejection and read readiness" do
     journey(fn tenant, [public, relay] = fleets ->
       Tenant.replace!(tenant, fleets, routed(relay, true))
