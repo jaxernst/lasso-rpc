@@ -257,7 +257,21 @@ defmodule Lasso.Testing.MockWSProvider do
   end
 
   @doc """
-  Sends a mock log event to all log subscribers.
+  Returns the filters of the logs subscriptions the mock provider holds, oldest first.
+  """
+  def logs_subscription_filters(chain_id, provider_id, opts \\ []) do
+    profile = Keyword.get(opts, :profile, @test_profile)
+
+    case mock_pid(profile, chain_id, provider_id) do
+      nil -> {:error, :not_found}
+      pid -> GenServer.call(pid, :logs_subscription_filters)
+    end
+  end
+
+  @doc """
+  Sends a mock log event to the log subscribers whose filter matches it.
+
+  Matches the address and topics of the filter as received. Block bounds are not applied.
   """
   def send_log(chain_id, provider_id, log, opts \\ []) when is_map(log) do
     profile = Keyword.get(opts, :profile, @test_profile)
@@ -322,6 +336,17 @@ defmodule Lasso.Testing.MockWSProvider do
   @impl true
   def handle_call(:get_profile, _from, state) do
     {:reply, state.profile, state}
+  end
+
+  @impl true
+  def handle_call(:logs_subscription_filters, _from, state) do
+    filters =
+      state.subscriptions
+      |> Enum.filter(fn {_sub_id, sub} -> sub.type == :logs end)
+      |> Enum.sort_by(fn {"0x" <> hex, _sub} -> String.to_integer(hex, 16) end)
+      |> Enum.map(fn {_sub_id, sub} -> sub.filter end)
+
+    {:reply, filters, state}
   end
 
   @impl true
@@ -417,7 +442,7 @@ defmodule Lasso.Testing.MockWSProvider do
   def handle_cast({:broadcast_log, chain, log}, state) do
     # Send log to all logs subscribers (with filter matching)
     state.subscriptions
-    |> Enum.filter(fn {_sub_id, sub} -> sub.type == :logs end)
+    |> Enum.filter(fn {_sub_id, sub} -> sub.type == :logs and matches?(sub.filter, log) end)
     |> Enum.each(fn {sub_id, _sub} ->
       send_subscription_event(state.profile, chain, state.provider_id, sub_id, log)
     end)
@@ -426,6 +451,22 @@ defmodule Lasso.Testing.MockWSProvider do
   end
 
   # Private functions
+
+  defp matches?(filter, log) do
+    topics = log["topics"] || []
+    wanted = filter["topics"] || []
+
+    selects?(filter["address"], log["address"]) and
+      length(wanted) <= length(topics) and
+      Enum.all?(Enum.zip(wanted, topics), fn {want, topic} -> selects?(want, topic) end)
+  end
+
+  defp selects?(any, _value) when any in [nil, []], do: true
+
+  defp selects?(list, value) when is_list(list),
+    do: nil in list or Enum.any?(list, &selects?(&1, value))
+
+  defp selects?(want, value), do: String.downcase(want) == String.downcase(value)
 
   defp handle_rpc_request(
          %{"method" => "eth_subscribe", "params" => params, "id" => request_id},

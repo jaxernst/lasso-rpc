@@ -24,6 +24,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPoolTest do
   alias Lasso.Core.Streaming.{
     ClientSubscriptionRegistry,
     InstanceSubscriptionManager,
+    SubscriptionRouter,
     UpstreamSubscriptionPool
   }
 
@@ -776,6 +777,171 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPoolTest do
     end
   end
 
+  describe "null inside a logs topic list" do
+    test "selects any topic in that position", %{
+      chain_id: chain_id,
+      provider: provider,
+      profile: profile
+    } do
+      filter = %{"topics" => [[nil, topic("A")], topic("B")]}
+
+      {:ok, _sub_id} = SubscriptionRouter.subscribe(profile, chain_id, {:logs, filter})
+
+      assert MockWSProvider.logs_subscription_filters(chain_id, provider) == [
+               %{"topics" => [nil, topic("b")]}
+             ]
+    end
+
+    test "delivers a log only the null matches, and not one failing another position", %{
+      chain_id: chain_id,
+      provider: provider,
+      profile: profile
+    } do
+      filter = %{"topics" => [[nil, topic("A")], topic("B")]}
+      {:ok, sub_id} = SubscriptionRouter.subscribe(profile, chain_id, {:logs, filter})
+
+      through_null = log_event(1, "0xaa", [topic("c"), topic("b")])
+      wrong_second = log_event(2, "0xaa", [topic("a"), topic("c")])
+      through_topic = log_event(3, "0xaa", [topic("a"), topic("b")])
+
+      for log <- [through_null, wrong_second, through_topic],
+          do: MockWSProvider.send_log(chain_id, provider, log)
+
+      for log <- [through_null, through_topic] do
+        assert_receive {:subscription_event, %{"params" => params}}, 1000
+        assert params == %{"subscription" => sub_id, "result" => log}
+      end
+
+      refute_receive {:subscription_event, _}, 100
+    end
+
+    test "shares with a bare null, not with a list of topics", %{
+      chain_id: chain_id,
+      provider: provider,
+      profile: profile
+    } do
+      for topics <- [
+            [[nil, topic("A")], topic("B")],
+            [[topic("a"), nil], topic("b")],
+            [nil, topic("b")],
+            [[topic("C"), topic("a")], topic("b")],
+            [[topic("A"), topic("c")], topic("B")]
+          ] do
+        {:ok, _sub_id} =
+          SubscriptionRouter.subscribe(profile, chain_id, {:logs, %{"topics" => topics}})
+      end
+
+      assert MockWSProvider.logs_subscription_filters(chain_id, provider) == [
+               %{"topics" => [nil, topic("b")]},
+               %{"topics" => [[topic("a"), topic("c")], topic("b")]}
+             ]
+    end
+
+    test "sends a malformed topic as written, ahead of the null, for the upstream to refuse", %{
+      chain_id: chain_id,
+      provider: provider,
+      profile: profile
+    } do
+      unprefixed = String.duplicate("a", 64)
+
+      for list <- [
+            ["0xzz", nil],
+            [nil, "0xzz"],
+            [unprefixed, nil],
+            [nil, unprefixed],
+            [nil, topic("a"), "0xabcd"],
+            [false, nil],
+            [nil, false],
+            [nil, 1],
+            [[nil]]
+          ] do
+        {:ok, _sub_id} =
+          SubscriptionRouter.subscribe(profile, chain_id, {:logs, %{"topics" => [list]}})
+      end
+
+      assert MockWSProvider.logs_subscription_filters(chain_id, provider) == [
+               %{"topics" => [["0xzz", nil]]},
+               %{"topics" => [[unprefixed, nil]]},
+               %{"topics" => [[topic("a"), "0xabcd", nil]]},
+               %{"topics" => [[false, nil]]},
+               %{"topics" => [[1, nil]]},
+               %{"topics" => [[[nil]]]}
+             ]
+    end
+  end
+
+  describe "logs subscription filters" do
+    test "block tags reach the provider unchanged and logs reach the client", %{
+      chain_id: chain_id,
+      provider: provider,
+      profile: profile
+    } do
+      filter = %{"fromBlock" => "earliest", "toBlock" => "finalized"}
+
+      {:ok, sub_id} = SubscriptionRouter.subscribe(profile, chain_id, {:logs, filter})
+
+      assert MockWSProvider.logs_subscription_filters(chain_id, provider) == [filter]
+
+      log = log_event(1, "0xaa", ["0xa"])
+      MockWSProvider.send_log(chain_id, provider, log)
+
+      assert_receive {:subscription_event,
+                      %{"params" => %{"subscription" => ^sub_id, "result" => ^log}}},
+                     1000
+    end
+
+    test "a block number reaches the provider as the client wrote it", %{
+      chain_id: chain_id,
+      provider: provider,
+      profile: profile
+    } do
+      filter = %{"fromBlock" => "0x1AB", "toBlock" => "0x2cd"}
+
+      {:ok, _sub_id} = SubscriptionRouter.subscribe(profile, chain_id, {:logs, filter})
+
+      assert MockWSProvider.logs_subscription_filters(chain_id, provider) == [filter]
+    end
+
+    test "equal filters share one upstream subscription and different bounds do not", %{
+      chain_id: chain_id,
+      provider: provider,
+      profile: profile
+    } do
+      for filter <- [
+            %{"address" => ["0xBB", "0xaa"], "fromBlock" => "latest"},
+            %{"address" => ["0xAA", "0xbb"], "fromBlock" => "latest", "toBlock" => nil},
+            %{"address" => ["0xaa", "0xbb"], "fromBlock" => "safe"}
+          ] do
+        {:ok, _sub_id} = SubscriptionRouter.subscribe(profile, chain_id, {:logs, filter})
+      end
+
+      assert MockWSProvider.logs_subscription_filters(chain_id, provider) == [
+               %{"address" => ["0xaa", "0xbb"], "fromBlock" => "latest"},
+               %{"address" => ["0xaa", "0xbb"], "fromBlock" => "safe"}
+             ]
+    end
+
+    test "a block tag beside a null in a topic list keeps both meanings", %{
+      chain_id: chain_id,
+      provider: provider,
+      profile: profile
+    } do
+      filter = %{"fromBlock" => "latest", "topics" => [[nil, topic("A")], topic("B")]}
+      {:ok, sub_id} = SubscriptionRouter.subscribe(profile, chain_id, {:logs, filter})
+
+      assert MockWSProvider.logs_subscription_filters(chain_id, provider) == [
+               %{"fromBlock" => "latest", "topics" => [nil, topic("b")]}
+             ]
+
+      log = log_event(1, "0xaa", [topic("c"), topic("b")])
+      MockWSProvider.send_log(chain_id, provider, log)
+
+      assert_receive {:subscription_event,
+                      %{"params" => %{"subscription" => ^sub_id, "result" => ^log}}},
+                     1000
+    end
+  end
+
   describe "transitioning_from race condition handling" do
     test "slow replacement establishment does not block active subscription calls", %{
       chain_id: chain_id,
@@ -962,6 +1128,21 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPoolTest do
       :lasso_instance_state,
       {{:ws_status, Lasso.Providers.Catalog.ws_socket_id(instance_id)}, %{status: status}}
     )
+  end
+
+  defp topic(digit), do: "0x" <> String.duplicate(digit, 64)
+
+  defp log_event(block, address, topics) do
+    %{
+      "address" => address,
+      "topics" => topics,
+      "data" => "0x",
+      "blockNumber" => "0x" <> Integer.to_string(block, 16),
+      "blockHash" => "0x" <> String.pad_leading(Integer.to_string(block, 16), 64, "0"),
+      "transactionHash" => "0x" <> String.pad_leading(Integer.to_string(block, 16), 64, "0"),
+      "transactionIndex" => "0x0",
+      "logIndex" => "0x0"
+    }
   end
 
   defp get_pool_state(chain_id, profile \\ @default_profile) do

@@ -1333,14 +1333,30 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp declared_refusal_for_params(ctx, opts, method, params) do
     case declared_refusal_providers(ctx, opts) do
-      [] -> if route_refused?(ctx), do: unsupported_method(), else: :serves
-      providers -> declared_refusal(providers, method, params, ctx, opts)
+      [] ->
+        if route_refused?(ctx), do: unsupported_method(), else: :serves
+
+      providers ->
+        declared_refusal(
+          providers,
+          method,
+          params,
+          declared_history(providers, ctx, method),
+          &provider_ctx(ctx, opts, &1)
+        )
     end
   end
 
-  defp declared_refusal(providers, method, params, ctx, opts) do
-    history = declared_history(providers, ctx, method)
-
+  @doc """
+  The answer the providers' declarations give a request before any send: `:serves` when one
+  provider declares it supports the method, serves the history and accepts the parameters, or
+  the refusal Lasso returns without an upstream attempt. `history` is the request's
+  `Lasso.RPC.HistoryFrom` requirement, and `provider_ctx` builds each provider's parameter
+  validation context.
+  """
+  @spec declared_refusal([map()], String.t(), term(), tuple() | nil, (map() -> map())) ::
+          :serves | {:unsupported_method, JError.t()} | {:declared_limit, JError.t()}
+  def declared_refusal(providers, method, params, history, provider_ctx) do
     providers
     |> Enum.reduce_while([], fn provider, limits ->
       cond do
@@ -1355,7 +1371,7 @@ defmodule Lasso.RPC.RequestPipeline do
                  method,
                  params,
                  provider.capabilities,
-                 provider_ctx(ctx, opts, provider)
+                 provider_ctx.(provider)
                ) do
             :ok -> {:halt, :serves}
             {:error, limit} -> {:cont, [limit | limits]}

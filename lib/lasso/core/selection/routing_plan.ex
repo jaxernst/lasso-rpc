@@ -10,7 +10,14 @@ defmodule Lasso.RPC.RoutingPlan do
     :head_scope
   ]
   defstruct @enforce_keys ++
-              [scope: :system, routing: nil, route: nil, refused: [], verify_logs: "off"]
+              [
+                scope: :system,
+                routing: nil,
+                route: nil,
+                refused: [],
+                verify_logs: "off",
+                retry_null_latest: false
+              ]
 
   alias Lasso.Config.ChainConfig.Routing
   alias Lasso.RPC.Providers.Capabilities
@@ -41,7 +48,8 @@ defmodule Lasso.RPC.RoutingPlan do
           routing: Routing.t() | nil,
           route: Routing.route() | nil,
           refused: [provider()],
-          verify_logs: String.t()
+          verify_logs: String.t(),
+          retry_null_latest: boolean()
         }
 
   @doc """

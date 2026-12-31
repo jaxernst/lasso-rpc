@@ -495,7 +495,7 @@ The dashboard provides live client traffic counters.
 
 ## CORS
 
-All origins are allowed (`*`). Allowed headers:
+All origins are allowed (`*`) unless [`LASSO_CORS_ORIGINS`](CONFIGURATION.md#browser-origins) names the ones that are. Allowed headers:
 
 - `Content-Type`
 - `Authorization`
