@@ -74,11 +74,23 @@ defmodule Lasso.Release.OperatorCommandTest do
   end
 
   test "without a cookie, commands that reach the running node explain and fail", ctx do
-    for command <- [["reload"], ["rpc", "IO.puts(node())"], ["remote"], ["stop"], ["pid"]] do
+    for command <- [["reload"], ["rpc", "IO.puts(node())"], ["remote"], ["restart"], ["pid"]] do
       assert {"", stderr, 1} = run_status(ctx, command, nil, @cluster_env)
       assert stderr =~ "'#{hd(command)}' reaches the running node over Erlang distribution"
       assert stderr =~ "RELEASE_COOKIE is not set"
     end
+  end
+
+  test "without a cookie, stop says first how to stop the node that is running", ctx do
+    assert {"", stderr, 1} = run_status(ctx, ["stop"], nil, @cluster_env)
+    assert String.starts_with?(stderr, "lasso: to stop this node, press Ctrl-C twice")
+    assert stderr =~ "SIGTERM"
+    assert stderr =~ "RELEASE_COOKIE is not set"
+  end
+
+  test "with a cookie, stop reaches the release", ctx do
+    cookie = String.duplicate("0f", 32)
+    assert {"stop " <> ^cookie, "", 0} = run_status(ctx, ["stop"], cookie)
   end
 
   @help_aliases ["--help", "-h", "help"]
