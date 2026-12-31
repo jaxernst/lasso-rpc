@@ -1340,8 +1340,9 @@ failures say the same thing about each of them.
   `recovery_timeout`. If a request holding the half-open lease times out, it
   releases the lease and the circuit stays half-open. This keeps one caller's
   short budget from restarting the cooldown for everyone. A dispatched client
-  request or head poll that times out asks for an HTTP `eth_chainId` probe. Two
-  consecutive probe timeouts for the same upstream instance open its HTTP circuit.
+  request or head poll that times out asks for an HTTP `eth_chainId` probe, unless
+  a [shortened deadline](#shortened-deadlines) cut it off. Two consecutive probe
+  timeouts for the same upstream instance open its HTTP circuit.
 
 The cooldown is `recovery_timeout`, 1 second by default, plus up to 5% jitter.
 Every open starts the same cooldown. Half-open admits one leased attempt at a
@@ -1363,9 +1364,10 @@ circuit after three failures. While a connection-class circuit is half-open with
 its lease free, the route keeps its normal priority position, so ordinary requests
 can recover it even with background observations disabled. A refused connection
 says nothing about how the provider behaves once connected, so a half-open trial
-that connects and times out ends that priority, whatever the caller's budget, as
-it did when that timeout reopened the circuit. The route then ranks like any
-other half-open route, behind closed peers, until a success closes the circuit or
+that connects and times out ends that priority, as it did when that timeout
+reopened the circuit, unless a [shortened deadline](#shortened-deadlines) cut it
+off. The route then ranks like any other half-open route, behind closed peers,
+until a success closes the circuit or
 refused connections reopen it. An open the probe coordinator requests keeps the
 mark, so gap filling still retries that provider for a backfill it refused. Rate
 limits never open a circuit, and they leave the success score alone. The rules a
@@ -1574,6 +1576,26 @@ rate-limited wait can still delay it. The cap applies to any `reconnect_interval
 above 10 seconds waits at most 10. The draw spreads sockets that lost the same
 upstream across two fifths of the delay. A rate-limited reconnect waits at least
 30 seconds.
+
+### Shortened deadlines
+
+A timeout under a [client's own shorter timeout](API_REFERENCE.md#client-timeout), or in
+a batch item the batch limit left under 90% of its method's timeout, only frees the
+half-open lease. It asks for no probe, and the route keeps the rank it had. So one
+client's short timeout can't move a recovering provider behind its peers for everyone.
+
+The cost falls on clients with short timeouts. If every client uses one, a provider that
+refused connections and now connects but hangs can keep getting first tries, one request
+at a time. Each of those requests loses the first provider's share of its time, then
+fails over if there's time left and another provider is eligible.
+
+An ordinary request that takes the lease and times out ends the priority. So does a head
+poll, if it takes the lease, is sent and times out. Neither is certain: background checks
+can be off, a poll can be skipped, and a client request can hold the lease when the poll
+arrives. Two probe timeouts in a row only rest the provider for one cooldown and keep
+its priority. A provider can also answer head polls and still hang on reads. Its
+answered poll closes the circuit, and short timeouts don't lower its rank after that
+either.
 
 ### Configuration
 
