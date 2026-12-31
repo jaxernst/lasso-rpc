@@ -250,8 +250,7 @@ defmodule Lasso.Fleet.Source.Core do
   # stays responsive. Snapshot bounds removals to avoid evicting profiles that
   # were injected while the Task was running.
   @impl true
-  def handle_info(:retry_eager_load, state) do
-    if state.retry_timer, do: Process.cancel_timer(state.retry_timer)
+  def handle_info({:timeout, timer, :retry_eager_load}, %{retry_timer: timer} = state) do
     state = %{state | retry_timer: nil}
 
     if state.retry_task_ref do
@@ -284,6 +283,9 @@ defmodule Lasso.Fleet.Source.Core do
       end
     end
   end
+
+  # A timer that was replaced or cancelled after it had already sent its message.
+  def handle_info({:timeout, _timer, :retry_eager_load}, state), do: {:noreply, state}
 
   # Apply retry-task results as deltas against current ETS state.
   @impl true
@@ -478,17 +480,9 @@ defmodule Lasso.Fleet.Source.Core do
     end)
   end
 
-  # A complete load leaves nothing for an armed retry to recover, so its timer goes too, along
-  # with a message it sent while the load ran.
+  # A complete load leaves nothing for an armed retry to recover, so its timer goes too.
   defp leave_degraded_mode(state) do
-    if state.retry_timer && Process.cancel_timer(state.retry_timer) == false do
-      receive do
-        :retry_eager_load -> :ok
-      after
-        0 -> :ok
-      end
-    end
-
+    if state.retry_timer, do: Process.cancel_timer(state.retry_timer)
     %{state | retry_timer: nil, db_degraded: false, runtime_dirty_profiles: MapSet.new()}
   end
 
@@ -496,7 +490,7 @@ defmodule Lasso.Fleet.Source.Core do
   defp schedule_retry(%{retry_timer: prior, retry_interval_ms: ms} = state) do
     if prior, do: Process.cancel_timer(prior)
     delay = ms + jitter(ms)
-    timer = Process.send_after(self(), :retry_eager_load, delay)
+    timer = :erlang.start_timer(delay, self(), :retry_eager_load)
     %{state | retry_timer: timer}
   end
 

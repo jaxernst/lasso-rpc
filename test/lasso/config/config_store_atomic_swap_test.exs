@@ -54,6 +54,7 @@ defmodule Lasso.Config.ConfigStoreAtomicSwapTest do
     original_state = :sys.get_state(ConfigStore)
     owner = self()
     chain_id = 876_543_210
+    retry_timer = make_ref()
 
     on_exit(fn ->
       ChainHelper.remove_chain("public", chain_id)
@@ -65,7 +66,7 @@ defmodule Lasso.Config.ConfigStoreAtomicSwapTest do
         state
         | backend_module: BlockingBackend,
           backend_state: {owner, retry_specs},
-          retry_timer: nil,
+          retry_timer: retry_timer,
           retry_task_ref: nil,
           retry_task_snapshot: nil
       }
@@ -78,12 +79,81 @@ defmodule Lasso.Config.ConfigStoreAtomicSwapTest do
                providers: []
              })
 
-    send(ConfigStore, :retry_eager_load)
+    send(ConfigStore, {:timeout, retry_timer, :retry_eager_load})
     assert_receive {:retry_load_started, retry_task}, 1_000
     send(retry_task, :complete_retry_load)
 
     assert eventually(fn -> :sys.get_state(ConfigStore).retry_task_ref == nil end)
     assert {:ok, _chain} = ConfigStore.get_chain("public", chain_id)
+  end
+
+  defmodule RecoveringBackend do
+    def load_all({loads, specs}) do
+      :counters.add(loads, 1, 1)
+      if :counters.get(loads, 1) < 3, do: {:error, :unavailable}, else: {:ok, specs}
+    end
+  end
+
+  test "a retry that fired before its timer was replaced starts no load after a reload succeeds" do
+    alias Lasso.Config.Backend.File, as: FileBackend
+
+    {:ok, backend_state} =
+      FileBackend.init(
+        profiles_dir: "test/support/profiles",
+        legacy_config_path: "test/support/chains.yml"
+      )
+
+    {:ok, specs} = FileBackend.load_all(backend_state)
+    original_state = :sys.get_state(ConfigStore)
+    store = Process.whereis(ConfigStore)
+    loads = :counters.new(1, [])
+
+    on_exit(fn -> TestHelper.restore_config_store_backend(original_state) end)
+
+    :sys.replace_state(ConfigStore, fn state ->
+      %{
+        state
+        | backend_module: RecoveringBackend,
+          backend_state: {loads, specs},
+          retry_interval_ms: 500
+      }
+    end)
+
+    assert {:error, :unavailable} = ConfigStore.reload()
+    fired_timer = :sys.get_state(ConfigStore).retry_timer
+
+    # Queue a failing reload, a successful one, then the first timer's message.
+    :ok = :sys.suspend(store)
+
+    {failing, succeeding} =
+      try do
+        assert is_integer(Process.read_timer(fired_timer))
+        failing = Task.async(&ConfigStore.reload/0)
+
+        assert eventually(fn ->
+                 Process.info(store, :message_queue_len) == {:message_queue_len, 1}
+               end)
+
+        succeeding = Task.async(&ConfigStore.reload/0)
+
+        assert eventually(fn ->
+                 Process.info(store, :message_queue_len) == {:message_queue_len, 2}
+               end)
+
+        assert is_integer(Process.read_timer(fired_timer))
+        assert eventually(fn -> Process.read_timer(fired_timer) == false end, 80)
+        {failing, succeeding}
+      after
+        :sys.resume(store)
+      end
+
+    assert {:error, :unavailable} = Task.await(failing)
+    assert :ok = Task.await(succeeding)
+
+    assert %{retry_timer: nil, retry_task_ref: nil, db_degraded: false} =
+             :sys.get_state(ConfigStore)
+
+    assert :counters.get(loads, 1) == 3
   end
 
   test "concurrent readers never observe a missing system profile across reload" do
