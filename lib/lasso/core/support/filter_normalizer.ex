@@ -1,7 +1,7 @@
 defmodule Lasso.Core.Support.FilterNormalizer do
   @moduledoc """
   Deterministic canonicalization for log filters used as pooling keys.
-  - Lowercase hex and ensure 0x prefix where appropriate
+  - Lowercase hex and ensure 0x prefix in addresses and topics
   - Sort addresses and topics
   - Remove nil fields
   - Reduce a topic list containing nil, which matches any topic, to nil when its other topics are
@@ -14,7 +14,6 @@ defmodule Lasso.Core.Support.FilterNormalizer do
     |> prune_nil()
     |> normalize_addresses()
     |> normalize_topics()
-    |> normalize_hex_fields(["fromBlock", "toBlock"])
   end
 
   defp prune_nil(map) do
@@ -68,16 +67,6 @@ defmodule Lasso.Core.Support.FilterNormalizer do
 
   defp well_formed_topic?(topic),
     do: is_binary(topic) and String.match?(topic, ~r/\A0x[0-9a-fA-F]{64}\z/)
-
-  defp normalize_hex_fields(map, fields) do
-    Enum.reduce(fields, map, fn field, acc ->
-      case Map.get(acc, field) do
-        nil -> acc
-        val when is_binary(val) -> Map.put(acc, field, normalize_hex(val))
-        other -> Map.put(acc, field, other)
-      end
-    end)
-  end
 
   defp normalize_hex(<<"0x", rest::binary>>), do: "0x" <> String.downcase(rest)
 
