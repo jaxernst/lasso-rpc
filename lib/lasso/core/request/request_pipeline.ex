@@ -831,7 +831,13 @@ defmodule Lasso.RPC.RequestPipeline do
 
     _projection_result =
       AttemptProjection.process(
-        AttemptProjection.new(outcome.fact, channel.provider_id, ctx.method, qualification),
+        AttemptProjection.new(
+          outcome.fact,
+          channel.provider_id,
+          ctx.method,
+          qualification,
+          Integer.floor_div(ctx.start_time, 1_000)
+        ),
         Lasso.ExecutionProjectionDispatcher,
         channel.instance_id
       )
@@ -1438,7 +1444,7 @@ defmodule Lasso.RPC.RequestPipeline do
   # A list keeps the order it was selected in, so its circuits and rests are read again here.
   defp available?(route),
     do:
-      InstanceState.read_candidate_gate(route.instance_id, route.transport, nil, false) ==
+      InstanceState.read_candidate_gate(route.instance_id, route.transport) ==
         {:closed, false}
 
   # The refusals a route meets after selection that can be read without admitting it: an upstream
