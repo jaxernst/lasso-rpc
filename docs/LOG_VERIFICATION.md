@@ -13,16 +13,16 @@ With `verify_logs: full`, Lasso checks a client `eth_getLogs` answer for one blo
 
 ## When an answer is verified
 
-- **By block hash.** The caller named the block. The answer is verified when it matches that block's evidence from any one provider, the answering one included. The hash removes the need for a second key; `evidence_basis` still says whose evidence it was, `same_source` or `independent`.
+- **By block hash.** The caller named the block, so an answer with no logs is verified when it matches that block's evidence from any one provider, the answering one included. An answer with logs is verified only when that evidence is credited to an operator key other than the answering provider's: the block hash proves the logs but not their `transactionHash`, which would otherwise be only that provider's word. On its own evidence, it's served as a match, unverified. `evidence_basis` says whose evidence a verified answer rests on, `same_source` or `independent`.
 - **By block number.** Lasso has to learn which block is at that height. The answer is verified when, at every height, it matches evidence credited to an operator key other than the answering provider's, and the answering provider names that same block. Evidence only under the answering provider's key leaves the answer unverified, even when a header under another key agrees.
 - **Never verified:** a pinned request or a chain with one provider, by number; an answer served from a dispute that is still open; an answer whose own provider did not name its block in time.
 - The reply carries the finding for the answer actually served. Restoring the original also restores its finding.
 
-`verified` means the logs match the block's evidence and two providers run by different operators, as far as their addresses show, named that block, or the caller named it by hash. It doesn't mean every provider was asked, or that the block is final.
+`verified` means the logs match the block's evidence and two providers run by different operators, as far as their addresses show, named that block. When the caller named it by hash, answers with logs still rest on two such providers, and an empty answer may rest on one. It doesn't mean every provider was asked, or that the block is final.
 
 It also doesn't show that the block is on the chain: `canonicality` is always `unverified`. For a read by number, compare `checked_blocks` with a node you trust if that matters. An empty answer may rest on the header's bloom instead of the receipts. `evidence_basis: independent` says who named the block; the receipts may have come from the answering provider, since the block hash proves them. The transaction hashes were compared with the list from the provider that named the block, which nothing proves.
 
-**`same_source` is no independent check of `transactionHash`.** A read by block hash can be verified on the answering provider's own evidence. Its logs are then proven by the block hash, but each `transactionHash` was compared only with that provider's own list, so it's still only that provider's word. That's also true when its answer replaces a held one.
+**The same search by hash can read `verified` or not, depending on which provider answers.** A cached block keeps the credit of the provider it first came from. While it's cached, logs from that provider's operator are unverified, and the same logs from another operator are verified.
 
 ## When providers disagree
 
@@ -52,7 +52,7 @@ The host is first put into one normal form: lower case, without a trailing dot, 
 
 The known vendors are listed in `lib/lasso/core/selection/sibling_last.ex`. Each entry is a domain of exactly two labels, so adding one can only merge keys, for example when a vendor uses several domains. It can never split one operator into two.
 
-A host that can't be normalized safely gets no key: a non-ASCII host, a host part containing `%` (an IPv6 zone), and a numeric host that only a loose IP parser accepts. Such a provider still serves requests, but its answers are never verified by number and it confirms no one.
+A host that can't be normalized safely gets no key: a non-ASCII host, a host part containing `%` (an IPv6 zone), and a numeric host that only a loose IP parser accepts. Such a provider still serves requests and counts as the answering provider's own operator, so its answers are never verified by number, its answers with logs are never verified by hash, and it confirms no one.
 
 | Host form | Example | Key |
 |---|---|---|
@@ -81,6 +81,7 @@ Changing only the port cannot create a second operator key. Two nodes on one mac
 - **Two names for one machine.** An IP address and a host name, or two host names, for one node get different inferred operator keys. List a node once.
 - **One node operator behind two providers.** Two providers that take their answers from the same node operator, under unrelated domains, get different inferred operator keys. Lasso can't see that.
 - **Two keys on the same wrong block.** Lasso stops asking once providers under two keys name the same block, so an honest third provider that holds another block isn't heard and the answer is verified. This is most likely near the tip, where two providers can both be on a block that is later replaced. The same happens if two operators invent the same block. If its header and receipts are consistent, `completeness` and `log_contents` are `verified` and describe the invented block. If its bloom is false, an empty answer can be `verified` although that block's receipts hold matching logs.
+- **A wrong list of transactions in the cache.** For a search by block hash, `transactionHash` is compared with the list that came with the cached block. When that list is wrong, a right answer differs from it and is held, and a second operator returning the same wrong hashes can replace it. That answer is served unverified, as `sources_disagree`.
 - **Blocks replaced later.** Verified describes the block the providers named during the request, not a final one.
 - **Logs outside receipts.** Completeness covers the logs the receipts commit to. Some chains return logs outside them, and Lasso can't tell when those are missing.
 

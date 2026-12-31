@@ -1209,7 +1209,8 @@ defmodule Lasso.RPC.LogEvidence do
     end
   end
 
-  defp disputes(:matched, plan, _rows, channel, until_us), do: vouched(plan, channel, until_us)
+  defp disputes(:matched, plan, rows, channel, until_us),
+    do: vouched(plan, rows, channel, until_us)
 
   defp disputes(verdict, plan, rows, _channel, _until_us),
     do: {:settled, omission(verdict, plan, rows)}
@@ -1350,15 +1351,21 @@ defmodule Lasso.RPC.LogEvidence do
   defp outcome(hash, hash), do: :same
   defp outcome(_other, _hash), do: :other
 
-  # A match on a numbered block the answering upstream's operator supplied rests on its own word,
-  # so it stays unverified (`own_evidence`). One header at that number from another operator, read
-  # within the same wait, naming another block disputes it. A route whose reads failed lately is
-  # not asked, since every such match would wait on it. The reads for both blocks start at once.
-  defp vouched(plan, channel, until_us) do
+  # A match on a block the answering upstream's operator supplied rests on its own word, so it
+  # stays unverified (`own_evidence`): for a number, which block that is, and for rows, the
+  # transactions they name, which no block hash proves. Only an answer without rows for a block
+  # named by hash needs no one else. One header at a number from another operator, read within the
+  # same wait, naming another block disputes it. A route whose reads failed lately is not asked,
+  # since every such match would wait on it. The reads for both blocks start at once.
+  defp vouched(plan, rows, channel, until_us) do
     read = cross_check(plan, channel, until_us)
 
+    own_rows? =
+      rows != [] and Enum.any?(plan.selectors, &own?(Map.get(plan.sources, &1), channel))
+
     case for {s, hash, %Channel{} = route, :other} <- read, do: {s, hash, route.instance_id} do
-      [] -> {:settled, if(read == [], do: :matched, else: {:unverified, :own_evidence})}
+      [] when read != [] or own_rows? -> {:settled, {:unverified, :own_evidence}}
+      [] -> {:settled, :matched}
       blocks -> {:disputed, blocks}
     end
   end

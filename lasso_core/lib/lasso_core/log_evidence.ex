@@ -629,7 +629,7 @@ defmodule LassoCore.LogEvidence do
   What a served answer's finding establishes, in the terms of client log metadata, with whose
   headers it rests on: `:same_source` when any block's evidence came from the answering side,
   `:independent` when it all came from others. A match stays `:matched` on the answering side's
-  evidence only for a block the caller named by hash.
+  evidence only for a block the caller named by hash and an answer with no rows.
   """
   @spec facts(finding()) :: facts()
   def facts(%{verdict: :matched, basis: basis, blocks: blocks}) when basis != :none,

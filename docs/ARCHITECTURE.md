@@ -876,18 +876,18 @@ own. A read by hash is credited to the instance whose bytes the cache holds, sin
 upstream, chose the hash. The cache lives in
 `Lasso.RPC.LogEvidence.Cache`, which stores each entry encoded with `term_to_binary` and counts
 its size, so the bound covers the memory held; decoded, a response's strings can be slices of
-the whole response. A match on a block the caller named by hash stands whoever supplied it. A
-match on a numbered block credited to the answering upstream's operator, for this request or an
-earlier attempt of it, is served as a match but unverified (`own_evidence`): it needs no extra
-send, starts no failover and is never held. For each such block, Lasso attempts a header read
-from another eligible instance of another known operator within the remaining wait, and a
-different verified hash at that height records `sources_disagree`. The headers for both blocks of a
-range are read at once, and a route whose reads failed in the last ten seconds is not asked,
-since every such match would wait on it. The basis records which instance the evidence is
-credited to, not every one that agreed with it. Requests share a fetch only within one routing
-scope: the same pin, failover setting, upstream transport (HTTP unless the request names one)
-and exclusions, so a pinned or excluding request reads
-only within its scope, and joins only requests that have the same one.
+the whole response. A match without rows on a block the caller named by hash stands whoever supplied
+it. Any other match credited to the answering upstream's operator, for this request or an earlier
+one, is served as a match but unverified (`own_evidence`): the block a number means, and the
+transactions rows name, would rest on that operator's word. It needs no extra send, starts no
+failover and is never held. For each such numbered block, Lasso attempts a header read from another
+eligible instance of another known operator within the remaining wait, and a different verified hash
+at that height records `sources_disagree`. The headers for both blocks of a range are read at once,
+and a route whose reads failed in the last ten seconds is not asked, since every such match would
+wait on it. The basis records which instance the evidence is credited to, not every one that agreed
+with it. Requests share a fetch only within one routing scope: the same pin, failover setting,
+upstream transport (HTTP unless the request names one) and exclusions, so a pinned or excluding
+request reads only within its scope, and joins only requests that have the same one.
 
 An accepted answer waits for missing evidence at most 500 ms per request, and never closer
 than 50 ms to the request deadline. A bloom that rules the filter out proves an empty answer
