@@ -46,7 +46,7 @@ defmodule Lasso.Config.ProviderLine do
 
       {path, items, chains} ->
         entries = parse(items, path)
-        body |> Map.delete("providers") |> Map.put("chains", build(entries, chains))
+        body |> Map.delete("providers") |> Map.put("chains", build(entries, chains, path))
     end
   end
 
@@ -286,8 +286,10 @@ defmodule Lasso.Config.ProviderLine do
 
   # Providers are matched to a chain by its chain id. A chain the profile writes gets, after
   # its own, the line's providers for its chain id; a line chain is added when no chain the
-  # profile writes has its id or its name. A chain left without providers is dropped.
-  defp build(entries, own) do
+  # profile writes has its id or its name. A chain the profile writes that is left without
+  # providers is refused. Under `LASSO_PROVIDERS` it is dropped instead, since the public
+  # profile file's own providers aren't used.
+  defp build(entries, own, path) do
     served = for entry <- entries, name <- entry.chains, uniq: true, do: name
     written_ids = MapSet.new(own, fn {name, chain} -> chain_id(name, chain) end)
 
@@ -298,7 +300,7 @@ defmodule Lasso.Config.ProviderLine do
           do: {name, nil}
 
     for {name, chain} <- Map.to_list(own) ++ added,
-        chain = chain(name, served, entries, chain),
+        chain = chain(name, served, entries, chain) || without_providers(name, path),
         into: %{},
         do: {name, chain}
   end
@@ -347,6 +349,15 @@ defmodule Lasso.Config.ProviderLine do
 
   defp chain(name, _served, _entries, _own),
     do: invalid!("chains.#{name}", "expected mapping")
+
+  defp without_providers(_name, @env), do: nil
+
+  defp without_providers(name, _path) do
+    invalid!(
+      "chains.#{name}",
+      "has no providers: it lists none, and the providers list serves no chain with its chain id"
+    )
+  end
 
   # A chain's id: the one it writes, else the shipped one for its name.
   defp chain_id(_name, %{"chain_id" => id}) when is_integer(id), do: id

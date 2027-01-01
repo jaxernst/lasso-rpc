@@ -427,10 +427,31 @@ defmodule Lasso.Config.ProviderLineTest do
           block_time_ms: 1000
       """)
 
-      chains = profile!(ctx.tmp_dir, "keyed").chains
+      assert {:error, {_file, {:invalid_profile_config, "profile.keyed.chains.base", reason}}} =
+               FileBackend.validate_all(ctx.tmp_dir)
 
-      refute Map.has_key?(chains, "base")
-      assert Map.has_key?(chains, "base-sepolia")
+      assert reason =~ "has no providers"
+    end
+
+    test "a written chain left without providers is refused, and dropped under LASSO_PROVIDERS",
+         ctx do
+      for chain <- ["null", "{}", "{chain_id: 31337}"] do
+        write!(ctx.tmp_dir, "keyed", "providers: [public]\nchains: {custom: #{chain}}\n")
+
+        assert {:error, {_file, {:invalid_profile_config, field, reason}}} =
+                 FileBackend.validate_all(ctx.tmp_dir)
+
+        assert field == "profile.keyed.chains.custom"
+        assert reason =~ "has no providers"
+      end
+
+      File.rm!(Path.join(ctx.tmp_dir, "keyed.yml"))
+      dir = profile_dir(ctx, "chains: {custom: {chain_id: 31337}, base: null}\n")
+      System.put_env("LASSO_PROVIDERS", "public")
+
+      chains = public!(dir).chains
+      refute Map.has_key?(chains, "custom")
+      assert chains["base"].providers != []
     end
 
     test "a chain without a chain id takes its name's and gets that chain's providers", ctx do
