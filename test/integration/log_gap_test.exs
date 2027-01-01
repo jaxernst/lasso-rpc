@@ -336,6 +336,18 @@ defmodule Lasso.Integration.LogGapTest do
       assert route_failures(chain, "b") == 0
     end
 
+    # The question ends early enough to serve the first answer in the client's time, and running out
+    # of that time is no failure of the provider's route either.
+    test "the client's own timeout ends the question first", %{chain: chain, tip: tip} do
+      slow = fn _filter ->
+        Process.sleep(3_000)
+        [row(tip, log())]
+      end
+
+      assert_kept(chain, tip, slow, :no_answer, timeout_ms: 400)
+      assert route_failures(chain, "b") == 0
+    end
+
     # The first look counts towards the wait, so what it takes is gone from the question's.
     test "the first look took most of the short wait", %{chain: chain, tip: tip} do
       slow = fn _filter ->
@@ -955,6 +967,35 @@ defmodule Lasso.Integration.LogGapTest do
     end
   end
 
+  # "a" goes first and hangs, "b" leaves out the block's logs and "c" is asked about it. A hang
+  # counts only when another provider's answer is accepted, and a held one that is served wasn't.
+  describe "a provider that hangs on two reads, with `try_hung_providers_last`," do
+    for {label, last, first?} <- [
+          {"keeps its place when both served the held answer", :first, true},
+          {"steps back when both served the second answer", :second, false}
+        ] do
+      test label, %{chain: chain, tip: tip} do
+        whole = [row(tip, log())]
+        last = answer(unquote(last), whole)
+        hang = fn _filter -> Process.sleep(3_000) end
+
+        time_out(2_000)
+        add_upstreams(chain, [{"a", hang}, {"b", []}, {"c", last}])
+        try_hung_last()
+        open(chain, ["a", "b", "c"])
+        hold(chain, "b", tip)
+
+        for _ <- 1..2 do
+          assert get_logs(chain, 1)["result"] == last
+          assert asked() == %{"a" => 1, "b" => 1, "c" => 1}
+        end
+
+        get_logs(chain, 1)
+        assert Map.has_key?(asked(), "a") == unquote(first?)
+      end
+    end
+  end
+
   # The chain's block at the height has none of the wanted logs, and the first provider says so.
   describe "a replaced block that had logs" do
     test "is not asked about once its replacement is held too", %{
@@ -1077,7 +1118,11 @@ defmodule Lasso.Integration.LogGapTest do
     add_upstreams(chain, [{"a", first}, {"b", second}, {"c", first ++ [row(tip, log())]}])
     for header <- Keyword.get(opts, :held, []) ++ [tip], do: hold(chain, "a", header)
 
-    response = get_logs(chain, width)
+    timeout_ms = opts[:timeout_ms]
+    headers = if timeout_ms, do: [{"x-lasso-timeout-ms", "#{timeout_ms}"}], else: []
+    started = System.monotonic_time(:millisecond)
+    response = get_logs(chain, width, nil, headers)
+    assert System.monotonic_time(:millisecond) - started < (timeout_ms || 5_000)
     assert response["result"] == first
     assert response["lasso_meta"]["selected_provider"]["id"] == "a"
 
@@ -1248,6 +1293,12 @@ defmodule Lasso.Integration.LogGapTest do
     on_exit(fn -> Application.put_env(:lasso, :method_timeouts, previous) end)
   end
 
+  defp try_hung_last do
+    document = Enum.find(ConfigStore.published_fleet().documents, &(&1.profile_id == "public"))
+    :ok = ConfigStore.update_profile(Map.put(document, :try_hung_providers_last, true))
+    on_exit(fn -> :ok = ConfigStore.update_profile(document) end)
+  end
+
   defp now_us, do: System.monotonic_time(:microsecond)
 
   defp put_chain(chain, level, monitoring \\ %{}, profile \\ "public", providers \\ []) do
@@ -1378,7 +1429,7 @@ defmodule Lasso.Integration.LogGapTest do
 
   defp filter(hash), do: %{"address" => @address, "topics" => [@topic], "blockHash" => hash}
 
-  defp get_logs(chain, search, path \\ nil) do
+  defp get_logs(chain, search, path \\ nil, headers \\ []) do
     port = LassoWeb.Endpoint.config(:http)[:port]
     path = path || "/rpc/priority/#{chain}"
     request = %{jsonrpc: "2.0", id: 1, method: "eth_getLogs", params: [filter(search)]}
@@ -1387,7 +1438,7 @@ defmodule Lasso.Integration.LogGapTest do
       Finch.build(
         :post,
         "http://127.0.0.1:#{port}#{path}?include_meta=body",
-        [{"content-type", "application/json"}],
+        [{"content-type", "application/json"} | headers],
         Jason.encode!(request)
       )
       |> Finch.request(Lasso.Finch)
