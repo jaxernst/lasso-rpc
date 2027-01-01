@@ -280,8 +280,8 @@ defmodule Lasso.RPC.LogEvidence do
           plan = await(plan, until_us)
           {verdict, plan} = judge(plan, rows)
           {verdict, plan} = prove_rows(verdict, plan, rows, until_us)
-          unlisted? = unlisted?(verdict, plan, rows)
-          plan = %{plan | backed: false, silent: silent(plan, rows), unlisted?: unlisted?}
+          unproven? = unproven_rows?(verdict, plan, rows)
+          plan = %{plan | backed: false, silent: silent(plan, rows), unproven_rows?: unproven?}
           {verdict, plan} = settle(verdict, plan, rows, walk.channel, until_us)
           {verdict, rests_on(verdict, plan), plan}
 
@@ -320,13 +320,13 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp silent(_plan, _rows), do: []
 
-  # Whether the checked answer's transaction hashes had no list to compare with, where its verdict
-  # names its other rows instead.
-  defp unlisted?({:unverified, reason}, plan, rows)
+  # Whether the checked answer repeats a key in a row, or its transaction hashes had no list to
+  # compare with, where its verdict names its other rows instead.
+  defp unproven_rows?({:unverified, reason}, plan, rows)
        when reason in [:beyond_receipts, :bloom_only],
-       do: LogEvidence.unlisted?(plan.selectors, plan.results, plan.filter, rows)
+       do: LogEvidence.unproven_rows?(plan.selectors, plan.results, plan.filter, rows)
 
-  defp unlisted?(_verdict, _plan, _rows), do: false
+  defp unproven_rows?(_verdict, _plan, _rows), do: false
 
   defp unverified(reason), do: LogEvidence.finding({:unverified, reason}, [], %{}, %{}, nil)
 
@@ -635,7 +635,7 @@ defmodule Lasso.RPC.LogEvidence do
       disputed: nil,
       backed: false,
       silent: [],
-      unlisted?: false,
+      unproven_rows?: false,
       candidates: candidates,
       selectors: selectors,
       filter: filter,

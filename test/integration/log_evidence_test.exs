@@ -2369,24 +2369,28 @@ defmodule Lasso.Integration.LogEvidenceTest do
     end
   end
 
-  test "wrong hashes without a list and a row past the last receipt never replace a held answer",
-       %{chain: chain} do
-    odd = List.update_at(expected(), -1, &Map.put(&1, "data", "0xz"))
-    unlisted = put_in(block(), ["header", "transactions"], nil)
-    add_upstreams(chain, [{"a", odd, block()}, {"x", renamed(bad(:past)), unlisted}])
+  for {label, rows, block} <- [
+        {"wrong hashes without a list", quote(do: renamed(bad(:past))),
+         quote(do: put_in(block(), ["header", "transactions"], nil))},
+        {"a repeated key", quote(do: repeated_before_past()), quote(do: block())}
+      ] do
+    test "#{label} and a row past the last receipt never replace a held answer", %{chain: chain} do
+      odd = List.update_at(expected(), -1, &Map.put(&1, "data", "0xz"))
+      add_upstreams(chain, [{"a", odd, block()}, {"x", unquote(rows), unquote(block)}])
 
-    response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
-    assert response["result"] == odd
-    assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
-    assert_verdict({:unverified, :malformed_answer}, :independent)
-    assert_verdict({:unverified, :beyond_receipts}, :same_source)
+      response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
+      assert response["result"] == odd
+      assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+      assert_verdict({:unverified, :malformed_answer}, :independent)
+      assert_verdict({:unverified, :beyond_receipts}, :same_source)
 
-    assert calls() == %{
-             {"a", "eth_getLogs"} => 1,
-             {"x", "eth_getLogs"} => 1,
-             {"x", "eth_getBlockByNumber"} => 1,
-             {"x", "eth_getBlockReceipts"} => 1
-           }
+      assert calls() == %{
+               {"a", "eth_getLogs"} => 1,
+               {"x", "eth_getLogs"} => 1,
+               {"x", "eth_getBlockByNumber"} => 1,
+               {"x", "eth_getBlockReceipts"} => 1
+             }
+    end
   end
 
   test "a first answer with a row past the last receipt and no list is held for an alternate", %{
@@ -5337,6 +5341,13 @@ defmodule Lasso.Integration.LogEvidenceTest do
       List.update_at(expected(), -1, &Map.put(&1, "data", "0x" <> String.duplicate("ff", 32)))
 
     with_member(altered, ~s("data":#{data}))
+  end
+
+  # Those rows with the right value written last, then one past the last receipt.
+  defp repeated_before_past do
+    {:raw, rows} = repeated(:right)
+    past = Jason.encode!(List.last(bad(:past)))
+    {:raw, String.trim_trailing(rows, "]") <> "," <> past <> "]"}
   end
 
   # The fixture's block with its transactions under another hash, in its list and its receipts.

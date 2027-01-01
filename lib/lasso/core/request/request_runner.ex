@@ -468,15 +468,15 @@ defmodule Lasso.RPC.RequestRunner do
   # height where the held answer has none ends the request in the dispute error too, backed or
   # not: those logs may be an abandoned block's. Otherwise the held answer gives way to an
   # alternate that matches the evidence or holds every log it has, or that was not checked, but
-  # never to one whose transaction hashes had no list to compare, even when its verdict names
-  # other rows, unless it backs a disputed block. Once any header in the request has named another
-  # block, only evidence from another operator than the alternate's can show it complete. An
-  # answer whose blocks upstreams disagree about, and whose contents their receipts prove, is
-  # served unverified once another operator backs its blocks, through a header or, as an
-  # alternate, through rows that name each of them; otherwise it is held. An answer with rows past
-  # the last receipt is held the same way, and gives way only to an alternate that matches the
-  # same blocks, whoever supplied their evidence, since it is bound to their hashes; an alternate
-  # with such rows too ends the search, and the original is served.
+  # never to one that repeats a key in a row, or whose transaction hashes had no list to compare,
+  # even when its verdict names other rows, unless it backs a disputed block. Once any header in
+  # the request has named another block, only evidence from another operator than the alternate's
+  # can show it complete. An answer whose blocks upstreams disagree about, and whose contents
+  # their receipts prove, is served unverified once another operator backs its blocks, through a
+  # header or, as an alternate, through rows that name each of them; otherwise it is held. An
+  # answer with rows past the last receipt is held the same way, and gives way only to an
+  # alternate that matches the same blocks, whoever supplied their evidence, since it is bound to
+  # their hashes; an alternate with such rows too ends the search, and the original is served.
   # During a missing-block recovery, an alternate that contradicts the evidence, or is missing the
   # same logs, gives way to the held original.
   defp verify_logs(
@@ -546,14 +546,14 @@ defmodule Lasso.RPC.RequestRunner do
 
   # Whether any header disagreed in the request, and whether a complete finding may then replace
   # the held answer: on another operator's evidence, or whenever nothing disagreed, and never with
-  # transaction hashes that had no list to compare.
+  # a repeated key or transaction hashes that had no list to compare.
   defp trust(finding, plan, held) do
     disagreed? =
       match?(%{finding: %{verdict: {:unverified, reason}}} when reason in @disputed, held) or
         match?(%{disagreed: true}, plan)
 
-    unlisted? = match?(%{unlisted?: true}, plan)
-    {disagreed?, not unlisted? and (finding.basis == :independent or not disagreed?)}
+    unproven? = match?(%{unproven_rows?: true}, plan)
+    {disagreed?, not unproven? and (finding.basis == :independent or not disagreed?)}
   end
 
   # Whether the checked answer has a row in a numbered block where the held one has none.

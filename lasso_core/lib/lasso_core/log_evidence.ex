@@ -218,17 +218,22 @@ defmodule LassoCore.LogEvidence do
   end
 
   @doc """
-  Whether the rows the evidence commits match it, with transaction hashes that had no usable list
-  to compare with. `judge/5` reports an answer that also has other rows by those rows instead.
+  Whether a row held a key twice, or the rows the evidence commits match it with transaction
+  hashes that had no usable list to compare with. `judge/5` reports an answer that also has rows
+  the evidence does not commit by those rows instead.
   """
-  @spec unlisted?([selector()], %{optional(selector()) => evidence()}, map(), [map()]) ::
+  @spec unproven_rows?([selector()], %{optional(selector()) => evidence()}, map(), [map()]) ::
           boolean()
-  def unlisted?(selectors, evidence, filter, rows) do
+  def unproven_rows?(selectors, evidence, filter, rows) do
     {committed, _reason} = committed(rows, evidence)
 
     case blocks(selectors, evidence, []) do
-      {:ok, blocks} -> verdict(LogProof.compare(blocks, filter, committed, :request)) == @unlisted
-      _unverified -> false
+      {:ok, blocks} ->
+        repeated?(rows) or
+          verdict(LogProof.compare(blocks, filter, committed, :request)) == @unlisted
+
+      _unverified ->
+        false
     end
   end
 

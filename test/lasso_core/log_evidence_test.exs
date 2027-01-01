@@ -264,14 +264,29 @@ defmodule LassoCore.LogEvidenceTest do
         assert {:unverified, :transactions_unlisted} = judge.(filter, renamed)
         assert {:unverified, :malformed_answer} = judge.(filter, repeated)
         assert {:unverified, :beyond_receipts} = judge.(filter, longer)
-        unlisted? = &LogEvidence.unlisted?([{:number, number}], evidence, filter, &1)
-        assert Enum.all?([logs, longer, repeated, Enum.map(longer, marked)], unlisted?)
+        unproven? = &LogEvidence.unproven_rows?([{:number, number}], evidence, filter, &1)
+        assert Enum.all?([logs, longer, repeated, Enum.map(longer, marked)], unproven?)
         assert {:contradicted, :missing} = judge.(filter, Enum.drop(logs, 1))
         assert :matched = judge.(%{filter | "address" => @absent}, [])
       end
     end
 
-    test "hashes with no list to compare are told apart beside a row only a bloom judges", ctx do
+    test "a repeated key is told apart beside a row past the last receipt", ctx do
+      %{block: block, number: number, filter: filter, logs: logs} = ctx
+      evidence = %{{:number, number} => {:verified, block}}
+      past = %{"transactionIndex" => hex(block.receipts), "logIndex" => hex(10_000)}
+      rows = logs ++ [Map.merge(List.last(logs), past)]
+      repeated = List.update_at(rows, 0, &Map.put(&1, :repeated, true))
+
+      for {rows, expected} <- [{rows, false}, {repeated, true}] do
+        assert {:unverified, :beyond_receipts} =
+                 LogEvidence.judge([{:number, number}], evidence, filter, rows)
+
+        assert LogEvidence.unproven_rows?([{:number, number}], evidence, filter, rows) == expected
+      end
+    end
+
+    test "such rows are told apart beside a row only a bloom judges", ctx do
       %{number: number, filter: filter, logs: logs} = ctx
       %{"header" => header, "receipts" => receipts} = load(@path)
       {:verified, unlisted} = Shell.verify_block(Map.delete(header, "transactions"), receipts)
@@ -282,10 +297,16 @@ defmodule LassoCore.LogEvidenceTest do
       at_ruled = %{"blockNumber" => hex(number + 1), "blockHash" => hash}
       rows = logs ++ [Map.merge(hd(logs), at_ruled)]
 
-      for {block, expected} <- [{unlisted, true}, {ctx.block, false}] do
+      repeated = List.update_at(rows, 0, &Map.put(&1, :repeated, true))
+
+      for {block, rows, expected} <- [
+            {unlisted, rows, true},
+            {ctx.block, rows, false},
+            {ctx.block, repeated, true}
+          ] do
         evidence = Map.new(Enum.zip(selectors, [{:verified, block}, {:ruled_out, ruled}]))
         assert {:unverified, :bloom_only} = LogEvidence.judge(selectors, evidence, filter, rows)
-        assert LogEvidence.unlisted?(selectors, evidence, filter, rows) == expected
+        assert LogEvidence.unproven_rows?(selectors, evidence, filter, rows) == expected
       end
     end
 

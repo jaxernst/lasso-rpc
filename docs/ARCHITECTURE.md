@@ -972,8 +972,8 @@ matches the evidence is served, as is one that holds every log the evidence has
 (`beyond_receipts`, `bloom_only`) or that no check judged (`disabled`); any other is released
 and the walk goes on. An alternate whose final verdict is `transactions_unlisted` never replaces
 a held answer, since nothing was compared with its transaction hashes. Nor does a
-`beyond_receipts` or `bloom_only` one with such hashes: its verdict names its other rows, and the
-plan tells the runner its hashes had no list. One that backs a disputed
+`beyond_receipts` or `bloom_only` one with such hashes or a repeated key: its verdict names its
+other rows, and the plan's `unproven_rows?` tells the runner about these. One that backs a disputed
 block ends as `sources_disagree` instead, so it can be served, unverified, without a usable list. A checked alternate replaces a `transaction_hash_mismatch`
 hold only when its evidence is `independent`, so a provider, or another endpoint of its operator,
 whose answer matches a block it invented itself never does. Such a replacement, and any
