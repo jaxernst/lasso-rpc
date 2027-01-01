@@ -64,6 +64,8 @@ defmodule Lasso.RPC.LogGap do
           {:serve, finding}
 
         {:ask, finding} ->
+          {until_us, _short?} = LogEvidence.wait_until(ctx, started_us, 0)
+
           {:ask,
            %{
              request: request,
@@ -72,7 +74,7 @@ defmodule Lasso.RPC.LogGap do
              finding: finding,
              answer: answer,
              asked_us: System.monotonic_time(:microsecond),
-             until_us: LogEvidence.wait_until(ctx, started_us, 0)
+             until_us: until_us
            }}
       end
     else

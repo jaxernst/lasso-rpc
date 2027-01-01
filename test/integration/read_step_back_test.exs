@@ -48,6 +48,17 @@ defmodule Lasso.ReadStepBackTest do
     assert asked("eth_getTransactionCount") == [1, 0]
   end
 
+  test "a URL that names no strategy steps back too where the profile sets priority", ctx do
+    publish(ctx, [%{"eth_getBalance" => @hang}, %{"eth_getBalance" => @answer}])
+    configure(ctx, routes(), %{strategy: "priority"})
+
+    for _ <- 1..2, do: assert(%{"result" => "0x10"} = read("eth_getBalance", "", nil))
+    assert asked() == [2, 2]
+
+    for _ <- 1..4, do: assert(%{"result" => "0x10"} = read("eth_getBalance", "", nil))
+    assert asked() == [2, 6]
+  end
+
   test "a route that answers between two hangs keeps its place", ctx do
     publish(ctx, [
       %{"eth_getBalance" => {[{:hold, :hang}, {:answer, "0x10"}], {:hold, :hang}}},
@@ -170,6 +181,23 @@ defmodule Lasso.ReadStepBackTest do
 
     for _ <- 1..3, do: assert(%{"result" => "0x10"} = read())
     assert asked() == [2, 3]
+  end
+
+  test "a timeout under a client's own shorter timeout is not a hang", ctx do
+    publish(ctx, [%{"eth_getBalance" => @hang}, %{"eth_getBalance" => @answer}])
+    shortened = fn -> read("eth_getBalance", "?timeout_ms=1900") end
+
+    for _ <- 1..3 do
+      # Only a failed try reports how long it took, so `asked` counts p2's answers.
+      assert [{"p1", waited}] = sends(1, fn -> assert %{"result" => "0x10"} = shortened.() end)
+      # Half the method's own timeout, so without the client's this would count.
+      assert waited >= 1_000
+    end
+
+    assert asked() == [3, 3]
+
+    for _ <- 1..3, do: assert(%{"result" => "0x10"} = read())
+    assert asked() == [5, 6]
   end
 
   test "a slow second route cut short after a hung first one keeps its place", ctx do
@@ -481,7 +509,7 @@ defmodule Lasso.ReadStepBackTest do
 
   defp timeouts(method), do: %{timeouts: %{method => 2_000}}
 
-  # The provider and the milliseconds of each of the `n` sends that `fun` makes.
+  # The provider and the milliseconds of each of the `n` sends that `fun` makes and that fail.
   defp sends(n, fun) do
     event = [:lasso, :rpc, :attempt, :terminal]
     test = self()
@@ -522,6 +550,7 @@ defmodule Lasso.ReadStepBackTest do
   defp hang_on_both(_request, :http), do: {:hold, :hang}
   defp hang_on_both(_request, :ws), do: :unanswered
 
+  # A nil `strategy` reads through the URL that names none.
   defp read(
          method \\ "eth_getBalance",
          query \\ "",
@@ -530,11 +559,12 @@ defmodule Lasso.ReadStepBackTest do
        ) do
     [profile, chain] = String.split(path, "/")
     port = LassoWeb.Endpoint.config(:http)[:port]
+    route = Enum.join([profile | List.wrap(strategy)] ++ [chain], "/")
 
     {:ok, response} =
       Finch.build(
         :post,
-        "http://127.0.0.1:#{port}/rpc/profile/#{profile}/#{strategy}/#{chain}#{query}",
+        "http://127.0.0.1:#{port}/rpc/profile/#{route}#{query}",
         [{"content-type", "application/json"}],
         body(method)
       )
@@ -615,7 +645,9 @@ defmodule Lasso.ReadStepBackTest do
   # The setting is on unless a test says otherwise, and nil leaves it out of the profile.
   defp write(path, slug, chains, settings \\ %{}) do
     {on?, settings} = Map.pop(settings, :try_hung_providers_last, true)
+    {strategy, settings} = Map.pop(settings, :strategy)
     setting = if on? == nil, do: "", else: "try_hung_providers_last: #{on?}\n"
+    setting = if strategy, do: setting <> "strategy: #{strategy}\n", else: setting
 
     chains =
       for {chain_id, routes} <- chains, into: %{} do

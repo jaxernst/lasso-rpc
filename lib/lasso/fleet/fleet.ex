@@ -458,6 +458,11 @@ defmodule Lasso.Fleet do
       end) ->
         {:error, :invalid_timeouts}
 
+      Enum.any?(chains, fn {_, chain} ->
+        Map.get(chain, :strategy) not in [nil | Map.values(ChainConfig.strategies())]
+      end) ->
+        {:error, :invalid_strategy}
+
       Enum.any?(chains, fn {_, chain} -> Map.get(chain, :head_policy) == "global" end) and
           not global_publication? ->
         {:error, :global_publication_unconfigured}

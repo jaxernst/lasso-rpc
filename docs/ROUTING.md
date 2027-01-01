@@ -301,7 +301,13 @@ Routes share load equally unless one fails clearly more often than its peers.
 Each route's evidence for the request's method family keeps a recent failure
 rate: an EWMA with weight 1/64 over dispatched attempts, where a timeout,
 provider error or transport failure counts as a failure and a rate limit does
-not. A route whose rate is above both twice the lower median of the physical
+not. A timeout under a [client timeout](API_REFERENCE.md#client-timeout) shorter
+than the method's own is left out too, here and in the latency and reliability
+that strategies rank on, because it shows how long that client would wait rather
+than how the upstream performs. So is a timeout of a
+[batch](API_REFERENCE.md#batch-requests) item that the batch's 8-second limit
+or a longer client timeout left less than 90% of its method's timeout. A route whose rate is above both twice the
+lower median of the physical
 instances with current evidence, each counted once at its best route, and 1/32
 (about two failures in 64 attempts) is deferred: its weight is the square of
 reference over rate, but never under 1/8 of a peer's. It keeps earning samples
@@ -426,7 +432,7 @@ Opaque server and vendor errors are ambiguous: replay-safe reads may fall back w
 
 ### Priority
 
-**URL**: `/rpc/priority/:chain`, or `/rpc/:chain` when `config :lasso, :provider_selection_strategy, :priority` is set. The shipped default is `:balanced_fast`.
+**URL**: `/rpc/priority/:chain`, or `/rpc/:chain` when the profile or chain sets [`strategy: priority`](CONFIGURATION.md#setting-the-default-strategy), or the node sets `config :lasso, :provider_selection_strategy, :priority`. The shipped default is `:balanced_fast`.
 **Module**: `Lasso.RPC.Strategies.Priority`
 
 Selects providers in the order defined by the `priority` field in the profile. Lower priority values are tried first.

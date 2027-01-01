@@ -917,7 +917,7 @@ defmodule Lasso.RPC.RequestPipeline do
       ) do
     outcome = run_owned_attempt(channel, ctx, walk, timeout_ms)
     {:attempted, observed} = observe_attempt(outcome, channel, ctx)
-    observed = breaker_neutral(observed, ctx)
+    observed = breaker_neutral(observed, outcome.fact, ctx)
     attempt = new_attempt(outcome, channel, knowledge_dispatch)
 
     timed_out? = observed.timed_out or match?(Ending.deadline(), observed.ending)
@@ -927,7 +927,9 @@ defmodule Lasso.RPC.RequestPipeline do
     qualification = Request.qualification(elem(decision, 0))
 
     projection =
-      breaker_neutral(ExecutionProjector.qualify(outcome.projection, qualification), ctx)
+      outcome.projection
+      |> ExecutionProjector.qualify(qualification)
+      |> breaker_neutral(outcome.fact, ctx)
 
     origin = ctx.opts.request_origin
     _ = CircuitBreaker.report_canonical(walk.receipt, outcome.fact, projection, origin)
@@ -938,7 +940,7 @@ defmodule Lasso.RPC.RequestPipeline do
         outcome.fact,
         channel.provider_id,
         ctx.method,
-        qualification,
+        routing_qualification(qualification, ctx),
         Integer.floor_div(ctx.start_time, 1_000)
       )
 
@@ -955,8 +957,8 @@ defmodule Lasso.RPC.RequestPipeline do
 
     marked = SiblingLast.mark(ctx, outcome, channel, options)
 
-    _knowledge_result =
-      ProviderKnowledge.record_attempt(channel, ctx, outcome.fact, qualification, options)
+    if not cut_short?(outcome.fact, ctx),
+      do: ProviderKnowledge.record_attempt(channel, ctx, outcome.fact, qualification, options)
 
     ctx = ShadowAgreement.observe(ctx, channel, outcome, qualification, options)
 
@@ -980,14 +982,29 @@ defmodule Lasso.RPC.RequestPipeline do
      }, %{walk | ctx: ctx, attempt: %{attempt | decision: decision, projection: projection}}}
   end
 
-  # A log evidence read checks another request's answer. Its outcome says nothing the breaker
-  # should act on, so it neither opens nor closes the route's breaker and asks for no probe.
-  defp breaker_neutral(%{breaker_effect: _} = effect, %{
-         opts: %{observation_activity: :log_evidence}
-       }),
-       do: %{effect | breaker_effect: :none}
+  defp routing_qualification(:accepted, %{opts: %{short_deadline?: true}}), do: :short_deadline
+  defp routing_qualification(qualification, _ctx), do: qualification
 
-  defp breaker_neutral(effect, _ctx), do: effect
+  @doc "Whether an attempt timed out under a shortened deadline, which says nothing about the upstream."
+  def cut_short?(%AttemptTerminal.Deadline{}, %{opts: %{short_deadline?: true}}), do: true
+
+  def cut_short?(
+        %AttemptTerminal.TransportFailure{reason: :timeout},
+        %{opts: %{short_deadline?: true}}
+      ),
+      do: true
+
+  def cut_short?(_fact, _ctx), do: false
+
+  # A log evidence read checks another request's answer. Its outcome says nothing the breaker
+  # should act on, so it neither opens nor closes the route's breaker and asks for no probe. Nor
+  # does a timeout that a shortened deadline caused: a half-open trial it held is freed for the
+  # next request, with the circuit's reason and rank as they were.
+  defp breaker_neutral(%{breaker_effect: _} = effect, fact, ctx) do
+    if ctx.opts.observation_activity == :log_evidence or cut_short?(fact, ctx),
+      do: %{effect | breaker_effect: :none},
+      else: effect
+  end
 
   # A client's request asks a second provider only within the short wait of `verify_logs: light`.
   # When that ends the attempt, the route's record isn't told: the provider may just need longer.
@@ -2361,6 +2378,17 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp render_error({:held, :log_range, _retry}, ctx, _given), do: ctx.log_range_error
   defp render_error({:held, :given, _retry}, _ctx, given), do: given
+
+  # The client's own timeout ends in the same error whether or not an attempt was running.
+  defp render_error({:bounded, :deadline_exhausted}, %{opts: %{client_deadline?: true}}, _given) do
+    JError.new(-32_007, "Request timeout",
+      category: :timeout,
+      retriable?: true,
+      breaker_penalty?: false,
+      data: %{reason: :deadline_exhausted}
+    )
+  end
+
   defp render_error({:bounded, reason}, _ctx, _given), do: bounded_error(reason)
 
   defp render_error(:budget_exhausted, ctx, _given) do

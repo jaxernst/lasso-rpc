@@ -219,6 +219,46 @@ defmodule Lasso.ConnectCircuitHTTPTest do
     refute_receive {:hung_read, "a"}, 100
   end
 
+  @tag cooldown_ms: 1_000
+  test "a client's short timeout on a half-open trial leaves the circuit as it was for the next client",
+       ctx do
+    put_method_timeout("web3_clientVersion", 600)
+    assert %{"result" => "a"} = rpc(ctx.chain)
+    :ok = Plug.Cowboy.shutdown(ctx.a.ref)
+    {instance, :http} = breaker = breaker(ctx)
+    for _ <- 1..3, do: assert(rpc(ctx.chain)["result"] == "b")
+    Eventually.assert_eventually(fn -> CircuitBreaker.get_state(breaker).state == :open end)
+
+    Agent.update(ctx.hang, fn _ -> "a" end)
+    {:ok, _} = Plug.Cowboy.http(Upstream, ctx.a.opts, ref: ctx.a.ref, port: ctx.a.port)
+
+    Eventually.assert_eventually(
+      fn -> CircuitBreaker.get_state(breaker).state == :half_open end,
+      timeout: 3_000
+    )
+
+    # Each short trial frees the slot, so the next client's request reaches a as well.
+    for _ <- 1..2 do
+      rpc(ctx.chain, nil, "?timeout_ms=200")
+      assert_receive {:hung_read, "a"}, 1_000
+      assert CircuitBreaker.get_state(breaker).state == :half_open
+
+      assert {:ok, %{state: :half_open, opened_by_category: :connect_failure}} =
+               Snapshot.lookup(breaker)
+    end
+
+    refute_receive {:hung_read, "a"}, 100
+    assert_never_probed(instance)
+
+    # An ordinary client's request is still tried on a first, and its own timeout does count.
+    rpc(ctx.chain)
+    assert_receive {:hung_read, "a"}, 1_000
+
+    Eventually.assert_eventually(fn ->
+      match?({:ok, %{state: :half_open, opened_by_category: nil}}, Snapshot.lookup(breaker))
+    end)
+  end
+
   test "backfill retains an admission refusal when a head poll closes the circuit before reread",
        ctx do
     assert %{"result" => "a"} = rpc(ctx.chain)
@@ -787,7 +827,7 @@ defmodule Lasso.ConnectCircuitHTTPTest do
 
   defp breaker(ctx), do: {Catalog.lookup_instance_id("public", ctx.chain, ctx.a.id), :http}
 
-  defp rpc(chain, provider \\ nil) do
+  defp rpc(chain, provider \\ nil, query \\ "") do
     port = LassoWeb.Endpoint.config(:http)[:port]
     prefix = "http://127.0.0.1:#{port}/rpc/profile/public"
 
@@ -805,7 +845,7 @@ defmodule Lasso.ConnectCircuitHTTPTest do
       })
 
     {:ok, response} =
-      Finch.build(:post, url, [{"content-type", "application/json"}], body)
+      Finch.build(:post, url <> query, [{"content-type", "application/json"}], body)
       |> Finch.request(Lasso.Finch, receive_timeout: 5_000)
 
     Jason.decode!(response.body)
