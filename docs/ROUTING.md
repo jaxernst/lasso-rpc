@@ -432,7 +432,7 @@ Opaque server and vendor errors are ambiguous: replay-safe reads may fall back w
 
 ### Priority
 
-**URL**: `/rpc/priority/:chain`, or `/rpc/:chain` when `config :lasso, :provider_selection_strategy, :priority` is set. The shipped default is `:balanced_fast`.
+**URL**: `/rpc/priority/:chain`, or `/rpc/:chain` when the profile or chain sets [`strategy: priority`](CONFIGURATION.md#setting-the-default-strategy), or the node sets `config :lasso, :provider_selection_strategy, :priority`. The shipped default is `:balanced_fast`.
 **Module**: `Lasso.RPC.Strategies.Priority`
 
 Selects providers in the order defined by the `priority` field in the profile. Lower priority values are tried first.

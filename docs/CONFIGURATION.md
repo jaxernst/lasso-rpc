@@ -34,6 +34,7 @@ chains:
 | `rps_limit` | integer | No | Maximum RPS offered by dashboard tester controls (default: 100) |
 | `burst_limit` | integer | No | Profile metadata (default: 500); no OSS ingress enforcement |
 | `try_hung_providers_last` | boolean | No | On reads routed by priority, try a provider last for a method it hangs on (default: false). See [Providers that hang on a method](#providers-that-hang-on-a-method) |
+| `strategy` | string | No | Routing strategy for URLs that name none, on every chain that sets no `strategy` of its own. See [Setting the default strategy](#setting-the-default-strategy) |
 
 OSS does not authenticate clients or enforce per-client request quotas. Configure authentication and inbound rate limiting at your reverse proxy. Provider quota and circuit-breaker backoff are separate routing controls.
 
@@ -45,7 +46,7 @@ Profile slugs must match their `.yml` filenames. Files beginning with `_` or `.`
 
 A provider can accept a method and never answer it while its other methods work, so its circuit stays closed. Under the `priority` strategy, every read of that method then waits out the first provider's share of the timeout before the next provider answers. With `try_hung_providers_last: true`, two such reads in a row put that route after the others for that method for 10 seconds. A route is a provider over one transport, HTTP or WebSocket, and each steps back on its own. Then one read tries the route first again: any answer restores its place, and another hang holds it for 10 more seconds. A hang counts only when another route, which can be the same provider's WebSocket, returns a result for the read. If that route returns an error, such as a revert, the hang isn't counted. The count isn't reset either, so the provider only steps back later. A timeout under a [client's own shorter timeout](API_REFERENCE.md#client-timeout), or in a batch item left under 90% of its method's timeout, isn't counted either. So if every client sends a short timeout, a provider that hangs keeps its place.
 
-It applies to every chain in the profile. It also overrides the order of a `prefer` list in the profile's `routes`, while `only` still limits which providers are used. The route still serves when the others can't. A read pinned to a provider always goes there first, but if it hangs there and another route returns a result, it counts. Only client reads count, bring a provider back or are reordered; Lasso's own requests, such as block polls, do none of these. The other strategies, sends and subscriptions are unaffected.
+It applies on every chain of the profile to reads routed by `priority`, whether the URL names that strategy or [`strategy: priority`](#setting-the-default-strategy) or the [node-wide default](#default-strategy) sets it for URLs that name none. It also overrides the order of a `prefer` list in the profile's `routes`, while `only` still limits which providers are used. The route still serves when the others can't. A read pinned to a provider always goes there first, but if it hangs there and another route returns a result, it counts. Only client reads count, bring a provider back or are reordered; Lasso's own requests, such as block polls, do none of these. The other strategies, sends and subscriptions are unaffected.
 
 **What it can make worse.** For those 10 seconds the method's reads go to the next provider, which may be slower, cost more or be a block behind. Two very slow reads, such as wide `eth_getLogs` searches, can do this to a provider that is otherwise fine, if another route returns results for them. A provider that only ever answers after its share of the timeout steps back too, over HTTP or WebSocket, since Lasso never uses those answers. A read keeps no time for a stepped-back route while it asks one that hasn't stepped back, so with two providers the read is lost if the one ahead hangs, even when the other has recovered.
 
@@ -97,6 +98,7 @@ chains:
 | `verify_logs` | string | No | `off` (default), or `after`, which checks `eth_getLogs` answers against block evidence after sending them. See [Log verification](LOG_VERIFICATION.md). A profile that sets `full` is refused when it loads or is published. |
 | `verify_logs_sample` | integer | No | With `verify_logs: after`, checks one answer in this many, drawn at random. Default `1`, every answer. |
 | `retry_null_latest` | boolean | No | `false` (default) or `true`, which asks one more provider when `eth_getBlockByNumber`, `eth_getBlockReceipts` or `eth_getBlockTransactionCountByNumber` for `latest` answers `null`. See [Missing-block failover](ROUTING.md#missing-block-failover). |
+| `strategy` | string | No | Routing strategy for URLs that name none. Overrides the profile's. See [Setting the default strategy](#setting-the-default-strategy). |
 | `block_time_ms` | integer | No | Average block time in milliseconds. Head comparison uses it to credit observations and size the head band and reference window, and with `head_policy` on it sets the floor lifetime (2 s plus one block time). Without it, all of these use the value for the chain ID in the copy of `config/profiles/public.yml` that Lasso was built with (a `public.yml` edited or mounted later does not change it), or 12000 for a chain Lasso does not ship. In that last case a chain with at least two upstreams gets a warning, logged when the node first publishes the chain and again after its configuration changes or the node restarts. An explicit value always wins. Head-poll intervals and observation freshness read only this field, never the shipped value. See [Head freshness](ROUTING.md#head-freshness). |
 | `timeouts` | mapping | No | Milliseconds a method's request may take on this chain, by method name, or `"*"` for every other method, from 1 to 300000. See [Timeouts](#timeouts). |
 
@@ -516,7 +518,7 @@ providers:
 
 ## Routing Strategies
 
-Strategies control how providers are selected for each request. Set via URL path segment.
+Strategies control how providers are selected for each request. Set one in the URL path, or [in the profile](#setting-the-default-strategy) for URLs that name none.
 
 | Strategy | URL Slug | Description |
 |----------|----------|-------------|
@@ -524,6 +526,36 @@ Strategies control how providers are selected for each request. Set via URL path
 | **Fastest** | `/rpc/fastest/:chain` | Lowest recent mean latency among reliability-qualified upstreams |
 | **Load Balanced** | `/rpc/load-balanced/:chain` | Randomized order with a bounded distinct-instance first pass for replay-safe fallback |
 | **Balanced Fast** | `/rpc/balanced-fast/:chain` | Weighted permutation over each reliable provider's best latency evidence |
+
+### Setting the default strategy
+
+`strategy` sets the strategy for URLs that name none, such as `/rpc/:chain` and `/ws/rpc/:chain`. This profile sends each request to your own node first and to a backup second, on `/rpc/profile/my-profile/ethereum`:
+
+```yaml
+---
+name: "My Profile"
+slug: "my-profile"
+strategy: priority
+---
+chains:
+  ethereum:
+    chain_id: 1
+    providers:
+      - id: "own_node"
+        url: "http://10.0.0.5:8545"
+        priority: 1
+      - id: "backup"
+        url: "https://ethereum-rpc.publicnode.com"
+        priority: 2
+```
+
+A chain can set `strategy` too. A strategy in the URL wins, then the chain's, then the profile's, then the [node-wide default](#default-strategy). A URL pinned to a provider ignores the setting.
+
+In a legacy `config/chains.yml`, which holds only `chains`, set `strategy` under each chain.
+
+The values are the URL slugs: `priority`, `fastest`, `load-balanced` (or `round-robin`) and `balanced-fast` (or `latency-weighted`). Any other value fails validation. A reload applies to requests that arrive after it, including those on open WebSocket connections.
+
+Subscriptions always choose their upstream by `priority`, whatever the strategy. For an `eth_subscribe`, `strategy` changes only what metadata and metrics report.
 
 ### When to Use Each Strategy
 
@@ -873,7 +905,7 @@ With the scan off, this node never copies its accepted floors into the recovered
 
 ### Default Strategy
 
-Routes that name no strategy, such as `/rpc/:chain` and `/ws/rpc/:chain`, use `:balanced_fast`. To change the node-wide default:
+Routes that name no strategy, such as `/rpc/:chain` and `/ws/rpc/:chain`, use `:balanced_fast` unless their [profile or chain sets one](#setting-the-default-strategy). To change the node-wide default:
 
 ```elixir
 config :lasso, :provider_selection_strategy, :load_balanced

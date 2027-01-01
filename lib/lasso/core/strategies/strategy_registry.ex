@@ -6,6 +6,8 @@ defmodule Lasso.RPC.Strategies.Registry do
   scattering case statements across the codebase.
   """
 
+  alias Lasso.Config.ConfigStore
+
   @type strategy :: :fastest | :load_balanced | :balanced_fast | :priority
 
   @doc """
@@ -36,13 +38,28 @@ defmodule Lasso.RPC.Strategies.Registry do
   end
 
   @doc """
-  Returns the strategy for requests whose URL names none.
+  Returns the strategy for requests whose URL, chain and profile name none.
 
   Operators override it with `config :lasso, :provider_selection_strategy, <strategy>`.
   """
   @spec default_strategy() :: strategy
   def default_strategy,
     do: Application.get_env(:lasso, :provider_selection_strategy, :balanced_fast)
+
+  @doc """
+  Returns the strategy for a request whose URL names none: the one the chain or its profile
+  sets with `strategy`, else `default_strategy/0`. A request pinned to a provider ignores the
+  setting, since it has no upstream to choose.
+  """
+  @spec default_strategy(String.t(), pos_integer(), String.t() | nil) :: strategy
+  def default_strategy(profile_id, chain_id, nil) do
+    case ConfigStore.get_chain(profile_id, chain_id) do
+      {:ok, %{strategy: strategy}} when not is_nil(strategy) -> strategy
+      _ -> default_strategy()
+    end
+  end
+
+  def default_strategy(_profile_id, _chain_id, _provider_id), do: default_strategy()
 
   @spec strategy_atoms() :: [atom()]
   def strategy_atoms do

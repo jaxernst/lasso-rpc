@@ -1316,6 +1316,13 @@ Each strategy has a URL preset: `/fastest`, `/balanced-fast` (alias `/latency-we
 `/load-balanced` (alias `/round-robin`) and `/priority`, under both `/rpc/` and
 `/rpc/profile/:profile/` (`LassoWeb.Router`).
 
+A URL that names no strategy uses the one its chain or profile sets with `strategy`, else the
+node's default, so a configured provider order holds without a special URL. The file loader
+stores the profile's value on each chain that sets none, and `Strategies.Registry.default_strategy/3`
+reads it from the published chain for every HTTP request and WebSocket message, so a reload
+reaches open connections. A pinned request keeps the node's default, since it has no upstream to
+choose. Upstream subscriptions are always placed by `:priority`.
+
 ### Selection API
 
 [`Lasso.RPC.Selection`](../lib/lasso/core/selection/selection.ex) holds the
@@ -1739,7 +1746,8 @@ it to the terminal Outcome without exposing it in client metadata or telemetry.
 
 Set `:lasso, :admission` to a module implementing `LassoWeb.RPC.Admission` to
 authorize WebSocket upgrades, validated inbound messages, and subscription
-delivery. Upgrades and messages both grant `{:ok, route, actor_scope}`. A
+delivery. Upgrades and messages both grant `{:ok, route, actor_scope}`. A route
+with `strategy: nil` uses the one its profile and chain set, else the node's default. A
 message grant applies to the whole batch and leaves the connection scope and
 route intact. Subscribe and unsubscribe require the connection route.
 Core selects the admission module at upgrade. Configuration changes apply
