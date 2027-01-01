@@ -283,7 +283,7 @@ defmodule Lasso.ChainSleepIntegrationTest do
     assert Enum.all?(replies, &match?(%{"result" => "0x1"}, &1))
     assert_receive {:chain, :woke}
     refute_receive {:chain, :woke}, 200
-    assert_receive {:hit, :alpha, "eth_blockNumber"}, 5_000
+    assert checked_while_read?(:alpha)
   end
 
   test "a long request keeps the chain awake; then it sleeps and the checks stop", %{dir: dir} do
@@ -498,7 +498,7 @@ defmodule Lasso.ChainSleepIntegrationTest do
     flush()
     assert %{"result" => "0x1"} = rpc("/rpc/base", "eth_getBalance", @balance)
     assert_receive {:chain, :woke}, 2_000
-    assert_receive {:hit, :alpha, "eth_blockNumber"}, 5_000
+    assert checked_while_read?(:alpha)
   end
 
   test "a chain sleeps 30 quiet minutes after a subscription closes, not after it opened",
@@ -526,7 +526,7 @@ defmodule Lasso.ChainSleepIntegrationTest do
     assert get("/api/ready?chain=base").status == 200
 
     # The first round failed: readiness says so, as it does for any chain.
-    assert_receive {:hit, :alpha, "eth_blockNumber"}, 3_000
+    assert checked_while_read?(:alpha)
     # Reads keep the chain awake while the slow, failing check ends.
     for _ <- 1..8, do: rpc("/rpc/base", "eth_getBalance", @balance) && Process.sleep(200)
     assert get("/api/ready?chain=base").status == 503
@@ -1264,6 +1264,18 @@ defmodule Lasso.ChainSleepIntegrationTest do
     Enum.find_value(1..150, fn _ ->
       rpc("/rpc/base", "eth_getBalance", @balance)
       if done?.(), do: true, else: Process.sleep(100) && nil
+    end)
+  end
+
+  # Whether a head check reaches the upstream. The first one starts at least 250 ms after a
+  # wake, so without more reads a slow run can fall asleep before it.
+  defp checked_while_read?(name) do
+    poll_until(fn ->
+      receive do
+        {:hit, ^name, "eth_blockNumber"} -> true
+      after
+        0 -> false
+      end
     end)
   end
 
