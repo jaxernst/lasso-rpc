@@ -48,6 +48,17 @@ defmodule Lasso.ReadStepBackTest do
     assert asked("eth_getTransactionCount") == [1, 0]
   end
 
+  test "a URL that names no strategy steps back too where the profile sets priority", ctx do
+    publish(ctx, [%{"eth_getBalance" => @hang}, %{"eth_getBalance" => @answer}])
+    configure(ctx, routes(), %{strategy: "priority"})
+
+    for _ <- 1..2, do: assert(%{"result" => "0x10"} = read("eth_getBalance", "", nil))
+    assert asked() == [2, 2]
+
+    for _ <- 1..4, do: assert(%{"result" => "0x10"} = read("eth_getBalance", "", nil))
+    assert asked() == [2, 6]
+  end
+
   test "a route that answers between two hangs keeps its place", ctx do
     publish(ctx, [
       %{"eth_getBalance" => {[{:hold, :hang}, {:answer, "0x10"}], {:hold, :hang}}},
@@ -547,6 +558,7 @@ defmodule Lasso.ReadStepBackTest do
   defp hang_on_both(_request, :http), do: {:hold, :hang}
   defp hang_on_both(_request, :ws), do: :unanswered
 
+  # A nil `strategy` reads through the URL that names none.
   defp read(
          method \\ "eth_getBalance",
          query \\ "",
@@ -555,11 +567,12 @@ defmodule Lasso.ReadStepBackTest do
        ) do
     [profile, chain] = String.split(path, "/")
     port = LassoWeb.Endpoint.config(:http)[:port]
+    route = Enum.join([profile | List.wrap(strategy)] ++ [chain], "/")
 
     {:ok, response} =
       Finch.build(
         :post,
-        "http://127.0.0.1:#{port}/rpc/profile/#{profile}/#{strategy}/#{chain}#{query}",
+        "http://127.0.0.1:#{port}/rpc/profile/#{route}#{query}",
         [{"content-type", "application/json"}],
         body(method)
       )
@@ -640,7 +653,9 @@ defmodule Lasso.ReadStepBackTest do
   # The setting is on unless a test says otherwise, and nil leaves it out of the profile.
   defp write(path, slug, chains, settings \\ %{}) do
     {on?, settings} = Map.pop(settings, :try_hung_providers_last, true)
+    {strategy, settings} = Map.pop(settings, :strategy)
     setting = if on? == nil, do: "", else: "try_hung_providers_last: #{on?}\n"
+    setting = if strategy, do: setting <> "strategy: #{strategy}\n", else: setting
 
     chains =
       for {chain_id, routes} <- chains, into: %{} do

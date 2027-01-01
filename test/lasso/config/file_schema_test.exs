@@ -199,6 +199,41 @@ defmodule Lasso.Config.FileSchemaTest do
     assert {:error, :invalid_verify_logs} = Lasso.Fleet.validate_profile_spec(published, false)
   end
 
+  test "a chain's strategy wins over its profile's, and an unknown one is refused by name", ctx do
+    public = "name: Public\nslug: public"
+
+    for {chain, profile, expected} <- [
+          {"", public, nil},
+          {"", public <> "\nstrategy: priority", :priority},
+          {"strategy: fastest", public, :fastest},
+          {"strategy: latency-weighted", public <> "\nstrategy: priority", :balanced_fast}
+        ] do
+      write_profile(ctx, body("url: https://rpc.example.com", chain), profile)
+      assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
+      assert spec.chains["local"].strategy == expected
+    end
+
+    for {chain, profile, field} <- [
+          {"strategy: cheapest", public, "chains.local.strategy"},
+          {"", public <> "\nstrategy: load_balanced", "profile.strategy"}
+        ] do
+      write_profile(ctx, body("url: https://rpc.example.com", chain), profile)
+
+      assert {:error, {:invalid_profile_config, path, reason}} =
+               FileBackend.load(ctx.backend, "public")
+
+      assert path =~ field
+
+      for slug <- ~w(balanced-fast fastest latency-weighted load-balanced priority round-robin),
+          do: assert(reason =~ inspect(slug))
+    end
+
+    write_profile(ctx, body())
+    assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
+    published = put_in(spec.chains["local"].strategy, :cheapest)
+    assert {:error, :invalid_strategy} = Lasso.Fleet.validate_profile_spec(published, false)
+  end
+
   test "shipped profiles pass strict validation", _ctx do
     assert {:ok, profiles} = FileBackend.load_all(%{profiles_dir: "config/profiles"})
     assert Enum.any?(profiles, &(&1.slug == "public"))
