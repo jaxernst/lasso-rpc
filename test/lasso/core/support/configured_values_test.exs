@@ -160,6 +160,9 @@ defmodule Lasso.Core.Support.ConfiguredValuesTest do
          ["dummyword", "Basic dXNlcm5hbWU6ZHVtbXl3b3Jk", "dXNlcm5hbWU6ZHVtbXl3b3Jk"]},
         {"a URL user with an empty password", %{url: "https://dummyword:@rpc.example"},
          ["dummyword", "Basic ZHVtbXl3b3JkOg==", "ZHVtbXl3b3JkOg=="]},
+        {"only the header of an empty URL user and password", %{url: "http://:@rpc.example"},
+         ["Basic Og=="]},
+        {"nothing of an empty URL user", %{url: "http://@rpc.example"}, []},
         {"no path, query or other header",
          %{
            url: "https://rpc.example/a1b2c3d4e5f6g7h8?x=abcd1234",
