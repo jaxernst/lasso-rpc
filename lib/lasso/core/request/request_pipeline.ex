@@ -837,6 +837,8 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp trial_free?(route) do
     case Snapshot.lookup(CircuitBreaker.owner(route)) do
+      # A breaker that restarted while open reads as half-open, but gives no trial yet.
+      {:ok, %{state: :open}} -> false
       {:ok, circuit} -> circuit.half_open_inflight < circuit.half_open_capacity
       :missing -> true
     end

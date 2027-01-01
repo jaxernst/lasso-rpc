@@ -186,6 +186,29 @@ defmodule Lasso.Integration.LogGapTest do
       assert_looked("a", :replaced, :none, true)
     end
 
+    # "c" has the only open channel and comes first, but its circuit would refuse the question.
+    test "and a provider on a half-open circuit is passed over for one with no open channel", %{
+      chain: chain,
+      tip: tip
+    } do
+      whole = [row(tip, log())]
+      CircuitBreakerHelper.put_cooldown(50)
+      :ok = put_chain(chain, "light", %{background_observations: false})
+      add_upstreams(chain, [{"a", []}, {"c", whole}, {"d", whole}])
+      hold(chain, "a", tip)
+      open(chain, ["a", "c"])
+      unopened(chain, %{"d" => 0})
+      circuit = {instance(chain, "c"), :http}
+      CircuitBreaker.open(circuit)
+      Eventually.assert_eventually(fn -> state(circuit) == :half_open end)
+      assert trials(circuit) == 0
+
+      assert get_logs(chain, 1)["result"] == whole
+      assert_looked("a", :replaced, :none, true)
+      assert asked() == %{"a" => 1, "d" => 1, {"d", :lookup} => 1}
+      assert state(circuit) == :half_open
+    end
+
     test "an empty answer is filled whatever fields the added log has", %{chain: chain, tip: tip} do
       fields = %{"blockTimestamp" => "0x66", "extra" => %{"a" => 1.5}}
       whole = [Map.merge(row(tip, log()), fields)]
@@ -1126,6 +1149,27 @@ defmodule Lasso.Integration.LogGapTest do
       end
     end
 
+    # Its breaker reads as half-open until its first audit, but refuses every request.
+    test "and the one recovery picks has an open circuit whose breaker restarted", %{
+      chain: chain,
+      tip: tip
+    } do
+      whole = [row(tip, log())]
+      CircuitBreakerHelper.put_cooldown(60_000)
+      :ok = put_chain(chain, "light", %{background_observations: false})
+      add_upstreams(chain, [{"a", []}, {"b", whole}, {"c", whole}])
+      behind(chain, tip)
+      b = instance(chain, "b")
+      CircuitBreaker.open({b, :http})
+      Eventually.assert_eventually(fn -> state({b, :http}) == :open end)
+      restart_suspended({b, :http})
+      assert Providers.InstanceState.read_candidate_gate(b, :http) == {:half_open, false}
+
+      assert get_logs(chain, 1)["result"] == whole
+      assert_looked("a", :replaced, :none, true)
+      assert asked() == %{"a" => 1, "c" => 1}
+    end
+
     # "x" and "x2" are one upstream under two names. Recovery skips the second once the first failed.
     test "and one the request already tried comes before the one recovery picks", %{
       chain: chain,
@@ -1652,6 +1696,27 @@ defmodule Lasso.Integration.LogGapTest do
     assert state(circuit) == :half_open
     flush()
     circuit
+  end
+
+  # Suspended, the new breaker can't get to its first audit.
+  defp restart_suspended(circuit) do
+    name = CircuitBreaker.via_name(circuit)
+    old = GenServer.whereis(name)
+    monitor = Process.monitor(old)
+    Process.exit(old, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^old, :killed}, 1_000
+
+    Eventually.assert_eventually(fn ->
+      new = CircuitBreaker.safe_whereis(name)
+      is_pid(new) and new != old
+    end)
+
+    new = CircuitBreaker.safe_whereis(name)
+    :ok = :sys.suspend(new)
+    on_exit(fn -> if Process.alive?(new), do: :sys.resume(new) end)
+
+    assert {:ok, %{state: :open, control_health: :degraded, owner_pid: ^new}} =
+             CircuitBreaker.Snapshot.lookup(circuit)
   end
 
   defp logs_of(tip), do: [row(tip, log())]
