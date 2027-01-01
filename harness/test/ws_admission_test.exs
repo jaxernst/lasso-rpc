@@ -69,7 +69,8 @@ defmodule Lasso.Harness.WebSocketAdmissionTest do
          ]}
       )
 
-      assert_receive {:rpc_frame, ^ref, {:text, bytes}}
+      # The first batch in a fresh VM can take longer than the default 100 ms.
+      assert_receive {:rpc_frame, ^ref, {:text, bytes}}, 1_000
       assert [%{"id" => 2}, %{"id" => 3}] = Jason.decode!(bytes)
 
       for method <- ["eth_chainId", "net_version"] do
