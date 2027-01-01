@@ -818,7 +818,9 @@ can't tell, and the rule keeps its turn. The rule picks by block height and rout
 its pick may not serve logs, may refuse the range, or may be rate limited or on a half-open circuit.
 `off` would still try a rate-limited or half-open pick, as a last resort. `light` asks a provider
 that is ready instead of one that probably isn't, and the missing-block rule doesn't run after a
-question that was sent. When none was, the rule runs as it does at `off`.
+question that was sent. When none was, the rule runs as it does at `off`, but with what is left of
+the request's time and its 16 candidate admissions. Each provider refused before the send used one,
+so after many refusals the rule may have none left and send nothing.
 
 Each answer looked at emits `[:lasso, :rpc, :log_gap]` once, with its result, reason, chain, the
 provider that gave it, whether a second provider was asked, and the wait. A served second answer
