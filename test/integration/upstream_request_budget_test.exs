@@ -106,7 +106,7 @@ defmodule Lasso.UpstreamRequestBudgetTest do
 
     # An unchanged reload cannot grant another burst; an omitted reference inherits.
     assert :ok = Commands.reload()
-    assert rpc("public", "eth_getBalance", "provider/metered/")["error"]["code"] == -32005
+    assert_budget_used_up("public")
 
     publish(ctx, %{requests_per_second: 1, burst: 2}, false)
     assert rpc("public", "eth_getBalance", "provider/metered/")["result"]
@@ -138,11 +138,19 @@ defmodule Lasso.UpstreamRequestBudgetTest do
     calls = rpc_calls(ctx.limited)
     assert Enum.any?(calls, &(&1.transport == :ws and &1.request["method"] == "eth_subscribe"))
     assert length(calls) <= 6 + div(System.monotonic_time(:millisecond) - started, 1_000)
-    assert rpc("testnet", "eth_getBalance", "provider/metered/")["error"]["code"] == -32005
+    assert_budget_used_up("testnet")
 
     write_profile(ctx, "testnet", %{requests_per_second: 2}, false, true)
     assert {:error, _} = Commands.reload()
-    assert rpc("public", "eth_getBalance", "provider/metered/")["error"]["code"] == -32005
+    assert_budget_used_up("public")
+  end
+
+  # The budget refills one request a second, so a single read may be served. Five in a row
+  # are served only by a new burst.
+  defp assert_budget_used_up(profile) do
+    bodies = for _ <- 1..5, do: rpc(profile, "eth_getBalance", "provider/metered/")
+    refusal = Enum.find(bodies, &Map.has_key?(&1, "error"))
+    assert refusal["error"]["code"] == -32005
   end
 
   defp discard_budget_refusals do

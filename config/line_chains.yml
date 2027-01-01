@@ -1,0 +1,462 @@
+# Chains a provider line can set up beyond those of the shipped public profile.
+#
+# They have no free providers, so they appear only on a profile whose provider line
+# names a provider that serves them. Settings follow a profile's chains. Each chain id
+# comes from the chain's own docs or from the chain itself, and each block time from
+# its docs, its block explorer's recent daily average, or its block timestamps: the
+# latest block against the one 20,000 blocks earlier, on the chain's own address, all
+# read Dec 26, 2026. Monitoring and WebSocket settings follow from the block time. No
+# entry is above 12 s: head checks run at twice the block time, so a slower chain, or
+# one that makes blocks only when it has traffic, keeps 12 s with its measured time in
+# its comment.
+#
+# Left out, because another network also uses or used the chain id: HyperEVM (999, Wanchain
+# Testnet), HyperEVM Testnet (998, Lucky Network), Ronin (2020, PublicMint) and ADI Testnet
+# AB (99999, UB Smart Chain). A line matches providers by chain id alone, so a profile that
+# writes the other network would be sent to the wrong chain, even if that network has shut
+# down. They can be added once a line can tell the two apart.
+#
+# Also left out, because their blocks average 24 s or more apart and ordinary gaps would
+# pass the 42 s newHeads timeout: Abstract, Abstract Testnet, Anime, Lens, Lens Sepolia,
+# Rootstock, Rootstock Testnet and ZKsync Testnet.
+chains:
+  polygon:
+    # Chain id: https://docs.polygon.technology/pos/reference/rpc-endpoints
+    # Block time: https://polygonscan.com/chart/blocktime (1.50 s), 57,600 blocks a day
+    chain_id: 137
+    name: "Polygon"
+    block_time_ms: 1500
+
+  avalanche:
+    # Chain id: https://build.avax.network/docs/primary-network/exchange-integration
+    # Block time: block timestamps, Dec 26, 2026, https://api.avax.network/ext/bc/C/rpc
+    chain_id: 43114
+    name: "Avalanche C-Chain"
+    block_time_ms: 1150
+
+  linea:
+    # Chain id: https://docs.linea.build/network/build/connect
+    # Block time: https://docs.linea.build/network/overview/transaction-finality
+    # ("approximately 1 second, which is Linea's block time")
+    chain_id: 59144
+    name: "Linea"
+    block_time_ms: 1000
+
+  monad:
+    # Chain id: https://docs.monad.xyz/developer-essentials/network-information
+    # Block time: Monad docs, "Block time | 300 ms | Observed mainnet"
+    chain_id: 143
+    name: "Monad"
+    block_time_ms: 300
+
+  mantle:
+    # Chain id: https://docs.mantle.xyz/network/for-developers/quick-access
+    # Block time: https://mantlescan.xyz/chart/blocks (43,200 blocks a day)
+    chain_id: 5000
+    name: "Mantle"
+    block_time_ms: 2000
+
+  plasma:
+    # Chain id: https://docs.plasma.org/docs/plasma-chain/network-information/connect-to-plasma
+    # Block time: https://plasmascan.to/chart/blocktime (1.00 s), 86,400 blocks a day
+    chain_id: 9745
+    name: "Plasma"
+    block_time_ms: 1000
+
+  sonic:
+    # Chain id: https://docs.soniclabs.com/sonic/build-on-sonic/network-parameters
+    # Block time: block timestamps, Dec 26, 2026, https://rpc.soniclabs.com (2.0 to 2.4 s)
+    chain_id: 146
+    name: "Sonic"
+    block_time_ms: 2000
+
+  berachain:
+    # Chain id: https://docs.berachain.com/general/introduction/connect-to-berachain
+    # Block time: https://docs.berachain.com/general/help/faqs ("Block time: ~2 seconds"),
+    # https://berascan.com/chart/blocks (43,200 blocks a day)
+    chain_id: 80094
+    name: "Berachain"
+    block_time_ms: 2000
+
+  etherlink:
+    # Chain id and block time: https://docs.etherlink.com ("Chain ID 42793";
+    # "It targets a block time of around 500 ms"). That is the pace under load; block
+    # timestamps on https://node.mainnet.etherlink.com showed 2.6 to 3.8 s while idle,
+    # Dec 26, 2026, and the docs allow up to 6 s.
+    chain_id: 42793
+    name: "Etherlink"
+    block_time_ms: 500
+
+  megaeth:
+    # Chain id and block time: https://docs.megaeth.com ("MegaETH Mainnet uses chain ID
+    # 4326"; "Every ~1 second, the sequencer seals an EVM block")
+    chain_id: 4326
+    name: "MegaETH"
+    block_time_ms: 1000
+
+  arc:
+    # Chain id and block time: https://docs.arc.network ("Chain ID | 5042",
+    # "Block time | ~0.5 s")
+    chain_id: 5042
+    name: "Arc"
+    block_time_ms: 500
+
+  plume:
+    # Chain id: https://docs.plume.org ("Chain ID 98866")
+    # Block time: block timestamps, Dec 26, 2026, https://rpc.plume.org (0.397 s)
+    chain_id: 98866
+    name: "Plume"
+    block_time_ms: 400
+
+  pharos:
+    # Chain id: https://docs.pharos.xyz ("Pharos Pacific Mainnet | ChainID | 1672")
+    # Block time: block timestamps, Dec 26, 2026, https://rpc.pharos.xyz (1.03 s)
+    chain_id: 1672
+    name: "Pharos"
+    block_time_ms: 1030
+
+  bsc-testnet:
+    # Chain id: https://docs.bnbchain.org ("BSC Testnet (ChainID 0x61, 97 in decimal)")
+    # Block time: block timestamps, Dec 26, 2026, https://bsc-testnet-dataseed.bnbchain.org
+    chain_id: 97
+    name: "BNB Smart Chain Testnet"
+    block_time_ms: 450
+
+  polygon-amoy:
+    # Chain id: https://docs.polygon.technology/pos/reference/rpc-endpoints
+    # Block time: block timestamps, Dec 26, 2026 (1.00 s)
+    chain_id: 80002
+    name: "Polygon Amoy"
+    block_time_ms: 1000
+
+  avalanche-fuji:
+    # Chain id: https://build.avax.network/docs/primary-network/coreth-architecture
+    # Block time: block timestamps, Dec 26, 2026, https://api.avax-test.network/ext/bc/C/rpc
+    chain_id: 43113
+    name: "Avalanche Fuji"
+    block_time_ms: 1350
+
+  adi:
+    # Chain id and block time: https://rpc.adifoundation.ai, Dec 26, 2026
+    chain_id: 36900
+    name: "ADI"
+    block_time_ms: 11177
+
+  apechain:
+    # Chain id and block time: https://rpc.apechain.com, Dec 26, 2026
+    chain_id: 33139
+    name: "ApeChain"
+    block_time_ms: 889
+
+  bob:
+    # Chain id and block time: https://rpc.gobob.xyz, Dec 26, 2026
+    chain_id: 60808
+    name: "BOB"
+    block_time_ms: 2000
+
+  boba:
+    # Chain id and block time: https://mainnet.boba.network, Dec 26, 2026
+    chain_id: 288
+    name: "Boba"
+    block_time_ms: 2000
+
+  celo:
+    # Chain id and block time: https://forno.celo.org, Dec 26, 2026
+    chain_id: 42220
+    name: "Celo"
+    block_time_ms: 1000
+
+  citrea:
+    # Chain id and block time: https://rpc.mainnet.citrea.xyz, Dec 26, 2026
+    chain_id: 4114
+    name: "Citrea"
+    block_time_ms: 2000
+
+  flow:
+    # Chain id and block time: https://mainnet.evm.nodes.onflow.org, Dec 26, 2026
+    chain_id: 747
+    name: "Flow EVM"
+    block_time_ms: 800
+
+  frax:
+    # Chain id and block time: https://rpc.frax.com, Dec 26, 2026
+    chain_id: 252
+    name: "Frax"
+    block_time_ms: 2000
+
+  gensyn:
+    # Chain id and block time: https://rpc-gensyn-mainnet.t.conduit.xyz, Dec 26, 2026
+    chain_id: 685689
+    name: "Gensyn"
+    block_time_ms: 2000
+
+  gnosis:
+    # Chain id and block time: https://rpc.gnosischain.com, Dec 26, 2026
+    chain_id: 100
+    name: "Gnosis"
+    block_time_ms: 5114
+
+  ink:
+    # Chain id and block time: https://rpc-gel.inkonchain.com, Dec 26, 2026
+    chain_id: 57073
+    name: "Ink"
+    block_time_ms: 1000
+
+  metis:
+    # Chain id and block time: https://andromeda.metis.io/?owner=1088, Dec 26, 2026
+    chain_id: 1088
+    name: "Metis"
+    block_time_ms: 2003
+
+  mode:
+    # Chain id and block time: https://mainnet.mode.network, Dec 26, 2026
+    chain_id: 34443
+    name: "Mode"
+    block_time_ms: 2000
+
+  opbnb:
+    # Chain id and block time: https://opbnb-mainnet-rpc.bnbchain.org, Dec 26, 2026
+    chain_id: 204
+    name: "opBNB"
+    block_time_ms: 250
+
+  rise:
+    # Chain id and block time: https://rpc.risechain.com/, Dec 26, 2026
+    chain_id: 4153
+    name: "Rise"
+    block_time_ms: 1000
+
+  sei:
+    # Chain id and block time: https://evm-rpc.sei-apis.com, Dec 26, 2026
+    chain_id: 1329
+    name: "Sei"
+    block_time_ms: 469
+
+  shape:
+    # Chain id and block time: https://mainnet.shape.network, Dec 26, 2026
+    chain_id: 360
+    name: "Shape"
+    block_time_ms: 2000
+
+  soneium:
+    # Chain id and block time: https://rpc.soneium.org, Dec 26, 2026
+    chain_id: 1868
+    name: "Soneium"
+    block_time_ms: 2000
+
+  stable:
+    # Chain id and block time: https://rpc.stable.xyz, Dec 26, 2026
+    chain_id: 988
+    name: "Stable"
+    block_time_ms: 700
+
+  story:
+    # Chain id and block time: https://mainnet.datarpc.io, Dec 26, 2026
+    chain_id: 1514
+    name: "Story"
+    block_time_ms: 2195
+
+  zksync:
+    # Chain id and block time: https://mainnet.era.zksync.io, Dec 26, 2026, the latest
+    # block against the one 1,000 blocks earlier
+    chain_id: 324
+    name: "ZKsync"
+    block_time_ms: 3767
+
+  zora:
+    # Chain id and block time: https://rpc.zora.energy/, Dec 26, 2026
+    chain_id: 7777777
+    name: "Zora"
+    block_time_ms: 2000
+
+  astar:
+    # Chain id and block time: https://evm.astar.network, Dec 26, 2026
+    chain_id: 592
+    name: "Astar"
+    block_time_ms: 6116
+
+  alpen-testnet:
+    # Chain id and block time: https://alpen.testnet.alpen.org, Dec 26, 2026
+    chain_id: 20310
+    name: "Alpen Testnet"
+    block_time_ms: 5001
+
+  arc-testnet:
+    # Chain id and block time: https://rpc.testnet.arc.io, Dec 26, 2026
+    chain_id: 5042002
+    name: "Arc Testnet"
+    block_time_ms: 500
+
+  berachain-bepolia:
+    # Chain id and block time: https://bepolia.rpc.berachain.com, Dec 26, 2026
+    chain_id: 80069
+    name: "Berachain Bepolia"
+    block_time_ms: 2000
+
+  bob-sepolia:
+    # Chain id and block time: https://bob-sepolia.rpc.gobob.xyz, Dec 26, 2026
+    chain_id: 808813
+    name: "BOB Sepolia"
+    block_time_ms: 2000
+
+  boba-sepolia:
+    # Chain id and block time: https://sepolia.boba.network, Dec 26, 2026
+    chain_id: 28882
+    name: "Boba Sepolia"
+    block_time_ms: 2000
+
+  celo-sepolia:
+    # Chain id and block time: https://forno.celo-sepolia.celo-testnet.org, Dec 26, 2026 (1,000 blocks back)
+    chain_id: 11142220
+    name: "Celo Sepolia"
+    block_time_ms: 1000
+
+  citrea-testnet:
+    # Chain id and block time: https://rpc.testnet.citrea.xyz, Dec 26, 2026
+    chain_id: 5115
+    name: "Citrea Testnet"
+    block_time_ms: 1998
+
+  ethereum-hoodi:
+    # Chain id and block time: https://rpc.hoodi.ethpandaops.io, Dec 26, 2026 (12.9 s, set to 12 s)
+    chain_id: 560048
+    name: "Ethereum Hoodi"
+    block_time_ms: 12000
+
+  flow-testnet:
+    # Chain id and block time: https://testnet.evm.nodes.onflow.org, Dec 26, 2026
+    chain_id: 545
+    name: "Flow EVM Testnet"
+    block_time_ms: 500
+
+  gnosis-chiado:
+    # Chain id and block time: https://rpc.chiadochain.net, Dec 26, 2026
+    chain_id: 10200
+    name: "Gnosis Chiado"
+    block_time_ms: 5556
+
+  ink-sepolia:
+    # Chain id and block time: https://rpc-gel-sepolia.inkonchain.com, Dec 26, 2026
+    chain_id: 763373
+    name: "Ink Sepolia"
+    block_time_ms: 1000
+
+  linea-sepolia:
+    # Chain id and block time: https://rpc.sepolia.linea.build, Dec 26, 2026
+    chain_id: 59141
+    name: "Linea Sepolia"
+    block_time_ms: 3867
+
+  mantle-sepolia:
+    # Chain id and block time: https://rpc.sepolia.mantle.xyz, Dec 26, 2026
+    chain_id: 5003
+    name: "Mantle Sepolia"
+    block_time_ms: 2000
+
+  megaeth-testnet:
+    # Chain id and block time: https://carrot.megaeth.com/rpc, Dec 26, 2026
+    chain_id: 6343
+    name: "MegaETH Testnet"
+    block_time_ms: 1000
+
+  mode-sepolia:
+    # Chain id and block time: https://sepolia.mode.network, Dec 26, 2026
+    chain_id: 919
+    name: "Mode Sepolia"
+    block_time_ms: 2000
+
+  monad-testnet:
+    # Chain id and block time: https://testnet-rpc.monad.xyz, Dec 26, 2026
+    chain_id: 10143
+    name: "Monad Testnet"
+    block_time_ms: 302
+
+  opbnb-testnet:
+    # Chain id and block time: https://opbnb-testnet-rpc.bnbchain.org, Dec 26, 2026
+    chain_id: 5611
+    name: "opBNB Testnet"
+    block_time_ms: 250
+
+  optimism-sepolia:
+    # Chain id and block time: https://sepolia.optimism.io, Dec 26, 2026
+    chain_id: 11155420
+    name: "OP Sepolia"
+    block_time_ms: 2000
+
+  plasma-testnet:
+    # Chain id and block time: https://testnet-rpc.plasma.to, Dec 26, 2026
+    chain_id: 9746
+    name: "Plasma Testnet"
+    block_time_ms: 1000
+
+  rise-testnet:
+    # Chain id and block time: https://testnet.riselabs.xyz, Dec 26, 2026
+    chain_id: 11155931
+    name: "Rise Testnet"
+    block_time_ms: 1000
+
+  robinhood-testnet:
+    # Chain id and block time: https://rpc.testnet.chain.robinhood.com/rpc, Dec 26, 2026
+    chain_id: 46630
+    name: "Robinhood Chain Testnet"
+    block_time_ms: 264
+
+  ronin-saigon:
+    # Chain id and block time: https://saigon-testnet.roninchain.com/rpc, Dec 26, 2026
+    chain_id: 202601
+    name: "Ronin Saigon"
+    block_time_ms: 2000
+
+  sei-testnet:
+    # Chain id and block time: https://evm-rpc-testnet.sei-apis.com, Dec 26, 2026
+    chain_id: 1328
+    name: "Sei Testnet"
+    block_time_ms: 415
+
+  shape-sepolia:
+    # Chain id and block time: https://sepolia.shape.network, Dec 26, 2026
+    chain_id: 11011
+    name: "Shape Sepolia"
+    block_time_ms: 2000
+
+  soneium-minato:
+    # Chain id and block time: https://rpc.minato.soneium.org, Dec 26, 2026
+    chain_id: 1946
+    name: "Soneium Minato"
+    block_time_ms: 2000
+
+  sonic-testnet:
+    # Chain id and block time: https://rpc.testnet.soniclabs.com, Dec 26, 2026
+    chain_id: 14601
+    name: "Sonic Testnet"
+    block_time_ms: 4367
+
+  stable-testnet:
+    # Chain id and block time: https://rpc.testnet.stable.xyz, Dec 26, 2026
+    chain_id: 2201
+    name: "Stable Testnet"
+    block_time_ms: 709
+
+  story-aeneid:
+    # Chain id and block time: https://aeneid.datarpc.io, Dec 26, 2026
+    chain_id: 1315
+    name: "Story Aeneid"
+    block_time_ms: 1889
+
+  tempo-moderato:
+    # Chain id and block time: https://rpc.moderato.tempo.xyz, Dec 26, 2026
+    chain_id: 42431
+    name: "Tempo Moderato"
+    block_time_ms: 537
+
+  unichain-sepolia:
+    # Chain id and block time: https://sepolia.unichain.org, Dec 26, 2026
+    chain_id: 1301
+    name: "Unichain Sepolia"
+    block_time_ms: 1000
+
+  zora-sepolia:
+    # Chain id and block time: https://sepolia.rpc.zora.energy, Dec 26, 2026
+    chain_id: 999999999
+    name: "Zora Sepolia"
+    block_time_ms: 2000
