@@ -15,6 +15,10 @@
 # AB (99999, UB Smart Chain). A line matches providers by chain id alone, so a profile that
 # writes the other network would be sent to the wrong chain, even if that network has shut
 # down. They can be added once a line can tell the two apart.
+#
+# Also left out, because their blocks average 24 s or more apart and ordinary gaps would
+# pass the 42 s newHeads timeout: Abstract, Abstract Testnet, Anime, Lens, Lens Sepolia,
+# Rootstock, Rootstock Testnet and ZKsync Testnet.
 chains:
   polygon:
     # Chain id: https://docs.polygon.technology/pos/reference/rpc-endpoints
@@ -132,23 +136,11 @@ chains:
     name: "Avalanche Fuji"
     block_time_ms: 1350
 
-  abstract:
-    # Chain id and block time: https://api.mainnet.abs.xyz, Dec 26, 2026 (24.3 s, set to 12 s)
-    chain_id: 2741
-    name: "Abstract"
-    block_time_ms: 12000
-
   adi:
     # Chain id and block time: https://rpc.adifoundation.ai, Dec 26, 2026
     chain_id: 36900
     name: "ADI"
     block_time_ms: 11177
-
-  anime:
-    # Chain id and block time: https://public-rpc.anime.xyz, Dec 26, 2026 (438.6 s, set to 12 s)
-    chain_id: 69000
-    name: "Anime"
-    block_time_ms: 12000
 
   apechain:
     # Chain id and block time: https://rpc.apechain.com, Dec 26, 2026
@@ -210,12 +202,6 @@ chains:
     name: "Ink"
     block_time_ms: 1000
 
-  lens:
-    # Chain id and block time: https://rpc.lens.xyz, Dec 26, 2026 (45.4 s, set to 12 s)
-    chain_id: 232
-    name: "Lens"
-    block_time_ms: 12000
-
   metis:
     # Chain id and block time: https://andromeda.metis.io/?owner=1088, Dec 26, 2026
     chain_id: 1088
@@ -239,12 +225,6 @@ chains:
     chain_id: 4153
     name: "Rise"
     block_time_ms: 1000
-
-  rootstock:
-    # Chain id and block time: https://public-node.rsk.co, Dec 26, 2026 (30.5 s, set to 12 s)
-    chain_id: 30
-    name: "Rootstock"
-    block_time_ms: 12000
 
   sei:
     # Chain id and block time: https://evm-rpc.sei-apis.com, Dec 26, 2026
@@ -294,12 +274,6 @@ chains:
     chain_id: 592
     name: "Astar"
     block_time_ms: 6116
-
-  abstract-testnet:
-    # Chain id and block time: https://api.testnet.abs.xyz, Dec 26, 2026 (90.9 s, set to 12 s)
-    chain_id: 11124
-    name: "Abstract Testnet"
-    block_time_ms: 12000
 
   alpen-testnet:
     # Chain id and block time: https://alpen.testnet.alpen.org, Dec 26, 2026
@@ -367,12 +341,6 @@ chains:
     name: "Ink Sepolia"
     block_time_ms: 1000
 
-  lens-sepolia:
-    # Chain id and block time: https://rpc.testnet.lens.xyz, Dec 26, 2026 (85.2 s, set to 12 s)
-    chain_id: 37111
-    name: "Lens Sepolia"
-    block_time_ms: 12000
-
   linea-sepolia:
     # Chain id and block time: https://rpc.sepolia.linea.build, Dec 26, 2026
     chain_id: 59141
@@ -439,12 +407,6 @@ chains:
     name: "Ronin Saigon"
     block_time_ms: 2000
 
-  rootstock-testnet:
-    # Chain id and block time: https://public-node.testnet.rsk.co, Dec 26, 2026 (24.7 s, set to 12 s)
-    chain_id: 31
-    name: "Rootstock Testnet"
-    block_time_ms: 12000
-
   sei-testnet:
     # Chain id and block time: https://evm-rpc-testnet.sei-apis.com, Dec 26, 2026
     chain_id: 1328
@@ -492,12 +454,6 @@ chains:
     chain_id: 1301
     name: "Unichain Sepolia"
     block_time_ms: 1000
-
-  zksync-testnet:
-    # Chain id and block time: https://rpc.zksync-era-testnet.zksync.dev, Dec 26, 2026 (100.2 s, set to 12 s)
-    chain_id: 312
-    name: "ZKsync Testnet"
-    block_time_ms: 12000
 
   zora-sepolia:
     # Chain id and block time: https://sepolia.rpc.zora.energy, Dec 26, 2026

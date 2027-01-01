@@ -45,13 +45,13 @@ defmodule Lasso.Config.ProviderLineTest do
                  arbitrum-sepolia optimism bsc unichain world tempo robinhood polygon
                  avalanche linea monad mantle plasma sonic berachain
                  etherlink megaeth arc plume pharos bsc-testnet polygon-amoy
-                 avalanche-fuji abstract adi anime apechain bob boba celo citrea flow frax
-                 gensyn gnosis ink lens metis mode opbnb rise rootstock sei shape soneium
+                 avalanche-fuji adi apechain bob boba celo citrea flow frax
+                 gensyn gnosis ink metis mode opbnb rise sei shape soneium
                  stable story zksync zora astar
-                 abstract-testnet alpen-testnet arc-testnet berachain-bepolia bob-sepolia boba-sepolia celo-sepolia citrea-testnet ethereum-hoodi flow-testnet
-                 gnosis-chiado ink-sepolia lens-sepolia linea-sepolia mantle-sepolia megaeth-testnet mode-sepolia monad-testnet opbnb-testnet optimism-sepolia
-                 plasma-testnet rise-testnet robinhood-testnet ronin-saigon rootstock-testnet sei-testnet shape-sepolia soneium-minato sonic-testnet stable-testnet story-aeneid
-                 tempo-moderato unichain-sepolia zksync-testnet zora-sepolia))
+                 alpen-testnet arc-testnet berachain-bepolia bob-sepolia boba-sepolia celo-sepolia citrea-testnet ethereum-hoodi flow-testnet
+                 gnosis-chiado ink-sepolia linea-sepolia mantle-sepolia megaeth-testnet mode-sepolia monad-testnet opbnb-testnet optimism-sepolia
+                 plasma-testnet rise-testnet robinhood-testnet ronin-saigon sei-testnet shape-sepolia soneium-minato sonic-testnet stable-testnet story-aeneid
+                 tempo-moderato unichain-sepolia zora-sepolia))
 
       base = chains["base"]
       assert Enum.map(base.providers, &{&1.id, &1.priority}) == [{"alchemy", 1}, {"drpc", 2}]
@@ -77,11 +77,11 @@ defmodule Lasso.Config.ProviderLineTest do
 
       line_only = ~w(polygon avalanche linea monad mantle plasma sonic berachain
         etherlink megaeth arc plume pharos bsc-testnet polygon-amoy avalanche-fuji
-        abstract adi apechain bob boba celo frax gnosis ink lens metis mode opbnb rootstock sei
+        adi apechain bob boba celo frax gnosis ink metis mode opbnb sei
         soneium stable story zksync zora astar
-        abstract-testnet alpen-testnet arc-testnet berachain-bepolia celo-sepolia ethereum-hoodi
-        gnosis-chiado ink-sepolia lens-sepolia linea-sepolia mantle-sepolia mode-sepolia monad-testnet opbnb-testnet optimism-sepolia plasma-testnet robinhood-testnet
-        rootstock-testnet sei-testnet soneium-minato tempo-moderato unichain-sepolia zora-sepolia)
+        alpen-testnet arc-testnet berachain-bepolia celo-sepolia ethereum-hoodi
+        gnosis-chiado ink-sepolia linea-sepolia mantle-sepolia mode-sepolia monad-testnet opbnb-testnet optimism-sepolia plasma-testnet robinhood-testnet
+        sei-testnet soneium-minato tempo-moderato unichain-sepolia zora-sepolia)
 
       assert Enum.sort(Map.keys(chains)) == Enum.sort(Map.keys(shipped) ++ line_only)
 
@@ -896,14 +896,11 @@ defmodule Lasso.Config.ProviderLineTest do
             {"alchemy", "polygon", "https://polygon-mainnet.g.alchemy.com/v2/K",
              "wss://polygon-mainnet.g.alchemy.com/v2/K"},
             {"alchemy", "polygon-amoy", "https://polygon-amoy.g.alchemy.com/v2/K", nil},
-            {"alchemy", "rootstock-testnet", "https://rootstock-testnet.g.alchemy.com/v2/K", nil},
             {"alchemy", "pharos", "https://pharos-mainnet.g.alchemy.com/v2/K", nil},
             {"drpc", "alpen-testnet", "https://lb.drpc.live/alpen-testnet/K", nil},
             {"drpc", "berachain-bepolia", "https://lb.drpc.live/berachain-bepolia/K", nil},
             {"drpc", "plasma-testnet", "https://lb.drpc.live/plasma-testnet/K", nil},
             {"drpc", "zora-sepolia", "https://lb.drpc.live/zora-sepolia/K", nil},
-            {"alchemy", "zksync-testnet", "https://zksync-testnet.g.alchemy.com/v2/K",
-             "wss://zksync-testnet.g.alchemy.com/v2/K"},
             {"drpc", "ethereum-hoodi", "https://lb.drpc.live/hoodi/K",
              "wss://lb.drpc.org/hoodi/K"},
             {"drpc", "astar", "https://lb.drpc.live/astar/K", "wss://lb.drpc.org/astar/K"},
@@ -912,8 +909,6 @@ defmodule Lasso.Config.ProviderLineTest do
             {"drpc", "frax", "https://lb.drpc.live/fraxtal/K", "wss://lb.drpc.org/fraxtal/K"},
             {"alchemy", "zora", "https://zora-mainnet.g.alchemy.com/v2/K",
              "wss://zora-mainnet.g.alchemy.com/v2/K"},
-            {"alchemy", "rootstock", "https://rootstock-mainnet.g.alchemy.com/v2/K",
-             "wss://rootstock-mainnet.g.alchemy.com/v2/K"},
             {"ankr", "bsc-testnet", "https://rpc.ankr.com/bsc_testnet_chapel/K", nil},
             {"ankr", "plasma", "https://rpc.ankr.com/plasma/K", "wss://rpc.ankr.com/plasma/ws/K"},
             {"dwellir", "bsc-testnet", "https://api-bsc-testnet-full.n.dwellir.com/K",
