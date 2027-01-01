@@ -284,6 +284,8 @@ defmodule Lasso.Config.Backend.File do
              chains_data = ProviderLine.expand(body, meta["slug"]),
              :ok <- FileSchema.validate_body!(chains_data),
              {:ok, chains} <- parse_chains_data(chains_data, meta["slug"], meta["strategy"]) do
+          chains = mark_sleeping(chains, ProviderLine.sleeping_chains(body, meta["slug"]))
+
           {:ok,
            %{
              scope: :system,
@@ -309,9 +311,12 @@ defmodule Lasso.Config.Backend.File do
     with {:ok, yaml_data} <- YamlElixir.read_from_string(content),
          slug = legacy_slug(yaml_data),
          :ok <- warn_left_out(yaml_data, slug, warn?),
+         sleeping = ProviderLine.sleeping_chains(yaml_data, slug),
          yaml_data = ProviderLine.expand(yaml_data, slug),
          :ok <- FileSchema.validate_legacy!(yaml_data),
          {:ok, chains} <- parse_chains_data(yaml_data, slug, yaml_data["strategy"]) do
+      chains = mark_sleeping(chains, sleeping)
+
       {:ok,
        %{
          scope: :system,
@@ -326,6 +331,13 @@ defmodule Lasso.Config.Backend.File do
          chains: chains
        }}
     end
+  end
+
+  defp mark_sleeping(chains, []), do: chains
+
+  defp mark_sleeping(chains, names) do
+    Lasso.Providers.ChainSleep.enable()
+    Map.new(chains, fn {name, chain} -> {name, %{chain | sleeps: name in names}} end)
   end
 
   defp warn_left_out(_body, _slug, false), do: :ok

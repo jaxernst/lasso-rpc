@@ -25,6 +25,7 @@ defmodule Lasso.Config.ProviderLineTest do
         else: System.delete_env("LASSO_PROVIDERS")
 
       System.delete_env("LINE_TEST_KEY")
+      TestHelper.forget_chain_sleep()
     end)
 
     System.delete_env("LASSO_PROVIDERS")
@@ -267,6 +268,66 @@ defmodule Lasso.Config.ProviderLineTest do
       chains = loaded!(ctx.tmp_dir, "ordered").chains
       assert chains["ethereum"].strategy == :priority
       assert chains["base"].strategy == :fastest
+    end
+  end
+
+  describe "which chains sleep" do
+    test "every LASSO_PROVIDERS chain, a profile's chains without providers of their own, and nothing else",
+         ctx do
+      System.put_env("LINE_TEST_KEY", @key)
+
+      write!(ctx.tmp_dir, "keyed", """
+      providers:
+        - infura://${LINE_TEST_KEY}
+      chains:
+        base:
+          block_time_ms: 1000
+        ethereum:
+          providers:
+            - id: my_node
+              url: https://my-node.example/rpc
+      """)
+
+      write!(ctx.tmp_dir, "typed", """
+      chains:
+        base:
+          chain_id: 8453
+          providers:
+            - id: my_node
+              url: https://my-node.example/rpc
+      """)
+
+      sleeps = fn slug ->
+        for {name, chain} <- profile!(ctx.tmp_dir, slug).chains, chain.sleeps, do: name
+      end
+
+      assert "base" in sleeps.("keyed")
+      assert "unichain" in sleeps.("keyed")
+      refute "ethereum" in sleeps.("keyed")
+      assert sleeps.("typed") == []
+
+      System.put_env("LASSO_PROVIDERS", "drpc://#{@other},public")
+      shipped_dir(ctx)
+      assert Enum.sort(sleeps.("public")) == Enum.sort(Map.keys(shipped_chains()))
+    end
+
+    test "a chain matched by chain id sleeps under that id", ctx do
+      write!(ctx.tmp_dir, "keyed", """
+      providers: [alchemy://#{@key}]
+      chains:
+        my-base:
+          chain_id: 8453
+        base:
+          chain_id: 84532
+      """)
+
+      chains = profile!(ctx.tmp_dir, "keyed").chains
+
+      assert %{chain_id: 8453, sleeps: true} = chains["my-base"]
+      assert url(chains["my-base"], "alchemy") == "https://base-mainnet.g.alchemy.com/v2/#{@key}"
+      assert %{chain_id: 84532, sleeps: true} = chains["base"]
+      assert url(chains["base"], "alchemy") == "https://base-sepolia.g.alchemy.com/v2/#{@key}"
+      refute Map.has_key?(chains, "base-sepolia")
     end
   end
 

@@ -7,7 +7,7 @@ defmodule Lasso.Fleet.Publisher do
   alias Lasso.Config.ConfigStore
   alias Lasso.Core.Streaming.InstanceSubscriptionManager
   alias Lasso.Fleet.{ConfigView, Projection, Reconciler, Runtime, Source, Tables}
-  alias Lasso.Providers.Catalog
+  alias Lasso.Providers.{Catalog, ChainSleep}
   alias Lasso.RPC.{AttemptProjection, RequestAggregate}
   alias Lasso.RPC.Transport.WebSocket.Connection
 
@@ -409,6 +409,7 @@ defmodule Lasso.Fleet.Publisher do
       AttemptProjection.commit_routes(generation, routes)
       Lasso.BlockSync.Registry.clear_scoped_head_snapshots()
       Lasso.BlockSync.Registry.publish_head_lags(snapshot.routing_plans)
+      ChainSleep.released(for {{_, chain, _, id}, _, _} <- removed, uniq: true, do: {chain, id})
       announce_websocket_routes(fleet)
       if map_size(stopped) > 0, do: Runtime.physical_retirement_barrier()
 
@@ -476,11 +477,7 @@ defmodule Lasso.Fleet.Publisher do
   end
 
   defp report_warnings(fleet, previous) do
-    published =
-      case previous do
-        %{fleet: %{profiles: profiles}} -> profiles
-        _none -> %{}
-      end
+    published = published_profiles(previous)
 
     for warning <- fleet.warnings do
       case warning do
@@ -524,6 +521,9 @@ defmodule Lasso.Fleet.Publisher do
       end
     end
   end
+
+  defp published_profiles(%{fleet: %{profiles: profiles}}), do: profiles
+  defp published_profiles(_none), do: %{}
 
   defp publication_barrier(phase, generation) do
     case Application.get_env(:lasso, :catalog_publication_barrier) do
