@@ -106,25 +106,30 @@ defmodule Lasso.Test.Harness.Fleet do
     end
   end
 
+  # The system can hand a later test the port of a stopped upstream, and the node keys breaker
+  # and learned state by URL, so the path names the test and upstream to keep a test from
+  # inheriting an earlier one's.
+  #
   # Under the trace differential every run must see the same URLs, so upstreams take ports in
   # turn from the block the run was given instead of port 0. Each test starts at its own
   # offset, so a test that starts more or fewer upstreams leaves the ports of the tests after
   # it alone. A port another process holds is skipped for the next one; the path keeps the
   # upstream's draw, and the recording names the port by the upstream, so a skip changes
-  # nothing two runs compare. Ports repeat across tests, so the path names the test and
-  # upstream: the node keys breaker and learned state by URL, and a later test must not
-  # inherit an earlier one's.
+  # nothing two runs compare.
   defp address do
-    case System.get_env("LASSO_DIFF_PORTS") do
-      nil ->
-        {[0], ""}
+    {test, count} = Lasso.Test.Harness.Unique.sequence(:port)
 
-      base ->
-        base = String.to_integer(base)
-        {test, count} = Lasso.Test.Harness.Unique.sequence(:port)
-        first = test * 16 + count
-        {Enum.map(0..498, &(base + rem(first + &1, 499))), "/u#{test}-#{count}"}
-    end
+    ports =
+      case System.get_env("LASSO_DIFF_PORTS") do
+        nil ->
+          [0]
+
+        base ->
+          first = test * 16 + count
+          Enum.map(0..498, &(String.to_integer(base) + rem(first + &1, 499)))
+      end
+
+    {ports, "/u#{test}-#{count}"}
   end
 
   @impl true

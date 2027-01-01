@@ -95,7 +95,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   alias Lasso.Core.Transport.UpstreamResponse
   alias Lasso.Core.Transport.UpstreamResponse.Validated
   alias Lasso.JSONRPC.Error, as: JError
-  alias Lasso.Providers.{Catalog, SocketSupervisor}
+  alias Lasso.Providers.{Catalog, ChainSleep, SocketSupervisor}
   alias Lasso.RPC.{ProviderCapacity, Response}
   alias Lasso.RPC.Transport.WebSocket.{Client, Endpoint, Handler}
   alias LassoCore.Classify.RetryAfter
@@ -194,9 +194,15 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       connection_stable: false,
       last_close: nil,
       last_reply_us: nil,
-      connection_id: nil
+      connection_id: nil,
+      # Why a socket with no connection and no retry timer isn't connecting: nil, :asleep (held
+      # back until its chain wakes), :unpublished (until its first publication says who uses
+      # it), :parked (the upstream refused permanently), or {:spread, timer} (waiting out
+      # the startup spread). A connect clears it.
+      held: nil
     }
 
+    Phoenix.PubSub.subscribe(Lasso.PubSub, Lasso.Topics.chain_sleep())
     write_ws_status(state, :connecting)
     {:ok, state, {:continue, :start}}
   end
@@ -310,13 +316,95 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   # sibling sockets to the same CDN. When the jitter window is 0 (e.g. in tests) it
   # connects immediately.
   defp start_connecting(state) do
+    unless_asleep(state, fn -> start_jittered(state) end)
+  end
+
+  defp fleet_published(state) do
+    cond do
+      state.connected ->
+        {:noreply, announce_connected_profiles(state)}
+
+      state.connection == nil and state.reconnect_ref == nil and
+          not match?({:spread, _}, state.held) ->
+        start_connecting(state)
+
+      true ->
+        {:noreply, state}
+    end
+  end
+
+  # Runs `fun`, a connect, unless every chain using this socket sleeps or its first publication
+  # hasn't said who uses it. Then a live connection closes, after failing its requests in flight
+  # as retriable, and restarts idle; a connect not yet started is held. A pending retry stays as
+  # it is, so its wait is never shortened.
+  defp unless_asleep(%{held: :parked} = state, _fun), do: {:noreply, state}
+
+  defp unless_asleep(state, fun) do
+    case sleep_state(state) do
+      :awake ->
+        fun.()
+
+      :asleep when is_pid(state.connection) ->
+        close_asleep(state)
+
+      _ when state.reconnect_ref != nil ->
+        {:noreply, state}
+
+      :asleep ->
+        write_ws_status(state, :disconnected)
+        {:noreply, hold(state, :asleep)}
+
+      :unpublished ->
+        {:noreply, hold(state, :unpublished)}
+    end
+  end
+
+  defp close_asleep(state) do
+    error =
+      JError.new(-32_000, "WebSocket closed: chain asleep",
+        provider_id: state.endpoint.id,
+        transport: :ws,
+        retriable?: true,
+        breaker_penalty?: false
+      )
+
+    {:stop, {:shutdown, :asleep}, cleanup_pending_requests(state, error)}
+  end
+
+  defp hold(state, why) do
+    with {:spread, timer} <- state.held, do: Process.cancel_timer(timer)
+    %{state | held: why}
+  end
+
+  defp sleep_state(state) do
+    case ChainSleep.enabled?() && profiles(state) do
+      false ->
+        :awake
+
+      [] ->
+        :unpublished
+
+      profiles ->
+        if Enum.any?(profiles, &ChainSleep.awake?(&1, state.endpoint.chain_id)),
+          do: :awake,
+          else: :asleep
+    end
+  end
+
+  defp serves?(state, {profile, chain_id}),
+    do: chain_id == state.endpoint.chain_id and profile in profiles(state)
+
+  defp profiles(state),
+    do: for(id <- state.attached, profile <- Catalog.get_instance_refs(id), do: profile)
+
+  defp start_jittered(state) do
     case startup_jitter_ms() do
       0 ->
         {:noreply, state, {:continue, :connect}}
 
       max ->
         timer = Process.send_after(self(), :initial_connect, :rand.uniform(max))
-        {:noreply, %{state | reconnect_ref: timer}}
+        {:noreply, hold(state, {:spread, timer})}
     end
   end
 
@@ -432,6 +520,9 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   @impl true
   def handle_continue(:start, state), do: start_connecting(state)
+
+  def handle_continue(:connect, %{held: held} = state) when held != nil,
+    do: handle_continue(:connect, hold(state, nil))
 
   def handle_continue(:connect, state) do
     # Check circuit state manually instead of using CircuitBreaker.call
@@ -1150,22 +1241,47 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     {:noreply, increment_transport_diagnostic(state, :stale_send_confirmation)}
   end
 
-  def handle_info(:initial_connect, state),
-    do: handle_continue(:connect, %{state | reconnect_ref: nil})
+  def handle_info(:initial_connect, %{held: {:spread, _}} = state) do
+    state = %{state | held: nil}
+    unless_asleep(state, fn -> handle_continue(:connect, state) end)
+  end
 
-  def handle_info(:fleet_published, state) do
-    state = announce_attached(state, SocketSupervisor.attached(state.socket_id, state.attached))
+  # A spread timer cancelled after it fired.
+  def handle_info(:initial_connect, state), do: {:noreply, state}
+
+  # Only a chain this socket serves counts. A sleep closes the socket once none of its chains
+  # is awake. A wake redials only a socket held back because it was asleep, never one parked
+  # or waiting to retry; a subscription's wake also skips the startup spread.
+  def handle_info({:chain_sleep, key, origin}, state) do
+    sleep = sleep_state(state)
 
     cond do
-      state.connected ->
-        {:noreply, announce_connected_profiles(state)}
+      key != :all and not serves?(state, key) ->
+        {:noreply, state}
 
-      state.connection == nil and state.reconnect_ref == nil ->
-        start_connecting(state)
+      sleep == :asleep and is_pid(state.connection) ->
+        close_asleep(state)
+
+      sleep != :awake ->
+        {:noreply, state}
+
+      state.held == :asleep and origin != :subscription ->
+        start_jittered(hold(state, nil))
+
+      origin == :subscription and state.held not in [nil, :parked] ->
+        {:noreply, state, {:continue, :connect}}
 
       true ->
         {:noreply, state}
     end
+  end
+
+  def handle_info(:fleet_published, state) do
+    state = announce_attached(state, SocketSupervisor.attached(state.socket_id, state.attached))
+
+    # A reload after an upstream credential fix permits one retry, at the next wake if asleep.
+    state = if state.held == :parked, do: hold(state, nil), else: state
+    unless_asleep(state, fn -> fleet_published(state) end)
   end
 
   def handle_info(
@@ -1741,7 +1857,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
     # Clear the reconnect timer ref since it's already fired
     state = %{state | reconnect_ref: nil}
-    {:noreply, state, {:continue, :connect}}
+    unless_asleep(state, fn -> {:noreply, state, {:continue, :connect}} end)
   end
 
   def handle_info({:reconnect, :idle_timeout}, %{connected: true} = state) do
@@ -1760,7 +1876,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     )
 
     state = %{state | reconnect_ref: nil}
-    {:noreply, state, {:continue, :connect}}
+    unless_asleep(state, fn -> {:noreply, state, {:continue, :connect}} end)
   end
 
   # Connection has been stable for the grace period - now safe to reset reconnect_attempts
@@ -1934,6 +2050,8 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     if state.reconnect_ref do
       Process.cancel_timer(state.reconnect_ref)
     end
+
+    with {:spread, timer} <- state.held, do: Process.cancel_timer(timer)
 
     if state.stability_timer_ref do
       Process.cancel_timer(state.stability_timer_ref)
@@ -2167,7 +2285,8 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   # Connection recovery is distinct from whether a failed RPC may be retried.
   # A too-large message, for example, must not permanently park future WS traffic.
-  defp schedule_close_recovery(state, :terminal), do: state
+  defp schedule_close_recovery(state, :terminal),
+    do: state |> cancel_pending_reconnect() |> hold(:parked)
 
   defp schedule_close_recovery(state, :rate_limited),
     do: schedule_reconnect_after(state, @default_rate_limit_delay_ms, :rate_limited)

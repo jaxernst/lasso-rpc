@@ -220,6 +220,14 @@ defmodule Lasso.ConfiguredValuesReplyTest do
     end
   end
 
+  for userinfo <- [":@", "@"] do
+    test "a provider whose URL has an empty user, #{userinfo}, is published and serves", ctx do
+      register(ctx, [{:first, "/v3", 1}], unquote(userinfo))
+
+      assert http(ctx.chain, "eth_getBalance", @balance)["result"] == "0x64"
+    end
+  end
+
   test "an HTTP error reply carries <redacted> for the Basic credential of a URL password", ctx do
     basic = Base.encode64("lasso:" <> ctx.first.key)
     register(ctx, [{:first, "/v3", 1}], "lasso:#{ctx.first.key}@")
@@ -322,7 +330,7 @@ defmodule Lasso.ConfiguredValuesReplyTest do
 
   test "a revert keeps its code 3 data byte for byte", ctx do
     register(ctx, [{:first, "/v3/#{ctx.first.key}?apikey=#{ctx.first.key}", 1}])
-    revert = "0x08c379a0" <> ctx.first.key
+    revert = revert("ERC20: transfer amount exceeds balance")
     answer(ctx, :first, {3, "execution reverted", revert})
 
     reply = http(ctx.chain, "eth_call", @call)
@@ -330,6 +338,42 @@ defmodule Lasso.ConfiguredValuesReplyTest do
     assert %{"code" => 3, "data" => ^revert, "message" => message} = reply["error"]
     assert message =~ "path=/v3/<redacted>"
     refute message =~ ctx.first.key
+  end
+
+  test "a revert that echoes configured values stays hex of the same length without them", ctx do
+    register(ctx, [{:first, "/v3/#{ctx.first.key}?apikey=#{ctx.first.key}", 1}])
+    %{key: key, header: header} = ctx.first
+    stars = &String.duplicate("*", byte_size(&1))
+
+    for {sent, returned} <- [
+          {revert("bad key #{key} #{header}"),
+           revert("bad key #{stars.(key)} #{stars.(header)}")},
+          {"0xdeadbeef" <> key, "0xdeadbeef" <> String.duplicate("2a", 16)}
+        ] do
+      answer(ctx, :first, {3, "execution reverted", sent})
+
+      assert %{"code" => 3, "data" => ^returned} = http(ctx.chain, "eth_call", @call)["error"]
+    end
+  end
+
+  test "a revert under another error code stays decodable without the configured value", ctx do
+    register(ctx, [{:first, "/v3/#{ctx.first.key}", 1}])
+    header = ctx.first.header
+    sent = revert("bad credential " <> header)
+    returned = revert("bad credential " <> :binary.copy("*", byte_size(header)))
+    answer(ctx, :first, {-32_000, "upstream error", sent})
+
+    reply = http(ctx.chain, "eth_call", @call)
+    assert %{"code" => -32_000, "data" => ^returned} = reply["error"]
+  end
+
+  test "a revert that echoes a plain word auth header is covered", ctx do
+    ctx = put_in(ctx.first.header, "dummy-auth-word")
+    register(ctx, [{:first, "/v3", 1}])
+    answer(ctx, :first, {3, "execution reverted", revert("bad key dummy-auth-word")})
+    returned = revert("bad key ***************")
+
+    assert %{"code" => 3, "data" => ^returned} = http(ctx.chain, "eth_call", @call)["error"]
   end
 
   test "a rate limit still rests the provider and fails over to the next one", ctx do
@@ -378,6 +422,16 @@ defmodule Lasso.ConfiguredValuesReplyTest do
   defp binaries([head | tail]), do: binaries(head) ++ binaries(tail)
   defp binaries(term) when is_tuple(term), do: term |> Tuple.to_list() |> binaries()
   defp binaries(_term), do: []
+
+  # The ABI encoding of a Solidity `Error(string)` revert.
+  defp revert(reason) do
+    size = byte_size(reason)
+    word = &(&1 |> Integer.to_string(16) |> String.downcase() |> String.pad_leading(64, "0"))
+    text = Base.encode16(reason, case: :lower)
+
+    "0x08c379a0" <>
+      word.(32) <> word.(size) <> String.pad_trailing(text, 64 * ceil(size / 32), "0")
+  end
 
   defp made_up do
     %{

@@ -122,6 +122,7 @@ defmodule LassoWeb.Dashboard.Components.ChainDetailsPanel do
     <div class="flex h-full flex-col text-gray-200 overflow-hidden" id={"chain-details-#{@chain}"}>
       <.chain_header
         chain={@chain}
+        asleep={asleep?(@selected_profile, @chain_config)}
         chain_config={@chain_config}
         consensus_height={@consensus_height}
         chain_metrics={@filtered_chain_metrics}
@@ -156,7 +157,14 @@ defmodule LassoWeb.Dashboard.Components.ChainDetailsPanel do
     """
   end
 
+  # A chain set up by a provider line sleeps until a client needs it.
+  defp asleep?(profile, %Lasso.Config.ChainConfig{sleeps: true} = chain),
+    do: not Lasso.Providers.ChainSleep.awake?(profile, chain)
+
+  defp asleep?(_profile, _chain), do: false
+
   attr(:chain, :string, required: true)
+  attr(:asleep, :boolean, default: false)
   attr(:chain_config, :map, default: nil)
   attr(:consensus_height, :integer, default: nil)
   attr(:chain_metrics, :map, required: true)
@@ -179,7 +187,14 @@ defmodule LassoWeb.Dashboard.Components.ChainDetailsPanel do
         <h3 class="text-3xl font-bold text-white tracking-tight capitalize">
           {Helpers.get_chain_display_name(@chain_config, @chain)}
         </h3>
-        <DetailPanelComponents.status_badge status={@status} />
+        <span
+          :if={@asleep}
+          class="rounded-full border border-gray-600 px-2 py-0.5 text-xs text-gray-400"
+          title="No block checks until a request arrives"
+        >
+          asleep
+        </span>
+        <DetailPanelComponents.status_badge :if={!@asleep} status={@status} />
       </div>
 
       <div class="flex items-center gap-3 text-sm relative z-10">

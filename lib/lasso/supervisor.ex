@@ -208,6 +208,9 @@ defmodule Lasso.Supervisor do
       # DynamicSupervisor for per-chain probe coordinators
       {DynamicSupervisor, name: Lasso.Providers.ProbeSupervisor, strategy: :one_for_one},
 
+      # Which provider-line chains are awake
+      Lasso.Providers.ChainSleep,
+
       # Profile-scoped chain supervisor for (profile, chain) pairs
       Lasso.ProfileChainSupervisor,
 

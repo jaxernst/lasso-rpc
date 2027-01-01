@@ -9,7 +9,7 @@ defmodule Lasso.Providers.Readiness do
   `check_chain/2` is the strict upstream-backed check for one profile and chain.
   """
   alias Lasso.Config.ConfigStore
-  alias Lasso.Providers.{CandidateListing, Catalog, InstanceState}
+  alias Lasso.Providers.{CandidateListing, Catalog, ChainSleep, InstanceState}
   alias Lasso.RPC.{ChainState, RoutingPlan, SelectionFilters}
 
   @doc "Reports whether this replica has loaded configuration, published its catalog, and joined a configured cluster."
@@ -75,6 +75,9 @@ defmodule Lasso.Providers.Readiness do
             provider_ids: Enum.map(candidates, & &1.instance_id)
           )
         ) ->
+          nil
+
+        not ChainSleep.awake?(profile, chain_id) or ChainSleep.settling?(profile, chain_id) ->
           nil
 
         true ->
