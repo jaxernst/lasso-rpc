@@ -25,7 +25,7 @@ defmodule Lasso.RPC.RequestPipeline do
   alias Lasso.Config.ChainConfig
   alias Lasso.Core.Request.{ExecutionScope, RequestOwner, TransactionConfirmation}
   alias Lasso.Core.Support.CircuitBreaker
-  alias Lasso.Core.Support.CircuitBreaker.AdmissionReceipt
+  alias Lasso.Core.Support.CircuitBreaker.{AdmissionReceipt, Snapshot}
   alias Lasso.Core.Support.{ConfiguredValues, CredentialHealth, LogRangeLimit}
   alias Lasso.JSONRPC.Error, as: JError
 
@@ -793,10 +793,10 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   @doc """
-  Whether missing-block recovery's own pick from `routes` can't be sent the request now: its circuit
-  isn't closed, it is rate limited, or it doesn't take the request. An instance the request already
-  tried is passed over, as recovery passes over it. True too when none of `routes` is left. False
-  when that can't be told without opening a channel.
+  Whether missing-block recovery's own pick from `routes` can't be sent the request now: its one
+  half-open trial is taken, it is rate limited, or it doesn't take the request. An instance the
+  request already tried is passed over, as recovery passes over it. True too when none of `routes` is
+  left. False when that can't be told without opening a channel.
   """
   @spec recovery_blocked?([{String.t(), :http | :ws}], map()) :: boolean()
   def recovery_blocked?(routes, %{rest: %CandidateCursor{} = cursor, ctx: ctx}) do
@@ -816,11 +816,29 @@ defmodule Lasso.RPC.RequestPipeline do
 
         if {instance_id, transport} in routes and
              not RequestContext.attempted_instance?(ctx, instance_id, transport),
-           do: not ready?(channel, ctx),
+           do: not (takes?(channel, ctx) and recovery_admitted?(channel)),
            else: blocked?(rest, routes, ctx)
 
       none ->
         none == :done
+    end
+  end
+
+  # A half-open circuit closes only on a request that reports to it, which recovery's does and
+  # `light`'s question doesn't. So recovery keeps its turn while the one trial is free, or when Lasso
+  # can't tell. Another request may still take the trial first.
+  defp recovery_admitted?(%{instance_id: instance_id, transport: transport}) do
+    case InstanceState.read_candidate_gate(instance_id, transport) do
+      {:closed, false} -> true
+      {:half_open, false} -> trial_free?({instance_id, transport})
+      _gate -> false
+    end
+  end
+
+  defp trial_free?(route) do
+    case Snapshot.lookup(CircuitBreaker.owner(route)) do
+      {:ok, circuit} -> circuit.half_open_inflight < circuit.half_open_capacity
+      :missing -> true
     end
   end
 
@@ -871,12 +889,16 @@ defmodule Lasso.RPC.RequestPipeline do
   def capture_current?(_ctx), do: false
 
   defp ready?(%{instance_id: instance_id, transport: transport} = channel, ctx) do
+    takes?(channel, ctx) and
+      InstanceState.read_candidate_gate(instance_id, transport) == {:closed, false}
+  end
+
+  defp takes?(%{instance_id: instance_id, transport: transport} = channel, ctx) do
     %{"method" => method, "params" => params} = ctx.rpc_request
 
     not RequestContext.attempted_instance?(ctx, instance_id, transport) and
       not learned_method_refused?(ctx, channel) and
-      AdapterFilter.validate_params(channel, method, params) == :ok and
-      InstanceState.read_candidate_gate(instance_id, transport) == {:closed, false}
+      AdapterFilter.validate_params(channel, method, params) == :ok
   end
 
   @compile {:inline, finish: 2}

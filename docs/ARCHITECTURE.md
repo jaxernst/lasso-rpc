@@ -822,12 +822,17 @@ When the missing-block rule would ask about the same answer, it does, under its 
 would pick can't be sent the request now. That look follows the rule's own order over its own
 routes, opens no channel and takes no circuit trial or budget. If a channel it needs isn't open, it
 can't tell, and the rule keeps its turn. The rule picks by block height and routing order alone, so
-its pick may not serve logs, may refuse the range, or may be rate limited or on a half-open circuit.
-`off` would still try a rate-limited or half-open pick, as a last resort. `light` asks a provider
-that is ready instead of one that probably isn't, and the missing-block rule doesn't run after a
-question that was sent. When none was, the rule runs as it does at `off`, but with what is left of
-the request's time and its 16 candidate admissions. Each provider refused before the send used one,
-so after many refusals the rule may have none left and send nothing.
+its pick may not serve logs, may refuse the range, or may be rate limited. `off` would still try a
+rate-limited pick, as a last resort. `light` asks a provider that is ready instead of one that
+probably isn't, and the missing-block rule doesn't run after a question that was sent. When none was,
+the rule runs as it does at `off`, but with what is left of the request's time and its 16 candidate
+admissions. Each provider refused before the send used one, so after many refusals the rule may have
+none left and send nothing.
+
+A pick on a half-open circuit is left to the rule while the circuit's one trial is free. The rule's
+question reports to the circuit, so it can close it, and `light`'s can't. Over a WebSocket, little
+else would. The look doesn't reserve the trial: if another request takes it first, the rule is
+refused it and the first answer is served, as at `off`.
 
 Each answer looked at emits `[:lasso, :rpc, :log_gap]` once, with its result, reason, chain, the
 provider that gave it, whether a second provider was asked, and the wait. A served second answer

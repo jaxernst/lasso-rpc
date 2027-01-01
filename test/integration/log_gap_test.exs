@@ -70,6 +70,46 @@ defmodule Lasso.Integration.LogGapTest do
     end
   end
 
+  # The same provider over a WebSocket, with its `newHeads` feed.
+  defmodule Socket do
+    def init(req, state), do: {:cowboy_websocket, req, state}
+    def websocket_init(state), do: {:ok, state}
+
+    def websocket_handle({:text, raw}, state) do
+      %{"id" => id, "method" => method, "params" => params} = Jason.decode!(raw)
+
+      result =
+        case method do
+          "eth_chainId" ->
+            "0x" <> Integer.to_string(state.chain, 16)
+
+          "eth_getLogs" ->
+            send(state.observer, {:asked, state.name})
+            state.logs.(hd(params))
+
+          "eth_subscribe" ->
+            send(state.observer, {:subscribed, self()})
+            "heads"
+
+          _method ->
+            true
+        end
+
+      {:reply, {:text, Jason.encode!(%{jsonrpc: "2.0", id: id, result: result})}, state}
+    end
+
+    def websocket_handle(_frame, state), do: {:ok, state}
+
+    def websocket_info({:head, header}, state) do
+      params = %{subscription: "heads", result: header}
+      head = %{jsonrpc: "2.0", method: "eth_subscription", params: params}
+      {:reply, {:text, Jason.encode!(head)}, state}
+    end
+
+    def websocket_info(:drop, state), do: {:stop, state}
+    def websocket_info(_message, state), do: {:ok, state}
+  end
+
   setup do
     chain = 750_000_000 + rem(System.unique_integer([:positive]), 100_000_000)
     previous = Application.get_env(:lasso, :http_client)
@@ -891,34 +931,151 @@ defmodule Lasso.Integration.LogGapTest do
       end
     end
 
-    # A half-open circuit lets one trial through at a time, and "b" may be sent one request.
-    test "and looking at the one recovery picks takes neither its trial nor its budget", %{
-      chain: chain,
-      tip: tip
-    } do
-      whole = [row(tip, log())]
-      CircuitBreakerHelper.put_cooldown(50)
-      :ok = put_chain(chain, "light", %{background_observations: false})
-      one = %{request_budget: %{requests_per_second: 1, burst: 1}}
-      add_upstreams(chain, [{"a", []}, {"b", whole, one}, {"c", whole}])
-      behind(chain, tip)
-      breaker = {Providers.Catalog.lookup_instance_id("public", chain, "b"), :http}
-      CircuitBreaker.open(breaker)
-      half_open = fn -> CircuitBreaker.get_state(breaker).state == :half_open end
-      Eventually.assert_eventually(half_open)
+    for level <- ["off", "light"] do
+      # A half-open circuit lets one trial through at a time, and "b" may be sent one request, so a
+      # look that took either would leave recovery none.
+      test "and the one recovery picks is on a half-open circuit, at #{level}", %{
+        chain: chain,
+        tip: tip
+      } do
+        whole = [row(tip, log())]
+        one = %{request_budget: %{requests_per_second: 1, burst: 1}}
+        circuit = half_open(chain, unquote(level), tip, [{"b", whole, one}, {"c", whole}])
 
-      assert get_logs(chain, 1)["result"] == whole
-      assert_looked("a", :replaced, :none, true)
-      assert half_open.()
-      assert get_logs(chain, 1, "/rpc/provider/b/#{chain}")["result"] == whole
-      assert asked() == %{"a" => 1, "b" => 1, "c" => 1}
+        response = get_logs(chain, 1)
+        assert response["result"] == whole
+        assert response["lasso_meta"]["selected_provider"]["id"] == "b"
+        if unquote(level) == "light", do: assert_looked("a", :gap, :recovery, false)
+        assert asked() == %{"a" => 1, "b" => 1}
+        Eventually.assert_eventually(fn -> state(circuit) == :closed end)
+      end
 
-      flush()
+      # Neither a reconnect nor the heads that follow close the circuit: the first search does.
+      test "and the one recovery picks is a WebSocket on a half-open circuit, at #{level}", %{
+        chain: chain,
+        tip: tip
+      } do
+        whole = [row(tip, log())]
+        circuit = half_open_socket(chain, unquote(level), tip, fn _filter -> whole end)
 
-      # Once its circuit closes, "b" is recovery's to ask.
-      Eventually.assert_eventually(fn -> CircuitBreaker.get_state(breaker).state == :closed end)
-      get_logs(chain, 1)
-      assert_looked("a", :gap, :recovery, false)
+        for _ <- 1..2 do
+          assert get_logs(chain, 1)["result"] == whole
+          assert asked() == %{"a" => 1, "b over WebSocket" => 1}
+          if unquote(level) == "light", do: assert_looked("a", :gap, :recovery, false)
+          Eventually.assert_eventually(fn -> state(circuit) == :closed end)
+          flush()
+        end
+      end
+
+      for transport <- [:http, :ws] do
+        test "and other searches don't wait on a half-open trial over #{transport}, at #{level}",
+             %{
+               chain: chain,
+               tip: tip
+             } do
+          whole = [row(tip, log())]
+          {logs, held} = held_back(whole)
+
+          {circuit, asked} =
+            if unquote(transport) == :http do
+              upstreams = [{"b", logs}, {"c", whole}]
+              {half_open(chain, unquote(level), tip, upstreams), "b"}
+            else
+              {half_open_socket(chain, unquote(level), tip, logs), "b over WebSocket"}
+            end
+
+          trial = Task.async(fn -> get_logs(chain, 1) end)
+          assert_receive {:asked, ^asked}, 2_000
+          flush()
+
+          started = now_us()
+          others = for _ <- 1..3, do: Task.async(fn -> get_logs(chain, 1)["result"] end)
+          others = Task.await_many(others)
+          assert now_us() - started < 1_000_000
+
+          if unquote(level) == "light" do
+            assert others == [whole, whole, whole]
+            assert asked() == %{"a" => 3, "c" => 3}
+            for _ <- 1..3, do: assert_looked("a", :replaced, :none, true)
+          else
+            assert others == [[], [], []]
+            assert asked() == %{"a" => 3}
+          end
+
+          assert state(circuit) == :half_open
+          Agent.update(held, fn _ -> :answers end)
+          assert Task.await(trial)["result"] == whole
+          Eventually.assert_eventually(fn -> state(circuit) == :closed end)
+        end
+      end
+
+      # The trial has the request's own deadline, as at `off`.
+      test "and a half-open trial that hangs takes the request's time, at #{level}", %{
+        chain: chain,
+        tip: tip
+      } do
+        whole = [row(tip, log())]
+        {logs, _held} = held_back(whole)
+        half_open(chain, unquote(level), tip, [{"b", logs}, {"c", whole}])
+        time_out(1_500)
+        started = now_us()
+
+        assert get_logs(chain, 1)["result"] == []
+        assert (now_us() - started) in 1_300_000..2_000_000
+        assert asked() == %{"a" => 1, "b" => 1}
+      end
+
+      test "and another request takes the half-open trial after the look, at #{level}", %{
+        chain: chain,
+        tip: tip
+      } do
+        whole = [row(tip, log())]
+        {logs, held} = held_back(whole)
+        circuit = half_open(chain, unquote(level), tip, [{"b", logs}, {"c", whole}])
+        test = self()
+
+        observe([:lasso, :rpc, :null_recovery, :decision], fn _measurements, metadata ->
+          if metadata.result == :proposed do
+            pinned = Task.async(fn -> get_logs(chain, 1, "/rpc/provider/b/#{chain}") end)
+            Eventually.assert_eventually(fn -> trials(circuit) == 1 end)
+            send(test, {:pinned, pinned.pid})
+          end
+        end)
+
+        assert get_logs(chain, 1)["result"] == []
+        assert_received {:pinned, _pid}
+        assert asked() == %{"a" => 1, "b" => 1}
+        if unquote(level) == "light", do: assert_looked("a", :gap, :recovery, false)
+        Agent.update(held, fn _ -> :answers end)
+      end
+
+      for {label, rests?, cooldown_ms, state} <- [
+            {"an open circuit", false, 60_000, :open},
+            {"a half-open circuit and rate limited", true, 50, :half_open}
+          ] do
+        test "and the one recovery picks is on #{label}, at #{level}", %{chain: chain, tip: tip} do
+          whole = [row(tip, log())]
+          CircuitBreakerHelper.put_cooldown(unquote(cooldown_ms))
+          :ok = put_chain(chain, unquote(level), %{background_observations: false})
+          logs = if unquote(rests?), do: rests_once(whole), else: whole
+          add_upstreams(chain, [{"a", []}, {"b", logs}, {"c", whole}])
+          behind(chain, tip)
+          if unquote(rests?), do: get_logs(chain, 1, "/rpc/provider/b/#{chain}")
+          flush()
+          circuit = {instance(chain, "b"), :http}
+          CircuitBreaker.open(circuit)
+          Eventually.assert_eventually(fn -> state(circuit) == unquote(state) end)
+
+          if unquote(level) == "light" do
+            assert get_logs(chain, 1)["result"] == whole
+            assert_looked("a", :replaced, :none, true)
+            assert asked() == %{"a" => 1, "c" => 1}
+          else
+            assert get_logs(chain, 1)["result"] == if(unquote(rests?), do: whole, else: [])
+            refute Map.has_key?(asked(), "c")
+          end
+        end
+      end
     end
 
     # "x" and "x2" are one upstream under two names. Recovery skips the second once the first failed.
@@ -1390,6 +1547,87 @@ defmodule Lasso.Integration.LogGapTest do
 
     # In the same millisecond "a" would be known not to have the block, and be asked last.
     Process.sleep(2)
+  end
+
+  # Recovery's only pick is "b", on a half-open circuit.
+  defp half_open(chain, level, tip, upstreams) do
+    CircuitBreakerHelper.put_cooldown(50)
+    :ok = put_chain(chain, level, %{background_observations: false})
+    add_upstreams(chain, [{"a", []} | upstreams])
+    behind(chain, tip)
+    circuit = {instance(chain, "b"), :http}
+    CircuitBreaker.open(circuit)
+    Eventually.assert_eventually(fn -> state(circuit) == :half_open end)
+    circuit
+  end
+
+  # The same over a WebSocket, which has reconnected and sent the block's header since its circuit
+  # opened. "b" hasn't reached the block over HTTP.
+  defp half_open_socket(chain, level, tip, logs) do
+    previous = Application.get_env(:lasso, :ws_client_module)
+    Application.put_env(:lasso, :ws_client_module, Lasso.RPC.Transport.WebSocket.Client)
+    on_exit(fn -> Application.put_env(:lasso, :ws_client_module, previous) end)
+    CircuitBreakerHelper.put_cooldown(50)
+
+    ref = {__MODULE__, :socket, chain}
+    state = %{chain: chain, name: "b over WebSocket", logs: logs, observer: self()}
+    dispatch = :cowboy_router.compile([{:_, [{"/", Socket, state}]}])
+    {:ok, _} = :cowboy.start_clear(ref, [port: 0], %{env: %{dispatch: dispatch}})
+    on_exit(fn -> :cowboy.stop_listener(ref) end)
+
+    :ok = put_chain(chain, level, %{http_heads_interval_ms: 60_000})
+    socket = %{ws_url: "ws://b.localhost:#{:ranch.get_port(ref)}", subscribe_new_heads: true}
+    add_upstreams(chain, [{"a", []}, {"b", [], socket}, {"c", logs_of(tip)}], [])
+    b = instance(chain, "b")
+
+    assert_receive {:subscribed, first}, 10_000
+    circuit = CircuitBreaker.owner({b, :ws})
+    CircuitBreaker.open(circuit)
+    Eventually.assert_eventually(fn -> state(circuit) == :half_open end)
+    send(first, :drop)
+    assert_receive {:subscribed, second}, 20_000
+    assert second != first
+
+    open(chain, ["a", "b", "c"])
+    a = instance(chain, "a")
+    :ok = BlockSyncRegistry.put_height(chain, a, @tip - 1, :http)
+    Process.sleep(2)
+    hold(chain, "b", tip)
+    send(second, {:head, tip})
+
+    Eventually.assert_eventually(fn ->
+      match?({:ok, %{height: @tip}}, BlockSyncRegistry.get_observation(chain, b, :ws))
+    end)
+
+    {:ok, _} = TransportRegistry.get_channel("public", chain, "b", :ws)
+    Process.sleep(100)
+    assert state(circuit) == :half_open
+    flush()
+    circuit
+  end
+
+  defp logs_of(tip), do: [row(tip, log())]
+  defp state(circuit), do: CircuitBreaker.get_state(circuit).state
+
+  defp trials(circuit) do
+    {:ok, %{half_open_inflight: trials}} = CircuitBreaker.Snapshot.lookup(circuit)
+    trials
+  end
+
+  # Logs that come only once the agent is told to answer.
+  defp held_back(logs) do
+    held = start_supervised!({Agent, fn -> :waits end})
+
+    waits = fn _filter ->
+      Eventually.assert_eventually(
+        fn -> not Process.alive?(held) or Agent.get(held, & &1) == :answers end,
+        timeout: 10_000
+      )
+
+      logs
+    end
+
+    {waits, held}
   end
 
   defp hold(chain, provider, header) do
