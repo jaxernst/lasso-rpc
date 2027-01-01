@@ -380,7 +380,8 @@ defmodule LassoWeb.RPCController do
          Map.merge(item, %{
            chain: chain,
            arrived_us: started_at_us,
-           timeout_ms: opts.timeout_ms,
+           timeout_ms: method_timeout_ms(conn, chain, method),
+           client_timeout_ms: client_timeout_ms(conn),
            method: method,
            opts: %{opts | batch_item?: true, batch_position: item.index},
            params: params
@@ -398,7 +399,12 @@ defmodule LassoWeb.RPCController do
       item.chain,
       item.method,
       item.params,
-      %{item.opts | timeout_ms: timeout_ms}
+      %{
+        item.opts
+        | timeout_ms: timeout_ms,
+          client_deadline?: item.client_deadline?,
+          short_deadline?: item.short_deadline?
+      }
     )
   end
 
@@ -588,15 +594,32 @@ defmodule LassoWeb.RPCController do
   defp build_request_options(conn, chain, method, jsonrpc_id, opts) do
     transport_override = extract_transport_override(conn, method)
 
+    {timeout_ms, client_deadline?} =
+      Helpers.request_timeout(method_timeout_ms(conn, chain, method), client_timeout_ms(conn))
+
     RequestOptionsBuilder.from_conn(conn, method,
       strategy: extract_strategy(Keyword.put_new(opts, :conn, conn)),
       provider_override: extract_provider_override(conn, opts),
       failover_on_override: Keyword.get(opts, :failover_on_override, false),
       transport: transport_override,
-      timeout_ms: MethodPolicy.timeout_for(method, routing_profile(conn), chain),
+      timeout_ms: timeout_ms,
+      client_deadline?: client_deadline?,
+      short_deadline?: client_deadline?,
       jsonrpc_id: jsonrpc_id,
       jsonrpc_id_present?: Keyword.get(opts, :jsonrpc_id_present?, true)
     )
+  end
+
+  defp method_timeout_ms(conn, chain, method),
+    do: MethodPolicy.timeout_for(method, routing_profile(conn), chain)
+
+  # `conn.params` holds the JSON-RPC body too, so the parameter is read from the query alone.
+  defp client_timeout_ms(conn) do
+    Helpers.parse_timeout_ms(conn.query_params["timeout_ms"]) ||
+      conn
+      |> get_req_header("x-lasso-timeout-ms")
+      |> List.first()
+      |> Helpers.parse_timeout_ms()
   end
 
   defp extract_strategy(opts) do

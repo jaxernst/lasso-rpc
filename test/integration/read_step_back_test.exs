@@ -172,6 +172,23 @@ defmodule Lasso.ReadStepBackTest do
     assert asked() == [2, 3]
   end
 
+  test "a timeout under a client's own shorter timeout is not a hang", ctx do
+    publish(ctx, [%{"eth_getBalance" => @hang}, %{"eth_getBalance" => @answer}])
+    shortened = fn -> read("eth_getBalance", "?timeout_ms=1900") end
+
+    for _ <- 1..3 do
+      # Only a failed try reports how long it took, so `asked` counts p2's answers.
+      assert [{"p1", waited}] = sends(1, fn -> assert %{"result" => "0x10"} = shortened.() end)
+      # Half the method's own timeout, so without the client's this would count.
+      assert waited >= 1_000
+    end
+
+    assert asked() == [3, 3]
+
+    for _ <- 1..3, do: assert(%{"result" => "0x10"} = read())
+    assert asked() == [5, 6]
+  end
+
   test "a slow second route cut short after a hung first one keeps its place", ctx do
     publish(ctx, List.duplicate(%{"eth_getBalance" => @answer}, 3))
     script(1, "eth_getBalance", [], {:hold, :hang})
@@ -481,7 +498,7 @@ defmodule Lasso.ReadStepBackTest do
 
   defp timeouts(method), do: %{timeouts: %{method => 2_000}}
 
-  # The provider and the milliseconds of each of the `n` sends that `fun` makes.
+  # The provider and the milliseconds of each of the `n` sends that `fun` makes and that fail.
   defp sends(n, fun) do
     event = [:lasso, :rpc, :attempt, :terminal]
     test = self()

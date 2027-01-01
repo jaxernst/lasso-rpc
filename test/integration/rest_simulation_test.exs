@@ -27,10 +27,12 @@ defmodule Lasso.RestSimulationTest do
       request = Jason.decode!(body)
       [name, chain] = conn.path_info
       kind = Lasso.RestSimulationTest.kind(request["method"])
+      # Read before the test hears of the ask, so a mode it sets next can't change this answer.
+      mode = Agent.get(opts[:modes], &Map.get(&1, {name, kind}, :ok))
       send(opts[:observer], {:asked, name, chain, kind, System.monotonic_time(:millisecond)})
 
       mode =
-        case Agent.get(opts[:modes], &Map.get(&1, {name, kind}, :ok)) do
+        case mode do
           :hold ->
             send(opts[:observer], {:held, name, chain, self()})
 
@@ -68,9 +70,9 @@ defmodule Lasso.RestSimulationTest do
     def websocket_handle({:text, raw}, state) do
       request = Jason.decode!(raw)
       kind = Lasso.RestSimulationTest.kind(request["method"])
+      mode = Agent.get(state.modes, &Map.get(&1, {state.name, kind}, :ok))
       at = System.monotonic_time(:millisecond)
       send(state.observer, {:asked, state.name, state.chain, kind, at})
-      mode = Agent.get(state.modes, &Map.get(&1, {state.name, kind}, :ok))
 
       {_status, _headers, payload} =
         Lasso.RestSimulationTest.reply(mode, state.name, state.chain, kind)

@@ -101,6 +101,36 @@ defmodule Lasso.RPC.AttemptProjectionTest do
              before.usable_successes + 1
   end
 
+  test "a timeout under a shortened deadline is neutral, and other failures still count" do
+    generation = publish_routes(["projection-instance"])
+    id = identity("projection-instance", generation)
+    deadline = AttemptTerminal.Deadline.new(id, :dispatched, 30_000)
+    invalid = AttemptTerminal.InvalidResponse.new(id, :invalid_json, 10)
+    apply = fn event, at -> AttemptProjection.apply_control(%{event | emitted_at_us: at}) end
+
+    row = fn ->
+      @profile
+      |> AttemptProjection.scope_state(@chain_id)
+      |> AttemptProjection.route_state("projection-instance", :http)
+    end
+
+    assert :ok = apply.(success_event(100, "projection-instance", generation), 100)
+    before = row.()
+
+    shortened = AttemptProjection.new(deadline, "provider", "eth_call", :short_deadline)
+    assert :ok = apply.(shortened, 200)
+    assert row.().total_failures == before.total_failures
+    assert row.().consecutive_failures == before.consecutive_failures
+    assert row.().mean_latency_ms == before.mean_latency_ms
+
+    refused = AttemptProjection.new(invalid, "provider", "eth_call", :short_deadline)
+    assert :ok = apply.(refused, 300)
+    assert row.().total_failures == before.total_failures + 1
+
+    assert :ok = apply.(AttemptProjection.new(deadline, "provider", "eth_call"), 400)
+    assert row.().total_failures == before.total_failures + 2
+  end
+
   test "healthy one-attempt completion submits only its request terminal diagnostic" do
     parent = self()
 

@@ -171,6 +171,7 @@ Lasso OSS does not provide client authentication. Put it behind reverse-proxy au
 | `X-Lasso-Provider` | Override provider selection (same as `/provider/:id` route) |
 | `X-Lasso-Transport` | Force transport: `http` or `ws` |
 | `X-Lasso-Include-Meta` | Request observability metadata: `headers` or `body` |
+| `X-Lasso-Timeout-Ms` | Shorten the request's timeout, in whole milliseconds. See [Client timeout](#client-timeout) |
 
 ---
 
@@ -181,6 +182,26 @@ Lasso OSS does not provide client authentication. Put it behind reverse-proxy au
 | `include_meta` | `headers`, `body` | Return routing metadata with response |
 | `transport` | `http`, `ws` | Force transport selection |
 | `provider_override` or `provider_id` | provider ID | Override provider selection |
+| `timeout_ms` | whole milliseconds | Shorten the request's timeout. See [Client timeout](#client-timeout) |
+
+### Client timeout
+
+A client that won't wait as long as Lasso does can say so with the `timeout_ms` query parameter or the `X-Lasso-Timeout-Ms` header:
+
+```
+POST /rpc/ethereum?timeout_ms=800
+```
+
+- **It only shortens.** Each method has its own timeout, and the smaller of the two applies. It covers the whole request, failover included, and when it runs out the client gets a `-32007` timeout error. If a provider has already refused an `eth_getLogs` range by then, the client gets that `-32005` [range error](#error-codes) instead, because its advice is more useful.
+- **In a batch**, it applies to each item, counted from when the batch arrives, not from when the item starts. An item that waited 700 ms under an 800 ms timeout has 100 ms left. One still waiting when the time runs out is not sent and gets the same timeout error. The items already answered keep their answers.
+- **On a WebSocket**, put `timeout_ms` in the connection URL. It covers the requests on that connection, in batches too. The header isn't read there. `eth_subscribe` and `eth_unsubscribe` keep their normal timeouts. Clients setting up the same subscription can share one upstream attempt, and one client's short timeout would end it for the others.
+- **It shortens each provider's share too.** When another provider can take over, the first one gets only part of the request's time. Under a shorter timeout that part is shorter as well, so Lasso can leave a provider that would have answered in time, and the request can then fail later than that answer would have come. Leave room for a second attempt.
+- **It can shorten a log check.** With [`verify_logs: after`](LOG_VERIFICATION.md#answer-first-check-afterwards), a timeout below 550 ms leaves less time to check an answer after it's sent, so more checks can end unverified. The answer itself doesn't change.
+- **If both are sent**, the query parameter is used. A value that isn't a positive whole number is ignored.
+- **Browsers** should use the query parameter on cross-origin requests, because the header isn't in the default [CORS](#cors) list.
+- **It doesn't lower a provider's ranking.** When the client's timeout is below the method's, a provider that runs out of time isn't counted as failing or slow, nothing is learned about it from that timeout, and its circuit doesn't change. Its other errors still count.
+- **Late [batch](#batch-requests) items follow a 90% rule.** The batch's 8-second limit, or a client timeout equal to or above the method's, can still cut a late item short. If the item started with less than 90% of its method's timeout, running out of time doesn't count against the provider. With at least 90% it counts as usual, even though the item was cut slightly short, and a log check that runs out of time then counts against the provider it asked. This applies to batches with no client timeout too.
+- **If every client uses a short timeout**, a provider that connects but hangs can keep getting first tries until an ordinary request or one of Lasso's own checks shows the problem, and [neither is certain to](ARCHITECTURE.md#shortened-deadlines). Each request then loses part of its time to that provider before it can fail over. If the next provider needs more time than is left, the read can fail on every request.
 
 ---
 
@@ -312,7 +333,7 @@ curl -X POST http://localhost:4000/rpc/ethereum \
 
 Response preserves request order as a JSON array.
 
-Each item is validated and routed independently with its own execution deadline, which starts when the item starts running. At most four items run inside their deadlines at once. An item past its deadline frees its slot and still returns an answer that arrived in time. No deadline is later than 8 seconds after the batch arrived, or than its method's own timeout from then if that is longer. An item still waiting at that point is not sent and gets a retryable `-32005` error with `data.reason` `deadline_expired`; the finished answers are returned with it. A batch does not imply one provider or an atomic state snapshot. Valid notifications produce no response item; an all-notification batch returns HTTP 204.
+Each item is validated and routed independently with its own execution deadline, which starts when the item starts running. At most four items run inside their deadlines at once. An item past its deadline frees its slot and still returns an answer that arrived in time. No deadline is later than 8 seconds after the batch arrived, or than its method's own timeout from then if that is longer, and none passes a [client timeout](#client-timeout). An item still waiting at the batch's limit is not sent and gets a retryable `-32005` error with `data.reason` `deadline_expired`; one still waiting when a shorter client timeout runs out gets `-32007`. The finished answers are returned with it. A batch does not imply one provider or an atomic state snapshot. Valid notifications produce no response item; an all-notification batch returns HTTP 204.
 
 ### WebSocket batches
 
@@ -399,6 +420,7 @@ The `websocket_url` mirrors the HTTP request path — for example, a request to
 | `-32603` | Internal error |
 | `-32000` | Server error (for example, upstream rate limiting or exhausted routing), or a transaction send under a `sends` route that was sent to no upstream (`data.reason: "transaction_providers_unavailable"`); see [route errors](#route-errors-and-metadata). For `eth_subscribe`, `data.reason` says whether a retry can help; see [subscription errors](#subscription-errors) |
 | `-32005` | All eligible routes exhausted their configured outbound request budgets (`data.reason: "upstream_request_budget_exhausted"`, `data.retry_after_ms` gives the earliest refill; a raw, private or bundle send under a `sends` route returns `-32000` instead, see [route errors](#route-errors-and-metadata)), a local response-size/framing limit, or a known `eth_getLogs` range/result limit. The latter returns `data.reason: "log_range_too_large"` and `data.action: "reduce_block_range"`; retry with a narrower range. When Lasso's own response-size cap refuses a one-block or `blockHash` read, the action is `"narrow_filter"`; retry with a narrower address or topics filter. An upstream's refusal of such a read returns `-32006` without this advice, or the upstream's own error when its plan refuses it. Exhaustion preserves the range advice across later timeouts and rate limits, without their retry delays. `data.max_block_range` is a cap measured as `toBlock - fromBlock`, like `capabilities.limits.max_block_range`, or `null` when none is known; a `narrow_filter` error has no `max_block_range` key. Lasso's own response-size cap adds `data.limit_fired: "response_volume"`. When every provider's declared cap refuses the range and Lasso answers without a send, it is the largest declared cap, the widest range any provider serves. When upstreams refused the range after it was sent, it is the widest cap a refusing upstream stated, named only when narrower than the request; see [log range exhaustion](RPC_STANDARDS.md#log-range-exhaustion). These limits do not penalize upstream reliability. |
+| `-32007` | The request timed out, under its method's timeout or a shorter [client timeout](#client-timeout) |
 | `-32008` | Local transport capacity unavailable before dispatch; eligible routes may be retried |
 
 With `include_meta=body` or WebSocket metadata enabled, `budget_refusals` lists

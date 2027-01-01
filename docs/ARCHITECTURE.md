@@ -1310,7 +1310,7 @@ ProbeCoordinator implements exponential backoff for degraded instances to reduce
 **:priority**
 
 - Tries upstreams in their configured priority order
-- With the profile's `try_hung_providers_last`, off by default, a route that hangs on a method steps back for that method, on every client read this strategy orders, whichever URL it came by. Two client reads in a row that time out there, each after at least half the method's timeout, and get a result from another route put it behind the others for 10 seconds, also when the method's `routes` entry lists it first. If the other route returns an error, such as a revert, that hang isn't counted and the count isn't reset. Then one client read tries it first: any answer, an error included, brings it back, and another hang holds it for 10 more seconds. The read is chosen when its candidates are ordered, so one that never reaches the route, or whose client leaves, costs another 10 seconds. An answer outweighs every hang whose try began before it. The route still serves when the others can't, but as a last resort: a send to a route that hasn't stepped back keeps no time for those that have. It splits its time as usual while another route that hasn't stepped back can serve the read, and only when none is left does a slow answer get all the time left. A send to a stepped-back route, the read that tries it again included, splits its time as usual. The cost is a read whose first route hangs while a stepped-back one, its only alternative, has recovered: it fails, where the configured order would have served it. A read marks its stepped-back routes once, when its candidates are ordered. Each read takes the setting from its routing plan, so one that recaptures the plan after a reload may switch for its remaining tries. A read that runs with it off throughout keeps the configured order and writes nothing; one under way when it is turned off may still count a hang it saw before. The counts belong to the route, so the profiles with the setting on share them, and turning it off leaves them in place. Without this, every read of that method would first wait out its share of the timeout, because a circuit opens for a whole route and other methods' answers keep it closed. Only an answer within its try counts, over HTTP and WebSocket alike, because Lasso never uses a later one. So an upstream whose answers always come after the try steps back like one that hangs, and is still tried again every 10 seconds. Only client reads count or clear: Lasso's own requests, such as block polls and gap filling, do neither. Those, pinned reads, other strategies, sends and subscriptions are never reordered ([`Lasso.RPC.ReadStepBack`](../lib/lasso/core/selection/read_step_back.ex)).
+- With the profile's `try_hung_providers_last`, off by default, a route that hangs on a method steps back for that method, on every client read this strategy orders, whichever URL it came by. Two client reads in a row that time out there, each after at least half the method's timeout, and get a result from another route put it behind the others for 10 seconds, also when the method's `routes` entry lists it first. If the other route returns an error, such as a revert, that hang isn't counted and the count isn't reset. Nor is a timeout under a [shortened deadline](#shortened-deadlines). Then one client read tries it first: any answer, an error included, brings it back, and another hang holds it for 10 more seconds. The read is chosen when its candidates are ordered, so one that never reaches the route, or whose client leaves, costs another 10 seconds. An answer outweighs every hang whose try began before it. The route still serves when the others can't, but as a last resort: a send to a route that hasn't stepped back keeps no time for those that have. It splits its time as usual while another route that hasn't stepped back can serve the read, and only when none is left does a slow answer get all the time left. A send to a stepped-back route, the read that tries it again included, splits its time as usual. The cost is a read whose first route hangs while a stepped-back one, its only alternative, has recovered: it fails, where the configured order would have served it. A read marks its stepped-back routes once, when its candidates are ordered. Each read takes the setting from its routing plan, so one that recaptures the plan after a reload may switch for its remaining tries. A read that runs with it off throughout keeps the configured order and writes nothing; one under way when it is turned off may still count a hang it saw before. The counts belong to the route, so the profiles with the setting on share them, and turning it off leaves them in place. Without this, every read of that method would first wait out its share of the timeout, because a circuit opens for a whole route and other methods' answers keep it closed. Only an answer within its try counts, over HTTP and WebSocket alike, because Lasso never uses a later one. So an upstream whose answers always come after the try steps back like one that hangs, and is still tried again every 10 seconds. Only client reads count or clear: Lasso's own requests, such as block polls and gap filling, do neither. Those, pinned reads, other strategies, sends and subscriptions are never reordered ([`Lasso.RPC.ReadStepBack`](../lib/lasso/core/selection/read_step_back.ex)).
 
 Each strategy has a URL preset: `/fastest`, `/balanced-fast` (alias `/latency-weighted`),
 `/load-balanced` (alias `/round-robin`) and `/priority`, under both `/rpc/` and
@@ -1341,8 +1341,9 @@ failures say the same thing about each of them.
   `recovery_timeout`. If a request holding the half-open lease times out, it
   releases the lease and the circuit stays half-open. This keeps one caller's
   short budget from restarting the cooldown for everyone. A dispatched client
-  request or head poll that times out asks for an HTTP `eth_chainId` probe. Two
-  consecutive probe timeouts for the same upstream instance open its HTTP circuit.
+  request or head poll that times out asks for an HTTP `eth_chainId` probe, unless
+  a [shortened deadline](#shortened-deadlines) cut it off. Two consecutive probe
+  timeouts for the same upstream instance open its HTTP circuit.
 
 The cooldown is `recovery_timeout`, 1 second by default, plus up to 5% jitter.
 Every open starts the same cooldown. Half-open admits one leased attempt at a
@@ -1364,9 +1365,10 @@ circuit after three failures. While a connection-class circuit is half-open with
 its lease free, the route keeps its normal priority position, so ordinary requests
 can recover it even with background observations disabled. A refused connection
 says nothing about how the provider behaves once connected, so a half-open trial
-that connects and times out ends that priority, whatever the caller's budget, as
-it did when that timeout reopened the circuit. The route then ranks like any
-other half-open route, behind closed peers, until a success closes the circuit or
+that connects and times out ends that priority, as it did when that timeout
+reopened the circuit, unless a [shortened deadline](#shortened-deadlines) cut it
+off. The route then ranks like any other half-open route, behind closed peers,
+until a success closes the circuit or
 refused connections reopen it. An open the probe coordinator requests keeps the
 mark, so gap filling still retries that provider for a backfill it refused. Rate
 limits never open a circuit, and they leave the success score alone. The rules a
@@ -1575,6 +1577,33 @@ rate-limited wait can still delay it. The cap applies to any `reconnect_interval
 above 10 seconds waits at most 10. The draw spreads sockets that lost the same
 upstream across two fifths of the delay. A rate-limited reconnect waits at least
 30 seconds.
+
+### Shortened deadlines
+
+A timeout under a [client's own shorter timeout](API_REFERENCE.md#client-timeout), or in
+a batch item left under 90% of its method's timeout, only frees the half-open lease. It
+asks for no probe, the route keeps the rank it had, and `try_hung_providers_last` doesn't
+count it as a hang. So one client's short timeout can't move a provider behind its peers
+for everyone.
+
+A client timeout below the method's is always neutral. Otherwise a batch item can still
+be cut short, by the batch's 8-second limit or by a client timeout equal to or above the
+method's, because both count from the batch's arrival. An item that starts with at least
+90% of its method's timeout is treated as a full test of the provider: a timeout counts as
+usual, and a log check that runs out of time marks the route it asked as failed.
+
+The cost falls on clients with short timeouts. If every client uses one, a provider that
+refused connections and now connects but hangs can keep getting first tries, one request
+at a time. Each of those requests loses the first provider's share of its time, then
+fails over if there's time left and another provider is eligible.
+
+An ordinary request that takes the lease and times out ends the priority. So does a head
+poll, if it takes the lease, is sent and times out. Neither is certain: background checks
+can be off, a poll can be skipped, and a client request can hold the lease when the poll
+arrives. Two probe timeouts in a row only rest the provider for one cooldown and keep
+its priority. A provider can also answer Lasso's identity probes or head polls and still
+hang on the client's method. Those answers don't show the hang, and short timeouts don't
+lower its rank, so it can keep its place while every caller uses a short timeout.
 
 ### Configuration
 
