@@ -84,8 +84,9 @@ returns no error. You change providers in one place, and your apps stay as they 
   `?include_meta=body` shows why. You can also declare pruned providers, log-range
   caps, or no `debug` and `trace` up front.
 - **Dropped WebSockets.** Matching `newHeads` and `logs` subscriptions share one
-  upstream. When it fails, Lasso moves to another provider and backfills missed
-  blocks and logs over HTTP.
+  upstream. When the upstream drops, Lasso tries another provider and replays
+  missed blocks or logs over HTTP where it can. If the WebSocket closes with code
+  `1011`, reconnect, resubscribe and read from the last block your app processed.
 - **Block height going backwards.** When requests move between providers, the latest
   block can appear to drop. Turn on
   [block regression protection](docs/BLOCK_CONTINUITY.md) for a chain
