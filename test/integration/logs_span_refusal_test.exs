@@ -12,6 +12,12 @@ defmodule Lasso.LogsSpanRefusalTest do
   # go-ethereum's refusal of a log range wider than its --rpc.rangelimit.
   @geth_refusal %{code: -32_000, message: "exceed maximum block range: 10000"}
 
+  @plan_span 5
+  @plan_refusal %{
+    code: -32_600,
+    message: "eth_getLogs is limited to a 5 range, upgrade your plan to increase the limit"
+  }
+
   defmodule Upstream do
     import Plug.Conn
 
@@ -65,10 +71,17 @@ defmodule Lasso.LogsSpanRefusalTest do
     %{chain: chain}
   end
 
-  test "a node refusing wide logs in geth's words is learned, so wide reads skip it", %{
-    chain: chain
-  } do
-    node = add_upstream(chain, "node", 1, span: @node_span, refusal: @geth_refusal)
+  for {label, span, refusal} <- [
+        {"a node refusing wide logs in geth's words", @node_span, @geth_refusal},
+        {"a provider refusing wide logs for its plan", @plan_span, @plan_refusal}
+      ] do
+    test "#{label} is learned, so wide reads skip it and narrow ones do not", %{chain: chain} do
+      assert_span_learned(chain, unquote(span), unquote(Macro.escape(refusal)))
+    end
+  end
+
+  defp assert_span_learned(chain, span, refusal) do
+    node = add_upstream(chain, "node", 1, span: span, refusal: refusal)
     archive = add_upstream(chain, "archive", 2, [])
     await_reference_head(chain)
 
@@ -86,8 +99,11 @@ defmodule Lasso.LogsSpanRefusalTest do
     assert [_ | _] = walks
     assert Enum.all?(walks, &(&1 == [node, archive])), inspect(Enum.reverse(walks))
 
-    assert %{"result" => []} = rpc(chain, logs(5, @node_span))
-    assert drain_calls() == [node]
+    # The refusals neither rest the provider nor open its circuit.
+    for blocks <- [span, 1] do
+      assert %{"result" => []} = rpc(chain, logs(5, blocks))
+      assert drain_calls() == [node]
+    end
   end
 
   defp logs(offset, blocks) do

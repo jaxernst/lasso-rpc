@@ -3,6 +3,7 @@ defmodule Lasso.RPC.RequestRunner do
   require Logger
   require LassoCore.Ending
 
+  alias Lasso.Config.MethodPolicy
   alias Lasso.JSONRPC.Error, as: JError
 
   alias Lasso.RPC.{
@@ -12,7 +13,9 @@ defmodule Lasso.RPC.RequestRunner do
     MissingBlock,
     NullRecovery,
     ProviderCapacity,
+    ReadStepBack,
     RequestContext,
+    RoutingPlan,
     SignedSend,
     StaleHedge
   }
@@ -85,7 +88,8 @@ defmodule Lasso.RPC.RequestRunner do
       recovery_evidence: nil,
       evidence: nil,
       held_logs: nil,
-      bypass?: false
+      bypass?: false,
+      hung: []
     }
 
     result = step(state, {:start, %{}, [], %{}})
@@ -341,6 +345,11 @@ defmodule Lasso.RPC.RequestRunner do
 
     walk = Shell.effect({:commit_attempt, credential}, %{walk | ctx: ctx})
 
+    state =
+      if Shell.cut_short?(walk.attempt.outcome.fact, ctx),
+        do: state,
+        else: note_hang(state, observed.ending)
+
     {recovery, walk} =
       if MissingBlock.applies?(walk.ctx, walk.attempt.outcome),
         do: Shell.numeric_missing(walk),
@@ -424,6 +433,7 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp accepted(%{walk: walk} = state, id, route, observed, report) do
+    state = count_hangs(state)
     state = record(state, observed, %{outcome: :success, category: nil, code: nil})
     state = %{state | attempts: Map.put(state.attempts, id, walk.attempt)}
 
@@ -795,6 +805,49 @@ defmodule Lasso.RPC.RequestRunner do
       exhaustion_category:
         if(Map.has_key?(translation, :range_cap), do: :log_range_limit, else: category)
     })
+  end
+
+  # On client reads routed by priority, where the profile tries hung providers last, any answer
+  # shows the route isn't hung on the method. A timeout suggests it is, unless the attempt got
+  # less than half the method's time: a slow answer needs longer than the little a late try is
+  # left.
+  defp note_hang(
+         %{walk: %{ctx: %{opts: %{strategy: :priority, request_origin: :client}} = ctx} = walk} =
+           state,
+         ending
+       ) do
+    route = {walk.channel.instance_id, walk.channel.transport}
+
+    cond do
+      not hung_last?(ctx) or RequestContext.execution_safety(ctx) != :replay_safe ->
+        state
+
+      match?(Ending.response(), ending) ->
+        ReadStepBack.answered(route, ctx.method)
+        state
+
+      match?(Ending.deadline(dispatch_certainty: :dispatched), ending) and
+          Ending.latency_ms(ending) * 2 >=
+            MethodPolicy.timeout_for(ctx.method, ctx.opts.profile, ctx.chain_id) ->
+        began = ReadStepBack.now() - trunc(Ending.latency_ms(ending))
+        %{state | hung: [{route, began} | state.hung]}
+
+      true ->
+        state
+    end
+  end
+
+  defp note_hang(state, _ending), do: state
+
+  defp hung_last?(%{routing_capture: {:ok, _snapshot, %RoutingPlan{} = plan}}),
+    do: plan.try_hung_providers_last
+
+  defp hung_last?(_ctx), do: false
+
+  # Hangs count once per read, when another route returns a result for it.
+  defp count_hangs(%{walk: %{ctx: ctx}, hung: hung} = state) do
+    Enum.each(hung, fn {route, began} -> ReadStepBack.hung(route, ctx.method, began) end)
+    %{state | hung: []}
   end
 
   defp record(%{walk: walk} = state, observed, attempt),

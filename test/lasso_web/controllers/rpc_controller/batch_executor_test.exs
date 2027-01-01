@@ -107,6 +107,93 @@ defmodule LassoWeb.RPCController.BatchExecutorTest do
     assert from_start in 2_000_000..2_500_000
   end
 
+  test "a client's timeout counts from the batch's arrival and no item passes it" do
+    now_us = System.monotonic_time(:microsecond)
+
+    items = [
+      # 700 ms queued under 800 ms leaves 100 ms, whatever the method allows.
+      %{index: 0, arrived_us: now_us - 700_000, timeout_ms: 2_000, client_timeout_ms: 800},
+      # A client's timeout above the method's still ends an item that starts late.
+      %{index: 1, arrived_us: now_us - 2_000_000, timeout_ms: 2_000, client_timeout_ms: 3_000},
+      %{index: 2, arrived_us: now_us, timeout_ms: 2_000, client_timeout_ms: 7_000},
+      %{index: 3, arrived_us: now_us - 7_000_000, timeout_ms: 2_000, client_timeout_ms: 60_000}
+    ]
+
+    result =
+      BatchExecutor.run(items, fn item, scope ->
+        assert item.short_deadline? == item.client_deadline? or item.index == 3
+        {ExecutionScope.deadline_us(scope) - now_us, item.client_deadline?}
+      end)
+
+    assert [{_, {100_000, true}}, {_, {1_000_000, true}}, {_, own}, {_, capped}] = result.items
+    assert {from_start, false} = own
+    assert from_start in 2_000_000..2_500_000
+    assert capped == {1_000_000, false}
+  end
+
+  test "a deadline is short when the client asked for less or under 90% of the timeout is left" do
+    now_us = 100_000_000
+
+    # {timeout_ms, time since the batch arrived, client_timeout_ms, short?, client's?}
+    for {timeout_ms, waited_us, client_ms, short?, client?} <- [
+          {2_000, 7_900_000, nil, true, false},
+          {2_000, 5_000_000, nil, false, false},
+          {10_000, 5_000, nil, false, false},
+          {10_000, 3_000_000, nil, true, false},
+          # 20 ms left of 100 ms.
+          {100, 7_980_000, nil, true, false},
+          # Exactly 90% left, then a microsecond less.
+          {2_000, 6_200_000, nil, false, false},
+          {2_000, 6_200_001, nil, true, false},
+          {10_000, 1_000_000, nil, false, false},
+          {10_000, 1_000_001, nil, true, false},
+          # A client's timeout below the method's is short however much it leaves.
+          {2_000, 0, 1_999, true, true},
+          # One no shorter than the method's follows the same 90% as the cap.
+          {2_000, 5, 2_000, false, true},
+          {2_000, 200_000, 2_000, false, true},
+          {2_000, 200_001, 2_000, true, true}
+        ] do
+      item = %{
+        index: 0,
+        arrived_us: now_us - waited_us,
+        timeout_ms: timeout_ms,
+        client_timeout_ms: client_ms
+      }
+
+      marked = BatchExecutor.with_deadline(item, now_us)
+
+      assert {marked.short_deadline?, marked.client_deadline?} == {short?, client?},
+             "#{timeout_ms} ms after waiting #{waited_us} us"
+    end
+  end
+
+  test "items queued past the client's timeout don't start, and earlier results survive" do
+    test_pid = self()
+    arrived_us = System.monotonic_time(:microsecond)
+
+    items =
+      for index <- 0..3,
+          do: %{index: index, arrived_us: arrived_us, timeout_ms: 2_000, client_timeout_ms: 300}
+
+    result =
+      BatchExecutor.run(
+        items,
+        fn item, scope ->
+          send(test_pid, {:batch_item_started, item.index, self()})
+          if item.index == 1, do: wait_until(ExecutionScope.deadline_us(scope) + 50_000)
+          {:ok, item.index}
+        end,
+        max_active: 1
+      )
+
+    assert [{_, {:ok, 0}}, {_, {:ok, 1}}, {_, expired}, {_, expired}] = result.items
+    assert expired == {:error, :client_deadline_expired}
+    assert %{started: 2, completed: 2, deadline: 2} = result.counters
+    refute_received {:batch_item_started, 2, _pid}
+    refute_received {:batch_item_started, 3, _pid}
+  end
+
   test "the admission high-water mark excludes owners past their horizons" do
     test_pid = self()
     now_us = System.monotonic_time(:microsecond)

@@ -133,16 +133,16 @@ defmodule Lasso.Config.ValidationDetailTest do
     end
   end
 
-  test "unknown strategy identifies the chain and supported fields", %{tmp_dir: dir} do
+  test "an unknown field identifies the chain and supported fields", %{tmp_dir: dir} do
     File.write!(
       Path.join(dir, "public.yml"),
-      "---\nname: Public\nslug: public\n---\nchains:\n  local:\n    chain_id: 31337\n    strategy: unknown\n    providers: []\n"
+      "---\nname: Public\nslug: public\n---\nchains:\n  local:\n    chain_id: 31337\n    routing_strategy: priority\n    providers: []\n"
     )
 
     assert {:error, {_, {:invalid_profile_config, path, reason}}} =
              Commands.check_config(dir)
 
-    assert path == "profile.public.chains.local.strategy"
+    assert path == "profile.public.chains.local.routing_strategy"
     assert reason =~ "unsupported field; expected one of"
     assert reason =~ "selection"
   end

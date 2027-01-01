@@ -164,6 +164,8 @@ defmodule Lasso.Supervisor do
       # - size: max connections per pool (per unique host)
       # - count: number of independent pools
       # - pool_max_idle_time: keep pools alive longer to reduce TLS handshake overhead
+      # - conn_max_idle_time: checked when a request takes a connection; one idle for longer is
+      #   closed and another used, since servers commonly close idle connections after 5 s
       # - transport_opts: TLS session reuse to reduce handshake CPU cost
       {Finch,
        name: Lasso.Finch,
@@ -286,6 +288,7 @@ defmodule Lasso.Supervisor do
       size: size,
       count: count,
       pool_max_idle_time: :timer.seconds(60),
+      conn_max_idle_time: :timer.seconds(2),
       conn_opts: [
         transport_opts: [timeout: 5_000, reuse_sessions: true] ++ dial_options()
       ]

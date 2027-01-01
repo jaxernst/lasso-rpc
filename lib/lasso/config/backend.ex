@@ -31,6 +31,7 @@ defmodule Lasso.Config.Backend do
           optional(:rps_limit) => non_neg_integer(),
           optional(:burst_limit) => non_neg_integer(),
           optional(:unlisted) => boolean(),
+          optional(:try_hung_providers_last) => boolean(),
           optional(:logo) => String.t() | nil
         }
 

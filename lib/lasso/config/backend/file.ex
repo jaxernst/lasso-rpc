@@ -283,7 +283,7 @@ defmodule Lasso.Config.Backend.File do
              :ok <- warn_left_out(body, meta["slug"], warn?),
              chains_data = ProviderLine.expand(body, meta["slug"]),
              :ok <- FileSchema.validate_body!(chains_data),
-             {:ok, chains} <- parse_chains_data(chains_data, meta["slug"]) do
+             {:ok, chains} <- parse_chains_data(chains_data, meta["slug"], meta["strategy"]) do
           chains = mark_sleeping(chains, ProviderLine.sleeping_chains(body, meta["slug"]))
 
           {:ok,
@@ -296,6 +296,7 @@ defmodule Lasso.Config.Backend.File do
              rps_limit: meta["rps_limit"] || meta["default_rps_limit"] || 100,
              burst_limit: meta["burst_limit"] || meta["default_burst_limit"] || 500,
              unlisted: meta["unlisted"] == true,
+             try_hung_providers_last: meta["try_hung_providers_last"] == true,
              chains: chains
            }}
         end
@@ -313,7 +314,7 @@ defmodule Lasso.Config.Backend.File do
          sleeping = ProviderLine.sleeping_chains(yaml_data, slug),
          yaml_data = ProviderLine.expand(yaml_data, slug),
          :ok <- FileSchema.validate_legacy!(yaml_data),
-         {:ok, chains} <- parse_chains_data(yaml_data, slug) do
+         {:ok, chains} <- parse_chains_data(yaml_data, slug, yaml_data["strategy"]) do
       chains = mark_sleeping(chains, sleeping)
 
       {:ok,
@@ -326,6 +327,7 @@ defmodule Lasso.Config.Backend.File do
          rps_limit: yaml_data["rps_limit"] || yaml_data["default_rps_limit"] || 100,
          burst_limit: yaml_data["burst_limit"] || yaml_data["default_burst_limit"] || 500,
          unlisted: yaml_data["unlisted"] == true,
+         try_hung_providers_last: yaml_data["try_hung_providers_last"] == true,
          chains: chains
        }}
     end
@@ -348,19 +350,19 @@ defmodule Lasso.Config.Backend.File do
   defp legacy_slug(%{"slug" => slug}) when is_binary(slug), do: slug
   defp legacy_slug(_yaml_data), do: "public"
 
-  defp parse_chains_data(%{"chains" => chains_data}, slug) when is_map(chains_data) do
+  defp parse_chains_data(%{"chains" => chains_data}, slug, strategy) when is_map(chains_data) do
     FileSchema.validate_chains!(chains_data)
     warn_retired_lag_limit(chains_data, slug)
 
     chains =
       Map.new(chains_data, fn {chain_name, chain_data} ->
-        {chain_name, parse_chain_config(chain_name, chain_data)}
+        {chain_name, parse_chain_config(chain_name, chain_data, strategy)}
       end)
 
     {:ok, chains}
   end
 
-  defp parse_chains_data(_, _slug), do: {:error, :invalid_chains_format}
+  defp parse_chains_data(_, _slug, _strategy), do: {:error, :invalid_chains_format}
 
   defp warn_retired_lag_limit(chains_data, slug) do
     case for({name, %{"selection" => %{"max_lag_blocks" => _}}} <- chains_data, do: name) do
@@ -376,7 +378,7 @@ defmodule Lasso.Config.Backend.File do
     end
   end
 
-  defp parse_chain_config(chain_name, chain_data) do
+  defp parse_chain_config(chain_name, chain_data, profile_strategy) do
     providers =
       Enum.map(chain_data["providers"] || [], &parse_provider(&1, chain_data["selection"]))
 
@@ -390,6 +392,7 @@ defmodule Lasso.Config.Backend.File do
       verify_logs: Map.get(chain_data, "verify_logs", "off"),
       retry_null_latest: Map.get(chain_data, "retry_null_latest", false),
       verify_logs_sample: Map.get(chain_data, "verify_logs_sample", 1),
+      strategy: ChainConfig.strategies()[chain_data["strategy"] || profile_strategy],
       providers: providers,
       routing: parse_routing!(chain_name, chain_data, providers),
       timeouts: Map.get(chain_data, "timeouts", %{}),

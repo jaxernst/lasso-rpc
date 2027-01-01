@@ -18,6 +18,7 @@ defmodule Lasso.Config.ChainConfig do
           verify_logs: String.t(),
           retry_null_latest: boolean(),
           verify_logs_sample: pos_integer(),
+          strategy: atom() | nil,
           providers: [__MODULE__.Provider.t()],
           routing: __MODULE__.Routing.t() | nil,
           timeouts: %{optional(String.t()) => pos_integer()},
@@ -36,6 +37,7 @@ defmodule Lasso.Config.ChainConfig do
     :monitoring,
     :websocket,
     :topology,
+    :strategy,
     head_policy: "off",
     verify_logs: "off",
     retry_null_latest: false,
@@ -207,6 +209,19 @@ defmodule Lasso.Config.ChainConfig do
 
     Map.get(chain, :verify_logs, "off") in @log_check_levels and is_integer(sample) and sample > 0
   end
+
+  @strategies %{
+    "fastest" => :fastest,
+    "load-balanced" => :load_balanced,
+    "round-robin" => :load_balanced,
+    "balanced-fast" => :balanced_fast,
+    "latency-weighted" => :balanced_fast,
+    "priority" => :priority
+  }
+
+  @doc "The strategy each URL slug names, which a profile's or chain's `strategy` can name too."
+  @spec strategies() :: %{String.t() => atom()}
+  def strategies, do: @strategies
 
   @doc """
   Gets a specific provider by ID.

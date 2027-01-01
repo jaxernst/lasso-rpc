@@ -448,6 +448,8 @@ defmodule Lasso.RPC.RequestPipeline do
           HeadPolicy.selection_options(ctx) ++
           [
             strategy: opts.strategy,
+            step_back:
+              if(opts.strategy == :priority and opts.request_origin == :client, do: ctx.method),
             transport: opts.transport || :both,
             exclude: opts.exclude_providers,
             limit: @max_channel_candidates,
@@ -823,7 +825,7 @@ defmodule Lasso.RPC.RequestPipeline do
       ) do
     outcome = run_owned_attempt(channel, ctx, walk, timeout_ms)
     {:attempted, observed} = observe_attempt(outcome, channel, ctx)
-    observed = breaker_neutral(observed, ctx)
+    observed = breaker_neutral(observed, outcome.fact, ctx)
     attempt = new_attempt(outcome, channel, knowledge_dispatch)
 
     probe =
@@ -836,7 +838,9 @@ defmodule Lasso.RPC.RequestPipeline do
     qualification = Request.qualification(elem(decision, 0))
 
     projection =
-      breaker_neutral(ExecutionProjector.qualify(outcome.projection, qualification), ctx)
+      outcome.projection
+      |> ExecutionProjector.qualify(qualification)
+      |> breaker_neutral(outcome.fact, ctx)
 
     origin = ctx.opts.request_origin
     _ = CircuitBreaker.report_canonical(walk.receipt, outcome.fact, projection, origin)
@@ -848,7 +852,7 @@ defmodule Lasso.RPC.RequestPipeline do
           outcome.fact,
           channel.provider_id,
           ctx.method,
-          qualification,
+          routing_qualification(qualification, ctx),
           Integer.floor_div(ctx.start_time, 1_000)
         ),
         Lasso.ExecutionProjectionDispatcher,
@@ -861,8 +865,8 @@ defmodule Lasso.RPC.RequestPipeline do
 
     marked = SiblingLast.mark(ctx, outcome, channel, options)
 
-    _knowledge_result =
-      ProviderKnowledge.record_attempt(channel, ctx, outcome.fact, qualification, options)
+    if not cut_short?(outcome.fact, ctx),
+      do: ProviderKnowledge.record_attempt(channel, ctx, outcome.fact, qualification, options)
 
     ctx = ShadowAgreement.observe(ctx, channel, outcome, qualification, options)
 
@@ -886,14 +890,29 @@ defmodule Lasso.RPC.RequestPipeline do
      }, %{walk | ctx: ctx, attempt: %{attempt | decision: decision, projection: projection}}}
   end
 
-  # A log evidence read checks another request's answer. Its outcome says nothing the breaker
-  # should act on, so it neither opens nor closes the route's breaker and asks for no probe.
-  defp breaker_neutral(%{breaker_effect: _} = effect, %{
-         opts: %{observation_activity: :log_evidence}
-       }),
-       do: %{effect | breaker_effect: :none}
+  defp routing_qualification(:accepted, %{opts: %{short_deadline?: true}}), do: :short_deadline
+  defp routing_qualification(qualification, _ctx), do: qualification
 
-  defp breaker_neutral(effect, _ctx), do: effect
+  @doc "Whether an attempt timed out under a shortened deadline, which says nothing about the upstream."
+  def cut_short?(%AttemptTerminal.Deadline{}, %{opts: %{short_deadline?: true}}), do: true
+
+  def cut_short?(
+        %AttemptTerminal.TransportFailure{reason: :timeout},
+        %{opts: %{short_deadline?: true}}
+      ),
+      do: true
+
+  def cut_short?(_fact, _ctx), do: false
+
+  # A log evidence read checks another request's answer. Its outcome says nothing the breaker
+  # should act on, so it neither opens nor closes the route's breaker and asks for no probe. Nor
+  # does a timeout that a shortened deadline caused: a half-open trial it held is freed for the
+  # next request, with the circuit's reason and rank as they were.
+  defp breaker_neutral(%{breaker_effect: _} = effect, fact, ctx) do
+    if ctx.opts.observation_activity == :log_evidence or cut_short?(fact, ctx),
+      do: %{effect | breaker_effect: :none},
+      else: effect
+  end
 
   @doc "Admits the walk's channel: its parameters, then its breaker."
   def admit(%{ctx: ctx, channel: channel} = walk, bypass?) do
@@ -958,7 +977,7 @@ defmodule Lasso.RPC.RequestPipeline do
   def reservation(%{channel: channel, ctx: ctx, rest: rest}) do
     with :ok <- check_chain_identity(channel, ctx) do
       {:ok, {channel.instance_id, channel.transport}, RequestContext.since_start_us(ctx),
-       fallback_availability(rest, ctx)}
+       fallback_availability(rest, ctx, channel)}
     end
   end
 
@@ -1463,21 +1482,23 @@ defmodule Lasso.RPC.RequestPipeline do
   defp check_chain_identity(channel, _ctx),
     do: ChainIdentity.check(channel.instance_id, channel.transport)
 
-  defp fallback_availability(rest, ctx) do
-    if fallback_channel_available?(rest, ctx), do: :fallback_available, else: :no_fallback
+  defp fallback_availability(rest, ctx, channel) do
+    if fallback_channel_available?(rest, ctx, channel),
+      do: :fallback_available,
+      else: :no_fallback
   end
 
-  defp fallback_channel_available?(%CandidateCursor{} = cursor, _ctx),
-    do: CandidateCursor.pending?(cursor)
+  defp fallback_channel_available?(%CandidateCursor{} = cursor, ctx, channel),
+    do: CandidateCursor.pending?(cursor, ctx.rpc_request["params"], channel)
 
-  defp fallback_channel_available?([], _ctx), do: false
+  defp fallback_channel_available?([], _ctx, _channel), do: false
 
   # Without an override a learned-refused channel is only a last resort, so it
   # reserves no time.
-  defp fallback_channel_available?(candidates, %{opts: %{provider_override: nil}} = ctx),
+  defp fallback_channel_available?(candidates, %{opts: %{provider_override: nil}} = ctx, _),
     do: Enum.any?(candidates, &(not learned_method_refused?(ctx, &1)))
 
-  defp fallback_channel_available?(_candidates, _ctx), do: true
+  defp fallback_channel_available?(_candidates, _ctx, _channel), do: true
 
   defp send_parameters(channel, %{
          ctx: ctx,
@@ -1817,7 +1838,8 @@ defmodule Lasso.RPC.RequestPipeline do
              params: ctx.params,
              context: %{profile: channel.profile, chain_id: ctx.chain_id},
              provider_id: channel.provider_id,
-             transport: channel.transport
+             transport: channel.transport,
+             request_origin: ctx.opts.request_origin
            ) do
       translation
     else
@@ -2257,6 +2279,17 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp render_error({:held, :log_range, _retry}, ctx, _given), do: ctx.log_range_error
   defp render_error({:held, :given, _retry}, _ctx, given), do: given
+
+  # The client's own timeout ends in the same error whether or not an attempt was running.
+  defp render_error({:bounded, :deadline_exhausted}, %{opts: %{client_deadline?: true}}, _given) do
+    JError.new(-32_007, "Request timeout",
+      category: :timeout,
+      retriable?: true,
+      breaker_penalty?: false,
+      data: %{reason: :deadline_exhausted}
+    )
+  end
+
   defp render_error({:bounded, reason}, _ctx, _given), do: bounded_error(reason)
 
   defp render_error(:budget_exhausted, ctx, _given) do

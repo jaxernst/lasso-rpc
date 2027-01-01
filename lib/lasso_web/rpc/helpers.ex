@@ -128,6 +128,39 @@ defmodule LassoWeb.RPC.Helpers do
   def normalize_strategy_token("priority"), do: :priority
   def normalize_strategy_token(_), do: nil
 
+  @doc "Reads a client's timeout in whole milliseconds; anything but a positive integer is ignored."
+  @spec parse_timeout_ms(term()) :: pos_integer() | nil
+  def parse_timeout_ms(value) when is_binary(value) do
+    case Integer.parse(value) do
+      {ms, ""} when ms > 0 -> ms
+      _ -> nil
+    end
+  end
+
+  def parse_timeout_ms(_value), do: nil
+
+  @doc """
+  The timeout a request runs with, and whether the client's shortened it. A client's timeout
+  never extends the method's, `method_ms`.
+  """
+  @spec request_timeout(non_neg_integer(), pos_integer() | nil) :: {non_neg_integer(), boolean()}
+  def request_timeout(method_ms, client_ms) do
+    if is_integer(client_ms) and client_ms < method_ms,
+      do: {client_ms, true},
+      else: {method_ms, false}
+  end
+
+  @doc "The reply when a client's own timeout ends a request that no provider attempt was timing."
+  @spec client_timeout_error() :: JError.t()
+  def client_timeout_error do
+    JError.new(-32_007, "Request timeout",
+      category: :timeout,
+      retriable?: true,
+      breaker_penalty?: false,
+      data: %{reason: :deadline_expired}
+    )
+  end
+
   @doc """
   Gets the hexadecimal chain ID for a given chain name.
 
