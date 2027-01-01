@@ -220,6 +220,14 @@ defmodule Lasso.ConfiguredValuesReplyTest do
     end
   end
 
+  for userinfo <- [":@", "@"] do
+    test "a provider whose URL has an empty user, #{userinfo}, is published and serves", ctx do
+      register(ctx, [{:first, "/v3", 1}], unquote(userinfo))
+
+      assert http(ctx.chain, "eth_getBalance", @balance)["result"] == "0x64"
+    end
+  end
+
   test "an HTTP error reply carries <redacted> for the Basic credential of a URL password", ctx do
     basic = Base.encode64("lasso:" <> ctx.first.key)
     register(ctx, [{:first, "/v3", 1}], "lasso:#{ctx.first.key}@")

@@ -713,7 +713,7 @@ showing how to declare the depth explicitly.
 One line sets up every chain an account serves:
 
 ```sh
-LASSO_PROVIDERS="alchemy://${ALCHEMY_API_KEY},drpc://${DRPC_KEY}"
+export LASSO_PROVIDERS="alchemy://${ALCHEMY_API_KEY},drpc://${DRPC_KEY}"
 ```
 
 With `LASSO_PROVIDERS` set, the public profile, which the default routes such as `/rpc/base` use, serves only the providers it names, on every chain each one serves. Add `public` to the list to keep the shipped free providers too. The providers the public profile file lists are not used; Lasso logs a warning at load, and `check-config` prints it, naming the ids it leaves out that the shipped public profile doesn't have, such as your own node. Unset or blank, nothing changes.
