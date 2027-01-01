@@ -137,7 +137,8 @@ defmodule Lasso.BlockSync.HeldHeaders do
 
   defp hold(chain_id, instance_id, %{number: number, hash: hash} = header) do
     order = System.unique_integer([:monotonic])
-    held = Map.put(header, :instance_id, instance_id)
+    # The list of transactions has no bound, and the header's hash doesn't cover it.
+    held = header |> Map.delete(:transactions) |> Map.put(:instance_id, instance_id)
 
     :ets.insert(@table, [
       {{chain_id, number, instance_id, hash}, order, header.parent_hash, held},

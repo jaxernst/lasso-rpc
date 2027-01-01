@@ -26,6 +26,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
   @wanted "0xe844701934d9c6085b292e428f41b911cc0b3872"
   @absent "0x" <> String.duplicate("cc", 20)
   @fork "0x" <> String.duplicate("03", 32)
+  @renamed "0x" <> String.duplicate("ab", 32)
   @garbage_header %{"hash" => "nope", "number" => "x"}
   @budget %{request_budget: %{requests_per_second: 1_000, burst: 1_000}}
 
@@ -58,6 +59,13 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     defp logs_for({:by_address, logs}, [filter]), do: Map.fetch!(logs, filter["address"])
     defp logs_for({:by_block, logs}, [filter]), do: Map.fetch!(logs, filter["fromBlock"])
+
+    defp logs_for({:then, served, first, later}, _params) do
+      first? = :counters.get(served, 1) == 0
+      :counters.add(served, 1, 1)
+      if first?, do: first, else: later
+    end
+
     defp logs_for(logs, _params), do: logs
 
     defp evidence(conn, request, {:slow, ms, block}, part) do
@@ -1921,9 +1929,48 @@ defmodule Lasso.Integration.LogEvidenceTest do
            }
   end
 
+  # `a`'s answer is held while `b` is asked for the logs, and served once `b` fails.
+  for {label, reply} <- [
+        {"refuses the call", {:refused, -32_000, "header not found"}},
+        {"is down", :server_error}
+      ] do
+    test "a held answer served after the next provider #{label} ends as its own provider's",
+         %{chain: chain} do
+      test = self()
+      handler = "log-evidence-terminal-#{chain}"
+
+      :telemetry.attach(
+        handler,
+        [:lasso, :rpc, :request, :terminal],
+        fn _event, _measurements, metadata, _ ->
+          if metadata.chain_id == chain and metadata.method == "eth_getLogs",
+            do: send(test, {:terminal, metadata})
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(handler) end)
+
+      add_upstreams(chain, [
+        {"a", renamed(expected()), block()},
+        {"b", unquote(Macro.escape(reply)), block()}
+      ])
+
+      response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
+      assert response["result"] == renamed(expected())
+      assert response["lasso_meta"]["selected_provider"]["id"] == "a"
+      assert_receive {:terminal, terminal}, 2_000
+
+      assert %{provider_id: "a", result: :success, diagnostic: :request_returned} = terminal
+      assert %{{"b", "eth_getLogs"} => 1} = calls()
+    end
+  end
+
   test "receipts naming another transaction never replace an honest answer", %{chain: chain} do
-    liar = Map.update!(block(), "receipts", &renamed/1)
-    add_upstreams(chain, [{"a", expected(), block()}, {"x", renamed(expected()), liar}])
+    add_upstreams(chain, [
+      {"a", expected(), block()},
+      {"x", renamed(expected()), renamed_block()}
+    ])
 
     assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
     assert result == expected()
@@ -1937,6 +1984,426 @@ defmodule Lasso.Integration.LogEvidenceTest do
              {"x", "eth_getBlockReceipts"} => 1,
              {"a", "eth_getBlockByNumber"} => 1
            }
+  end
+
+  test "wrong transaction hashes aren't verified on their own upstream's receipts", %{
+    chain: chain
+  } do
+    add_upstreams(chain, [
+      {"a", expected(), block()},
+      {"x", renamed(expected()), renamed_block()},
+      {"b", expected(), block()}
+    ])
+
+    response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
+    assert response["result"] == expected()
+    assert [:unverified] = for(%{provider_id: "x", verdict: verdict} <- verdicts(), do: verdict)
+  end
+
+  # `a` has no receipts yet, so the first search's block comes from `x`, which answers both
+  # searches. The second finds that block cached and `a` naming it.
+  test "wrong transaction hashes aren't verified when the same search is repeated", %{
+    chain: chain
+  } do
+    add_upstreams(chain, [
+      {"x", renamed(expected()), renamed_block()},
+      {"a", expected(), {:null_receipts, block()}}
+    ])
+
+    for _search <- 1..2 do
+      response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
+      assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+    end
+
+    refute Enum.any?(verdicts(), &(&1.verdict == :matched))
+  end
+
+  test "wrong transaction hashes aren't verified after a request pinned to their upstream", %{
+    chain: chain
+  } do
+    add_upstreams(chain, [
+      {"x", renamed(expected()), renamed_block()},
+      {"a", expected(), block()}
+    ])
+
+    get_logs(chain, %{"address" => @wanted}, "/rpc/provider/x/#{chain}")
+    flush_verdicts()
+
+    response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
+    assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+    refute Enum.any?(verdicts(), &(&1.verdict == :matched))
+  end
+
+  test "wrong hashes in a cached block aren't held against an honest answer", %{chain: chain} do
+    add_upstreams(chain, [
+      {"a", expected(), block()},
+      {"b", expected(), block()},
+      {"x", renamed(expected()), renamed_block()}
+    ])
+
+    get_logs(chain, %{"address" => @wanted}, "/rpc/provider/x/#{chain}")
+    calls()
+    flush_verdicts()
+
+    response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
+    assert response["result"] == expected()
+    assert response["lasso_meta"]["log_check"]["completeness"] == "verified"
+    assert_verdict(:matched, :independent)
+
+    # The block came from the cache.
+    assert calls() == %{{"a", "eth_getLogs"} => 1, {"b", "eth_getBlockByNumber"} => 1}
+  end
+
+  test "receipts that name no transaction don't verify wrong hashes", %{chain: chain} do
+    unnamed =
+      Map.update!(block(), "receipts", fn receipts ->
+        Enum.map(receipts, &Map.put(&1, "transactionHash", nil))
+      end)
+
+    add_upstreams(chain, [{"x", renamed(expected()), renamed_block()}, {"a", expected(), unnamed}])
+
+    response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
+    refute Enum.any?(verdicts(), &(&1.provider_id == "x" and &1.verdict == :matched))
+    assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+  end
+
+  test "wrong transaction hashes aren't verified on their own upstream's cached block", %{
+    chain: chain
+  } do
+    first = {:by_address, %{nil => all_logs(), @wanted => :server_error}}
+    lies = {:by_address, %{nil => renamed(all_logs()), @wanted => renamed(expected())}}
+    add_upstreams(chain, [{"a", first, block()}, {"x", lies, renamed_block()}])
+
+    assert %{"result" => _rows} = get_logs(chain, %{})
+    assert_verdict({:unverified, :transaction_hash_mismatch}, :independent)
+    calls()
+    flush_verdicts()
+
+    response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
+    assert response["result"] == renamed(expected())
+    assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+    assert_verdict({:unverified, :own_evidence}, :same_source)
+
+    # The block came from the cache.
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"x", "eth_getLogs"} => 1,
+             {"x", "eth_getBlockByNumber"} => 1,
+             {"a", "eth_getBlockByNumber"} => 1
+           }
+  end
+
+  # `x`'s block stays cached with its wrong list, so an honest answer differs from it, and `x`
+  # matching its own list settles nothing.
+  test "an upstream's own wrong list can't make it replace a right answer", %{chain: chain} do
+    add_upstreams(chain, [
+      {"a", expected(), block()},
+      {"x", renamed(expected()), renamed_block()}
+    ])
+
+    by_hash = %{"address" => @wanted, "blockHash" => block()["header"]["hash"]}
+    get_logs(chain, by_hash, "/rpc/provider/x/#{chain}", false)
+    calls()
+    flush_verdicts()
+
+    response = get_logs(chain, by_hash, meta_path(chain), false)
+    assert response["result"] == expected()
+    assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+    assert_verdict({:unverified, :transaction_hash_mismatch}, :independent)
+    assert_verdict({:unverified, :own_evidence}, :same_source)
+    assert calls() == %{{"a", "eth_getLogs"} => 1, {"x", "eth_getLogs"} => 1}
+  end
+
+  # A cached block stays credited to the upstream it came from, `x`.
+  test "rows by hash are verified only on another operator's evidence, read or cached", %{
+    chain: chain
+  } do
+    add_upstreams(chain, [{"x", expected(), block()}, {"b", expected(), block()}])
+    by_hash = %{"address" => @wanted, "blockHash" => block()["header"]["hash"]}
+
+    fresh = %{
+      {"x", "eth_getLogs"} => 1,
+      {"x", "eth_getBlockByHash"} => 1,
+      {"x", "eth_getBlockReceipts"} => 1
+    }
+
+    for {route, verdict, basis, completeness, calls} <- [
+          {"provider/x", {:unverified, :own_evidence}, :same_source, "unverified", fresh},
+          {"priority", {:unverified, :own_evidence}, :same_source, "unverified",
+           %{{"x", "eth_getLogs"} => 1}},
+          {"provider/b", :matched, :independent, "verified", %{{"b", "eth_getLogs"} => 1}}
+        ] do
+      response = get_logs(chain, by_hash, "/rpc/#{route}/#{chain}?include_meta=body", false)
+      assert response["result"] == expected()
+
+      assert %{"filter_match" => "matched", "completeness" => ^completeness} =
+               response["lasso_meta"]["log_check"]
+
+      assert_verdict(verdict, basis)
+      assert calls() == calls
+    end
+  end
+
+  # Known limit: nothing proves a transaction hash, so two operators can agree on a wrong one.
+  for {label, by_hash?} <- [{"number", false}, {"hash", true}] do
+    test "two operators' same wrong hashes replace a right answer by #{label}, unverified",
+         %{chain: chain} do
+      add_upstreams(chain, [
+        {"a", expected(), block()},
+        {"x", :server_error, renamed_block()},
+        {"y", renamed(expected()), renamed_block(), %{request_budget: @budget.request_budget}}
+      ])
+
+      filter =
+        if unquote(by_hash?),
+          do: %{"address" => @wanted, "blockHash" => block()["header"]["hash"]},
+          else: %{"address" => @wanted}
+
+      response = get_logs(chain, filter, meta_path(chain), not unquote(by_hash?))
+      assert response["result"] == renamed(expected())
+      assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+      assert_verdict({:unverified, :transaction_hash_mismatch}, :independent)
+      # Its own check matched; the reply is unverified because the upstreams disagreed.
+      assert_verdict(:matched, :independent)
+    end
+  end
+
+  test "a wrong list already cached still lets two operators' wrong hashes win by hash, unverified",
+       %{chain: chain} do
+    add_upstreams(chain, [
+      {"a", expected(), block()},
+      {"x", {:then, :counters.new(1, []), renamed(expected()), :server_error}, renamed_block()},
+      {"y", renamed(expected()), renamed_block(), %{request_budget: @budget.request_budget}}
+    ])
+
+    by_hash = %{"address" => @wanted, "blockHash" => block()["header"]["hash"]}
+    get_logs(chain, by_hash, "/rpc/provider/x/#{chain}", false)
+    calls()
+    flush_verdicts()
+
+    response = get_logs(chain, by_hash, meta_path(chain), false)
+    assert response["result"] == renamed(expected())
+    assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+    assert_verdict({:unverified, :transaction_hash_mismatch}, :independent)
+    assert_verdict(:matched, :independent)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"x", "eth_getLogs"} => 1,
+             {"y", "eth_getLogs"} => 1
+           }
+  end
+
+  # `a` answers and is held, then `b` ends the request one of these ways.
+  @refused {:refused, -32_000, "header not found"}
+  # Both run in the request's process: once an error has arrived, and once an answer is judged.
+  @missing [:lasso, :rpc, :missing_block, :missing]
+  @checked [:lasso, :rpc, :log_evidence]
+  @held_endings [
+    {"served", quote(do: renamed(expected())), Macro.escape(@refused), :served},
+    {"served after a final error", quote(do: renamed(expected())),
+     Macro.escape({:refused, 3, "execution reverted"}), :served},
+    {"replaced", quote(do: List.update_at(expected(), -1, &Map.put(&1, "Data", "0x"))),
+     quote(do: expected()), :replaced},
+    {"in dispute", quote(do: named(expected(), @fork)), Macro.escape(@refused), :dispute},
+    {"left by its caller", quote(do: renamed(expected())), Macro.escape(@refused),
+     {:caller_gone, @missing}},
+    {"left by its caller as the next answer is checked",
+     quote(do: List.update_at(expected(), -1, &Map.put(&1, "Data", "0x"))), quote(do: expected()),
+     {:caller_gone, @checked}}
+  ]
+
+  for {label, held, next, ending} <- @held_endings do
+    test "no response bytes stay charged for a held answer #{label}", %{chain: chain} do
+      add_upstreams(chain, [{"a", unquote(held), block()}, {"b", unquote(next), block()}])
+      await_no_response_bytes()
+
+      result = end_held(chain, unquote(ending))
+      Lasso.RPC.Response.Capacity.release(result, :completed)
+      await_no_response_bytes()
+    end
+
+    test "each attempt's time counts once for a held answer #{label}", %{chain: chain} do
+      add_upstreams(chain, [
+        {"a", {:slow, 150, unquote(held)}, block()},
+        {"b", {:slow, 400, unquote(next)}, block()}
+      ])
+
+      started_us = System.monotonic_time(:microsecond)
+      {_tag, _value, ctx} = end_held(chain, unquote(ending))
+      elapsed_ms = (System.monotonic_time(:microsecond) - started_us) / 1_000
+
+      assert ctx.upstream_latency_ms >= 550
+      assert ctx.upstream_latency_ms <= elapsed_ms
+    end
+  end
+
+  # The profile goes after the last of these providers answers, before `next` is asked.
+  for {label, level, providers, event, last, next, ms} <- [
+        {"while an answer is held", "full", quote(do: [{"a", 150, renamed(expected())}]),
+         @checked, "a", "b", 150},
+        {"after a held answer's alternate fails", "full",
+         quote(
+           do: [{"a", 150, renamed(expected())}, {"b", 400, unquote(Macro.escape(@refused))}]
+         ), @missing, "b", "c", 550},
+        {"after a provider fails with the check off", "off",
+         quote(do: [{"a", 150, unquote(Macro.escape(@refused))}]), @missing, "a", "b", 150}
+      ] do
+    test "a profile removed #{label} is refused with nothing charged and each time counted", %{
+      chain: chain
+    } do
+      profile = other_profile(chain, unquote(level))
+      asked = for {name, ms, logs} <- unquote(providers), do: {name, {:slow, ms, logs}, block()}
+      add_upstreams(chain, asked ++ [{unquote(next), expected(), block()}], nil, profile)
+      await_no_response_bytes()
+
+      on_request_event(chain, unquote(event), unquote(last), fn ->
+        :ok = Lasso.Config.ConfigStore.remove_profile(profile)
+      end)
+
+      started_us = System.monotonic_time(:microsecond)
+      result = logs_here(Lasso.Core.Request.ExecutionScope.local(self()), chain, profile)
+      elapsed_ms = (System.monotonic_time(:microsecond) - started_us) / 1_000
+
+      assert {:error, %{category: :profile_not_found}, ctx} = result
+      assert ctx.upstream_latency_ms >= unquote(ms)
+      assert ctx.upstream_latency_ms <= elapsed_ms
+      refute Map.has_key?(calls(), {unquote(next), "eth_getLogs"})
+      await_no_response_bytes()
+    end
+  end
+
+  test "wrong hashes by hash aren't verified on their own upstream's block", %{chain: chain} do
+    add_upstreams(chain, [{"x", renamed(expected()), renamed_block()}])
+    by_hash = %{"address" => @wanted, "blockHash" => block()["header"]["hash"]}
+
+    for _fresh_then_cached <- 1..2 do
+      response = get_logs(chain, by_hash, meta_path(chain), false)
+      assert response["result"] == renamed(expected())
+      assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+      assert_verdict({:unverified, :own_evidence}, :same_source)
+    end
+  end
+
+  for {label, order} <- [{"answered by", ["m", "b"]}, {"read from", ["b", "m"]}] do
+    test "rows by hash #{label} an upstream of an unknown operator are never verified", %{
+      chain: chain
+    } do
+      urls = %{"m" => %{ws_host: "127.0.0.1"}, "b" => %{}}
+      add_upstreams(chain, for(id <- unquote(order), do: {id, expected(), block(), urls[id]}))
+
+      by_hash = %{"address" => @wanted, "blockHash" => block()["header"]["hash"]}
+      response = get_logs(chain, by_hash, meta_path(chain), false)
+      assert response["result"] == expected()
+      assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+      assert_verdict({:unverified, :own_evidence}, :same_source)
+    end
+  end
+
+  test "an empty answer by hash is verified on its own upstream's evidence", %{chain: chain} do
+    full = invented(%{"logsBloom" => "0x" <> String.duplicate("ff", 256)}, block()["receipts"])
+    blocks = Map.new([block(), full], &{&1["header"]["hash"], &1})
+    add_upstreams(chain, [{"a", [], {:blocks, blocks}}])
+
+    # The first bloom rules the filter out; the second admits it, so the receipts are read.
+    for {named, reads} <- [
+          {block(), %{{"a", "eth_getBlockByHash"} => 1}},
+          {full, %{{"a", "eth_getBlockByHash"} => 1, {"a", "eth_getBlockReceipts"} => 1}}
+        ],
+        calls <- [reads, %{}] do
+      by_hash = %{"address" => @absent, "blockHash" => named["header"]["hash"]}
+      response = get_logs(chain, by_hash, meta_path(chain), false)
+      assert response["result"] == []
+
+      assert %{"completeness" => "verified", "evidence_basis" => "same_source"} =
+               response["lasso_meta"]["log_check"]
+
+      assert_verdict(:matched, :same_source)
+      assert calls() == Map.put(calls, {"a", "eth_getLogs"}, 1)
+    end
+  end
+
+  test "a held answer by hash gives way to a match on its own upstream's evidence, unverified",
+       %{chain: chain} do
+    odd = List.update_at(expected(), -1, &Map.put(&1, "Data", "0x"))
+    add_upstreams(chain, [{"a", odd, block()}, {"b", expected(), block()}])
+
+    by_hash = %{"address" => @wanted, "blockHash" => block()["header"]["hash"]}
+    response = get_logs(chain, by_hash, meta_path(chain), false)
+    assert response["result"] == expected()
+    assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+    assert_verdict({:unverified, :malformed_answer}, :independent)
+    assert_verdict({:unverified, :own_evidence}, :same_source)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByHash"} => 1,
+             {"b", "eth_getBlockReceipts"} => 1
+           }
+  end
+
+  for {label, stray, reason} <- [
+        {"a stray key", quote(do: List.update_at(expected(), -1, &Map.put(&1, "Data", "0x"))),
+         :malformed_answer},
+        {"a row past the last receipt", quote(do: bad(:past)), :beyond_receipts}
+      ] do
+    test "wrong hashes without a list never replace an answer held for #{label}", %{chain: chain} do
+      held = unquote(stray)
+      unlisted = put_in(block(), ["header", "transactions"], nil)
+      add_upstreams(chain, [{"a", held, block()}, {"x", renamed(expected()), unlisted}])
+
+      by_hash = %{"address" => @wanted, "blockHash" => block()["header"]["hash"]}
+      get_logs(chain, by_hash, "/rpc/provider/x/#{chain}", false)
+      calls()
+      flush_verdicts()
+
+      response = get_logs(chain, by_hash, meta_path(chain), false)
+      assert response["result"] == held
+      assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+      assert_verdict({:unverified, unquote(reason)}, :independent)
+      assert_verdict({:unverified, :transactions_unlisted}, :same_source)
+      assert calls() == %{{"a", "eth_getLogs"} => 1, {"x", "eth_getLogs"} => 1}
+    end
+  end
+
+  test "a cached block keeps its list of transactions for reads by hash", %{chain: chain} do
+    lies = {:by_address, %{nil => all_logs(), @wanted => renamed(expected())}}
+    add_upstreams(chain, [{"a", lies, block()}, {"b", :server_error, block()}])
+    by_hash = %{"blockHash" => block()["header"]["hash"]}
+
+    assert %{"result" => _rows} = get_logs(chain, by_hash, nil, false)
+    assert_verdict(:matched, :independent)
+
+    path = meta_path(chain)
+    response = get_logs(chain, Map.put(by_hash, "address", @wanted), path, false)
+    assert response["result"] == renamed(expected())
+    assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+    assert_verdict({:unverified, :transaction_hash_mismatch}, :independent)
+  end
+
+  for {label, list} <- [
+        {"no list", quote(do: fn _hashes -> nil end)},
+        {"a list of objects", quote(do: &Enum.map(&1, fn hash -> %{"hash" => hash} end))},
+        {"a list that ends too soon", quote(do: &Enum.take(&1, 4))},
+        {"a list longer than its receipts", quote(do: &(&1 ++ [@renamed]))}
+      ] do
+    test "a header with #{label} of transactions leaves the answer unverified, with no more calls",
+         %{chain: chain} do
+      unlisted = update_in(block(), ["header", "transactions"], unquote(list))
+      add_upstreams(chain, [{"a", expected(), block()}, {"b", expected(), unlisted}])
+
+      response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
+      assert response["result"] == expected()
+      assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+      assert_verdict({:unverified, :transactions_unlisted}, :independent)
+
+      assert calls() == %{
+               {"a", "eth_getLogs"} => 1,
+               {"b", "eth_getBlockByNumber"} => 1,
+               {"b", "eth_getBlockReceipts"} => 1
+             }
+    end
   end
 
   test "an odd row never lets a liar's own block replace an honest answer", %{chain: chain} do
@@ -2683,6 +3150,80 @@ defmodule Lasso.Integration.LogEvidenceTest do
            }
   end
 
+  # `a` left out a log, and its own receipts would show it.
+  for {label, only, reserved?} <- [
+        {"an evidence method's route leaves out", ["b"], false},
+        {"is reserved for logs", nil, true}
+      ] do
+    test "a pinned provider that #{label} is asked for no evidence", %{chain: chain} do
+      add_upstreams(chain, [{"a", bad(:omitted), block()}, {"b", expected(), block()}])
+      logs = %{"eth_getLogs" => %{"only" => ["a"]}}
+
+      if unquote(reserved?),
+        do: reserve(chain, "a", logs),
+        else: route(chain, %{"eth_getBlockByNumber" => %{"only" => unquote(only)}})
+
+      response =
+        get_logs(chain, %{"address" => @wanted}, "/rpc/provider/a/#{chain}?include_meta=body")
+
+      assert response["result"] == bad(:omitted)
+      assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+      assert calls() == %{{"a", "eth_getLogs"} => 1}
+    end
+  end
+
+  # The routes let `a` serve no evidence, so only a block already held can check its answer.
+  test "a pinned request by hash is verified on a cached block its routes would not read", %{
+    chain: chain
+  } do
+    add_upstreams(chain, [{"a", expected(), block()}, {"b", expected(), block()}])
+    route(chain, %{"eth_getBlockReceipts" => %{"only" => ["b"]}})
+    by_hash = %{"address" => @wanted, "blockHash" => block()["header"]["hash"]}
+    pinned = "/rpc/provider/a/#{chain}?include_meta=body"
+
+    for {path, completeness, reads} <- [
+          {pinned, "unverified", %{}},
+          {meta_path(chain), "verified",
+           %{{"b", "eth_getBlockByHash"} => 1, {"b", "eth_getBlockReceipts"} => 1}},
+          {pinned, "verified", %{}}
+        ] do
+      response = get_logs(chain, by_hash, path, false)
+      assert response["result"] == expected()
+      assert response["lasso_meta"]["log_check"]["completeness"] == completeness
+      assert calls() == Map.put(reads, {"a", "eth_getLogs"}, 1)
+    end
+  end
+
+  # Only an internal caller can let a pin fail over, so this one asks the pipeline.
+  test "a pin that may fail over reads evidence only where the routes allow", %{chain: chain} do
+    add_upstreams(chain, for(name <- ~w(a b c), do: {name, expected(), block()}))
+    route(chain, %{"eth_getBlockReceipts" => %{"only" => ["c"]}})
+
+    filter = %{"address" => @wanted, "fromBlock" => hex(number()), "toBlock" => hex(number())}
+
+    assert {:ok, _response, _ctx} =
+             Lasso.RPC.RequestPipeline.execute_via_channels(
+               chain,
+               "eth_getLogs",
+               [filter],
+               %Lasso.RPC.RequestOptions{
+                 profile: "public",
+                 provider_override: "a",
+                 failover_on_override: true,
+                 strategy: :priority,
+                 timeout_ms: 30_000
+               }
+             )
+
+    assert_verdict(:matched, :independent)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"c", "eth_getBlockByNumber"} => 1,
+             {"c", "eth_getBlockReceipts"} => 1
+           }
+  end
+
   test "evidence for another block is never used against the answer", %{chain: chain} do
     add_upstreams(chain, [
       {"a", {:slow, 100, bad(:omitted)}, other_block()},
@@ -2765,6 +3306,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert %{"result" => result} = get_logs(chain, filter, nil, false)
     assert result == expected()
     assert_verdict({:contradicted, :missing}, :independent)
+    assert_verdict({:unverified, :own_evidence}, :same_source)
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
@@ -3453,7 +3995,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
   test "client metadata reports a match on a block named by hash and whose headers it rests on",
        %{chain: chain} do
-    add_upstreams(chain, [{"a", expected(), block()}, {"b", expected(), block()}])
+    logs = {:by_address, %{@wanted => expected(), @absent => []}}
+    add_upstreams(chain, [{"a", logs, block()}, {"b", expected(), block()}])
     hash = String.downcase(block()["header"]["hash"])
     path = "/rpc/provider/a/#{chain}?include_meta=body"
 
@@ -3467,7 +4010,11 @@ defmodule Lasso.Integration.LogEvidenceTest do
              "verify_logs" => "full"
            }
 
+    unverified = response["lasso_meta"]["log_check"]
     response = get_logs(chain, %{"address" => @wanted, "blockHash" => hash}, path, false)
+    assert response["lasso_meta"]["log_check"] == unverified
+
+    response = get_logs(chain, %{"address" => @absent, "blockHash" => hash}, path, false)
 
     assert response["lasso_meta"]["log_check"] == %{
              "filter_match" => "matched",
@@ -3695,6 +4242,25 @@ defmodule Lasso.Integration.LogEvidenceTest do
       assert_in_delta start_words(chain), few, 20
     end
 
+    # The slow answer leaves at most 250 ms of the request's own limit, too little for a header that
+    # takes 300 ms, which the half second a check may wait covers.
+    test "a check of a slow answer gets its own time limit", %{chain: chain} do
+      evidence = {:slow_at, block()["header"]["number"], 300, block()}
+      no_logs = %{capabilities: %{unsupported_methods: ["eth_getLogs"]}}
+
+      add_upstreams(chain, [
+        {"a", {:slow, 700, expected()}, block()},
+        {"b", [], evidence, no_logs}
+      ])
+
+      with_logs_timeout(1_000, fn ->
+        assert get_logs(chain, %{"address" => @wanted})["result"] == expected()
+      end)
+
+      assert_verdict(:matched, :independent)
+      await_no_check()
+    end
+
     test "a pinned request is marked and not checked", %{chain: chain} do
       add_upstreams(chain, [{"a", bad(:altered), block()}, {"b", expected(), block()}])
       path = "/rpc/provider/a/#{chain}?include_meta=body"
@@ -3844,6 +4410,78 @@ defmodule Lasso.Integration.LogEvidenceTest do
       _running when attempts > 0 ->
         Process.sleep(20)
         await_no_check(attempts - 1)
+    end
+  end
+
+  # One request by number run in the test's own process, which outlives it, as an internal
+  # caller's does.
+  defp logs_here(scope, chain, profile \\ "public") do
+    filter = %{"address" => @wanted, "fromBlock" => hex(number()), "toBlock" => hex(number())}
+    opts = %Lasso.RPC.RequestOptions{profile: profile, strategy: :priority, timeout_ms: 30_000}
+    Lasso.RPC.RequestPipeline.execute_owned(scope, chain, "eth_getLogs", [filter], opts)
+  end
+
+  defp end_held(chain, ending) do
+    scope =
+      case ending do
+        {:caller_gone, event} -> scope_ending_at(chain, event, "b")
+        _live -> Lasso.Core.Request.ExecutionScope.local(self())
+      end
+
+    result = logs_here(scope, chain)
+
+    case ending do
+      :served -> assert {:ok, _response, %{executed_channel: %{provider_id: "a"}}} = result
+      :replaced -> assert {:ok, _response, %{executed_channel: %{provider_id: "b"}}} = result
+      :dispute -> assert {:error, %{data: %{reason: :sources_disagree}}, _ctx} = result
+      {:caller_gone, _event} -> assert {:error, %{category: :cancelled}, _ctx} = result
+    end
+
+    result
+  end
+
+  # A caller that dies at `name`'s event, before the request acts on what it answered.
+  defp scope_ending_at(chain, event, name) do
+    caller = spawn(fn -> Process.sleep(:infinity) end)
+    on_exit(fn -> Process.exit(caller, :kill) end)
+
+    on_request_event(chain, event, name, fn ->
+      monitor = Process.monitor(caller)
+      Process.exit(caller, :kill)
+      receive do: ({:DOWN, ^monitor, :process, ^caller, _reason} -> :ok)
+    end)
+
+    Lasso.Core.Request.ExecutionScope.monitored(self(), caller)
+  end
+
+  # Runs `act` in the request's process at `name`'s event.
+  defp on_request_event(chain, event, name, act) do
+    handler = "request-event-#{chain}"
+
+    :telemetry.attach(
+      handler,
+      event,
+      fn _event, _measurements, metadata, _ ->
+        if metadata.chain_id == chain and metadata.provider_id == name, do: act.()
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+  end
+
+  # Evidence reads hold bytes for a moment after the request ends.
+  defp await_no_response_bytes(attempts \\ 100) do
+    case Lasso.Core.Transport.UpstreamAdmission.stats().response_bytes do
+      0 ->
+        :ok
+
+      _held when attempts > 0 ->
+        Process.sleep(20)
+        await_no_response_bytes(attempts - 1)
+
+      held ->
+        flunk("#{held} response bytes still charged")
     end
   end
 
@@ -4274,30 +4912,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
       ChainHelper.put_chain(profile, chain, %{
         display_name: "Log evidence",
         providers: [],
-        verify_logs: publishable(profile, chain, level)
+        verify_logs: level
       })
-
-    raise_to_full()
-  end
-
-  # No profile may set `full`. A chain the test runs at it is published at `off`, and its routing
-  # plan is raised in the published snapshot after each publication.
-  defp publishable(profile, chain, level) do
-    Process.put({:full, profile, chain}, level == "full")
-    if level == "full", do: "off", else: level
-  end
-
-  defp raise_to_full do
-    snapshot = Providers.Catalog.snapshot()
-
-    plans =
-      Map.new(snapshot.routing_plans, fn {{profile, chain}, plan} ->
-        full? = Process.get({:full, profile, chain}, false)
-        {{profile, chain}, if(full?, do: %{plan | verify_logs: "full"}, else: plan)}
-      end)
-
-    key = Providers.Catalog.persistent_term_key()
-    :persistent_term.put(key, %{snapshot | routing_plans: plans})
   end
 
   defp other_profile(chain, level \\ "full") do
@@ -4537,9 +5153,16 @@ defmodule Lasso.Integration.LogEvidenceTest do
     with_member(altered, ~s("data":#{data}))
   end
 
+  # The fixture's block with its transactions under another hash, in its list and its receipts.
+  defp renamed_block do
+    block()
+    |> Map.update!("receipts", &renamed/1)
+    |> update_in(["header", "transactions"], &Enum.map(&1, fn _hash -> @renamed end))
+  end
+
   # Rows or receipts under another transaction's hash, which the receipts root does not cover.
   defp renamed(entries),
-    do: Enum.map(entries, &Map.put(&1, "transactionHash", "0x" <> String.duplicate("ab", 32)))
+    do: Enum.map(entries, &Map.put(&1, "transactionHash", @renamed))
 
   defp add_upstreams(chain, upstreams, head \\ nil, profile \\ "public") do
     head = head || number() + 0x100
@@ -4593,18 +5216,27 @@ defmodule Lasso.Integration.LogEvidenceTest do
                  validate: false
                )
     end
-
-    raise_to_full()
   end
 
   defp route(chain, routes), do: reload(chain, %{routes: routes})
+
+  # Reserves one provider for the routes that name it.
+  defp reserve(chain, name, routes) do
+    {:ok, config} = Lasso.Config.ConfigStore.get_chain("public", chain)
+
+    providers =
+      for provider <- config.providers do
+        provider = Map.from_struct(provider)
+        if provider.id == name, do: Map.put(provider, :role, "reserved"), else: provider
+      end
+
+    reload(chain, %{routes: routes, providers: providers})
+  end
 
   # Publishes the chain again with `changes` and the providers it has now.
   defp reload(chain, changes) do
     {:ok, config} = Lasso.Config.ConfigStore.get_chain("public", chain)
     providers = Enum.map(config.providers, &Map.from_struct/1)
-
-    changes = Map.replace_lazy(changes, :verify_logs, &publishable("public", chain, &1))
 
     :ok =
       ChainHelper.put_chain(
@@ -4614,7 +5246,6 @@ defmodule Lasso.Integration.LogEvidenceTest do
       )
 
     Providers.Catalog.build_from_config()
-    raise_to_full()
   end
 
   defp get_logs(chain, filter, path \\ nil, range? \\ true) do

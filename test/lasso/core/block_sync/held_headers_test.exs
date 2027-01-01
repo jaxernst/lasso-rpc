@@ -74,6 +74,13 @@ defmodule Lasso.BlockSync.HeldHeadersTest do
     assert [%{timestamp: 0xFFFFFFFFFFFFFFFF}] = HeldHeaders.at(chain, 10)
   end
 
+  test "a header is held without its list of transactions", %{chain: chain} do
+    hashes = for n <- 1..3, do: hex(<<n::256>>)
+    HeldHeaders.put(chain, "a", Map.put(header(10), "transactions", hashes))
+    assert [held] = HeldHeaders.at(chain, 10)
+    refute Map.has_key?(held, :transactions)
+  end
+
   test "real Ethereum, Base and Arbitrum headers are held", %{chain: chain} do
     paths = Path.wildcard("test/lasso_core/log_proof/*.json.gz")
     assert length(paths) == 4

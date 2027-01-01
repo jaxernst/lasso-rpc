@@ -12,7 +12,8 @@ defmodule Lasso.Config.FileSchema do
     "default_rps_limit" => :positive,
     "burst_limit" => :positive,
     "default_burst_limit" => :positive,
-    "unlisted" => :boolean
+    "unlisted" => :boolean,
+    "try_hung_providers_last" => :boolean
   }
   @failover %{
     "max_backfill_blocks" => :nonnegative,
@@ -230,9 +231,6 @@ defmodule Lasso.Config.FileSchema do
       Enum.each(Enum.with_index(value, 1), fn {item, index} ->
         validate!(item, type, provider_path(path, item, index))
       end)
-
-  defp validate!("full", :log_check_level, path),
-    do: invalid!(path, "`full` isn't available in this release; use `off`")
 
   defp validate!(value, :log_check_level, path),
     do: validate!(value, {:enum, ChainConfig.log_check_levels()}, path)

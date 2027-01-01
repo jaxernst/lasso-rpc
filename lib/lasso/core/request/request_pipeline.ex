@@ -453,6 +453,8 @@ defmodule Lasso.RPC.RequestPipeline do
           HeadPolicy.selection_options(ctx) ++
           [
             strategy: opts.strategy,
+            step_back:
+              if(opts.strategy == :priority and opts.request_origin == :client, do: ctx.method),
             transport: opts.transport || :both,
             exclude: opts.exclude_providers,
             limit: @max_channel_candidates,
@@ -1055,7 +1057,7 @@ defmodule Lasso.RPC.RequestPipeline do
   def reservation(%{channel: channel, ctx: ctx, rest: rest}) do
     with :ok <- check_chain_identity(channel, ctx) do
       {:ok, {channel.instance_id, channel.transport}, RequestContext.since_start_us(ctx),
-       fallback_availability(rest, ctx)}
+       fallback_availability(rest, ctx, channel)}
     end
   end
 
@@ -1562,21 +1564,23 @@ defmodule Lasso.RPC.RequestPipeline do
   defp check_chain_identity(channel, _ctx),
     do: ChainIdentity.check(channel.instance_id, channel.transport)
 
-  defp fallback_availability(rest, ctx) do
-    if fallback_channel_available?(rest, ctx), do: :fallback_available, else: :no_fallback
+  defp fallback_availability(rest, ctx, channel) do
+    if fallback_channel_available?(rest, ctx, channel),
+      do: :fallback_available,
+      else: :no_fallback
   end
 
-  defp fallback_channel_available?(%CandidateCursor{} = cursor, ctx),
-    do: CandidateCursor.pending?(cursor, ctx.rpc_request["params"])
+  defp fallback_channel_available?(%CandidateCursor{} = cursor, ctx, channel),
+    do: CandidateCursor.pending?(cursor, ctx.rpc_request["params"], channel)
 
-  defp fallback_channel_available?([], _ctx), do: false
+  defp fallback_channel_available?([], _ctx, _channel), do: false
 
   # Without an override a learned-refused channel is only a last resort, so it
   # reserves no time.
-  defp fallback_channel_available?(candidates, %{opts: %{provider_override: nil}} = ctx),
+  defp fallback_channel_available?(candidates, %{opts: %{provider_override: nil}} = ctx, _),
     do: Enum.any?(candidates, &(not learned_method_refused?(ctx, &1)))
 
-  defp fallback_channel_available?(_candidates, _ctx), do: true
+  defp fallback_channel_available?(_candidates, _ctx, _channel), do: true
 
   defp send_parameters(channel, %{
          ctx: ctx,
