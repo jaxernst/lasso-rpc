@@ -1074,6 +1074,23 @@ defmodule Lasso.Integration.LogGapTest do
     assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
   end
 
+  for {name, hash} <- [{"wrong", "0x" <> String.duplicate("99", 32)}, {"missing", nil}] do
+    @hash hash
+    test "KNOWN MISS: an added log whose transaction hash is #{name} is served", %{
+      chain: chain,
+      tip: tip
+    } do
+      added = %{row(tip, log()) | "transactionHash" => @hash}
+      add_upstreams(chain, [{"a", []}, {"b", [added]}])
+      hold(chain, "a", tip)
+
+      response = get_logs(chain, 1)
+      assert response["result"] == [added]
+      assert response["lasso_meta"]["log_check"]["bloom_check"] == "replaced"
+      assert response["lasso_meta"]["log_check"]["log_contents"] == "unverified"
+    end
+  end
+
   test "with the level off nothing is looked at and the reply is as before", %{
     chain: chain,
     tip: tip
