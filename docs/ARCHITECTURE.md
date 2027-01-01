@@ -1233,8 +1233,8 @@ counts towards the newest, but no block leads back from it. `at/2` returns every
 height with the upstream that sent it, since upstreams can name different blocks there, and
 includes blocks since replaced; `named/2` returns those of one block. `on_chain?/2` says whether held parent links lead from the newest
 block back to a given one, so it says no while no head at the newest height could be held. An
-upstream that disconnects or lags keeps its last head, so a yes means "on the newest chain held",
-not "current now". Neither shows that a block is canonical.
+upstream that disconnects or lags keeps its last head until every chain that uses it sleeps, so a
+yes means "on the newest chain held", not "current now". Neither shows that a block is canonical.
 
 **Profile-scoped reference** (`Lasso.Providers.HeadEvidence` and
 `Lasso.Observations.HeadComparison`)
