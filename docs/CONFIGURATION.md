@@ -109,15 +109,17 @@ turns it on. `full` and `after` check client `eth_getLogs` requests whose filter
 hash, or an inclusive numeric range of one or two blocks, against those blocks' headers and receipts.
 They never check wider ranges. No level checks Lasso's own reads.
 
-- **`full`** checks an answer before sending it. The answer can wait up to 500 ms, and Lasso can
-  refuse it, replace it with another provider's or report it `verified`.
+- **`full`** checks an answer before sending it. The answer can wait up to 500 ms, or less when the
+  [client's timeout](API_REFERENCE.md#client-timeout) leaves less, and Lasso can refuse it, replace
+  it with another provider's or report it `verified`.
 - **`after`** sends each answer at once, marked unverified, and checks it afterwards. A wrong answer
   is still served; metrics and the log tell you about it. `verify_logs_sample` checks fewer.
   See [Answer first, check afterwards](LOG_VERIFICATION.md#answer-first-check-afterwards).
 - **`light`** verifies nothing. At the newest two blocks of a search of any width, or the block a
   search names by hash, it looks for logs the answer left out, using block headers Lasso already has.
-  It can ask one more provider for the same logs, waiting up to 500 ms, and never turns an answer into
-  an error. See [The light level](LOG_VERIFICATION.md#the-light-level).
+  It can ask one more provider for the same logs, waiting up to 500 ms, or less when the client's
+  timeout leaves less, and never turns an answer into an error.
+  See [The light level](LOG_VERIFICATION.md#the-light-level).
 
 `verified` means the logs match the block's receipts and two providers run by different operators, as far as their addresses show, named that block. An empty answer for a block the caller named by hash can be verified with one provider. It doesn't mean every provider was asked, or that the block is final: near the tip, two providers can both be on a block that is later replaced.
 

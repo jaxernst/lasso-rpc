@@ -1673,7 +1673,8 @@ A client timeout below the method's is always neutral. Otherwise a batch item ca
 be cut short, by the batch's 8-second limit or by a client timeout equal to or above the
 method's, because both count from the batch's arrival. An item that starts with at least
 90% of its method's timeout is treated as a full test of the provider: a timeout counts as
-usual, and a log check that runs out of time marks the route it asked as failed.
+usual, and a log check that runs out of time marks the route it asked as failed, except at
+`verify_logs: light`, which never marks it for that.
 
 The cost falls on clients with short timeouts. If every client uses one, a provider that
 refused connections and now connects but hangs can keep getting first tries, one request
