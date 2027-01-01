@@ -45,6 +45,10 @@ defmodule Lasso.Topics do
   def subscription_event(profile_id, chain_id),
     do: "subscription:lifecycle:#{profile_id}:#{chain_id}"
 
+  @doc "A sleeping chain woke or fell asleep; sockets check whether they're still needed."
+  @spec chain_sleep() :: String.t()
+  def chain_sleep, do: "chain:sleep"
+
   @spec ws_connection(profile_id(), chain_id()) :: String.t()
   def ws_connection(profile_id, chain_id), do: "ws:conn:#{profile_id}:#{chain_id}"
 

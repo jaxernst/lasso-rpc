@@ -43,7 +43,8 @@ defmodule Lasso.Config.ChainConfig do
     retry_null_latest: false,
     timeouts: %{},
     verify_logs_sample: 1,
-    url_aliases: []
+    url_aliases: [],
+    sleeps: false
   ]
 
   defmodule Provider do

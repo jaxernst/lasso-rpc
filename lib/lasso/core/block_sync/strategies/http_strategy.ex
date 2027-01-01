@@ -54,7 +54,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.JSONRPC.Quantity
   alias Lasso.Observations.{HeadObservation, HeadReference, HeadSnapshot}
-  alias Lasso.Providers.{Catalog, HeadEvidence, InstanceState, ObservationPolicy}
+  alias Lasso.Providers.{Catalog, ChainSleep, HeadEvidence, InstanceState, ObservationPolicy}
   alias Lasso.RPC.AttemptTerminal
   alias Lasso.RPC.AttemptTerminal.PredispatchFailure
   alias Lasso.RPC.{RequestContext, RequestOptions, RequestPipeline, Response, Selection}
@@ -690,7 +690,10 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
             Catalog.get_profile_providers(profile, chain_id),
           do: {profile, provider_id}
 
-    route = Enum.find(entries, List.first(entries), &may_poll?(&1, chain_id))
+    awake_entries =
+      Enum.filter(entries, fn {profile, _} -> ChainSleep.awake?(profile, chain_id) end)
+
+    route = Enum.find(awake_entries, List.first(awake_entries), &may_poll?(&1, chain_id))
 
     case route do
       {profile, provider_id}
@@ -698,6 +701,10 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
         if Catalog.snapshot() == snapshot,
           do: {:ok, profile, provider_id, profiles},
           else: {:error, :route_changed}
+
+      nil when entries != [] ->
+        # A queued round can arrive after the last referring chain went to sleep.
+        {:error, :local_refusal}
 
       nil ->
         {:error, :no_provider_id}
