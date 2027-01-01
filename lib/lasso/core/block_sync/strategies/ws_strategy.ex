@@ -198,7 +198,9 @@ defmodule Lasso.BlockSync.Strategies.WsStrategy do
 
   defp process_new_head(state, payload, received_at_ms) do
     now = System.system_time(:millisecond)
-    observed_at_ms = max(0, now - max(0, System.monotonic_time(:millisecond) - received_at_ms))
+    # One fixed offset keeps heads in arrival order. Two clock readings, each rounded, can
+    # date a newer head 1 ms before the last one, and the registry then refuses it.
+    observed_at_ms = received_at_ms + System.time_offset(:millisecond)
 
     case HeadObservation.new_head(state.chain_id, state.instance_id, payload, observed_at_ms) do
       {:ok, observation} ->
