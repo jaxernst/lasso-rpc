@@ -584,6 +584,24 @@ defmodule Lasso.Config.ProviderLineTest do
       assert reason =~ "tenderly has no world chain; it serves arbitrum, arbitrum-sepolia, base"
       refute inspect(error) =~ @key
     end
+
+    test "a chain that isn't a mapping is refused, not dropped", ctx do
+      write!(ctx.tmp_dir, "keyed", "providers: [public]\nchains: {base: false}\n")
+
+      assert {:error, {_file, {:invalid_profile_config, field, "expected mapping"}}} =
+               FileBackend.validate_all(ctx.tmp_dir)
+
+      assert field == "profile.keyed.chains.base"
+
+      File.rm!(Path.join(ctx.tmp_dir, "keyed.yml"))
+      dir = profile_dir(ctx, "chains: {base: false}\n")
+      System.put_env("LASSO_PROVIDERS", "public")
+
+      assert {:error, {_file, {:invalid_profile_config, field, "expected mapping"}}} =
+               FileBackend.validate_all(dir)
+
+      assert field == "profile.public.chains.base"
+    end
   end
 
   test "check-config --expand prints the result with endpoints cut to their origin", ctx do

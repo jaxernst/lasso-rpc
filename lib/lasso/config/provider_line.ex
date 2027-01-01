@@ -320,7 +320,8 @@ defmodule Lasso.Config.ProviderLine do
     end
   end
 
-  defp chain(_name, _served, _entries, own), do: own
+  defp chain(name, _served, _entries, _own),
+    do: invalid!("chains.#{name}", "expected mapping")
 
   # A chain's id: the one it writes, else the shipped one for its name.
   defp chain_id(_name, %{"chain_id" => id}) when is_integer(id), do: id
