@@ -416,7 +416,8 @@ repair remains tracked under [issue #186](https://github.com/jaxernst/lasso-rpc/
 
 Lasso also admits incoming upstream frames and instance fanout
 before they enter recipient mailboxes. The node-local ingress envelope is
-128 MiB, with 32 MiB and 128 queued messages per recipient. Exhaustion
+128 MiB, with 32 MiB per recipient. A message counts with its encoded size, and
+with at least 4 KiB. A processed message frees its room at once. Exhaustion
 invalidates only the affected subscriptions, which recover through the continuity
 path or close with code `1011` on continuity failure. Unrelated RPC requests
 and subscriptions retain their shared upstream connection. RPC responses apply

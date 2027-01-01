@@ -84,7 +84,7 @@ defmodule Lasso.Supervisor do
       write_concurrency: true
     ])
 
-    Lasso.Core.Streaming.Ingress.create_tables!()
+    Lasso.Core.Streaming.Ingress.create_table!()
   end
 
   # Mint verifies upstream TLS against this store. OTP keeps a store that loads; after a failed

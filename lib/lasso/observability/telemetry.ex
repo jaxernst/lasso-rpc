@@ -391,35 +391,33 @@ defmodule Lasso.Telemetry do
   end
 
   def measure_continuity_budget do
-    case Lasso.Core.Streaming.ContinuityBudget.stats() do
-      %{available?: true} = stats ->
-        :telemetry.execute(
-          [:lasso, :stream, :continuity_budget, :snapshot],
-          Map.take(stats, [
-            :used_bytes,
-            :stream_bytes,
-            :delivery_bytes,
-            :delivery_messages,
-            :peak_bytes,
-            :owners
-          ]),
-          %{}
-        )
+    with %{available?: true} = stats <- Lasso.Core.Streaming.ContinuityBudget.stats(),
+         %{} = ingress <- Lasso.Core.Streaming.Ingress.stats() do
+      :telemetry.execute(
+        [:lasso, :stream, :continuity_budget, :snapshot],
+        Map.take(stats, [
+          :used_bytes,
+          :stream_bytes,
+          :delivery_bytes,
+          :delivery_messages,
+          :peak_bytes,
+          :owners
+        ]),
+        %{}
+      )
 
-        ingress = Lasso.Core.Streaming.Ingress.stats()
-        :telemetry.execute([:lasso, :stream, :ingress, :snapshot], ingress, %{})
+      :telemetry.execute([:lasso, :stream, :ingress, :snapshot], ingress, %{})
 
-        :telemetry.execute(
-          [:lasso, :stream, :memory, :snapshot],
-          %{
-            used_bytes: stats.used_bytes + ingress.used_bytes,
-            limit_bytes: stats.node_limit + ingress.node_bytes
-          },
-          %{}
-        )
-
-      _unavailable ->
-        :ok
+      :telemetry.execute(
+        [:lasso, :stream, :memory, :snapshot],
+        %{
+          used_bytes: stats.used_bytes + ingress.used_bytes,
+          limit_bytes: stats.node_limit + ingress.node_bytes
+        },
+        %{}
+      )
+    else
+      _unavailable -> :ok
     end
   end
 end
