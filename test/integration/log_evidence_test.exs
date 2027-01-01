@@ -25,6 +25,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
   @wanted "0xe844701934d9c6085b292e428f41b911cc0b3872"
   @absent "0x" <> String.duplicate("cc", 20)
+  # Has logs in the pair's second block only, and the first block's bloom rules it out.
+  @second_only "0x0000000071727de22e5e9d8baf0edac6f37da032"
   @fork "0x" <> String.duplicate("03", 32)
   @renamed "0x" <> String.duplicate("ab", 32)
   @garbage_header %{"hash" => "nope", "number" => "x"}
@@ -2365,6 +2367,93 @@ defmodule Lasso.Integration.LogEvidenceTest do
       assert_verdict({:unverified, :transactions_unlisted}, :same_source)
       assert calls() == %{{"a", "eth_getLogs"} => 1, {"x", "eth_getLogs"} => 1}
     end
+  end
+
+  test "wrong hashes without a list and a row past the last receipt never replace a held answer",
+       %{chain: chain} do
+    odd = List.update_at(expected(), -1, &Map.put(&1, "data", "0xz"))
+    unlisted = put_in(block(), ["header", "transactions"], nil)
+    add_upstreams(chain, [{"a", odd, block()}, {"x", renamed(bad(:past)), unlisted}])
+
+    response = get_logs(chain, %{"address" => @wanted}, meta_path(chain))
+    assert response["result"] == odd
+    assert response["lasso_meta"]["log_check"]["completeness"] == "unverified"
+    assert_verdict({:unverified, :malformed_answer}, :independent)
+    assert_verdict({:unverified, :beyond_receipts}, :same_source)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"x", "eth_getLogs"} => 1,
+             {"x", "eth_getBlockByNumber"} => 1,
+             {"x", "eth_getBlockReceipts"} => 1
+           }
+  end
+
+  test "a first answer with a row past the last receipt and no list is held for an alternate", %{
+    chain: chain
+  } do
+    held = renamed(bad(:past))
+    unlisted = put_in(block(), ["header", "transactions"], nil)
+    add_upstreams(chain, [{"a", held, block()}, {"b", expected(), unlisted}])
+
+    assert get_logs(chain, %{"address" => @wanted})["result"] == held
+    assert_verdict({:unverified, :beyond_receipts}, :independent)
+    assert_verdict({:unverified, :transactions_unlisted}, :same_source)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getBlockReceipts"} => 1
+           }
+  end
+
+  test "a second answer with a row past the last receipt ends the search without a list too", %{
+    chain: chain
+  } do
+    unlisted = put_in(block(), ["header", "transactions"], nil)
+
+    add_upstreams(chain, [
+      {"a", bad(:past), block()},
+      {"b", renamed(bad(:past)), unlisted},
+      {"c", expected(), block()}
+    ])
+
+    assert get_logs(chain, %{"address" => @wanted})["result"] == bad(:past)
+    assert_verdict({:unverified, :beyond_receipts}, :independent)
+    assert_verdict({:unverified, :beyond_receipts}, :same_source)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getBlockReceipts"} => 1
+           }
+  end
+
+  test "wrong hashes without a list beside a row only a bloom judges never replace a held answer",
+       %{chain: chain} do
+    %{rows: rows, listed: listed, unlisted: unlisted} = bloom_beside_unlisted()
+    odd = List.update_at(rows_of_second(), -1, &Map.put(&1, "data", "0xz"))
+    add_upstreams(chain, [{"a", odd, listed}, {"x", rows, unlisted}], pair_head())
+
+    filter = Map.put(pair_filter(), "address", @second_only)
+    assert get_logs(chain, filter, nil, false)["result"] == odd
+    assert_verdict({:unverified, :malformed_answer}, :independent)
+    assert_verdict({:unverified, :bloom_only}, :same_source)
+    assert %{{"a", "eth_getLogs"} => 1, {"x", "eth_getLogs"} => 1} = calls()
+  end
+
+  test "a first answer with such rows is served with no more logs calls", %{chain: chain} do
+    %{rows: rows, listed: listed, unlisted: unlisted} = bloom_beside_unlisted()
+    add_upstreams(chain, [{"a", rows, listed}, {"x", rows_of_second(), unlisted}], pair_head())
+
+    filter = Map.put(pair_filter(), "address", @second_only)
+    assert get_logs(chain, filter, nil, false)["result"] == rows
+    assert_verdict({:unverified, :bloom_only}, :independent)
+    calls = calls()
+    assert calls[{"a", "eth_getLogs"}] == 1
+    refute Map.has_key?(calls, {"x", "eth_getLogs"})
   end
 
   test "a cached block keeps its list of transactions for reads by hash", %{chain: chain} do
@@ -5105,6 +5194,33 @@ defmodule Lasso.Integration.LogEvidenceTest do
   # A block at `base`'s height whose bloom claims no logs.
   defp fork_of(base),
     do: invented(%{"logsBloom" => "0x" <> String.duplicate("00", 256)}, base["receipts"], base)
+
+  defp rows_of_second, do: rows_of(List.last(pair()), @second_only)
+
+  # Rows for @second_only: one invented in the first block, whose bloom rules the filter out and
+  # whose receipts never arrive, and the second block's under other hashes. With them, the blocks
+  # as an upstream serves them, and as one without the second's list of transactions does.
+  defp bloom_beside_unlisted do
+    [first, second] = pair()
+    [n1, n2] = for b <- pair(), do: b["header"]["number"]
+    second_rows = rows_of_second()
+
+    invented =
+      Map.merge(hd(second_rows), %{
+        "blockNumber" => n1,
+        "blockHash" => first["header"]["hash"],
+        "transactionIndex" => "0x0",
+        "logIndex" => "0x0"
+      })
+
+    blocks = %{n1 => {:no_receipts, first}, n2 => second}
+
+    %{
+      rows: [invented | renamed(second_rows)],
+      listed: {:blocks, blocks},
+      unlisted: {:blocks, put_in(blocks, [n2, "header", "transactions"], nil)}
+    }
+  end
 
   # The rows a provider would answer for @absent from the block `invented(:absent_log)` describes.
   defp forged_rows, do: rows_of(invented(:absent_log), @absent)

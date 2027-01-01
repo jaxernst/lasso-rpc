@@ -247,6 +247,8 @@ defmodule LassoCore.LogEvidenceTest do
       objects = Enum.map(hashes, &%{"hash" => &1})
       renamed = List.update_at(logs, 0, &Map.put(&1, "transactionHash", @some_hash))
       repeated = List.update_at(logs, 0, &Map.put(&1, :repeated, true))
+      past = %{"transactionIndex" => hex(length(receipts)), "logIndex" => hex(10_000)}
+      longer = renamed ++ [Map.merge(List.last(logs), past)]
 
       malformed = [nil, "0x", %{}, objects, List.replace_at(hashes, -1, "0x01")]
       other_length = [[], Enum.drop(hashes, -1), hashes ++ [@some_hash]]
@@ -260,6 +262,7 @@ defmodule LassoCore.LogEvidenceTest do
         assert {:unverified, :transactions_unlisted} = judge.(filter, logs)
         assert {:unverified, :transactions_unlisted} = judge.(filter, renamed)
         assert {:unverified, :malformed_answer} = judge.(filter, repeated)
+        assert {:unverified, :beyond_receipts} = judge.(filter, longer)
         assert {:contradicted, :missing} = judge.(filter, Enum.drop(logs, 1))
         assert :matched = judge.(%{filter | "address" => @absent}, [])
       end
