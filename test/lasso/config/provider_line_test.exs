@@ -8,6 +8,7 @@ defmodule Lasso.Config.ProviderLineTest do
 
   alias Lasso.Config.Backend.File, as: FileBackend
   alias Lasso.Config.{ProviderLine, ProviderTable}
+  alias Lasso.Core.Support.ConfiguredValues
   alias Lasso.Operator.Commands
 
   @moduletag :tmp_dir
@@ -41,7 +42,16 @@ defmodule Lasso.Config.ProviderLineTest do
 
       assert Enum.sort(Map.keys(chains)) ==
                Enum.sort(~w(ethereum ethereum-sepolia base base-sepolia arbitrum
-                 arbitrum-sepolia optimism bsc unichain world tempo robinhood))
+                 arbitrum-sepolia optimism bsc unichain world tempo robinhood polygon
+                 avalanche linea monad mantle plasma sonic berachain
+                 etherlink megaeth arc plume pharos bsc-testnet polygon-amoy
+                 avalanche-fuji abstract adi anime apechain bob boba celo citrea flow frax
+                 gensyn gnosis ink lens metis mode opbnb rise rootstock sei shape soneium
+                 stable story zksync zora astar
+                 abstract-testnet alpen-testnet arc-testnet berachain-bepolia bob-sepolia boba-sepolia celo-sepolia citrea-testnet ethereum-hoodi flow-testnet
+                 gnosis-chiado ink-sepolia lens-sepolia linea-sepolia mantle-sepolia megaeth-testnet mode-sepolia monad-testnet opbnb-testnet optimism-sepolia
+                 plasma-testnet rise-testnet robinhood-testnet ronin-saigon rootstock-testnet sei-testnet shape-sepolia soneium-minato sonic-testnet stable-testnet story-aeneid
+                 tempo-moderato unichain-sepolia zksync-testnet zora-sepolia))
 
       base = chains["base"]
       assert Enum.map(base.providers, &{&1.id, &1.priority}) == [{"alchemy", 1}, {"drpc", 2}]
@@ -65,10 +75,18 @@ defmodule Lasso.Config.ProviderLineTest do
       chains = public!(dir).chains
       shipped = shipped_chains()
 
-      assert Enum.sort(Map.keys(chains)) == Enum.sort(Map.keys(shipped))
+      line_only = ~w(polygon avalanche linea monad mantle plasma sonic berachain
+        etherlink megaeth arc plume pharos bsc-testnet polygon-amoy avalanche-fuji
+        abstract adi apechain bob boba celo frax gnosis ink lens metis mode opbnb rootstock sei
+        soneium stable story zksync zora astar
+        abstract-testnet alpen-testnet arc-testnet berachain-bepolia celo-sepolia ethereum-hoodi
+        gnosis-chiado ink-sepolia lens-sepolia linea-sepolia mantle-sepolia mode-sepolia monad-testnet opbnb-testnet optimism-sepolia plasma-testnet robinhood-testnet
+        rootstock-testnet sei-testnet soneium-minato tempo-moderato unichain-sepolia zora-sepolia)
+
+      assert Enum.sort(Map.keys(chains)) == Enum.sort(Map.keys(shipped) ++ line_only)
 
       for {name, chain} <- chains do
-        free = for p <- shipped[name]["providers"], do: p["id"]
+        free = for p <- get_in(shipped, [name, "providers"]) || [], do: p["id"]
 
         assert Enum.map(chain.providers, & &1.id) == ["drpc" | free]
         priorities = Enum.map(chain.providers, & &1.priority)
@@ -196,6 +214,26 @@ defmodule Lasso.Config.ProviderLineTest do
              ]
     end
 
+    test "a line-only chain appears only for a provider that serves it, with its own settings",
+         ctx do
+      dir = shipped_dir(ctx)
+
+      System.put_env("LASSO_PROVIDERS", "public")
+      refute Map.has_key?(public!(dir).chains, "polygon")
+
+      System.put_env("LASSO_PROVIDERS", "drpc://#{@key}")
+      polygon = public!(dir).chains["polygon"]
+      assert polygon.chain_id == 137
+      assert polygon.block_time_ms == 1500
+
+      assert Enum.map(polygon.providers, &{&1.id, &1.url}) == [
+               {"drpc", "https://lb.drpc.live/polygon/#{@key}"}
+             ]
+
+      System.delete_env("LASSO_PROVIDERS")
+      refute Map.has_key?(public!(dir).chains, "polygon")
+    end
+
     test "keys with reserved characters are percent-encoded in the path", ctx do
       dir = shipped_dir(ctx)
 
@@ -308,7 +346,11 @@ defmodule Lasso.Config.ProviderLineTest do
 
       System.put_env("LASSO_PROVIDERS", "drpc://#{@other},public")
       shipped_dir(ctx)
-      assert Enum.sort(sleeps.("public")) == Enum.sort(Map.keys(shipped_chains()))
+      line_chains = Map.keys(ProviderTable.fetch("drpc").chains)
+      assert "polygon" in line_chains
+
+      assert Enum.sort(sleeps.("public")) ==
+               Enum.sort(Enum.uniq(Map.keys(shipped_chains()) ++ line_chains))
     end
 
     test "a chain matched by chain id sleeps under that id", ctx do
@@ -357,6 +399,28 @@ defmodule Lasso.Config.ProviderLineTest do
 
         assert url(chains["ethereum"], "alchemy") ==
                  "https://eth-mainnet.g.alchemy.com/v2/#{@key}"
+      end
+    end
+
+    test "a line-only chain's id gets that chain's providers and settings", ctx do
+      for {own, ids} <- [{@my_node, ["my_node", "alchemy"]}, {"", ["alchemy"]}] do
+        write!(ctx.tmp_dir, "keyed", """
+        providers: [alchemy://#{@key}]
+        chains:
+          monad:
+            chain_id: 10143
+        #{own}
+        """)
+
+        chains = profile!(ctx.tmp_dir, "keyed").chains
+        monad = chains["monad"]
+
+        assert monad.chain_id == 10143
+        assert Enum.map(monad.providers, & &1.id) == ids
+        assert url(monad, "alchemy") == "https://monad-testnet.g.alchemy.com/v2/#{@key}"
+        # monad-testnet's block time; monad's is 300
+        assert monad.block_time_ms == 302
+        refute Map.has_key?(chains, "monad-testnet")
       end
     end
 
@@ -490,13 +554,13 @@ defmodule Lasso.Config.ProviderLineTest do
       assert url(chains["base"], "alchemy") == "https://base-sepolia.g.alchemy.com/v2/#{@key}"
     end
 
-    test "the public profile keeps each shipped chain, with the providers for its id", ctx do
+    test "the public profile gets every chain the provider serves, matched by id", ctx do
       dir = shipped_dir(ctx)
       System.put_env("LASSO_PROVIDERS", "alchemy://#{@key}")
       row = ProviderTable.fetch("alchemy")
       chains = public!(dir).chains
 
-      assert Enum.sort(Map.keys(chains)) == Enum.sort(Map.keys(shipped_chains()))
+      assert Enum.sort(Map.keys(chains)) == Enum.sort(Map.keys(row.chains))
 
       for {name, shipped} <- shipped_chains() do
         assert chains[name].chain_id == shipped["chain_id"], name
@@ -601,6 +665,38 @@ defmodule Lasso.Config.ProviderLineTest do
     assert url(base, "drpc") == "https://lb.drpc.live/base/#{@key}"
   end
 
+  describe "a chain a profile writes itself" do
+    test "keeps its own settings, chain id and providers, with or without a line", ctx do
+      own = """
+      chains:
+        polygon:
+          chain_id: 137
+          block_time_ms: 2500
+          providers:
+            - id: mine
+              url: https://my-polygon.example/rpc
+      """
+
+      write!(ctx.tmp_dir, "plain", own)
+      write!(ctx.tmp_dir, "keyed", "providers:\n  - alchemy://#{@key}\n" <> own)
+
+      plain = profile!(ctx.tmp_dir, "plain").chains["polygon"]
+      assert {plain.chain_id, plain.block_time_ms} == {137, 2500}
+
+      assert Enum.map(plain.providers, &{&1.id, &1.url}) == [
+               {"mine", "https://my-polygon.example/rpc"}
+             ]
+
+      keyed = profile!(ctx.tmp_dir, "keyed").chains["polygon"]
+      assert {keyed.chain_id, keyed.block_time_ms} == {137, 2500}
+
+      assert Enum.map(keyed.providers, &{&1.id, &1.url}) == [
+               {"mine", "https://my-polygon.example/rpc"},
+               {"alchemy", "https://polygon-mainnet.g.alchemy.com/v2/#{@key}"}
+             ]
+    end
+  end
+
   describe "errors name the entry and never its text" do
     for {line, field, message} <- [
           {"alchemy://K, alchmy://K", "LASSO_PROVIDERS[2]",
@@ -648,7 +744,10 @@ defmodule Lasso.Config.ProviderLineTest do
                FileBackend.validate_all(ctx.tmp_dir)
 
       assert field == "profile.keyed.providers[1].only[2]"
-      assert reason == "expected a chain name"
+
+      assert reason =~
+               ~r/^expected a chain name; tenderly serves arbitrum, arbitrum-sepolia, arc, [a-z, -]+ and \d+ more, listed in docs\/CONFIGURATION.md under One-line provider setup$/
+
       refute inspect(error) =~ @other
     end
 
@@ -663,7 +762,10 @@ defmodule Lasso.Config.ProviderLineTest do
                FileBackend.validate_all(ctx.tmp_dir)
 
       assert field == "profile.keyed.providers[1].only[2]"
-      assert reason =~ "tenderly has no world chain; it serves arbitrum, arbitrum-sepolia, base"
+
+      assert reason =~
+               "tenderly has no world chain; tenderly serves arbitrum, arbitrum-sepolia, arc"
+
       refute inspect(error) =~ @key
     end
 
@@ -708,13 +810,60 @@ defmodule Lasso.Config.ProviderLineTest do
   end
 
   describe "the table" do
-    test "serves only chains the shipped public profile knows, from dated docs" do
+    test "serves only chains Lasso has settings for, from dated docs" do
       for row <- ProviderTable.rows() do
-        assert row.chains |> Map.keys() |> Enum.all?(&(&1 in ProviderTable.public_chains())),
-               row.id
+        assert row.chains |> Map.keys() |> Enum.all?(&(&1 in ProviderTable.chains())), row.id
 
         assert [_ | _] = row.docs
         assert %Date{} = row.read_on
+      end
+    end
+
+    test "the compile-time check of line chains" do
+      public = %{"base" => %{"chain_id" => 8453, "block_time_ms" => 200}}
+      ok = %{"name" => "Ok", "block_time_ms" => 12_000}
+
+      line = %{
+        "base" => Map.put(ok, "chain_id", 1),
+        "copy" => Map.put(ok, "chain_id", 8453),
+        "slow" => %{"chain_id" => 7, "name" => "Slow"},
+        "idle" => Map.merge(ok, %{"chain_id" => 8, "block_time_ms" => 12_001}),
+        "ok" => Map.put(ok, "chain_id", 9),
+        "twin" => Map.put(ok, "chain_id", 9),
+        "blank" => Map.merge(ok, %{"chain_id" => 10, "name" => " "}),
+        "nameless" => %{"chain_id" => 11, "block_time_ms" => 1000},
+        "extra" => Map.merge(ok, %{"chain_id" => 12, "providers" => [], "block_time" => 1}),
+        "orphan" => Map.put(ok, "chain_id", 13),
+        "unnumbered" => Map.delete(ok, "chain_id"),
+        "unnumbered-too" => Map.delete(ok, "chain_id")
+      }
+
+      served = Map.keys(line) -- ["orphan"]
+
+      assert ProviderTable.chain_errors(public, line, served) == [
+               "base is also a chain of the public profile",
+               "blank needs a name",
+               "copy has the chain id of a chain of the public profile",
+               "extra has unknown keys: block_time, providers",
+               "idle has a block_time_ms above 12000",
+               "nameless needs a name",
+               "orphan is served by no provider",
+               "slow needs a block_time_ms",
+               "twin has the chain id of ok",
+               "unnumbered needs a chain_id",
+               "unnumbered-too needs a chain_id"
+             ]
+    end
+
+    test "every address hides its key in replies and logs" do
+      for row <- ProviderTable.rows(), chain <- Map.keys(row.chains) do
+        provider = ProviderTable.provider(row, chain, @key)
+        values = ConfiguredValues.of(%{url: provider["url"], ws_url: provider["ws_url"]})
+
+        for address <- [provider["url"], provider["ws_url"]], address do
+          assert address =~ @key
+          refute ConfiguredValues.mask(address, values) =~ @key, "#{row.id} #{chain}"
+        end
       end
     end
 
@@ -744,6 +893,47 @@ defmodule Lasso.Config.ProviderLineTest do
             {"chainstack", "optimism", "https://optimism-mainnet.core.chainstack.com/K", nil},
             {"chainstack", "base", "https://base-mainnet.core.chainstack.com/K",
              "wss://base-mainnet.core.chainstack.com/K"},
+            {"alchemy", "polygon", "https://polygon-mainnet.g.alchemy.com/v2/K",
+             "wss://polygon-mainnet.g.alchemy.com/v2/K"},
+            {"alchemy", "polygon-amoy", "https://polygon-amoy.g.alchemy.com/v2/K", nil},
+            {"alchemy", "rootstock-testnet", "https://rootstock-testnet.g.alchemy.com/v2/K", nil},
+            {"alchemy", "pharos", "https://pharos-mainnet.g.alchemy.com/v2/K", nil},
+            {"drpc", "alpen-testnet", "https://lb.drpc.live/alpen-testnet/K", nil},
+            {"drpc", "berachain-bepolia", "https://lb.drpc.live/berachain-bepolia/K", nil},
+            {"drpc", "plasma-testnet", "https://lb.drpc.live/plasma-testnet/K", nil},
+            {"drpc", "zora-sepolia", "https://lb.drpc.live/zora-sepolia/K", nil},
+            {"alchemy", "zksync-testnet", "https://zksync-testnet.g.alchemy.com/v2/K",
+             "wss://zksync-testnet.g.alchemy.com/v2/K"},
+            {"drpc", "ethereum-hoodi", "https://lb.drpc.live/hoodi/K",
+             "wss://lb.drpc.org/hoodi/K"},
+            {"drpc", "astar", "https://lb.drpc.live/astar/K", "wss://lb.drpc.org/astar/K"},
+            {"drpc", "plume", "https://lb.drpc.live/plume/K", "wss://lb.drpc.org/plume/K"},
+            {"drpc", "boba", "https://lb.drpc.live/boba-eth/K", nil},
+            {"drpc", "frax", "https://lb.drpc.live/fraxtal/K", "wss://lb.drpc.org/fraxtal/K"},
+            {"alchemy", "zora", "https://zora-mainnet.g.alchemy.com/v2/K",
+             "wss://zora-mainnet.g.alchemy.com/v2/K"},
+            {"alchemy", "rootstock", "https://rootstock-mainnet.g.alchemy.com/v2/K",
+             "wss://rootstock-mainnet.g.alchemy.com/v2/K"},
+            {"ankr", "bsc-testnet", "https://rpc.ankr.com/bsc_testnet_chapel/K", nil},
+            {"ankr", "plasma", "https://rpc.ankr.com/plasma/K", "wss://rpc.ankr.com/plasma/ws/K"},
+            {"dwellir", "bsc-testnet", "https://api-bsc-testnet-full.n.dwellir.com/K",
+             "wss://api-bsc-testnet-full.n.dwellir.com/K"},
+            {"infura", "monad", "https://monad-mainnet.infura.io/v3/K", nil},
+            {"infura", "avalanche", "https://avalanche-mainnet.infura.io/v3/K",
+             "wss://avalanche-mainnet.infura.io/ws/v3/K"},
+            {"ankr", "sonic", "https://rpc.ankr.com/sonic_mainnet/K", nil},
+            {"drpc", "monad", "https://lb.drpc.live/monad-mainnet/K",
+             "wss://lb.drpc.org/monad-mainnet/K"},
+            {"tenderly", "monad", "https://monad.gateway.tenderly.co/K",
+             "wss://monad.gateway.tenderly.co/K"},
+            {"blockpi", "monad", "https://monad.blockpi.network/v1/rpc/K", nil},
+            {"dwellir", "avalanche",
+             "https://api-avalanche-mainnet-archive.n.dwellir.com/K/ext/bc/C/rpc", nil},
+            {"dwellir", "etherlink", "https://api-etherlink-mainnet.n.dwellir.com/K",
+             "wss://api-etherlink-mainnet.n.dwellir.com/K/ws"},
+            {"chainstack", "polygon", "https://polygon-mainnet.core.chainstack.com/K", nil},
+            {"chainstack", "avalanche",
+             "https://avalanche-mainnet.core.chainstack.com/ext/bc/C/rpc/K", nil},
             {"dwellir", "arbitrum", "https://api-arbitrum-mainnet-archive.n.dwellir.com/K",
              "wss://api-arbitrum-mainnet-archive.n.dwellir.com/K"},
             {"dwellir", "world", "https://api-worldchain-mainnet.n.dwellir.com/K",
