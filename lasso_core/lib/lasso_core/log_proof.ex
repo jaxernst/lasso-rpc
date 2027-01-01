@@ -6,9 +6,11 @@ defmodule LassoCore.LogProof do
   A header proves itself when its fields hash to its own `hash`. Its receipts prove themselves
   when they rebuild its `receiptsRoot`. The block they leave behind carries the hash, the
   number, the count of receipts and, in receipt order, each log's address, topics and data
-  with its transaction and log index derived from position. A receipt's `transactionHash`
-  rides along as an unproven label: the receipts root does not commit to it, so a disagreeing
-  label never convicts.
+  with its transaction and log index derived from position. The receipts root commits to no
+  transaction hash, so a row's `transactionHash` is compared with the entry at its position in
+  the list of transactions that came with the header. Nothing proves that list, so a row that
+  differs from it, or that a list of another length than the receipts can't name, is counted and
+  never convicted.
 
   The core never hashes. `header/1` returns the RLP encoding to hash and `receipts/1` returns
   the receipts trie as a plan of nodes in post-order, each a list of binaries and `:hash`
@@ -38,7 +40,7 @@ defmodule LassoCore.LogProof do
 
   alias LassoCore.LogFilter
 
-  Record.defrecord(:log, [:address, :topics, :data, :transaction_index, :log_index, :label])
+  Record.defrecord(:log, [:address, :topics, :data, :transaction_index, :log_index])
 
   @type log ::
           record(:log,
@@ -46,22 +48,28 @@ defmodule LassoCore.LogProof do
             topics: [binary()],
             data: binary(),
             transaction_index: non_neg_integer(),
-            log_index: non_neg_integer(),
-            label: <<_::256>> | nil
+            log_index: non_neg_integer()
           )
+  @typedoc """
+  The transaction hashes a header came with, 32 bytes each in order, or empty when it came
+  without a readable list of them. They are its sender's word: no hash proves them.
+  """
+  @type transactions :: binary()
   @type header :: %{
           hash: <<_::256>>,
           number: non_neg_integer(),
           timestamp: non_neg_integer(),
           receipts_root: binary(),
-          bloom: binary()
+          bloom: binary(),
+          transactions: transactions()
         }
   @type block :: %{
           hash: <<_::256>>,
           number: non_neg_integer(),
           timestamp: non_neg_integer(),
           receipts: non_neg_integer(),
-          logs: [log()]
+          logs: [log()],
+          transactions: transactions()
         }
   @type claim :: %{
           hash: <<_::256>> | nil,
@@ -69,7 +77,8 @@ defmodule LassoCore.LogProof do
           number: non_neg_integer(),
           timestamp: non_neg_integer(),
           receipts_root: binary(),
-          bloom: binary()
+          bloom: binary(),
+          transactions: transactions()
         }
   @type plan :: [[binary() | :hash]]
   @type reason ::
@@ -91,7 +100,12 @@ defmodule LassoCore.LogProof do
           | :too_many_topics
   @type verdict ::
           {:matched,
-           %{logs: non_neg_integer(), blocks: pos_integer(), label_mismatches: non_neg_integer()}}
+           %{
+             logs: non_neg_integer(),
+             blocks: pos_integer(),
+             misnamed: non_neg_integer(),
+             unlisted: non_neg_integer()
+           }}
           | {:contradicted, :missing | :altered | :extra | :order,
              %{missing: non_neg_integer(), altered: non_neg_integer(), extra: non_neg_integer()}}
           | {:different_block, %{rows: pos_integer()}}
@@ -151,7 +165,8 @@ defmodule LassoCore.LogProof do
          number: :binary.decode_unsigned(number),
          timestamp: :binary.decode_unsigned(timestamp),
          receipts_root: root,
-         bloom: bloom
+         bloom: bloom,
+         transactions: transactions(Map.get(header, "transactions"), <<>>)
        }}
     else
       {:unverified, _reason} = unverified -> unverified
@@ -164,10 +179,17 @@ defmodule LassoCore.LogProof do
   @doc "The header a claim proves when its encoding hashes to `hash`."
   @spec bind_header(claim(), <<_::256>>) :: {:verified, header()} | {:unverified, reason()}
   def bind_header(%{hash: hash, number: number, timestamp: timestamp} = claim, hash) do
-    %{receipts_root: root, bloom: bloom} = claim
+    %{receipts_root: root, bloom: bloom, transactions: transactions} = claim
 
     {:verified,
-     %{hash: hash, number: number, timestamp: timestamp, receipts_root: root, bloom: bloom}}
+     %{
+       hash: hash,
+       number: number,
+       timestamp: timestamp,
+       receipts_root: root,
+       bloom: bloom,
+       transactions: transactions
+     }}
   end
 
   def bind_header(%{unknown_fields: true}, _hash), do: {:unverified, :unknown_header_field}
@@ -191,8 +213,17 @@ defmodule LassoCore.LogProof do
   @spec bind_receipts(header(), binary(), [log()], non_neg_integer()) ::
           {:verified, block()} | {:unverified, reason()}
   def bind_receipts(%{receipts_root: root} = header, root, logs, count) do
-    %{hash: hash, number: number, timestamp: timestamp} = header
-    {:verified, %{hash: hash, number: number, timestamp: timestamp, receipts: count, logs: logs}}
+    %{hash: hash, number: number, timestamp: timestamp, transactions: transactions} = header
+
+    {:verified,
+     %{
+       hash: hash,
+       number: number,
+       timestamp: timestamp,
+       receipts: count,
+       logs: logs,
+       transactions: transactions
+     }}
   end
 
   def bind_receipts(_header, _root, _logs, _count), do: {:unverified, :receipts_root_mismatch}
@@ -323,6 +354,16 @@ defmodule LassoCore.LogProof do
   defp optional_hash(nil), do: {:ok, nil}
   defp optional_hash(value), do: sized(value, 32)
 
+  defp transactions([value | rest], hashes) do
+    case sized(value, 32) do
+      {:ok, hash} -> transactions(rest, <<hashes::binary, hash::binary>>)
+      :error -> <<>>
+    end
+  end
+
+  defp transactions([], hashes), do: hashes
+  defp transactions(_transactions, _hashes), do: <<>>
+
   defp entries(map), do: length(Map.values(map))
 
   defp present_count(map, names),
@@ -336,14 +377,7 @@ defmodule LassoCore.LogProof do
          {:ok, gas} <- quantity(Map.get(receipt, "cumulativeGasUsed")),
          {:ok, bloom} <- data(Map.get(receipt, "logsBloom")),
          {:ok, encoded, logs, index} <-
-           encode_logs(
-             Map.get(receipt, "logs"),
-             label(Map.get(receipt, "transactionHash")),
-             position,
-             index,
-             [],
-             logs
-           ),
+           encode_logs(Map.get(receipt, "logs"), position, index, [], logs),
          {:ok, deposit} <- deposit(type, receipt) do
       body = rlp_list([rlp(status), rlp(gas), rlp(bloom), rlp_list(encoded) | deposit])
       item = {nibbles(key(position)), typed(type, body)}
@@ -390,14 +424,7 @@ defmodule LassoCore.LogProof do
   defp typed(<<>>, body), do: body
   defp typed(type, body), do: type <> body
 
-  defp label(value) do
-    case sized(value, 32) do
-      {:ok, hash} -> hash
-      :error -> nil
-    end
-  end
-
-  defp encode_logs([entry | rest], label, position, index, encoded, logs) when is_map(entry) do
+  defp encode_logs([entry | rest], position, index, encoded, logs) when is_map(entry) do
     with {:ok, address} <- data(Map.get(entry, "address")),
          {:ok, topics} <- topic_list(Map.get(entry, "topics"), []),
          {:ok, data} <- data(Map.get(entry, "data")) do
@@ -409,18 +436,17 @@ defmodule LassoCore.LogProof do
           topics: topics,
           data: data,
           transaction_index: position,
-          log_index: index,
-          label: label
+          log_index: index
         )
 
-      encode_logs(rest, label, position, index + 1, [fields | encoded], [found | logs])
+      encode_logs(rest, position, index + 1, [fields | encoded], [found | logs])
     end
   end
 
-  defp encode_logs([], _label, _position, index, encoded, logs),
+  defp encode_logs([], _position, index, encoded, logs),
     do: {:ok, :lists.reverse(encoded, []), logs, index}
 
-  defp encode_logs(_entries, _label, _position, _index, _encoded, _logs), do: :error
+  defp encode_logs(_entries, _position, _index, _encoded, _logs), do: :error
 
   defp topic_list([topic | rest], acc) do
     case data(topic) do
@@ -721,7 +747,7 @@ defmodule LassoCore.LogProof do
          {:ok, removed} <- removed(Map.get(row, "removed", false)) do
       {:ok,
        {{hash, index}, number, {number, position, address, topics, data, removed},
-        label(Map.get(row, "transactionHash"))}}
+        row_transaction(Map.get(row, "transactionHash"))}}
     end
   end
 
@@ -745,6 +771,13 @@ defmodule LassoCore.LogProof do
   defp row_topics([], acc), do: {:ok, :lists.reverse(acc, [])}
   defp row_topics(_topics, _acc), do: :error
 
+  defp row_transaction(value) do
+    case sized(value, 32) do
+      {:ok, hash} -> hash
+      :error -> nil
+    end
+  end
+
   defp removed(value) when value in [true, false], do: {:ok, value}
   defp removed(_value), do: :error
 
@@ -755,12 +788,14 @@ defmodule LassoCore.LogProof do
 
   defp expected(covered, addresses, topics) do
     :lists.flatmap(
-      fn %{hash: hash, number: number, logs: logs} ->
+      fn %{hash: hash, number: number, logs: logs} = block ->
+        transactions = named_transactions(block)
+
         :lists.flatmap(
           fn found ->
             case selected(found, addresses, topics) do
               false -> []
-              need -> [expectation(hash, number, found, need)]
+              need -> [expectation(hash, number, found, transactions, need)]
             end
           end,
           logs
@@ -786,18 +821,28 @@ defmodule LassoCore.LogProof do
 
   defp other_block?(_row, _hashes, _span), do: false
 
-  defp expectation(hash, number, found, need) do
+  defp expectation(hash, number, found, transactions, need) do
     log(
       transaction_index: position,
       log_index: index,
       address: address,
       topics: topics,
-      data: data,
-      label: label
+      data: data
     ) = found
 
-    {{hash, index}, {number, position, address, topics, data, false}, label, need}
+    {{hash, index}, {number, position, address, topics, data, false},
+     transaction_at(transactions, position), need}
   end
+
+  # A list of another length than the block's receipts is not that block's, so none of it is read.
+  defp named_transactions(%{transactions: transactions, receipts: count})
+       when byte_size(transactions) == count * 32,
+       do: transactions
+
+  defp named_transactions(_block), do: <<>>
+
+  defp transaction_at(<<>>, _position), do: nil
+  defp transaction_at(transactions, position), do: binary_part(transactions, position * 32, 32)
 
   # A request that names its block admits no other, so such a row is an extra, not a fork.
   defp within?({:hash, _hash}, _number), do: false
@@ -806,29 +851,26 @@ defmodule LassoCore.LogProof do
   defp tally(expected, answer, blocks) do
     wanted =
       :lists.foldl(
-        fn {key, content, label, _need}, acc -> Map.put(acc, key, {content, label}) end,
+        fn {key, content, listed, _need}, acc -> Map.put(acc, key, {content, listed}) end,
         %{},
         expected
       )
 
-    {seen, counts, labels} =
+    {seen, counts, names} =
       :lists.foldl(
-        fn {key, _number, content, label}, {seen, counts, labels} ->
-          cond do
-            Map.has_key?(seen, key) or not Map.has_key?(wanted, key) ->
-              {seen, bump(counts, :extra), labels}
+        fn {key, _number, content, transaction}, {seen, counts, names} ->
+          case {Map.has_key?(seen, key), Map.get(wanted, key)} do
+            {false, {^content, listed}} ->
+              {Map.put(seen, key, true), counts, name(names, listed, transaction)}
 
-            elem(Map.fetch!(wanted, key), 0) != content ->
-              {Map.put(seen, key, true), bump(counts, :altered), labels}
+            {false, {_other, _listed}} ->
+              {Map.put(seen, key, true), bump(counts, :altered), names}
 
-            elem(Map.fetch!(wanted, key), 1) not in [nil, label] ->
-              {Map.put(seen, key, true), counts, labels + 1}
-
-            true ->
-              {Map.put(seen, key, true), counts, labels}
+            _unwanted ->
+              {seen, bump(counts, :extra), names}
           end
         end,
-        {%{}, %{missing: 0, altered: 0, extra: 0}, 0},
+        {%{}, %{missing: 0, altered: 0, extra: 0}, %{misnamed: 0, unlisted: 0}},
         answer
       )
 
@@ -846,9 +888,13 @@ defmodule LassoCore.LogProof do
       Map.fetch!(counts, :altered) > 0 -> {:contradicted, :altered, counts}
       Map.fetch!(counts, :extra) > 0 -> {:contradicted, :extra, counts}
       keys(answer) != keys(returned) -> {:contradicted, :order, counts}
-      true -> {:matched, %{logs: length(returned), blocks: blocks, label_mismatches: labels}}
+      true -> {:matched, Map.put(Map.put(names, :logs, length(returned)), :blocks, blocks)}
     end
   end
+
+  defp name(names, nil, _transaction), do: bump(names, :unlisted)
+  defp name(names, listed, listed), do: names
+  defp name(names, _listed, _transaction), do: bump(names, :misnamed)
 
   defp bump(counts, key), do: Map.put(counts, key, Map.fetch!(counts, key) + 1)
 

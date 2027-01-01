@@ -44,7 +44,7 @@ Profile slugs must match their `.yml` filenames. Files beginning with `_` or `.`
 
 ### Providers that hang on a method
 
-A provider can accept a method and never answer it while its other methods work, so its circuit stays closed. Under the `priority` strategy, every read of that method then waits out the first provider's share of the timeout before the next provider answers. With `try_hung_providers_last: true`, two such reads in a row put that route after the others for that method for 10 seconds. A route is a provider over one transport, HTTP or WebSocket, and each steps back on its own. Then one read tries the route first again: any answer restores its place, and another hang holds it for 10 more seconds. A hang counts only when another route, which can be the same provider's WebSocket, returns a result for the read. If that route returns an error, such as a revert, the hang isn't counted. The count isn't reset either, so the provider only steps back later. A timeout under a [client's own shorter timeout](API_REFERENCE.md#client-timeout), or in a batch item left under 90% of its method's timeout, isn't counted either. So if every client sends a short timeout, a provider that hangs keeps its place.
+A provider can accept a method and never answer it while its other methods work, so its circuit stays closed. Under the `priority` strategy, every read of that method then waits out the first provider's share of the timeout before the next provider answers. With `try_hung_providers_last: true`, two such reads in a row put that route after the others for that method for 10 seconds. A route is a provider over one transport, HTTP or WebSocket, and each steps back on its own. Then one read tries the route first again: any answer restores its place, and another hang holds it for 10 more seconds. A hang counts only when another route, which can be the same provider's WebSocket, returns a result for the read. If that route returns an error, such as a revert, the hang isn't counted. The count isn't reset either, so the provider only steps back later. A timeout under a [client's own shorter timeout](API_REFERENCE.md#client-timeout), or in a batch item left under 90% of its method's timeout, isn't counted either. So if every client sends a short timeout, a provider that hangs keeps its place. Under `verify_logs: full`, a hang also isn't counted when the read ends by serving an answer the check had held, or in an error from the check: the dispute error, or the one returned when it refused every answer. While every `eth_getLogs` read ends in one of these ways, a provider that hangs on the method doesn't step back, and each read still waits out its share of the timeout.
 
 It applies on every chain of the profile to reads routed by `priority`, whether the URL names that strategy or [`strategy: priority`](#setting-the-default-strategy) or the [node-wide default](#default-strategy) sets it for URLs that name none. It also overrides the order of a `prefer` list in the profile's `routes`, while `only` still limits which providers are used. The route still serves when the others can't. A read pinned to a provider always goes there first, but if it hangs there and another route returns a result, it counts. Only client reads count, bring a provider back or are reordered; Lasso's own requests, such as block polls, do none of these. The other strategies, sends and subscriptions are unaffected.
 
@@ -95,12 +95,38 @@ chains:
 | `chain_id` | integer | Yes | EIP-155 chain ID |
 | `name` | string | No | Display name (defaults to chain key) |
 | `head_policy` | string | No | `off` (default), `local` (one running instance), or `global` ([durable fleet setup](BLOCK_CONTINUITY_OPERATIONS.md)). Covers block choice, not automatic pinning of state reads. |
-| `verify_logs` | string | No | `off` (default), or `after`, which checks `eth_getLogs` answers against block evidence after sending them. See [Log verification](LOG_VERIFICATION.md). A profile that sets `full` is refused when it loads or is published. |
+| `verify_logs` | string | No | `off` (default), `full`, which checks `eth_getLogs` answers against block evidence before sending them, or `after`, which checks them after sending them. See [Log verification](#log-verification). |
 | `verify_logs_sample` | integer | No | With `verify_logs: after`, checks one answer in this many, drawn at random. Default `1`, every answer. |
 | `retry_null_latest` | boolean | No | `false` (default) or `true`, which asks one more provider when `eth_getBlockByNumber`, `eth_getBlockReceipts` or `eth_getBlockTransactionCountByNumber` for `latest` answers `null`. See [Missing-block failover](ROUTING.md#missing-block-failover). |
 | `strategy` | string | No | Routing strategy for URLs that name none. Overrides the profile's. See [Setting the default strategy](#setting-the-default-strategy). |
 | `block_time_ms` | integer | No | Average block time in milliseconds. Head comparison uses it to credit observations and size the head band and reference window, and with `head_policy` on it sets the floor lifetime (2 s plus one block time). Without it, all of these use the value for the chain ID in the copy of `config/profiles/public.yml` that Lasso was built with (a `public.yml` edited or mounted later does not change it), or 12000 for a chain Lasso does not ship. In that last case a chain with at least two upstreams gets a warning, logged when the node first publishes the chain and again after its configuration changes or the node restarts. An explicit value always wins. Head-poll intervals and observation freshness read only this field, never the shipped value. See [Head freshness](ROUTING.md#head-freshness). |
 | `timeouts` | mapping | No | Milliseconds a method's request may take on this chain, by method name, or `"*"` for every other method, from 1 to 300000. See [Timeouts](#timeouts). |
+
+### Log verification
+
+`verify_logs` is `off` by default. Each profile sets the level per chain, and no bundled profile
+turns it on. The other two levels check client `eth_getLogs` requests whose filter names one block
+hash, or an inclusive numeric range of one or two blocks, against those blocks' headers and receipts.
+Wider ranges and Lasso's own reads are never checked.
+
+- **`full`** checks an answer before sending it. The answer can wait up to 500 ms, or less when the
+  [client's timeout](API_REFERENCE.md#client-timeout) leaves less, and Lasso can refuse it, replace
+  it with another provider's or report it `verified`.
+- **`after`** sends each answer at once, marked unverified, and checks it afterwards. A wrong answer
+  is still served; metrics and the log tell you about it. `verify_logs_sample` checks fewer.
+  See [Answer first, check afterwards](LOG_VERIFICATION.md#answer-first-check-afterwards).
+
+`verified` means the logs match the block's receipts and two providers run by different operators, as far as their addresses show, named that block. An empty answer for a block the caller named by hash can be verified with one provider. It doesn't mean every provider was asked, or that the block is final: near the tip, two providers can both be on a block that is later replaced.
+
+At `full`, a first answer with no logs for a numbered block whose receipts hold a matching one gives the client a
+retryable error, since Lasso can't tell whether the answer left them out or the block was replaced.
+The same error ends a request when a later provider has logs for a block where the answer being held has
+none, and the two can't be settled. A retry can give the same error.
+
+Evidence reads count against your provider plans at both levels.
+[Log verification](LOG_VERIFICATION.md) says what each verdict means, how Lasso tells operators
+apart, and the limits; [Log evidence check](ARCHITECTURE.md#log-evidence-check) says how evidence
+is read.
 
 ### HTTP chain identity
 

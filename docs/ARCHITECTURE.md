@@ -702,8 +702,8 @@ each holds, what it claims and how operator keys are inferred (`SiblingLast.oper
 the request was sent under, and is absent at `off`, so a request there gets the same `log_check`
 as without the check, and the ordinary row filter check still runs. At `after` it doesn't say the
 answer was checked: the answer left first, and may not have been drawn or may have been dropped.
-This release accepts only `off` and `after`, so `completeness` and `log_contents` are always
-`unverified`, and `checked_blocks` and `evidence_basis` are absent.
+`completeness` and `log_contents` are then `unverified`, and `checked_blocks` and `evidence_basis`
+absent. An answer at `full` can be unverified too.
 `canonicality` stays `unverified`. Any other answer,
 including a held answer served after its alternates failed, keeps all three `unverified`. A
 matched empty result shows only that no returned row broke the filter, not that the range has
@@ -734,9 +734,12 @@ never contradicted. It returns `:matched`, `:contradicted` with `:missing`, `:al
 `:extra` or `:order`, `:different_block` when a row in a range names another hash at a
 covered height (possibly an honest fork), or `:unverified` with a reason. Moving bounds, a null or
 empty list of topic alternatives and missing proofs are unverified. Transaction hashes
-are not committed by the receipts root, so a disagreeing `transactionHash` is counted and
-never convicts; the answer is unverified as `transaction_hash_mismatch`. Receipts that
-name no transaction leave the rows' names unjudged. A bound header is not shown to be canonical. A header's bloom can rule a
+are not committed by the receipts root, so a row's `transactionHash` is compared with the entry
+at its `transactionIndex` in the `transactions` list that came with the header, never with the
+receipts' own names. That list is unproven too, so a disagreeing row is counted and never
+convicts; the answer is unverified as `transaction_hash_mismatch`. A missing or malformed list, or one
+of another length than the receipts, leaves an answer with rows that otherwise matches unverified
+as `transactions_unlisted`; receipts still contradict one that doesn't. A bound header is not shown to be canonical. A header's bloom can rule a
 filter out for its block without receipts; a positive bloom proves nothing.
 A log that satisfies every topic position it has but has fewer topics than the filter has
 positions, short only of trailing null ones, is returned by some clients and not by others,
@@ -787,9 +790,8 @@ answer is compared only after passing it, and one that fails it is a failed atte
 
 ### Log evidence check
 
-This release refuses a profile that sets `verify_logs: full` when it loads or is published, so no
-answer is checked before it's served. What this section says of `full` describes the code kept for
-it, which `verify_logs: after` runs behind the answer, as the end of the section says.
+At `verify_logs: full` the check runs before the answer is served, as this section describes. At
+`after` the same check runs behind the answer, as the end of the section says.
 
 The check is opt-in per chain of a profile: it runs only when the chain of the profile a
 request is routed under sets `verify_logs`, read once, by `LogEvidence.decide/1`, from the
@@ -824,8 +826,17 @@ WebSocket supplies evidence only as the answering route, and a socket that is do
 for on each fetch. It ranks with `:priority` for a priority request and as load balancing
 otherwise, which spreads the reads. A read is pinned to the channel the selection
 chose and can only be refused, never moved to another provider. A profile whose routes leave no
-provider for all three methods gets no evidence. A request pinned to a provider takes its next
-three candidates instead, so a strict pin reads only its provider. The attempt's own route is
+provider for all three methods gets no evidence. A request pinned to a provider takes, in place
+of the selection, those of its next three candidates that the same narrowed capture holds, so a
+strict pin reads only its provider, and not even that where an evidence method's `only` route
+leaves the provider out or it is reserved for other methods. It then sends no evidence request,
+but the cache is read before any route is chosen, so a search by block hash can still be verified
+against a block already held; a numbered block always needs a header read. A fetch takes its
+routes once, when it starts, so after a route reload one under way finishes on the old routes: a
+provider the new ones exclude can be the second route, asked for the header at about 2 s and sent
+a receipts read until the fetch ends, about 4 s after it began. Opening channels before the first
+route's turn can add up to 500 ms. A request joining it has the same pin, so a strict
+one still reaches only its own provider. The attempt's own route is
 added when the narrowed capture still holds its instance, one route per upstream instance,
 opening a channel no request has used yet for at most 500 ms, and the fetch reads the other
 instances in the selection's order, then the answering route, and last, in the same order, every
@@ -871,23 +882,24 @@ not come in time, but its provider is not marked as failed. Verified headers and
 evicted oldest first past 64 MB for the node. A header is kept only when nothing is cached
 under its hash, so polls of one block neither rewrite nor recount it. An entry is found only by hash, since a header
 proves only its own hash: a numbered block always reads its header from a route, and a verified
-block already held under that hash is then used and credited to the route that named it. A read
-by hash is credited to the instance whose bytes the cache holds, since the caller, not an
+block already held under that hash is then used and credited to the route that named it, with the
+list of transactions that route's header came with: a cached list may be the answering upstream's
+own. A read by hash is credited to the instance whose bytes the cache holds, since the caller, not an
 upstream, chose the hash. The cache lives in
 `Lasso.RPC.LogEvidence.Cache`, which stores each entry encoded with `term_to_binary` and counts
 its size, so the bound covers the memory held; decoded, a response's strings can be slices of
-the whole response. A match on a block the caller named by hash stands whoever supplied it. A
-match on a numbered block credited to the answering upstream's operator, for this request or an
-earlier attempt of it, is served as a match but unverified (`own_evidence`): it needs no extra
-send, starts no failover and is never held. For each such block, Lasso attempts a header read
-from another eligible instance of another known operator within the remaining wait, and a
-different verified hash at that height records `sources_disagree`. The headers for both blocks of a
-range are read at once, and a route whose reads failed in the last ten seconds is not asked,
-since every such match would wait on it. The basis records which instance the evidence is
-credited to, not every one that agreed with it. Requests share a fetch only within one routing
-scope: the same pin, failover setting, upstream transport (HTTP unless the request names one)
-and exclusions, so a pinned or excluding request reads
-only within its scope, and joins only requests that have the same one.
+the whole response. A match without rows on a block the caller named by hash stands whoever supplied
+it. Any other match credited to the answering upstream's operator, for this request or an earlier
+one, is served as a match but unverified (`own_evidence`): the block a number means, and the
+transactions rows name, would rest on that operator's word. It needs no extra send, starts no
+failover and is never held. For each such numbered block, Lasso attempts a header read from another
+eligible instance of another known operator within the remaining wait, and a different verified hash
+at that height records `sources_disagree`. The headers for both blocks of a range are read at once,
+and a route whose reads failed in the last ten seconds is not asked, since every such match would
+wait on it. The basis records which instance the evidence is credited to, not every one that agreed
+with it. Requests share a fetch only within one routing scope: the same pin, failover setting,
+upstream transport (HTTP unless the request names one) and exclusions, so a pinned or excluding
+request reads only within its scope, and joins only requests that have the same one.
 
 An accepted answer waits for missing evidence at most 500 ms per request, and never closer
 than 50 ms to the request deadline. A bloom that rules the filter out proves an empty answer
@@ -912,8 +924,8 @@ it. A row whose block number `LogProof` does not read, or that has a miscased `b
 `blockHash` key, may be in either block, unless its numbers, or its hashes, all name the other block
 and nothing in it names this one: a log is not called missing while such a row may be it, unless the
 rows there that do read, up to the last receipt, are altered or extra. While the other block's
-evidence is missing, rows past the last receipt, or whose transaction hashes the receipts disagree
-with, do not hold the answer: it is served unverified. A match on another operator's evidence still
+evidence is missing, rows past the last receipt, or whose transaction hashes the header's list
+disagrees with, do not hold the answer: it is served unverified. A match on another operator's evidence still
 needs the answering
 upstream to name each numbered block its rows leave out, since an empty answer names no block:
 its own header, read within the remaining wait, must report the evidence's hash. Another hash, a
@@ -962,7 +974,11 @@ an answer rather than a walk over every candidate. Any other alternate is releas
 goes on. For an answer held for another reason, the first alternate that
 matches the evidence is served, as is one that holds every log the evidence has
 (`beyond_receipts`, `bloom_only`) or that no check judged (`disabled`); any other is released
-and the walk goes on. A checked alternate replaces a `transaction_hash_mismatch`
+and the walk goes on. An alternate whose final verdict is `transactions_unlisted` never replaces
+a held answer, since nothing was compared with its transaction hashes. Nor does a
+`beyond_receipts` or `bloom_only` one with such hashes or a repeated key: its verdict names its
+other rows, and the plan's `unproven_rows?` tells the runner about these. One that backs a disputed
+block ends as `sources_disagree` instead, so it can be served, unverified, without a usable list. A checked alternate replaces a `transaction_hash_mismatch`
 hold only when its evidence is `independent`, so a provider, or another endpoint of its operator,
 whose answer matches a block it invented itself never does. Such a replacement, and any
 alternate served after a header in the request named another block, is served unverified (`sources_disagree`): the held answer's upstream was never
@@ -981,8 +997,8 @@ an answer unverified. Once the providers have named conflicting blocks, an unfin
 leave that dispute unresolved. With the default policy, the caller then receives the retryable
 dispute error. The check's limits are listed in [Log verification](LOG_VERIFICATION.md#limits).
 If the caller has gone, the runner releases the answer. Outside a hold, late, failed or unreadable evidence, a crash, or a full
-node leaves the answer's bytes unchanged and unverified. `own_evidence` and `unnamed` are
-matches for serving. Both leave `completeness` and `log_contents` unverified and do not themselves
+node leaves the answer's bytes unchanged and unverified. `own_evidence` and `unnamed`
+are matches for serving. They and `transactions_unlisted` leave `completeness` and `log_contents` unverified and do not themselves
 start failover. A matched answer skips missing-block recovery, one of these included. Neither the check nor a gap in evidence reports to the answering upstream's breaker.
 Setting `:lasso, :log_evidence` to `false` also leaves a request already running unverified
 (`disabled`); its fetches finish for the cache. Each check emits `[:lasso, :rpc, :log_evidence]`
@@ -1314,7 +1330,7 @@ ProbeCoordinator implements exponential backoff for degraded instances to reduce
 **:priority**
 
 - Tries upstreams in their configured priority order
-- With the profile's `try_hung_providers_last`, off by default, a route that hangs on a method steps back for that method, on every client read this strategy orders, whichever URL it came by. Two client reads in a row that time out there, each after at least half the method's timeout, and get a result from another route put it behind the others for 10 seconds, also when the method's `routes` entry lists it first. If the other route returns an error, such as a revert, that hang isn't counted and the count isn't reset. Nor is a timeout under a [shortened deadline](#shortened-deadlines). Then one client read tries it first: any answer, an error included, brings it back, and another hang holds it for 10 more seconds. The read is chosen when its candidates are ordered, so one that never reaches the route, or whose client leaves, costs another 10 seconds. An answer outweighs every hang whose try began before it. The route still serves when the others can't, but as a last resort: a send to a route that hasn't stepped back keeps no time for those that have. It splits its time as usual while another route that hasn't stepped back can serve the read, and only when none is left does a slow answer get all the time left. A send to a stepped-back route, the read that tries it again included, splits its time as usual. The cost is a read whose first route hangs while a stepped-back one, its only alternative, has recovered: it fails, where the configured order would have served it. A read marks its stepped-back routes once, when its candidates are ordered. Each read takes the setting from its routing plan, so one that recaptures the plan after a reload may switch for its remaining tries. A read that runs with it off throughout keeps the configured order and writes nothing; one under way when it is turned off may still count a hang it saw before. The counts belong to the route, so the profiles with the setting on share them, and turning it off leaves them in place. Without this, every read of that method would first wait out its share of the timeout, because a circuit opens for a whole route and other methods' answers keep it closed. Only an answer within its try counts, over HTTP and WebSocket alike, because Lasso never uses a later one. So an upstream whose answers always come after the try steps back like one that hangs, and is still tried again every 10 seconds. Only client reads count or clear: Lasso's own requests, such as block polls and gap filling, do neither. Those, pinned reads, other strategies, sends and subscriptions are never reordered ([`Lasso.RPC.ReadStepBack`](../lib/lasso/core/selection/read_step_back.ex)).
+- With the profile's `try_hung_providers_last`, off by default, a route that hangs on a method steps back for that method, on every client read this strategy orders, whichever URL it came by. Two client reads in a row that time out there, each after at least half the method's timeout, and get a result from another route put it behind the others for 10 seconds, also when the method's `routes` entry lists it first. If the other route returns an error, such as a revert, that hang isn't counted and the count isn't reset. Nor is a timeout under a [shortened deadline](#shortened-deadlines). Under `verify_logs: full`, a hang also isn't counted when the read ends by serving an answer the check had held, or in an error from the check: the dispute error, or the one returned when it refused every answer. While every `eth_getLogs` read ends in one of these ways, a provider that hangs on the method doesn't step back, and each read still waits out its share of the timeout. Then one client read tries it first: any answer, an error included, brings it back, and another hang holds it for 10 more seconds. The read is chosen when its candidates are ordered, so one that never reaches the route, or whose client leaves, costs another 10 seconds. An answer outweighs every hang whose try began before it. The route still serves when the others can't, but as a last resort: a send to a route that hasn't stepped back keeps no time for those that have. It splits its time as usual while another route that hasn't stepped back can serve the read, and only when none is left does a slow answer get all the time left. A send to a stepped-back route, the read that tries it again included, splits its time as usual. The cost is a read whose first route hangs while a stepped-back one, its only alternative, has recovered: it fails, where the configured order would have served it. A read marks its stepped-back routes once, when its candidates are ordered. Each read takes the setting from its routing plan, so one that recaptures the plan after a reload may switch for its remaining tries. A read that runs with it off throughout keeps the configured order and writes nothing; one under way when it is turned off may still count a hang it saw before. The counts belong to the route, so the profiles with the setting on share them, and turning it off leaves them in place. Without this, every read of that method would first wait out its share of the timeout, because a circuit opens for a whole route and other methods' answers keep it closed. Only an answer within its try counts, over HTTP and WebSocket alike, because Lasso never uses a later one. So an upstream whose answers always come after the try steps back like one that hangs, and is still tried again every 10 seconds. Only client reads count or clear: Lasso's own requests, such as block polls and gap filling, do neither. Those, pinned reads, other strategies, sends and subscriptions are never reordered ([`Lasso.RPC.ReadStepBack`](../lib/lasso/core/selection/read_step_back.ex)).
 
 Each strategy has a URL preset: `/fastest`, `/balanced-fast` (alias `/latency-weighted`),
 `/load-balanced` (alias `/round-robin`) and `/priority`, under both `/rpc/` and
