@@ -160,6 +160,7 @@ defmodule Lasso.RPC.LogEvidence do
 
       {:error, reason} ->
         :telemetry.execute(@event ++ [:dropped], %{count: 1}, %{
+          profile: channel.profile,
           chain_id: ctx.chain_id,
           provider_id: channel.provider_id,
           reason: if(reason == :reply_too_large, do: :bytes, else: :checks)
@@ -376,11 +377,12 @@ defmodule Lasso.RPC.LogEvidence do
 
   @doc "Counts a request that ended in the dispute error, as `[:lasso, :rpc, :log_evidence, :dispute]`."
   @spec disputed(Channel.t(), integer()) :: :ok
-  def disputed(%Channel{provider_id: provider_id}, chain_id),
+  def disputed(%Channel{} = channel, chain_id),
     do:
       :telemetry.execute(@event ++ [:dispute], %{count: 1}, %{
+        profile: channel.profile,
         chain_id: chain_id,
-        provider_id: provider_id
+        provider_id: channel.provider_id
       })
 
   @doc "The error a request returns when every answer it could use contradicted its evidence."
@@ -1044,7 +1046,14 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp read(route, chain_id, kind, selector, timeout_ms, short?) do
     {method, params} = evidence_call(kind, selector)
-    metadata = %{chain_id: chain_id, provider_id: route.provider_id, method: method}
+
+    metadata = %{
+      profile: route.profile,
+      chain_id: chain_id,
+      provider_id: route.provider_id,
+      method: method
+    }
+
     :telemetry.execute(@event ++ [:read], %{count: 1}, metadata)
 
     opts = %RequestOptions{
@@ -1657,6 +1666,7 @@ defmodule Lasso.RPC.LogEvidence do
     {tag, reason} = if verdict == :matched, do: {:matched, :none}, else: verdict
 
     :telemetry.execute(@event, %{count: 1, wait_us: waited_us}, %{
+      profile: walk.channel.profile,
       chain_id: walk.ctx.chain_id,
       provider_id: walk.channel.provider_id,
       verdict: tag,

@@ -1003,7 +1003,8 @@ start failover. A matched answer skips missing-block recovery, one of these incl
 Setting `:lasso, :log_evidence` to `false` also leaves a request already running unverified
 (`disabled`); its fetches finish for the cache. Each check emits `[:lasso, :rpc, :log_evidence]`
 with its verdict, reason, evidence basis and wait, and each evidence read emits
-`[:lasso, :rpc, :log_evidence, :read]` once, with its method and provider. The basis is
+`[:lasso, :rpc, :log_evidence, :read]` once, with its method. Every `:log_evidence` event names the
+provider and the profile it was routed in, so a host's `:metrics_scope` can bound both. The basis is
 `:same_source` when any block's evidence, fetched or cached, is credited to the answering
 upstream's operator or to an unknown one, `:independent` when it is all credited to other known
 operators, and `:none` without evidence. `:independent` does not mean the block is canonical: two upstreams that invent the same
