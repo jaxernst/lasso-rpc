@@ -12,7 +12,9 @@ defmodule Lasso.Config.FileSchema do
     "default_rps_limit" => :positive,
     "burst_limit" => :positive,
     "default_burst_limit" => :positive,
-    "unlisted" => :boolean
+    "unlisted" => :boolean,
+    "try_hung_providers_last" => :boolean,
+    "strategy" => :strategy
   }
   @failover %{
     "max_backfill_blocks" => :nonnegative,
@@ -88,6 +90,7 @@ defmodule Lasso.Config.FileSchema do
     "verify_logs" => :log_check_level,
     "retry_null_latest" => :boolean,
     "verify_logs_sample" => :positive,
+    "strategy" => :strategy,
     "routes" => @routes,
     "timeouts" => {:map, :method, :timeout},
     "providers" => {:list, @provider},
@@ -236,6 +239,9 @@ defmodule Lasso.Config.FileSchema do
 
   defp validate!(value, :log_check_level, path),
     do: validate!(value, {:enum, ChainConfig.log_check_levels()}, path)
+
+  defp validate!(value, :strategy, path),
+    do: validate!(value, {:enum, Map.keys(ChainConfig.strategies())}, path)
 
   defp validate!(value, {:enum, values}, path) do
     unless value in values,

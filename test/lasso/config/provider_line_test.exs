@@ -250,6 +250,24 @@ defmodule Lasso.Config.ProviderLineTest do
       assert Enum.map(chains["unichain"].providers, & &1.id) == ["infura"]
       assert ws(chains["unichain"], "infura") == nil
     end
+
+    test "chains the list adds take the profile's default strategy", ctx do
+      File.write!(Path.join(ctx.tmp_dir, "ordered.yml"), """
+      ---
+      name: Ordered
+      slug: ordered
+      strategy: priority
+      ---
+      providers: ["infura://#{@other}"]
+      chains:
+        base:
+          strategy: fastest
+      """)
+
+      chains = loaded!(ctx.tmp_dir, "ordered").chains
+      assert chains["ethereum"].strategy == :priority
+      assert chains["base"].strategy == :fastest
+    end
   end
 
   describe "providers are matched to a chain by its chain id" do

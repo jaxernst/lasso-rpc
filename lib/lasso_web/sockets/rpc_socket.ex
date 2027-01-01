@@ -20,7 +20,7 @@ defmodule LassoWeb.RPCSocket do
   require Logger
 
   alias Lasso.RPC.Response.Capacity
-  alias Lasso.Config.{ConfigStore, MethodPolicy, ProfileValidator}
+  alias Lasso.Config.{ChainConfig, ConfigStore, MethodPolicy, ProfileValidator}
   alias Lasso.Core.Request.ByteBudget
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.JSONRPC.RequestValidator
@@ -95,9 +95,9 @@ defmodule LassoWeb.RPCSocket do
         profile_slug: profile_slug,
         requested_profile: params["profile"],
         chain_id: chain_id,
-        strategy: strategy || StrategyRegistry.default_strategy(),
-        requested_strategy: strategy || StrategyRegistry.default_strategy(),
+        strategy: strategy,
         provider_id: provider_id,
+        client_timeout_ms: Helpers.parse_timeout_ms(params["timeout_ms"]),
         subscriptions: %{},
         orphaned_subscription_count: 0,
         pending_subscription_adds: 0,
@@ -490,11 +490,15 @@ defmodule LassoWeb.RPCSocket do
               do: rpc["method"]
 
         case Admission.invoke(adapter, {:message, methods, length(requests), state.actor_scope}) do
-          {:ok, %{profile: profile, strategy: strategy}, scope} ->
+          {:ok, %{profile: profile, strategy: granted}, scope} ->
+            strategy = strategy_for(state, profile, granted)
             route = {profile, strategy, RequestOutcome.actor_scope(scope), nil}
 
+            # As granted first: a reload between two resolutions would tell equal routes apart.
             if subscription_message?(message) and
-                 {profile, strategy} != {state.profile, state.strategy} do
+                 {profile, granted} != {state.profile, state.strategy} and
+                 {profile, strategy} !=
+                   {state.profile, strategy_for(state, state.profile, state.strategy)} do
               ByteBudget.release(reservation)
               error = JError.new(-32_002, "Subscription route requires reconnecting")
               refusal(message, state, started, error, route)
@@ -530,7 +534,14 @@ defmodule LassoWeb.RPCSocket do
     end
   end
 
-  defp connection_route(state), do: {state.profile, state.strategy, state.actor_scope, nil}
+  defp connection_route(state) do
+    strategy = strategy_for(state, state.profile, state.strategy)
+    {state.profile, strategy, state.actor_scope, nil}
+  end
+
+  # Resolved per message, so a config reload reaches open connections.
+  defp strategy_for(state, profile, named),
+    do: named || StrategyRegistry.default_strategy(profile, state.chain_id, state.provider_id)
 
   defp subscription_message?(%{"method" => method}),
     do: method in ["eth_subscribe", "eth_unsubscribe"]
@@ -624,6 +635,7 @@ defmodule LassoWeb.RPCSocket do
              work: %{work | batch_position: index},
              arrived_us: started,
              timeout_ms: MethodPolicy.timeout_for(method, work.profile, work.chain_id),
+             client_timeout_ms: work.client_timeout_ms,
              meta: lasso_meta_mode(rpc["lasso_meta"])
            }}
 
@@ -768,12 +780,21 @@ defmodule LassoWeb.RPCSocket do
       profile_admission: profile_admission,
       strategy: strategy,
       provider_id: state.provider_id,
+      client_timeout_ms: client_timeout_ms(state, method),
       jsonrpc_id: id,
       jsonrpc_id_present?: respond?,
       subscription_known?: subscription_known?(state, method, params),
       started_at_us: started_at_us
     }
   end
+
+  # Both subscription operations keep their normal limits. Clients setting up the same
+  # subscription can share one upstream attempt, which ends at the shortest deadline among them,
+  # so one client's timeout must not set it.
+  defp client_timeout_ms(_state, method) when method in ["eth_subscribe", "eth_unsubscribe"],
+    do: nil
+
+  defp client_timeout_ms(state, _method), do: state.client_timeout_ms
 
   defp start_forwarded_item(state, work, item, reservation) do
     item_ref = make_ref()
@@ -1151,16 +1172,6 @@ defmodule LassoWeb.RPCSocket do
 
   ## Routing parameter extraction
 
-  # Map URL strategy strings to atoms (avoids String.to_atom)
-  @strategy_map %{
-    "fastest" => :fastest,
-    "load-balanced" => :load_balanced,
-    "round-robin" => :load_balanced,
-    "balanced-fast" => :balanced_fast,
-    "latency-weighted" => :balanced_fast,
-    "priority" => :priority
-  }
-
   defp extract_routing_params(nil, _params), do: {nil, nil}
 
   defp extract_routing_params(uri, _params) when is_binary(uri) do
@@ -1172,8 +1183,8 @@ defmodule LassoWeb.RPCSocket do
       |> String.split("/", trim: true)
 
     case path_segments do
-      ["ws", "rpc", "profile", _profile, "priority", _chain] ->
-        {:priority, nil}
+      ["ws", "rpc", "profile", _profile, segment, _chain] ->
+        {Map.get(ChainConfig.strategies(), segment), nil}
 
       # Pattern: ["ws", "rpc", "provider", provider_id, _chain_id]
       ["ws", "rpc", "provider", provider_id | _] ->
@@ -1182,7 +1193,7 @@ defmodule LassoWeb.RPCSocket do
       # Pattern: ["ws", "rpc", segment, _chain_id_or_provider]
       # Could be strategy or chain_id - check if it's a known strategy
       ["ws", "rpc", segment, next_segment] ->
-        case Map.get(@strategy_map, segment) do
+        case Map.get(ChainConfig.strategies(), segment) do
           nil ->
             # Not a strategy, treat as ["ws", "rpc", chain_id, provider_id]
             {nil, next_segment}

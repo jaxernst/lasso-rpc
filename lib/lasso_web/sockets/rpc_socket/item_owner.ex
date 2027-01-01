@@ -18,7 +18,7 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
   }
 
   alias Lasso.RPC.Response.Capacity
-  alias LassoWeb.RPC.BatchResult
+  alias LassoWeb.RPC.{BatchResult, Helpers}
   alias LassoWeb.RPCController.BatchExecutor
 
   defmodule Work do
@@ -35,7 +35,8 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
     ]
     defstruct @enforce_keys ++
                 [:provider_id, :jsonrpc_id, :op_id, :batch_position, :profile_admission] ++
-                [actor_scope: nil, subscription_known?: false]
+                [actor_scope: nil, client_timeout_ms: nil, client_deadline?: false] ++
+                [short_deadline?: false, subscription_known?: false]
 
     @type t :: %__MODULE__{
             chain_id: pos_integer(),
@@ -48,6 +49,9 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
             profile_admission: Lasso.Config.ConfigStore.profile_admission() | nil,
             strategy: atom(),
             provider_id: String.t() | nil,
+            client_timeout_ms: pos_integer() | nil,
+            client_deadline?: boolean(),
+            short_deadline?: boolean(),
             jsonrpc_id: integer() | String.t() | nil,
             jsonrpc_id_present?: boolean(),
             subscription_known?: boolean(),
@@ -95,14 +99,15 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
   end
 
   defp execute_item(work, socket) do
-    scope = ExecutionScope.monitored(self(), socket, deadline(work))
-    execute_item(work, socket, scope)
-  end
+    {timeout_ms, client_deadline?} =
+      work.method
+      |> MethodPolicy.timeout_for(work.profile, work.chain_id)
+      |> Helpers.request_timeout(work.client_timeout_ms)
 
-  defp deadline(work),
-    do:
-      work.started_at_us +
-        MethodPolicy.timeout_for(work.method, work.profile, work.chain_id) * 1_000
+    scope = ExecutionScope.monitored(self(), socket, work.started_at_us + timeout_ms * 1_000)
+    flags = %{client_deadline?: client_deadline?, short_deadline?: client_deadline?}
+    execute_item(struct!(work, flags), socket, scope)
+  end
 
   defp execute_batch_item(item, socket, scope, settlement),
     do: finish_notification(item, run_batch_item(item, socket, scope), settlement)
@@ -114,7 +119,10 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
   defp run_batch_item(%{work: %{method: "eth_chainId", params: []} = work}, _socket, _scope),
     do: local_chain_id(work.profile, work.chain_id, work.profile_admission)
 
-  defp run_batch_item(%{work: work}, socket, scope), do: execute_item(work, socket, scope)
+  defp run_batch_item(%{work: work} = item, socket, scope) do
+    flags = Map.take(item, [:client_deadline?, :short_deadline?])
+    execute_item(struct!(work, flags), socket, scope)
+  end
 
   @doc false
   @spec local_chain_id(
@@ -205,6 +213,8 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
       profile_admission: work.profile_admission,
       strategy: work.strategy,
       timeout_ms: timeout_ms,
+      client_deadline?: work.client_deadline?,
+      short_deadline?: work.short_deadline?,
       ingress_transport: :ws,
       batch_position: work.batch_position,
       batch_item?: work.batch_position != nil,

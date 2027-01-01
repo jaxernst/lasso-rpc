@@ -15,6 +15,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
     Channel,
     ExecutionEnvelope,
     HistoryFrom,
+    ReadStepBack,
     RequestAnalysis,
     RequestFacts,
     RoutingPlan,
@@ -56,6 +57,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
                 request_facts: nil,
                 shadow_proposals: [],
                 deferred_routes: MapSet.new(),
+                stepped_back: [],
                 excluded_provider_ids: MapSet.new(),
                 returned: 0,
                 excluded_fallback: nil,
@@ -194,10 +196,19 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
         do: [],
         else: order_descriptors(plan, strategy, transport, filters, learned_scope)
 
-    {descriptors, {effect_context, {ordered, deferred_routes, decisions}}, nil} =
+    {_configured,
+     {{descriptors, stepped_back}, effect_context, {ordered, deferred_routes, decisions}},
+     nil} =
       Ranking.prepare(plan, {ranked, nil}, nil, fn preferred, precedence ->
+        hung = plan.try_hung_providers_last && opts[:step_back]
+
+        {preferred, back} =
+          if hung, do: ReadStepBack.order(preferred, hung), else: {preferred, []}
+
         context = effect_context(opts, method, plan, filters)
-        {context, Effects.order_with_decision(preferred, plan, method, context, precedence)}
+
+        {{preferred, back}, context,
+         Effects.order_with_decision(preferred, plan, method, context, precedence)}
       end)
 
     request_facts = filters.request_facts
@@ -216,6 +227,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
       shadow_proposals: Effects.shadow_proposals(descriptors, plan, method, effect_context),
       descriptors: ordered,
       deferred_routes: deferred_routes,
+      stepped_back: stepped_back,
       limit: limit,
       deadline_us: Keyword.get(opts, :deadline_us),
       candidate_labels: [],
@@ -225,18 +237,53 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
     ReplayProbe.initialize(cursor, Keyword.get(opts, :strategy, :load_balanced), descriptors)
   end
 
-  @spec pending?(t()) :: boolean()
-  def pending?(%__MODULE__{returned: returned, limit: limit}) when returned >= limit, do: false
+  @doc """
+  Whether an untried route remains, for a send to `channel`, whose provider declares that it
+  serves the method with these parameters. A route that is resting, has an open circuit or is
+  refused only by a probe still counts. One that `Lasso.RPC.ReadStepBack` moved back counts only
+  when `channel` is such a route too. This opens no channel.
+  """
+  @spec pending?(t(), term(), Channel.t()) :: boolean()
+  def pending?(%__MODULE__{returned: returned, limit: limit}, _params, _channel)
+      when returned >= limit,
+      do: false
 
-  def pending?(%__MODULE__{pinned: [_ | _]}), do: true
-
-  def pending?(%__MODULE__{effect_context: %{steer_preview: [_ | _]}}), do: true
-
-  def pending?(%__MODULE__{} = cursor) do
-    cursor.descriptors != [] or
-      deferred_pending?(cursor.supported_deferred) or
-      deferred_pending?(cursor.unsupported_deferred)
+  def pending?(%__MODULE__{} = cursor, params, channel) do
+    counts? = but_last_resorts(cursor, channel, &declared_accepts?(cursor, &1, params))
+    Enum.any?(cursor.descriptors, counts?) or Enum.any?(held_channels(cursor), counts?)
   end
+
+  # Leaves out the routes a send to `channel` keeps no time for.
+  defp but_last_resorts(%{stepped_back: []}, _channel, accepts?), do: accepts?
+
+  defp but_last_resorts(%{stepped_back: routes}, channel, accepts?) do
+    if Decision.route(channel) in routes,
+      do: accepts?,
+      else: &(Decision.route(&1) not in routes and accepts?.(&1))
+  end
+
+  defp held_channels(cursor) do
+    queues = Map.values(cursor.supported_deferred) ++ Map.values(cursor.unsupported_deferred)
+
+    preview = Map.get(cursor.effect_context, :steer_preview, [])
+    cursor.pinned ++ preview ++ Enum.flat_map(queues, &:queue.to_list/1)
+  end
+
+  defp declared_accepts?(%{plan: plan, method: method}, route, params) do
+    capabilities = declared_capabilities(route)
+    ctx = %{profile: plan.profile, chain_id: plan.chain_id}
+
+    Capabilities.supports_method?(method, capabilities) == :ok and
+      Capabilities.validate_params(method, params, capabilities, ctx) == :ok
+  end
+
+  defp declared_capabilities(%Channel{provider_capabilities: :unbound}), do: nil
+  defp declared_capabilities(%Channel{provider_capabilities: capabilities}), do: capabilities
+
+  defp declared_capabilities({:ranked, provider, _transport}),
+    do: Map.get(provider.config, :capabilities)
+
+  defp declared_capabilities({provider, _transport}), do: provider.capabilities
 
   @doc "Explains static exclusions from the captured selection plan without probing providers."
   @spec exhaustion_reason(t()) :: atom()
@@ -274,9 +321,6 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
         :no_eligible_providers
     end
   end
-
-  defp deferred_pending?(tiers),
-    do: Enum.any?(tiers, fn {_tier, queue} -> not :queue.is_empty(queue) end)
 
   @doc "Returns the next channel or a terminal status for the captured catalog."
   @spec next(t()) :: {:ok, Channel.t(), t()} | :done | :stale

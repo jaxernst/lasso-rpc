@@ -13,7 +13,7 @@ defmodule LassoWeb.RPC.Admission do
 
   @type route :: %{
           required(:profile) => String.t(),
-          required(:strategy) => atom(),
+          required(:strategy) => atom() | nil,
           optional(:notify) => pid()
         }
 

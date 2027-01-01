@@ -166,6 +166,39 @@ defmodule Lasso.SubscriptionWithoutWebSocketTest do
     await_coordinator_exit(chain)
   end
 
+  test "one client's short timeout doesn't end a subscription another client is waiting for",
+       %{chain: chain} do
+    ws = fleet!(chain, "shared-#{chain}")
+    Fleet.script(ws, "eth_subscribe", [], {:hold, :subscribe})
+    add_provider!(chain, ws, 1, ws?: true, subscribe_new_heads: false)
+    await_connected!(chain, ws)
+
+    params = ["logs", %{"address" => "0x" <> String.duplicate("ab", 20)}]
+    path = "/ws/rpc/profile/public/priority/#{chain}"
+    [short, ordinary] = wires = [wire!(path <> "?timeout_ms=100"), wire!(path)]
+    {short_ref, ordinary_ref, ws_pid} = {short.reference, ordinary.reference, ws.pid}
+
+    Rpc.send!(short, "eth_subscribe", params, 1)
+
+    assert_receive {:fleet, ^ws_pid, %{transport: :ws, request: %{"method" => "eth_subscribe"}}},
+                   5_000
+
+    Rpc.send!(ordinary, "eth_subscribe", params, 1)
+    refute_receive {:rpc_frame, ^short_ref, _}, 500
+    refute_received {:rpc_frame, ^ordinary_ref, _}
+    assert :ok = Fleet.release(ws, :subscribe, {:answer, "harness-sub"})
+
+    for wire <- wires do
+      assert %{"id" => 1, "result" => subscription} = frame!(wire)
+      assert is_binary(subscription)
+    end
+
+    # Both waited on the one upstream request.
+    refute_received {:fleet, ^ws_pid, %{request: %{"method" => "eth_subscribe"}}}
+    {:ok, key} = Lasso.JSONRPC.SubscriptionParams.subscribe_key(params)
+    await_coordinator_exit(chain, key)
+  end
+
   defp assert_refused(reply, fleets) do
     assert %{"error" => %{"code" => -32_000, "message" => @refusal, "data" => data}} = reply
     assert data["reason"] == "no_websocket_provider"
@@ -188,13 +221,13 @@ defmodule Lasso.SubscriptionWithoutWebSocketTest do
     fleet
   end
 
-  defp add_provider!(chain, fleet, priority, ws?: ws?) do
+  defp add_provider!(chain, fleet, priority, opts) do
     config = %{
       id: fleet.name,
       url: fleet.url,
-      ws_url: if(ws?, do: fleet.ws_url),
+      ws_url: if(opts[:ws?], do: fleet.ws_url),
       priority: priority,
-      subscribe_new_heads: true,
+      subscribe_new_heads: Keyword.get(opts, :subscribe_new_heads, true),
       background_observations: false
     }
 
@@ -231,9 +264,9 @@ defmodule Lasso.SubscriptionWithoutWebSocketTest do
     wire
   end
 
-  defp await_coordinator_exit(chain) do
+  defp await_coordinator_exit(chain, key \\ {:newHeads}) do
     coordinator =
-      GenServer.whereis(Lasso.Core.Streaming.StreamCoordinator.via("public", chain, {:newHeads}))
+      GenServer.whereis(Lasso.Core.Streaming.StreamCoordinator.via("public", chain, key))
 
     if is_pid(coordinator) do
       on_exit(fn ->
