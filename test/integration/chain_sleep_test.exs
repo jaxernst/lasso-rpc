@@ -853,6 +853,26 @@ defmodule Lasso.ChainSleepIntegrationTest do
     Task.await(keep, 10_000)
   end
 
+  test "the publisher's recovery doesn't redial a socket parked for a rejected key; a reload does",
+       %{dir: dir, rows: rows} do
+    ws_upstream!(rows, WSCloser, %{code: 1008, reason: "Invalid API key"})
+    start!(dir, "alpha://#{key(:alpha)}")
+    mine = "/base/" <> key(:alpha)
+    keep = keep_awake("/rpc/base", 4_000)
+    assert_receive {:ws_open, ^mine, _}, 2_000
+    refute_receive {:ws_open, ^mine, _}, 500
+
+    # What the publisher runs when a reload's cleanup failed, or a worker supervisor restarted.
+    publisher = GenServer.whereis(Lasso.Providers.Catalog.Owner)
+    send(publisher, :retry_runtime_reconcile)
+    :sys.get_state(publisher)
+    refute_receive {:ws_open, ^mine, _}, 1_000
+
+    assert :ok = ConfigStore.reload()
+    assert_receive {:ws_open, ^mine, _}, 2_000
+    Task.await(keep, 10_000)
+  end
+
   test "an asleep chain's provider doesn't show its WebSocket as down", %{dir: dir, rows: rows} do
     ws_upstream!(rows, WSUpstream)
     start!(dir, "alpha://#{key(:alpha)}")

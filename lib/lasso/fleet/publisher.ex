@@ -72,7 +72,7 @@ defmodule Lasso.Fleet.Publisher do
     )
 
     Lasso.BlockSync.Registry.publish_head_lags(snapshot.routing_plans)
-    announce_websocket_routes(snapshot.fleet)
+    announce_websocket_routes(snapshot.fleet, :fleet_restored)
   rescue
     ArgumentError -> :ok
   end
@@ -410,18 +410,23 @@ defmodule Lasso.Fleet.Publisher do
       Lasso.BlockSync.Registry.clear_scoped_head_snapshots()
       Lasso.BlockSync.Registry.publish_head_lags(snapshot.routing_plans)
       ChainSleep.released(for {{_, chain, _, id}, _, _} <- removed, uniq: true, do: {chain, id})
-      announce_websocket_routes(fleet)
+      announce_websocket_routes(fleet, :fleet_published)
       if map_size(stopped) > 0, do: Runtime.physical_retirement_barrier()
 
       {:ok, Reconciler.retire(stopped, previous), removed}
     end
   end
 
-  defp announce_websocket_routes(fleet) do
+  # `to_socket` is :fleet_published for a commit, or :fleet_restored when workers are
+  # reconciled with the publication already committed.
+  defp announce_websocket_routes(fleet, to_socket) do
     for {{:ws_socket, id}, _socket} <- fleet.rows,
-        name <- [Connection.via_socket(id), InstanceSubscriptionManager.via_socket(id)],
+        {name, message} <- [
+          {Connection.via_socket(id), to_socket},
+          {InstanceSubscriptionManager.via_socket(id), :fleet_published}
+        ],
         pid = GenServer.whereis(name) do
-      send(pid, :fleet_published)
+      send(pid, message)
     end
   end
 
