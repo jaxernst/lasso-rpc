@@ -205,10 +205,12 @@ defmodule Lasso.RPC.LogGap do
 
   defp provider_names(_ctx), do: %{}
 
+  # The proof's reading of each row drops some fields, so its object goes with it, in place of the
+  # transaction hash.
   defp rows(answer) do
     with {:ok, decoded} <- LogEvidence.rows(answer),
          {:ok, rows} <- LassoCore.LogProof.rows(decoded) do
-      rows
+      Enum.zip_with(rows, decoded, &put_elem(&1, 3, &2))
     else
       _unread -> :unreadable
     end
@@ -217,7 +219,7 @@ defmodule Lasso.RPC.LogGap do
   defp added_heights(first, second) when is_list(first) and is_list(second) do
     present = MapSet.new(first, &elem(&1, 1))
 
-    for {_key, number, _values, _label} <- second,
+    for {_key, number, _values, _object} <- second,
         number not in present,
         uniq: true,
         do: number
@@ -228,7 +230,7 @@ defmodule Lasso.RPC.LogGap do
   defp carried(rows, held) when is_list(rows) do
     blooms = Map.new(held, &{&1.hash, &1.bloom})
 
-    for {{hash, _index} = key, _number, {_, _, address, topics, _, _}, _label} <- rows,
+    for {{hash, _index} = key, _number, {_, _, address, topics, _, _}, _object} <- rows,
         bloom = blooms[hash],
         LogProof.carried?(bloom, [address | topics]),
         into: %{},

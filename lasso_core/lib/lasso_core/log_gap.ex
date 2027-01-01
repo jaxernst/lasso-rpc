@@ -19,10 +19,10 @@ defmodule LassoCore.LogGap do
   provider's longer chain doesn't settle which block that is. Being on the newest chain heard of
   doesn't prove that a block wasn't replaced.
 
-  The second answer is served only when it holds the whole first answer and a held header supports
-  each row it adds. No finding verifies an answer: a bloom shows neither that a log exists nor how
-  many there are. A second provider that copies the held block's hash and invents a log the bloom
-  leaves room for has its answer served.
+  The second answer is served only when it holds the whole first answer, each row the same in every
+  field, and a held header supports each row it adds. No finding verifies an answer: a bloom shows
+  neither that a log exists nor how many there are. A second provider that copies the held block's
+  hash and invents a log the bloom leaves room for has its answer served.
   """
 
   alias LassoCore.LogProof
@@ -53,12 +53,17 @@ defmodule LassoCore.LogGap do
           operator: term() | nil
         }
   @typedoc """
+  A row with its decoded JSON object, since the proof's reading of a row leaves out fields such as
+  `blockTimestamp`.
+  """
+  @type row :: LogProof.row(map())
+  @typedoc """
   The second answer. `carried` has the key of each row it adds whose own address and topics are in
   the bloom held for the row's block.
   """
   @type answer :: %{
           operator: term() | nil,
-          rows: [LogProof.row()] | :unreadable,
+          rows: [row()] | :unreadable,
           carried: %{optional(LogProof.row_key()) => true}
         }
   @typedoc """
@@ -147,7 +152,7 @@ defmodule LassoCore.LogGap do
   Which answer to serve, given the finding `first/3` asked about, the headers held now, the first
   answer's rows and the second answer.
   """
-  @spec second(request(), finding(), [header()], [LogProof.row()] | :unreadable, answer()) ::
+  @spec second(request(), finding(), [header()], [row()] | :unreadable, answer()) ::
           {:first | :second, finding()}
   def second(
         %{criteria: criteria, span: span, operator: operator},
@@ -232,8 +237,10 @@ defmodule LassoCore.LogGap do
 
   defp ordered(_one_or_none), do: :ok
 
-  # The rows only the second answer has, once it has every row of the first. A key it repeats at
-  # two heights could stand for a row of the first and hide an added one, so it adds none.
+  # The rows only the second answer has, once it has every row of the first. Those are compared as
+  # whole objects, so a field or spelling only one provider uses makes them differ, and `match?/2`
+  # tells 1 from 1.0, as `==` doesn't. A key it repeats at two heights could stand for a row of the
+  # first and hide an added one, so it adds none.
   defp added(first, second) do
     first_rows = by_key(first)
     second_rows = by_key(second)
@@ -245,7 +252,10 @@ defmodule LassoCore.LogGap do
       not :lists.all(fn {key, _, _, _} -> Map.has_key?(second_rows, key) end, first) ->
         :rows_missing
 
-      not :lists.all(fn {key, _, _, _} = row -> Map.fetch!(second_rows, key) == row end, first) ->
+      not :lists.all(
+        fn {key, _, _, _} = row -> match?(^row, Map.fetch!(second_rows, key)) end,
+        first
+      ) ->
         :rows_differ
 
       true ->

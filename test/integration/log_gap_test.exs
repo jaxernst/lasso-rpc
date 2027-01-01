@@ -168,6 +168,34 @@ defmodule Lasso.Integration.LogGapTest do
       end
     end
 
+    # Providers put different fields in a log. They count only on a row both answers have.
+    test "a row the first has is the same with its fields in another order", %{
+      chain: chain,
+      tip: tip
+    } do
+      older = Map.put(row(header(@tip - 50, []), log()), "blockTimestamp", "0x65")
+      added = Map.merge(row(tip, log()), %{"blockTimestamp" => "0x66", "extra" => [1]})
+      reversed = older |> Enum.sort(:desc) |> Jason.OrderedObject.new() |> Jason.encode!()
+      assert Jason.decode!(reversed) == older
+      assert reversed != Jason.encode!(older)
+      second = {:raw, "[" <> reversed <> "," <> Jason.encode!(added) <> "]"}
+      add_upstreams(chain, [{"a", [older]}, {"b", second}])
+      hold(chain, "a", tip)
+
+      assert get_logs(chain, 100)["result"] == [older, added]
+      assert_looked("a", :replaced, :none, true)
+    end
+
+    test "an empty answer is filled whatever fields the added log has", %{chain: chain, tip: tip} do
+      fields = %{"blockTimestamp" => "0x66", "extra" => %{"a" => 1.5}}
+      whole = [Map.merge(row(tip, log()), fields)]
+      add_upstreams(chain, [{"a", []}, {"b", whole}])
+      hold(chain, "a", tip)
+
+      assert get_logs(chain, 1)["result"] == whole
+      assert_looked("a", :replaced, :none, true)
+    end
+
     test "a gap one block below the end of the search is found too", %{chain: chain} do
       below = header(@tip - 1, [log()])
       tip = header(@tip, [], parent: below)
@@ -460,6 +488,26 @@ defmodule Lasso.Integration.LogGapTest do
       kept = row(header(@tip - 50, []), log())
       second = [%{kept | "data" => "0xff"}, row(tip, log())]
       assert_kept(chain, tip, second, :rows_differ, first: [kept], width: 100)
+    end
+
+    # Whole objects are compared, so a field or a spelling only one provider uses counts.
+    for {label, first, second} <- [
+          {"another blockTimestamp", %{"blockTimestamp" => "0x65"},
+           %{"blockTimestamp" => "0x66"}},
+          {"another transactionHash", %{},
+           %{"transactionHash" => "0x" <> String.duplicate("88", 32)}},
+          {"no blockTimestamp", %{"blockTimestamp" => "0x65"}, %{}},
+          {"a blockTimestamp the first leaves out", %{}, %{"blockTimestamp" => "0x65"}},
+          {"an unknown field", %{}, %{"extra" => nil}},
+          {"its address in another letter case", %{},
+           %{"address" => "0x" <> String.duplicate("AA", 20)}}
+        ] do
+      test "the second provider gives a row of the first #{label}", %{chain: chain, tip: tip} do
+        shared = row(header(@tip - 50, []), log())
+        kept = Map.merge(shared, unquote(Macro.escape(first)))
+        second = [Map.merge(shared, unquote(Macro.escape(second))), row(tip, log())]
+        assert_kept(chain, tip, second, :rows_differ, first: [kept], width: 100)
+      end
     end
 
     test "the second provider also adds a row where no header is held", %{chain: chain, tip: tip} do

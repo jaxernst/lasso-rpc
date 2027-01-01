@@ -87,12 +87,13 @@ defmodule LassoCore.LogProof do
   @type row_key :: {<<_::256>>, non_neg_integer()}
   @typedoc """
   An answer's row: its key, block number, content (number, transaction index, address, topics,
-  data and whether it is marked removed) and transaction hash.
+  data and whether it is marked removed) and transaction hash, or what stands in its place.
   """
-  @type row ::
+  @type row :: row(<<_::256>> | nil)
+  @type row(label) ::
           {row_key(), non_neg_integer(),
            {non_neg_integer(), non_neg_integer(), binary(), [binary()], binary(), boolean()},
-           <<_::256>> | nil}
+           label}
   @type reason ::
           :malformed_header
           | :unknown_header_layout
@@ -271,7 +272,7 @@ defmodule LassoCore.LogProof do
   Whether every row is one the filter's address and topics require. Its block bounds are not
   read, and a row marked removed is never required.
   """
-  @spec selects_rows?([row()], term()) :: boolean()
+  @spec selects_rows?([row(term())], term()) :: boolean()
   def selects_rows?(rows, criteria) do
     with {:ok, filter} <- read_filter(criteria),
          {:ok, addresses, topics} <- selection(filter) do

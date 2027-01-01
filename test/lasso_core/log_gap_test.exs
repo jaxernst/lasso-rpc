@@ -38,11 +38,12 @@ defmodule LassoCore.LogGapTest.Data do
     }
   end
 
+  @doc "A row with its decoded object, which `fields` adds to."
   def row(number, index \\ 0, opts \\ []) do
     {{hash(number, Keyword.get(opts, :fork, 0)), index}, number,
      {number, index, Keyword.get(opts, :address, @address), Keyword.get(opts, :topics, [@topic]),
       Keyword.get(opts, :data, ""), Keyword.get(opts, :removed, false)},
-     Keyword.get(opts, :label, <<number::256>>)}
+     Map.merge(%{"logIndex" => hex(<<index>>)}, Keyword.get(opts, :fields, %{}))}
   end
 
   @doc "A second answer whose rows are all in the held blooms, except the keys in `ruled_out`."
@@ -238,9 +239,32 @@ defmodule LassoCore.LogGapTest do
      [row(40)], answer([row(40, 0, fork: 1), row(100)]), {:first, gap([100], :rows_missing)}},
     {"a row of the first answer has other data", request(@wide), gap([100]), [header(100)],
      [row(40)], answer([row(40, 0, data: "x"), row(100)]), {:first, gap([100], :rows_differ)}},
-    {"a row of the first answer names another transaction", request(@wide), gap([100]),
-     [header(100)], [row(40)], answer([row(40, 0, label: <<9::256>>), row(100)]),
+    {"a row of the first answer has another timestamp", request(@wide), gap([100]), [header(100)],
+     [row(40, 0, fields: %{"blockTimestamp" => "0x1"})],
+     answer([row(40, 0, fields: %{"blockTimestamp" => "0x2"}), row(100)]),
      {:first, gap([100], :rows_differ)}},
+    {"a row of the first answer has lost a field", request(@wide), gap([100]), [header(100)],
+     [row(40, 0, fields: %{"blockTimestamp" => "0x1"})], answer([row(40), row(100)]),
+     {:first, gap([100], :rows_differ)}},
+    {"a row of the first answer has gained a field", request(@wide), gap([100]), [header(100)],
+     [row(40)], answer([row(40, 0, fields: %{"extra" => nil}), row(100)]),
+     {:first, gap([100], :rows_differ)}},
+    {"a row of the first answer has a number of another type", request(@wide), gap([100]),
+     [header(100)], [row(40, 0, fields: %{"extra" => [1]})],
+     answer([row(40, 0, fields: %{"extra" => [1.0]}), row(100)]),
+     {:first, gap([100], :rows_differ)}},
+    {"a row of the first answer differs and none is added", request(@wide), gap([100]),
+     [header(100)], [row(40)], answer([row(40, 0, fields: %{"extra" => nil})]),
+     {:first, gap([100], :rows_differ)}},
+    {"one row of the first answer is missing and another differs", request(@wide), gap([100]),
+     [header(100)], [row(40), row(41)], answer([row(41, 0, fields: %{"extra" => nil}), row(100)]),
+     {:first, gap([100], :rows_missing)}},
+    {"the rows both answers have are the same, whatever fields the added one has", request(@wide),
+     gap([100]), [header(100)], [row(40, 0, fields: %{"blockTimestamp" => "0x1"})],
+     answer([
+       row(40, 0, fields: %{"blockTimestamp" => "0x1"}),
+       row(100, 0, fields: %{"extra" => 1})
+     ]), {:second, replaced([block(100)])}},
 
     # 2. Every added row has its own support.
     {"the same empty answer", request(@one), gap([100]), [header(100)], [], answer([]),
@@ -339,6 +363,9 @@ defmodule LassoCore.LogGapTest do
      answer(:unreadable), {:first, gap([100], :unreadable_answer)}},
     {"a second answer out of order", request(@one), gap([100]), [header(100)], [],
      answer([row(100, 1), row(100)]), {:first, gap([100], :disordered)}},
+    {"a first answer out of order that repeats a row", request(@wide), gap([100]), [header(100)],
+     [row(41), row(40), row(40)], answer([row(40), row(41), row(100)]),
+     {:second, replaced([block(100)])}},
     {"a second answer that repeats a row", request(@one), gap([100]), [header(100)], [],
      answer([row(100), row(100)]), {:first, gap([100], :disordered)}},
     {"a second answer that adds a row under the key of one it keeps", request(@wide), gap([100]),
@@ -371,7 +398,7 @@ defmodule LassoCore.LogGapTest do
       "logIndex" => "0x0"
     }
 
-    assert LogProof.rows([decoded]) == {:ok, [row(100)]}
+    assert LogProof.rows([decoded]) == {:ok, [put_elem(row(100), 3, <<100::256>>)]}
 
     assert LogProof.rows([Map.delete(decoded, "logIndex")]) ==
              {:unverified, :malformed_answer}

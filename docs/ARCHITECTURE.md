@@ -797,7 +797,9 @@ answer is compared only after passing it, and one that fails it is a failed atte
 `verify_logs: light` looks at a client's `eth_getLogs` answer beside held headers
 ([HeldHeaders](#blocksync-components)), before the runner accepts it. `LassoCore.LogGap` decides: `first/3`
 serves the answer or asks about it, `may_answer?/4` says which operators could settle it, and
-`second/5` picks the answer to serve. `Lasso.RPC.LogGap` looks up the headers and hashes. It
+`second/5` picks the answer to serve. It compares each row both answers have as the whole decoded
+object, so any field or spelling that differs keeps the first. `Lasso.RPC.LogGap` looks up the
+headers, decodes the two answers once a second has come, and hashes. It
 finds the heights without a row by scanning the answer's bytes for the block number, so an answer
 with rows at the newest two heights costs that scan and no lookup or decoding.
 
