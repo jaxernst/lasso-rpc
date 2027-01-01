@@ -267,6 +267,21 @@ defmodule Lasso.WsProbeHangTest do
     refute ws_rest(ctx).rate_limited
   end
 
+  test "a read cut short by the client's own timeout asks for no probe over the socket", ctx do
+    await_socket(ctx.chain)
+    flush_main_ws()
+    Agent.update(ctx.modes, &Map.put(&1, "main", :silent))
+
+    assert rpc(ctx.chain, "ws&timeout_ms=400")["error"]
+    assert_receive {:main_ws, "web3_clientVersion"}, 1_000
+    refute_receive {:main_ws, "eth_chainId"}, 2_000
+    assert ws_circuit(ctx) == :closed
+
+    # The same read with the method's whole timeout does ask for one.
+    assert rpc(ctx.chain, "ws")["error"]
+    assert_receive {:main_ws, "eth_chainId"}, 2_000
+  end
+
   test "blocks arriving while reads hang do not keep the circuit closed", ctx do
     assert opened_after_timed_out_reads?(ctx, :blocks_only, 1)
   end

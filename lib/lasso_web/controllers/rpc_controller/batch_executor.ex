@@ -3,6 +3,7 @@ defmodule LassoWeb.RPCController.BatchExecutor do
 
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.RPC.Response.Capacity
+  alias LassoWeb.RPC.Helpers
 
   @default_max_active 4
 
@@ -36,12 +37,14 @@ defmodule LassoWeb.RPCController.BatchExecutor do
   @type item :: %{
           required(:index) => non_neg_integer(),
           required(:arrived_us) => integer(),
-          required(:timeout_ms) => non_neg_integer()
+          required(:timeout_ms) => non_neg_integer(),
+          optional(:client_timeout_ms) => pos_integer() | nil
         }
   @type executor :: (item(), ExecutionScope.t() -> term())
 
   # An item's deadline starts when the item does. No deadline passes the batch's cap, except that
-  # an item always has at least its own timeout from the batch's arrival.
+  # an item always has at least its own timeout from the batch's arrival. A client's timeout
+  # counts from arrival too, and no item runs past it.
   @spec run([item()], executor(), keyword()) :: Result.t()
   def run(items, executor, opts \\ []) when is_list(items) and is_function(executor, 2) do
     max_active = Keyword.get(opts, :max_active, @default_max_active)
@@ -83,7 +86,7 @@ defmodule LassoWeb.RPCController.BatchExecutor do
       expired?(item, now_us) ->
         state
         |> Map.put(:pending, rest)
-        |> put_result(item, {:error, :deadline_expired})
+        |> put_result(item, {:error, expiry(item)})
         |> update_counter(:deadline)
         |> start_available()
 
@@ -218,13 +221,43 @@ defmodule LassoWeb.RPCController.BatchExecutor do
         do: deadline_us
   end
 
-  defp with_deadline(item, now_us) do
-    Map.put(item, :deadline_us, min(now_us + item.timeout_ms * 1_000, expires_us(item)))
+  # A client's timeout below the method's always shortens the item. Otherwise an item left at least
+  # 90% of its method's timeout still tests the upstream, so its timeout counts as evidence. The
+  # tolerance is a share because a fixed one that is small beside a 10 s timeout is all of a
+  # 100 ms one.
+  @doc false
+  @spec with_deadline(item(), integer()) :: map()
+  def with_deadline(item, now_us) do
+    lasso_us = min(now_us + item.timeout_ms * 1_000, batch_cutoff_us(item))
+    client_us = client_cutoff_us(item)
+    deadline_us = min(lasso_us, client_us)
+    {_ms, shortened?} = Helpers.request_timeout(item.timeout_ms, item[:client_timeout_ms])
+
+    Map.merge(item, %{
+      deadline_us: deadline_us,
+      client_deadline?: client_us < lasso_us,
+      short_deadline?: shortened? or (deadline_us - now_us) * 10 < item.timeout_ms * 9_000
+    })
   end
 
-  defp expires_us(item), do: item.arrived_us + max(item.timeout_ms * 1_000, @batch_cap_us)
+  defp expires_us(item), do: min(batch_cutoff_us(item), client_cutoff_us(item))
+
+  defp batch_cutoff_us(item), do: item.arrived_us + max(item.timeout_ms * 1_000, @batch_cap_us)
+
+  # `:infinity` sorts after every integer.
+  defp client_cutoff_us(%{client_timeout_ms: ms} = item) when is_integer(ms),
+    do: item.arrived_us + ms * 1_000
+
+  defp client_cutoff_us(_item), do: :infinity
 
   defp expired?(item, now_us), do: expires_us(item) <= now_us
+
+  # Out of time by the client's own deadline is a timeout; by the batch's cap, a lack of capacity.
+  defp expiry(item) do
+    if client_cutoff_us(item) < batch_cutoff_us(item),
+      do: :client_deadline_expired,
+      else: :deadline_expired
+  end
 
   defp expire_pending(state) do
     now_us = System.monotonic_time(:microsecond)
@@ -233,7 +266,7 @@ defmodule LassoWeb.RPCController.BatchExecutor do
     state =
       Enum.reduce(expired, %{state | pending: pending}, fn item, acc ->
         acc
-        |> put_result(item, {:error, :deadline_expired})
+        |> put_result(item, {:error, expiry(item)})
         |> update_counter(:deadline)
       end)
 

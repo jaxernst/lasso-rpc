@@ -98,6 +98,7 @@ defmodule LassoWeb.RPCSocket do
         strategy: strategy || StrategyRegistry.default_strategy(),
         requested_strategy: strategy || StrategyRegistry.default_strategy(),
         provider_id: provider_id,
+        client_timeout_ms: Helpers.parse_timeout_ms(params["timeout_ms"]),
         subscriptions: %{},
         orphaned_subscription_count: 0,
         pending_subscription_adds: 0,
@@ -624,6 +625,7 @@ defmodule LassoWeb.RPCSocket do
              work: %{work | batch_position: index},
              arrived_us: started,
              timeout_ms: MethodPolicy.timeout_for(method, work.profile, work.chain_id),
+             client_timeout_ms: work.client_timeout_ms,
              meta: lasso_meta_mode(rpc["lasso_meta"])
            }}
 
@@ -768,12 +770,21 @@ defmodule LassoWeb.RPCSocket do
       profile_admission: profile_admission,
       strategy: strategy,
       provider_id: state.provider_id,
+      client_timeout_ms: client_timeout_ms(state, method),
       jsonrpc_id: id,
       jsonrpc_id_present?: respond?,
       subscription_known?: subscription_known?(state, method, params),
       started_at_us: started_at_us
     }
   end
+
+  # Both subscription operations keep their normal limits. Clients setting up the same
+  # subscription can share one upstream attempt, which ends at the shortest deadline among them,
+  # so one client's timeout must not set it.
+  defp client_timeout_ms(_state, method) when method in ["eth_subscribe", "eth_unsubscribe"],
+    do: nil
+
+  defp client_timeout_ms(state, _method), do: state.client_timeout_ms
 
   defp start_forwarded_item(state, work, item, reservation) do
     item_ref = make_ref()
