@@ -42,6 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A WebSocket that a provider closed for a rejected key is no longer dialled again when Lasso retries a reload's unfinished cleanup or restarts its own workers. It gets one new try when the configuration is next reloaded, as intended.
 - Configured provider credentials echoed in hex data in execution reverts are masked with `*` while keeping the revert decodable.
 - A WebSocket URL with both a profile and a strategy now uses that strategy. `/ws/rpc/profile/:profile/fastest/:chain`, and the same path with `load-balanced`, `round-robin`, `balanced-fast` or `latency-weighted`, used the node's default instead; only `priority` was read. This applies whether or not the profile sets `strategy`. A `?strategy=` in the URL still wins over the path.
 - A read that was sent and passed its deadline while the configuration was republished now gets the answer it would get with no provider left to try, usually `-32007 Request timeout`. It used to get `-32000 Request deadline exhausted`. A log read still gets an earlier provider's block range advice first.
