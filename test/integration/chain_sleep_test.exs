@@ -83,6 +83,7 @@ defmodule Lasso.ChainSleepIntegrationTest do
           "eth_subscribe" -> "0xs1"
           "eth_chainId" -> "0x2105"
           "eth_blockNumber" -> "0x64"
+          "eth_getBalance" -> "0x1"
           _ -> true
         end
 
