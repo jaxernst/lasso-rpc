@@ -2406,14 +2406,14 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   defp configured_reply(%JError{} = error, ctx) do
-    values =
+    ids =
       for %{channel: %{instance_id: id}} <- RequestContext.attempted_channels(ctx),
           is_binary(id),
-          value <- Catalog.configured_values(id),
           uniq: true,
-          do: value
+          do: id
 
-    ConfiguredValues.replace(error, values)
+    values = ids |> Enum.flat_map(&Catalog.configured_values/1) |> Enum.uniq()
+    ConfiguredValues.replace(error, values, Enum.flat_map(ids, &Catalog.configured_credentials/1))
   end
 
   defp configured_reply(value, _ctx), do: value
