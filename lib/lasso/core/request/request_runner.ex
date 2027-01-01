@@ -1053,9 +1053,6 @@ defmodule Lasso.RPC.RequestRunner do
         walk = dropped(walk, :qualified, :caller_abandoned)
         Shell.finish({:stop, :caller_abandoned}, walk)
 
-      state.evidence == :light ->
-        Shell.finish(:serve_success, walk)
-
       LassoCore.LogEvidence.held(finding, LassoCore.LogEvidence.on_dispute()) == :error ->
         disputed(reply, walk)
 
