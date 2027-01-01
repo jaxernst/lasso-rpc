@@ -247,6 +247,9 @@ defmodule LassoCore.LogEvidenceTest do
       objects = Enum.map(hashes, &%{"hash" => &1})
       renamed = List.update_at(logs, 0, &Map.put(&1, "transactionHash", @some_hash))
       repeated = List.update_at(logs, 0, &Map.put(&1, :repeated, true))
+      past = %{"transactionIndex" => hex(length(receipts)), "logIndex" => hex(10_000)}
+      longer = renamed ++ [Map.merge(List.last(logs), past)]
+      marked = &Map.put(&1, :repeated, true)
 
       malformed = [nil, "0x", %{}, objects, List.replace_at(hashes, -1, "0x01")]
       other_length = [[], Enum.drop(hashes, -1), hashes ++ [@some_hash]]
@@ -260,8 +263,50 @@ defmodule LassoCore.LogEvidenceTest do
         assert {:unverified, :transactions_unlisted} = judge.(filter, logs)
         assert {:unverified, :transactions_unlisted} = judge.(filter, renamed)
         assert {:unverified, :malformed_answer} = judge.(filter, repeated)
+        assert {:unverified, :beyond_receipts} = judge.(filter, longer)
+        unproven? = &LogEvidence.unproven_rows?([{:number, number}], evidence, filter, &1)
+        assert Enum.all?([logs, longer, repeated, Enum.map(longer, marked)], unproven?)
         assert {:contradicted, :missing} = judge.(filter, Enum.drop(logs, 1))
         assert :matched = judge.(%{filter | "address" => @absent}, [])
+      end
+    end
+
+    test "a repeated key is told apart beside a row past the last receipt", ctx do
+      %{block: block, number: number, filter: filter, logs: logs} = ctx
+      evidence = %{{:number, number} => {:verified, block}}
+      past = %{"transactionIndex" => hex(block.receipts), "logIndex" => hex(10_000)}
+      rows = logs ++ [Map.merge(List.last(logs), past)]
+      repeated = List.update_at(rows, 0, &Map.put(&1, :repeated, true))
+
+      for {rows, expected} <- [{rows, false}, {repeated, true}] do
+        assert {:unverified, :beyond_receipts} =
+                 LogEvidence.judge([{:number, number}], evidence, filter, rows)
+
+        assert LogEvidence.unproven_rows?([{:number, number}], evidence, filter, rows) == expected
+      end
+    end
+
+    test "such rows are told apart beside a row only a bloom judges", ctx do
+      %{number: number, filter: filter, logs: logs} = ctx
+      %{"header" => header, "receipts" => receipts} = load(@path)
+      {:verified, unlisted} = Shell.verify_block(Map.delete(header, "transactions"), receipts)
+      ruled = %{ctx.header | number: number + 1, hash: <<3::256>>}
+      selectors = [{:number, number}, {:number, number + 1}]
+      filter = %{filter | "toBlock" => hex(number + 1)}
+      hash = "0x" <> Base.encode16(ruled.hash)
+      at_ruled = %{"blockNumber" => hex(number + 1), "blockHash" => hash}
+      rows = logs ++ [Map.merge(hd(logs), at_ruled)]
+
+      repeated = List.update_at(rows, 0, &Map.put(&1, :repeated, true))
+
+      for {block, rows, expected} <- [
+            {unlisted, rows, true},
+            {ctx.block, rows, false},
+            {ctx.block, repeated, true}
+          ] do
+        evidence = Map.new(Enum.zip(selectors, [{:verified, block}, {:ruled_out, ruled}]))
+        assert {:unverified, :bloom_only} = LogEvidence.judge(selectors, evidence, filter, rows)
+        assert LogEvidence.unproven_rows?(selectors, evidence, filter, rows) == expected
       end
     end
 

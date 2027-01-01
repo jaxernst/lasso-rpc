@@ -69,7 +69,8 @@ defmodule Lasso.Providers.Catalog do
           {plans,
            rows
            |> Map.put(key, attach_budget(config, buckets))
-           |> Map.put({:configured_values, id}, ConfiguredValues.of(config))}
+           |> Map.put({:configured_values, id}, ConfiguredValues.of(config))
+           |> Map.put({:configured_credentials, id}, ConfiguredValues.credentials(config))}
 
         {key, value}, {plans, rows} ->
           {plans, Map.put(rows, key, value)}
@@ -164,6 +165,11 @@ defmodule Lasso.Providers.Catalog do
   @doc "The configured values an error reply from the instance carries as `<redacted>`."
   @spec configured_values(String.t()) :: [String.t()]
   def configured_values(instance_id), do: lookup({:configured_values, instance_id}, [])
+
+  @doc "The configured values that the instance's provider entry names as credentials."
+  @spec configured_credentials(String.t()) :: [String.t()]
+  def configured_credentials(instance_id),
+    do: lookup({:configured_credentials, instance_id}, [])
 
   @doc """
   Gets the list of profiles that reference an instance.

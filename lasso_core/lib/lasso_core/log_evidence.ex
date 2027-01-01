@@ -217,6 +217,26 @@ defmodule LassoCore.LogEvidence do
     end
   end
 
+  @doc """
+  Whether a row held a key twice, or the rows the evidence commits match it with transaction
+  hashes that had no usable list to compare with. `judge/5` reports an answer that also has rows
+  the evidence does not commit by those rows instead.
+  """
+  @spec unproven_rows?([selector()], %{optional(selector()) => evidence()}, map(), [map()]) ::
+          boolean()
+  def unproven_rows?(selectors, evidence, filter, rows) do
+    {committed, _reason} = committed(rows, evidence)
+
+    case blocks(selectors, evidence, []) do
+      {:ok, blocks} ->
+        repeated?(rows) or
+          verdict(LogProof.compare(blocks, filter, committed, :request)) == @unlisted
+
+      _unverified ->
+        false
+    end
+  end
+
   # Each requested block is judged on its own evidence and its own rows, whatever the other
   # block's evidence, and the range takes the first verdict in this order: a contradiction, a row
   # naming another block, a log missing where the answer has no row (which `omission/5` leaves

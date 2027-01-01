@@ -622,7 +622,11 @@ upstream's retry flag at the send cap, and `:captured_broadcast` answers with th
 dispatched error whenever candidates or sends run out, ahead of steps 2 to 4, unless a mix of
 method-not-found and other answers decides. A held error keeps its attempt ID, and the runner
 renders it from that attempt's original code and data, so upstream error codes and revert data
-reach the caller unchanged. `LassoCore.Request.ErrorChoice` names the rendered choice: a held
+reach the caller unchanged except for credential masking. Hex data in an execution revert
+stays decodable because the bytes of a matched value are replaced with `*`. Elsewhere, matched
+values in the message and data become `<redacted>`. `Lasso.Core.Support.ConfiguredValues`
+defines which values and encodings are covered. `LassoCore.Request.ErrorChoice` names the
+rendered choice: a held
 error as it is or with its retry flag cleared, an error Lasso makes, or a log read's range
 advice replacing any error Lasso makes.
 
@@ -1019,7 +1023,9 @@ goes on. For an answer held for another reason, the first alternate that
 matches the evidence is served, as is one that holds every log the evidence has
 (`beyond_receipts`, `bloom_only`) or that no check judged (`disabled`); any other is released
 and the walk goes on. An alternate whose final verdict is `transactions_unlisted` never replaces
-a held answer, since nothing was compared with its transaction hashes. One that backs a disputed
+a held answer, since nothing was compared with its transaction hashes. Nor does a
+`beyond_receipts` or `bloom_only` one with such hashes or a repeated key: its verdict names its
+other rows, and the plan's `unproven_rows?` tells the runner about these. One that backs a disputed
 block ends as `sources_disagree` instead, so it can be served, unverified, without a usable list. A checked alternate replaces a `transaction_hash_mismatch`
 hold only when its evidence is `independent`, so a provider, or another endpoint of its operator,
 whose answer matches a block it invented itself never does. Such a replacement, and any

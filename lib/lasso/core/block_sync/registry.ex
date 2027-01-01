@@ -12,8 +12,8 @@ defmodule Lasso.BlockSync.Registry do
   - `{:height, chain_id, provider_id}` => `{height, timestamp_ms, source, metadata}`
   - `{:head_observation, chain_id, provider_id, transport}` => an observation and its cadence windows
   - `{:block_time, chain_id}` => `%BlockTimeMeasurement{}`
-  - `{:head_lags, chain_id, profile, scope_id}` => the publication that opened the
-    row and the round lag last measured for each of its upstreams
+  - `{:head_lags, chain_id, profile, scope_id}` => the publication or reset that
+    opened the row and the round lag last measured for each of its upstreams
 
   ## Freshness
 
@@ -203,6 +203,22 @@ defmodule Lasso.BlockSync.Registry do
           :ets.match(@table, {{:head_lags, :"$1", :"$2", :"$3"}, :_, :_}),
         not MapSet.member?(current, scope_id),
         do: :ets.delete(@table, {:head_lags, chain_id, profile, scope_id})
+
+    :ok
+  end
+
+  @doc """
+  Empties the chain's lag rows of `profiles` and reopens them, so a round already under way
+  adds nothing to them.
+  """
+  @spec reset_head_lags(pos_integer(), [String.t()]) :: :ok
+  def reset_head_lags(chain_id, profiles) do
+    for [profile, scope_id] <-
+          :ets.match(@table, {{:head_lags, chain_id, :"$1", :"$2"}, :_, :_}),
+        profile in profiles do
+      key = {:head_lags, chain_id, profile, scope_id}
+      :ets.update_element(@table, key, [{2, next_sequence()}, {3, %{}}])
+    end
 
     :ok
   end
@@ -459,6 +475,31 @@ defmodule Lasso.BlockSync.Registry do
     :ets.delete(@table, {:height, chain_id, provider_id})
     :ets.delete(@table, {:head_observation, chain_id, provider_id, :http})
     :ets.delete(@table, {:head_observation, chain_id, provider_id, :ws})
+    retire_evidence(chain_id)
+  end
+
+  @doc "Remove an upstream's head facts observed at or before `through_ms`, keeping later ones."
+  @spec remove_observed(pos_integer(), String.t(), integer()) :: :ok
+  def remove_observed(chain_id, provider_id, through_ms)
+      when is_integer(chain_id) and chain_id > 0 and is_binary(provider_id) and
+             is_integer(through_ms) do
+    :ets.select_delete(@table, [
+      {{{:height, chain_id, provider_id}, {:_, :"$1", :_, :_}}, [{:"=<", :"$1", through_ms}],
+       [true]}
+    ])
+
+    for transport <- [:http, :ws] do
+      :ets.select_delete(@table, [
+        {{{:head_observation, chain_id, provider_id, transport}, {:"$1", :_}},
+         [{:"=<", {:map_get, :observed_at_ms, :"$1"}, through_ms}], [true]}
+      ])
+    end
+
+    retire_evidence(chain_id)
+  end
+
+  # Readers derive the chain's comparison again from the facts that are left.
+  defp retire_evidence(chain_id) do
     next_head_revision(chain_id)
 
     :ets.match_delete(

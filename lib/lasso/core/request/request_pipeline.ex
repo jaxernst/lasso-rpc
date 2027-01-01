@@ -33,6 +33,7 @@ defmodule Lasso.RPC.RequestPipeline do
     CandidateListing,
     Catalog,
     ChainIdentity,
+    ChainSleep,
     InstanceState,
     ProbeCoordinator
   }
@@ -168,6 +169,7 @@ defmodule Lasso.RPC.RequestPipeline do
       )
       when is_integer(chain_id) and chain_id > 0 do
     caller_guard = ExecutionScope.open(execution_scope)
+    running = if opts.request_origin == :client, do: ChainSleep.begin(opts.profile, chain_id)
 
     try do
       Lasso.Observability.Tracing.request(chain_id, method, opts, fn ->
@@ -176,6 +178,7 @@ defmodule Lasso.RPC.RequestPipeline do
         end
       end)
     after
+      ChainSleep.done(running)
       ExecutionScope.close(caller_guard)
     end
   end
@@ -2507,14 +2510,14 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   defp configured_reply(%JError{} = error, ctx) do
-    values =
+    ids =
       for %{channel: %{instance_id: id}} <- RequestContext.attempted_channels(ctx),
           is_binary(id),
-          value <- Catalog.configured_values(id),
           uniq: true,
-          do: value
+          do: id
 
-    ConfiguredValues.replace(error, values)
+    values = ids |> Enum.flat_map(&Catalog.configured_values/1) |> Enum.uniq()
+    ConfiguredValues.replace(error, values, Enum.flat_map(ids, &Catalog.configured_credentials/1))
   end
 
   defp configured_reply(value, _ctx), do: value

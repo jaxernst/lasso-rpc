@@ -3,7 +3,7 @@ defmodule Lasso.Fleet.Tables do
   use GenServer
 
   alias Lasso.Fleet.Runtime
-  alias Lasso.Providers.{Catalog, RestartCounter}
+  alias Lasso.Providers.{Catalog, ChainSleep, RestartCounter}
 
   @views :lasso_fleet_views
   @read_grace_ms 2_000
@@ -79,6 +79,7 @@ defmodule Lasso.Fleet.Tables do
     if previous, do: mark_retired(previous.publication)
 
     removed = Runtime.record_withdrawals(previous, snapshot.fleet)
+    ChainSleep.carry_over(previous, snapshot.fleet.profiles)
     :persistent_term.put(Catalog.persistent_term_key(), snapshot)
     {:reply, {:ok, removed}, schedule_sweep(state)}
   end

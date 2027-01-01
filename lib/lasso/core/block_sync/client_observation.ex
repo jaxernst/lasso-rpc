@@ -14,7 +14,7 @@ defmodule Lasso.BlockSync.ClientObservation do
   alias Lasso.Core.ProjectionDispatcher
   alias Lasso.JSONRPC.Quantity
   alias Lasso.Observations.{HeadObservation, HeadSnapshot}
-  alias Lasso.Providers.Catalog
+  alias Lasso.Providers.{Catalog, ChainSleep}
   alias Lasso.RPC.{PreparedRequest, Response.Success}
 
   @dispatcher Lasso.ExecutionProjectionDispatcher
@@ -95,15 +95,21 @@ defmodule Lasso.BlockSync.ClientObservation do
   # when the projection lane has yet to refresh the head comparison.
   defp record_route_head("eth_blockNumber", identity, height, observed_at_ms) do
     if identity.profile in Catalog.get_instance_refs(identity.upstream_instance_id) do
-      Registry.put_route_observation(%HeadObservation{
-        chain_id: identity.chain_id,
-        instance_id: identity.upstream_instance_id,
+      %{chain_id: chain_id, upstream_instance_id: instance_id} = identity
+
+      observation = %HeadObservation{
+        chain_id: chain_id,
+        instance_id: instance_id,
         transport: identity.transport,
         height: height,
         observed_at_ms: observed_at_ms,
         origin_member_id: Topology.self_node_id(),
         attributes: %{collection: :client}
-      })
+      }
+
+      ChainSleep.record_head(chain_id, instance_id, observed_at_ms, fn ->
+        Registry.put_route_observation(observation)
+      end)
     end
   end
 
