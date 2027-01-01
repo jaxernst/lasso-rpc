@@ -75,7 +75,7 @@ or subscription keys.
 | `lasso_stream_budget_rejections_total` | Continuity reservation rejection events | kind=stream_bytes/delivery_bytes/delivery_messages; bounded reason |
 | `lasso_credential_health_events_total` | Credential active/recovered transitions; not an active-alert gauge | provider, status |
 | `lasso_rpc_runner_send_mismatch_total` | Requests whose Engine send count differed from the dispatch ledger; should stay at zero | method |
-| `lasso_log_checks_total` | Checks of `eth_getLogs` answers against block evidence; only `contradicted` is a wrong answer proven by receipts | chain, provider, level=after, verdict=matched/contradicted/unverified |
+| `lasso_log_checks_total` | Checks of `eth_getLogs` answers against block evidence; only `contradicted` is a wrong answer proven by receipts | chain, provider, level=full/after, verdict=matched/contradicted/unverified |
 | `lasso_log_checks_dropped_total` | Answers served under `verify_logs: after` and not checked, because 8 checks were running or none could start (`checks`), or the reply was over 2 MB (`bytes`) | chain, provider, reason=checks/bytes |
 | `lasso_vm_*` | BEAM allocation, processes/limits, ports/limits, atoms/limits, ETS, run queue, schedulers, GC, reductions, I/O and uptime | node-local, kind/direction where applicable |
 | `lasso_build_info` | Running application/Elixir/OTP versions | version, elixir, otp |
