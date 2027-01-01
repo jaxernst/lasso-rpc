@@ -101,14 +101,15 @@ defmodule Lasso.RPC.AttemptProjection do
     {control_result, diagnostic_result}
   end
 
-  @spec apply_control(t()) :: :ok | :not_dispatched | :stale | :degraded
+  @spec apply_control(t()) ::
+          :ok | :not_dispatched | :stale | :contended | :degraded
   def apply_control(%__MODULE__{} = event) do
     apply_control(event, nil, nil)
   end
 
-  @doc "Applies control evidence after a deterministic test barrier is released."
+  @doc "Applies control evidence, each write held until a deterministic test barrier is released."
   @spec apply_control_after_barrier(t(), pid(), reference()) ::
-          :ok | :not_dispatched | :stale | :degraded
+          :ok | :not_dispatched | :stale | :contended | :degraded
   def apply_control_after_barrier(%__MODULE__{} = event, observer, release_ref)
       when is_pid(observer) and is_reference(release_ref) do
     apply_control(event, {observer, release_ref}, nil)
@@ -586,9 +587,9 @@ defmodule Lasso.RPC.AttemptProjection do
   end
 
   defp update_route(_key, _generation, event, _delta, 0, _barrier) do
-    degrade_scope(identity(event.fact), event.emitted_at_us, :contention_drops)
+    count_contention(identity(event.fact))
 
-    :degraded
+    :contended
   end
 
   defp do_update_route(key, generation, event, delta, retries, barrier) do
@@ -641,7 +642,7 @@ defmodule Lasso.RPC.AttemptProjection do
         end
 
       0 ->
-        update_route(key, generation, event, delta, retries - 1, nil)
+        update_route(key, generation, event, delta, retries - 1, barrier)
     end
   end
 
@@ -889,9 +890,7 @@ defmodule Lasso.RPC.AttemptProjection do
     ArgumentError -> :ok
   end
 
-  defp advance_scope(identity, emitted_at_us, 0) do
-    degrade_scope(identity, emitted_at_us, :contention_drops)
-  end
+  defp advance_scope(identity, _emitted_at_us, 0), do: count_contention(identity)
 
   defp advance_probation(%{probation_remaining: 1} = state) do
     %{
@@ -910,11 +909,11 @@ defmodule Lasso.RPC.AttemptProjection do
 
   defp advance_probation(state), do: state
 
-  defp degrade_scope(identity, emitted_at_us, counter) do
+  # A write gives up only when others keep landing first, so the scope's evidence is fresh and
+  # stays in use without this one.
+  defp count_contention(identity) do
     key = scope_key(identity.profile, identity.chain_id)
-    degrade_scope_key(key, identity.route_generation, emitted_at_us, counter, @control_retries)
-  rescue
-    ArgumentError -> :ok
+    update_counter(key, identity.route_generation, :contention_drops, @control_retries)
   end
 
   defp record_stale(identity, current_generation, emitted_at_us) do
