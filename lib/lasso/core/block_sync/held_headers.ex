@@ -10,10 +10,10 @@ defmodule Lasso.BlockSync.HeldHeaders do
 
   Upstreams may name different blocks at one height, and one upstream may replace its own, so a
   height can hold several headers, each credited to the instance that sent it. An instance keeps
-  its last 64 headers, counted as it sent them, until it leaves the fleet. That covers the newest
-  32 heights of a feed without gaps that replaced up to 32 of those blocks, and counting headers
-  rather than heights means one absurd height can't push the others out. An instance whose chain
-  identity is rejected has none.
+  its last 64 headers, counted as it sent them, until it leaves the fleet or every chain that uses
+  it sleeps. That covers the newest 32 heights of a feed without gaps that replaced up to 32 of
+  those blocks, and counting headers rather than heights means one absurd height can't push the
+  others out. An instance whose chain identity is rejected has none.
 
   A head that can't be held still says its instance moved on. Its height counts towards the newest,
   with no hash to walk back from, so an older block another instance sent last can't pass for the
@@ -127,7 +127,7 @@ defmodule Lasso.BlockSync.HeldHeaders do
     :ok
   end
 
-  @doc "Drops an instance's headers after the final profile releases it."
+  @doc "Drops an instance's headers once no profile, or only sleeping chains, use it."
   @spec remove_instance(pos_integer(), String.t()) :: :ok
   def remove_instance(chain_id, instance_id) do
     :ets.match_delete(@table, {{chain_id, :_, instance_id, :_}, :_, :_, :_})

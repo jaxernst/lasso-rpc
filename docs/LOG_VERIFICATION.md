@@ -89,7 +89,7 @@ A `gap` isn't proof of a missing log: the bloom may have matched by chance. `agr
 ### What it doesn't catch
 
 - **Some of a block's logs missing.** A block the answer has any row in isn't looked at.
-- **A gap with no header held.** Headers come only from `newHeads`, so a chain without a WebSocket provider has none. Lasso starts to keep them at the first answer it looks at, and keeps the last 64 of each provider. It goes on keeping them for that chain until it restarts, even after the level is turned off.
+- **A gap with no header held.** Headers come only from `newHeads`, so a chain without a WebSocket provider has none. Lasso starts to keep them at the first answer it looks at, and keeps the last 64 of each provider. It goes on keeping them for that chain until it restarts, even after the level is turned off. A chain that falls asleep loses those it holds, unless an awake chain shares the upstream.
 - **A block whose bloom is too full,** as busy chains' often are.
 - **A height the answer spells somewhere else.** Lasso finds which heights have rows by looking for the block number anywhere in the answer, without decoding it. The same number under another key hides a gap at that height, and an unusual spelling of a block number can cost one second question.
 - **A gap while a provider claims a far higher block.** Until that provider sends another head, no other block counts as on the newest chain, so nothing is asked or replaced.
@@ -97,7 +97,7 @@ A `gap` isn't proof of a missing log: the bloom may have matched by chance. `agr
 - **A second provider that lies.** One that copies the held block's hash and invents a log the bloom leaves room for has its answer served.
 - **What an added log says beyond its block, address and topics.** Its `transactionHash`, data, transaction index and log index aren't compared with anything, so the hash can be wrong or missing. The reply says `log_contents: unverified`.
 - **A false header.** If the only header held at a height is of a block that isn't on the chain, `light` can still say `agreed`.
-- **A replaced block Lasso takes for a current one.** The newest chain it has heard of can end in a block that was replaced: when every provider it hears from is behind or disconnected, when one goes back to sending a block it had replaced, when the newer head can't be read, or when the chain was asleep. It can also be wrong when the first provider has only HTTP and is already on the winning block, while every WebSocket feed is still on the old one: only `newHeads` count here, not heights learned over HTTP. If the second provider is on that block too, that block's logs replace a right empty answer. Compare the hash in `bloom_blocks` with a node you trust if that matters.
+- **A replaced block Lasso takes for a current one.** The newest chain it has heard of can end in a block that was replaced: when every provider it hears from is behind or disconnected, when one goes back to sending a block it had replaced, when the newer head can't be read, or when a header sent before the chain [fell asleep](CONFIGURATION.md#sleeping-chains) is handled only after it wakes. It can also be wrong when the first provider has only HTTP and is already on the winning block, while every WebSocket feed is still on the old one: only `newHeads` count here, not heights learned over HTTP. If the second provider is on that block too, that block's logs replace a right empty answer. Compare the hash in `bloom_blocks` with a node you trust if that matters.
 
 ## Operator keys
 
