@@ -101,6 +101,36 @@ defmodule Lasso.RPC.AttemptProjectionTest do
              before.usable_successes + 1
   end
 
+  test "a timeout under a shortened deadline is neutral, and other failures still count" do
+    generation = publish_routes(["projection-instance"])
+    id = identity("projection-instance", generation)
+    deadline = AttemptTerminal.Deadline.new(id, :dispatched, 30_000)
+    invalid = AttemptTerminal.InvalidResponse.new(id, :invalid_json, 10)
+    apply = fn event, at -> AttemptProjection.apply_control(%{event | emitted_at_us: at}) end
+
+    row = fn ->
+      @profile
+      |> AttemptProjection.scope_state(@chain_id)
+      |> AttemptProjection.route_state("projection-instance", :http)
+    end
+
+    assert :ok = apply.(success_event(100, "projection-instance", generation), 100)
+    before = row.()
+
+    shortened = AttemptProjection.new(deadline, "provider", "eth_call", :short_deadline)
+    assert :ok = apply.(shortened, 200)
+    assert row.().total_failures == before.total_failures
+    assert row.().consecutive_failures == before.consecutive_failures
+    assert row.().mean_latency_ms == before.mean_latency_ms
+
+    refused = AttemptProjection.new(invalid, "provider", "eth_call", :short_deadline)
+    assert :ok = apply.(refused, 300)
+    assert row.().total_failures == before.total_failures + 1
+
+    assert :ok = apply.(AttemptProjection.new(deadline, "provider", "eth_call"), 400)
+    assert row.().total_failures == before.total_failures + 2
+  end
+
   test "healthy one-attempt completion submits only its request terminal diagnostic" do
     parent = self()
 
@@ -360,6 +390,32 @@ defmodule Lasso.RPC.AttemptProjectionTest do
     recovered = AttemptProjection.scope_state(@profile, @chain_id)
     refute recovered.degraded?
     assert recovered.probation_remaining == 0
+  end
+
+  test "a success lost to contention is counted and leaves the scope in use" do
+    generation = publish_routes(["projection-instance"])
+    lose_to_contention(success_event(10, "projection-instance", generation))
+
+    scope = AttemptProjection.scope_state(@profile, @chain_id)
+    assert scope.contention_drops == 1
+    refute scope.degraded?
+    refute scope.recovery_floor_us
+    assert AttemptProjection.route_state(scope, "projection-instance", :http)
+  end
+
+  test "a success lost to contention doesn't restart a degraded scope's probation" do
+    generation = publish_routes(["projection-instance"])
+    missing = success_event(5, "unpublished-instance", generation)
+    assert :stale = AttemptProjection.apply_control(missing)
+
+    lose_to_contention(success_event(10, "projection-instance", generation))
+
+    scope = AttemptProjection.scope_state(@profile, @chain_id)
+    assert scope.degraded?
+    assert scope.degraded_at_us == 5
+    assert {scope.contention_drops, scope.missing_drops} == {1, 1}
+    # The four successes that landed first count.
+    assert scope.probation_remaining == 28
   end
 
   test "success summaries track recent latency without mislabeling a p95" do
@@ -968,6 +1024,25 @@ defmodule Lasso.RPC.AttemptProjectionTest do
     assert scope.degraded?
     assert scope.missing_drops == 1
     refute AttemptProjection.route_state(scope, "projection-instance", :http)
+  end
+
+  # Lands another success before each of the event's four tries to write.
+  defp lose_to_contention(event) do
+    release_ref = make_ref()
+    test = self()
+
+    task =
+      Task.async(fn ->
+        AttemptProjection.apply_control_after_barrier(event, test, release_ref)
+      end)
+
+    for _ <- 1..4 do
+      assert_receive {:attempt_projection_before_cas, writer, ^release_ref}, 1_000
+      assert :ok = AttemptProjection.apply_control(event)
+      send(writer, release_ref)
+    end
+
+    assert Task.await(task) == :contended
   end
 
   defp publish_routes(instance_ids) do

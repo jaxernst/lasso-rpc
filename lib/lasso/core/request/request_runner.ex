@@ -347,7 +347,11 @@ defmodule Lasso.RPC.RequestRunner do
         else: :no_credential_answer
 
     walk = Shell.effect({:commit_attempt, credential}, %{walk | ctx: ctx})
-    state = note_hang(state, observed.ending)
+
+    state =
+      if Shell.cut_short?(walk.attempt.outcome.fact, ctx),
+        do: state,
+        else: note_hang(state, observed.ending)
 
     {recovery, walk} =
       if MissingBlock.applies?(walk.ctx, walk.attempt.outcome),

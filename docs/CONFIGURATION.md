@@ -34,6 +34,7 @@ chains:
 | `rps_limit` | integer | No | Maximum RPS offered by dashboard tester controls (default: 100) |
 | `burst_limit` | integer | No | Profile metadata (default: 500); no OSS ingress enforcement |
 | `try_hung_providers_last` | boolean | No | On reads routed by priority, try a provider last for a method it hangs on (default: false). See [Providers that hang on a method](#providers-that-hang-on-a-method) |
+| `strategy` | string | No | Routing strategy for URLs that name none, on every chain that sets no `strategy` of its own. See [Setting the default strategy](#setting-the-default-strategy) |
 
 OSS does not authenticate clients or enforce per-client request quotas. Configure authentication and inbound rate limiting at your reverse proxy. Provider quota and circuit-breaker backoff are separate routing controls.
 
@@ -43,9 +44,9 @@ Profile slugs must match their `.yml` filenames. Files beginning with `_` or `.`
 
 ### Providers that hang on a method
 
-A provider can accept a method and never answer it while its other methods work, so its circuit stays closed. Under the `priority` strategy, every read of that method then waits out the first provider's share of the timeout before the next provider answers. With `try_hung_providers_last: true`, two such reads in a row put that route after the others for that method for 10 seconds. A route is a provider over one transport, HTTP or WebSocket, and each steps back on its own. Then one read tries the route first again: any answer restores its place, and another hang holds it for 10 more seconds. A hang counts only when another route, which can be the same provider's WebSocket, returns a result for the read. If that route returns an error, such as a revert, the hang isn't counted. The count isn't reset either, so the provider only steps back later. Under `verify_logs: full`, a hang also isn't counted when the read ends by serving an answer the check had held, or in an error from the check: the dispute error, or the one returned when it refused every answer. While every `eth_getLogs` read ends in one of these ways, a provider that hangs on the method doesn't step back, and each read still waits out its share of the timeout.
+A provider can accept a method and never answer it while its other methods work, so its circuit stays closed. Under the `priority` strategy, every read of that method then waits out the first provider's share of the timeout before the next provider answers. With `try_hung_providers_last: true`, two such reads in a row put that route after the others for that method for 10 seconds. A route is a provider over one transport, HTTP or WebSocket, and each steps back on its own. Then one read tries the route first again: any answer restores its place, and another hang holds it for 10 more seconds. A hang counts only when another route, which can be the same provider's WebSocket, returns a result for the read. If that route returns an error, such as a revert, the hang isn't counted. The count isn't reset either, so the provider only steps back later. A timeout under a [client's own shorter timeout](API_REFERENCE.md#client-timeout), or in a batch item left under 90% of its method's timeout, isn't counted either. So if every client sends a short timeout, a provider that hangs keeps its place. Under `verify_logs: full`, a hang also isn't counted when the read ends by serving an answer the check had held, or in an error from the check: the dispute error, or the one returned when it refused every answer. While every `eth_getLogs` read ends in one of these ways, a provider that hangs on the method doesn't step back, and each read still waits out its share of the timeout.
 
-It applies to every chain in the profile. It also overrides the order of a `prefer` list in the profile's `routes`, while `only` still limits which providers are used. The route still serves when the others can't. A read pinned to a provider always goes there first, but if it hangs there and another route returns a result, it counts. Only client reads count, bring a provider back or are reordered; Lasso's own requests, such as block polls, do none of these. The other strategies, sends and subscriptions are unaffected.
+It applies on every chain of the profile to reads routed by `priority`, whether the URL names that strategy or [`strategy: priority`](#setting-the-default-strategy) or the [node-wide default](#default-strategy) sets it for URLs that name none. It also overrides the order of a `prefer` list in the profile's `routes`, while `only` still limits which providers are used. The route still serves when the others can't. A read pinned to a provider always goes there first, but if it hangs there and another route returns a result, it counts. Only client reads count, bring a provider back or are reordered; Lasso's own requests, such as block polls, do none of these. The other strategies, sends and subscriptions are unaffected.
 
 **What it can make worse.** For those 10 seconds the method's reads go to the next provider, which may be slower, cost more or be a block behind. Two very slow reads, such as wide `eth_getLogs` searches, can do this to a provider that is otherwise fine, if another route returns results for them. A provider that only ever answers after its share of the timeout steps back too, over HTTP or WebSocket, since Lasso never uses those answers. A read keeps no time for a stepped-back route while it asks one that hasn't stepped back, so with two providers the read is lost if the one ahead hangs, even when the other has recovered.
 
@@ -97,6 +98,7 @@ chains:
 | `verify_logs` | string | No | `off` (default), `full`, which checks `eth_getLogs` answers against block evidence before sending them, or `after`, which checks them after sending them. See [Log verification](#log-verification). |
 | `verify_logs_sample` | integer | No | With `verify_logs: after`, checks one answer in this many, drawn at random. Default `1`, every answer. |
 | `retry_null_latest` | boolean | No | `false` (default) or `true`, which asks one more provider when `eth_getBlockByNumber`, `eth_getBlockReceipts` or `eth_getBlockTransactionCountByNumber` for `latest` answers `null`. See [Missing-block failover](ROUTING.md#missing-block-failover). |
+| `strategy` | string | No | Routing strategy for URLs that name none. Overrides the profile's. See [Setting the default strategy](#setting-the-default-strategy). |
 | `block_time_ms` | integer | No | Average block time in milliseconds. Head comparison uses it to credit observations and size the head band and reference window, and with `head_policy` on it sets the floor lifetime (2 s plus one block time). Without it, all of these use the value for the chain ID in the copy of `config/profiles/public.yml` that Lasso was built with (a `public.yml` edited or mounted later does not change it), or 12000 for a chain Lasso does not ship. In that last case a chain with at least two upstreams gets a warning, logged when the node first publishes the chain and again after its configuration changes or the node restarts. An explicit value always wins. Head-poll intervals and observation freshness read only this field, never the shipped value. See [Head freshness](ROUTING.md#head-freshness). |
 | `timeouts` | mapping | No | Milliseconds a method's request may take on this chain, by method name, or `"*"` for every other method, from 1 to 300000. See [Timeouts](#timeouts). |
 
@@ -107,8 +109,9 @@ turns it on. The other two levels check client `eth_getLogs` requests whose filt
 hash, or an inclusive numeric range of one or two blocks, against those blocks' headers and receipts.
 Wider ranges and Lasso's own reads are never checked.
 
-- **`full`** checks an answer before sending it. The answer can wait up to 500 ms, and Lasso can
-  refuse it, replace it with another provider's or report it `verified`.
+- **`full`** checks an answer before sending it. The answer can wait up to 500 ms, or less when the
+  [client's timeout](API_REFERENCE.md#client-timeout) leaves less, and Lasso can refuse it, replace
+  it with another provider's or report it `verified`.
 - **`after`** sends each answer at once, marked unverified, and checks it afterwards. A wrong answer
   is still served; metrics and the log tell you about it. `verify_logs_sample` checks fewer.
   See [Answer first, check afterwards](LOG_VERIFICATION.md#answer-first-check-afterwards).
@@ -318,7 +321,7 @@ Controls probe frequency and the dashboard lag status threshold. Shared upstream
 |-------|------|---------|-------------|
 | `probe_interval_ms` | integer | `max(2 * block_time_ms, 5000)`, or 12000 without `block_time_ms` | Legacy fallback for the HTTP head-poll interval. |
 | `lag_alert_threshold_blocks` | integer | 3 | Dashboard lag status threshold for qualified profile-scoped transport evidence; this setting does not emit lag warning logs. |
-| `background_observations` | boolean | true | Enable periodic head polling, chain-identity probes, and configured `newHeads` observation. Client requests remain separate, and a routed request that times out still schedules one probe of that upstream. A provider with a `request_budget` below one request per second, or with `role: reserved`, gets none of this unless its own entry asks; see [Small request budgets](#small-request-budgets). |
+| `background_observations` | boolean | true | Enable periodic head polling, chain-identity probes, and configured `newHeads` observation. Client requests remain separate, and a routed request that times out still schedules one probe of that upstream, unless a [shortened deadline](ARCHITECTURE.md#shortened-deadlines) cut it off. A provider with a `request_budget` below one request per second, or with `role: reserved`, gets none of this unless its own entry asks; see [Small request budgets](#small-request-budgets). |
 | `http_heads_interval_ms` | integer | `probe_interval_ms` | Normal HTTP head-poll interval; `0` disables periodic head polling. A chain polls its upstreams together in one round at the shortest interval its upstreams request, and each upstream polls in the rounds where its own interval is due. An upstream fed by `newHeads` answers each round with its latest head instead of polling. |
 | `http_backup_interval_ms` | integer | 3 × normal interval | HTTP head-poll interval while `newHeads` evidence is fresh and the provider's HTTP circuit is closed; `0` disables these backup polls, but not identity probes. An open circuit lets no poll through. A half-open one is polled at the normal interval, even when this is `0`, because client requests rarely reach it while a healthy provider is beside it. |
 | `chain_identity_interval_ms` | integer | 1800000 (30 min) | Interval for `eth_chainId` probes; `0` disables periodic identity probes. A routed request that times out still schedules one probe of its upstream, so liveness does not wait for this interval. |
@@ -469,7 +472,7 @@ providers:
 | `ws_url` | string | No | WebSocket RPC endpoint URL. Required for subscriptions |
 | `subscribe_new_heads` | boolean | No | Override chain-level `subscribe_new_heads` for this provider |
 | `request_budget` | map | No | Per-node outbound JSON-RPC token bucket: `requests_per_second` is a number from 1/86400 (one request a day) to 1000000, such as `5` or `0.0833` (one request every 12 s); optional `burst` is an integer from 1 to 1000000 and defaults to the rate rounded up. Values outside these bounds fail the load or reload with an error naming the field. Shared by HTTP, WebSocket, client attempts and background work; omitted means unlimited unless another reference to the same upstream declares a budget. Below one request per second, this reference gets no background observations by default; see [Small request budgets](#small-request-budgets) |
-| `background_observations` | boolean | No | `false` removes this provider reference's periodic identity checks, block-height polls, and `newHeads` demand (default: true). Shared upstreams may still observe for another enabled reference; client requests and subscriptions remain available, and a routed request that times out still schedules one probe of that upstream |
+| `background_observations` | boolean | No | `false` removes this provider reference's periodic identity checks, block-height polls, and `newHeads` demand (default: true). Shared upstreams may still observe for another enabled reference; client requests and subscriptions remain available, and a routed request that times out still schedules one probe of that upstream, unless a [shortened deadline](ARCHITECTURE.md#shortened-deadlines) cut it off |
 | `observation_overrides` | map | No | Sparse per-provider overrides for `background_observations`, `subscribe_new_heads`, and the HTTP head, backup, and chain-identity intervals |
 | `capabilities` | map | No | Provider capabilities (see Capabilities below) |
 | `sharing_mode` | string | No | `auto` shares identical upstream runtime; `isolated` separates it by profile |
@@ -541,7 +544,7 @@ providers:
 
 ## Routing Strategies
 
-Strategies control how providers are selected for each request. Set via URL path segment.
+Strategies control how providers are selected for each request. Set one in the URL path, or [in the profile](#setting-the-default-strategy) for URLs that name none.
 
 | Strategy | URL Slug | Description |
 |----------|----------|-------------|
@@ -549,6 +552,36 @@ Strategies control how providers are selected for each request. Set via URL path
 | **Fastest** | `/rpc/fastest/:chain` | Lowest recent mean latency among reliability-qualified upstreams |
 | **Load Balanced** | `/rpc/load-balanced/:chain` | Randomized order with a bounded distinct-instance first pass for replay-safe fallback |
 | **Balanced Fast** | `/rpc/balanced-fast/:chain` | Weighted permutation over each reliable provider's best latency evidence |
+
+### Setting the default strategy
+
+`strategy` sets the strategy for URLs that name none, such as `/rpc/:chain` and `/ws/rpc/:chain`. This profile sends each request to your own node first and to a backup second, on `/rpc/profile/my-profile/ethereum`:
+
+```yaml
+---
+name: "My Profile"
+slug: "my-profile"
+strategy: priority
+---
+chains:
+  ethereum:
+    chain_id: 1
+    providers:
+      - id: "own_node"
+        url: "http://10.0.0.5:8545"
+        priority: 1
+      - id: "backup"
+        url: "https://ethereum-rpc.publicnode.com"
+        priority: 2
+```
+
+A chain can set `strategy` too. A strategy in the URL wins, then the chain's, then the profile's, then the [node-wide default](#default-strategy). A URL pinned to a provider ignores the setting.
+
+In a legacy `config/chains.yml`, which holds only `chains`, set `strategy` under each chain.
+
+The values are the URL slugs: `priority`, `fastest`, `load-balanced` (or `round-robin`) and `balanced-fast` (or `latency-weighted`). Any other value fails validation. A reload applies to requests that arrive after it, including those on open WebSocket connections.
+
+Subscriptions always choose their upstream by `priority`, whatever the strategy. For an `eth_subscribe`, `strategy` changes only what metadata and metrics report.
 
 ### When to Use Each Strategy
 
@@ -898,7 +931,7 @@ With the scan off, this node never copies its accepted floors into the recovered
 
 ### Default Strategy
 
-Routes that name no strategy, such as `/rpc/:chain` and `/ws/rpc/:chain`, use `:balanced_fast`. To change the node-wide default:
+Routes that name no strategy, such as `/rpc/:chain` and `/ws/rpc/:chain`, use `:balanced_fast` unless their [profile or chain sets one](#setting-the-default-strategy). To change the node-wide default:
 
 ```elixir
 config :lasso, :provider_selection_strategy, :load_balanced

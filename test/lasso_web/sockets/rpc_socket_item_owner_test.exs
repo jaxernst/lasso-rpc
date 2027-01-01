@@ -523,6 +523,30 @@ defmodule LassoWeb.RPCSocketItemOwnerTest do
     assert state.forwarded_item_counts.stale_subscription_event == 1
   end
 
+  test "a connection's client timeout covers its reads but not its subscription requests" do
+    state = %{socket_state() | client_timeout_ms: 200, subscriptions: %{"sub-1" => true}}
+
+    assert {:ok, state} = forward(state, 33)
+    assert_receive {:item_owner_started, _item_ref, _owner, read}
+    assert read.client_timeout_ms == 200
+
+    assert {:ok, state} = unsubscribe(state, 34, "sub-1")
+    assert_receive {:item_owner_started, _item_ref, _owner, unsubscribe}
+    assert {unsubscribe.method, unsubscribe.client_timeout_ms} == {"eth_unsubscribe", nil}
+
+    assert {:ok, state} = subscribe(state, 35, ["newHeads"])
+    assert_receive {:item_owner_started, item_ref, owner, subscribe}
+    assert {subscribe.method, subscribe.client_timeout_ms} == {"eth_subscribe", nil}
+
+    # Running out of time gives the same error as on a connection without a client timeout.
+    %{monitor: monitor} = state.forwarded_items[item_ref]
+    Process.exit(owner, :deadline_expired)
+    assert_receive down = {:DOWN, ^monitor, :process, ^owner, :deadline_expired}
+    assert {:push, {:text, json}, state} = RPCSocket.handle_info(down, state)
+    assert %{"id" => 35, "error" => %{"code" => -32_000}} = Jason.decode!(json)
+    assert state.orphaned_subscription_count == 1
+  end
+
   test "continuity exhaustion closes a socket that owns the subscription" do
     state = %{socket_state() | subscriptions: %{"sub-1" => true}}
 

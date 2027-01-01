@@ -276,7 +276,7 @@ defmodule Lasso.RPC.LogEvidence do
     {verdict, selectors, plan} =
       case rows(answer) do
         {:ok, rows} ->
-          until_us = wait_until(plan, ctx, started_us)
+          {until_us, plan} = wait_until(plan, ctx, started_us)
           plan = await(plan, until_us)
           {verdict, plan} = judge(plan, rows)
           {verdict, plan} = prove_rows(verdict, plan, rows, until_us)
@@ -573,19 +573,24 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   # A header read outside any fetch holds one of the node's fetch slots until it ends; with none
-  # free it is not read.
+  # free it is not read. It has only what is left of the answer's wait, so when a shortened
+  # deadline ends that, running out of time says nothing about the upstream.
   defp counted_header(route, plan, selector, until_us) do
     if claim_fetch() do
       timeout_ms = max(div(until_us - now_us(), 1_000), 1)
       chain_id = elem(plan.scope, 0)
+      short? = plan.short_deadline?
 
-      read = fn -> exit({:evidence, counted_read(route, chain_id, selector, timeout_ms)}) end
+      read = fn ->
+        exit({:evidence, counted_read(route, chain_id, selector, timeout_ms, short?)})
+      end
+
       :erlang.spawn_opt(read, [:monitor])
     end
   end
 
-  defp counted_read(route, chain_id, selector, timeout_ms) do
-    proven_read(route, chain_id, :header, selector, timeout_ms, nil)
+  defp counted_read(route, chain_id, selector, timeout_ms, short?) do
+    proven_read(route, chain_id, :header, selector, timeout_ms, nil, short?)
   after
     release_fetch()
   end
@@ -616,6 +621,7 @@ defmodule Lasso.RPC.LogEvidence do
       scope: scope,
       share: share,
       refuting: [],
+      short_deadline?: false,
       disagreed: false,
       disputed: nil,
       backed: false,
@@ -975,8 +981,8 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   # Each spawned read ends in its own `exit/1`, which hands the result to its monitor.
-  defp proven_read(route, chain_id, kind, selector, timeout_ms, header) do
-    {result, response} = read(route, chain_id, kind, selector, timeout_ms)
+  defp proven_read(route, chain_id, kind, selector, timeout_ms, header, short? \\ false) do
+    {result, response} = read(route, chain_id, kind, selector, timeout_ms, short?)
     if response, do: Success.release_capacity(response, :log_evidence)
     prove(result, kind, header)
   end
@@ -1026,7 +1032,7 @@ defmodule Lasso.RPC.LogEvidence do
   defp read_result({:evidence, value}), do: value
   defp read_result(_crash), do: {:error, :evidence_failed}
 
-  defp read(route, chain_id, kind, selector, timeout_ms) do
+  defp read(route, chain_id, kind, selector, timeout_ms, short?) do
     {method, params} = evidence_call(kind, selector)
     metadata = %{chain_id: chain_id, provider_id: route.provider_id, method: method}
     :telemetry.execute(@event ++ [:read], %{count: 1}, metadata)
@@ -1038,6 +1044,7 @@ defmodule Lasso.RPC.LogEvidence do
       request_origin: :system,
       observation_activity: :log_evidence,
       timeout_ms: timeout_ms,
+      short_deadline?: short?,
       request_id: "log-evidence:#{System.unique_integer([:positive, :monotonic])}"
     }
 
@@ -1085,8 +1092,12 @@ defmodule Lasso.RPC.LogEvidence do
   # capacity or byte budget, or a read that never left the node, does not.
   defp error_reason(%{category: :local_capacity_rejection}, _ctx), do: :evidence_busy
 
-  defp error_reason(_error, %{terminal_attempt_fact: fact}) when not is_nil(fact) do
-    if Evidence.dispatched?(fact), do: :evidence_error, else: :evidence_busy
+  defp error_reason(_error, %{terminal_attempt_fact: fact} = ctx) when not is_nil(fact) do
+    cond do
+      not Evidence.dispatched?(fact) -> :evidence_busy
+      RequestPipeline.cut_short?(fact, ctx) -> :evidence_late
+      true -> :evidence_error
+    end
   end
 
   defp error_reason(_error, _ctx), do: :evidence_busy
@@ -1150,9 +1161,13 @@ defmodule Lasso.RPC.LogEvidence do
     end
   end
 
+  # When the wait ends, with the plan noting whether a shortened deadline, not the wait's own
+  # budget, ends it.
   defp wait_until(plan, ctx, started_us) do
-    budget_us = max(@wait_ms * 1_000 - plan.waited_us, 0)
-    min(started_us + budget_us, RequestContext.deadline_us(ctx) - @delivery_reserve_us)
+    budget_end_us = started_us + max(@wait_ms * 1_000 - plan.waited_us, 0)
+    deadline_us = RequestContext.deadline_us(ctx) - @delivery_reserve_us
+    short? = ctx.opts.short_deadline? and deadline_us < budget_end_us
+    {min(budget_end_us, deadline_us), %{plan | short_deadline?: short?}}
   end
 
   # A block the answer and its evidence disagree about is judged by the receipts of the block the
@@ -1475,7 +1490,7 @@ defmodule Lasso.RPC.LogEvidence do
   # One header read within the answer's remaining wait; one still out then finishes on its own.
   # An error or a late end marks the route as failed, and an answer clears the mark, as for
   # evidence fetches; Lasso's own refusal, one for want of a fetch slot included, a crash or a
-  # block the upstream lacks changes nothing.
+  # block the upstream lacks changes nothing, and neither does running out of a shortened deadline.
   defp header_at(route, plan, selector, until_us) do
     result =
       case counted_header(route, plan, selector, until_us) do
@@ -1483,7 +1498,8 @@ defmodule Lasso.RPC.LogEvidence do
         read -> await_header(read, until_us)
       end
 
-    note_header({plan.scope, :failed, route.instance_id}, result)
+    cut_short? = plan.short_deadline? and result == {:error, :evidence_late}
+    if not cut_short?, do: note_header({plan.scope, :failed, route.instance_id}, result)
     result
   end
 
