@@ -837,8 +837,9 @@ else would. The look doesn't reserve the trial: if another request takes it firs
 refused it and the first answer is served, as at `off`.
 
 Each answer looked at emits `[:lasso, :rpc, :log_gap]` once, with its result, reason, chain, the
-provider that gave it, whether a second provider was asked, and the wait. A served second answer
-is `replaced`; a question that changed nothing is `gap` with the reason, and the request ends as
+provider that gave it, the profile it was routed in, whether a second provider was asked, and the
+wait. A host that exports it can bound provider names by profile. A served second answer is
+`replaced`; a question that changed nothing is `gap` with the reason, and the request ends as
 the first answer's, with the other replies released. A question no provider was sent is
 `no_candidate` and doesn't count as asked.
 [Log verification](LOG_VERIFICATION.md#the-light-level) says what the level claims and misses.

@@ -116,14 +116,15 @@ defmodule Lasso.RPC.LogGap do
 
   @doc """
   Counts a looked-at answer as `[:lasso, :rpc, :log_gap]`, once it is known which answer is served.
-  `provider_id` gave the first answer, `asked` says whether a second provider was asked, and
-  `wait_us` how long the first answer then waited.
+  `provider_id` gave the first answer, routed in `profile`, `asked` says whether a second provider
+  was asked, and `wait_us` how long the first answer then waited.
   """
   @spec report(LogGap.finding(), map(), integer() | nil) :: :ok
   def report(%{result: result, reason: reason}, %{ctx: ctx, channel: channel}, asked_us) do
     wait_us = if asked_us, do: System.monotonic_time(:microsecond) - asked_us, else: 0
 
     :telemetry.execute(@event, %{count: 1, wait_us: wait_us}, %{
+      profile: channel.profile,
       chain_id: ctx.chain_id,
       provider_id: channel.provider_id,
       result: result,
