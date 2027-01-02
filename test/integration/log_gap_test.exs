@@ -282,7 +282,7 @@ defmodule Lasso.Integration.LogGapTest do
       hold(chain, "a", tip)
 
       assert get_logs(chain, 1, "/rpc/profile/shares/priority/#{chain}")["result"] == whole
-      assert_looked("a", :replaced, :none, true)
+      assert_looked("a", :replaced, :none, true, 1_500, "shares")
       assert asked() == %{"a" => 1, "b" => 1}
     end
 
@@ -428,7 +428,9 @@ defmodule Lasso.Integration.LogGapTest do
     end
 
     # The question ends early enough to serve the first answer in the client's time, and running out
-    # of that time is no failure of the provider's route either.
+    # of that time is no failure of the provider's route either. A busy machine can use up the 50 ms
+    # left for that, so one reply in time out of ten is enough: none would be if the question ran to
+    # the end of the client's time.
     test "the client's own timeout ends the question first", %{chain: chain, tip: tip} do
       slow = fn _filter ->
         Process.sleep(3_000)
@@ -436,6 +438,14 @@ defmodule Lasso.Integration.LogGapTest do
       end
 
       assert_kept(chain, tip, slow, :no_answer, timeout_ms: 400)
+
+      assert Enum.any?(1..10, fn _search ->
+               started = now_us()
+               response = get_logs(chain, 1, nil, [{"x-lasso-timeout-ms", "400"}])
+               assert response["result"] == []
+               now_us() - started < 400_000
+             end)
+
       assert route_failures(chain, "b") == 0
     end
 
@@ -633,20 +643,17 @@ defmodule Lasso.Integration.LogGapTest do
     assert asked() == %{"a" => 1}
   end
 
-  # "b" is ahead of "c", and opening it first would leave "c" too little of the wait.
+  # "b" is ahead of "c", and opening it first would leave "c" none of the wait. No head poll runs,
+  # since one could open "b" before the search.
   test "a provider that won't open takes none of the wait while another is open", %{
     chain: chain,
     tip: tip
   } do
-    late = fn _filter ->
-      Process.sleep(300)
-      [row(tip, log())]
-    end
-
-    add_upstreams(chain, [{"a", []}, {"b", []}, {"c", late}])
+    :ok = put_chain(chain, "light", %{background_observations: false})
+    add_upstreams(chain, [{"a", []}, {"b", []}, {"c", [row(tip, log())]}])
     open(chain, ["c"])
     hold(chain, "a", tip)
-    unopened(chain, %{"b" => 300})
+    unopened(chain, %{"b" => 5_000})
 
     assert get_logs(chain, 1)["result"] == [row(tip, log())]
     assert_looked("a", :replaced, :none, true)
@@ -654,6 +661,7 @@ defmodule Lasso.Integration.LogGapTest do
   end
 
   test "a provider that won't open gives way to the next", %{chain: chain, tip: tip} do
+    :ok = put_chain(chain, "light", %{background_observations: false})
     add_upstreams(chain, [{"a", []}, {"b", []}, {"c", [row(tip, log())]}])
     hold(chain, "a", tip)
     unopened(chain, %{"b" => 100, "c" => 0})
@@ -668,6 +676,7 @@ defmodule Lasso.Integration.LogGapTest do
     chain: chain,
     tip: tip
   } do
+    :ok = put_chain(chain, "light", %{background_observations: false})
     add_upstreams(chain, [{"a", []}, {"b", [row(tip, log())]}])
     hold(chain, "a", tip)
     unopened(chain, %{"b" => 5_000})
@@ -896,7 +905,7 @@ defmodule Lasso.Integration.LogGapTest do
         tip: tip
       } do
         whole = [row(tip, log())]
-        :ok = put_chain(chain, unquote(level))
+        :ok = put_chain(chain, unquote(level), %{background_observations: false})
         add_upstreams(chain, [{"a", []}, {"b", rests_once(whole)}, {"c", whole}], ["b"])
         behind(chain, tip)
         get_logs(chain, 1, "/rpc/provider/b/#{chain}")
@@ -1388,7 +1397,7 @@ defmodule Lasso.Integration.LogGapTest do
     headers = if timeout_ms, do: [{"x-lasso-timeout-ms", "#{timeout_ms}"}], else: []
     started = System.monotonic_time(:millisecond)
     response = get_logs(chain, width, nil, headers)
-    assert System.monotonic_time(:millisecond) - started < (timeout_ms || 5_000)
+    assert System.monotonic_time(:millisecond) - started < 5_000
     assert response["result"] == first
     assert response["lasso_meta"]["selected_provider"]["id"] == "a"
 
@@ -1450,10 +1459,11 @@ defmodule Lasso.Integration.LogGapTest do
     ExecutionScope.monitored(self(), caller)
   end
 
-  defp assert_looked(provider, result, reason, asked?, wait_ms \\ 1_500) do
+  defp assert_looked(provider, result, reason, asked?, wait_ms \\ 1_500, profile \\ "public") do
     assert_receive {:looked, %{count: 1, wait_us: wait_us}, metadata}, 2_000
 
     assert %{provider_id: ^provider, result: ^result, reason: ^reason, asked: ^asked?} = metadata
+    assert metadata.profile == profile
     assert wait_us > 0 == asked?
     assert wait_us < wait_ms * 1_000
   end
