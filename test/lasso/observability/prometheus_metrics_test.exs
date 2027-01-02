@@ -42,6 +42,10 @@ defmodule Lasso.Observability.PrometheusMetricsTest do
 
   defp output, do: PrometheusMetrics.scrape() |> Enum.join("\n")
 
+  defp drop_line(reason) do
+    output() |> String.split("\n") |> Enum.find("", &(&1 =~ ~s(reason="#{reason}")))
+  end
+
   defp series_count(label, values) do
     Enum.count(:ets.tab2list(@observations), fn row ->
       {_name, labels} = elem(row, 1)
@@ -445,7 +449,7 @@ defmodule Lasso.Observability.PrometheusMetricsTest do
 
     GenServer.cast(pid, {:upstream_event, "old", "sub", %{}, 0})
     :sys.get_state(pid)
-    assert output() =~ ~s(reason="stale_provider")
+    assert drop_line("stale_provider") =~ ~s(profile="public")
 
     GenServer.cast(
       pid,
@@ -479,6 +483,26 @@ defmodule Lasso.Observability.PrometheusMetricsTest do
     GenServer.cast(heads, {:upstream_event, "drpc", "sub", %{}, 0})
     :sys.get_state(heads)
     assert output() =~ ~s(reason="invalid_header")
+
+    degraded =
+      start_supervised!(
+        Supervisor.child_spec(
+          {StreamCoordinator,
+           {"public", 3, {:newHeads},
+            [
+              primary_provider_id: "drpc",
+              backfill_provider_selector: fn _profile, _chain_id, _excluded ->
+                {:error, :no_provider}
+              end
+            ]}},
+          id: :metrics_degraded
+        )
+      )
+
+    GenServer.cast(degraded, {:provider_unhealthy, "drpc", "other"})
+    GenServer.cast(degraded, {:upstream_event, "drpc", "sub", %{}, 0})
+    :sys.get_state(degraded)
+    assert drop_line("degraded_mode") =~ ~s(profile="public")
 
     for reason <- [:event_buffer_overflow, :client_message_limit] do
       :telemetry.execute([:lasso, :stream, :continuity_resource_exhausted], %{count: 1}, %{
