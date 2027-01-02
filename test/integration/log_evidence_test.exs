@@ -194,6 +194,19 @@ defmodule Lasso.Integration.LogEvidenceTest do
         send_resp(conn, 200, Jason.encode!(%{jsonrpc: "2.0", id: request["id"], result: result}))
   end
 
+  defmodule OtherProfileScope do
+    @behaviour Lasso.Observability.MetricsScope
+
+    @impl true
+    def bound(%{profile: "log-evidence-other-" <> _, provider_id: _} = meta),
+      do: %{meta | profile: "custom", provider_id: "custom"}
+
+    def bound(meta), do: meta
+
+    @impl true
+    def export_route?(profile), do: not String.starts_with?(profile, "log-evidence-other-")
+  end
+
   setup context do
     chain = 740_000_000 + rem(System.unique_integer([:positive]), 100_000_000)
     previous = Application.get_env(:lasso, :http_client)
@@ -1486,7 +1499,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
       handler,
       [:lasso, :rpc, :log_evidence, :dispute],
       fn _event, _measurements, metadata, _ ->
-        if metadata.chain_id == chain, do: send(test, {:dispute, metadata.provider_id})
+        if metadata.chain_id == chain,
+          do: send(test, {:dispute, metadata.profile, metadata.provider_id})
       end,
       nil
     )
@@ -1503,7 +1517,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     add_upstreams(chain, [{"a", [], block()}, {"b", forged_rows(), invented(:absent_log)}])
 
     assert_dispute(get_logs(chain, %{"address" => @absent}))
-    assert_receive {:dispute, "a"}, 2_000
+    assert_receive {:dispute, "public", "a"}, 2_000
     assert_receive {:outcome, %{method: "eth_getLogs", log_dispute: true}}, 2_000
     assert %{retriable?: true} = Lasso.RPC.LogEvidence.dispute_error(%Lasso.RPC.Channel{})
   end
@@ -3191,7 +3205,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
         if metadata.chain_id == chain and :atomics.compare_exchange(once, 1, 0, 1) == :ok do
           CircuitBreakerHelper.force_open(breaker)
           Process.sleep(80)
-          send(test, :opened)
+          send(test, {:opened, metadata.profile})
         end
       end,
       nil
@@ -3201,7 +3215,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     pinned = "/rpc/provider/a/#{chain}"
 
     assert %{"result" => []} = get_logs(chain, %{"address" => @absent}, pinned)
-    assert_receive :opened, 2_000
+    assert_receive {:opened, "public"}, 2_000
     assert calls() == %{{"a", "eth_getLogs"} => 1}
 
     assert %{"result" => []} = get_logs(chain, %{"address" => @absent}, pinned)
@@ -4382,6 +4396,48 @@ defmodule Lasso.Integration.LogEvidenceTest do
       refute_received {:verdict, _, _}
     end
 
+    test "a metrics scope hides one profile's provider in checks and drops", %{chain: chain} do
+      # The exporter keeps rows for every chain earlier tests used, up to a cap.
+      observer = Lasso.Observability.Prometheus.Observer
+      :ok = Supervisor.terminate_child(observer, Lasso.Observability.Prometheus)
+      {:ok, _} = Supervisor.restart_child(observer, Lasso.Observability.Prometheus)
+
+      :persistent_term.put(Lasso.Observability.MetricsScope, OtherProfileScope)
+      on_exit(fn -> :persistent_term.erase(Lasso.Observability.MetricsScope) end)
+
+      other = other_profile(chain, "after")
+      add_upstreams(chain, [{"shown-node", expected(), block()}])
+      add_upstreams(chain, [{"hidden-node", expected(), block()}], nil, other)
+      paths = [nil, "/rpc/profile/#{other}/priority/#{chain}"]
+
+      for path <- paths do
+        assert get_logs(chain, %{"address" => @wanted}, path)["result"] == expected()
+        assert_verdict({:unverified, :own_evidence}, :same_source)
+      end
+
+      await_no_check()
+      :ok = Supervisor.terminate_child(Lasso.Supervisor, Lasso.LogCheckSupervisor)
+
+      on_exit(fn ->
+        {:ok, _} = Supervisor.restart_child(Lasso.Supervisor, Lasso.LogCheckSupervisor)
+      end)
+
+      for path <- paths do
+        assert get_logs(chain, %{"address" => @wanted}, path)["result"] == expected()
+        assert_receive {:dropped, :checks}
+      end
+
+      body = scrape()
+
+      for provider <- ["custom", "shown-node"] do
+        labels = ~s(chain="#{chain}",provider="#{provider}")
+        assert body =~ ~s(lasso_log_checks_total{#{labels},level="after",verdict="unverified"} 1)
+        assert body =~ ~s(lasso_log_checks_dropped_total{#{labels},reason="checks"} 1)
+      end
+
+      refute body =~ "hidden-node"
+    end
+
     # The request waits while what it hands over is copied to the supervisor.
     test "what a check starts with doesn't grow with the chain's providers", %{chain: chain} do
       add_upstreams(chain, [{"a", expected(), block()}, {"b", expected(), block()}])
@@ -5454,6 +5510,13 @@ defmodule Lasso.Integration.LogEvidenceTest do
         else: filter
 
     post(chain, "eth_getLogs", [filter], path)
+  end
+
+  defp scrape do
+    port = LassoWeb.Endpoint.config(:http)[:port]
+    request = Finch.build(:get, "http://127.0.0.1:#{port}/metrics")
+    {:ok, %{status: 200, body: body}} = Finch.request(request, Lasso.Finch)
+    body
   end
 
   defp post(chain, method, params, path) do

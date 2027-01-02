@@ -702,8 +702,8 @@ each holds, what it claims and how operator keys are inferred (`SiblingLast.oper
 the request was sent under, and is absent at `off`, so a request there gets the same `log_check`
 as without the check, and the ordinary row filter check still runs. At `after` it doesn't say the
 answer was checked: the answer left first, and may not have been drawn or may have been dropped.
-`completeness` and `log_contents` are then `unverified`, and `checked_blocks` and `evidence_basis`
-absent. An answer at `full` can be unverified too.
+At `after` and `light`, `completeness` and `log_contents` are `unverified`, and `checked_blocks` and
+`evidence_basis` absent. An answer at `full` can be unverified too.
 `canonicality` stays `unverified`. Any other answer,
 including a held answer served after its alternates failed, keeps all three `unverified`. A
 matched empty result shows only that no returned row broke the filter, not that the range has
@@ -739,8 +739,12 @@ at its `transactionIndex` in the `transactions` list that came with the header, 
 receipts' own names. That list is unproven too, so a disagreeing row is counted and never
 convicts; the answer is unverified as `transaction_hash_mismatch`. A missing or malformed list, or one
 of another length than the receipts, leaves an answer with rows that otherwise matches unverified
-as `transactions_unlisted`; receipts still contradict one that doesn't. A bound header is not shown to be canonical. A header's bloom can rule a
-filter out for its block without receipts; a positive bloom proves nothing.
+as `transactions_unlisted`; receipts still contradict one that doesn't. A bound header is not shown to be canonical.
+
+A header's bloom can rule a filter out for its block without receipts; a positive bloom proves
+nothing. `LassoCore.LogBloom` decides that for any 256-byte bloom, bound to a header or not:
+`Lasso.RPC.LogProof.compile_bloom/1` hashes the filter's values once, and `match/2` then only
+tests bits, so one filter can be read against many blocks. An all-zero bloom is unknown to it.
 A log that satisfies every topic position it has but has fewer topics than the filter has
 positions, short only of trailing null ones, is returned by some clients and not by others,
 so an answer may return it or leave it out, each such log on its own; returned, it must be
@@ -788,17 +792,68 @@ comparison never says which side is right; proving the differing blocks
 ([Log proofs](#log-proofs)) does. Rows outside the range are the filter check's to catch: an
 answer is compared only after passing it, and one that fails it is a failed attempt.
 
+### Log gap check
+
+`verify_logs: light` looks at a client's `eth_getLogs` answer beside held headers
+([HeldHeaders](#blocksync-components)), before the runner accepts it. `LassoCore.LogGap` decides: `first/3`
+serves the answer or asks about it, `may_answer?/4` says which operators could settle it, and
+`second/5` picks the answer to serve. It compares each row both answers have as the whole decoded
+object, so any field or spelling that differs keeps the first. `Lasso.RPC.LogGap` looks up the
+headers, decodes the two answers once a second has come, and hashes. It
+finds the heights without a row by scanning the answer's bytes for the block number, so an answer
+with rows at the newest two heights costs that scan and no lookup or decoding.
+
+To ask, the runner holds the answer as it holds a `full` one, and the Engine sends the second
+question as a retry, under the request's send limit and a deadline capped at the 500 ms wait. The
+wait starts with the look at the first answer, so a look that takes all of it asks nobody. The
+runner first narrows the walk to candidates of other operators that could be sent it now
+(`RequestPipeline.ready_candidates/3`). It looks first at channels already open, as HTTP head polls
+usually leave them in the profile they go out under. With none, it opens HTTP channels in the
+request's order, within the same 500 ms, until one fits; that sends nothing to the provider. It
+never waits for a WebSocket. With nobody to ask, the answer is served. A candidate refused before
+its send gives way to the next, and none follows a send. If every one is refused, the first answer
+goes on as if none had been found. A provider publication after the request's routing capture ends
+the search, with no recapture, so the question never goes to a provider the current configuration
+may not allow. The question uses the `:log_evidence` observation activity, so it needs a closed
+circuit and its outcome is neutral to it. An attempt its deadline ends also leaves the route's
+record alone, since the short wait is Lasso's own; an error or a rate limit counts as usual. The
+headers are looked up again for the second answer.
+
+When the missing-block rule would ask about the same answer, it does, under its own deadline, and
+`light` only reports, unless `RequestPipeline.recovery_blocked?/2` knows that the provider the rule
+would pick can't be sent the request now. That look follows the rule's own order over its own
+routes, opens no channel and takes no circuit trial or budget. If a channel it needs isn't open, it
+can't tell, and the rule keeps its turn. The rule picks by block height and routing order alone, so
+its pick may not serve logs, may refuse the range, or may be rate limited. `off` would still try a
+rate-limited pick, as a last resort. `light` asks a provider that is ready instead of one that
+probably isn't, and the missing-block rule doesn't run after a question that was sent. When none was,
+the rule runs as it does at `off`, but with what is left of the request's time and its 16 candidate
+admissions. Each provider refused before the send used one, so after many refusals the rule may have
+none left and send nothing.
+
+A pick on a half-open circuit is left to the rule while the circuit's one trial is free. The rule's
+question reports to the circuit, so it can close it, and `light`'s can't. Over a WebSocket, little
+else would. The look doesn't reserve the trial: if another request takes it first, the rule is
+refused it and the first answer is served, as at `off`.
+
+Each answer looked at emits `[:lasso, :rpc, :log_gap]` once, with its result, reason, chain, the
+provider that gave it, whether a second provider was asked, and the wait. A served second answer
+is `replaced`; a question that changed nothing is `gap` with the reason, and the request ends as
+the first answer's, with the other replies released. A question no provider was sent is
+`no_candidate` and doesn't count as asked.
+[Log verification](LOG_VERIFICATION.md#the-light-level) says what the level claims and misses.
+
 ### Log evidence check
 
 At `verify_logs: full` the check runs before the answer is served, as this section describes. At
 `after` the same check runs behind the answer, as the end of the section says.
 
 The check is opt-in per chain of a profile: it runs only when the chain of the profile a
-request is routed under sets `verify_logs`, read once, by `LogEvidence.decide/1`, from the
+request is routed under sets `verify_logs` to `after` or `full`, read once, by `LogEvidence.decide/1`, from the
 routing plan captured when the request sends its first logs attempt, so a reload after that
 changes neither the check nor the level its metadata names.
 `off` is the default, and no bundled profile sets another level. With it off, a logs request
-makes no evidence read, starts no fetch, writes no cache or ETS entry, waits for nothing and
+looks at no held header, makes no evidence read, starts no fetch, writes no cache or ETS entry, waits for nothing and
 emits no evidence telemetry; it is served as before, and its Outcome and client metadata omit
 `verify_logs`. The ordinary row filter check still runs, and `log_check` keeps its usual fields.
 
@@ -1003,7 +1058,8 @@ start failover. A matched answer skips missing-block recovery, one of these incl
 Setting `:lasso, :log_evidence` to `false` also leaves a request already running unverified
 (`disabled`); its fetches finish for the cache. Each check emits `[:lasso, :rpc, :log_evidence]`
 with its verdict, reason, evidence basis and wait, and each evidence read emits
-`[:lasso, :rpc, :log_evidence, :read]` once, with its method and provider. The basis is
+`[:lasso, :rpc, :log_evidence, :read]` once, with its method. Every `:log_evidence` event names the
+provider and the profile it was routed in, so a host's `:metrics_scope` can bound both. The basis is
 `:same_source` when any block's evidence, fetched or cached, is credited to the answering
 upstream's operator or to an unknown one, `:independent` when it is all credited to other known
 operators, and `:none` without evidence. `:independent` does not mean the block is canonical: two upstreams that invent the same
@@ -1174,6 +1230,20 @@ The HTTP fact carries any qualified profile references captured before that
 poll began. Removing the final profile reference to an upstream clears its
 retained facts; a profile reload does not leave a removed upstream voting.
 
+**BlockSync.HeldHeaders** (`Lasso.BlockSync.HeldHeaders`)
+
+Keeps the last 64 `newHeads` headers of each upstream whole, enough for the newest 32 heights
+when blocks are replaced, so a caller can read a recent block's logs bloom without a request. The registry's facts keep only a head's height, hash and
+time. Holding a header means hashing it, so a chain's headers are held only from the first time
+someone asks for them, and a header that doesn't hash to its own `hash`, or has a field over its
+size, is never held. A head that can't be held still shows its upstream moved on: its height
+counts towards the newest, but no block leads back from it. `at/2` returns every header held at a
+height with the upstream that sent it, since upstreams can name different blocks there, and
+includes blocks since replaced; `named/2` returns those of one block. `on_chain?/2` says whether held parent links lead from the newest
+block back to a given one, so it says no while no head at the newest height could be held. An
+upstream that disconnects or lags keeps its last head until every chain that uses it sleeps, so a
+yes means "on the newest chain held", not "current now". Neither shows that a block is canonical.
+
 **Profile-scoped reference** (`Lasso.Providers.HeadEvidence` and
 `Lasso.Observations.HeadComparison`)
 
@@ -1331,7 +1401,7 @@ ProbeCoordinator implements exponential backoff for degraded instances to reduce
 **:priority**
 
 - Tries upstreams in their configured priority order
-- With the profile's `try_hung_providers_last`, off by default, a route that hangs on a method steps back for that method, on every client read this strategy orders, whichever URL it came by. Two client reads in a row that time out there, each after at least half the method's timeout, and get a result from another route put it behind the others for 10 seconds, also when the method's `routes` entry lists it first. If the other route returns an error, such as a revert, that hang isn't counted and the count isn't reset. Nor is a timeout under a [shortened deadline](#shortened-deadlines). Under `verify_logs: full`, a hang also isn't counted when the read ends by serving an answer the check had held, or in an error from the check: the dispute error, or the one returned when it refused every answer. While every `eth_getLogs` read ends in one of these ways, a provider that hangs on the method doesn't step back, and each read still waits out its share of the timeout. Then one client read tries it first: any answer, an error included, brings it back, and another hang holds it for 10 more seconds. The read is chosen when its candidates are ordered, so one that never reaches the route, or whose client leaves, costs another 10 seconds. An answer outweighs every hang whose try began before it. The route still serves when the others can't, but as a last resort: a send to a route that hasn't stepped back keeps no time for those that have. It splits its time as usual while another route that hasn't stepped back can serve the read, and only when none is left does a slow answer get all the time left. A send to a stepped-back route, the read that tries it again included, splits its time as usual. The cost is a read whose first route hangs while a stepped-back one, its only alternative, has recovered: it fails, where the configured order would have served it. A read marks its stepped-back routes once, when its candidates are ordered. Each read takes the setting from its routing plan, so one that recaptures the plan after a reload may switch for its remaining tries. A read that runs with it off throughout keeps the configured order and writes nothing; one under way when it is turned off may still count a hang it saw before. The counts belong to the route, so the profiles with the setting on share them, and turning it off leaves them in place. Without this, every read of that method would first wait out its share of the timeout, because a circuit opens for a whole route and other methods' answers keep it closed. Only an answer within its try counts, over HTTP and WebSocket alike, because Lasso never uses a later one. So an upstream whose answers always come after the try steps back like one that hangs, and is still tried again every 10 seconds. Only client reads count or clear: Lasso's own requests, such as block polls and gap filling, do neither. Those, pinned reads, other strategies, sends and subscriptions are never reordered ([`Lasso.RPC.ReadStepBack`](../lib/lasso/core/selection/read_step_back.ex)).
+- With the profile's `try_hung_providers_last`, off by default, a route that hangs on a method steps back for that method, on every client read this strategy orders, whichever URL it came by. Two client reads in a row that time out there, each after at least half the method's timeout, and get a result from another route put it behind the others for 10 seconds, also when the method's `routes` entry lists it first. If the other route returns an error, such as a revert, that hang isn't counted and the count isn't reset. Nor is a timeout under a [shortened deadline](#shortened-deadlines). Under `verify_logs: full` or `light`, a hang also isn't counted when the read ends by serving an answer the check had held, or, at `full`, in an error from the check: the dispute error, or the one returned when it refused every answer. While every `eth_getLogs` read ends in one of these ways, a provider that hangs on the method doesn't step back, and each read still waits out its share of the timeout. Then one client read tries it first: any answer, an error included, brings it back, and another hang holds it for 10 more seconds. The read is chosen when its candidates are ordered, so one that never reaches the route, or whose client leaves, costs another 10 seconds. An answer outweighs every hang whose try began before it. The route still serves when the others can't, but as a last resort: a send to a route that hasn't stepped back keeps no time for those that have. It splits its time as usual while another route that hasn't stepped back can serve the read, and only when none is left does a slow answer get all the time left. A send to a stepped-back route, the read that tries it again included, splits its time as usual. The cost is a read whose first route hangs while a stepped-back one, its only alternative, has recovered: it fails, where the configured order would have served it. A read marks its stepped-back routes once, when its candidates are ordered. Each read takes the setting from its routing plan, so one that recaptures the plan after a reload may switch for its remaining tries. A read that runs with it off throughout keeps the configured order and writes nothing; one under way when it is turned off may still count a hang it saw before. The counts belong to the route, so the profiles with the setting on share them, and turning it off leaves them in place. Without this, every read of that method would first wait out its share of the timeout, because a circuit opens for a whole route and other methods' answers keep it closed. Only an answer within its try counts, over HTTP and WebSocket alike, because Lasso never uses a later one. So an upstream whose answers always come after the try steps back like one that hangs, and is still tried again every 10 seconds. Only client reads count or clear: Lasso's own requests, such as block polls and gap filling, do neither. Those, pinned reads, other strategies, sends and subscriptions are never reordered ([`Lasso.RPC.ReadStepBack`](../lib/lasso/core/selection/read_step_back.ex)).
 
 Each strategy has a URL preset: `/fastest`, `/balanced-fast` (alias `/latency-weighted`),
 `/load-balanced` (alias `/round-robin`) and `/priority`, under both `/rpc/` and
@@ -1659,7 +1729,8 @@ A client timeout below the method's is always neutral. Otherwise a batch item ca
 be cut short, by the batch's 8-second limit or by a client timeout equal to or above the
 method's, because both count from the batch's arrival. An item that starts with at least
 90% of its method's timeout is treated as a full test of the provider: a timeout counts as
-usual, and a log check that runs out of time marks the route it asked as failed.
+usual, and a log check that runs out of time marks the route it asked as failed, except at
+`verify_logs: light`, which never marks it for that.
 
 The cost falls on clients with short timeouts. If every client uses one, a provider that
 refused connections and now connects but hangs can keep getting first tries, one request

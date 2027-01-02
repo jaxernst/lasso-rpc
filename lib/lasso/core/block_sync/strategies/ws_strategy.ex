@@ -22,6 +22,7 @@ defmodule Lasso.BlockSync.Strategies.WsStrategy do
 
   require Logger
 
+  alias Lasso.BlockSync.HeldHeaders
   alias Lasso.Core.Streaming.{InstanceSubscriptionManager, InstanceSubscriptionRegistry}
   alias Lasso.Observations.HeadObservation
 
@@ -198,11 +199,14 @@ defmodule Lasso.BlockSync.Strategies.WsStrategy do
 
   defp process_new_head(state, payload, received_at_ms) do
     now = System.system_time(:millisecond)
-    observed_at_ms = max(0, now - max(0, System.monotonic_time(:millisecond) - received_at_ms))
+    # Two clock readings, each rounded, can date a newer head 1 ms before the last one, and
+    # the registry then refuses it. The offset moves only when the VM corrects its clock.
+    observed_at_ms = received_at_ms + System.time_offset(:millisecond)
 
     case HeadObservation.new_head(state.chain_id, state.instance_id, payload, observed_at_ms) do
       {:ok, observation} ->
         send(state.parent, {:head_observation, observation})
+        HeldHeaders.put(state.chain_id, state.instance_id, payload)
 
         first_block = state.last_block_time == nil
 

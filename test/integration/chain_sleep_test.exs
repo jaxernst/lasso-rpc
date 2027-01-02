@@ -12,6 +12,7 @@ defmodule Lasso.ChainSleepIntegrationTest do
   alias Lasso.Operator.Commands
   alias Lasso.Core.Streaming.ClientSubscriptionRegistry
   alias Lasso.Providers.{Catalog, ChainIdentity, ChainSleep, InstanceState, ProbeCoordinator}
+  alias Lasso.Testing.Headers
 
   @moduletag :integration
   @moduletag :tmp_dir
@@ -43,6 +44,9 @@ defmodule Lasso.ChainSleepIntegrationTest do
 
         {"eth_blockNumber", _} ->
           reply(conn, 200, request, %{result: hex(state[:height] || 100)})
+
+        {"eth_getLogs", _} ->
+          reply(conn, 200, request, %{result: []})
 
         {_, true} ->
           error = %{code: -32_000, message: "monthly capacity limit exceeded, upgrade your plan"}
@@ -93,7 +97,7 @@ defmodule Lasso.ChainSleepIntegrationTest do
 
     def websocket_handle(_frame, state), do: {:ok, state}
 
-    def websocket_info({:head, number}, state) do
+    def websocket_info({:head, number}, state) when is_integer(number) do
       head = %{
         "number" => "0x" <> Integer.to_string(number, 16),
         "hash" => "0x" <> String.duplicate("c", 63) <> Integer.to_string(rem(number, 10)),
@@ -101,6 +105,10 @@ defmodule Lasso.ChainSleepIntegrationTest do
         "timestamp" => "0x" <> Integer.to_string(System.system_time(:second), 16)
       }
 
+      websocket_info({:head, head}, state)
+    end
+
+    def websocket_info({:head, head}, state) do
       params = %{subscription: "0xs1", result: head}
 
       {:reply,
@@ -283,7 +291,7 @@ defmodule Lasso.ChainSleepIntegrationTest do
     assert Enum.all?(replies, &match?(%{"result" => "0x1"}, &1))
     assert_receive {:chain, :woke}
     refute_receive {:chain, :woke}, 200
-    assert_receive {:hit, :alpha, "eth_blockNumber"}, 5_000
+    assert checked_while_read?(:alpha)
   end
 
   test "a long request keeps the chain awake; then it sleeps and the checks stop", %{dir: dir} do
@@ -498,7 +506,7 @@ defmodule Lasso.ChainSleepIntegrationTest do
     flush()
     assert %{"result" => "0x1"} = rpc("/rpc/base", "eth_getBalance", @balance)
     assert_receive {:chain, :woke}, 2_000
-    assert_receive {:hit, :alpha, "eth_blockNumber"}, 5_000
+    assert checked_while_read?(:alpha)
   end
 
   test "a chain sleeps 30 quiet minutes after a subscription closes, not after it opened",
@@ -526,7 +534,7 @@ defmodule Lasso.ChainSleepIntegrationTest do
     assert get("/api/ready?chain=base").status == 200
 
     # The first round failed: readiness says so, as it does for any chain.
-    assert_receive {:hit, :alpha, "eth_blockNumber"}, 3_000
+    assert checked_while_read?(:alpha)
     # Reads keep the chain awake while the slow, failing check ends.
     for _ <- 1..8, do: rpc("/rpc/base", "eth_getBalance", @balance) && Process.sleep(200)
     assert get("/api/ready?chain=base").status == 503
@@ -637,6 +645,26 @@ defmodule Lasso.ChainSleepIntegrationTest do
            end)
 
     Task.shutdown(keep, :brutal_kill)
+  end
+
+  test "the log check doesn't judge by a header from before the sleep", %{dir: dir, rows: rows} do
+    ws_upstream!(rows, WSUpstream)
+    start!(dir, "alpha://#{key(:alpha)}", "{base: {verify_logs: light}}")
+    :persistent_term.put({Upstream, :alpha}, %{height: 7_000})
+    keep = keep_awake("/rpc/base", 30_000)
+    assert_receive {:upstream, "eth_subscribe", socket}, 10_000
+    Task.shutdown(keep, :brutal_kill)
+
+    header = Headers.build(7_000, timestamp: System.system_time(:second))
+
+    assert Enum.any?(1..80, fn _ ->
+             send(socket, {:head, header})
+             Process.sleep(100)
+             log_check(7_000)["bloom_check"] == "agreed"
+           end)
+
+    assert_receive {:chain, :slept}, 4 * @sleep_after_ms
+    assert %{"bloom_check" => "unchecked", "bloom_reason" => "no_header"} = log_check(7_000)
   end
 
   test "a head queued when a line chain falls asleep still counts for a written profile that shares the upstream",
@@ -1246,10 +1274,10 @@ defmodule Lasso.ChainSleepIntegrationTest do
     :ok
   end
 
-  defp start!(dir, line) do
+  defp start!(dir, line, chains \\ "{}") do
     File.write!(
       Path.join(dir, "public.yml"),
-      "---\nname: Public\nslug: public\n---\nchains: {}\n"
+      "---\nname: Public\nslug: public\n---\nchains: #{chains}\n"
     )
 
     System.put_env("LASSO_PROVIDERS", line)
@@ -1264,6 +1292,18 @@ defmodule Lasso.ChainSleepIntegrationTest do
     Enum.find_value(1..150, fn _ ->
       rpc("/rpc/base", "eth_getBalance", @balance)
       if done?.(), do: true, else: Process.sleep(100) && nil
+    end)
+  end
+
+  # Whether a head check reaches the upstream. The first one starts at least 250 ms after a
+  # wake, so without more reads a slow run can fall asleep before it.
+  defp checked_while_read?(name) do
+    poll_until(fn ->
+      receive do
+        {:hit, ^name, "eth_blockNumber"} -> true
+      after
+        0 -> false
+      end
     end)
   end
 
@@ -1310,6 +1350,13 @@ defmodule Lasso.ChainSleepIntegrationTest do
       |> Finch.request(Lasso.Finch, receive_timeout: 10_000)
 
     Jason.decode!(response.body)
+  end
+
+  # What the reply to a search of one block for an address's logs says was checked.
+  defp log_check(number) do
+    block = "0x" <> Integer.to_string(number, 16)
+    search = %{address: "0x" <> String.duplicate("a", 40), fromBlock: block, toBlock: block}
+    rpc("/rpc/base?include_meta=body", "eth_getLogs", [search])["lasso_meta"]["log_check"]
   end
 
   defp get(path) do

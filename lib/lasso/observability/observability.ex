@@ -64,8 +64,13 @@ defmodule Lasso.RPC.Observability do
   # reads as not checkable. Under `after` it says nothing about the check: the answer left before
   # one, and may not have been drawn for it or may have been dropped from it. Without it, the
   # answer was not checked. Canonicality is never shown: a verified header binds logs to its hash,
-  # not to the chain.
+  # not to the chain. At `light` nothing is verified, and the bloom fields say what a held header's
+  # bloom showed, at which blocks and whose header it was.
   defp log_check(nil, _evidence, _verify_logs), do: nil
+
+  # The newest blocks a `light` finding names. A second answer may add many, and the metadata has to
+  # fit in a header.
+  @bloom_blocks 4
 
   defp log_check(filter_match, evidence, verify_logs) do
     base = %{
@@ -84,6 +89,17 @@ defmodule Lasso.RPC.Observability do
           log_contents: :verified,
           evidence_basis: basis,
           checked_blocks: blocks
+        })
+
+      %{result: result, reason: reason, blocks: blocks} ->
+        Map.merge(base, %{
+          bloom_check: result,
+          bloom_reason: reason,
+          bloom_blocks:
+            for(
+              %{number: number, hash: hash, from: from} <- Enum.take(blocks, @bloom_blocks),
+              do: %{number: number, hash: hash, header_provider: from}
+            )
         })
 
       _unverified ->

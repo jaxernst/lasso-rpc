@@ -44,7 +44,7 @@ Profile slugs must match their `.yml` filenames. Files beginning with `_` or `.`
 
 ### Providers that hang on a method
 
-A provider can accept a method and never answer it while its other methods work, so its circuit stays closed. Under the `priority` strategy, every read of that method then waits out the first provider's share of the timeout before the next provider answers. With `try_hung_providers_last: true`, two such reads in a row put that route after the others for that method for 10 seconds. A route is a provider over one transport, HTTP or WebSocket, and each steps back on its own. Then one read tries the route first again: any answer restores its place, and another hang holds it for 10 more seconds. A hang counts only when another route, which can be the same provider's WebSocket, returns a result for the read. If that route returns an error, such as a revert, the hang isn't counted. The count isn't reset either, so the provider only steps back later. A timeout under a [client's own shorter timeout](API_REFERENCE.md#client-timeout), or in a batch item left under 90% of its method's timeout, isn't counted either. So if every client sends a short timeout, a provider that hangs keeps its place. Under `verify_logs: full`, a hang also isn't counted when the read ends by serving an answer the check had held, or in an error from the check: the dispute error, or the one returned when it refused every answer. While every `eth_getLogs` read ends in one of these ways, a provider that hangs on the method doesn't step back, and each read still waits out its share of the timeout.
+A provider can accept a method and never answer it while its other methods work, so its circuit stays closed. Under the `priority` strategy, every read of that method then waits out the first provider's share of the timeout before the next provider answers. With `try_hung_providers_last: true`, two such reads in a row put that route after the others for that method for 10 seconds. A route is a provider over one transport, HTTP or WebSocket, and each steps back on its own. Then one read tries the route first again: any answer restores its place, and another hang holds it for 10 more seconds. A hang counts only when another route, which can be the same provider's WebSocket, returns a result for the read. If that route returns an error, such as a revert, the hang isn't counted. The count isn't reset either, so the provider only steps back later. A timeout under a [client's own shorter timeout](API_REFERENCE.md#client-timeout), or in a batch item left under 90% of its method's timeout, isn't counted either. So if every client sends a short timeout, a provider that hangs keeps its place. Under `verify_logs: full` or `light`, a hang also isn't counted when the read ends by serving an answer the check had held, or, at `full`, in an error from the check: the dispute error, or the one returned when it refused every answer. While every `eth_getLogs` read ends in one of these ways, a provider that hangs on the method doesn't step back, and each read still waits out its share of the timeout.
 
 It applies on every chain of the profile to reads routed by `priority`, whether the URL names that strategy or [`strategy: priority`](#setting-the-default-strategy) or the [node-wide default](#default-strategy) sets it for URLs that name none. It also overrides the order of a `prefer` list in the profile's `routes`, while `only` still limits which providers are used. The route still serves when the others can't. A read pinned to a provider always goes there first, but if it hangs there and another route returns a result, it counts. Only client reads count, bring a provider back or are reordered; Lasso's own requests, such as block polls, do none of these. The other strategies, sends and subscriptions are unaffected.
 
@@ -95,7 +95,7 @@ chains:
 | `chain_id` | integer | Yes | EIP-155 chain ID |
 | `name` | string | No | Display name (defaults to chain key) |
 | `head_policy` | string | No | `off` (default), `local` (one running instance), or `global` ([durable fleet setup](BLOCK_CONTINUITY_OPERATIONS.md)). Covers block choice, not automatic pinning of state reads. |
-| `verify_logs` | string | No | `off` (default), `full`, which checks `eth_getLogs` answers against block evidence before sending them, or `after`, which checks them after sending them. See [Log verification](#log-verification). |
+| `verify_logs` | string | No | `off` (default), `full`, which checks `eth_getLogs` answers against block evidence before sending them, `after`, which checks them after sending them, or `light`, which looks for a newest block left out of an answer before sending it, and can make one more call to your providers. See [Log verification](#log-verification). |
 | `verify_logs_sample` | integer | No | With `verify_logs: after`, checks one answer in this many, drawn at random. Default `1`, every answer. |
 | `retry_null_latest` | boolean | No | `false` (default) or `true`, which asks one more provider when `eth_getBlockByNumber`, `eth_getBlockReceipts` or `eth_getBlockTransactionCountByNumber` for `latest` answers `null`. See [Missing-block failover](ROUTING.md#missing-block-failover). |
 | `strategy` | string | No | Routing strategy for URLs that name none. Overrides the profile's. See [Setting the default strategy](#setting-the-default-strategy). |
@@ -105,9 +105,9 @@ chains:
 ### Log verification
 
 `verify_logs` is `off` by default. Each profile sets the level per chain, and no bundled profile
-turns it on. The other two levels check client `eth_getLogs` requests whose filter names one block
+turns it on. `full` and `after` check client `eth_getLogs` requests whose filter names one block
 hash, or an inclusive numeric range of one or two blocks, against those blocks' headers and receipts.
-Wider ranges and Lasso's own reads are never checked.
+They never check wider ranges. No level checks Lasso's own reads.
 
 - **`full`** checks an answer before sending it. The answer can wait up to 500 ms, or less when the
   [client's timeout](API_REFERENCE.md#client-timeout) leaves less, and Lasso can refuse it, replace
@@ -115,6 +115,11 @@ Wider ranges and Lasso's own reads are never checked.
 - **`after`** sends each answer at once, marked unverified, and checks it afterwards. A wrong answer
   is still served; metrics and the log tell you about it. `verify_logs_sample` checks fewer.
   See [Answer first, check afterwards](LOG_VERIFICATION.md#answer-first-check-afterwards).
+- **`light`** verifies nothing. At the newest two blocks of a search of any width, or the block a
+  search names by hash, it looks for logs the answer left out, using block headers Lasso already has.
+  It can ask one more provider for the same logs, waiting up to 500 ms, or less when the client's
+  timeout leaves less, and never turns an answer into an error.
+  See [The light level](LOG_VERIFICATION.md#the-light-level).
 
 `verified` means the logs match the block's receipts and two providers run by different operators, as far as their addresses show, named that block. An empty answer for a block the caller named by hash can be verified with one provider. It doesn't mean every provider was asked, or that the block is final: near the tip, two providers can both be on a block that is later replaced.
 
@@ -123,7 +128,8 @@ retryable error, since Lasso can't tell whether the answer left them out or the 
 The same error ends a request when a later provider has logs for a block where the answer being held has
 none, and the two can't be settled. A retry can give the same error.
 
-Evidence reads count against your provider plans at both levels.
+Evidence reads count against your provider plans at `full` and `after`, and so does the second call at
+`light`.
 [Log verification](LOG_VERIFICATION.md) says what each verdict means, how Lasso tells operators
 apart, and the limits; [Log evidence check](ARCHITECTURE.md#log-evidence-check) says how evidence
 is read.
@@ -789,17 +795,19 @@ With a Chainstack multichain auth token, each chain needs a node attached to the
 
 Each provider covers the chains below with one key. A chain or WebSocket address is listed only when it is shown in the provider's docs or listed there under an address pattern they document; `lib/lasso/config/provider_table.ex` records the pages and the date they were read. Providers that issue one address per endpoint, such as QuickNode, keep a hand-written entry.
 
-| Name | Chains | WebSocket |
-|------|--------|-----------|
-| `alchemy` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, arbitrum-sepolia, optimism, bsc, unichain, world, tempo, robinhood | all |
-| `infura` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, arbitrum-sepolia, optimism, bsc, unichain, robinhood | all but unichain |
-| `ankr` | ethereum, ethereum-sepolia, base, arbitrum, optimism, bsc, world, robinhood | all |
-| `drpc` | all 12 | all |
-| `tenderly` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, arbitrum-sepolia, optimism, unichain, tempo | all |
-| `blockpi` | ethereum, ethereum-sepolia, base, base-sepolia, optimism, bsc, unichain, robinhood | all |
-| `dwellir` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, optimism, bsc, world, tempo, robinhood | all |
-| `thirdweb` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, arbitrum-sepolia, optimism, bsc, unichain | none |
-| `chainstack` | ethereum, ethereum-sepolia, base, arbitrum, optimism (multichain auth token) | ethereum, base |
+Beyond the 12 chains of the shipped public profile, a line also sets up the chains in `config/line_chains.yml`: polygon, avalanche, linea, monad, mantle, plasma, sonic, berachain, etherlink, megaeth, arc, plume, pharos, adi, apechain, bob, boba, celo, citrea, flow, frax, gensyn, gnosis, ink, metis, mode, opbnb, rise, sei, shape, soneium, stable, story, zksync, zora, astar, and the testnets bsc-testnet, polygon-amoy, avalanche-fuji, alpen-testnet, arc-testnet, berachain-bepolia, bob-sepolia, boba-sepolia, celo-sepolia, citrea-testnet, ethereum-hoodi, flow-testnet, gnosis-chiado, ink-sepolia, linea-sepolia, mantle-sepolia, megaeth-testnet, mode-sepolia, monad-testnet, opbnb-testnet, optimism-sepolia, plasma-testnet, rise-testnet, robinhood-testnet, ronin-saigon, sei-testnet, shape-sepolia, soneium-minato, sonic-testnet, stable-testnet, story-aeneid, tempo-moderato, unichain-sepolia, zora-sepolia. Lasso ships no free providers for them, so they appear only on a profile whose line names a provider that serves them, never for `public`. Each one's chain id and block time come from the chain's own docs, its block explorer or its block timestamps, recorded in that file. No entry's `block_time_ms` is above 12000: a slower chain, or one that makes blocks only when it has traffic, keeps 12000, with its measured time beside it. HyperEVM (999), HyperEVM Testnet (998), Ronin (2020) and ADI Testnet AB (99999) are left out for now, because another network also uses or used each id: Wanchain Testnet, Lucky Network, PublicMint and UB Smart Chain. The line matches by id, so a profile that writes one of those would get the wrong chain's providers. Abstract, Abstract Testnet, Anime, Lens, Lens Sepolia, Rootstock, Rootstock Testnet and ZKsync Testnet are left out too: their blocks average 24 seconds or more apart, so ordinary gaps would pass the default `new_heads_timeout_ms` and restart healthy `newHeads` subscriptions. A profile that writes one of these chains itself keeps its own settings and providers.
+
+| Name | Chains of the public profile | Other chains | WebSocket |
+|------|------------------------------|--------------|-----------|
+| `alchemy` | all 12 | polygon, avalanche, linea, monad, mantle, plasma, sonic, berachain, megaeth, arc, pharos, bsc-testnet, polygon-amoy, avalanche-fuji, adi, apechain, bob, boba, celo, citrea, flow, frax, gensyn, gnosis, ink, metis, mode, opbnb, rise, sei, shape, soneium, stable, story, zksync, zora, astar, alpen-testnet, arc-testnet, berachain-bepolia, bob-sepolia, boba-sepolia, celo-sepolia, citrea-testnet, ethereum-hoodi, flow-testnet, gnosis-chiado, ink-sepolia, linea-sepolia, mantle-sepolia, megaeth-testnet, mode-sepolia, monad-testnet, opbnb-testnet, optimism-sepolia, plasma-testnet, rise-testnet, robinhood-testnet, ronin-saigon, sei-testnet, shape-sepolia, soneium-minato, sonic-testnet, stable-testnet, story-aeneid, tempo-moderato, unichain-sepolia, zora-sepolia | all but pharos and polygon-amoy |
+| `infura` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, arbitrum-sepolia, optimism, bsc, unichain, robinhood | polygon, avalanche, linea, monad, mantle, megaeth, arc, bsc-testnet, polygon-amoy, avalanche-fuji | all but unichain, monad and bsc-testnet |
+| `ankr` | ethereum, ethereum-sepolia, base, arbitrum, optimism, bsc, world, robinhood | polygon, avalanche, linea, mantle, plasma, sonic, etherlink, bsc-testnet, polygon-amoy, avalanche-fuji | the 8 of the public profile, and plasma |
+| `drpc` | all 12 | the 16 above, and adi, apechain, bob, boba, celo, frax, gnosis, ink, metis, mode, opbnb, sei, soneium, stable, story, zksync, zora, astar, alpen-testnet, arc-testnet, berachain-bepolia, celo-sepolia, ethereum-hoodi, gnosis-chiado, ink-sepolia, linea-sepolia, mantle-sepolia, mode-sepolia, monad-testnet, opbnb-testnet, optimism-sepolia, plasma-testnet, robinhood-testnet, sei-testnet, soneium-minato, tempo-moderato, unichain-sepolia, zora-sepolia | all but etherlink, plasma, bob, boba, opbnb, story, alpen-testnet, berachain-bepolia, plasma-testnet and zora-sepolia |
+| `tenderly` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, arbitrum-sepolia, optimism, unichain, tempo | polygon, avalanche, linea, monad, mantle, plasma, sonic, megaeth, arc, polygon-amoy, avalanche-fuji | all |
+| `blockpi` | ethereum, ethereum-sepolia, base, base-sepolia, optimism, bsc, unichain, robinhood | polygon, avalanche, linea, monad, mantle, plasma, berachain, etherlink, arc, polygon-amoy | the 8 of the public profile |
+| `dwellir` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, optimism, bsc, world, tempo, robinhood | polygon, avalanche, linea, monad, mantle, plasma, sonic, berachain, etherlink, megaeth, arc, bsc-testnet, polygon-amoy | all but avalanche |
+| `thirdweb` | ethereum, ethereum-sepolia, base, base-sepolia, arbitrum, arbitrum-sepolia, optimism, bsc, unichain | none | none |
+| `chainstack` | ethereum, ethereum-sepolia, base, arbitrum, optimism (multichain auth token) | polygon, avalanche, plasma | ethereum, base |
 
 ## Provider Credentials
 

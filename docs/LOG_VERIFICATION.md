@@ -1,6 +1,6 @@
 # Log verification
 
-`verify_logs` is set per chain of a profile. It is `off` by default, and no bundled profile sets another level. `full` checks each answer before sending it, which can hold the answer up to 500 ms. [`after`](#answer-first-check-afterwards) sends each answer first and checks it afterwards. The rest of this page describes the check itself; what it says about holding, refusing or replacing an answer, or reporting it `verified`, is only for `full`.
+`verify_logs` is set per chain of a profile. It is `off` by default, and no bundled profile sets another level. `full` checks each answer before sending it, which can hold the answer up to 500 ms. [`after`](#answer-first-check-afterwards) sends each answer first and checks it afterwards. [`light`](#the-light-level) looks for a newest block whose logs the provider left out, using only headers Lasso already has, and verifies nothing. The rest of this page, apart from the light level, describes the check itself; what it says about holding, refusing or replacing an answer, or reporting it `verified`, is only for `full`.
 
 With `verify_logs: full`, Lasso checks a client `eth_getLogs` answer for one block, or a numbered range of one or two blocks, against those blocks' evidence. Wider ranges are never checked. The verdict is reported in `lasso_meta.log_check`.
 
@@ -49,6 +49,58 @@ With `verify_logs: after`, Lasso sends the client its answer and checks it after
 - **What the checks share.** A node makes at most 32 evidence fetches at once. Evidence reads count against your provider plans and take from the same limit on concurrent calls to a provider as your clients' requests, so near that limit a check can take a place a request wanted.
 
 If a chain returns logs its receipts don't hold, an honest provider's answers can be proven "wrong" this way.
+
+## The light level
+
+A provider can answer for a block before it has indexed that block's logs, and leave them out without an error. With `verify_logs: light`, Lasso looks for that at the newest two heights of every `eth_getLogs` search, whatever its width, and at the block of a search by hash. It never fetches a header or receipts.
+
+1. An answer with rows at those heights is served at once.
+2. Where it has none, Lasso looks at the bloom of the header it holds for that block, from the `newHeads` feeds it already reads. With no header held, the answer is served at once. So it is when the held headers name two blocks at that height, whichever chain is longer, or when the one they name isn't on the newest chain Lasso has heard of.
+3. If the bloom rules the filter out, the answer agrees with that header and is served at once. A bloom too full to tell is skipped: when chance alone would match the filter more than 1 time in 40, judged by the bits set and the number of values in the filter's shortest list.
+4. If the bloom leaves room for a match, Lasso asks one provider of another operator for the same logs, once per request. It stops waiting for the second answer, and for the comparison of the two, 500 ms after it began to look at the first, or 50 ms before the request runs out of time if that comes first, as it can under a short [client timeout](API_REFERENCE.md#client-timeout). So a very large answer may be served without the comparison. That limit can't interrupt the first look itself: if the look takes longer, the first answer waits until it ends, and is then served without asking anyone.
+
+When the first provider isn't known to have reached the searched block and another has, the missing-block rule asks about an empty answer, as it does with the check off, and `light` only reports. That question has the request's own deadline, so the reply can take longer than those 500 ms.
+
+`light` asks instead only when Lasso already knows that the provider the rule would pick can't be sent the search now: it's rate limited, its circuit is open, or half-open with its one trial taken, Lasso has learned that it refuses `eth_getLogs`, or it doesn't take that range. If Lasso can't tell, for example because that provider's channel isn't open yet, the rule asks. Nor does Lasso notice that the provider's own request budget is spent: the rule then keeps its turn but sends nothing, and nobody is asked. If `light` finds nobody, or no provider is sent its question, the rule still runs. Once `light`'s question is sent, the rule doesn't run, so if that provider fails, the first answer is served. With the check off, Lasso would have tried the rate-limited provider, and might have found the logs. It tries such a provider last.
+
+A provider on a half-open circuit whose trial is free stays the rule's to ask, as with the check off: the rule's question can close that circuit, and `light`'s can't. If the provider hangs, the reply takes until the request's deadline. That repeats: a WebSocket that sends heads but hangs on reads stays half-open, so each later search that finds the trial free waits out its deadline too, as with the check off. While one search has the trial, `light` asks somebody else for the others. If another request takes the trial just after Lasso looked, the first answer is served, as with the check off.
+
+The second answer is served only when all of this holds. Otherwise, or when it's late or fails, the first is.
+
+- It has every row of the first, unchanged. Lasso compares the whole JSON object, with every field and its value as decoded, but not the order of the fields. Two spellings of one value count as the same, such as `1.0` and `10e-1`, or a letter and its `\u` escape. `0xAA` and `0xaa` are different strings. So if only one of the two providers sends a field such as `blockTimestamp`, or writes an address in another letter case, a first answer that already has rows is kept. An added row, or a first answer with no rows, has nothing to compare. The second answer is always in log order with each row once, so it can also put the first's rows in order and drop an exact repeat.
+- Each row it adds is at a height where the first had none, matches the filter, names the hash of the header held there, and has its address and topics in that header's bloom.
+- It adds a row at a height Lasso asked about.
+- When it arrives, each of those blocks is still on the newest chain Lasso has heard of, and no other block is held at that height. That isn't proof that the block wasn't replaced.
+- Both providers and the header's have known operators. The second provider's is neither the first's nor the header's.
+
+`light` never turns an answer into an error. The second question uses the request's own send limit, deadline, exclusions, pins and provider budgets. It goes only to a provider whose circuit is closed and that isn't rate limited. Lasso looks first among providers whose channel is already open. HTTP head polls usually open it before any search, but it can still be closed when those polls are off, or when profiles share the provider, since each poll uses only one profile's route. Only if that look finds nobody who can be asked does Lasso open HTTP channels, one at a time, in the request's order and within the same 500 ms, until one fits. The look can't see that a provider's own request budget is spent. If that turns out to be so for everyone Lasso found, with a channel already open or just opened, it opens no other, and `light` asks nobody. It never waits for a WebSocket to connect. The rate limit is checked while Lasso looks for that provider, not again at the send. If the providers are reloaded before it is sent, nobody is asked, and the missing-block rule may still run. A second provider cut off by the wait isn't marked down for it; a rate-limited one is left to rest as usual. A request pinned to a provider is never asked about elsewhere.
+
+### What the reply says
+
+`completeness` and `log_contents` stay `unverified`. A bloom can't show that a log exists, how many there are or what they hold. `log_check` adds:
+
+| Field | Meaning |
+|---|---|
+| `verify_logs` | `light` |
+| `bloom_check` | `not_needed`: rows at each height looked at. `agreed`: at every height looked at without rows, the bloom of the header named in `bloom_blocks` rules the filter out. `unchecked`: at least one height couldn't be judged. `gap`: a bloom leaves room for logs the served answer doesn't have. `replaced`: the second answer is the one served. |
+| `bloom_reason` | For `unchecked`, why, at the newest such height: for example `no_header`, `contested` or `bloom_full`. For `gap`, why the first answer stands, such as `same_answer`, `no_answer` or `no_candidate`. |
+| `bloom_blocks` | Up to 4 of the blocks this is about, each with its `number`, `hash` and `header_provider`. For `unchecked`, those that did agree. The provider is null when the header came from one outside the request's profile. |
+
+A `gap` isn't proof of a missing log: the bloom may have matched by chance. `agreed` isn't proof of a complete answer: it means the answer agrees with the headers named, and their hashes are there to compare with a node you trust.
+
+### What it doesn't catch
+
+- **Some of a block's logs missing.** A block the answer has any row in isn't looked at.
+- **A gap with no header held.** Headers come only from `newHeads`, so a chain without a WebSocket provider has none. Lasso starts to keep them at the first answer it looks at, and keeps the last 64 of each provider. It goes on keeping them for that chain until it restarts, even after the level is turned off. A chain that falls asleep loses those it holds, unless an awake chain shares the upstream.
+- **A block whose bloom is too full,** as busy chains' often are.
+- **A height the answer spells somewhere else.** Lasso finds which heights have rows by looking for the block number anywhere in the answer, without decoding it. The same number under another key hides a gap at that height, and an unusual spelling of a block number can cost one second question.
+- **A gap while a provider claims a far higher block.** Until that provider sends another head, no other block counts as on the newest chain, so nothing is asked or replaced.
+- **A gap further back than the newest two heights,** or in a search with a tag such as `latest` as a bound.
+- **A gap in an answer that already has rows, when the two providers write a log differently.** One field or spelling that only one of them uses keeps the first answer, with `rows_differ`.
+- **A second provider that lies.** One that copies the held block's hash and invents a log the bloom leaves room for has its answer served.
+- **What an added log says beyond its block, address and topics.** Its `transactionHash`, data, transaction index and `blockTimestamp` aren't compared with anything, so the hash can be wrong or missing. Its log index has to keep the rows in order without repeats, but isn't checked against the block. The reply says `log_contents: unverified`.
+- **A false header.** If the only header held at a height is of a block that isn't on the chain, `light` can still say `agreed`.
+- **A replaced block Lasso takes for a current one.** The newest chain it has heard of can end in a block that was replaced: when every provider it hears from is behind or disconnected, when one goes back to sending a block it had replaced, when the newer head can't be read, or when a header sent before the chain [fell asleep](CONFIGURATION.md#sleeping-chains) is handled only after the chain is asleep. It can also be wrong when the first provider has only HTTP and is already on the winning block, while every WebSocket feed is still on the old one: only `newHeads` count here, not heights learned over HTTP. If the second provider is on that block too, that block's logs replace a right empty answer, or are added to a right one's older logs. Compare the hash in `bloom_blocks` with a node you trust if that matters.
 
 ## Operator keys
 

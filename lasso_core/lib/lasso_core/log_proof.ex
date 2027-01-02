@@ -38,7 +38,7 @@ defmodule LassoCore.LogProof do
 
   require Record
 
-  alias LassoCore.LogFilter
+  alias LassoCore.{LogBloom, LogFilter}
 
   Record.defrecord(:log, [:address, :topics, :data, :transaction_index, :log_index])
 
@@ -57,6 +57,7 @@ defmodule LassoCore.LogProof do
   @type transactions :: binary()
   @type header :: %{
           hash: <<_::256>>,
+          parent_hash: binary(),
           number: non_neg_integer(),
           timestamp: non_neg_integer(),
           receipts_root: binary(),
@@ -73,6 +74,7 @@ defmodule LassoCore.LogProof do
         }
   @type claim :: %{
           hash: <<_::256>> | nil,
+          parent_hash: binary(),
           unknown_fields: boolean(),
           number: non_neg_integer(),
           timestamp: non_neg_integer(),
@@ -81,6 +83,17 @@ defmodule LassoCore.LogProof do
           transactions: transactions()
         }
   @type plan :: [[binary() | :hash]]
+  @typedoc "A row's block hash and log index, which name it in any answer."
+  @type row_key :: {<<_::256>>, non_neg_integer()}
+  @typedoc """
+  An answer's row: its key, block number, content (number, transaction index, address, topics,
+  data and whether it is marked removed) and transaction hash, or what stands in its place.
+  """
+  @type row :: row(<<_::256>> | nil)
+  @type row(label) ::
+          {row_key(), non_neg_integer(),
+           {non_neg_integer(), non_neg_integer(), binary(), [binary()], binary(), boolean()},
+           label}
   @type reason ::
           :malformed_header
           | :unknown_header_layout
@@ -156,11 +169,13 @@ defmodule LassoCore.LogProof do
          {:ok, claimed} <- optional_hash(Map.get(header, "hash")),
          {:ok, number} <- quantity(Map.get(header, "number")),
          {:ok, timestamp} <- quantity(Map.get(header, "timestamp")),
+         {:ok, parent} <- data(Map.get(header, "parentHash")),
          {:ok, root} <- data(Map.get(header, "receiptsRoot")),
          {:ok, bloom} <- data(Map.get(header, "logsBloom")) do
       {:ok, rlp_list(fields),
        %{
          hash: claimed,
+         parent_hash: parent,
          unknown_fields: entries(header) > present_count(header, @header_known),
          number: :binary.decode_unsigned(number),
          timestamp: :binary.decode_unsigned(timestamp),
@@ -178,12 +193,13 @@ defmodule LassoCore.LogProof do
 
   @doc "The header a claim proves when its encoding hashes to `hash`."
   @spec bind_header(claim(), <<_::256>>) :: {:verified, header()} | {:unverified, reason()}
-  def bind_header(%{hash: hash, number: number, timestamp: timestamp} = claim, hash) do
-    %{receipts_root: root, bloom: bloom, transactions: transactions} = claim
+  def bind_header(%{hash: hash, parent_hash: parent, number: number} = claim, hash) do
+    %{timestamp: timestamp, receipts_root: root, bloom: bloom, transactions: transactions} = claim
 
     {:verified,
      %{
        hash: hash,
+       parent_hash: parent,
        number: number,
        timestamp: timestamp,
        receipts_root: root,
@@ -234,6 +250,39 @@ defmodule LassoCore.LogProof do
     with {:ok, filter} <- read_filter(criteria),
          {:ok, addresses, topics} <- selection(filter) do
       :lists.any(fn found -> selected(found, addresses, topics) == :required end, logs)
+    else
+      _unread -> false
+    end
+  end
+
+  @doc """
+  An answer's decoded rows as bytes and integers. A row marked `:repeated` held a key twice, which
+  clients read differently, so an answer with one isn't read.
+  """
+  @spec rows(term()) :: {:ok, [row()]} | {:unverified, :malformed_answer}
+  def rows(rows) do
+    with {:ok, _read} = read <- read_rows(rows, []) do
+      if :lists.any(fn row -> Map.has_key?(row, :repeated) end, rows),
+        do: {:unverified, :malformed_answer},
+        else: read
+    end
+  end
+
+  @doc """
+  Whether every row is one the filter's address and topics require. Its block bounds are not
+  read, and a row marked removed is never required.
+  """
+  @spec selects_rows?([row(term())], term()) :: boolean()
+  def selects_rows?(rows, criteria) do
+    with {:ok, filter} <- read_filter(criteria),
+         {:ok, addresses, topics} <- selection(filter) do
+      :lists.all(
+        fn {_key, _number, {_, _, address, have, _, removed}, _label} ->
+          not removed and
+            selected(log(address: address, topics: have), addresses, topics) == :required
+        end,
+        rows
+      )
     else
       _unread -> false
     end
@@ -293,33 +342,16 @@ defmodule LassoCore.LogProof do
   @empty_receipts_root <<0x56E81F171BCC55A6FF8345E692C0F86E5B48E01B996CADC001622FB5E363B421::256>>
 
   @doc """
-  Whether a bound header's bloom rules out every log the filter could match, given the hash
-  of each value in each of the filter's groups. A positive bloom proves neither presence nor
-  count. An all-zero bloom rules the filter out only when the receipts root is the empty one,
-  since a header's hash binds its bloom but not the bloom to its receipts; a bloom with some
-  bits set is trusted to hold every log's bits.
+  Whether a bound header's bloom rules out every log a compiled filter could match. A positive
+  bloom proves neither presence nor count. An all-zero bloom rules the filter out only when the
+  receipts root is the empty one, since a header's hash binds its bloom but not the bloom to its
+  receipts; a bloom with some bits set is trusted to hold every log's bits.
   """
-  @spec bloom(header(), [[<<_::256>>]]) :: :ruled_out | :possible
-  def bloom(%{bloom: <<0::2048>>, receipts_root: @empty_receipts_root}, _groups), do: :ruled_out
-  def bloom(%{bloom: <<0::2048>>}, _groups), do: :possible
+  @spec bloom(header(), LogBloom.compiled()) :: :ruled_out | :possible
+  def bloom(%{bloom: <<0::2048>>, receipts_root: @empty_receipts_root}, _filter), do: :ruled_out
 
-  def bloom(%{bloom: <<_::2048>> = bloom}, groups) do
-    if :lists.all(
-         fn hashes -> :lists.any(fn hash -> in_bloom?(bloom, hash) end, hashes) end,
-         groups
-       ),
-       do: :possible,
-       else: :ruled_out
-  end
-
-  def bloom(_header, _groups), do: :possible
-
-  defp in_bloom?(bloom, <<_::5, a::11, _::5, b::11, _::5, c::11, _::binary>>),
-    do: bit?(bloom, a) and bit?(bloom, b) and bit?(bloom, c)
-
-  defp bit?(bloom, index) do
-    <<_::size(2047 - index), bit::1, _::bitstring>> = bloom
-    bit == 1
+  def bloom(%{bloom: bloom}, filter) do
+    if LogBloom.match(filter, bloom) == :no, do: :ruled_out, else: :possible
   end
 
   # Header
