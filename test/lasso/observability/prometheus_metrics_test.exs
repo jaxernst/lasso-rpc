@@ -42,6 +42,10 @@ defmodule Lasso.Observability.PrometheusMetricsTest do
 
   defp output, do: PrometheusMetrics.scrape() |> Enum.join("\n")
 
+  defp drop_line(reason) do
+    output() |> String.split("\n") |> Enum.find("", &(&1 =~ ~s(reason="#{reason}")))
+  end
+
   defp series_count(label, values) do
     Enum.count(:ets.tab2list(@observations), fn row ->
       {_name, labels} = elem(row, 1)
@@ -445,7 +449,13 @@ defmodule Lasso.Observability.PrometheusMetricsTest do
 
     GenServer.cast(pid, {:upstream_event, "old", "sub", %{}, 0})
     :sys.get_state(pid)
-    assert output() =~ ~s(reason="stale_provider")
+    assert drop_line("stale_provider") =~ ~s(profile="public")
+
+    :sys.replace_state(pid, &%{&1 | failover_status: :degraded})
+    GenServer.cast(pid, {:upstream_event, "drpc", "sub", %{}, 0})
+    :sys.get_state(pid)
+    assert drop_line("degraded_mode") =~ ~s(profile="public")
+    :sys.replace_state(pid, &%{&1 | failover_status: :active})
 
     GenServer.cast(
       pid,

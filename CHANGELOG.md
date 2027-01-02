@@ -57,6 +57,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A request whose profile is removed after a provider failed, and before the next one is asked, now releases that error's response bytes when it is refused, and counts the failed attempt's upstream time. The bytes used to stay charged until the process that made the request ended. The failure now also reaches credential health when the provider rejected its key, and the `[:lasso, :rpc, :upstream_capacity]` count when it answered `429` or its quota was used up. This path used to miss both.
 - When many answers for a chain arrived at once and one could not be added to the provider statistics, Lasso stopped using those statistics for the whole profile and chain. Until 32 more successful attempts were recorded, `fastest` and `balanced-fast` chose between providers without them, so reads could go to a slower one. Lasso now leaves out only that one sample.
 - When two heads arrive almost together on one WebSocket feed, rounding no longer drops the newer one. It could be dated 1 ms before the other and be refused, and the provider then counted as one block lower until its next head.
+- `lasso_subscription_events_total` names the profile of a subscription event dropped because it came from a provider the subscription had left, or while the subscription was degraded. The `profile` label used to read `unknown`. The event behind it, `[:lasso, :stream, :dropped_event]`, now carries `profile`.
 
 ## [0.17.0] - 2027-01-01
 

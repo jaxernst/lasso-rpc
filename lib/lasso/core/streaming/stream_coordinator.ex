@@ -210,7 +210,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
         :telemetry.execute(
           [:lasso, :stream, :dropped_event],
           %{count: 1},
-          %{chain_id: state.chain_id, reason: :degraded_mode}
+          %{chain_id: state.chain_id, profile: state.profile, reason: :degraded_mode}
         )
 
         # Info level (not debug) so degraded-mode drops are visible to ops
@@ -629,6 +629,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
       %{count: 1},
       %{
         chain_id: state.chain_id,
+        profile: state.profile,
         reason: :stale_provider,
         provider_id: provider_id,
         primary_provider_id: state.primary_provider_id
