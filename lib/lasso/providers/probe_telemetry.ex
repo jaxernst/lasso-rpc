@@ -1,6 +1,6 @@
 defmodule Lasso.Providers.ProbeTelemetry do
   @moduledoc """
-  Reports each identity probe that was sent.
+  Reports each identity probe that was sent over HTTP.
 
   Emits `[:lasso, :provider, :health_probe, :stop]` once for each probe that the
   upstream answered or whose request the HTTP client confirmed writing. A probe

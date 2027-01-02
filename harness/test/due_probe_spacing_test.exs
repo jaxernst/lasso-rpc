@@ -61,7 +61,7 @@ defmodule Lasso.Harness.DueProbeSpacingTest do
     end)
   end
 
-  test "an upstream that passed its scheduled probe and then hangs opens its circuit after two probe timeouts" do
+  test "an upstream that passed its scheduled probe and then hangs opens its circuit once the probe a read timeout asks for times out" do
     journey(120_000, fn _tenant, readers, [hung, backup] ->
       Fleet.script(backup, "eth_getBalance", [], {:answer, "0x20"})
       first_probe(hung)

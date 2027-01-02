@@ -1693,6 +1693,9 @@ defmodule Lasso.RPC.RequestPipeline do
   defp disposition({:retry, error}), do: {:retry, error_report(error)}
   defp disposition({disposition, _value}), do: {disposition, :none}
 
+  defp request_probe(:probe, %Channel{transport: :ws} = channel),
+    do: ProbeCoordinator.probe_ws_soon(channel.chain_id, channel.instance_id)
+
   defp request_probe(:probe, channel),
     do: ProbeCoordinator.probe_soon(channel.chain_id, channel.instance_id)
 

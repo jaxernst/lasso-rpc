@@ -1288,6 +1288,120 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
            end)
   end
 
+  describe "probe/3" do
+    @probe_ms 300
+
+    test "a socket that answers eth_chainId is answered", context do
+      probe = probe_task(context)
+      assert_receive {:protocol_ws_send, ws_pid, id, _payload}
+      :ok = TestSupport.ProtocolWSClient.emit_raw(ws_pid, result_frame(id))
+      assert Task.await(probe) == :answered
+    end
+
+    test "a socket that replies to nothing is silent, whatever it replied before", context do
+      :ok = TestSupport.ProtocolWSClient.emit_raw(context.ws_pid, result_frame("earlier"))
+      assert Task.await(probe_task(context)) == :silent
+    end
+
+    test "a reply to another request while the probe waits is no verdict", context do
+      read = request_task(context.channel, "read-ahead", 1_000)
+      assert_receive {:protocol_ws_send, ws_pid, read_id, _payload}
+      probe = probe_task(context)
+      assert_receive {:protocol_ws_send, ^ws_pid, _probe_id, _payload}
+
+      :ok = TestSupport.ProtocolWSClient.emit_raw(ws_pid, result_frame(read_id))
+      assert {:ok, %Response.Success{}, _io_ms} = Task.await(read)
+      assert Task.await(probe) == :no_verdict
+    end
+
+    test "a reply to a read that already timed out counts, an error reply too", context do
+      for frame <- [
+            result_frame("lasso-#{context.generation}-gone"),
+            Jason.encode!(%{jsonrpc: "2.0", id: "gone", error: %{code: -32_000, message: "busy"}})
+          ] do
+        probe = probe_task(context)
+        assert_receive {:protocol_ws_send, ws_pid, _probe_id, _payload}
+        :ok = TestSupport.ProtocolWSClient.emit_raw(ws_pid, frame)
+        assert Task.await(probe) == :no_verdict
+      end
+    end
+
+    test "an error reply to the probe is an answer, and to a request still an error", context do
+      error = %{code: -32_601, message: "the method eth_chainId does not exist"}
+      id = context.instance_id
+      request = fn -> Connection.request(id, id, "eth_chainId", [], @probe_ms) end
+
+      for {task, check} <- [
+            {probe_task(context), &(&1 == :answered)},
+            {Task.async(request), &match?({:error, %JError{code: -32_601}}, &1)}
+          ] do
+        assert_receive {:protocol_ws_send, ws_pid, sent_id, _payload}
+        frame = Jason.encode!(%{jsonrpc: "2.0", id: sent_id, error: error})
+        :ok = TestSupport.ProtocolWSClient.emit_raw(ws_pid, frame)
+        assert check.(Task.await(task))
+      end
+    end
+
+    test "a connection lost while the probe waits is no verdict", context do
+      probe = probe_task(context)
+      assert_receive {:protocol_ws_send, ws_pid, _probe_id, _payload}
+      :ok = TestSupport.ProtocolWSClient.disconnect(ws_pid)
+      assert Task.await(probe) == :no_verdict
+    end
+
+    # Written 400 ms late, so the provider never had its full second.
+    @tag send_mode: :pause_before_write
+    test "a probe written late or never is no verdict", context do
+      late = probe_task(context, 1_000)
+      assert_receive {:protocol_ws_accepted_before_write, ws_pid, _probe_id, _payload}
+      Process.sleep(400)
+      send(ws_pid, :resume_protocol_ws_write)
+      assert_receive {:protocol_ws_send, ^ws_pid, _probe_id, _payload}
+      assert Task.await(late) == :no_verdict
+
+      never = probe_task(context)
+      assert_receive {:protocol_ws_accepted_before_write, ^ws_pid, _probe_id, _payload}
+      assert Task.await(never) == :no_verdict
+      send(ws_pid, :resume_protocol_ws_write)
+    end
+
+    test "subscription events do not count as replies", context do
+      probe = probe_task(context)
+      assert_receive {:protocol_ws_send, ws_pid, _probe_id, _payload}
+
+      :ok =
+        TestSupport.ProtocolWSClient.emit_raw(
+          ws_pid,
+          Jason.encode!(%{
+            jsonrpc: "2.0",
+            method: "eth_subscription",
+            params: %{subscription: "0x1", result: %{number: "0x1"}}
+          })
+        )
+
+      assert Task.await(probe) == :silent
+    end
+
+    test "a connection process too busy to report is no verdict", context do
+      :sys.suspend(context.connection_pid)
+      on_exit(fn -> resume_if_alive(context.connection_pid) end)
+      assert Task.await(probe_task(context)) == :no_verdict
+      :sys.resume(context.connection_pid)
+    end
+
+    test "an ordinary request still gets the timeout error", context do
+      id = context.instance_id
+
+      assert {:error, %JError{category: :timeout}} =
+               Connection.request(id, id, "eth_chainId", [], @probe_ms)
+    end
+
+    defp probe_task(%{instance_id: id}, timeout_ms \\ @probe_ms),
+      do: Task.async(fn -> Connection.probe(id, id, timeout_ms) end)
+
+    defp result_frame(id), do: Jason.encode!(%{jsonrpc: "2.0", id: id, result: "0x1"})
+  end
+
   @tag pending_limit: 2
   test "a blocked subscription send cannot head-of-line block unary registration", context do
     :sys.suspend(context.ws_pid)

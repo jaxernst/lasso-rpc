@@ -143,6 +143,14 @@ defmodule Lasso.ReadStepBackTest do
     pace(1, 1_500)
 
     for _ <- 1..3, do: assert(%{"result" => "0x10"} = read("eth_getBalance", "?transport=ws"))
+
+    # The fake takes one WebSocket request at a time, so p1 gets the second read only after the
+    # probe the first hang asked for, and would get a third one later still.
+    for _ <- 1..2 do
+      assert_receive {:fleet, _, %{fleet: "p1", request: %{"method" => "eth_getBalance"}}}, 5_000
+    end
+
+    refute_receive {:fleet, _, %{fleet: "p1", request: %{"method" => "eth_getBalance"}}}, 2_000
     assert asked() == [2, 3]
   end
 

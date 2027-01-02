@@ -98,6 +98,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   alias Lasso.Providers.{Catalog, ChainSleep, SocketSupervisor}
   alias Lasso.RPC.{ProviderCapacity, Response}
   alias Lasso.RPC.Transport.WebSocket.{Client, Endpoint, Handler}
+  alias LassoCore.Classify.RetryAfter
   alias LassoCore.Reconnect
 
   @reconnect_log_threshold 5
@@ -110,6 +111,8 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   @default_startup_jitter_ms 3_000
   @default_transport_pending_limit 256
   @default_send_cleanup_ms 100
+  # What a probe's write may take before the provider's time counts as cut short.
+  @probe_write_ms 250
   @max_diagnostic_count 9_223_372_036_854_775_807
 
   # Client API
@@ -190,6 +193,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       stability_timer_ref: nil,
       connection_stable: false,
       last_close: nil,
+      last_reply_us: nil,
       connection_id: nil,
       # Why a socket with no connection and no retry timer isn't connecting: nil, :asleep (held
       # back until its chain wakes), :unpublished (until its first publication says who uses
@@ -435,7 +439,49 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
         ) ::
           {:ok, Response.Success.t()} | {:error, JError.t()}
   def request(socket_id, instance_id, method, params, timeout_ms \\ 30_000, request_id \\ nil),
-    do: call_request(via_socket(socket_id), instance_id, method, params, timeout_ms, request_id)
+    do:
+      socket_id
+      |> via_socket()
+      |> call_request(instance_id, method, params, timeout_ms, request_id)
+      |> request_result()
+
+  @doc """
+  Asks the socket for `eth_chainId` and tells a silent socket from a slow one.
+
+  `:silent` means the provider had the whole `timeout_ms` after the request was written and
+  replied to none on this socket, this one or any other. A subscription event is not a reply.
+  `:answered` is any reply to this request, an error too, except `{:refused, ms}`: a refusal for
+  capacity and the rest it asks for. `:no_verdict` covers the rest: another request was answered
+  while this one waited, as on a socket that answers in order behind a slow read; the request
+  was written over #{@probe_write_ms} ms late or never; the socket is down; or this process was
+  too busy to report.
+  """
+  @spec probe(String.t(), String.t(), non_neg_integer()) ::
+          :answered | :silent | {:refused, non_neg_integer() | nil} | :no_verdict
+  def probe(socket_id, instance_id, timeout_ms) do
+    name = via_socket(socket_id)
+
+    case call_request(name, instance_id, "eth_chainId", [], timeout_ms + @probe_write_ms, nil) do
+      {:ok, _response} ->
+        :answered
+
+      {:timeout, silent_us, _error} when silent_us >= timeout_ms * 1_000 ->
+        :silent
+
+      {:replied, %JError{resolution: %{control_category: :rate_limit}} = error} ->
+        {:refused, RetryAfter.asked_rest(:rate_limit, nil, nil, error.data, error.message)}
+
+      {:replied, _error} ->
+        :answered
+
+      _undecided_or_unavailable ->
+        :no_verdict
+    end
+  end
+
+  defp request_result({:timeout, _silent_us, error}), do: {:error, error}
+  defp request_result({:replied, error}), do: {:error, error}
+  defp request_result(result), do: result
 
   defp call_request(name, instance_id, method, params, timeout_ms, request_id) do
     GenServer.call(
@@ -966,6 +1012,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
           owner_monitor: owner_monitor,
           timer: timer,
           sent_at: sent_at,
+          written_at: nil,
           method: method,
           timeout_ms: timeout_ms,
           token: token,
@@ -1157,13 +1204,13 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   end
 
   def handle_info(
-        {:ws_send_written, connection, generation, {:legacy, request_id, token}, _written_at_us},
+        {:ws_send_written, connection, generation, {:legacy, request_id, token}, written_at_us},
         %{connection: connection, connection_id: generation} = state
       ) do
     case Map.get(state.pending_requests, request_id) do
       %{generation: ^generation, token: ^token, send_state: :accepted} = pending ->
-        {:noreply,
-         put_in(state, [:pending_requests, request_id], %{pending | send_state: :confirmed})}
+        written = %{pending | send_state: :confirmed, written_at: written_at_us}
+        {:noreply, put_in(state, [:pending_requests, request_id], written)}
 
       %{generation: ^generation, token: ^token, send_state: :tombstone} = pending ->
         {:noreply, remove_legacy_pending(state, request_id, pending)}
@@ -1782,7 +1829,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
           GenServer.reply(
             pending.from,
-            {:error,
+            {:timeout, silent_us(state, pending, now_us),
              JError.new(-32_000, "WebSocket request timeout",
                category: :timeout,
                retriable?: true,
@@ -2094,7 +2141,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
         }
 
         emit_completion_telemetry(state.endpoint.id, pending.method, id, :error, duration_ms)
-        GenServer.reply(pending.from, {:error, enriched})
+        GenServer.reply(pending.from, {:replied, enriched})
 
         {:noreply, remove_legacy_pending(state, id, pending)}
     end
@@ -2501,7 +2548,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     case parsed do
       {:transport, %Validated{id: transport_id} = validated} ->
         route_transport_id(
-          state,
+          replied(state),
           connection,
           generation,
           transport_id,
@@ -2513,7 +2560,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
       {:transport_invalid, transport_id, reason} ->
         route_transport_id(
-          state,
+          replied(state),
           connection,
           generation,
           transport_id,
@@ -2578,6 +2625,17 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
         increment_transport_diagnostic(state, :late_or_uncorrelated_response)
     end
   end
+
+  # A late reply counts too: it shows the provider still working through the socket's requests.
+  defp replied(state), do: %{state | last_reply_us: System.monotonic_time(:microsecond)}
+
+  # How long the provider has had a written request without replying to any on the socket.
+  defp silent_us(%{last_reply_us: reply_us}, %{sent_at: sent_at_us}, _now_us)
+       when is_integer(reply_us) and reply_us >= sent_at_us,
+       do: 0
+
+  defp silent_us(_state, %{written_at: nil}, _now_us), do: 0
+  defp silent_us(_state, %{written_at: written_at_us}, now_us), do: now_us - written_at_us
 
   defp legacy_ws_state(raw_bytes, state) do
     case handle_legacy_ws_message(raw_bytes, state) do
@@ -2655,10 +2713,10 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
         handle_non_response_message(raw_bytes, state)
 
       {:ok, %Response.Success{id: id} = resp} ->
-        handle_response_success(id, resp, state)
+        handle_response_success(id, resp, replied(state))
 
       {:ok, %Response.Error{id: id, error: jerr}} ->
-        handle_response_error(id, jerr, state)
+        handle_response_error(id, jerr, replied(state))
 
       {:ok, %Response.Notification{} = notification} ->
         handle_notification(notification, state)

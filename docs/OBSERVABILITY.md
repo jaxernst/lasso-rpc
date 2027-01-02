@@ -134,12 +134,13 @@ error's category as `error_category` and the decoded `height`. A poll refused lo
 cancelled emits nothing, so a handler can record what each node saw of each
 upstream's head.
 
-Identity probes emit `[:lasso, :provider, :health_probe, :stop]` once for each
+HTTP identity probes emit `[:lasso, :provider, :health_probe, :stop]` once for each
 `eth_chainId` request that an upstream answered or that was confirmed written to
 it, with `duration` in native time units and the probe's `chain_id`,
 `instance_id`, `outcome` (`:success`, `:rate_limited`, `:auth_failed` or
 `:failure`) and a bounded `error_category`. A probe that was skipped, deferred,
-refused locally or never connected emits nothing.
+refused locally or never connected emits nothing, and neither does the probe a
+read's timeout asks for over a WebSocket.
 
 Profiles that share an upstream share its polls and probes, so neither event
 belongs to one profile. Both carry `profiles`, every profile that referenced the
