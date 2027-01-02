@@ -451,12 +451,6 @@ defmodule Lasso.Observability.PrometheusMetricsTest do
     :sys.get_state(pid)
     assert drop_line("stale_provider") =~ ~s(profile="public")
 
-    :sys.replace_state(pid, &%{&1 | failover_status: :degraded})
-    GenServer.cast(pid, {:upstream_event, "drpc", "sub", %{}, 0})
-    :sys.get_state(pid)
-    assert drop_line("degraded_mode") =~ ~s(profile="public")
-    :sys.replace_state(pid, &%{&1 | failover_status: :active})
-
     GenServer.cast(
       pid,
       {:upstream_event, "drpc", "sub",
@@ -489,6 +483,26 @@ defmodule Lasso.Observability.PrometheusMetricsTest do
     GenServer.cast(heads, {:upstream_event, "drpc", "sub", %{}, 0})
     :sys.get_state(heads)
     assert output() =~ ~s(reason="invalid_header")
+
+    degraded =
+      start_supervised!(
+        Supervisor.child_spec(
+          {StreamCoordinator,
+           {"public", 3, {:newHeads},
+            [
+              primary_provider_id: "drpc",
+              backfill_provider_selector: fn _profile, _chain_id, _excluded ->
+                {:error, :no_provider}
+              end
+            ]}},
+          id: :metrics_degraded
+        )
+      )
+
+    GenServer.cast(degraded, {:provider_unhealthy, "drpc", "other"})
+    GenServer.cast(degraded, {:upstream_event, "drpc", "sub", %{}, 0})
+    :sys.get_state(degraded)
+    assert drop_line("degraded_mode") =~ ~s(profile="public")
 
     for reason <- [:event_buffer_overflow, :client_message_limit] do
       :telemetry.execute([:lasso, :stream, :continuity_resource_exhausted], %{count: 1}, %{
