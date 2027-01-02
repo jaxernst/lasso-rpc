@@ -10,6 +10,7 @@ defmodule Lasso.RPC.RequestRunner do
     Channel,
     ExecutionEnding,
     LogEvidence,
+    LogGap,
     MissingBlock,
     NullRecovery,
     ProviderCapacity,
@@ -186,7 +187,17 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp action(state, _binding), do: state
 
-  defp candidate(%{walk: walk} = state, id, binding) do
+  # A second question goes only to a provider of the current configuration, so after a reload since
+  # the providers for it were found nobody is asked. Missing-block recovery may still run.
+  defp candidate(%{held_logs: %{gap: _}, walk: %{source: [_ | _]} = walk} = state, id, binding) do
+    if Shell.capture_current?(walk.ctx),
+      do: take(state, id, binding),
+      else: take(%{state | walk: %{walk | source: [], passed_over: []}}, id, binding)
+  end
+
+  defp candidate(state, id, binding), do: take(state, id, binding)
+
+  defp take(%{walk: walk} = state, id, binding) do
     case Shell.take_candidate(walk.source, walk.ctx, walk.guard, walk.passed_over) do
       {%Channel{} = channel, rest, ctx, held} ->
         ctx = if is_nil(state.fallback), do: ctx, else: moved_on(ctx, state)
@@ -332,7 +343,7 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp send_attempt(state, id, binding, lease) do
-    %{walk: walk} = state = start_evidence(state)
+    %{walk: walk} = state = state |> start_evidence() |> ask_once()
     {observed, report, walk} = dispatch(walk, lease)
     ctx = RequestContext.runner_report(walk.ctx, observed.certainty, report.refused_vendor_groups)
 
@@ -369,6 +380,15 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp start_evidence(state), do: state
 
+  # A `light` check sends one second question. A candidate refused before its send gives way to the
+  # next, and none follows a send. The provider asked comes from a list, which names no candidates.
+  defp ask_once(%{held_logs: %{gap: _}} = state) do
+    %{walk: walk} = state = last(state)
+    put_in(state.walk.ctx, Shell.track_materialized_candidate(walk.ctx, walk.channel))
+  end
+
+  defp ask_once(state), do: state
+
   defp result(%{walk: walk} = state, id, binding, observed, report) do
     route = observed.route
 
@@ -402,6 +422,7 @@ defmodule Lasso.RPC.RequestRunner do
         case verify_logs(state, report) do
           {:contradicted, reason, state} -> contradicted(state, id, observed, reason)
           {:gap, state} -> contradicted(hold(state, id), id, observed, :missing)
+          {:ask, gap, others} -> ask(state, id, observed, report, gap, others)
           {:unproven, state} -> unproven(state, id, route, observed)
           {state, report} -> accepted(state, id, route, observed, report)
         end
@@ -456,6 +477,29 @@ defmodule Lasso.RPC.RequestRunner do
           else: {:ok, route}
 
       step(alternate_null(state, report.answer), {:result, id, result})
+    end
+  end
+
+  # At `light`, an answer that looks short beside the headers Lasso holds is held while one other
+  # provider is asked for the same logs, unless missing-block recovery can ask about the gap already.
+  defp verify_logs(%{evidence: :light, held_logs: nil, walk: walk} = state, report) do
+    with {:ask, gap} <- LogGap.first(walk),
+         [_ | _] = others <- others(state, report, gap) do
+      {:ask, gap, others}
+    else
+      {:serve, finding} ->
+        :ok = LogGap.report(finding, walk, nil)
+        {put_in(state.walk.ctx.log_evidence, finding), report}
+    end
+  end
+
+  defp verify_logs(%{evidence: :light, held_logs: held, walk: walk} = state, report) do
+    case LogGap.second(held.gap, walk) do
+      {:second, finding} ->
+        {put_in(state.walk.ctx.log_evidence, finding), %{report | recovery: nil}}
+
+      {:first, finding} ->
+        {:contradicted, finding.reason, put_in(state.held_logs.finding, finding)}
     end
   end
 
@@ -544,6 +588,26 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp verify_logs(state, report), do: {state, report}
 
+  # The providers that may be asked about a gap, or the first answer's finding when none will be.
+  defp others(%{walk: walk} = state, report, %{finding: finding} = gap) do
+    if state.recovery || recovers?(walk, report) do
+      {:serve, %{finding | reason: :recovery}}
+    else
+      with [] <- Shell.ready_candidates(walk, gap.until_us, &LogGap.may_answer?(gap, &1)),
+           do: {:serve, %{finding | reason: :no_candidate}}
+    end
+  end
+
+  # Whether missing-block recovery would ask about this answer, unless its pick is known to be
+  # unable to take the request now. Its routes come from block heights alone, so one may not serve
+  # logs.
+  defp recovers?(walk, report) do
+    case Request.Recovery.assess_answer(report.answer, report.recovery) do
+      {:recover, _height, routes} -> not Shell.recovery_blocked?(routes, walk)
+      _stands -> false
+    end
+  end
+
   # Whether any header disagreed in the request, and whether a complete finding may then replace
   # the held answer: on another operator's evidence, or whenever nothing disagreed, and never with
   # a repeated key or transaction hashes that had no list to compare.
@@ -610,6 +674,19 @@ defmodule Lasso.RPC.RequestRunner do
     %{state | held_logs: held}
   end
 
+  # The answer waits, unreleased, for one other provider's, within the wait a check may add. The
+  # question is a check of this answer, so like an evidence read it needs a closed circuit and
+  # reports nothing to it: the short wait may end a send the provider would have answered.
+  defp ask(%{walk: %{ctx: ctx} = walk} = state, id, observed, report, gap, others) do
+    unasked = {state, observed, report}
+    held = %{id: id, attempt: walk.attempt, finding: gap.finding, gap: gap, unasked: unasked}
+    budget = Budget.cap_deadline(ctx.request.budget, gap.until_us - ctx.started_at_us)
+    opts = %{ctx.opts | observation_activity: :log_evidence}
+    ctx = %{ctx | opts: opts, request: %{ctx.request | budget: budget}}
+    state = %{state | held_logs: held, walk: %{walk | ctx: ctx, rest: others}}
+    contradicted(state, id, observed, gap.finding.reason)
+  end
+
   # The alternate is released and the engine restores the held original, as for a null one.
   defp unproven(state, id, route, observed) do
     state = record(state, observed, %{outcome: :success, category: nil, code: nil})
@@ -621,7 +698,8 @@ defmodule Lasso.RPC.RequestRunner do
 
   # A contradicted answer is released and retried like a typed head-policy rejection, so it keeps
   # the request's pins, deadline and send budget, and exhaustion answers with its error. A held
-  # original is retried the same way but kept, and counts as an answered attempt.
+  # original is retried the same way but kept, and counts as an answered attempt, as does a second
+  # answer `light` passes over, which nothing shows wrong.
   defp contradicted(state, id, observed, reason) do
     held? = match?(%{id: ^id}, state.held_logs)
 
@@ -635,14 +713,16 @@ defmodule Lasso.RPC.RequestRunner do
     attempt = Map.merge(attempt, %{error: error, kind: :head_rejected})
     ctx = %{walk.ctx | last_attempt_error: %{error | transport: walk.attempt.channel.transport}}
 
-    # A left-out block ends the request, so no retry follows.
-    retry = if match?(%{finding: %{verdict: @omitted}}, state.held_logs), do: 0, else: 1
+    # A left-out block and a passed over second answer end the request, so no retry follows.
+    passed_over? = state.evidence == :light and not held?
+    omitted? = match?(%{finding: %{verdict: @omitted}}, state.held_logs)
+    retry = if omitted? or passed_over?, do: 0, else: 1
     ctx = %{ctx | request: %{ctx.request | retries: ctx.request.retries + retry}}
     walk = %{walk | ctx: ctx, source: walk.rest, passed_over: []}
     state = %{state | walk: walk, attempts: Map.put(state.attempts, id, attempt)}
 
     summary =
-      if held?,
+      if held? or passed_over?,
         do: %{outcome: :success, category: nil, code: nil},
         else: %{
           outcome: :error,
@@ -934,12 +1014,39 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp alternate_failed(state, _attempt), do: state
 
-  # A held logs answer is released when an alternate that matched the evidence replaces it.
-  # However else the request ends, a live caller gets it unverified, or the dispute error when
-  # upstreams still disagree about its block.
+  # A held logs answer is released when an alternate that matched the evidence, or that `light`
+  # chose, replaces it. However else the request ends, a live caller gets it unverified, or, under
+  # `full`, the dispute error when upstreams still disagree about its block.
   defp finish({:attempt, id}, ending, %{held_logs: %{}} = state) do
+    :ok = report_question(state, state.walk.ctx.log_evidence)
     state = %{state | held_logs: nil, walk: let_go(state, :log_gap_replaced)}
     finish({:attempt, id}, ending, state)
+  end
+
+  defp finish(reply, ending, %{held_logs: %{gap: gap, id: id} = held, walk: walk} = state) do
+    %{attempt: original, finding: finding, unasked: {first, observed, report}} = held
+
+    asked? =
+      RequestContext.dispatch_count(walk.ctx) > RequestContext.dispatch_count(first.walk.ctx)
+
+    finding = if asked?, do: finding, else: %{finding | reason: :no_candidate}
+    :ok = LogGap.report(finding, first.walk, if(asked?, do: gap.asked_us))
+
+    if asked? or reply == {:stopped, :caller_gone} or caller_gone?(walk) do
+      # The request ends as the first answer's, whatever became of the question.
+      ctx =
+        RequestContext.record_terminal_attempt(walk.ctx, original.channel, original.outcome.fact)
+
+      held = %{id: id, attempt: original, finding: finding}
+      finish(reply, ending, %{state | held_logs: held, walk: %{walk | ctx: ctx}})
+    else
+      # Nobody was sent the question, so the first answer goes on as if none could be asked, and
+      # missing-block recovery may still run. A refused attempt keeps the id it was reported under.
+      first = put_in(first.walk.ctx.log_evidence, finding)
+      admitted = RequestContext.candidate_admission_count(walk.ctx)
+      first = put_in(first.walk.ctx.request.budget.candidate_admission_count, admitted)
+      accepted(first, id, observed.route, observed, report)
+    end
   end
 
   defp finish(reply, _ending, %{held_logs: %{attempt: original, finding: finding}} = state) do
@@ -1097,6 +1204,12 @@ defmodule Lasso.RPC.RequestRunner do
     fallback? = fallback? and ending != :dispatch_budget_exhausted
     Shell.finish({:held, attempt, retry, fallback?}, %{ctx: ctx})
   end
+
+  # Counts the question whose answer is served.
+  defp report_question(%{held_logs: %{gap: gap, attempt: first}, walk: walk}, finding),
+    do: LogGap.report(finding, %{walk | channel: first.channel}, gap.asked_us)
+
+  defp report_question(_state, _finding), do: :ok
 
   defp disputed(reply, walk) do
     walk = dropped(walk, :qualified, :log_dispute)

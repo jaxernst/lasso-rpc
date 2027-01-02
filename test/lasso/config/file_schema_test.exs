@@ -136,12 +136,16 @@ defmodule Lasso.Config.FileSchemaTest do
     assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
     assert spec.chains["local"].verify_logs == "off"
 
+    write_profile(ctx, body("url: https://rpc.example.com", "verify_logs: light"))
+    assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
+    assert spec.chains["local"].verify_logs == "light"
+
     write_profile(ctx, body("url: https://rpc.example.com", "verify_logs: full"))
     assert {:ok, spec} = FileBackend.load(ctx.backend, "public")
     assert spec.chains["local"].verify_logs == "full"
     assert :ok = Lasso.Fleet.validate_profile_spec(spec, false)
 
-    for value <- ["true", "FULL", "partial"] do
+    for value <- ["true", "LIGHT", "partial"] do
       write_profile(ctx, body("url: https://rpc.example.com", "verify_logs: #{value}"))
 
       assert {:error, {:invalid_profile_config, path, _reason}} =

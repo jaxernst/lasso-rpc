@@ -69,7 +69,7 @@ defmodule Lasso.RPC.LogEvidence do
   @rows_heap_words 8_388_608
   @event [:lasso, :rpc, :log_evidence]
   @methods ["eth_getBlockByNumber", "eth_getBlockByHash", "eth_getBlockReceipts"]
-  @type plan :: map() | {:uncovered, atom()} | :off | nil
+  @type plan :: map() | {:uncovered, atom()} | :light | :off | nil
 
   @spec create_table!() :: atom()
   def create_table! do
@@ -103,6 +103,7 @@ defmodule Lasso.RPC.LogEvidence do
     case enabled?() && level(ctx) do
       "full" -> %{ctx | verify_logs: "full"}
       "after" -> %{ctx | verify_logs: "after", check_after: drawn?(ctx)}
+      "light" -> %{ctx | verify_logs: "light"}
       _off -> ctx
     end
   end
@@ -112,9 +113,13 @@ defmodule Lasso.RPC.LogEvidence do
   defp drawn?(%{opts: opts, routing_capture: {:ok, _snapshot, routing}}),
     do: opts.provider_override == nil and :rand.uniform(routing.verify_logs_sample) == 1
 
-  @doc "Starts the evidence for a request `decide/1` settled at `full`, or has none: `:off`."
+  @doc """
+  Starts the evidence for a request `decide/1` settled at `full`, or has none: `:off`. At `light`,
+  which reads no evidence, the plan is `:light` and `Lasso.RPC.LogGap` looks at the answer.
+  """
   @spec start(nil, map()) :: plan()
   def start(nil, %{ctx: %{verify_logs: "full"}} = walk), do: gather(walk)
+  def start(nil, %{ctx: %{verify_logs: "light"}}), do: :light
   def start(nil, _walk), do: :off
 
   defp gather(%{ctx: ctx, channel: %Channel{} = channel} = walk) do
@@ -277,7 +282,8 @@ defmodule Lasso.RPC.LogEvidence do
     {verdict, selectors, plan} =
       case rows(answer) do
         {:ok, rows} ->
-          {until_us, plan} = wait_until(plan, ctx, started_us)
+          {until_us, short?} = wait_until(ctx, started_us, plan.waited_us)
+          plan = %{plan | short_deadline?: short?}
           plan = await(plan, until_us)
           {verdict, plan} = judge(plan, rows)
           {verdict, plan} = prove_rows(verdict, plan, rows, until_us)
@@ -467,26 +473,34 @@ defmodule Lasso.RPC.LogEvidence do
       unproven(blocks)
   end
 
-  # Each side's rows are read in a process of its own whose heap is capped, so a hostile reply
-  # cannot grow the node; a side whose read outgrows it, or is not done by the deadline, is
-  # unreadable.
   defp block_rows(sides, numbers, until_us) do
+    sides
+    |> Map.new(fn {side, {_channel, raw}} -> {side, fn -> LogBlocks.rows(raw, numbers) end} end)
+    |> capped(until_us)
+  end
+
+  @doc """
+  Runs each read of an upstream's reply in a process of its own whose heap is capped, so a hostile
+  reply cannot grow the node. A read that outgrows it, fails, or is not done by `until_us` is
+  `:unreadable`.
+  """
+  @spec capped(%{key => (-> term())}, integer()) :: %{key => term()} when key: term()
+  def capped(reads, until_us) do
     heap = %{size: @rows_heap_words, kill: true, error_logger: false}
 
-    sides
-    |> Enum.map(fn {side, {_channel, raw}} ->
-      read = fn -> exit({:rows, LogBlocks.rows(raw, numbers)}) end
-      {side, :erlang.spawn_opt(read, [:monitor, max_heap_size: heap])}
+    reads
+    |> Enum.map(fn {key, read} ->
+      {key, :erlang.spawn_opt(fn -> exit({:read, read.()}) end, [:monitor, max_heap_size: heap])}
     end)
-    |> Map.new(fn {side, {pid, ref}} ->
+    |> Map.new(fn {key, {pid, ref}} ->
       receive do
-        {:DOWN, ^ref, :process, ^pid, {:rows, rows}} -> {side, rows}
-        {:DOWN, ^ref, :process, ^pid, _killed} -> {side, :unreadable}
+        {:DOWN, ^ref, :process, ^pid, {:read, result}} -> {key, result}
+        {:DOWN, ^ref, :process, ^pid, _killed} -> {key, :unreadable}
       after
         max(div(until_us - now_us(), 1_000), 0) ->
           Process.exit(pid, :kill)
           Process.demonitor(ref, [:flush])
-          {side, :unreadable}
+          {key, :unreadable}
       end
     end)
   end
@@ -1085,7 +1099,9 @@ defmodule Lasso.RPC.LogEvidence do
   # Decoders differ on which value of a repeated key they keep, so an object with one keeps its
   # last value, as JavaScript, Go and Python read it, and is marked by a key no JSON text can
   # spell.
-  defp rows(%Success{raw_bytes: bytes}) do
+  @doc "The decoded result of a response, or `:error`."
+  @spec rows(Success.t()) :: {:ok, term()} | :error
+  def rows(%Success{raw_bytes: bytes}) do
     case :json.decode(bytes, :ok, @decoders) do
       {%{"result" => result}, :ok, _rest} -> {:ok, result}
       _other -> :error
@@ -1180,13 +1196,17 @@ defmodule Lasso.RPC.LogEvidence do
     end
   end
 
-  # When the wait ends, with the plan noting whether a shortened deadline, not the wait's own
-  # budget, ends it.
-  defp wait_until(plan, ctx, started_us) do
-    budget_end_us = started_us + max(@wait_ms * 1_000 - plan.waited_us, 0)
+  @doc """
+  How long an answer in hand since `started_us` may wait for a check, in monotonic microseconds,
+  given what the request has waited already, and whether a shortened deadline, not the wait's own
+  budget, ends it.
+  """
+  @spec wait_until(RequestContext.t(), integer(), non_neg_integer()) :: {integer(), boolean()}
+  def wait_until(ctx, started_us, waited_us) do
+    budget_end_us = started_us + max(@wait_ms * 1_000 - waited_us, 0)
     deadline_us = RequestContext.deadline_us(ctx) - @delivery_reserve_us
     short? = ctx.opts.short_deadline? and deadline_us < budget_end_us
-    {min(budget_end_us, deadline_us), %{plan | short_deadline?: short?}}
+    {min(budget_end_us, deadline_us), short?}
   end
 
   # A block the answer and its evidence disagree about is judged by the receipts of the block the
@@ -1477,7 +1497,9 @@ defmodule Lasso.RPC.LogEvidence do
     |> Enum.find(&independent?(SiblingLast.operator(&1), answered))
   end
 
-  defp instance_operator(instance) do
+  @doc "Who runs an instance's upstream, or nil when that isn't known."
+  @spec instance_operator(String.t()) :: term() | nil
+  def instance_operator(instance) do
     case Catalog.get_instance(instance) do
       {:ok, config} ->
         SiblingLast.operator(%{template_provider_config: config})

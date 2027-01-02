@@ -176,8 +176,7 @@ defmodule LassoWeb.DashboardLiveTest do
           margin_ms: nil
         }
       ],
-      sync_updates: [],
-      block_cache_updates: []
+      sync_updates: []
     }
 
     send(
@@ -263,8 +262,7 @@ defmodule LassoWeb.DashboardLiveTest do
       provider_events: [],
       subscription_events: [],
       block_events: [],
-      sync_updates: [],
-      block_cache_updates: []
+      sync_updates: []
     }
   end
 end

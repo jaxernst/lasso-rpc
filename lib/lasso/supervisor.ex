@@ -84,6 +84,7 @@ defmodule Lasso.Supervisor do
       write_concurrency: true
     ])
 
+    Lasso.BlockSync.HeldHeaders.create_table!()
     Lasso.Core.Streaming.Ingress.create_tables!()
   end
 
@@ -188,9 +189,6 @@ defmodule Lasso.Supervisor do
       {Registry, keys: :unique, name: Lasso.Registry, partitions: System.schedulers_online()},
       {Registry,
        keys: :duplicate, name: Lasso.Fleet.SendDrain, partitions: System.schedulers_online()},
-
-      # Start block cache for real-time block data from WebSocket subscriptions
-      Lasso.Core.BlockCache,
 
       # Start instance subscription registry for tracking subscription consumers
       Lasso.Core.Streaming.InstanceSubscriptionRegistry,

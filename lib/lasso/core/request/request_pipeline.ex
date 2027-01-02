@@ -25,10 +25,18 @@ defmodule Lasso.RPC.RequestPipeline do
   alias Lasso.Config.ChainConfig
   alias Lasso.Core.Request.{ExecutionScope, RequestOwner, TransactionConfirmation}
   alias Lasso.Core.Support.CircuitBreaker
-  alias Lasso.Core.Support.CircuitBreaker.AdmissionReceipt
+  alias Lasso.Core.Support.CircuitBreaker.{AdmissionReceipt, Snapshot}
   alias Lasso.Core.Support.{ConfiguredValues, CredentialHealth, LogRangeLimit}
   alias Lasso.JSONRPC.Error, as: JError
-  alias Lasso.Providers.{CandidateListing, Catalog, ChainIdentity, ChainSleep, ProbeCoordinator}
+
+  alias Lasso.Providers.{
+    CandidateListing,
+    Catalog,
+    ChainIdentity,
+    ChainSleep,
+    InstanceState,
+    ProbeCoordinator
+  }
 
   alias Lasso.RPC.{
     AttemptIdentity,
@@ -784,6 +792,117 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
+  @doc """
+  Whether missing-block recovery's own pick from `routes` can't be sent the request now: its one
+  half-open trial is taken, it is rate limited, or it doesn't take the request. An instance the
+  request already tried is passed over, as recovery passes over it. True too when none of `routes` is
+  left. False when that can't be told without opening a channel.
+  """
+  @spec recovery_blocked?([{String.t(), :http | :ws}], map()) :: boolean()
+  def recovery_blocked?(routes, %{rest: %CandidateCursor{} = cursor, ctx: ctx}) do
+    others = Enum.reject(cursor.plan.providers, &List.keymember?(routes, &1.instance_id, 0))
+
+    others
+    |> Enum.reduce(cursor, &CandidateCursor.exclude_provider(&2, &1.id))
+    |> blocked?(routes, ctx)
+  end
+
+  def recovery_blocked?(routes, %{rest: rest, ctx: ctx}), do: blocked?(rest, routes, ctx)
+
+  defp blocked?(source, routes, ctx) do
+    case peek(source) do
+      {:ok, channel, rest} ->
+        %{instance_id: instance_id, transport: transport} = channel
+
+        if {instance_id, transport} in routes and
+             not RequestContext.attempted_instance?(ctx, instance_id, transport),
+           do: not (takes?(channel, ctx) and recovery_admitted?(channel)),
+           else: blocked?(rest, routes, ctx)
+
+      none ->
+        none == :done
+    end
+  end
+
+  # A half-open circuit closes only on a request that reports to it, which recovery's does and
+  # `light`'s question doesn't. So recovery keeps its turn while the one trial is free, or when Lasso
+  # can't tell. Another request may still take the trial first.
+  defp recovery_admitted?(%{instance_id: instance_id, transport: transport}) do
+    case InstanceState.read_candidate_gate(instance_id, transport) do
+      {:closed, false} -> true
+      {:half_open, false} -> trial_free?({instance_id, transport})
+      _gate -> false
+    end
+  end
+
+  defp trial_free?(route) do
+    case Snapshot.lookup(CircuitBreaker.owner(route)) do
+      # A breaker that restarted while open reads as half-open, but gives no trial yet.
+      {:ok, %{state: :open}} -> false
+      {:ok, circuit} -> circuit.half_open_inflight < circuit.half_open_capacity
+      :missing -> true
+    end
+  end
+
+  defp peek(%CandidateCursor{} = cursor), do: CandidateCursor.next_for_steer(cursor)
+  defp peek([channel | rest]), do: {:ok, channel, rest}
+  defp peek(_none), do: :done
+
+  @doc """
+  The next candidates `keep?` admits that could be sent the request now: those with an open channel,
+  or else the first whose HTTP channel opens by `until_us` (monotonic microseconds). A route whose
+  circuit isn't closed, or that is rate limited, is left out. None is found once the request's routing
+  capture is stale.
+  """
+  @spec ready_candidates(map(), integer(), (Channel.t() -> boolean())) :: [Channel.t()]
+  def ready_candidates(%{rest: rest, ctx: ctx}, until_us, keep?) do
+    fits? = &(keep?.(&1) and ready?(&1, ctx))
+
+    with [] <- rest |> upcoming() |> Enum.filter(fits?),
+         do: rest |> cap_recovery_cursor(until_us) |> first_opened(fits?)
+  end
+
+  defp upcoming(%CandidateCursor{} = cursor) do
+    case CandidateCursor.next_cached(cursor) do
+      {:ok, channel, rest} -> [channel | upcoming(rest)]
+      {_ended, _rest} -> []
+    end
+  end
+
+  defp upcoming(channels) when is_list(channels), do: channels
+  defp upcoming(_unavailable), do: []
+
+  # A provider's channel opens when a request first selects it, so one behind a provider that always
+  # answers may never have been opened.
+  defp first_opened(%CandidateCursor{} = cursor, fits?) do
+    case CandidateCursor.next_opening_http(cursor) do
+      {:ok, channel, rest} -> if fits?.(channel), do: [channel], else: first_opened(rest, fits?)
+      {_ended, _rest} -> []
+    end
+  end
+
+  defp first_opened(_no_cursor, _fits?), do: []
+
+  @doc "Whether the providers the request was routed among are still the configured ones."
+  @spec capture_current?(RequestContext.t()) :: boolean()
+  def capture_current?(%{routing_capture: {:ok, %{publication: publication}, _plan}}),
+    do: Catalog.publication() == publication
+
+  def capture_current?(_ctx), do: false
+
+  defp ready?(%{instance_id: instance_id, transport: transport} = channel, ctx) do
+    takes?(channel, ctx) and
+      InstanceState.read_candidate_gate(instance_id, transport) == {:closed, false}
+  end
+
+  defp takes?(%{instance_id: instance_id, transport: transport} = channel, ctx) do
+    %{"method" => method, "params" => params} = ctx.rpc_request
+
+    not RequestContext.attempted_instance?(ctx, instance_id, transport) and
+      not learned_method_refused?(ctx, channel) and
+      AdapterFilter.validate_params(channel, method, params) == :ok
+  end
+
   @compile {:inline, finish: 2}
   @doc false
   def activate(deadline_us, %{channel: channel, ctx: ctx} = walk) do
@@ -828,11 +947,8 @@ defmodule Lasso.RPC.RequestPipeline do
     observed = breaker_neutral(observed, outcome.fact, ctx)
     attempt = new_attempt(outcome, channel, knowledge_dispatch)
 
-    probe =
-      if observed.breaker_effect == :failure and
-           (observed.timed_out or match?(Ending.deadline(), observed.ending)),
-         do: :probe,
-         else: :no_probe
+    timed_out? = observed.timed_out or match?(Ending.deadline(), observed.ending)
+    probe = if observed.breaker_effect == :failure and timed_out?, do: :probe, else: :no_probe
 
     {decision, ctx} = qualify_response(outcome, ctx, channel)
     qualification = Request.qualification(elem(decision, 0))
@@ -846,18 +962,21 @@ defmodule Lasso.RPC.RequestPipeline do
     _ = CircuitBreaker.report_canonical(walk.receipt, outcome.fact, projection, origin)
     :ok = request_probe(probe, channel)
 
-    _projection_result =
-      AttemptProjection.process(
-        AttemptProjection.new(
-          outcome.fact,
-          channel.provider_id,
-          ctx.method,
-          routing_qualification(qualification, ctx),
-          Integer.floor_div(ctx.start_time, 1_000)
-        ),
-        Lasso.ExecutionProjectionDispatcher,
-        channel.instance_id
+    projected =
+      AttemptProjection.new(
+        outcome.fact,
+        channel.provider_id,
+        ctx.method,
+        routing_qualification(qualification, ctx),
+        Integer.floor_div(ctx.start_time, 1_000)
       )
+
+    dispatcher = Lasso.ExecutionProjectionDispatcher
+
+    _projection_result =
+      if timed_out? and short_wait?(ctx),
+        do: AttemptProjection.enqueue_diagnostic(projected, dispatcher),
+        else: AttemptProjection.process(projected, dispatcher, channel.instance_id)
 
     options =
       evidence_options(attempt.knowledge_dispatch) ++
@@ -913,6 +1032,11 @@ defmodule Lasso.RPC.RequestPipeline do
       do: %{effect | breaker_effect: :none},
       else: effect
   end
+
+  # A client's request asks a second provider only within the short wait of `verify_logs: light`.
+  # When that ends the attempt, the route's record isn't told: the provider may just need longer.
+  defp short_wait?(%{opts: opts}),
+    do: opts.observation_activity == :log_evidence and opts.request_origin == :client
 
   @doc "Admits the walk's channel: its parameters, then its breaker."
   def admit(%{ctx: ctx, channel: channel} = walk, bypass?) do
@@ -1341,7 +1465,9 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp capture_request_facts(ctx, _cursor), do: ctx
 
-  defp track_materialized_candidate(ctx, channel) do
+  @doc "Lists the channel among the providers the request considered."
+  @spec track_materialized_candidate(RequestContext.t(), Channel.t()) :: RequestContext.t()
+  def track_materialized_candidate(ctx, channel) do
     label = "#{channel.provider_id}:#{channel.transport}"
 
     if label in ctx.candidate_providers do
@@ -1998,7 +2124,7 @@ defmodule Lasso.RPC.RequestPipeline do
           do: steer_window(rest, ctx, count, channels),
           else: steer_window(rest, ctx, count - 1, [channel | channels])
 
-      :unavailable ->
+      _none ->
         {Enum.reverse(channels), cursor}
     end
   end

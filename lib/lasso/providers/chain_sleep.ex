@@ -11,9 +11,10 @@ defmodule Lasso.Providers.ChainSleep do
 
   When a chain falls asleep, or a reload takes an upstream from the last awake chain that
   used it, the heights of its upstreams that no awake chain observes are forgotten along with
-  their round lags, so none counts as fresh after it wakes; rests and used-up allowances are
-  kept. A head still on its way to the height table then is dropped by `record_head/4`,
-  even when it arrives after the next wake. For 15 s after a wake the chain counts as
+  their held headers and round lags, so none counts as fresh after it wakes; rests and used-up
+  allowances are kept. A head still on its way to the height table then is dropped by
+  `record_head/4`, even when it arrives after the next wake, though `HeldHeaders` keeps the
+  header of one that arrives after the wake. For 15 s after a wake the chain counts as
   settling, which readiness treats as ready. A chain written in a profile never sleeps;
   when a reload hands it to a provider line, it starts out awake.
 
@@ -25,6 +26,7 @@ defmodule Lasso.Providers.ChainSleep do
 
   use GenServer
 
+  alias Lasso.BlockSync.HeldHeaders
   alias Lasso.BlockSync.Registry, as: Heights
   alias Lasso.Config.{ChainConfig, ConfigStore}
   alias Lasso.Core.Streaming.ClientSubscriptionRegistry
@@ -361,13 +363,14 @@ defmodule Lasso.Providers.ChainSleep do
     end
   end
 
-  # Forgets the heights of the upstreams that no awake chain observes, and the round lags of
-  # the sleeping chains that use them. The fence comes first, so a head written after the
-  # removal finds it and is taken back.
+  # Forgets the heights and held headers of the upstreams that no awake chain observes, and the
+  # round lags of the sleeping chains that use them. The fence comes first, so a height written
+  # after the removal finds it and is taken back.
   defp forget(upstreams, from_ms) do
     for {chain_id, instance_id} <- upstreams, not observed?(chain_id, instance_id) do
       :ets.insert(@fences, {{chain_id, instance_id}, from_ms})
       Heights.remove_instance(chain_id, instance_id)
+      HeldHeaders.remove_instance(chain_id, instance_id)
       Heights.reset_head_lags(chain_id, Catalog.get_instance_refs(instance_id))
     end
   end
