@@ -196,7 +196,8 @@ defmodule Lasso.RestSimulationTest do
         wait = Enum.random([nil, 400, 700])
         note = note(round, transport: transport, asked_ms: wait)
         first = if transport == :ws, do: {"first", :ws}, else: "first"
-        chain = chain(ctx, [first, "second"])
+        # A successful HTTP head check would reset the refusal count between reads.
+        chain = chain(ctx, [first, "second"], background_observations: false)
         assert eventually_answered_by(chain, "first", 5_000), "#{note}: never served"
         drain(chain, "first", :read)
 
@@ -598,6 +599,7 @@ defmodule Lasso.RestSimulationTest do
         if(opts[:heads], do: %{probe_interval_ms: 1_000}, else: %{})
       )
 
+    monitoring = Map.merge(monitoring, Map.new(Keyword.take(opts, [:background_observations])))
     settings = %{display_name: "Rest simulation", providers: [], monitoring: monitoring}
     :ok = ChainHelper.put_chain("public", chain, settings)
 
